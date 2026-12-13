@@ -5,6 +5,8 @@
 
 //! Minimal zero-dependency FIPS 180-4 SHA-256 for deterministic lease IDs.
 
+use smallvec::SmallVec;
+
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -57,14 +59,9 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         a = temp1.wrapping_add(temp2);
     }
 
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-    state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g);
-    state[7] = state[7].wrapping_add(h);
+    for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *slot = slot.wrapping_add(delta);
+    }
 }
 
 /// Return the 32-byte SHA-256 digest of `data`.
@@ -74,15 +71,13 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
     let mut chunks = data.chunks_exact(64);
     for chunk in &mut chunks {
-        let block: &[u8; 64] = chunk.try_into().expect("64-byte chunk");
-        compress(&mut state, block);
+        compress(&mut state, chunk.try_into().expect("64-byte chunk"));
     }
 
     let rem = chunks.remainder();
     let mut pad = [0u8; 64];
     pad[..rem.len()].copy_from_slice(rem);
     pad[rem.len()] = 0x80;
-
     if rem.len() >= 56 {
         compress(&mut state, &pad);
         pad = [0u8; 64];
@@ -97,14 +92,32 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+fn push_i64(buf: &mut SmallVec<[u8; 128]>, v: i64) {
+    if v < 0 {
+        buf.push(b'-');
+    }
+    let mut n = v.unsigned_abs();
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
 /// Return the deterministic Eyvan lease ID matching Python's `Scheduler._make_lease`.
 pub fn make_lease_id(workload_id: &str, attempt: i64, generation: i64, cell_id: &str) -> String {
-    let mut key = Vec::with_capacity(workload_id.len() + cell_id.len() + 32);
+    let mut key: SmallVec<[u8; 128]> = SmallVec::new();
     key.extend_from_slice(workload_id.as_bytes());
     key.push(0);
-    key.extend_from_slice(attempt.to_string().as_bytes());
+    push_i64(&mut key, attempt);
     key.push(0);
-    key.extend_from_slice(generation.to_string().as_bytes());
+    push_i64(&mut key, generation);
     key.push(0);
     key.extend_from_slice(cell_id.as_bytes());
     let digest = sha256(&key);
@@ -124,12 +137,7 @@ mod tests {
     use super::*;
 
     fn hex_digest(data: &[u8]) -> String {
-        let digest = sha256(data);
-        let mut s = String::with_capacity(64);
-        for b in digest {
-            s.push_str(&format!("{b:02x}"));
-        }
-        s
+        sha256(data).iter().map(|b| format!("{b:02x}")).collect()
     }
 
     #[test]

@@ -5,62 +5,52 @@
 
 //! Wire models and cryptographic/time helpers matching Eyvan's Python worker protocol.
 
+use std::io::Read;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-/// Exact ceiling from `eyvan.records.MAX_CELL_STAGE_ASSET_LENGTH`.
+pub use eyvan_common::auth::{hex_encode, is_lowercase_sha256_hex, sha256_hex};
+pub use eyvan_common::http::JsonErrorBody as ErrorBody;
+
 pub const MAX_CELL_STAGE_ASSET_LENGTH: usize = 512;
 pub const MAX_IDEMPOTENCY_KEY_LENGTH: usize = 256;
 pub const MAX_FENCING_TOKEN_LENGTH: usize = 512;
 pub const MAX_STAGE_DETAIL_LENGTH: usize = 2048;
 
-/// Format bytes as lowercase hexadecimal.
-pub fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-/// Compute lowercase hex SHA-256 over a byte slice.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    hex_encode(&digest)
-}
-
-/// Return the current UTC timestamp in ISO-8601 / RFC-3339 format.
 pub fn utcnow_iso() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-/// Validate `eyvan._internal.correlation_ids.CORRELATION_ID_WIRE_PATTERN`.
-pub fn is_valid_correlation_id(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 {
-        return false;
+/// Stream a file from disk with a stack-allocated 64 KiB buffer and return lowercase SHA-256 hex.
+pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
     }
-    if !bytes[0].is_ascii_alphanumeric() {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    Ok(hex_encode(&hasher.finalize()))
 }
 
-/// Validate lowercase `sha256:<64 hex>` or bare `<64 hex>`.
-pub fn is_lowercase_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+pub fn is_valid_correlation_id(value: &str) -> bool {
+    let b = value.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && b[0].is_ascii_alphanumeric()
+        && b[1..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b':' | b'-'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,16 +83,15 @@ pub struct AgentBuild {
 }
 
 impl AgentBuild {
-    /// Compute the running native binary's build identity once at startup.
     pub fn for_current_binary() -> Self {
         let (source_digest, digest_detail, file_count) = match std::env::current_exe() {
-            Ok(exe_path) => match hash_file_streaming(&exe_path) {
+            Ok(p) => match sha256_file_hex(&p) {
                 Ok(hex) => (Some(format!("sha256:{hex}")), String::new(), 1),
-                Err(err) => (None, format!("native binary could not be hashed: {err}"), 0),
+                Err(e) => (None, format!("native binary could not be hashed: {e}"), 0),
             },
-            Err(err) => (
+            Err(e) => (
                 None,
-                format!("could not resolve native binary path: {err}"),
+                format!("could not resolve native binary path: {e}"),
                 0,
             ),
         };
@@ -117,21 +106,6 @@ impl AgentBuild {
             platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         }
     }
-}
-
-fn hash_file_streaming(path: &std::path::Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex_encode(&hasher.finalize()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,19 +123,17 @@ impl MutationModel {
         if self.idempotency_key.is_empty()
             || self.idempotency_key.len() > MAX_IDEMPOTENCY_KEY_LENGTH
         {
-            return Err(format!(
-                "mutation.idempotency_key must be between 1 and {MAX_IDEMPOTENCY_KEY_LENGTH} characters"
-            ));
+            return Err(format!("mutation.idempotency_key must be between 1 and {MAX_IDEMPOTENCY_KEY_LENGTH} characters"));
         }
         if self.fencing_token.is_empty() || self.fencing_token.len() > MAX_FENCING_TOKEN_LENGTH {
-            return Err(format!(
-                "mutation.fencing_token must be between 1 and {MAX_FENCING_TOKEN_LENGTH} characters"
-            ));
+            return Err(format!("mutation.fencing_token must be between 1 and {MAX_FENCING_TOKEN_LENGTH} characters"));
         }
-        if let Some(ref cid) = self.correlation_id {
-            if !is_valid_correlation_id(cid) {
-                return Err("mutation.correlation_id does not match wire pattern".to_string());
-            }
+        if self
+            .correlation_id
+            .as_deref()
+            .is_some_and(|c| !is_valid_correlation_id(c))
+        {
+            return Err("mutation.correlation_id does not match wire pattern".to_string());
         }
         Ok(())
     }
@@ -199,12 +171,17 @@ impl CheckpointRequest {
     }
 }
 
-fn default_grace_seconds() -> u32 {
+const fn def_grace() -> u32 {
     600
 }
-
-fn default_reclaim_policy() -> String {
+fn def_reclaim_policy() -> String {
     "requeue".to_string()
+}
+const fn def_exec_timeout() -> f64 {
+    30.0
+}
+const fn def_log_limit() -> usize {
+    200
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -218,9 +195,9 @@ pub struct ReclaimNoticeRequest {
     pub deadline_at: Option<String>,
     #[serde(default)]
     pub deadline_epoch_s: Option<f64>,
-    #[serde(default = "default_grace_seconds")]
+    #[serde(default = "def_grace")]
     pub grace_seconds: u32,
-    #[serde(default = "default_reclaim_policy")]
+    #[serde(default = "def_reclaim_policy")]
     pub policy: String,
     #[serde(default)]
     pub checkpoint_uri: Option<String>,
@@ -234,96 +211,53 @@ impl ReclaimNoticeRequest {
         if self.reason.is_empty() || self.reason.len() > 500 {
             return Err("reclaim notice reason must be between 1 and 500 characters".to_string());
         }
-        if let Some(ref requested_by) = self.requested_by {
-            if requested_by.len() > 256 {
-                return Err("reclaim notice requested_by exceeds 256 characters".to_string());
+        for (val, lim, name) in [
+            (&self.requested_by, 256, "requested_by"),
+            (&self.deadline_at, 128, "deadline_at"),
+            (&self.checkpoint_uri, 2048, "checkpoint_uri"),
+            (&self.workload_id, 96, "workload_id"),
+        ] {
+            if val.as_ref().is_some_and(|s| s.len() > lim) {
+                return Err(format!("reclaim notice {name} exceeds {lim} characters"));
             }
         }
-        if let Some(ref deadline_at) = self.deadline_at {
-            if deadline_at.len() > 128 {
-                return Err("reclaim notice deadline_at exceeds 128 characters".to_string());
-            }
+        if self
+            .deadline_epoch_s
+            .is_some_and(|e| !e.is_finite() || e < 0.0)
+        {
+            return Err("reclaim notice deadline_epoch_s must be finite and >= 0".to_string());
         }
-        if let Some(epoch) = self.deadline_epoch_s {
-            if !epoch.is_finite() || epoch < 0.0 {
-                return Err("reclaim notice deadline_epoch_s must be finite and >= 0".to_string());
-            }
-        }
-        if self.grace_seconds < 1 || self.grace_seconds > 86_400 {
+        if !(1..=86_400).contains(&self.grace_seconds) {
             return Err("reclaim notice grace_seconds must be between 1 and 86400".to_string());
         }
-        if self.policy != "requeue" && self.policy != "stop" {
+        if !matches!(self.policy.as_str(), "requeue" | "stop") {
             return Err("reclaim notice policy must be 'requeue' or 'stop'".to_string());
-        }
-        if let Some(ref uri) = self.checkpoint_uri {
-            if uri.len() > 2048 {
-                return Err("reclaim notice checkpoint_uri exceeds 2048 characters".to_string());
-            }
-        }
-        if let Some(ref wl) = self.workload_id {
-            if wl.len() > 96 {
-                return Err("reclaim notice workload_id exceeds 96 characters".to_string());
-            }
         }
         Ok(())
     }
 
     pub fn notice_payload(&self) -> Map<String, Value> {
-        let mut map = Map::new();
-        map.insert("reason".to_string(), Value::String(self.reason.clone()));
-        map.insert(
-            "requested_by".to_string(),
-            self.requested_by
-                .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
-        map.insert(
-            "deadline_at".to_string(),
-            self.deadline_at
-                .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
-        map.insert(
-            "deadline_epoch_s".to_string(),
-            self.deadline_epoch_s
-                .and_then(serde_json::Number::from_f64)
-                .map(Value::Number)
-                .unwrap_or(Value::Null),
-        );
-        map.insert(
-            "grace_seconds".to_string(),
-            Value::Number(self.grace_seconds.into()),
-        );
-        map.insert("policy".to_string(), Value::String(self.policy.clone()));
-        map.insert(
-            "checkpoint_uri".to_string(),
-            self.checkpoint_uri
-                .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
-        map.insert(
-            "workload_id".to_string(),
-            self.workload_id
-                .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
-        map
+        json!({
+            "reason": self.reason,
+            "requested_by": self.requested_by,
+            "deadline_at": self.deadline_at,
+            "deadline_epoch_s": self.deadline_epoch_s,
+            "grace_seconds": self.grace_seconds,
+            "policy": self.policy,
+            "checkpoint_uri": self.checkpoint_uri,
+            "workload_id": self.workload_id,
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
     }
-}
-
-fn default_exec_timeout() -> f64 {
-    30.0
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecRequest {
     pub command: Vec<String>,
-    #[serde(default = "default_exec_timeout")]
+    #[serde(default = "def_exec_timeout")]
     pub timeout_s: f64,
     #[serde(default)]
     pub runtime_rank: Option<u32>,
@@ -337,10 +271,8 @@ impl ExecRequest {
         if !self.timeout_s.is_finite() || self.timeout_s <= 0.0 || self.timeout_s > 600.0 {
             return Err("exec timeout_s must be finite, > 0, and <= 600".to_string());
         }
-        if let Some(rank) = self.runtime_rank {
-            if rank > 9_999 {
-                return Err("exec runtime_rank must be <= 9999".to_string());
-            }
+        if self.runtime_rank.is_some_and(|r| r > 9_999) {
+            return Err("exec runtime_rank must be <= 9999".to_string());
         }
         Ok(())
     }
@@ -363,52 +295,42 @@ pub enum ExecutionWorkloadStatus {
 }
 
 impl ExecutionWorkloadStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Pending => "PENDING",
-            Self::Submitted => "SUBMITTED",
-            Self::Running => "RUNNING",
-            Self::Checkpointing => "CHECKPOINTING",
-            Self::Stopping => "STOPPING",
-            Self::Stopped => "STOPPED",
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Lost => "LOST",
-            Self::NotFound => "NOT_FOUND",
-            Self::Indeterminate => "INDETERMINATE",
-        }
-    }
+    const TABLE: &[(Self, &'static str)] = &[
+        (Self::Pending, "PENDING"),
+        (Self::Submitted, "SUBMITTED"),
+        (Self::Running, "RUNNING"),
+        (Self::Checkpointing, "CHECKPOINTING"),
+        (Self::Stopping, "STOPPING"),
+        (Self::Stopped, "STOPPED"),
+        (Self::Succeeded, "SUCCEEDED"),
+        (Self::Failed, "FAILED"),
+        (Self::Lost, "LOST"),
+        (Self::NotFound, "NOT_FOUND"),
+        (Self::Indeterminate, "INDETERMINATE"),
+    ];
 
+    pub fn as_str(&self) -> &'static str {
+        Self::TABLE
+            .iter()
+            .find_map(|&(st, s)| (st == *self).then_some(s))
+            .unwrap_or("INDETERMINATE")
+    }
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        Self::TABLE
+            .iter()
+            .find_map(|&(st, s)| (s == raw).then_some(st))
+    }
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
             Self::Succeeded | Self::Failed | Self::Stopped | Self::Lost
         )
     }
-
     pub fn is_final(self) -> bool {
         self.is_terminal() || self == Self::Indeterminate
     }
-
     pub fn is_collectable(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Stopped)
-    }
-
-    pub fn from_wire_str(raw: &str) -> Option<Self> {
-        match raw {
-            "PENDING" => Some(Self::Pending),
-            "SUBMITTED" => Some(Self::Submitted),
-            "RUNNING" => Some(Self::Running),
-            "CHECKPOINTING" => Some(Self::Checkpointing),
-            "STOPPING" => Some(Self::Stopping),
-            "STOPPED" => Some(Self::Stopped),
-            "SUCCEEDED" => Some(Self::Succeeded),
-            "FAILED" => Some(Self::Failed),
-            "LOST" => Some(Self::Lost),
-            "NOT_FOUND" => Some(Self::NotFound),
-            "INDETERMINATE" => Some(Self::Indeterminate),
-            _ => None,
-        }
     }
 }
 
@@ -482,21 +404,10 @@ pub struct CellStageActionResult {
     pub path: Option<String>,
 }
 
-fn default_log_page_limit() -> usize {
-    200
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct LogPageQuery {
     #[serde(default)]
     pub after: String,
-    #[serde(default = "default_log_page_limit")]
+    #[serde(default = "def_log_limit")]
     pub limit: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ErrorBody {
-    pub detail: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
 }

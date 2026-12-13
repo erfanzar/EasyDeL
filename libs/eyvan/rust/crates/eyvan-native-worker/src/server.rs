@@ -7,19 +7,22 @@
 
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use eyvan_common::http::JsonError;
 use serde_json::Value;
 
 use crate::auth::BearerAuthenticator;
 use crate::executor::{ExecutionBackend, ExecutorError};
 use crate::models::{
     AgentBuild, CellStageAction, CellStageActionResult, CellStageVerdict, CheckpointRequest,
-    CheckpointUriResponse, ErrorBody, ExecRequest, ExecutionWorkloadObservation, LogPageQuery,
+    CheckpointUriResponse, ExecRequest, ExecutionWorkloadObservation, LogPageQuery,
     NativeStageActionRequest, NativeWorkerHealth, ReclaimNoticeRequest, WorkloadMutationRequest,
     WorkloadReference, WorkloadRequest, MAX_STAGE_DETAIL_LENGTH,
 };
@@ -33,101 +36,81 @@ pub struct AppState {
     pub stager: Option<Arc<LocalAssetStageExecutor>>,
 }
 
-pub struct ApiError {
-    status: StatusCode,
-    detail: String,
-    code: Option<String>,
-}
+pub struct ApiError(JsonError);
 
 impl ApiError {
-    fn unauthorized() -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            detail: "invalid native worker credential".to_string(),
-            code: None,
-        }
-    }
-
-    fn unprocessable(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            detail: detail.into(),
-            code: None,
-        }
-    }
-
-    fn not_implemented(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_IMPLEMENTED,
-            detail: detail.into(),
-            code: None,
-        }
+    fn err(status: StatusCode, detail: impl Into<String>) -> Self {
+        Self(JsonError::new(status, detail, None))
     }
 
     fn from_executor(err: ExecutorError) -> Self {
-        match err {
-            ExecutorError::StaleMutation(msg) => Self {
-                status: StatusCode::CONFLICT,
-                detail: msg,
-                code: Some("stale_mutation".to_string()),
-            },
-            ExecutorError::InvalidConfig(msg) => Self {
-                status: StatusCode::BAD_REQUEST,
-                detail: msg,
-                code: Some("invalid_configuration".to_string()),
-            },
-            ExecutorError::LogsUnavailable(msg) => Self {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                detail: msg,
-                code: Some("logs_unavailable".to_string()),
-            },
-            ExecutorError::Unsupported(msg) => Self {
-                status: StatusCode::NOT_IMPLEMENTED,
-                detail: msg,
-                code: None,
-            },
-            ExecutorError::Internal(msg) => Self {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                detail: msg,
-                code: None,
-            },
-        }
+        let (status, msg, code) = match err {
+            ExecutorError::StaleMutation(m) => (StatusCode::CONFLICT, m, Some("stale_mutation")),
+            ExecutorError::InvalidConfig(m) => {
+                (StatusCode::BAD_REQUEST, m, Some("invalid_configuration"))
+            }
+            ExecutorError::LogsUnavailable(m) => {
+                (StatusCode::SERVICE_UNAVAILABLE, m, Some("logs_unavailable"))
+            }
+            ExecutorError::Unsupported(m) => (StatusCode::NOT_IMPLEMENTED, m, None),
+            ExecutorError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m, None),
+        };
+        Self(JsonError::new(status, msg, code))
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(ErrorBody {
-                detail: self.detail,
-                code: self.code,
-            }),
-        )
-            .into_response()
+        self.0.into_response()
     }
 }
 
-fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
-    if state.auth.verify_headers(headers) {
-        Ok(())
-    } else {
-        Err(ApiError::unauthorized())
+async fn require_bearer_auth(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if !state.auth.verify_headers(req.headers()) {
+        return ApiError::err(StatusCode::UNAUTHORIZED, "invalid native worker credential")
+            .into_response();
     }
+    next.run(req).await
 }
 
 fn extract_json<T>(input: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
-    match input {
-        Ok(Json(val)) => Ok(val),
-        Err(err) => Err(ApiError::unprocessable(err.body_text())),
-    }
+    input
+        .map(|Json(val)| val)
+        .map_err(|e| ApiError::err(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()))
+}
+
+fn check_valid(res: Result<(), String>) -> Result<(), ApiError> {
+    res.map_err(|d| ApiError::err(StatusCode::UNPROCESSABLE_ENTITY, d))
+}
+
+async fn run_blocking<T, F>(f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ExecutorError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError::from_executor(ExecutorError::Internal(e.to_string())))?
+        .map_err(ApiError::from_executor)
+}
+
+async fn spawn_exec<T, F>(state: &AppState, f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<dyn ExecutionBackend>) -> Result<T, ExecutorError> + Send + 'static,
+{
+    let exec = Arc::clone(&state.executor);
+    run_blocking(move || f(exec)).await
 }
 
 /// Build the complete Axum router exposing all 15 routes from `native_worker.py`.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/api/v1/health", get(authenticated_health))
+    let authed = Router::new()
+        .route("/api/v1/health", get(healthz))
         .route("/api/v1/build", get(build_info))
         .route("/api/v1/cells/{cell_id}/stage-actions", post(stage_actions))
         .route("/api/v1/workloads", post(submit_workload))
@@ -159,6 +142,14 @@ pub fn build_router(state: AppState) -> Router {
             get(workload_process_status),
         )
         .route("/api/v1/workloads/{remote_id}/exec", post(exec_in_workload))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ));
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .merge(authed)
         .with_state(state)
 }
 
@@ -166,95 +157,73 @@ async fn healthz() -> Json<NativeWorkerHealth> {
     Json(NativeWorkerHealth::default())
 }
 
-async fn authenticated_health(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<NativeWorkerHealth>, ApiError> {
-    require_auth(&state, &headers)?;
-    Ok(Json(NativeWorkerHealth::default()))
-}
-
-async fn build_info(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<AgentBuild>, ApiError> {
-    require_auth(&state, &headers)?;
-    Ok(Json(state.build.clone()))
+async fn build_info(State(state): State<AppState>) -> Json<AgentBuild> {
+    Json(state.build.clone())
 }
 
 async fn stage_actions(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(cell_id): Path<String>,
     body: Result<Json<NativeStageActionRequest>, JsonRejection>,
 ) -> Result<Json<CellStageActionResult>, ApiError> {
-    require_auth(&state, &headers)?;
     let req = extract_json(body)?;
-    req.validate().map_err(ApiError::unprocessable)?;
-
+    check_valid(req.validate())?;
     let Some(ref stager) = state.stager else {
-        return Err(ApiError::not_implemented(
+        return Err(ApiError::err(
+            StatusCode::NOT_IMPLEMENTED,
             "this native worker declares no managed staging sources; set EYVAN_CELL_STAGE_SOURCES on the worker host to the prefixes this fleet may fetch",
         ));
     };
-
     let result = match req.action {
         CellStageAction::Measure => stager.measure(&cell_id, &req.asset, req.max_bytes).await,
         CellStageAction::Stage => stager.stage(&cell_id, &req.asset, req.max_bytes).await,
         CellStageAction::Evict => {
             let stager = Arc::clone(stager);
-            let cell = cell_id.clone();
+            let cell = cell_id;
             let asset = req.asset.clone();
-            tokio::task::spawn_blocking(move || stager.evict(&cell, &asset))
-                .await
-                .map_err(|err| ApiError::from_executor(ExecutorError::Internal(err.to_string())))?
+            run_blocking(move || Ok(stager.evict(&cell, &asset))).await?
         }
     };
-
     let (size_bytes, digest) =
         if req.action == CellStageAction::Evict || result.verdict != CellStageVerdict::Ok {
             (0, None)
         } else {
             (result.size_bytes, result.digest)
         };
-    let detail: String = result
-        .detail
-        .chars()
-        .take(MAX_STAGE_DETAIL_LENGTH)
-        .collect();
     Ok(Json(CellStageActionResult {
         asset: req.asset,
         action: req.action,
         verdict: result.verdict,
         size_bytes,
         digest,
-        detail,
+        detail: result
+            .detail
+            .chars()
+            .take(MAX_STAGE_DETAIL_LENGTH)
+            .collect(),
         path: result.path,
     }))
 }
 
 async fn submit_workload(
     State(state): State<AppState>,
-    headers: HeaderMap,
     body: Result<Json<WorkloadRequest>, JsonRejection>,
 ) -> Result<Json<WorkloadReference>, ApiError> {
-    require_auth(&state, &headers)?;
     let req = extract_json(body)?;
-    req.mutation.validate().map_err(ApiError::unprocessable)?;
-
-    let workload_id = req
+    check_valid(req.mutation.validate())?;
+    let has_wl_id = req
         .spec
         .get("metadata")
         .and_then(Value::as_object)
         .and_then(|m| m.get("eyvan_workload_id"))
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
-    if workload_id.is_none() {
-        return Err(ApiError::unprocessable(
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_wl_id {
+        return Err(ApiError::err(
+            StatusCode::UNPROCESSABLE_ENTITY,
             "native worker workload metadata requires eyvan_workload_id",
         ));
     }
-
     let remote_id = state
         .executor
         .submit(req.spec, req.mutation)
@@ -263,106 +232,74 @@ async fn submit_workload(
     Ok(Json(WorkloadReference { remote_id }))
 }
 
-async fn run_blocking_executor<T, F>(f: F) -> Result<T, ApiError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, ExecutorError> + Send + 'static,
-{
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|err| ApiError::from_executor(ExecutorError::Internal(err.to_string())))?
-        .map_err(ApiError::from_executor)
-}
-
 async fn workload_status(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
+    Path(rid): Path<String>,
 ) -> Result<Json<ExecutionWorkloadObservation>, ApiError> {
-    require_auth(&state, &headers)?;
-    let exec = Arc::clone(&state.executor);
-    let obs = run_blocking_executor(move || exec.status(&remote_id)).await?;
-    Ok(Json(obs))
+    Ok(Json(spawn_exec(&state, move |e| e.status(&rid)).await?))
+}
+
+async fn mutate_and_observe(
+    state: AppState,
+    rid: String,
+    body: Result<Json<WorkloadMutationRequest>, JsonRejection>,
+    retire: bool,
+) -> Result<Json<ExecutionWorkloadObservation>, ApiError> {
+    let req = extract_json(body)?;
+    check_valid(req.mutation.validate())?;
+    if retire {
+        state.executor.retire(&rid, req.mutation).await
+    } else {
+        state.executor.stop(&rid, req.mutation).await
+    }
+    .map_err(ApiError::from_executor)?;
+    Ok(Json(spawn_exec(&state, move |e| e.status(&rid)).await?))
 }
 
 async fn stop_workload(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
+    Path(rid): Path<String>,
     body: Result<Json<WorkloadMutationRequest>, JsonRejection>,
 ) -> Result<Json<ExecutionWorkloadObservation>, ApiError> {
-    require_auth(&state, &headers)?;
-    let req = extract_json(body)?;
-    req.mutation.validate().map_err(ApiError::unprocessable)?;
-    state
-        .executor
-        .stop(&remote_id, req.mutation)
-        .await
-        .map_err(ApiError::from_executor)?;
-    let exec = Arc::clone(&state.executor);
-    let obs = run_blocking_executor(move || exec.status(&remote_id)).await?;
-    Ok(Json(obs))
+    mutate_and_observe(state, rid, body, false).await
 }
 
 async fn retire_workload(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
+    Path(rid): Path<String>,
     body: Result<Json<WorkloadMutationRequest>, JsonRejection>,
 ) -> Result<Json<ExecutionWorkloadObservation>, ApiError> {
-    require_auth(&state, &headers)?;
-    let req = extract_json(body)?;
-    req.mutation.validate().map_err(ApiError::unprocessable)?;
-    state
-        .executor
-        .retire(&remote_id, req.mutation)
-        .await
-        .map_err(ApiError::from_executor)?;
-    let exec = Arc::clone(&state.executor);
-    let obs = run_blocking_executor(move || exec.status(&remote_id)).await?;
-    Ok(Json(obs))
+    mutate_and_observe(state, rid, body, true).await
 }
 
 async fn checkpoint_workload(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
+    Path(rid): Path<String>,
     body: Result<Json<CheckpointRequest>, JsonRejection>,
 ) -> Result<Json<WorkloadReference>, ApiError> {
-    require_auth(&state, &headers)?;
     let req = extract_json(body)?;
-    req.validate().map_err(ApiError::unprocessable)?;
-    let checkpoint_id = state
+    check_valid(req.validate())?;
+    let remote_id = state
         .executor
-        .checkpoint(
-            &remote_id,
-            &req.hook,
-            req.output_uri.as_deref(),
-            req.mutation,
-        )
+        .checkpoint(&rid, &req.hook, req.output_uri.as_deref(), req.mutation)
         .await
         .map_err(ApiError::from_executor)?;
-    Ok(Json(WorkloadReference {
-        remote_id: checkpoint_id,
-    }))
+    Ok(Json(WorkloadReference { remote_id }))
 }
 
 async fn reclaim_notice(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
+    Path(rid): Path<String>,
     body: Result<Json<ReclaimNoticeRequest>, JsonRejection>,
 ) -> Result<Json<ExecutionWorkloadObservation>, ApiError> {
-    require_auth(&state, &headers)?;
     let req = extract_json(body)?;
-    req.validate().map_err(ApiError::unprocessable)?;
+    check_valid(req.validate())?;
     let payload = req.notice_payload();
     let grace = req.grace_seconds;
     let mutation = req.mutation;
-    let exec = Arc::clone(&state.executor);
-    let obs = run_blocking_executor(move || {
-        exec.notify_reclaim(&remote_id, payload, grace, mutation)?;
-        exec.status(&remote_id)
+    let obs = spawn_exec(&state, move |e| {
+        e.notify_reclaim(&rid, payload, grace, mutation)?;
+        e.status(&rid)
     })
     .await?;
     Ok(Json(obs))
@@ -370,75 +307,63 @@ async fn reclaim_notice(
 
 async fn checkpoint_uri(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(remote_id): Path<String>,
 ) -> Result<Json<CheckpointUriResponse>, ApiError> {
-    require_auth(&state, &headers)?;
-    let exec = Arc::clone(&state.executor);
     let rid = remote_id.clone();
-    let uri = tokio::task::spawn_blocking(move || {
-        exec.read_checkpoint_uri(&rid)
+    let checkpoint_uri = spawn_exec(&state, move |e| {
+        Ok(e.read_checkpoint_uri(&rid)
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty()))
     })
-    .await
-    .map_err(|err| ApiError::from_executor(ExecutorError::Internal(err.to_string())))?;
+    .await?;
     Ok(Json(CheckpointUriResponse {
         remote_id,
-        checkpoint_uri: uri,
+        checkpoint_uri,
     }))
 }
 
 async fn workload_logs(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
+    Path(rid): Path<String>,
 ) -> Result<String, ApiError> {
-    require_auth(&state, &headers)?;
-    let exec = Arc::clone(&state.executor);
-    run_blocking_executor(move || exec.logs(&remote_id)).await
+    spawn_exec(&state, move |e| e.logs(&rid)).await
 }
 
 async fn workload_log_page(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
+    Path(rid): Path<String>,
     query: Result<Query<LogPageQuery>, QueryRejection>,
 ) -> Result<Json<crate::log_records::LogPage>, ApiError> {
-    require_auth(&state, &headers)?;
-    let Query(query) = query.map_err(|err| ApiError::unprocessable(err.body_text()))?;
-    let exec = Arc::clone(&state.executor);
-    let page =
-        run_blocking_executor(move || exec.log_page(&remote_id, &query.after, query.limit)).await?;
-    Ok(Json(page))
+    let Query(q) =
+        query.map_err(|e| ApiError::err(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()))?;
+    Ok(Json(
+        spawn_exec(&state, move |e| e.log_page(&rid, &q.after, q.limit)).await?,
+    ))
 }
 
 async fn workload_process_status(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
+    Path(rid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    require_auth(&state, &headers)?;
-    let exec = Arc::clone(&state.executor);
-    let status = run_blocking_executor(move || exec.process_status(&remote_id)).await?;
-    Ok(Json(status))
+    Ok(Json(
+        spawn_exec(&state, move |e| e.process_status(&rid)).await?,
+    ))
 }
 
 async fn exec_in_workload(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
+    Path(rid): Path<String>,
     body: Result<Json<ExecRequest>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    require_auth(&state, &headers)?;
     let req = extract_json(body)?;
-    req.validate().map_err(ApiError::unprocessable)?;
-    let result = state
-        .executor
-        .exec_in_workload(&remote_id, req.command, req.timeout_s)
-        .await
-        .map_err(ApiError::from_executor)?;
-    Ok(Json(result))
+    check_valid(req.validate())?;
+    Ok(Json(
+        state
+            .executor
+            .exec_in_workload(&rid, req.command, req.timeout_s)
+            .await
+            .map_err(ApiError::from_executor)?,
+    ))
 }
 
 #[cfg(test)]

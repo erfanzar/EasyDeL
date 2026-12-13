@@ -3,14 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Axum 0.8 HTTP API for `eyvan-tracker`.
-//!
-//! Implements all 16 routes under `/api/v1/tracking/*` with exact parity to
-//! `eyvan/track/tracker/app.py` and `phase3_api.py`:
-//! - Constant-time bearer authentication (all routes except `/health`)
-//! - `X-Eyvan-Run-Visibility`, `X-Eyvan-Run-Owner`, `X-Eyvan-Workload-Id` headers
-//! - Gzip compression middleware (>= 1024 bytes)
-//! - Exact JSON status codes, error payloads, and blob security headers
+//! Axum 0.8 HTTP API for `eyvan-tracker` (all 16 routes under `/api/v1/tracking/*`).
 
 use std::sync::Arc;
 
@@ -22,66 +15,44 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use eyvan_common::auth::BearerAuthenticator;
+use eyvan_common::http::JsonError;
+use percent_encoding::{utf8_percent_encode, AsciiSet};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tower_http::compression::predicate::SizeAbove;
 use tower_http::compression::CompressionLayer;
 
 use crate::format::{validate_run_id, validate_sha256};
-use crate::index::{annotate_availability, fetch_verified_blob, IndexError, TrackingIndex};
+use crate::index::{
+    annotate_availability, fetch_verified_blob, IndexError, Page, RunScope, TrackingIndex,
+};
 use crate::store::TrackingStore;
 
 const BASE: &str = "/api/v1/tracking";
-
-// Matches Python `urllib.parse.quote(value, safe="@._-")` (unreserved A-Z a-z 0-9 - . _ ~ plus @).
-const HEADER_QUOTE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'!')
-    .add(b'"')
-    .add(b'#')
-    .add(b'$')
-    .add(b'%')
-    .add(b'&')
-    .add(b'\'')
-    .add(b'(')
-    .add(b')')
-    .add(b'*')
-    .add(b'+')
-    .add(b',')
-    .add(b'/')
-    .add(b':')
-    .add(b';')
-    .add(b'<')
-    .add(b'=')
-    .add(b'>')
-    .add(b'?')
-    .add(b'[')
-    .add(b'\\')
-    .add(b']')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}');
+const BAD_PARAMS: &str = "Invalid tracking request parameters";
+const HEADER_QUOTE_SET: &AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'@')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'-')
+    .remove(b'~');
 
 #[derive(Clone)]
 pub struct AppState {
     pub store: TrackingStore,
     pub index: Arc<TrackingIndex>,
-    pub token_sha256: Option<[u8; 32]>,
+    authenticator: Option<BearerAuthenticator>,
 }
 
 impl AppState {
     pub fn new(store: TrackingStore, index: Arc<TrackingIndex>, token: Option<String>) -> Self {
-        let token_sha256 = token
+        let authenticator = token
             .filter(|t| !t.is_empty())
-            .map(|t| Sha256::digest(t.as_bytes()).into());
+            .and_then(|t| BearerAuthenticator::new(&t).ok());
         Self {
             store,
             index,
-            token_sha256,
+            authenticator,
         }
     }
 }
@@ -127,35 +98,22 @@ pub fn build_router(state: AppState) -> Router {
     )
 }
 
-// =========================================================================
-// Auth & Access-Header Middleware
-// =========================================================================
-
 async fn require_bearer_auth(
     State(state): State<AppState>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    if let Some(expected_hash) = state.token_sha256 {
-        let supplied_header = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let (scheme, supplied) = match supplied_header.split_once(' ') {
-            Some((s, rest)) => (s, rest),
-            None => ("", ""),
-        };
-        let supplied_hash: [u8; 32] = Sha256::digest(supplied.as_bytes()).into();
-        let valid_token = bool::from(supplied_hash.ct_eq(&expected_hash));
-        if !scheme.eq_ignore_ascii_case("bearer") || !valid_token {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-                Json(json!({"detail": "Bearer token required"})),
-            )
-                .into_response();
-        }
+    if state
+        .authenticator
+        .as_ref()
+        .is_some_and(|a| !a.verify_bearer_header_ci(request.headers()))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+            Json(json!({"detail": "Bearer token required"})),
+        )
+            .into_response();
     }
     next.run(request).await
 }
@@ -171,23 +129,28 @@ async fn attach_run_access_headers(
     if response.status() != StatusCode::OK {
         return response;
     }
-    let Some(run_id_raw) = extract_run_id_from_path(&path) else {
+    let Some(run_raw) = path
+        .strip_prefix("/api/v1/tracking/runs/")
+        .or_else(|| path.strip_prefix("/runs/"))
+        .and_then(|rest| rest.split('/').next())
+        .filter(|s| !s.is_empty())
+    else {
         return response;
     };
-    let run_id = percent_encoding::percent_decode_str(run_id_raw)
+    let qp = QueryParams::parse(&query);
+    let (Some(org), Some(proj)) = (
+        qp.get("org_id").filter(|s| !s.is_empty()),
+        qp.get("project_id").filter(|s| !s.is_empty()),
+    ) else {
+        return response;
+    };
+    let run = percent_encoding::percent_decode_str(run_raw)
         .decode_utf8_lossy()
         .into_owned();
-    let qp = QueryParams::parse(&query);
-    let (Some(org_id), Some(project_id)) = (qp.get("org_id"), qp.get("project_id")) else {
-        return response;
-    };
-    if org_id.is_empty() || project_id.is_empty() {
-        return response;
-    }
-    let index = Arc::clone(&state.index);
-    let org = org_id.to_owned();
-    let proj = project_id.to_owned();
-    let meta = tokio::task::spawn_blocking(move || index.run_access_metadata(&org, &proj, &run_id))
+    let idx = Arc::clone(&state.index);
+    let o = org.to_owned();
+    let p = proj.to_owned();
+    let meta = tokio::task::spawn_blocking(move || idx.run_access_metadata(RunScope(&o, &p, &run)))
         .await
         .ok()
         .and_then(Result::ok)
@@ -198,72 +161,55 @@ async fn attach_run_access_headers(
         } else {
             meta.visibility
         };
-        let owner_enc = meta
-            .owner
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| utf8_percent_encode(s, HEADER_QUOTE_SET).to_string())
-            .unwrap_or_default();
-        let wid_enc = meta
-            .workload_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| utf8_percent_encode(s, HEADER_QUOTE_SET).to_string())
-            .unwrap_or_default();
-        if let Ok(v) = HeaderValue::from_str(&vis) {
-            response
-                .headers_mut()
-                .insert(HeaderName::from_static("x-eyvan-run-visibility"), v);
-        }
-        if let Ok(v) = HeaderValue::from_str(&owner_enc) {
-            response
-                .headers_mut()
-                .insert(HeaderName::from_static("x-eyvan-run-owner"), v);
-        }
-        if let Ok(v) = HeaderValue::from_str(&wid_enc) {
-            response
-                .headers_mut()
-                .insert(HeaderName::from_static("x-eyvan-workload-id"), v);
+        let enc = |opt: Option<&str>| {
+            opt.filter(|s| !s.is_empty())
+                .map(|s| utf8_percent_encode(s, HEADER_QUOTE_SET).to_string())
+                .unwrap_or_default()
+        };
+        for (name, val) in [
+            ("x-eyvan-run-visibility", vis),
+            ("x-eyvan-run-owner", enc(meta.owner.as_deref())),
+            ("x-eyvan-workload-id", enc(meta.workload_id.as_deref())),
+        ] {
+            if let Ok(hv) = HeaderValue::from_str(&val) {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static(name), hv);
+            }
         }
     }
     response
 }
 
-fn extract_run_id_from_path(path: &str) -> Option<&str> {
-    let rest = path
-        .strip_prefix("/api/v1/tracking/runs/")
-        .or_else(|| path.strip_prefix("/runs/"))?;
-    let run_id = rest.split('/').next()?;
-    if run_id.is_empty() {
-        None
-    } else {
-        Some(run_id)
-    }
-}
-
-// =========================================================================
-// Query parsing & standardized JSON error helpers
-// =========================================================================
-
-struct QueryParams {
-    pairs: Vec<(String, String)>,
-}
+struct QueryParams(Vec<(String, String)>);
 
 impl QueryParams {
-    fn from_uri(uri: &Uri) -> Self {
-        Self::parse(uri.query().unwrap_or(""))
-    }
-
     fn parse(raw: &str) -> Self {
-        let pairs = form_urlencoded::parse(raw.as_bytes())
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        Self { pairs }
+        Self(
+            form_urlencoded::parse(raw.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect(),
+        )
     }
 
-    /// Last value for scalar query param (matching FastAPI/Starlette `request.query_params.get`).
+    fn scoped(uri: &Uri, run_id: Option<&str>) -> Result<(Self, String, String), Response> {
+        let qp = Self::parse(uri.query().unwrap_or(""));
+        let org = qp.req_str("org_id")?;
+        let proj = qp.req_str("project_id")?;
+        if validate_run_id(&org).is_err()
+            || validate_run_id(&proj).is_err()
+            || run_id.is_some_and(|r| validate_run_id(r).is_err())
+        {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "Invalid organization, project or run id",
+            ));
+        }
+        Ok((qp, org, proj))
+    }
+
     fn get(&self, key: &str) -> Option<&str> {
-        self.pairs
+        self.0
             .iter()
             .rev()
             .find(|(k, _)| k == key)
@@ -271,7 +217,7 @@ impl QueryParams {
     }
 
     fn get_all(&self, key: &str) -> Vec<String> {
-        self.pairs
+        self.0
             .iter()
             .filter(|(k, _)| k == key)
             .map(|(_, v)| v.clone())
@@ -284,16 +230,31 @@ impl QueryParams {
             .ok_or_else(invalid_params_resp)
     }
 
+    fn opt_str(&self, key: &str) -> Option<String> {
+        self.get(key).map(str::to_owned)
+    }
+
+    fn str_or(&self, key: &str, default: &str) -> String {
+        self.get(key).unwrap_or(default).to_owned()
+    }
+
     fn opt_str_max(&self, key: &str, max_chars: usize) -> Result<Option<String>, Response> {
         match self.get(key) {
             None => Ok(None),
-            Some(s) => {
-                if s.chars().count() > max_chars {
-                    Err(invalid_params_resp())
-                } else {
-                    Ok(Some(s.to_owned()))
-                }
-            }
+            Some(s) if s.chars().count() <= max_chars => Ok(Some(s.to_owned())),
+            Some(_) => Err(invalid_params_resp()),
+        }
+    }
+
+    fn opt_int(&self, key: &str, min: i128, max: i128) -> Result<Option<i128>, Response> {
+        let Some(raw) = self.get(key) else {
+            return Ok(None);
+        };
+        let p: i128 = raw.parse().map_err(|_| invalid_params_resp())?;
+        if p < min || p > max {
+            Err(invalid_params_resp())
+        } else {
+            Ok(Some(p))
         }
     }
 
@@ -304,41 +265,24 @@ impl QueryParams {
         min: usize,
         max: usize,
     ) -> Result<usize, Response> {
-        match self.get(key) {
-            None => Ok(default),
-            Some(raw) => {
-                let parsed: i128 = raw.parse().map_err(|_| invalid_params_resp())?;
-                if parsed < (min as i128) || parsed > (max as i128) {
-                    return Err(invalid_params_resp());
-                }
-                Ok(parsed as usize)
-            }
-        }
+        Ok(self
+            .opt_int(key, min as i128, max as i128)?
+            .map_or(default, |v| v as usize))
     }
 
     fn opt_i64(&self, key: &str, min: i64, max: i64) -> Result<Option<i64>, Response> {
-        match self.get(key) {
-            None => Ok(None),
-            Some(raw) => {
-                let parsed: i128 = raw.parse().map_err(|_| invalid_params_resp())?;
-                if parsed < i128::from(min) || parsed > i128::from(max) {
-                    return Err(invalid_params_resp());
-                }
-                Ok(Some(parsed as i64))
-            }
-        }
+        Ok(self
+            .opt_int(key, i128::from(min), i128::from(max))?
+            .map(|v| v as i64))
     }
 
     fn opt_offset(&self, key: &str) -> Result<u64, Response> {
         match self.get(key) {
             None => Ok(0),
-            Some(raw) => {
-                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(invalid_params_resp());
-                }
-                // Accept arbitrarily large non-negative integers (like 10**100) and clamp to u64::MAX.
-                Ok(raw.parse::<u64>().unwrap_or(u64::MAX))
+            Some(raw) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
+                Ok(raw.parse().unwrap_or(u64::MAX))
             }
+            Some(_) => Err(invalid_params_resp()),
         }
     }
 
@@ -352,71 +296,81 @@ impl QueryParams {
             },
         }
     }
+
+    fn page(&self, def_lim: usize, max_lim: usize, with_replayed: bool) -> Result<Page, Response> {
+        Ok(Page {
+            limit: self.opt_usize("limit", def_lim, 1, max_lim)?,
+            offset: self.opt_offset("offset")?,
+            include_replayed: if with_replayed {
+                self.opt_bool("include_replayed", false)?
+            } else {
+                false
+            },
+        })
+    }
 }
 
 fn json_error(status: StatusCode, detail: &str) -> Response {
-    (status, Json(json!({ "detail": detail }))).into_response()
+    JsonError::new(status, detail, None).into_response()
 }
 
 fn invalid_params_resp() -> Response {
+    json_error(StatusCode::BAD_REQUEST, BAD_PARAMS)
+}
+
+fn query_failed_resp() -> Response {
     json_error(
-        StatusCode::BAD_REQUEST,
-        "Invalid tracking request parameters",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Tracking index query failed",
     )
 }
 
-fn invalid_scope_resp() -> Response {
-    json_error(
-        StatusCode::BAD_REQUEST,
-        "Invalid organization, project or run id",
-    )
-}
-
-fn not_found_resp() -> Response {
-    json_error(StatusCode::NOT_FOUND, "Tracking run not found")
-}
-
-fn validate_scope(qp: &QueryParams, run_id: Option<&str>) -> Result<(String, String), Response> {
-    let org_id = qp.req_str("org_id")?;
-    let project_id = qp.req_str("project_id")?;
-    if validate_run_id(&org_id).is_err() || validate_run_id(&project_id).is_err() {
-        return Err(invalid_scope_resp());
-    }
-    if let Some(rid) = run_id {
-        if validate_run_id(rid).is_err() {
-            return Err(invalid_scope_resp());
-        }
-    }
-    Ok((org_id, project_id))
-}
-
-fn map_phase2_result(res: Result<Option<Value>, IndexError>) -> Response {
+fn map_opt_result(res: Result<Option<Value>, IndexError>, bad_msg: &str) -> Response {
     match res {
         Ok(Some(v)) => Json(v).into_response(),
-        Ok(None) => not_found_resp(),
-        Err(IndexError::Validation(_)) => invalid_params_resp(),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "Tracking run not found"),
+        Err(IndexError::Validation(_)) => json_error(StatusCode::BAD_REQUEST, bad_msg),
+        Err(_) => query_failed_resp(),
     }
 }
 
-// =========================================================================
-// Route Handlers (16 endpoints)
-// =========================================================================
+async fn run_scoped<F>(
+    st: &AppState,
+    org: String,
+    proj: String,
+    run: String,
+    annotate: bool,
+    bad_msg: &str,
+    f: F,
+) -> Result<Response, Response>
+where
+    F: FnOnce(&TrackingIndex, RunScope<'_>) -> Result<Option<Value>, IndexError> + Send + 'static,
+{
+    let idx = Arc::clone(&st.index);
+    let o = org.clone();
+    let p = proj.clone();
+    let r = run.clone();
+    Ok(
+        match tokio::task::spawn_blocking(move || f(&idx, RunScope(&o, &p, &r))).await {
+            Ok(Ok(Some(mut val))) => {
+                if annotate {
+                    annotate_availability(&mut val, &st.store, RunScope(&org, &proj, &run)).await;
+                }
+                Json(val).into_response()
+            }
+            Ok(other) => map_opt_result(other, bad_msg),
+            Err(_) => query_failed_resp(),
+        },
+    )
+}
 
-async fn health(State(state): State<AppState>) -> Response {
-    let index = Arc::clone(&state.index);
-    let store_root = state.store.root().to_owned();
-    let res = tokio::task::spawn_blocking(move || index.scan_state()).await;
-    match res {
-        Ok(Ok((indexed_segments, last_scan_at))) => Json(json!({
-            "status": "ok",
-            "service": "eyvan-tracker",
-            "store": store_root,
-            "indexed_segments": indexed_segments,
-            "last_scan_at": last_scan_at,
+async fn health(State(st): State<AppState>) -> Response {
+    let idx = Arc::clone(&st.index);
+    let root = st.store.root().to_owned();
+    match tokio::task::spawn_blocking(move || idx.scan_state()).await {
+        Ok(Ok((segs, last))) => Json(json!({
+            "status": "ok", "service": "eyvan-tracker", "store": root,
+            "indexed_segments": segs, "last_scan_at": last,
         }))
         .into_response(),
         _ => json_error(
@@ -426,604 +380,280 @@ async fn health(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn list_runs(State(state): State<AppState>, uri: Uri) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, None) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let status = qp.get("status").map(str::to_owned);
-    let limit = match qp.opt_usize("limit", 200, 1, usize::MAX) {
-        Ok(l) => l,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let res = tokio::task::spawn_blocking(move || {
-        index.list_runs(&org_id, &project_id, status.as_deref(), limit)
-    })
-    .await;
-    match res {
-        Ok(Ok(runs)) => Json(json!({ "runs": runs })).into_response(),
-        Ok(Err(IndexError::Validation(_))) => invalid_params_resp(),
-        _ => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+async fn list_runs(State(st): State<AppState>, uri: Uri) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, None)?;
+    let status = qp.opt_str("status");
+    let limit = qp.opt_usize("limit", 200, 1, usize::MAX)?;
+    let idx = Arc::clone(&st.index);
+    Ok(
+        match tokio::task::spawn_blocking(move || {
+            idx.list_runs(&org, &proj, status.as_deref(), limit)
+        })
+        .await
+        {
+            Ok(Ok(runs)) => Json(json!({ "runs": runs })).into_response(),
+            Ok(Err(IndexError::Validation(_))) => invalid_params_resp(),
+            _ => query_failed_resp(),
+        },
+    )
 }
 
 async fn run_detail(
-    State(state): State<AppState>,
-    Path(run_id): Path<String>,
+    State(st): State<AppState>,
+    Path(run): Path<String>,
     uri: Uri,
-) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let res =
-        tokio::task::spawn_blocking(move || index.run_detail(&org_id, &project_id, &run_id)).await;
-    match res {
-        Ok(r) => map_phase2_result(r),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+) -> Result<Response, Response> {
+    let (_, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, |i, s| {
+        i.run_detail(s)
+    })
+    .await
 }
 
-async fn series(State(state): State<AppState>, Path(run_id): Path<String>, uri: Uri) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
+async fn series(
+    State(st): State<AppState>,
+    Path(run): Path<String>,
+    uri: Uri,
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
     let keys = qp.get_all("key");
     if keys.is_empty() || keys.len() > 32 {
-        return invalid_params_resp();
+        return Err(invalid_params_resp());
     }
-    let x = qp.get("x").unwrap_or("step").to_owned();
-    let points = match qp.opt_usize("points", 1000, 1, 5000) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let rank = match qp.opt_i64("rank", 0, 9999) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let include_replayed = match qp.opt_bool("include_replayed", false) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let res = tokio::task::spawn_blocking(move || {
-        index.series(
-            &org_id,
-            &project_id,
-            &run_id,
-            &keys,
-            &x,
-            points,
-            rank,
-            include_replayed,
-        )
+    let x = qp.str_or("x", "step");
+    let pts = qp.opt_usize("points", 1000, 1, 5000)?;
+    let rk = qp.opt_i64("rank", 0, 9999)?;
+    let inc = qp.opt_bool("include_replayed", false)?;
+    let msg = "Invalid metric keys, axis or series parameters";
+    run_scoped(&st, org, proj, run, false, msg, move |i, s| {
+        i.series(s, &keys, &x, pts, rk, inc)
     })
-    .await;
-    match res {
-        Ok(Ok(Some(v))) => Json(v).into_response(),
-        Ok(Ok(None)) => not_found_resp(),
-        Ok(Err(IndexError::Validation(_))) => json_error(
-            StatusCode::BAD_REQUEST,
-            "Invalid metric keys, axis or series parameters",
-        ),
-        _ => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
 async fn histograms(
-    State(state): State<AppState>,
-    Path(run_id): Path<String>,
+    State(st): State<AppState>,
+    Path(run): Path<String>,
     uri: Uri,
-) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let key = match qp.req_str("key") {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
-    let x = qp.get("x").unwrap_or("step").to_owned();
-    let points = match qp.opt_usize("points", 200, 1, 1000) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let bins = match qp.opt_usize("bins", 64, 1, 256) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let rank = match qp.opt_i64("rank", 0, 9999) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let res = tokio::task::spawn_blocking(move || {
-        index.histograms(&org_id, &project_id, &run_id, &key, &x, points, bins, rank)
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    let key = qp.req_str("key")?;
+    let x = qp.str_or("x", "step");
+    let pts = qp.opt_usize("points", 200, 1, 1000)?;
+    let bins = qp.opt_usize("bins", 64, 1, 256)?;
+    let rk = qp.opt_i64("rank", 0, 9999)?;
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
+        i.histograms(s, &key, &x, pts, bins, rk)
     })
-    .await;
-    match res {
-        Ok(r) => map_phase2_result(r),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
-async fn episodes(State(state): State<AppState>, Path(run_id): Path<String>, uri: Uri) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let kind = qp.get("kind").map(str::to_owned);
-    let actor = match qp.opt_str_max("actor", 64) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let env = match qp.opt_str_max("env", 128) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let limit = match qp.opt_usize("limit", 100, 1, 1000) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let offset = match qp.opt_offset("offset") {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let include_replayed = match qp.opt_bool("include_replayed", false) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let res = tokio::task::spawn_blocking(move || {
-        index.episodes(
-            &org_id,
-            &project_id,
-            &run_id,
-            kind.as_deref(),
-            actor.as_deref(),
-            env.as_deref(),
-            limit,
-            offset,
-            include_replayed,
-        )
+async fn episodes(
+    State(st): State<AppState>,
+    Path(run): Path<String>,
+    uri: Uri,
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    let kind = qp.opt_str("kind");
+    let actor = qp.opt_str_max("actor", 64)?;
+    let env = qp.opt_str_max("env", 128)?;
+    let page = qp.page(100, 1000, true)?;
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
+        i.episodes(s, kind.as_deref(), actor.as_deref(), env.as_deref(), page)
     })
-    .await;
-    match res {
-        Ok(r) => map_phase2_result(r),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
 async fn episode_curve(
-    State(state): State<AppState>,
-    Path(run_id): Path<String>,
+    State(st): State<AppState>,
+    Path(run): Path<String>,
     uri: Uri,
-) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let metric = qp.get("metric").unwrap_or("return").to_owned();
-    let kind = qp.get("kind").unwrap_or("train").to_owned();
-    let x = qp.get("x").unwrap_or("step").to_owned();
-    let points = match qp.opt_usize("points", 200, 1, 2000) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let env = match qp.opt_str_max("env", 128) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let actor = match qp.opt_str_max("actor", 64) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let res = tokio::task::spawn_blocking(move || {
-        index.episode_curve(
-            &org_id,
-            &project_id,
-            &run_id,
-            &metric,
-            &kind,
-            &x,
-            points,
-            env.as_deref(),
-            actor.as_deref(),
-        )
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    let metric = qp.str_or("metric", "return");
+    let kind = qp.str_or("kind", "train");
+    let x = qp.str_or("x", "step");
+    let pts = qp.opt_usize("points", 200, 1, 2000)?;
+    let env = qp.opt_str_max("env", 128)?;
+    let actor = qp.opt_str_max("actor", 64)?;
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
+        i.episode_curve(s, &metric, &kind, &x, pts, env.as_deref(), actor.as_deref())
     })
-    .await;
-    match res {
-        Ok(r) => map_phase2_result(r),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
 async fn episode_breakdown(
-    State(state): State<AppState>,
-    Path(run_id): Path<String>,
+    State(st): State<AppState>,
+    Path(run): Path<String>,
     uri: Uri,
-) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let kind = qp.get("kind").unwrap_or("train").to_owned();
-    let last = match qp.opt_usize("last", 200, 1, 5000) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let res = tokio::task::spawn_blocking(move || {
-        index.episode_breakdown(&org_id, &project_id, &run_id, &kind, last)
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    let kind = qp.str_or("kind", "train");
+    let last = qp.opt_usize("last", 200, 1, 5000)?;
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
+        i.episode_breakdown(s, &kind, last)
     })
-    .await;
-    match res {
-        Ok(r) => map_phase2_result(r),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
-async fn rollouts(State(state): State<AppState>, Path(run_id): Path<String>, uri: Uri) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let kind = qp.get("kind").map(str::to_owned);
-    let actor = match qp.opt_str_max("actor", 64) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let limit = match qp.opt_usize("limit", 50, 1, 500) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let offset = match qp.opt_offset("offset") {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let include_replayed = match qp.opt_bool("include_replayed", false) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let (org_q, proj_q, run_q) = (org_id.clone(), project_id.clone(), run_id.clone());
-    let db_res = tokio::task::spawn_blocking(move || {
-        index.rollouts_db(
-            &org_q,
-            &proj_q,
-            &run_q,
-            kind.as_deref(),
-            actor.as_deref(),
-            limit,
-            offset,
-            include_replayed,
-        )
+async fn rollouts(
+    State(st): State<AppState>,
+    Path(run): Path<String>,
+    uri: Uri,
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    let kind = qp.opt_str("kind");
+    let actor = qp.opt_str_max("actor", 64)?;
+    let page = qp.page(50, 500, true)?;
+    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i, s| {
+        i.rollouts_db(s, kind.as_deref(), actor.as_deref(), page)
     })
-    .await;
-    match db_res {
-        Ok(Ok(Some(mut val))) => {
-            annotate_availability(&mut val, &state.store, &org_id, &project_id, &run_id).await;
-            Json(val).into_response()
-        }
-        Ok(other) => map_phase2_result(other),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
 async fn rollout_detail(
-    State(state): State<AppState>,
-    Path((run_id, rollout_id)): Path<(String, String)>,
+    State(st): State<AppState>,
+    Path((run, rid)): Path<(String, String)>,
     uri: Uri,
-) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let (org_q, proj_q, run_q) = (org_id.clone(), project_id.clone(), run_id.clone());
-    let db_res = tokio::task::spawn_blocking(move || {
-        index.rollout_detail_db(&org_q, &proj_q, &run_q, &rollout_id)
+) -> Result<Response, Response> {
+    let (_, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i, s| {
+        i.rollout_detail_db(s, &rid)
     })
-    .await;
-    match db_res {
-        Ok(Ok(Some(mut val))) => {
-            annotate_availability(&mut val, &state.store, &org_id, &project_id, &run_id).await;
-            Json(val).into_response()
-        }
-        Ok(other) => map_phase2_result(other),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
 async fn completions(
-    State(state): State<AppState>,
-    Path(run_id): Path<String>,
+    State(st): State<AppState>,
+    Path(run): Path<String>,
     uri: Uri,
-) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let step = match qp.opt_i64("step", 0, i64::MAX) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let limit = match qp.opt_usize("limit", 50, 1, 500) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let offset = match qp.opt_offset("offset") {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let sort = qp.get("sort").unwrap_or("recent").to_owned();
-    let include_replayed = match qp.opt_bool("include_replayed", false) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let res = tokio::task::spawn_blocking(move || {
-        index.completions(
-            &org_id,
-            &project_id,
-            &run_id,
-            step,
-            limit,
-            offset,
-            &sort,
-            include_replayed,
-        )
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    let step = qp.opt_i64("step", 0, i64::MAX)?;
+    let sort = qp.str_or("sort", "recent");
+    let page = qp.page(50, 500, true)?;
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
+        i.completions(s, step, &sort, page)
     })
-    .await;
-    match res {
-        Ok(r) => map_phase2_result(r),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
 async fn completion_stats(
-    State(state): State<AppState>,
-    Path(run_id): Path<String>,
+    State(st): State<AppState>,
+    Path(run): Path<String>,
     uri: Uri,
-) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let points = match qp.opt_usize("points", 200, 1, 2000) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let res = tokio::task::spawn_blocking(move || {
-        index.completion_stats(&org_id, &project_id, &run_id, points)
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    let pts = qp.opt_usize("points", 200, 1, 2000)?;
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
+        i.completion_stats(s, pts)
     })
-    .await;
-    match res {
-        Ok(r) => map_phase2_result(r),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
 async fn completion_detail(
-    State(state): State<AppState>,
-    Path((run_id, completion_id)): Path<(String, String)>,
+    State(st): State<AppState>,
+    Path((run, cid)): Path<(String, String)>,
     uri: Uri,
-) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let res = tokio::task::spawn_blocking(move || {
-        index.completion_detail(&org_id, &project_id, &run_id, &completion_id)
+) -> Result<Response, Response> {
+    let (_, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
+        i.completion_detail(s, &cid)
     })
-    .await;
-    match res {
-        Ok(r) => map_phase2_result(r),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
-async fn tables(State(state): State<AppState>, Path(run_id): Path<String>, uri: Uri) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let key = qp.get("key").map(str::to_owned);
-    let step = match qp.opt_i64("step", 0, i64::MAX) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let (org_q, proj_q, run_q) = (org_id.clone(), project_id.clone(), run_id.clone());
-    let db_res = tokio::task::spawn_blocking(move || {
-        index.tables_db(&org_q, &proj_q, &run_q, key.as_deref(), step)
+async fn tables(
+    State(st): State<AppState>,
+    Path(run): Path<String>,
+    uri: Uri,
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    let key = qp.opt_str("key");
+    let step = qp.opt_i64("step", 0, i64::MAX)?;
+    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i, s| {
+        i.tables_db(s, key.as_deref(), step)
     })
-    .await;
-    match db_res {
-        Ok(Ok(Some(mut val))) => {
-            annotate_availability(&mut val, &state.store, &org_id, &project_id, &run_id).await;
-            Json(val).into_response()
-        }
-        Ok(other) => map_phase2_result(other),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
-async fn media(State(state): State<AppState>, Path(run_id): Path<String>, uri: Uri) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    let key = qp.get("key").map(str::to_owned);
-    let limit = match qp.opt_usize("limit", 100, 1, 1000) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let offset = match qp.opt_offset("offset") {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let index = Arc::clone(&state.index);
-    let (org_q, proj_q, run_q) = (org_id.clone(), project_id.clone(), run_id.clone());
-    let db_res = tokio::task::spawn_blocking(move || {
-        index.media_db(&org_q, &proj_q, &run_q, key.as_deref(), limit, offset)
+async fn media(
+    State(st): State<AppState>,
+    Path(run): Path<String>,
+    uri: Uri,
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    let key = qp.opt_str("key");
+    let page = qp.page(100, 1000, false)?;
+    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i, s| {
+        i.media_db(s, key.as_deref(), page)
     })
-    .await;
-    match db_res {
-        Ok(Ok(Some(mut val))) => {
-            annotate_availability(&mut val, &state.store, &org_id, &project_id, &run_id).await;
-            Json(val).into_response()
-        }
-        Ok(other) => map_phase2_result(other),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
+    .await
 }
 
 async fn blob(
-    State(state): State<AppState>,
-    Path((run_id, sha256)): Path<(String, String)>,
+    State(st): State<AppState>,
+    Path((run, sha256)): Path<(String, String)>,
     uri: Uri,
-) -> Response {
-    let qp = QueryParams::from_uri(&uri);
-    let (org_id, project_id) = match validate_scope(&qp, Some(&run_id)) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
+) -> Result<Response, Response> {
+    let (_, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
     if validate_sha256(&sha256).is_err() {
-        return invalid_params_resp();
+        return Err(invalid_params_resp());
     }
-    let index = Arc::clone(&state.index);
-    let (org_q, proj_q, run_q, sha_q) = (
-        org_id.clone(),
-        project_id.clone(),
-        run_id.clone(),
-        sha256.clone(),
-    );
-    let ref_res =
-        tokio::task::spawn_blocking(move || index.blob_reference(&org_q, &proj_q, &run_q, &sha_q))
-            .await;
-    let reference = match ref_res {
-        Ok(Ok(r)) => r,
-        Ok(Err(IndexError::Validation(_))) => return invalid_params_resp(),
-        _ => {
-            return json_error(
+    let idx = Arc::clone(&st.index);
+    let o = org.clone();
+    let p = proj.clone();
+    let r = run.clone();
+    let s = sha256.clone();
+    let reference =
+        match tokio::task::spawn_blocking(move || idx.blob_reference(RunScope(&o, &p, &r), &s))
+            .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(IndexError::Validation(_))) => return Err(invalid_params_resp()),
+            _ => return Err(query_failed_resp()),
+        };
+    Ok(
+        match fetch_verified_blob(reference, RunScope(&org, &proj, &run), &sha256, &st.store).await
+        {
+            Ok(Some((data, content_type))) => {
+                let ct = HeaderValue::from_str(&content_type)
+                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, ct),
+                        (
+                            header::X_CONTENT_TYPE_OPTIONS,
+                            HeaderValue::from_static("nosniff"),
+                        ),
+                        (
+                            header::CONTENT_SECURITY_POLICY,
+                            HeaderValue::from_static("default-src 'none'; sandbox"),
+                        ),
+                        (
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("private, max-age=31536000, immutable"),
+                        ),
+                        (
+                            header::CONTENT_DISPOSITION,
+                            HeaderValue::from_static("inline"),
+                        ),
+                    ],
+                    data,
+                )
+                    .into_response()
+            }
+            Ok(None) => json_error(StatusCode::NOT_FOUND, "blob not available"),
+            Err(IndexError::Validation(_)) => invalid_params_resp(),
+            Err(IndexError::BlobIntegrity(_)) => json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Tracking index query failed",
-            )
-        }
-    };
-    match fetch_verified_blob(
-        reference,
-        &org_id,
-        &project_id,
-        &run_id,
-        &sha256,
-        &state.store,
+                "blob integrity check failed",
+            ),
+            Err(IndexError::Store(_)) => {
+                json_error(StatusCode::BAD_GATEWAY, "Tracking blob store unavailable")
+            }
+            Err(IndexError::Db(_)) => query_failed_resp(),
+        },
     )
-    .await
-    {
-        Ok(Some((data, content_type))) => {
-            let ct_header = HeaderValue::from_str(&content_type)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, ct_header),
-                    (
-                        header::X_CONTENT_TYPE_OPTIONS,
-                        HeaderValue::from_static("nosniff"),
-                    ),
-                    (
-                        header::CONTENT_SECURITY_POLICY,
-                        HeaderValue::from_static("default-src 'none'; sandbox"),
-                    ),
-                    (
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("private, max-age=31536000, immutable"),
-                    ),
-                    (
-                        header::CONTENT_DISPOSITION,
-                        HeaderValue::from_static("inline"),
-                    ),
-                ],
-                data,
-            )
-                .into_response()
-        }
-        Ok(None) => json_error(StatusCode::NOT_FOUND, "blob not available"),
-        Err(IndexError::Validation(_)) => invalid_params_resp(),
-        Err(IndexError::BlobIntegrity(_)) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "blob integrity check failed",
-        ),
-        Err(IndexError::Store(_)) => {
-            json_error(StatusCode::BAD_GATEWAY, "Tracking blob store unavailable")
-        }
-        Err(IndexError::Db(_)) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Tracking index query failed",
-        ),
-    }
 }

@@ -3,11 +3,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Redaction of Eyvan secret capability tokens and explicit secret values.
-//!
-//! Mirrors `eyvan.secrets.redact_secret_material`: matches
-//! `(?<![A-Za-z0-9_-])eyvs1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])`
-//! and replaces every occurrence with `<redacted secret>`.
+//! Redaction of Eyvan secret capability tokens, explicit secret values, and URL userinfo.
+
+use url::Url;
 
 pub const SECRET_REDACTION: &str = "<redacted secret>";
 
@@ -49,7 +47,6 @@ pub fn redact_secret_material_with(value: &str, secrets: &[&str]) -> String {
                 }
             }
         }
-        // Advance one UTF-8 scalar cleanly.
         let ch = value[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -67,27 +64,37 @@ pub fn redact_secret_material_with(value: &str, secrets: &[&str]) -> String {
     out
 }
 
+/// Strip `user:pass@` userinfo from a URL before logging or returning diagnostics.
+pub fn redact_url_userinfo(raw: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return redact_secret_material(raw);
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+    }
+    redact_secret_material(parsed.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn redacts_capability_tokens_with_exact_boundaries() {
-        let input = "token=eyvs1.abc_123.def-456 ok";
-        assert_eq!(redact_secret_material(input), "token=<redacted secret> ok");
-
-        // Preceded by token char -> not matched (mirrors negative lookbehind)
-        let prefixed = "xeyvs1.abc.def";
-        assert_eq!(redact_secret_material(prefixed), prefixed);
-
-        // Missing second segment -> not matched
-        let incomplete = "eyvs1.onlyone";
-        assert_eq!(redact_secret_material(incomplete), incomplete);
-    }
-
-    #[test]
-    fn redacts_explicit_secrets_longest_first() {
-        let out = redact_secret_material_with("val=foobar and foo", &["foo", "foobar"]);
-        assert_eq!(out, "val=<redacted secret> and <redacted secret>");
+    fn redacts_tokens_secrets_and_url_userinfo() {
+        assert_eq!(
+            redact_secret_material("token=eyvs1.abc_123.def-456 ok"),
+            "token=<redacted secret> ok"
+        );
+        assert_eq!(redact_secret_material("xeyvs1.abc.def"), "xeyvs1.abc.def");
+        assert_eq!(redact_secret_material("eyvs1.onlyone"), "eyvs1.onlyone");
+        assert_eq!(
+            redact_secret_material_with("val=foobar and foo", &["foo", "foobar"]),
+            "val=<redacted secret> and <redacted secret>"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://user:pass@example.com/v1/test"),
+            "https://example.com/v1/test"
+        );
     }
 }

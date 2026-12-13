@@ -33,11 +33,13 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, Notify};
 
 use crate::executor::{
-    atomic_write_json, extract_spec_environment, format_cross_region_ban_message, load_json_object,
-    random_token_hex, read_checkpoint_receipt_uri, record_hash_name, rewrite_workload_entrypoint,
-    scrubbed_inherited_env, validate_gang, validate_record_fence,
-    without_distributed_topology_overrides, BoxFuture, ExecutionBackend, ExecutorError, FileLock,
-    CHECKPOINT_RECEIPT_PATH_ENV, CROSS_REGION_TRANSFER_BANNED_EXIT_CODE,
+    atomic_write_json, bad_cfg, build_checkpoint_spec, build_diagnostic_env,
+    format_cross_region_ban_message, init_private_dirs, internal, json_object, load_json_object,
+    parse_submission_spec, random_token_hex, read_checkpoint_receipt_uri, record_bool,
+    record_env_map, record_hash_name, record_nonempty_str, record_status, resolve_checkpoint_uri,
+    rewrite_workload_entrypoint, scrubbed_inherited_env, setsid_pre_exec, supersede_timing,
+    validate_record_fence, BoxFuture, DurableStateStore, ExecutionBackend, ExecutorError,
+    FenceInspection, FileLock, CHECKPOINT_RECEIPT_PATH_ENV, CROSS_REGION_TRANSFER_BANNED_EXIT_CODE,
     CROSS_REGION_TRANSFER_BANNED_REASON, RECLAIM_NOTICE_PATH_ENV,
 };
 use crate::log_records::{LogPage, LogRecord, LogStream};
@@ -50,6 +52,7 @@ use crate::stage_executor::create_private_dir_all;
 const LOCAL_LOG_PAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CROSS_REGION_BAN_LOG_TAIL_BYTES: u64 = 64 * 1024;
 const DEFAULT_STOP_GRACE_S: f64 = 30.0;
+const MAX_EXEC_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 enum StopSignal {
@@ -66,9 +69,8 @@ struct LiveProcessHandle {
 
 pub struct LocalProcessExecutor {
     state_dir: PathBuf,
-    jobs_dir: PathBuf,
+    store: DurableStateStore,
     logs_dir: PathBuf,
-    workloads_dir: PathBuf,
     notices_dir: PathBuf,
     callable_shim: Option<PathBuf>,
     python_bin: Option<String>,
@@ -85,22 +87,20 @@ impl LocalProcessExecutor {
         let logs_dir = state_dir.join("logs");
         let workloads_dir = state_dir.join("workloads");
         let notices_dir = state_dir.join("notices");
-        for dir in [
-            &state_dir,
-            &jobs_dir,
-            &logs_dir,
-            &workloads_dir,
-            &notices_dir,
-        ] {
-            create_private_dir_all(dir)
-                .map_err(|e| ExecutorError::Internal(format!("could not create state dir: {e}")))?;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        }
+        init_private_dirs(
+            &[
+                state_dir.as_path(),
+                jobs_dir.as_path(),
+                logs_dir.as_path(),
+                workloads_dir.as_path(),
+                notices_dir.as_path(),
+            ],
+            "state dir",
+        )?;
         Ok(Self {
             state_dir,
-            jobs_dir,
+            store: DurableStateStore::new(jobs_dir, workloads_dir),
             logs_dir,
-            workloads_dir,
             notices_dir,
             callable_shim,
             python_bin,
@@ -108,29 +108,9 @@ impl LocalProcessExecutor {
         })
     }
 
-    fn record_path(&self, remote_id: &str) -> PathBuf {
-        self.jobs_dir
-            .join(format!("{}.json", record_hash_name(remote_id)))
-    }
-
-    fn record_lock_path(&self, remote_id: &str) -> PathBuf {
-        self.jobs_dir
-            .join(format!("{}.lock", record_hash_name(remote_id)))
-    }
-
     fn log_path(&self, remote_id: &str) -> PathBuf {
         self.logs_dir
             .join(format!("{}.log", record_hash_name(remote_id)))
-    }
-
-    fn workload_fence_path(&self, workload_id: &str) -> PathBuf {
-        self.workloads_dir
-            .join(format!("{}.json", record_hash_name(workload_id)))
-    }
-
-    fn workload_fence_lock_path(&self, workload_id: &str) -> PathBuf {
-        self.workloads_dir
-            .join(format!("{}.lock", record_hash_name(workload_id)))
     }
 
     fn notice_paths(&self, remote_id: &str) -> (PathBuf, PathBuf) {
@@ -145,31 +125,12 @@ impl LocalProcessExecutor {
         self.live.lock().map(|m| m.len()).unwrap_or(0)
     }
 
-    fn read_record_locked(
-        &self,
-        remote_id: &str,
-    ) -> Result<Option<Map<String, Value>>, ExecutorError> {
-        let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
-        load_json_object(&self.record_path(remote_id))
-    }
-
-    fn mutate_record_locked<F>(
-        &self,
-        remote_id: &str,
-        mutate: F,
-    ) -> Result<Option<Map<String, Value>>, ExecutorError>
-    where
-        F: FnOnce(&mut Map<String, Value>),
-    {
-        let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
-        let path = self.record_path(remote_id);
-        let Some(mut record) = load_json_object(&path)? else {
-            return Ok(None);
-        };
-        mutate(&mut record);
-        record.insert("updated_at".to_string(), Value::String(utcnow_iso()));
-        atomic_write_json(&path, &record, 0o600)?;
-        Ok(Some(record))
+    fn live_signal_tx(&self, remote_id: &str) -> Option<mpsc::UnboundedSender<StopSignal>> {
+        self.live
+            .lock()
+            .unwrap()
+            .get(remote_id)
+            .map(|h| h.stop_tx.clone())
     }
 
     async fn claim_logical_workload(
@@ -178,102 +139,21 @@ impl LocalProcessExecutor {
         remote_id: &str,
         context: &MutationModel,
     ) -> Result<(), ExecutorError> {
-        let fence_path = self.workload_fence_path(workload_id);
-        let predecessor = {
-            let current = load_json_object(&fence_path)?;
-            if let Some(curr) = current {
-                let gen = curr
-                    .get("generation")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| {
-                        ExecutorError::StaleMutation(format!(
-                            "logical workload {workload_id:?} has an invalid persisted fence"
-                        ))
-                    })?;
-                let token = curr
-                    .get("fencing_token")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ExecutorError::StaleMutation(format!(
-                            "logical workload {workload_id:?} has an invalid persisted fence"
-                        ))
-                    })?;
-                let owner_remote =
-                    curr.get("remote_id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            ExecutorError::StaleMutation(format!(
-                                "logical workload {workload_id:?} has an invalid persisted fence"
-                            ))
-                        })?;
-                if context.generation < gen {
-                    return Err(ExecutorError::StaleMutation(format!(
-                        "generation {} is older than logical workload {workload_id:?} generation {gen}",
-                        context.generation
-                    )));
-                }
-                if context.generation == gen {
-                    if token != context.fencing_token {
-                        return Err(ExecutorError::StaleMutation(format!(
-                            "fencing token does not own logical workload {workload_id:?} generation {gen}"
-                        )));
-                    }
-                    if owner_remote != remote_id {
-                        return Err(ExecutorError::StaleMutation(format!(
-                            "submission {remote_id:?} does not own logical workload {workload_id:?} generation {gen}"
-                        )));
-                    }
-                    return Ok(());
-                }
-                Some((gen, token.to_string(), owner_remote.to_string()))
-            } else {
-                None
-            }
+        let FenceInspection::Claim { predecessor } =
+            self.store
+                .inspect_workload_fence(workload_id, remote_id, context)?
+        else {
+            return Ok(());
         };
-
-        if let Some((pred_gen, pred_token, pred_remote_id)) = &predecessor {
+        if let Some(ref pred) = predecessor {
             self.retire_inner(
-                pred_remote_id,
-                MutationModel {
-                    idempotency_key: format!("supersede:{workload_id}:{}", context.generation),
-                    generation: *pred_gen,
-                    fencing_token: pred_token.clone(),
-                    correlation_id: None,
-                },
+                &pred.remote_id,
+                pred.supersede_context(workload_id, context.generation),
             )
             .await?;
         }
-
-        let mut fence = Map::new();
-        fence.insert(
-            "workload_id".to_string(),
-            Value::String(workload_id.to_string()),
-        );
-        fence.insert(
-            "generation".to_string(),
-            Value::Number(context.generation.into()),
-        );
-        fence.insert(
-            "fencing_token".to_string(),
-            Value::String(context.fencing_token.clone()),
-        );
-        fence.insert(
-            "remote_id".to_string(),
-            Value::String(remote_id.to_string()),
-        );
-        if let Some((pred_gen, pred_token, pred_remote_id)) = predecessor {
-            fence.insert(
-                "predecessor".to_string(),
-                json!({
-                    "generation": pred_gen,
-                    "fencing_token": pred_token,
-                    "remote_id": pred_remote_id,
-                }),
-            );
-        }
-        fence.insert("updated_at".to_string(), Value::String(utcnow_iso()));
-        atomic_write_json(&fence_path, &fence, 0o600)?;
-        Ok(())
+        self.store
+            .write_workload_fence(workload_id, remote_id, context, predecessor)
     }
 
     async fn submit_inner(
@@ -281,85 +161,27 @@ impl LocalProcessExecutor {
         spec: Map<String, Value>,
         context: MutationModel,
     ) -> Result<String, ExecutorError> {
-        let entrypoint = spec
-            .get("entrypoint")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                ExecutorError::InvalidConfig(
-                    "native-local workloads require a non-empty entrypoint".to_string(),
-                )
-            })?
-            .to_string();
-        validate_gang(&spec, "native-local")?;
-        let mut environment = extract_spec_environment(&spec, "native-local", false)?;
-        let runtime_env_dir = std::env::var("EYVAN_RUNTIME_ENV_DIR")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                self.state_dir
-                    .join("runtime-envs")
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        environment
-            .entry("EYVAN_RUNTIME_ENV_DIR".to_string())
-            .or_insert(runtime_env_dir);
-        let workspace_dir = std::env::var("EYVAN_WORKSPACE_DIR")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                self.state_dir
-                    .join("workspaces")
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        environment
-            .entry("EYVAN_WORKSPACE_DIR".to_string())
-            .or_insert(workspace_dir);
-
-        let remote_id = match spec.get("submission_id") {
-            None | Some(Value::Null) => context.idempotency_key.trim().to_string(),
-            Some(Value::String(s)) => s.trim().to_string(),
-            Some(_) => {
-                return Err(ExecutorError::InvalidConfig(
-                    "native-local submission ID must be a string".to_string(),
-                ));
-            }
-        };
-        if remote_id.is_empty() {
-            return Err(ExecutorError::InvalidConfig(
-                "native-local submission ID must be non-empty".to_string(),
-            ));
+        let mut parsed = parse_submission_spec(&spec, &context, "native-local", false)?;
+        for (env_key, subdir) in [
+            ("EYVAN_RUNTIME_ENV_DIR", "runtime-envs"),
+            ("EYVAN_WORKSPACE_DIR", "workspaces"),
+        ] {
+            let default_dir = std::env::var(env_key)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.state_dir.join(subdir).to_string_lossy().into_owned());
+            parsed
+                .environment
+                .entry(env_key.to_string())
+                .or_insert(default_dir);
         }
 
-        let metadata = match spec.get("metadata") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(m)) => m.clone(),
-            Some(_) => {
-                return Err(ExecutorError::InvalidConfig(
-                    "native-local workload metadata must be a JSON object".to_string(),
-                ));
-            }
-        };
-        let workload_id = match metadata.get("eyvan_workload_id") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-            Some(_) => {
-                return Err(ExecutorError::InvalidConfig(
-                    "native-local eyvan_workload_id must be a non-empty string".to_string(),
-                ));
-            }
-        };
-
-        // Pre-check existing record fence BEFORE advancing logical workload fence.
-        if let Some(existing) = self.read_record_locked(&remote_id)? {
+        let remote_id = parsed.remote_id;
+        if let Some(existing) = self.store.read_record_locked(&remote_id)? {
             validate_record_fence(&remote_id, &existing, &context, "local execution")?;
         }
-
-        // Hold logical workload lock across fence claim + record publication.
-        let _workload_lock = if let Some(ref wid) = workload_id {
-            let lock = FileLock::acquire_exclusive(&self.workload_fence_lock_path(wid))?;
+        let _workload_lock = if let Some(ref wid) = parsed.workload_id {
+            let lock = FileLock::acquire_exclusive(&self.store.workload_fence_lock_path(wid))?;
             self.claim_logical_workload(wid, &remote_id, &context)
                 .await?;
             Some(lock)
@@ -367,220 +189,154 @@ impl LocalProcessExecutor {
             None
         };
 
-        let record_path = self.record_path(&remote_id);
+        let record_path = self.store.record_path(&remote_id);
         let log_path = self.log_path(&remote_id);
         let (notice_path, receipt_path) = self.notice_paths(&remote_id);
-        environment
-            .entry(RECLAIM_NOTICE_PATH_ENV.to_string())
+        parsed
+            .environment
+            .entry(RECLAIM_NOTICE_PATH_ENV.into())
             .or_insert_with(|| notice_path.to_string_lossy().into_owned());
-        environment
-            .entry(CHECKPOINT_RECEIPT_PATH_ENV.to_string())
+        parsed
+            .environment
+            .entry(CHECKPOINT_RECEIPT_PATH_ENV.into())
             .or_insert_with(|| receipt_path.to_string_lossy().into_owned());
 
-        let stop_grace_s = spec
-            .get("stop_grace_s")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0);
-
-        let _rec_lock = FileLock::acquire_exclusive(&self.record_lock_path(&remote_id))?;
+        let _rec_lock = FileLock::acquire_exclusive(&self.store.record_lock_path(&remote_id))?;
         if let Some(existing) = load_json_object(&record_path)? {
             validate_record_fence(&remote_id, &existing, &context, "local execution")?;
             return Ok(remote_id);
         }
 
         let now = utcnow_iso();
-        let worker_token = random_token_hex(18);
-        let mut record = Map::new();
-        record.insert("remote_id".to_string(), Value::String(remote_id.clone()));
-        record.insert(
-            "status".to_string(),
-            Value::String(ExecutionWorkloadStatus::Pending.as_str().to_string()),
-        );
-        record.insert(
-            "message".to_string(),
-            Value::String("waiting for native-local worker".to_string()),
-        );
-        record.insert(
-            "generation".to_string(),
-            Value::Number(context.generation.into()),
-        );
-        record.insert(
-            "fencing_token".to_string(),
-            Value::String(context.fencing_token.clone()),
-        );
-        record.insert(
-            "idempotency_key".to_string(),
-            Value::String(context.idempotency_key.clone()),
-        );
-        record.insert("entrypoint".to_string(), Value::String(entrypoint.clone()));
-        record.insert(
-            "environment".to_string(),
-            Value::Object(
-                environment
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                    .collect(),
-            ),
-        );
-        record.insert("metadata".to_string(), Value::Object(metadata));
-        record.insert("worker_token".to_string(), Value::String(worker_token));
-        record.insert("stop_requested".to_string(), Value::Bool(false));
-        record.insert("reclaim_notified".to_string(), Value::Bool(false));
-        record.insert("exit_code".to_string(), Value::Null);
-        record.insert("created_at".to_string(), Value::String(now.clone()));
-        record.insert("updated_at".to_string(), Value::String(now.clone()));
-        record.insert("started_at".to_string(), Value::Null);
-        record.insert("finished_at".to_string(), Value::Null);
-        record.insert(
-            "log_path".to_string(),
-            Value::String(log_path.to_string_lossy().into_owned()),
-        );
-        record.insert(
-            "notice_path".to_string(),
-            Value::String(notice_path.to_string_lossy().into_owned()),
-        );
-        record.insert(
-            "receipt_path".to_string(),
-            Value::String(receipt_path.to_string_lossy().into_owned()),
-        );
-        record.insert("command_pid".to_string(), Value::Null);
-        record.insert("group_quiescent".to_string(), Value::Bool(false));
-        record.insert(
-            "stop_grace_s".to_string(),
-            stop_grace_s
-                .and_then(serde_json::Number::from_f64)
-                .map(Value::Number)
-                .unwrap_or(Value::Null),
-        );
-        record.insert("checkpoint_uri".to_string(), Value::Null);
+        let mut record = json_object(json!({
+            "remote_id": remote_id,
+            "status": ExecutionWorkloadStatus::Pending.as_str(),
+            "message": "waiting for native-local worker",
+            "generation": context.generation,
+            "fencing_token": context.fencing_token,
+            "idempotency_key": context.idempotency_key,
+            "entrypoint": parsed.entrypoint,
+            "environment": parsed.environment,
+            "metadata": parsed.metadata,
+            "worker_token": random_token_hex(18),
+            "stop_requested": false,
+            "reclaim_notified": false,
+            "exit_code": Value::Null,
+            "created_at": now,
+            "updated_at": now,
+            "started_at": Value::Null,
+            "finished_at": Value::Null,
+            "log_path": log_path.to_string_lossy(),
+            "notice_path": notice_path.to_string_lossy(),
+            "receipt_path": receipt_path.to_string_lossy(),
+            "command_pid": Value::Null,
+            "group_quiescent": false,
+            "stop_grace_s": parsed.stop_grace_s,
+            "checkpoint_uri": Value::Null,
+        }));
         atomic_write_json(&record_path, &record, 0o600)?;
 
-        // Prepare private 0600 log file from birth.
-        if let Some(parent) = log_path.parent() {
-            create_private_dir_all(parent)
-                .map_err(|e| ExecutorError::Internal(format!("could not create log dir: {e}")))?;
-        }
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&log_path)
-            .map_err(|e| ExecutorError::Internal(format!("could not open log file: {e}")))?;
-        let _ = log_file.set_permissions(fs::Permissions::from_mode(0o600));
+        let log_file = {
+            if let Some(parent) = log_path.parent() {
+                create_private_dir_all(parent)
+                    .map_err(|e| internal(format!("could not create log dir: {e}")))?;
+            }
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&log_path)
+                .map_err(|e| internal(format!("could not open log file: {e}")))?;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            f
+        };
         let log_stderr = log_file
             .try_clone()
-            .map_err(|e| ExecutorError::Internal(format!("could not clone log fd: {e}")))?;
+            .map_err(|e| internal(format!("could not clone log fd: {e}")))?;
 
-        let effective_entrypoint = rewrite_workload_entrypoint(
-            &entrypoint,
+        let effective = rewrite_workload_entrypoint(
+            &parsed.entrypoint,
             self.callable_shim.as_deref(),
             self.python_bin.as_deref(),
         );
         let mut child_env = scrubbed_inherited_env();
-        child_env.insert("PYTHONUNBUFFERED".to_string(), "1".to_string());
-        for (k, v) in &environment {
-            child_env.insert(k.clone(), v.clone());
-        }
+        child_env.insert("PYTHONUNBUFFERED".into(), "1".into());
+        child_env.extend(parsed.environment);
 
         let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(&effective_entrypoint)
+        cmd.args(["-c", &effective])
             .env_clear()
             .envs(&child_env)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_stderr));
-
-        // Create a fresh session & process group (`pgid == sid == child.pid`)
-        // so signaling `-pgid` cleanly reaches every background child.
+        // Create a fresh session & process group (`pgid == sid == child.pid`).
         unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            cmd.pre_exec(setsid_pre_exec);
         }
 
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
-                record.insert(
-                    "status".to_string(),
-                    Value::String(ExecutionWorkloadStatus::Failed.as_str().to_string()),
-                );
-                record.insert(
-                    "message".to_string(),
-                    Value::String(format!("failed to launch native-local worker: {err}")),
-                );
-                record.insert("finished_at".to_string(), Value::String(utcnow_iso()));
-                record.insert("updated_at".to_string(), Value::String(utcnow_iso()));
-                record.insert("group_quiescent".to_string(), Value::Bool(true));
+                let ts = utcnow_iso();
+                let msg = format!("failed to launch native-local worker: {err}");
+                record.extend([
+                    (
+                        "status".into(),
+                        Value::String(ExecutionWorkloadStatus::Failed.as_str().into()),
+                    ),
+                    ("message".into(), Value::String(msg.clone())),
+                    ("finished_at".into(), Value::String(ts.clone())),
+                    ("updated_at".into(), Value::String(ts)),
+                    ("group_quiescent".into(), Value::Bool(true)),
+                ]);
                 let _ = atomic_write_json(&record_path, &record, 0o600);
-                return Err(ExecutorError::Internal(format!(
-                    "failed to launch native-local worker: {err}"
-                )));
+                return Err(internal(msg));
             }
         };
 
-        let pid = child.id().ok_or_else(|| {
-            ExecutorError::Internal("spawned child exited before PID observation".to_string())
-        })?;
-        record.insert(
-            "status".to_string(),
-            Value::String(ExecutionWorkloadStatus::Running.as_str().to_string()),
-        );
-        record.insert(
-            "message".to_string(),
-            Value::String("native-local command is running".to_string()),
-        );
-        record.insert("command_pid".to_string(), Value::Number(pid.into()));
-        record.insert("started_at".to_string(), Value::String(utcnow_iso()));
-        record.insert("updated_at".to_string(), Value::String(utcnow_iso()));
+        let pid = child
+            .id()
+            .ok_or_else(|| internal("spawned child exited before PID observation"))?;
+        let ts = utcnow_iso();
+        record.extend([
+            (
+                "status".into(),
+                Value::String(ExecutionWorkloadStatus::Running.as_str().into()),
+            ),
+            (
+                "message".into(),
+                Value::String("native-local command is running".into()),
+            ),
+            ("command_pid".into(), Value::Number(pid.into())),
+            ("started_at".into(), Value::String(ts.clone())),
+            ("updated_at".into(), Value::String(ts)),
+        ]);
         atomic_write_json(&record_path, &record, 0o600)?;
 
         let (stop_tx, stop_rx) = mpsc::unbounded_channel();
         let done = Arc::new(Notify::new());
-        {
-            let mut guard = self.live.lock().unwrap();
-            guard.insert(
-                remote_id.clone(),
-                LiveProcessHandle {
-                    pid,
-                    stop_tx,
-                    done: Arc::clone(&done),
-                },
-            );
-        }
-
-        // Spawn async supervisor that owns the child, forwards signals, quiesces
-        // the entire process group, reaps the child, and removes the live handle.
-        let sup_remote_id = remote_id.clone();
-        let sup_record_path = record_path.clone();
-        let sup_lock_path = self.record_lock_path(&remote_id);
-        let sup_log_path = log_path.clone();
-        let sup_receipt_path = receipt_path.clone();
-        let sup_live = Arc::clone(&self.live);
-        let sup_done = Arc::clone(&done);
-        let default_grace = stop_grace_s.unwrap_or(DEFAULT_STOP_GRACE_S);
-
-        tokio::spawn(async move {
-            supervise_local_child(
-                sup_remote_id,
+        self.live.lock().unwrap().insert(
+            remote_id.clone(),
+            LiveProcessHandle {
                 pid,
-                child,
-                stop_rx,
-                sup_record_path,
-                sup_lock_path,
-                sup_log_path,
-                sup_receipt_path,
-                default_grace,
-                sup_live,
-                sup_done,
-            )
-            .await;
-        });
+                stop_tx,
+                done: Arc::clone(&done),
+            },
+        );
 
+        let sup = SuperviseContext {
+            remote_id: remote_id.clone(),
+            pid,
+            record_path,
+            lock_path: self.store.record_lock_path(&remote_id),
+            log_path,
+            receipt_path,
+            default_grace_s: parsed.stop_grace_s.unwrap_or(DEFAULT_STOP_GRACE_S),
+            live: Arc::clone(&self.live),
+            done,
+        };
+        tokio::spawn(supervise_local_child(sup, child, stop_rx));
         Ok(remote_id)
     }
 
@@ -589,28 +345,21 @@ impl LocalProcessExecutor {
         remote_id: &str,
         context: MutationModel,
     ) -> Result<(), ExecutorError> {
-        let Some(record) = self.read_record_locked(remote_id)? else {
+        let Some(record) = self.store.read_record_locked(remote_id)? else {
             return Ok(());
         };
         validate_record_fence(remote_id, &record, &context, "local execution")?;
-        let status = parse_persisted_status(&record)?;
-        if status.is_terminal() {
+        if parse_persisted_status(&record)?.is_terminal() {
             return Ok(());
         }
-        self.mutate_record_locked(remote_id, |rec| {
-            rec.insert("stop_requested".to_string(), Value::Bool(true));
+        self.store.mutate_record_locked(remote_id, |rec| {
+            rec.insert("stop_requested".into(), Value::Bool(true));
             rec.insert(
-                "message".to_string(),
-                Value::String("native-local stop requested".to_string()),
+                "message".into(),
+                Value::String("native-local stop requested".into()),
             );
         })?;
-        let tx = self
-            .live
-            .lock()
-            .unwrap()
-            .get(remote_id)
-            .map(|h| h.stop_tx.clone());
-        if let Some(tx) = tx {
+        if let Some(tx) = self.live_signal_tx(remote_id) {
             let _ = tx.send(StopSignal::Stop);
         }
         Ok(())
@@ -621,25 +370,13 @@ impl LocalProcessExecutor {
         remote_id: &str,
         context: MutationModel,
     ) -> Result<(), ExecutorError> {
-        let Some(record) = self.read_record_locked(remote_id)? else {
+        let Some(record) = self.store.read_record_locked(remote_id)? else {
             return Ok(());
         };
         validate_record_fence(remote_id, &record, &context, "local execution")?;
         self.stop_inner(remote_id, context).await?;
 
-        let timeout_s = std::env::var("EYVAN_SUPERSEDE_WAIT_TIMEOUT_S")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(300.0)
-            .max(0.1);
-        let poll_s = std::env::var("EYVAN_SUPERSEDE_POLL_S")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.1)
-            .max(0.01);
-
+        let (timeout_s, poll_s) = supersede_timing();
         let deadline = Instant::now() + Duration::from_secs_f64(timeout_s);
         let done_notify = self
             .live
@@ -649,68 +386,55 @@ impl LocalProcessExecutor {
             .map(|h| Arc::clone(&h.done));
 
         while Instant::now() < deadline {
-            let obs = self.status(remote_id)?;
-            if obs.status.is_terminal() {
+            let st = self.status(remote_id)?.status;
+            if st.is_terminal() {
                 return Ok(());
             }
-            if obs.status == ExecutionWorkloadStatus::Indeterminate {
+            if st == ExecutionWorkloadStatus::Indeterminate {
                 break;
             }
-            if let Some(ref notify) = done_notify {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs_f64(poll_s.min(0.05)),
-                    notify.notified(),
-                )
-                .await;
-            } else {
-                tokio::time::sleep(Duration::from_secs_f64(poll_s.min(0.05))).await;
+            let wait = Duration::from_secs_f64(poll_s.min(0.05));
+            match done_notify {
+                Some(ref n) => {
+                    let _ = tokio::time::timeout(wait, n.notified()).await;
+                }
+                None => tokio::time::sleep(wait).await,
             }
         }
-
-        // Escalate to SIGKILL on timeout
-        let tx = self
-            .live
-            .lock()
-            .unwrap()
-            .get(remote_id)
-            .map(|h| h.stop_tx.clone());
-        if let Some(tx) = tx {
+        if let Some(tx) = self.live_signal_tx(remote_id) {
             let _ = tx.send(StopSignal::ForceKill);
-            if let Some(ref notify) = done_notify {
-                let _ = tokio::time::timeout(Duration::from_secs(3), notify.notified()).await;
+            if let Some(ref n) = done_notify {
+                let _ = tokio::time::timeout(Duration::from_secs(3), n.notified()).await;
             }
         }
-        let final_obs = self.status(remote_id)?;
-        if final_obs.status.is_terminal() {
+        if self.status(remote_id)?.status.is_terminal() {
             return Ok(());
         }
-        let _ = self.mutate_record_locked(remote_id, |rec| {
-            rec.insert("stop_requested".to_string(), Value::Bool(true));
-            rec.insert(
-                "status".to_string(),
-                Value::String(ExecutionWorkloadStatus::Indeterminate.as_str().to_string()),
-            );
-            rec.insert(
-                "message".to_string(),
-                Value::String(
-                    "native-local retirement timed out; workload ownership is ambiguous"
-                        .to_string(),
+        let _ = self.store.mutate_record_locked(remote_id, |rec| {
+            rec.extend([
+                ("stop_requested".into(), Value::Bool(true)),
+                (
+                    "status".into(),
+                    Value::String(ExecutionWorkloadStatus::Indeterminate.as_str().into()),
                 ),
-            );
-            rec.insert("finished_at".to_string(), Value::String(utcnow_iso()));
+                (
+                    "message".into(),
+                    Value::String(
+                        "native-local retirement timed out; workload ownership is ambiguous".into(),
+                    ),
+                ),
+                ("finished_at".into(), Value::String(utcnow_iso())),
+            ]);
         });
-        Err(ExecutorError::Internal(format!(
+        Err(internal(format!(
             "cannot safely retire native-local execution {remote_id:?} before its timeout"
         )))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn supervise_local_child(
+struct SuperviseContext {
     remote_id: String,
     pid: u32,
-    mut child: tokio::process::Child,
-    mut stop_rx: mpsc::UnboundedReceiver<StopSignal>,
     record_path: PathBuf,
     lock_path: PathBuf,
     log_path: PathBuf,
@@ -718,184 +442,165 @@ async fn supervise_local_child(
     default_grace_s: f64,
     live: Arc<Mutex<HashMap<String, LiveProcessHandle>>>,
     done: Arc<Notify>,
-) {
-    let mut stop_requested = false;
-    let mut reclaim_signaled = false;
-    let mut escalated = false;
-    let mut grace_deadline: Option<tokio::time::Instant> = None;
+}
 
+#[derive(Default)]
+struct StopState {
+    stop_requested: bool,
+    reclaim_signaled: bool,
+    escalated: bool,
+    grace_deadline: Option<tokio::time::Instant>,
+}
+
+impl StopState {
+    fn apply(&mut self, pid: u32, sig: StopSignal, default_grace_s: f64) {
+        self.stop_requested = true;
+        match sig {
+            StopSignal::ForceKill => {
+                let _ = killpg_safe(pid, libc::SIGKILL);
+                self.grace_deadline = Some(tokio::time::Instant::now());
+            }
+            StopSignal::Reclaim { grace_s } => {
+                self.reclaim_signaled = true;
+                let _ = killpg_safe(pid, libc::SIGUSR1);
+                self.grace_deadline = Some(
+                    tokio::time::Instant::now() + Duration::from_secs(u64::from(grace_s.max(1))),
+                );
+            }
+            StopSignal::Stop => {
+                let _ = killpg_safe(pid, libc::SIGTERM);
+                if self.reclaim_signaled && !self.escalated {
+                    self.escalated = true;
+                    let bounded = tokio::time::Instant::now() + Duration::from_secs(2);
+                    self.grace_deadline =
+                        Some(self.grace_deadline.map_or(bounded, |d| d.min(bounded)));
+                } else if self.grace_deadline.is_none() {
+                    let grace = default_grace_s.clamp(0.25, 30.0);
+                    self.grace_deadline =
+                        Some(tokio::time::Instant::now() + Duration::from_secs_f64(grace));
+                }
+            }
+        }
+    }
+}
+
+async fn quiesce_bg(pid: u32, grace_ms: u64) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    tokio::task::spawn_blocking(move || quiesce_process_group(pid, Duration::from_millis(grace_ms)))
+        .await
+        .unwrap_or(false)
+}
+
+async fn supervise_local_child(
+    ctx: SuperviseContext,
+    mut child: tokio::process::Child,
+    mut stop_rx: mpsc::UnboundedReceiver<StopSignal>,
+) {
+    let mut state = StopState::default();
     let exit_status = loop {
-        if let Some(deadline) = grace_deadline {
+        if let Some(deadline) = state.grace_deadline {
             tokio::select! {
                 res = child.wait() => break res,
-                Some(sig) = stop_rx.recv() => {
-                    handle_stop_signal(
-                        pid,
-                        sig,
-                        &mut stop_requested,
-                        &mut reclaim_signaled,
-                        &mut escalated,
-                        &mut grace_deadline,
-                        default_grace_s,
-                    );
-                }
+                Some(sig) = stop_rx.recv() => state.apply(ctx.pid, sig, ctx.default_grace_s),
                 () = tokio::time::sleep_until(deadline) => {
-                    let _ = killpg_safe(pid, libc::SIGKILL);
+                    let _ = killpg_safe(ctx.pid, libc::SIGKILL);
                     break child.wait().await;
                 }
             }
         } else {
             tokio::select! {
                 res = child.wait() => break res,
-                Some(sig) = stop_rx.recv() => {
-                    handle_stop_signal(
-                        pid,
-                        sig,
-                        &mut stop_requested,
-                        &mut reclaim_signaled,
-                        &mut escalated,
-                        &mut grace_deadline,
-                        default_grace_s,
-                    );
-                }
+                Some(sig) = stop_rx.recv() => state.apply(ctx.pid, sig, ctx.default_grace_s),
             }
         }
     };
 
-    // Ensure no background descendants survive in the process group.
-    let pgid = pid;
-    let quiescent = tokio::task::spawn_blocking(move || {
-        quiesce_process_group(pgid, Duration::from_millis(250))
-    })
-    .await
-    .unwrap_or(false);
+    let quiescent = quiesce_bg(ctx.pid, 250).await;
+    let exit_code = exit_status
+        .ok()
+        .and_then(|s| s.code().or_else(|| s.signal().map(|sig| -sig)));
+    let acknowledged_uri = read_checkpoint_receipt_uri(&ctx.receipt_path);
 
-    let exit_code: Option<i32> = match exit_status {
-        Ok(status) => status.code().or_else(|| status.signal().map(|sig| -sig)),
-        Err(_) => None,
-    };
-
-    let acknowledged_uri = read_checkpoint_receipt_uri(&receipt_path);
-
-    if let Ok(_lock) = FileLock::acquire_exclusive(&lock_path) {
-        if let Ok(Some(mut record)) = load_json_object(&record_path) {
-            let stopped = stop_requested
-                || reclaim_signaled
-                || record
-                    .get("stop_requested")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-            let final_status = if !quiescent {
-                ExecutionWorkloadStatus::Indeterminate
+    if let Ok(_lock) = FileLock::acquire_exclusive(&ctx.lock_path) {
+        if let Ok(Some(mut record)) = load_json_object(&ctx.record_path) {
+            let stopped = state.stop_requested
+                || state.reclaim_signaled
+                || record_bool(&record, "stop_requested");
+            let (final_status, message) = if !quiescent {
+                (
+                    ExecutionWorkloadStatus::Indeterminate,
+                    "native-local command group did not quiesce".into(),
+                )
             } else if stopped {
-                ExecutionWorkloadStatus::Stopped
+                (
+                    ExecutionWorkloadStatus::Stopped,
+                    "native-local command was stopped".into(),
+                )
             } else if exit_code == Some(0) {
-                ExecutionWorkloadStatus::Succeeded
-            } else {
-                ExecutionWorkloadStatus::Failed
-            };
-            let message = if !quiescent {
-                "native-local command group did not quiesce".to_string()
-            } else if stopped {
-                "native-local command was stopped".to_string()
-            } else if exit_code == Some(0) {
-                "native-local command completed".to_string()
+                (
+                    ExecutionWorkloadStatus::Succeeded,
+                    "native-local command completed".into(),
+                )
             } else if exit_code == Some(CROSS_REGION_TRANSFER_BANNED_EXIT_CODE) {
-                let tail = read_log_tail(&log_path, CROSS_REGION_BAN_LOG_TAIL_BYTES);
-                format_cross_region_ban_message(tail.as_deref())
+                let tail = read_log_tail(&ctx.log_path, CROSS_REGION_BAN_LOG_TAIL_BYTES);
+                (
+                    ExecutionWorkloadStatus::Failed,
+                    format_cross_region_ban_message(tail.as_deref()),
+                )
             } else {
-                format!(
-                    "native-local command exited with code {}",
-                    exit_code.map_or_else(|| "unknown".to_string(), |c| c.to_string())
+                (
+                    ExecutionWorkloadStatus::Failed,
+                    format!(
+                        "native-local command exited with code {}",
+                        exit_code.map_or_else(|| "unknown".into(), |c| c.to_string())
+                    ),
                 )
             };
-            record.insert(
-                "status".to_string(),
-                Value::String(final_status.as_str().to_string()),
-            );
-            record.insert("message".to_string(), Value::String(message));
+            let ts = utcnow_iso();
+            record.extend([
+                ("status".into(), Value::String(final_status.as_str().into())),
+                ("message".into(), Value::String(message)),
+                (
+                    "exit_code".into(),
+                    exit_code.map_or(Value::Null, |c| Value::Number(c.into())),
+                ),
+                ("finished_at".into(), Value::String(ts.clone())),
+                ("updated_at".into(), Value::String(ts)),
+                ("group_quiescent".into(), Value::Bool(quiescent)),
+            ]);
             if let Some(uri) = acknowledged_uri {
-                record.insert("checkpoint_uri".to_string(), Value::String(uri));
+                record.insert("checkpoint_uri".into(), Value::String(uri));
             }
-            record.insert(
-                "exit_code".to_string(),
-                exit_code
-                    .map(|c| Value::Number(c.into()))
-                    .unwrap_or(Value::Null),
-            );
-            record.insert("finished_at".to_string(), Value::String(utcnow_iso()));
-            record.insert("updated_at".to_string(), Value::String(utcnow_iso()));
-            record.insert("group_quiescent".to_string(), Value::Bool(quiescent));
-            let _ = atomic_write_json(&record_path, &record, 0o600);
+            let _ = atomic_write_json(&ctx.record_path, &record, 0o600);
         }
     }
 
-    if let Ok(mut guard) = live.lock() {
-        guard.remove(&remote_id);
+    if let Ok(mut guard) = ctx.live.lock() {
+        guard.remove(&ctx.remote_id);
     }
-    done.notify_waiters();
-}
-
-fn handle_stop_signal(
-    pid: u32,
-    sig: StopSignal,
-    stop_requested: &mut bool,
-    reclaim_signaled: &mut bool,
-    escalated: &mut bool,
-    grace_deadline: &mut Option<tokio::time::Instant>,
-    default_grace_s: f64,
-) {
-    *stop_requested = true;
-    match sig {
-        StopSignal::ForceKill => {
-            let _ = killpg_safe(pid, libc::SIGKILL);
-            *grace_deadline = Some(tokio::time::Instant::now());
-        }
-        StopSignal::Reclaim { grace_s } => {
-            *reclaim_signaled = true;
-            let _ = killpg_safe(pid, libc::SIGUSR1);
-            *grace_deadline =
-                Some(tokio::time::Instant::now() + Duration::from_secs(u64::from(grace_s.max(1))));
-        }
-        StopSignal::Stop => {
-            let _ = killpg_safe(pid, libc::SIGTERM);
-            if *reclaim_signaled && !*escalated {
-                *escalated = true;
-                let bounded = tokio::time::Instant::now() + Duration::from_secs(2);
-                *grace_deadline = Some(grace_deadline.map(|d| d.min(bounded)).unwrap_or(bounded));
-            } else if grace_deadline.is_none() {
-                // Bound interactive stop grace cleanly while still honoring fast TERM exits.
-                let grace = default_grace_s.clamp(0.25, 30.0);
-                *grace_deadline =
-                    Some(tokio::time::Instant::now() + Duration::from_secs_f64(grace));
-            }
-        }
-    }
+    ctx.done.notify_waiters();
 }
 
 fn killpg_safe(pgid: u32, signal: libc::c_int) -> bool {
-    if pgid == 0 {
-        return false;
-    }
-    let Ok(pgid_i32) = libc::pid_t::try_from(pgid) else {
-        return false;
-    };
-    unsafe { libc::killpg(pgid_i32, signal) == 0 }
+    pgid != 0
+        && libc::pid_t::try_from(pgid)
+            .ok()
+            .is_some_and(|p| unsafe { libc::killpg(p, signal) == 0 })
 }
 
 fn process_group_exists_kernel(pgid: u32) -> bool {
-    if pgid == 0 {
-        return false;
-    }
     let Ok(pgid_i32) = libc::pid_t::try_from(pgid) else {
         return false;
     };
-    let rc = unsafe { libc::killpg(pgid_i32, 0) };
-    if rc == 0 {
+    if pgid_i32 == 0 {
+        return false;
+    }
+    if unsafe { libc::killpg(pgid_i32, 0) == 0 } {
         return true;
     }
-    let err = std::io::Error::last_os_error();
-    err.raw_os_error() != Some(libc::ESRCH)
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// Inspect live non-zombie PIDs belonging to `pgid`.
@@ -904,10 +609,8 @@ pub fn process_group_live_pids(pgid: u32) -> Option<Vec<u32>> {
         return Some(Vec::new());
     }
     #[cfg(target_os = "linux")]
-    {
-        if let Some(pids) = linux_proc_group_live_pids(pgid) {
-            return Some(pids);
-        }
+    if let Some(pids) = linux_proc_group_live_pids(pgid) {
+        return Some(pids);
     }
     match std::process::Command::new("ps")
         .args(["-axo", "pid=,pgid=,stat="])
@@ -915,72 +618,49 @@ pub fn process_group_live_pids(pgid: u32) -> Option<Vec<u32>> {
     {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            let mut pids = Vec::new();
-            for line in stdout.lines() {
-                let mut parts = line.split_whitespace();
-                let (Some(p_str), Some(g_str), Some(stat_str)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                if let (Ok(p), Ok(g)) = (p_str.parse::<u32>(), g_str.parse::<u32>()) {
-                    if g == pgid && !stat_str.starts_with('Z') {
-                        pids.push(p);
-                    }
-                }
-            }
+            let mut pids: Vec<u32> = stdout
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let p = parts.next()?.parse::<u32>().ok()?;
+                    let g = parts.next()?.parse::<u32>().ok()?;
+                    let stat = parts.next()?;
+                    (g == pgid && !stat.starts_with('Z')).then_some(p)
+                })
+                .collect();
             pids.sort_unstable();
             Some(pids)
         }
-        _ => {
-            // When `ps` is unavailable (e.g. restricted sandbox without setuid ps),
-            // rely directly on kernel `killpg(pgid, 0)` liveness.
-            if process_group_exists_kernel(pgid) {
-                Some(vec![pgid])
-            } else {
-                Some(Vec::new())
-            }
-        }
+        _ => Some(if process_group_exists_kernel(pgid) {
+            vec![pgid]
+        } else {
+            Vec::new()
+        }),
     }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_proc_group_live_pids(target_pgid: u32) -> Option<Vec<u32>> {
-    let entries = fs::read_dir("/proc").ok()?;
-    let mut pids = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let Ok(pid) = name_str.parse::<u32>() else {
-            continue;
-        };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        let Some((_, suffix)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let mut fields = suffix.split_whitespace();
-        // field 0 = state, field 1 = ppid, field 2 = pgrp
-        let state = fields.next().unwrap_or("");
-        let _ppid = fields.next();
-        let pgrp = fields.next().and_then(|s| s.parse::<u32>().ok());
-        if pgrp == Some(target_pgid) && state != "Z" {
-            pids.push(pid);
-        }
-    }
+    let mut pids: Vec<u32> = fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+            let (_, suffix) = stat.rsplit_once(')')?;
+            let mut fields = suffix.split_whitespace();
+            let state = fields.next()?;
+            let _ppid = fields.next()?;
+            let pgrp = fields.next()?.parse::<u32>().ok()?;
+            (pgrp == target_pgid && state != "Z").then_some(pid)
+        })
+        .collect();
     pids.sort_unstable();
     Some(pids)
 }
 
 fn group_has_live_members(pgid: u32) -> bool {
-    match process_group_live_pids(pgid) {
-        Some(pids) => !pids.is_empty(),
-        // Conservative fail-closed: unknown liveness is not quiescence.
-        None => true,
-    }
+    process_group_live_pids(pgid).is_none_or(|pids| !pids.is_empty())
 }
 
 /// TERM -> KILL an owned process group and verify no executable member remains.
@@ -1007,27 +687,23 @@ pub fn quiesce_process_group(pgid: u32, grace: Duration) -> bool {
 fn parse_persisted_status(
     record: &Map<String, Value>,
 ) -> Result<ExecutionWorkloadStatus, ExecutorError> {
-    let raw = record
-        .get("status")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ExecutorError::Internal("local execution has no persisted status".to_string())
-        })?;
-    ExecutionWorkloadStatus::from_wire_str(raw).ok_or_else(|| {
-        ExecutorError::Internal(format!(
-            "local execution has unsupported persisted status {raw:?}"
-        ))
-    })
+    if let Some(st) = record_status(record) {
+        return Ok(st);
+    }
+    Err(internal(
+        match record.get("status").and_then(Value::as_str) {
+            None => "local execution has no persisted status".into(),
+            Some(raw) => format!("local execution has unsupported persisted status {raw:?}"),
+        },
+    ))
 }
-
-const MAX_EXEC_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 
 fn read_log_tail(log_path: &Path, max_bytes: u64) -> Option<String> {
     let mut file = File::open(log_path).ok()?;
     let size = file.metadata().ok()?.len();
-    let start = size.saturating_sub(max_bytes);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
+    file.seek(SeekFrom::Start(size.saturating_sub(max_bytes)))
+        .ok()?;
+    let mut buf = Vec::with_capacity(size.min(max_bytes) as usize);
     file.take(max_bytes).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -1042,15 +718,9 @@ where
     };
     let mut buf = Vec::new();
     let _ = (&mut pipe).take(max_bytes).read_to_end(&mut buf).await;
-    // Drain any excess bytes in a tiny reusable buffer so a verbose child never
-    // blocks on OS pipe backpressure while daemon memory remains strictly capped.
+    // Drain excess bytes so a verbose child never blocks on pipe backpressure.
     let mut discard = [0u8; 16 * 1024];
-    loop {
-        match pipe.read(&mut discard).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-    }
+    while matches!(pipe.read(&mut discard).await, Ok(n) if n > 0) {}
     buf
 }
 
@@ -1058,9 +728,9 @@ fn parse_local_log_cursor(after: &str) -> Result<u64, String> {
     if after.is_empty() {
         return Ok(0);
     }
-    let Some(digits) = after.strip_prefix('b') else {
-        return Err(format!("invalid local log cursor {after:?}"));
-    };
+    let digits = after
+        .strip_prefix('b')
+        .ok_or_else(|| format!("invalid local log cursor {after:?}"))?;
     let valid_canonical = digits == "0"
         || (!digits.is_empty()
             && (b'1'..=b'9').contains(&digits.as_bytes()[0])
@@ -1088,10 +758,9 @@ fn trim_incomplete_utf8_tail(data: &[u8]) -> &[u8] {
         continuations += 1;
     }
     let lead = data[idx];
-    if lead < 0x80 {
+    let expected = if lead < 0x80 {
         return data;
-    }
-    let expected = if (lead & 0xE0) == 0xC0 {
+    } else if (lead & 0xE0) == 0xC0 {
         2
     } else if (lead & 0xF0) == 0xE0 {
         3
@@ -1108,9 +777,10 @@ fn trim_incomplete_utf8_tail(data: &[u8]) -> &[u8] {
 }
 
 fn strip_line_ending(raw: &[u8], force_split: bool) -> &[u8] {
-    if let Some(stripped) = raw.strip_suffix(b"\r\n") {
-        stripped
-    } else if let Some(stripped) = raw.strip_suffix(b"\n") {
+    if let Some(stripped) = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+    {
         stripped
     } else if force_split {
         raw
@@ -1123,6 +793,159 @@ fn strip_line_ending(raw: &[u8], force_split: bool) -> &[u8] {
     }
 }
 
+/// Read up to `max_additional` bytes from `file` into `buf`, returning `true` if EOF was reached.
+fn read_chunk_into(
+    file: &mut File,
+    buf: &mut Vec<u8>,
+    max_additional: usize,
+) -> std::io::Result<bool> {
+    if max_additional == 0 {
+        return Ok(false);
+    }
+    let start = buf.len();
+    buf.resize(start + max_additional, 0);
+    let mut filled = 0usize;
+    while filled < max_additional {
+        match file.read(&mut buf[start + filled..start + max_additional]) {
+            Ok(0) => {
+                buf.truncate(start + filled);
+                return Ok(true);
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                buf.truncate(start + filled);
+                return Err(err);
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn collect_pipe_task(task: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+fn read_log_page_file(
+    path: &Path,
+    after: &str,
+    mut offset: u64,
+    pid: Option<i64>,
+    is_terminal: bool,
+    limit: usize,
+) -> Result<LogPage, String> {
+    let max_lines = limit.max(1);
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if offset > 0 {
+                Err("local workload log file is missing".into())
+            } else {
+                Ok(LogPage::empty(after))
+            };
+        }
+        Err(e) => return Err(format!("could not read local workload log: {e}")),
+    };
+    let size = file
+        .metadata()
+        .map_err(|e| format!("could not stat local workload log: {e}"))?
+        .len();
+    if offset > size {
+        return Err(format!(
+            "local log cursor {after:?} exceeds log size ({size} bytes)"
+        ));
+    }
+    if offset == size {
+        return Ok(LogPage::empty(after));
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("could not seek local workload log: {e}"))?;
+
+    let read_cap = ((size - offset) as usize).min(LOCAL_LOG_PAGE_MAX_BYTES + 2);
+    let mut chunk_size = max_lines
+        .saturating_mul(256)
+        .clamp(16 * 1024, 64 * 1024)
+        .min(read_cap);
+    let mut buf = Vec::with_capacity(chunk_size);
+    let mut eof = false;
+    let mut records = Vec::with_capacity(max_lines.min(256));
+    let mut pos = 0usize;
+    let mut used = 0usize;
+    while records.len() < max_lines && used < LOCAL_LOG_PAGE_MAX_BYTES {
+        let rem = LOCAL_LOG_PAGE_MAX_BYTES - used;
+        let needed_end = (pos + rem + 2).min(read_cap);
+        let slice_end = (pos + rem).min(buf.len());
+        let nl = buf[pos..slice_end].iter().position(|&b| b == b'\n');
+        if nl.is_none() && !eof && buf.len() < needed_end {
+            let to_read = chunk_size.min(needed_end - buf.len());
+            eof = read_chunk_into(&mut file, &mut buf, to_read)
+                .map_err(|e| format!("could not read local workload log: {e}"))?;
+            chunk_size = (chunk_size * 2).min(512 * 1024);
+            continue;
+        }
+        let window = &buf[pos..slice_end];
+        if window.is_empty() {
+            break;
+        }
+        let mut raw_len = nl.map_or(window.len(), |i| i + 1);
+        let mut force_split = false;
+        if window[raw_len - 1] != b'\n' {
+            if offset + raw_len as u64 >= size {
+                if !is_terminal {
+                    break;
+                }
+            } else if !records.is_empty() {
+                break;
+            } else {
+                let peek = &buf[pos + raw_len..buf.len().min(pos + raw_len + 2)];
+                if (window[raw_len - 1] == b'\r' && peek.starts_with(b"\n"))
+                    || peek.starts_with(b"\n")
+                {
+                    raw_len += 1;
+                } else if peek.starts_with(b"\r\n") {
+                    raw_len += 2;
+                } else {
+                    raw_len = trim_incomplete_utf8_tail(&buf[pos..pos + raw_len]).len();
+                    if raw_len > 1 && buf[pos + raw_len - 1] == b'\r' {
+                        raw_len -= 1;
+                    }
+                    force_split = true;
+                }
+            }
+        }
+        let payload = strip_line_ending(&buf[pos..pos + raw_len], force_split);
+        offset += raw_len as u64;
+        pos += raw_len;
+        used += raw_len;
+        records.push(LogRecord {
+            message: String::from_utf8_lossy(payload).into_owned(),
+            stream: LogStream::Unknown,
+            timestamp: None,
+            cursor: format!("b{offset}"),
+            rank: 0,
+            pid,
+            host: None,
+        });
+        if force_split {
+            break;
+        }
+    }
+    let next_cursor = records
+        .last()
+        .map_or_else(|| after.to_string(), |r| r.cursor.clone());
+    Ok(LogPage {
+        records,
+        next_cursor,
+        unavailable: false,
+        detail: String::new(),
+        truncated_ranks: Vec::new(),
+    })
+}
+
 impl ExecutionBackend for LocalProcessExecutor {
     fn submit<'a>(
         &'a self,
@@ -1133,7 +956,7 @@ impl ExecutionBackend for LocalProcessExecutor {
     }
 
     fn status(&self, remote_id: &str) -> Result<ExecutionWorkloadObservation, ExecutorError> {
-        let Some(record) = self.read_record_locked(remote_id)? else {
+        let Some(record) = self.store.read_record_locked(remote_id)? else {
             return Ok(ExecutionWorkloadObservation {
                 remote_id: remote_id.to_string(),
                 status: ExecutionWorkloadStatus::NotFound,
@@ -1151,10 +974,7 @@ impl ExecutionBackend for LocalProcessExecutor {
                 == Some(i64::from(CROSS_REGION_TRANSFER_BANNED_EXIT_CODE))
             && !message.starts_with(&format!("{CROSS_REGION_TRANSFER_BANNED_REASON}:"))
         {
-            let log_path = record
-                .get("log_path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+            let log_path = record_nonempty_str(&record, "log_path")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| self.log_path(remote_id));
             let tail = read_log_tail(&log_path, CROSS_REGION_BAN_LOG_TAIL_BYTES);
@@ -1195,37 +1015,23 @@ impl ExecutionBackend for LocalProcessExecutor {
         let output_uri_owned = output_uri.map(str::to_string);
         Box::pin(async move {
             if hook_owned.trim().is_empty() {
-                return Err(ExecutorError::InvalidConfig(
-                    "native-local checkpoint hook must be non-empty".to_string(),
-                ));
+                return Err(bad_cfg("native-local checkpoint hook must be non-empty"));
             }
-            let Some(source) = self.read_record_locked(&remote_id_owned)? else {
-                return Err(ExecutorError::Internal(format!(
+            let Some(source) = self.store.read_record_locked(&remote_id_owned)? else {
+                return Err(internal(format!(
                     "local execution {remote_id_owned:?} is absent"
                 )));
             };
             validate_record_fence(&remote_id_owned, &source, &context, "local execution")?;
-            let mut spec = Map::new();
-            spec.insert("entrypoint".to_string(), Value::String(hook_owned));
-            spec.insert(
-                "submission_id".to_string(),
-                Value::String(context.idempotency_key.clone()),
-            );
-            spec.insert(
-                "environment".to_string(),
-                json!({
-                    "EYVAN_SOURCE_JOB_ID": remote_id_owned,
-                    "EYVAN_CHECKPOINT_URI": output_uri_owned.unwrap_or_default(),
-                }),
-            );
-            spec.insert(
-                "gang".to_string(),
-                json!({"replicas": 1, "per_replica": {"cpu": 1}}),
-            );
-            spec.insert(
-                "metadata".to_string(),
-                json!({"eyvan_operation": "checkpoint", "eyvan_source_job_id": remote_id_owned}),
-            );
+            let env = BTreeMap::from([
+                ("EYVAN_SOURCE_JOB_ID".into(), remote_id_owned.clone()),
+                (
+                    "EYVAN_CHECKPOINT_URI".into(),
+                    output_uri_owned.unwrap_or_default(),
+                ),
+            ]);
+            let spec =
+                build_checkpoint_spec(&hook_owned, &context.idempotency_key, &remote_id_owned, env);
             self.submit_inner(spec, context).await
         })
     }
@@ -1237,44 +1043,35 @@ impl ExecutionBackend for LocalProcessExecutor {
         grace_s: u32,
         context: MutationModel,
     ) -> Result<(), ExecutorError> {
-        let Some(record) = self.read_record_locked(remote_id)? else {
+        let Some(record) = self.store.read_record_locked(remote_id)? else {
             return Ok(());
         };
         validate_record_fence(remote_id, &record, &context, "local execution")?;
         if parse_persisted_status(&record)?.is_terminal() {
             return Ok(());
         }
-        let (default_notice_path, _) = self.notice_paths(remote_id);
-        let notice_path = record
-            .get("notice_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+        let notice_path = record_nonempty_str(&record, "notice_path")
             .map(PathBuf::from)
-            .unwrap_or(default_notice_path);
+            .unwrap_or_else(|| self.notice_paths(remote_id).0);
         atomic_write_json(&notice_path, &notice, 0o600)?;
 
         let effective_grace = grace_s.max(1);
-        self.mutate_record_locked(remote_id, |rec| {
-            rec.insert(
-                "stop_grace_s".to_string(),
-                serde_json::Number::from_f64(f64::from(effective_grace))
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null),
-            );
-            rec.insert("reclaim_notified".to_string(), Value::Bool(true));
-            rec.insert("stop_requested".to_string(), Value::Bool(true));
-            rec.insert(
-                "message".to_string(),
-                Value::String("native-local graceful reclaim notice delivered".to_string()),
-            );
+        self.store.mutate_record_locked(remote_id, |rec| {
+            rec.extend([
+                (
+                    "stop_grace_s".into(),
+                    serde_json::Number::from_f64(f64::from(effective_grace))
+                        .map_or(Value::Null, Value::Number),
+                ),
+                ("reclaim_notified".into(), Value::Bool(true)),
+                ("stop_requested".into(), Value::Bool(true)),
+                (
+                    "message".into(),
+                    Value::String("native-local graceful reclaim notice delivered".into()),
+                ),
+            ]);
         })?;
-        let tx = self
-            .live
-            .lock()
-            .unwrap()
-            .get(remote_id)
-            .map(|h| h.stop_tx.clone());
-        if let Some(tx) = tx {
+        if let Some(tx) = self.live_signal_tx(remote_id) {
             let _ = tx.send(StopSignal::Reclaim {
                 grace_s: effective_grace,
             });
@@ -1284,28 +1081,12 @@ impl ExecutionBackend for LocalProcessExecutor {
 
     fn read_checkpoint_uri(&self, remote_id: &str) -> Option<String> {
         let (_, default_receipt_path) = self.notice_paths(remote_id);
-        let receipt_path = if let Ok(Some(record)) = self.read_record_locked(remote_id) {
-            if let Some(stored) = record.get("checkpoint_uri").and_then(Value::as_str) {
-                let trimmed = stored.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-            record
-                .get("receipt_path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or(default_receipt_path)
-        } else {
-            default_receipt_path
-        };
-        read_checkpoint_receipt_uri(&receipt_path)
+        let record = self.store.read_record_locked(remote_id).ok().flatten();
+        resolve_checkpoint_uri(record.as_ref(), default_receipt_path)
     }
 
     fn logs(&self, remote_id: &str) -> Result<String, ExecutorError> {
-        let log_path = self.log_path(remote_id);
-        match fs::read(&log_path) {
+        match fs::read(self.log_path(remote_id)) {
             Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             Err(err) => Err(ExecutorError::LogsUnavailable(format!(
@@ -1320,10 +1101,10 @@ impl ExecutionBackend for LocalProcessExecutor {
         after: &str,
         limit: usize,
     ) -> Result<LogPage, ExecutorError> {
-        let Some(record) = self.read_record_locked(remote_id)? else {
+        let Some(record) = self.store.read_record_locked(remote_id)? else {
             return Ok(LogPage::unavailable("no durable execution record"));
         };
-        let mut offset = match parse_local_log_cursor(after) {
+        let offset = match parse_local_log_cursor(after) {
             Ok(off) => off,
             Err(detail) => return Ok(LogPage::unavailable(detail)),
         };
@@ -1332,140 +1113,19 @@ impl ExecutionBackend for LocalProcessExecutor {
             .and_then(Value::as_i64)
             .filter(|&p| p > 0);
         let is_terminal = parse_persisted_status(&record)?.is_terminal();
-        let max_lines = limit.max(1);
-        let log_path = self.log_path(remote_id);
-
-        let mut file = match File::open(&log_path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if offset > 0 {
-                    return Ok(LogPage::unavailable("local workload log file is missing"));
-                }
-                return Ok(LogPage::empty(after));
-            }
-            Err(err) => {
-                return Ok(LogPage::unavailable(format!(
-                    "could not read local workload log: {err}"
-                )));
-            }
-        };
-        let size = match file.metadata() {
-            Ok(m) => m.len(),
-            Err(err) => {
-                return Ok(LogPage::unavailable(format!(
-                    "could not stat local workload log: {err}"
-                )));
-            }
-        };
-        if offset > size {
-            return Ok(LogPage::unavailable(format!(
-                "local log cursor {after:?} exceeds log size ({size} bytes)"
-            )));
-        }
-        if offset == size {
-            return Ok(LogPage::empty(after));
-        }
-        if let Err(err) = file.seek(SeekFrom::Start(offset)) {
-            return Ok(LogPage::unavailable(format!(
-                "could not seek local workload log: {err}"
-            )));
-        }
-
-        // Read at most LOCAL_LOG_PAGE_MAX_BYTES + 2 bytes (2-byte lookahead for boundary newline).
-        let read_cap = ((size - offset) as usize).min(LOCAL_LOG_PAGE_MAX_BYTES + 2);
-        let mut buf = vec![0u8; read_cap];
-        let mut total_read = 0usize;
-        while total_read < read_cap {
-            match file.read(&mut buf[total_read..]) {
-                Ok(0) => break,
-                Ok(n) => total_read += n,
-                Err(err) => {
-                    return Ok(LogPage::unavailable(format!(
-                        "could not read local workload log: {err}"
-                    )));
-                }
-            }
-        }
-        buf.truncate(total_read);
-
-        let mut records = Vec::new();
-        let mut pos = 0usize;
-        let mut bytes_used = 0usize;
-
-        while records.len() < max_lines && bytes_used < LOCAL_LOG_PAGE_MAX_BYTES && pos < buf.len()
-        {
-            let remaining_budget = LOCAL_LOG_PAGE_MAX_BYTES - bytes_used;
-            let slice_end = (pos + remaining_budget).min(buf.len());
-            let window = &buf[pos..slice_end];
-            if window.is_empty() {
-                break;
-            }
-            let mut raw_len = match window.iter().position(|&b| b == b'\n') {
-                Some(nl) => nl + 1,
-                None => window.len(),
-            };
-            let mut force_split = false;
-            if window[raw_len - 1] != b'\n' {
-                let at_eof = offset + raw_len as u64 >= size;
-                if at_eof {
-                    if !is_terminal {
-                        break;
-                    }
-                } else if !records.is_empty() {
-                    break;
-                } else {
-                    let peek_start = pos + raw_len;
-                    let peek = &buf[peek_start..buf.len().min(peek_start + 2)];
-                    if window[raw_len - 1] == b'\r' && peek.starts_with(b"\n") {
-                        raw_len += 1;
-                    } else if peek.starts_with(b"\r\n") {
-                        raw_len += 2;
-                    } else if peek.starts_with(b"\n") {
-                        raw_len += 1;
-                    } else {
-                        let trimmed = trim_incomplete_utf8_tail(&buf[pos..pos + raw_len]);
-                        raw_len = trimmed.len();
-                        if raw_len > 1 && buf[pos + raw_len - 1] == b'\r' {
-                            raw_len -= 1;
-                        }
-                        force_split = true;
-                    }
-                }
-            }
-            let raw_line = &buf[pos..pos + raw_len];
-            offset += raw_len as u64;
-            pos += raw_len;
-            bytes_used += raw_len;
-            let payload = strip_line_ending(raw_line, force_split);
-            records.push(LogRecord {
-                message: String::from_utf8_lossy(payload).into_owned(),
-                stream: LogStream::Unknown,
-                timestamp: None,
-                cursor: format!("b{offset}"),
-                rank: 0,
-                pid,
-                host: None,
-            });
-            if force_split {
-                break;
-            }
-        }
-
-        let next_cursor = records
-            .last()
-            .map(|r| r.cursor.clone())
-            .unwrap_or_else(|| after.to_string());
-        Ok(LogPage {
-            records,
-            next_cursor,
-            unavailable: false,
-            detail: String::new(),
-            truncated_ranks: Vec::new(),
-        })
+        Ok(read_log_page_file(
+            &self.log_path(remote_id),
+            after,
+            offset,
+            pid,
+            is_terminal,
+            limit,
+        )
+        .unwrap_or_else(LogPage::unavailable))
     }
 
     fn process_status(&self, remote_id: &str) -> Result<Value, ExecutorError> {
-        let Some(record) = self.read_record_locked(remote_id)? else {
+        let Some(record) = self.store.read_record_locked(remote_id)? else {
             return Ok(json!({
                 "remote_id": remote_id,
                 "observed": false,
@@ -1478,20 +1138,19 @@ impl ExecutionBackend for LocalProcessExecutor {
             .and_then(Value::as_u64)
             .and_then(|p| u32::try_from(p).ok())
             .filter(|&p| p > 0);
-        let pids: Option<Vec<u32>> = match main_pid {
+        let pids = match main_pid {
             Some(pgid) if !status.is_terminal() => process_group_live_pids(pgid),
             Some(_) => Some(Vec::new()),
             None => None,
         };
-        let process_count = pids.as_ref().map(Vec::len);
         Ok(json!({
             "remote_id": remote_id,
             "observed": true,
             "status": status.as_str(),
             "main_pid": main_pid,
             "process_group": main_pid,
+            "process_count": pids.as_ref().map(Vec::len),
             "pids": pids,
-            "process_count": process_count,
             "detail": "",
         }))
     }
@@ -1505,36 +1164,18 @@ impl ExecutionBackend for LocalProcessExecutor {
         let remote_id_owned = remote_id.to_string();
         Box::pin(async move {
             if command.is_empty() {
-                return Err(ExecutorError::InvalidConfig(
-                    "exec requires a command".to_string(),
-                ));
+                return Err(bad_cfg("exec requires a command"));
             }
-            let Some(source) = self.read_record_locked(&remote_id_owned)? else {
-                return Err(ExecutorError::Internal(format!(
+            let Some(source) = self.store.read_record_locked(&remote_id_owned)? else {
+                return Err(internal(format!(
                     "local execution {remote_id_owned:?} is absent"
                 )));
             };
-            let source_env: BTreeMap<String, String> = source
-                .get("environment")
-                .and_then(Value::as_object)
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut exec_env = without_distributed_topology_overrides(&source_env);
-            for (k, v) in &source_env {
-                if k == "EYVAN_HOST_REGION" || k.starts_with("EYVAN_CROSS_REGION_") {
-                    exec_env.insert(k.clone(), v.clone());
-                }
-            }
-            exec_env.insert("EYVAN_SOURCE_JOB_ID".to_string(), remote_id_owned.clone());
-
             let mut full_env = scrubbed_inherited_env();
-            for (k, v) in exec_env {
-                full_env.insert(k, v);
-            }
+            full_env.extend(build_diagnostic_env(
+                &record_env_map(&source),
+                &remote_id_owned,
+            ));
 
             let mut cmd = Command::new(&command[0]);
             cmd.args(&command[1..])
@@ -1544,118 +1185,78 @@ impl ExecutionBackend for LocalProcessExecutor {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
+                cmd.pre_exec(setsid_pre_exec);
             }
 
-            let mut child = cmd.spawn().map_err(|e| {
-                ExecutorError::Internal(format!("could not spawn exec command: {e}"))
-            })?;
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| internal(format!("could not spawn exec command: {e}")))?;
             let child_pid = child.id().unwrap_or(0);
-            let stdout_pipe = child.stdout.take();
-            let stderr_pipe = child.stderr.take();
-
+            let out_pipe = child.stdout.take();
+            let err_pipe = child.stderr.take();
             let stdout_task =
                 tokio::spawn(
-                    async move { read_bounded_pipe(stdout_pipe, MAX_EXEC_OUTPUT_BYTES).await },
+                    async move { read_bounded_pipe(out_pipe, MAX_EXEC_OUTPUT_BYTES).await },
                 );
             let stderr_task =
                 tokio::spawn(
-                    async move { read_bounded_pipe(stderr_pipe, MAX_EXEC_OUTPUT_BYTES).await },
+                    async move { read_bounded_pipe(err_pipe, MAX_EXEC_OUTPUT_BYTES).await },
                 );
 
             let budget = Duration::from_secs_f64(timeout_s.clamp(0.1, 600.0));
-            let timed_out;
-            let exit_code: i32;
-            match tokio::time::timeout(budget, child.wait()).await {
-                Ok(Ok(status)) => {
-                    timed_out = false;
-                    exit_code = status
-                        .code()
-                        .or_else(|| status.signal().map(|s| 128 + s))
-                        .unwrap_or(1);
-                }
+            let (timed_out, exit_code) = match tokio::time::timeout(budget, child.wait()).await {
+                Ok(Ok(st)) => (
+                    false,
+                    st.code()
+                        .or_else(|| st.signal().map(|s| 128 + s))
+                        .unwrap_or(1),
+                ),
                 Ok(Err(err)) => {
-                    if child_pid > 0 {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            quiesce_process_group(child_pid, Duration::from_millis(50))
-                        })
-                        .await;
-                    }
+                    let _ = quiesce_bg(child_pid, 50).await;
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     stdout_task.abort();
                     stderr_task.abort();
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
-                    return Err(ExecutorError::Internal(format!("exec wait failed: {err}")));
+                    let _ = (stdout_task.await, stderr_task.await);
+                    return Err(internal(format!("exec wait failed: {err}")));
                 }
                 Err(_) => {
-                    timed_out = true;
-                    if child_pid > 0 {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            quiesce_process_group(child_pid, Duration::from_millis(100))
-                        })
-                        .await;
-                    }
+                    let _ = quiesce_bg(child_pid, 100).await;
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    exit_code = 124;
+                    (true, 124)
                 }
-            }
-            // Quiesce any lingering background children spawned by the diagnostic command.
-            if child_pid > 0 {
-                let _ = tokio::task::spawn_blocking(move || {
-                    quiesce_process_group(child_pid, Duration::from_millis(50))
-                })
-                .await;
-            }
-            let out_bytes = match tokio::time::timeout(Duration::from_secs(1), stdout_task).await {
-                Ok(Ok(b)) => b,
-                _ => Vec::new(),
             };
-            let err_bytes = match tokio::time::timeout(Duration::from_secs(1), stderr_task).await {
-                Ok(Ok(b)) => b,
-                _ => Vec::new(),
-            };
+            let _ = quiesce_bg(child_pid, 50).await;
+            let out_bytes = collect_pipe_task(stdout_task).await;
+            let err_bytes = collect_pipe_task(stderr_task).await;
             let stdout = redact_secret_material(&String::from_utf8_lossy(&out_bytes));
             let mut stderr = redact_secret_material(&String::from_utf8_lossy(&err_bytes));
             if timed_out && stderr.is_empty() {
                 stderr = format!("exec command timed out after {timeout_s}s");
             }
             Ok(json!({
-                "remote_id": remote_id_owned,
-                "unit_name": Value::Null,
-                "command": command,
-                "exit_code": exit_code,
-                "stdout": stdout,
-                "stderr": stderr,
+                "remote_id": remote_id_owned, "unit_name": Value::Null,
+                "command": command, "exit_code": exit_code, "stdout": stdout, "stderr": stderr,
             }))
         })
     }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let handles: Vec<(u32, mpsc::UnboundedSender<StopSignal>, Arc<Notify>)> = {
-                let guard = self.live.lock().unwrap();
-                guard
-                    .values()
-                    .map(|h| (h.pid, h.stop_tx.clone(), Arc::clone(&h.done)))
-                    .collect()
-            };
+            let handles: Vec<(u32, mpsc::UnboundedSender<StopSignal>, Arc<Notify>)> = self
+                .live
+                .lock()
+                .unwrap()
+                .values()
+                .map(|h| (h.pid, h.stop_tx.clone(), Arc::clone(&h.done)))
+                .collect();
             for (_, tx, _) in &handles {
                 let _ = tx.send(StopSignal::ForceKill);
             }
             for (pid, _, done) in handles {
                 let _ = tokio::time::timeout(Duration::from_secs(3), done.notified()).await;
-                let _ = tokio::task::spawn_blocking(move || {
-                    quiesce_process_group(pid, Duration::from_millis(100))
-                })
-                .await;
+                let _ = quiesce_bg(pid, 100).await;
             }
         })
     }
@@ -1683,14 +1284,13 @@ mod tests {
     }
 
     fn base_spec(entrypoint: &str, id: &str) -> Map<String, Value> {
-        let v = json!({
+        json_object(json!({
             "entrypoint": entrypoint,
             "submission_id": id,
             "environment": {},
             "gang": {"replicas": 1, "per_replica": {"cpu": 1}},
             "metadata": {"eyvan_workload_id": id},
-        });
-        v.as_object().unwrap().clone()
+        }))
     }
 
     fn ctx(key: &str, gen: u64, tok: &str) -> MutationModel {

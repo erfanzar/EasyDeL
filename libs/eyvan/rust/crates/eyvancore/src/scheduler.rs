@@ -4,115 +4,49 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Deterministic, side-effect-free Eyvan scheduling policy core.
-//!
-//! Mirrors `eyvan.domain.scheduler` with exact IBM General Decimal arithmetic,
-//! hierarchical weighted DRF queuing, elastic subset packing, atomic pod groups,
-//! TPU chip-sharing allocation, and atomic multi-cell gang preemption.
 
+use std::cell::OnceCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::hash::Hash;
+use std::ops::Deref;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::decimal::Dec;
 use crate::models::{
-    py_str_repr, Budget, CapacityCell, CapacityLease, CellInfeasibility, FastVec, IdentityScope,
-    Infeasibility, InfeasibilityCode, PlacementDecision, PlacementMode, PlacementScore,
-    PreemptionActionKind, PreemptionPlan, PreemptionVictim, PriorityBand, Quota, ResourceInterner,
-    SchedulingResult, WorkerResourceScope, WorkloadSpec,
+    py_str_repr, ActiveLease, Budget, CapacityCell, CapacityLease, CellInfeasibility, FastVec,
+    IdentityScope, Infeasibility, InfeasibilityCode, PlacementDecision, PlacementMode,
+    PlacementScore, PreemptionActionKind, PreemptionPlan, PreemptionVictim, PriorityBand, Quota,
+    ResourceInterner, SchedulingResult, SchedulingSnapshot, WorkerResourceScope, WorkloadSpec,
 };
 use crate::sha256::make_lease_id;
 use crate::tpu_chips::pick_chips;
 
-struct FastCell {
-    cell: CapacityCell,
-    capacity: FastVec,
-    unit_prices: FastVec,
-    max_replica_resources: Option<FastVec>,
-    declares_prices: bool,
-    alive: bool,
+const UNPRICED_MSG: &str = "cell declares no unit prices at all, so its cost is unknown; a hard budget cannot be enforced against unknown prices";
+const ELASTIC_UNPRICED_MSG: &str = "cell declares no unit prices at all, so its cost is unknown";
+const ALL_UNPRICED_MSG: &str = "every feasible cell lacks declared prices entirely, so costs are unknown; hard budgets cannot be enforced against unknown prices";
+
+enum MaybeOwnedVec<'a> {
+    Borrowed(&'a FastVec),
+    Owned(FastVec),
 }
-
-impl FastCell {
-    fn label(&self, key: &str) -> Option<&str> {
-        // Labels are canonically sorted by key.
-        if self.cell.labels.len() <= 8 {
-            for (k, v) in &self.cell.labels {
-                if k == key {
-                    return Some(v.as_str());
-                }
-            }
-            None
-        } else {
-            self.cell
-                .labels
-                .binary_search_by(|(k, _)| k.as_str().cmp(key))
-                .ok()
-                .map(|idx| self.cell.labels[idx].1.as_str())
-        }
-    }
-
-    fn topology_val(&self, key: &str) -> Option<&str> {
-        if self.cell.topology.len() <= 8 {
-            for (k, v) in &self.cell.topology {
-                if k == key {
-                    return Some(v.as_str());
-                }
-            }
-            None
-        } else {
-            self.cell
-                .topology
-                .binary_search_by(|(k, _)| k.as_str().cmp(key))
-                .ok()
-                .map(|idx| self.cell.topology[idx].1.as_str())
+impl Deref for MaybeOwnedVec<'_> {
+    type Target = FastVec;
+    #[inline]
+    fn deref(&self) -> &FastVec {
+        match self {
+            Self::Borrowed(v) => v,
+            Self::Owned(v) => v,
         }
     }
 }
 
-struct FastGang {
-    gang_id: String,
-    replicas: i64,
-    resources_per_replica: FastVec,
-    required_topology: Vec<(String, String)>,
-}
-
-struct FastWorkload {
-    spec: WorkloadSpec,
-    gangs: Vec<FastGang>,
-    total_resources: FastVec,
-    allocation_resources: FastVec,
-    scopes: [IdentityScope; 3],
-}
-
-struct FastLease {
-    lease: CapacityLease,
-    cell_idx: usize,
-    resources: FastVec,
-    resource_hours_reserved: FastVec,
-    scopes: [IdentityScope; 3],
-}
-
-struct FastQuota {
-    limit: FastVec,
-    weight: Dec,
-}
-
-struct FastBudget {
-    limit: Dec,
-    spent: Dec,
-    accelerator_hour_limits: FastVec,
-    accelerator_hours_spent: FastVec,
-    hard_limit: bool,
-}
-
-/// Incremental lease indexes matching Python `_LeaseAccounting`.
-/// Preserves exact insertion order for `leases_by_cell` and `leases_by_workload`.
 struct LeaseAccounting {
-    leases: Vec<FastLease>,
-    leases_by_cell: Vec<Vec<usize>>,
+    leases: Vec<ActiveLease>,
+    leases_by_cell: FxHashMap<usize, Vec<usize>>,
     leases_by_workload: FxHashMap<String, Vec<usize>>,
-    usage_by_cell: Vec<FastVec>,
+    usage_by_cell: FxHashMap<usize, FastVec>,
     usage_by_scope: FxHashMap<IdentityScope, FastVec>,
     reserved_cost_by_scope: FxHashMap<IdentityScope, Dec>,
     resource_hours_by_scope: FxHashMap<IdentityScope, FastVec>,
@@ -121,12 +55,12 @@ struct LeaseAccounting {
 }
 
 impl LeaseAccounting {
-    fn new(cell_count: usize, track_budgets: bool, prec: usize) -> Self {
+    fn new(track_budgets: bool, prec: usize) -> Self {
         Self {
             leases: Vec::new(),
-            leases_by_cell: vec![Vec::new(); cell_count],
+            leases_by_cell: FxHashMap::default(),
             leases_by_workload: FxHashMap::default(),
-            usage_by_cell: vec![FastVec::empty(); cell_count],
+            usage_by_cell: FxHashMap::default(),
             usage_by_scope: FxHashMap::default(),
             reserved_cost_by_scope: FxHashMap::default(),
             resource_hours_by_scope: FxHashMap::default(),
@@ -135,26 +69,31 @@ impl LeaseAccounting {
         }
     }
 
-    fn add(&mut self, lease: FastLease) {
+    fn add(&mut self, lease: ActiveLease) {
         let idx = self.leases.len();
-        let cell_idx = lease.cell_idx;
-        self.leases_by_cell[cell_idx].push(idx);
-        self.leases_by_workload
-            .entry(lease.lease.workload_id.clone())
+        self.leases_by_cell
+            .entry(lease.cell_idx)
             .or_default()
             .push(idx);
-        self.usage_by_cell[cell_idx].add_assign(&lease.resources, self.prec);
+        self.leases_by_workload
+            .entry(lease.workload_id.clone())
+            .or_default()
+            .push(idx);
+        self.usage_by_cell
+            .entry(lease.cell_idx)
+            .or_default()
+            .add_assign(&lease.resources, self.prec);
         for scope in &lease.scopes {
             self.usage_by_scope
                 .entry(scope.clone())
                 .or_default()
                 .add_assign(&lease.resources, self.prec);
             if self.track_budgets {
-                let entry = self
+                let e = self
                     .reserved_cost_by_scope
                     .entry(scope.clone())
                     .or_insert(Dec::ZERO);
-                *entry = entry.add(&lease.lease.reserved_cost, self.prec);
+                *e = e.add(&lease.reserved_cost, self.prec);
                 self.resource_hours_by_scope
                     .entry(scope.clone())
                     .or_default()
@@ -164,39 +103,37 @@ impl LeaseAccounting {
         self.leases.push(lease);
     }
 
-    fn usage(&self, scope: &IdentityScope) -> Option<&FastVec> {
-        self.usage_by_scope.get(scope)
+    #[inline]
+    fn remaining_fast<'a>(&self, ci: usize, cap: &'a FastVec) -> MaybeOwnedVec<'a> {
+        if !self.cell_has_leases(ci) {
+            MaybeOwnedVec::Borrowed(cap)
+        } else {
+            MaybeOwnedVec::Owned(self.remaining(ci, cap))
+        }
     }
 
-    fn reserved_cost(&self, scope: &IdentityScope) -> &Dec {
-        self.reserved_cost_by_scope.get(scope).unwrap_or(&Dec::ZERO)
-    }
-
-    fn resource_hours(&self, scope: &IdentityScope) -> Option<&FastVec> {
-        self.resource_hours_by_scope.get(scope)
-    }
-
-    fn remaining(&self, cell_idx: usize, capacity: &FastVec) -> FastVec {
-        let used = &self.usage_by_cell[cell_idx];
-        capacity.sub_clamped(used, self.prec)
+    fn remaining(&self, ci: usize, cap: &FastVec) -> FastVec {
+        match self.usage_by_cell.get(&ci) {
+            Some(used) => cap.sub_clamped(used, self.prec),
+            None => cap.sub_clamped(&FastVec::empty(), self.prec),
+        }
     }
 
     #[inline]
-    fn cell_has_leases(&self, cell_idx: usize) -> bool {
-        !self.leases_by_cell[cell_idx].is_empty()
+    fn cell_has_leases(&self, ci: usize) -> bool {
+        !self.leases.is_empty() && self.leases_by_cell.contains_key(&ci)
     }
-
     #[inline]
-    fn leases_for_cell(&self, cell_idx: usize) -> &[usize] {
-        &self.leases_by_cell[cell_idx]
+    fn leases_for_cell(&self, ci: usize) -> &[usize] {
+        if self.leases.is_empty() {
+            &[]
+        } else {
+            self.leases_by_cell.get(&ci).map_or(&[], Vec::as_slice)
+        }
     }
-
     #[inline]
-    fn leases_for_workload(&self, workload_id: &str) -> &[usize] {
-        self.leases_by_workload
-            .get(workload_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+    fn leases_for_workload(&self, wid: &str) -> &[usize] {
+        self.leases_by_workload.get(wid).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -209,21 +146,19 @@ struct ScopeHeapEntry {
     version: u64,
     scope: IdentityScope,
 }
-
 impl Ord for ScopeHeapEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
+    fn cmp(&self, o: &Self) -> Ordering {
         self.share
-            .cmp(&other.share)
-            .then_with(|| self.tenant_id.cmp(&other.tenant_id))
-            .then_with(|| self.project_id.cmp(&other.project_id))
-            .then_with(|| self.principal_id.cmp(&other.principal_id))
-            .then_with(|| self.version.cmp(&other.version))
+            .cmp(&o.share)
+            .then_with(|| self.tenant_id.cmp(&o.tenant_id))
+            .then_with(|| self.project_id.cmp(&o.project_id))
+            .then_with(|| self.principal_id.cmp(&o.principal_id))
+            .then_with(|| self.version.cmp(&o.version))
     }
 }
-
 impl PartialOrd for ScopeHeapEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
     }
 }
 
@@ -234,23 +169,20 @@ struct WorkloadHeapEntry {
     attempt: i64,
     workload_idx: usize,
 }
-
 impl Ord for WorkloadHeapEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
+    fn cmp(&self, o: &Self) -> Ordering {
         self.queue_position
-            .cmp(&other.queue_position)
-            .then_with(|| self.workload_id.cmp(&other.workload_id))
-            .then_with(|| self.attempt.cmp(&other.attempt))
+            .cmp(&o.queue_position)
+            .then_with(|| self.workload_id.cmp(&o.workload_id))
+            .then_with(|| self.attempt.cmp(&o.attempt))
     }
 }
-
 impl PartialOrd for WorkloadHeapEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
     }
 }
 
-/// Incremental tenant/project/principal DRF queue with lazy heap updates.
 struct HierarchicalDrfQueue {
     workloads: FxHashMap<IdentityScope, BinaryHeap<Reverse<WorkloadHeapEntry>>>,
     parent: FxHashMap<IdentityScope, Option<IdentityScope>>,
@@ -261,11 +193,8 @@ struct HierarchicalDrfQueue {
 }
 
 impl HierarchicalDrfQueue {
-    fn new<F>(workload_indices: &[usize], all_workloads: &[FastWorkload], share: &F) -> Self
-    where
-        F: Fn(&IdentityScope) -> Dec,
-    {
-        let mut queue = Self {
+    fn new(band: &[usize], all: &[WorkloadSpec], share: &impl Fn(&IdentityScope) -> Dec) -> Self {
+        let mut q = Self {
             workloads: FxHashMap::default(),
             parent: FxHashMap::default(),
             active_children: FxHashMap::default(),
@@ -273,47 +202,30 @@ impl HierarchicalDrfQueue {
             versions: FxHashMap::default(),
             next_version: 0,
         };
-
-        for &w_idx in workload_indices {
-            let w = &all_workloads[w_idx];
-            let [tenant, project, principal] = &w.scopes;
-            queue.parent.insert(tenant.clone(), None);
-            queue.parent.insert(project.clone(), Some(tenant.clone()));
-            queue
-                .parent
-                .insert(principal.clone(), Some(project.clone()));
-            queue
-                .active_children
-                .entry(None)
-                .or_default()
-                .insert(tenant.clone());
-            queue
-                .active_children
-                .entry(Some(tenant.clone()))
-                .or_default()
-                .insert(project.clone());
-            queue
-                .active_children
-                .entry(Some(project.clone()))
-                .or_default()
-                .insert(principal.clone());
-            queue
-                .workloads
-                .entry(principal.clone())
+        for &wi in band {
+            let w = &all[wi];
+            let [t, p, u] = &w.scopes;
+            for (child, par) in [(t, None), (p, Some(t.clone())), (u, Some(p.clone()))] {
+                q.parent.insert(child.clone(), par.clone());
+                q.active_children
+                    .entry(par)
+                    .or_default()
+                    .insert(child.clone());
+            }
+            q.workloads
+                .entry(u.clone())
                 .or_default()
                 .push(Reverse(WorkloadHeapEntry {
-                    queue_position: w.spec.queue_position,
-                    workload_id: w.spec.workload_id.clone(),
-                    attempt: w.spec.attempt,
-                    workload_idx: w_idx,
+                    queue_position: w.queue_position,
+                    workload_id: w.workload_id.clone(),
+                    attempt: w.attempt,
+                    workload_idx: wi,
                 }));
         }
-
-        let scopes: Vec<IdentityScope> = queue.parent.keys().cloned().collect();
-        for scope in scopes {
-            queue.push_scope(&scope, share);
+        for s in q.parent.keys().cloned().collect::<Vec<_>>() {
+            q.push_scope(&s, share);
         }
-        queue
+        q
     }
 
     fn is_empty(&self) -> bool {
@@ -323,47 +235,41 @@ impl HierarchicalDrfQueue {
     }
 
     fn pop(&mut self) -> usize {
-        let tenant = self.peek_child(None);
-        let project = self.peek_child(Some(&tenant));
-        let principal = self.peek_child(Some(&project));
+        let t = self.peek_child(None);
+        let p = self.peek_child(Some(&t));
+        let u = self.peek_child(Some(&p));
         let entry = self
             .workloads
-            .get_mut(&principal)
-            .expect("active principal")
+            .get_mut(&u)
+            .expect("active")
             .pop()
-            .expect("non-empty workload heap")
+            .expect("non-empty")
             .0;
-        if self
-            .workloads
-            .get(&principal)
-            .is_none_or(BinaryHeap::is_empty)
-        {
-            self.deactivate(&principal);
+        if self.workloads.get(&u).is_none_or(BinaryHeap::is_empty) {
+            self.deactivate(&u);
         }
         entry.workload_idx
     }
 
-    fn refresh_scopes<F>(&mut self, scopes: &[IdentityScope; 3], share: &F)
-    where
-        F: Fn(&IdentityScope) -> Dec,
-    {
-        for scope in scopes {
-            if self.versions.contains_key(scope) {
-                self.push_scope(scope, share);
+    fn refresh_scopes(
+        &mut self,
+        scopes: &[IdentityScope; 3],
+        share: &impl Fn(&IdentityScope) -> Dec,
+    ) {
+        for s in scopes {
+            if self.versions.contains_key(s) {
+                self.push_scope(s, share);
             }
         }
     }
 
-    fn push_scope<F>(&mut self, scope: &IdentityScope, share: &F)
-    where
-        F: Fn(&IdentityScope) -> Dec,
-    {
+    fn push_scope(&mut self, scope: &IdentityScope, share: &impl Fn(&IdentityScope) -> Dec) {
         self.next_version += 1;
         let version = self.next_version;
         self.versions.insert(scope.clone(), version);
-        let parent = self.parent.get(scope).cloned().unwrap_or(None);
+        let par = self.parent.get(scope).cloned().unwrap_or(None);
         self.heaps
-            .entry(parent)
+            .entry(par)
             .or_default()
             .push(Reverse(ScopeHeapEntry {
                 share: share(scope),
@@ -376,10 +282,9 @@ impl HierarchicalDrfQueue {
     }
 
     fn peek_child(&mut self, parent: Option<&IdentityScope>) -> IdentityScope {
-        let key = parent.cloned();
-        let heap = self.heaps.get_mut(&key).expect("parent heap exists");
+        let heap = self.heaps.get_mut(&parent.cloned()).expect("parent heap");
         loop {
-            let top = &heap.peek().expect("non-empty child heap").0;
+            let top = &heap.peek().expect("non-empty heap").0;
             if self.versions.get(&top.scope) == Some(&top.version) {
                 return top.scope.clone();
             }
@@ -389,26 +294,60 @@ impl HierarchicalDrfQueue {
 
     fn deactivate(&mut self, scope: &IdentityScope) {
         self.versions.remove(scope);
-        let parent = self.parent.get(scope).cloned().unwrap_or(None);
-        if let Some(siblings) = self.active_children.get_mut(&parent) {
-            siblings.remove(scope);
-            if siblings.is_empty() {
-                if let Some(parent_scope) = parent {
-                    self.deactivate(&parent_scope);
+        let par = self.parent.get(scope).cloned().unwrap_or(None);
+        if let Some(sibs) = self.active_children.get_mut(&par) {
+            sibs.remove(scope);
+            if sibs.is_empty() {
+                if let Some(p) = par {
+                    self.deactivate(&p);
                 }
             }
         }
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
-struct PreemptionSortKey {
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct ScorePrefix {
     preferred_cell_rank: usize,
     preferred_label_misses: usize,
     route_priority: i64,
     capacity_class_rank: usize,
     startup_latency_seconds: i64,
     cost_unknown: bool,
+}
+
+impl ScorePrefix {
+    fn into_score(
+        self,
+        estimated_cost: Dec,
+        fractional_waste: Dec,
+        cell_id: String,
+    ) -> PlacementScore {
+        PlacementScore {
+            preferred_cell_rank: self.preferred_cell_rank,
+            preferred_label_misses: self.preferred_label_misses,
+            route_priority: self.route_priority,
+            capacity_class_rank: self.capacity_class_rank,
+            startup_latency_seconds: self.startup_latency_seconds,
+            cost_unknown: self.cost_unknown,
+            estimated_cost,
+            fractional_waste,
+            cell_id,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct FastScore {
+    prefix: ScorePrefix,
+    estimated_cost: Dec,
+    fractional_waste: Dec,
+    cell_idx: usize,
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct PreemptionSortKey {
+    prefix: ScorePrefix,
     estimated_cost: Dec,
     victim_priority_sum: i64,
     victim_count: usize,
@@ -419,9 +358,7 @@ struct PreemptionSortKey {
 
 struct PreemptionCandidate {
     plan: PreemptionPlan,
-    replacement_cell_idx: usize,
-    replacement_resources: FastVec,
-    replacement_resource_hours: FastVec,
+    replacement: ActiveLease,
     sort_key: PreemptionSortKey,
 }
 
@@ -438,24 +375,58 @@ struct VictimSortKey {
 enum OneDecision {
     Placed {
         decision: Box<PlacementDecision>,
-        leases: Vec<FastLease>,
+        leases: Vec<ActiveLease>,
     },
     Preempted {
         plan: Box<PreemptionPlan>,
-        replacement: Box<FastLease>,
+        replacement: Box<ActiveLease>,
         cell_idx: usize,
     },
     Infeasible(Infeasibility),
 }
-
-type AffordableSnapshot = Vec<((usize, usize), (Dec, Vec<usize>))>;
 
 struct CandidatePack {
     cell_idx: usize,
     hourly_cost: Dec,
     reserved_cost: Dec,
     resource_hours: FastVec,
-    score: PlacementScore,
+    score: FastScore,
+}
+impl Eq for CandidatePack {}
+impl PartialEq for CandidatePack {
+    fn eq(&self, o: &Self) -> bool {
+        self.score == o.score
+    }
+}
+impl Ord for CandidatePack {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.score.cmp(&o.score)
+    }
+}
+impl PartialOrd for CandidatePack {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+struct CostSpec<'a> {
+    req: &'a FastVec,
+    res_h: &'a FastVec,
+    dur_h: &'a Dec,
+    uh: &'a Dec,
+    ur: &'a Dec,
+    has_hard: bool,
+    req_wc_eq: bool,
+}
+
+struct Pass<'a> {
+    prec: usize,
+    cells: &'a [CapacityCell],
+    alive_cells: usize,
+    acct: &'a LeaseAccounting,
+    quotas: &'a FxHashMap<IdentityScope, Quota>,
+    budgets: &'a FxHashMap<IdentityScope, Budget>,
+    interner: &'a ResourceInterner,
 }
 
 /// Pure Rust scheduler matching `eyvan.domain.scheduler.Scheduler`.
@@ -482,343 +453,178 @@ impl Scheduler {
         &self.currency
     }
 
-    pub fn schedule(
-        &self,
-        workloads: Vec<WorkloadSpec>,
-        cells: Vec<CapacityCell>,
-        leases: Vec<CapacityLease>,
-        quotas: Vec<Quota>,
-        budgets: Vec<Budget>,
-    ) -> Result<SchedulingResult, String> {
-        // 1. Validate uniqueness in exact Python order.
-        let mut seen_cells: FxHashSet<&str> =
-            FxHashSet::with_capacity_and_hasher(cells.len(), Default::default());
-        for cell in &cells {
-            if !seen_cells.insert(cell.cell_id.as_str()) {
-                return Err(format!("duplicate cell_id {}", py_str_repr(&cell.cell_id)));
-            }
+    pub fn schedule(&self, mut snap: SchedulingSnapshot) -> Result<SchedulingResult, String> {
+        if !snap.cells.windows(2).all(|w| w[0].cell_id < w[1].cell_id) {
+            check_unique(snap.cells.iter().map(|c| c.cell_id.as_str()), |id| {
+                format!("duplicate cell_id {}", py_str_repr(id))
+            })?;
+            snap.cells
+                .sort_unstable_by(|a, b| a.cell_id.cmp(&b.cell_id));
         }
-        let mut seen_quota_scopes: FxHashSet<&IdentityScope> =
-            FxHashSet::with_capacity_and_hasher(quotas.len(), Default::default());
-        for quota in &quotas {
-            if !seen_quota_scopes.insert(&quota.scope) {
-                return Err(format!(
-                    "duplicate quota scope {}",
-                    quota.scope.tuple_repr()
-                ));
-            }
-        }
-        let mut seen_budget_scopes: FxHashSet<&IdentityScope> =
-            FxHashSet::with_capacity_and_hasher(budgets.len(), Default::default());
-        for budget in &budgets {
-            if !seen_budget_scopes.insert(&budget.scope) {
-                return Err(format!(
-                    "duplicate budget scope {}",
-                    budget.scope.tuple_repr()
-                ));
-            }
-        }
-        let mut seen_workloads: FxHashSet<&str> =
-            FxHashSet::with_capacity_and_hasher(workloads.len(), Default::default());
-        for w in &workloads {
-            if !seen_workloads.insert(w.workload_id.as_str()) {
-                return Err(format!(
-                    "duplicate workload_id {}",
-                    py_str_repr(&w.workload_id)
-                ));
-            }
-        }
-        let mut seen_leases: FxHashSet<&str> =
-            FxHashSet::with_capacity_and_hasher(leases.len(), Default::default());
-        for l in &leases {
-            if !seen_leases.insert(l.lease_id.as_str()) {
-                return Err(format!("duplicate lease_id {}", py_str_repr(&l.lease_id)));
-            }
-        }
+        check_unique(snap.quotas.iter().map(|q| &q.scope), |s| {
+            format!("duplicate quota scope {}", s.tuple_repr())
+        })?;
+        check_unique(snap.budgets.iter().map(|b| &b.scope), |s| {
+            format!("duplicate budget scope {}", s.tuple_repr())
+        })?;
+        check_unique(
+            snap.workloads.iter().map(|w| w.workload_id.as_str()),
+            |id| format!("duplicate workload_id {}", py_str_repr(id)),
+        )?;
+        check_unique(snap.leases.iter().map(|l| l.lease_id.as_str()), |id| {
+            format!("duplicate lease_id {}", py_str_repr(id))
+        })?;
 
-        // Duplicate (workload_id, attempt) between pending workloads and active leases.
-        if !workloads.is_empty() && !leases.is_empty() {
-            let active_attempts: FxHashSet<(&str, i64)> = leases
+        if !snap.workloads.is_empty() && !snap.leases.is_empty() {
+            let active: FxHashSet<_> = snap
+                .leases
                 .iter()
                 .map(|l| (l.workload_id.as_str(), l.attempt))
                 .collect();
-            let mut dup_attempts: Vec<(&str, i64)> = workloads
+            if let Some((wid, att)) = snap
+                .workloads
                 .iter()
-                .filter_map(|w| {
-                    let key = (w.workload_id.as_str(), w.attempt);
-                    active_attempts.contains(&key).then_some(key)
-                })
-                .collect();
-            if !dup_attempts.is_empty() {
-                dup_attempts.sort_unstable();
-                let (wid, attempt) = dup_attempts[0];
+                .map(|w| (w.workload_id.as_str(), w.attempt))
+                .filter(|k| active.contains(k))
+                .min()
+            {
                 return Err(format!(
-                    "pending workload already has an active lease: ({}, {attempt})",
+                    "pending workload already has an active lease: ({}, {att})",
                     py_str_repr(wid)
                 ));
             }
         }
 
-        // Unknown cells referenced by active leases.
-        let mut unknown_cells: Vec<&str> = leases
-            .iter()
-            .filter_map(|l| {
-                (!seen_cells.contains(l.cell_id.as_str())).then_some(l.cell_id.as_str())
-            })
-            .collect();
-        if !unknown_cells.is_empty() {
-            unknown_cells.sort_unstable();
-            return Err(format!(
-                "lease references unknown cell {}",
-                py_str_repr(unknown_cells[0])
-            ));
-        }
-
-        // Build resource interner from all resource names in the snapshot.
-        let mut all_names: Vec<String> = Vec::with_capacity(16);
-        for w in &workloads {
-            for g in &w.gangs {
-                for (name, _) in &g.resources_per_replica.items {
-                    all_names.push(name.clone());
+        if !snap.leases.is_empty() {
+            let lookup: Option<FxHashMap<&str, usize>> = (snap.leases.len() > 256).then(|| {
+                snap.cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (c.cell_id.as_str(), i))
+                    .collect()
+            });
+            let mut min_unknown: Option<&str> = None;
+            for lease in &mut snap.leases {
+                let found = match &lookup {
+                    Some(m) => m.get(lease.cell_id.as_str()).copied(),
+                    None => snap
+                        .cells
+                        .binary_search_by(|c| c.cell_id.as_str().cmp(&lease.cell_id))
+                        .ok(),
+                };
+                match found {
+                    Some(idx) => lease.cell_idx = idx,
+                    None if min_unknown.is_none_or(|u| lease.cell_id.as_str() < u) => {
+                        min_unknown = Some(&lease.cell_id)
+                    }
+                    None => {}
                 }
             }
-        }
-        for c in &cells {
-            for (name, _) in &c.capacity.items {
-                all_names.push(name.clone());
+            if let Some(cid) = min_unknown {
+                return Err(format!(
+                    "lease references unknown cell {}",
+                    py_str_repr(cid)
+                ));
             }
-            for (name, _) in &c.unit_prices.items {
-                all_names.push(name.clone());
-            }
-            if let Some(ref max_r) = c.max_replica_resources {
-                for (name, _) in &max_r.items {
-                    all_names.push(name.clone());
-                }
-            }
-        }
-        for l in &leases {
-            for (name, _) in &l.resources.items {
-                all_names.push(name.clone());
-            }
-            for (name, _) in &l.resource_hours_reserved.items {
-                all_names.push(name.clone());
-            }
-        }
-        for q in &quotas {
-            for (name, _) in &q.limit.items {
-                all_names.push(name.clone());
-            }
-        }
-        for b in &budgets {
-            for (name, _) in &b.accelerator_hour_limits.items {
-                all_names.push(name.clone());
-            }
-            for (name, _) in &b.accelerator_hours_spent.items {
-                all_names.push(name.clone());
-            }
-        }
-        let interner = ResourceInterner::from_names(all_names);
-
-        // Sort cells once by cell_id so every scheduling pass scans in deterministic order.
-        let mut sorted_cells = cells;
-        sorted_cells.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
-        let mut cell_id_to_idx: FxHashMap<String, usize> =
-            FxHashMap::with_capacity_and_hasher(sorted_cells.len(), Default::default());
-        let mut fast_cells: Vec<FastCell> = Vec::with_capacity(sorted_cells.len());
-        let mut aggregate_capacity = FastVec::empty();
-        for (idx, cell) in sorted_cells.into_iter().enumerate() {
-            cell_id_to_idx.insert(cell.cell_id.clone(), idx);
-            let capacity = interner.intern_vec(&cell.capacity);
-            let unit_prices = interner.intern_vec(&cell.unit_prices);
-            let max_replica_resources = cell
-                .max_replica_resources
-                .as_ref()
-                .map(|v| interner.intern_vec(v));
-            let declares_prices = !unit_prices.is_empty();
-            if cell.enabled {
-                aggregate_capacity.add_assign(&capacity, self.prec);
-            }
-            fast_cells.push(FastCell {
-                cell,
-                capacity,
-                unit_prices,
-                max_replica_resources,
-                declares_prices,
-                alive: true,
-            });
-        }
-        let mut alive_cells = fast_cells.len();
-
-        // Check active lease overcommit per cell (before currency check, matching Python order).
-        let mut fast_leases: Vec<FastLease> = Vec::with_capacity(leases.len());
-        let mut check_usage_by_cell: FxHashMap<usize, FastVec> = FxHashMap::default();
-        for lease in leases {
-            let cell_idx = cell_id_to_idx[&lease.cell_id];
-            let resources = interner.intern_vec(&lease.resources);
-            let resource_hours_reserved = interner.intern_vec(&lease.resource_hours_reserved);
-            check_usage_by_cell
-                .entry(cell_idx)
-                .or_default()
-                .add_assign(&resources, self.prec);
-            let scopes = lease.identity.scopes();
-            fast_leases.push(FastLease {
-                lease,
-                cell_idx,
-                resources,
-                resource_hours_reserved,
-                scopes,
-            });
-        }
-        let mut overcommitted: Vec<&str> = check_usage_by_cell
-            .iter()
-            .filter_map(|(&cell_idx, used)| {
-                (!used.fits_within(&fast_cells[cell_idx].capacity))
-                    .then_some(fast_cells[cell_idx].cell.cell_id.as_str())
-            })
-            .collect();
-        if !overcommitted.is_empty() {
-            overcommitted.sort_unstable();
-            return Err(format!(
-                "active leases overcommit cell {}",
-                py_str_repr(overcommitted[0])
-            ));
         }
 
-        // Check budget currency.
-        let mut wrong_currencies: Vec<&str> = budgets
+        snap.canonicalize_interner();
+        let SchedulingSnapshot {
+            interner,
+            mut workloads,
+            mut cells,
+            leases,
+            quotas,
+            budgets,
+        } = snap;
+
+        if !leases.is_empty() {
+            let mut usage: FxHashMap<usize, FastVec> = FxHashMap::default();
+            for l in &leases {
+                usage
+                    .entry(l.cell_idx)
+                    .or_default()
+                    .add_assign(&l.resources, self.prec);
+            }
+            if let Some(cid) = usage
+                .iter()
+                .filter_map(|(&ci, u)| {
+                    (!u.fits_within(&cells[ci].capacity)).then_some(cells[ci].cell_id.as_str())
+                })
+                .min()
+            {
+                return Err(format!(
+                    "active leases overcommit cell {}",
+                    py_str_repr(cid)
+                ));
+            }
+        }
+
+        if let Some(cur) = budgets
             .iter()
             .filter_map(|b| (b.currency != self.currency).then_some(b.currency.as_str()))
-            .collect();
-        if !wrong_currencies.is_empty() {
-            wrong_currencies.sort_unstable();
+            .min()
+        {
             return Err(format!(
                 "budget currency {} does not match scheduler currency {}",
-                py_str_repr(wrong_currencies[0]),
+                py_str_repr(cur),
                 py_str_repr(&self.currency)
             ));
         }
 
-        // Build quota and budget maps.
-        let mut quota_by_scope: FxHashMap<IdentityScope, FastQuota> =
-            FxHashMap::with_capacity_and_hasher(quotas.len(), Default::default());
-        for q in quotas {
-            quota_by_scope.insert(
-                q.scope,
-                FastQuota {
-                    limit: interner.intern_vec(&q.limit),
-                    weight: q.weight,
-                },
-            );
-        }
-        let mut budget_by_scope: FxHashMap<IdentityScope, FastBudget> =
-            FxHashMap::with_capacity_and_hasher(budgets.len(), Default::default());
-        for b in budgets {
-            budget_by_scope.insert(
-                b.scope,
-                FastBudget {
-                    limit: b.limit,
-                    spent: b.spent,
-                    accelerator_hour_limits: interner.intern_vec(&b.accelerator_hour_limits),
-                    accelerator_hours_spent: interner.intern_vec(&b.accelerator_hours_spent),
-                    hard_limit: b.hard_limit,
-                },
-            );
+        let quota_map: FxHashMap<_, _> = quotas.into_iter().map(|q| (q.scope.clone(), q)).collect();
+        let budget_map: FxHashMap<_, _> =
+            budgets.into_iter().map(|b| (b.scope.clone(), b)).collect();
+        let mut acct = LeaseAccounting::new(!budget_map.is_empty(), self.prec);
+        for l in leases {
+            acct.add(l);
         }
 
-        let mut accounting =
-            LeaseAccounting::new(fast_cells.len(), !budget_by_scope.is_empty(), self.prec);
-        for lease in fast_leases {
-            accounting.add(lease);
-        }
-
-        // Pre-intern workloads and group by priority band.
-        let mut fast_workloads: Vec<FastWorkload> = Vec::with_capacity(workloads.len());
-        let mut by_priority: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for (idx, spec) in workloads.into_iter().enumerate() {
-            let mut gangs = Vec::with_capacity(spec.gangs.len());
-            let mut total_resources = FastVec::empty();
-            for g in &spec.gangs {
-                let rpr = interner.intern_vec(&g.resources_per_replica);
-                let g_total = rpr.scale(&Dec::from_i64(g.replicas), self.prec);
-                total_resources.add_assign(&g_total, self.prec);
-                gangs.push(FastGang {
-                    gang_id: g.gang_id.clone(),
-                    replicas: g.replicas,
-                    resources_per_replica: rpr,
-                    required_topology: g.required_topology.clone(),
-                });
-            }
-            let allocation_resources = match spec.worker_resource_scope {
-                WorkerResourceScope::PerWorker => {
-                    total_resources.scale(&Dec::from_u64(spec.worker_count as u64), self.prec)
-                }
-                WorkerResourceScope::AtomicCell => total_resources.clone(),
-            };
-            let scopes = spec.identity.scopes();
-            by_priority[spec.priority.as_i32() as usize].push(idx);
-            fast_workloads.push(FastWorkload {
-                spec,
-                gangs,
-                total_resources,
-                allocation_resources,
-                scopes,
-            });
-        }
-
-        let mut placements: Vec<PlacementDecision> = Vec::new();
-        let mut preemptions: Vec<PreemptionPlan> = Vec::new();
-        let mut infeasibilities: Vec<Infeasibility> = Vec::new();
-        let mut considered_order: Vec<String> = Vec::with_capacity(fast_workloads.len());
-
-        for priority_idx in (0..3).rev() {
-            let band = &by_priority[priority_idx];
-            if band.is_empty() {
-                continue;
-            }
-            let mut queue = {
-                let share_fn = |scope: &IdentityScope| {
-                    weighted_dominant_share(
-                        scope,
-                        &accounting,
-                        &quota_by_scope,
-                        &aggregate_capacity,
-                        self.prec,
-                    )
-                };
-                HierarchicalDrfQueue::new(band, &fast_workloads, &share_fn)
-            };
-
-            while !queue.is_empty() {
-                let w_idx = queue.pop();
-                let workload = &fast_workloads[w_idx];
-                considered_order.push(workload.spec.workload_id.clone());
-
-                let decision = self.schedule_one(
-                    workload,
-                    &fast_cells,
-                    alive_cells,
-                    &accounting,
-                    &quota_by_scope,
-                    &budget_by_scope,
-                    &interner,
+        let mut by_priority: [Vec<usize>; 3] = Default::default();
+        for (idx, w) in workloads.iter_mut().enumerate() {
+            let mut total = FastVec::empty();
+            for g in &w.gangs {
+                total.add_assign(
+                    &g.resources_per_replica
+                        .scale(&Dec::from_i64(g.replicas), self.prec),
+                    self.prec,
                 );
+            }
+            w.allocation_resources = match w.worker_resource_scope {
+                WorkerResourceScope::PerWorker => {
+                    total.scale(&Dec::from_u64(w.worker_count as u64), self.prec)
+                }
+                WorkerResourceScope::AtomicCell => total.clone(),
+            };
+            w.total_resources = total;
+            by_priority[w.priority.as_i32() as usize].push(idx);
+        }
 
-                match decision {
+        let mut alive_cells = cells.len();
+        let (mut placements, mut preemptions, mut infeasibilities) =
+            (Vec::new(), Vec::new(), Vec::new());
+        let mut considered_order = Vec::with_capacity(workloads.len());
+        let agg_cap: OnceCell<FastVec> = OnceCell::new();
+
+        macro_rules! dispatch {
+            ($w:expr) => {{
+                considered_order.push($w.workload_id.clone());
+                let pass = Pass {
+                    prec: self.prec,
+                    cells: &cells,
+                    alive_cells,
+                    acct: &acct,
+                    quotas: &quota_map,
+                    budgets: &budget_map,
+                    interner: &interner,
+                };
+                match pass.schedule_one($w) {
                     OneDecision::Placed { decision, leases } => {
                         placements.push(*decision);
-                        for lease in leases {
-                            accounting.add(lease);
+                        for l in leases {
+                            acct.add(l);
                         }
-                        let share_fn = |scope: &IdentityScope| {
-                            weighted_dominant_share(
-                                scope,
-                                &accounting,
-                                &quota_by_scope,
-                                &aggregate_capacity,
-                                self.prec,
-                            )
-                        };
-                        queue.refresh_scopes(&workload.scopes, &share_fn);
+                        true
                     }
                     OneDecision::Preempted {
                         plan,
@@ -826,25 +632,54 @@ impl Scheduler {
                         cell_idx,
                     } => {
                         preemptions.push(*plan);
-                        accounting.add(*replacement);
-                        let share_fn = |scope: &IdentityScope| {
-                            weighted_dominant_share(
-                                scope,
-                                &accounting,
-                                &quota_by_scope,
-                                &aggregate_capacity,
-                                self.prec,
-                            )
-                        };
-                        queue.refresh_scopes(&workload.scopes, &share_fn);
-                        if fast_cells[cell_idx].alive {
-                            fast_cells[cell_idx].alive = false;
+                        acct.add(*replacement);
+                        if cells[cell_idx].alive {
+                            cells[cell_idx].alive = false;
                             alive_cells -= 1;
                         }
+                        true
                     }
-                    OneDecision::Infeasible(infeasibility) => {
-                        infeasibilities.push(infeasibility);
+                    OneDecision::Infeasible(inf) => {
+                        infeasibilities.push(inf);
+                        false
                     }
+                }
+            }};
+        }
+
+        for prio in (0..3).rev() {
+            let band = &by_priority[prio];
+            if band.is_empty() {
+                continue;
+            }
+            if band.len() == 1 {
+                let _ = dispatch!(&workloads[band[0]]);
+                continue;
+            }
+            let share = |scope: &IdentityScope, acct: &LeaseAccounting, cells: &[CapacityCell]| {
+                let Some(usage) = acct.usage_by_scope.get(scope) else {
+                    return Dec::ZERO;
+                };
+                let agg = agg_cap.get_or_init(|| {
+                    let mut acc = FastVec::empty();
+                    for c in cells.iter().filter(|c| c.enabled) {
+                        acc.add_assign(&c.capacity, self.prec);
+                    }
+                    acc
+                });
+                match quota_map.get(scope) {
+                    Some(q) => usage
+                        .dominant_share(&agg.overlay(&q.limit), self.prec)
+                        .div(&q.weight, self.prec),
+                    None => usage.dominant_share(agg, self.prec),
+                }
+            };
+            let mut queue =
+                HierarchicalDrfQueue::new(band, &workloads, &|s| share(s, &acct, &cells));
+            while !queue.is_empty() {
+                let w = &workloads[queue.pop()];
+                if dispatch!(w) {
+                    queue.refresh_scopes(&w.scopes, &|s| share(s, &acct, &cells));
                 }
             }
         }
@@ -856,247 +691,185 @@ impl Scheduler {
             considered_order,
         })
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn schedule_one(
-        &self,
-        workload: &FastWorkload,
-        cells: &[FastCell],
-        alive_cells: usize,
-        accounting: &LeaseAccounting,
-        quotas: &FxHashMap<IdentityScope, FastQuota>,
-        budgets: &FxHashMap<IdentityScope, FastBudget>,
-        interner: &ResourceInterner,
-    ) -> OneDecision {
-        if workload.spec.cell_group_count > 1 {
-            return self.schedule_cell_group(
-                workload,
-                cells,
-                alive_cells,
-                accounting,
-                quotas,
-                budgets,
-                interner,
-            );
+impl<'a> Pass<'a> {
+    fn schedule_one(&self, w: &WorkloadSpec) -> OneDecision {
+        if w.cell_group_count > 1 {
+            return self.schedule_cell_group(w);
         }
-        if workload.spec.placement == PlacementMode::Elastic {
-            return self.schedule_elastic(
-                workload,
-                cells,
-                alive_cells,
-                accounting,
-                quotas,
-                budgets,
-                interner,
-            );
+        if w.placement == PlacementMode::Elastic {
+            return self.schedule_elastic(w);
         }
-        if alive_cells == 0 {
-            return OneDecision::Infeasible(Infeasibility {
-                workload_id: workload.spec.workload_id.clone(),
-                code: InfeasibilityCode::NoCells,
-                message: "no capacity cells are registered".to_string(),
-                cells: Vec::new(),
-            });
+        if self.alive_cells == 0 {
+            return no_cells_infeasible(&w.workload_id);
         }
 
-        let requested = &workload.allocation_resources;
-        let quota_failure =
-            self.quota_infeasibility(workload, requested, accounting, quotas, &[], interner);
+        let req = &w.allocation_resources;
+        let quota_fail = self.quota_infeasibility(w, req, &[]);
+        let dur_h =
+            Dec::from_i64(w.estimated_duration_seconds).div(&Dec::from_i64(3600), self.prec);
+        let res_h = req.scale(&dur_h, self.prec);
+        let has_hard = has_hard_budget(&w.scopes, self.budgets);
+        let uh = req.dot(&FastVec::empty(), self.prec);
+        let ur = uh.mul(&dur_h, self.prec);
 
-        let mut static_failures: Vec<CellInfeasibility> = Vec::new();
-        let mut feasible_indices: Vec<usize> = Vec::new();
-        for (cell_idx, cell) in cells.iter().enumerate() {
+        if quota_fail.is_none() {
+            let mut best: Option<(FastScore, Dec, Dec, Vec<i64>)> = None;
+            for (ci, cell) in self.cells.iter().enumerate() {
+                if !cell.alive
+                    || self
+                        .static_cell_failure::<false>(w, req, cell, true)
+                        .is_some()
+                    || (has_hard && !cell.declares_prices())
+                {
+                    continue;
+                }
+                let prefix = score_prefix(w, req, cell);
+                if best.as_ref().is_some_and(|(bs, ..)| prefix > bs.prefix) {
+                    continue;
+                }
+                let (hc, rc) = cell_costs(req, cell, &dur_h, &uh, &ur, self.prec);
+                if best
+                    .as_ref()
+                    .is_some_and(|(bs, ..)| score_cannot_beat(prefix, &rc, bs))
+                {
+                    continue;
+                }
+                if !self.budgets.is_empty() && !self.budget_allows(&w.scopes, &rc, &res_h) {
+                    continue;
+                }
+                let (busy, chips) = self.cell_occupancy::<false>(w, ci, cell);
+                if busy.is_some() {
+                    continue;
+                }
+                let rem = self.acct.remaining_fast(ci, &cell.capacity);
+                if !req.fits_within(&rem) {
+                    continue;
+                }
+                let score = FastScore {
+                    prefix,
+                    estimated_cost: rc.clone(),
+                    fractional_waste: self.fractional_waste(req, cell, &rem),
+                    cell_idx: ci,
+                };
+                if best.as_ref().is_none_or(|(bs, ..)| score < *bs) {
+                    best = Some((score, hc, rc, chips));
+                }
+            }
+            if let Some((score, hc, rc, chips)) = best {
+                let cell = &self.cells[score.cell_idx];
+                let (lease, fl) =
+                    self.make_lease_pair(w, req, score.cell_idx, hc, rc, &res_h, chips);
+                return OneDecision::Placed {
+                    decision: Box::new(PlacementDecision {
+                        workload_id: w.workload_id.clone(),
+                        lease,
+                        score: score.prefix.into_score(
+                            score.estimated_cost,
+                            score.fractional_waste,
+                            cell.cell_id.clone(),
+                        ),
+                        member_leases: Vec::new(),
+                    }),
+                    leases: vec![fl],
+                };
+            }
+        }
+
+        let mut static_f = Vec::new();
+        let mut feasible = Vec::new();
+        for (ci, cell) in self.cells.iter().enumerate() {
             if !cell.alive {
                 continue;
             }
-            if let Some(failure) = self.static_cell_failure(workload, requested, cell, true) {
-                static_failures.push(failure);
-            } else {
-                feasible_indices.push(cell_idx);
+            match self.static_cell_failure::<true>(w, req, cell, true) {
+                Some(f) => static_f.push(f),
+                None => feasible.push(ci),
             }
         }
-        if feasible_indices.is_empty() {
-            return OneDecision::Infeasible(summarize_static_failures(
-                &workload.spec.workload_id,
-                static_failures,
-            ));
+        if feasible.is_empty() {
+            return OneDecision::Infeasible(summarize_static_failures(&w.workload_id, static_f));
         }
 
-        let duration_hours = Dec::from_i64(workload.spec.estimated_duration_seconds)
-            .div(&Dec::from_i64(3600), self.prec);
-        let resource_hours = requested.scale(&duration_hours, self.prec);
-        let has_hard_budget = has_hard_budget_for_workload(&workload.scopes, budgets);
-
-        let mut best_placement: Option<(PlacementScore, usize, Dec, Dec, Vec<i64>)> = None;
-        let mut dynamic_failures: Vec<CellInfeasibility> = Vec::new();
-        let mut budget_allowed_indices: Vec<usize> = Vec::new();
-
-        for &cell_idx in &feasible_indices {
-            let cell = &cells[cell_idx];
-            let hourly_cost = requested.dot(&cell.unit_prices, self.prec);
-            let reserved_cost = hourly_cost.mul(&duration_hours, self.prec);
-            if has_hard_budget && !cell.declares_prices {
-                dynamic_failures.push(CellInfeasibility {
-                    cell_id: cell.cell.cell_id.clone(),
-                    code: InfeasibilityCode::UnpricedCell,
-                    message: "cell declares no unit prices at all, so its cost is unknown; a hard budget cannot be enforced against unknown prices".to_string(),
-                });
+        let mut dyn_f = Vec::new();
+        let mut budget_ok = Vec::new();
+        for &ci in &feasible {
+            let cell = &self.cells[ci];
+            let (_, rc) = cell_costs(req, cell, &dur_h, &uh, &ur, self.prec);
+            if has_hard && !cell.declares_prices() {
+                dyn_f.push(cell_fail(
+                    &cell.cell_id,
+                    InfeasibilityCode::UnpricedCell,
+                    UNPRICED_MSG,
+                ));
                 continue;
             }
-            if !budgets.is_empty()
-                && !self.budget_allows(
-                    &workload.scopes,
-                    &reserved_cost,
-                    &resource_hours,
-                    accounting,
-                    budgets,
-                )
-            {
-                dynamic_failures.push(CellInfeasibility {
-                    cell_id: cell.cell.cell_id.clone(),
-                    code: InfeasibilityCode::BudgetExceeded,
-                    message: format!(
+            if !self.budgets.is_empty() && !self.budget_allows(&w.scopes, &rc, &res_h) {
+                dyn_f.push(cell_fail(
+                    &cell.cell_id,
+                    InfeasibilityCode::BudgetExceeded,
+                    format!(
                         "reservation cost {} exceeds an ancestor budget",
-                        reserved_cost.to_sci_string()
+                        rc.to_sci_string()
                     ),
-                });
+                ));
                 continue;
             }
-            budget_allowed_indices.push(cell_idx);
-
-            let (busy_reason, chips) =
-                self.cell_occupancy(workload, cell_idx, cell, accounting, interner);
-            let cell_empty = !accounting.cell_has_leases(cell_idx);
-            let remaining_owned;
-            let remaining: &FastVec = if cell_empty {
-                &cell.capacity
+            budget_ok.push(ci);
+            let (busy, _) = self.cell_occupancy::<true>(w, ci, cell);
+            let (code, msg) = if let Some(ref qf) = quota_fail {
+                (InfeasibilityCode::QuotaExceeded, qf.message.clone())
+            } else if let Some(reason) = busy {
+                (InfeasibilityCode::InsufficientCapacity, reason)
             } else {
-                remaining_owned = accounting.remaining(cell_idx, &cell.capacity);
-                &remaining_owned
+                let rem = self.acct.remaining(ci, &cell.capacity);
+                (
+                    InfeasibilityCode::InsufficientCapacity,
+                    format!(
+                        "gang requires {}, available {}",
+                        self.interner.py_dict_repr(req),
+                        self.interner.py_dict_repr(&rem)
+                    ),
+                )
             };
-
-            if busy_reason.is_none() && requested.fits_within(remaining) && quota_failure.is_none()
-            {
-                let score = self.placement_score(
-                    workload,
-                    requested,
-                    cell,
-                    remaining,
-                    reserved_cost.clone(),
-                );
-                let is_better = match &best_placement {
-                    None => true,
-                    Some((best_score, ..)) => score < *best_score,
-                };
-                if is_better {
-                    best_placement = Some((score, cell_idx, hourly_cost, reserved_cost, chips));
-                }
-            } else {
-                let (code, message) = if let Some(ref qf) = quota_failure {
-                    (InfeasibilityCode::QuotaExceeded, qf.message.clone())
-                } else if let Some(reason) = busy_reason {
-                    (InfeasibilityCode::InsufficientCapacity, reason)
-                } else {
-                    let rem_exact = accounting.remaining(cell_idx, &cell.capacity);
-                    (
-                        InfeasibilityCode::InsufficientCapacity,
-                        format!(
-                            "gang requires {}, available {}",
-                            interner.py_dict_repr(requested),
-                            interner.py_dict_repr(&rem_exact)
-                        ),
-                    )
-                };
-                dynamic_failures.push(CellInfeasibility {
-                    cell_id: cell.cell.cell_id.clone(),
-                    code,
-                    message,
-                });
-            }
+            dyn_f.push(cell_fail(&cell.cell_id, code, msg));
         }
 
-        if let Some((score, cell_idx, hourly_cost, reserved_cost, chips)) = best_placement {
-            let cell = &cells[cell_idx];
-            let lease = make_lease(
-                &workload.spec,
-                requested,
-                &cell.cell.cell_id,
-                hourly_cost,
-                reserved_cost,
-                &resource_hours,
-                chips,
-                interner,
-            );
-            let fast_lease = FastLease {
-                lease: lease.clone(),
-                cell_idx,
-                resources: requested.clone(),
-                resource_hours_reserved: resource_hours,
-                scopes: workload.scopes.clone(),
-            };
-            return OneDecision::Placed {
-                decision: Box::new(PlacementDecision {
-                    workload_id: workload.spec.workload_id.clone(),
-                    lease,
-                    score,
-                    member_leases: Vec::new(),
-                }),
-                leases: vec![fast_lease],
-            };
-        }
-
-        // Preemption phase (chip shares never preempt).
-        let mut best_preemption: Option<PreemptionCandidate> = None;
-        let mut unsafe_preemption = false;
-        if workload.spec.tpu_chip_count.is_none() {
-            for &cell_idx in &budget_allowed_indices {
-                let (candidate, is_unsafe) = self.preemption_candidate(
-                    workload,
-                    requested,
-                    cell_idx,
-                    &cells[cell_idx],
-                    &duration_hours,
-                    &resource_hours,
-                    accounting,
-                    quotas,
-                    interner,
-                );
-                unsafe_preemption |= is_unsafe;
-                if let Some(cand) = candidate {
-                    let better = match &best_preemption {
-                        None => true,
-                        Some(prev) => cand.sort_key < prev.sort_key,
-                    };
-                    if better {
-                        best_preemption = Some(cand);
+        let mut best_preempt: Option<PreemptionCandidate> = None;
+        let mut unsafe_preempt = false;
+        if w.tpu_chip_count.is_none() {
+            for &ci in &budget_ok {
+                let (cand, is_unsafe) = self.preemption_candidate(w, req, ci, &dur_h, &res_h);
+                unsafe_preempt |= is_unsafe;
+                if let Some(c) = cand {
+                    if best_preempt
+                        .as_ref()
+                        .is_none_or(|p| c.sort_key < p.sort_key)
+                    {
+                        best_preempt = Some(c);
                     }
                 }
             }
         }
-        if let Some(chosen) = best_preemption {
-            let replacement = FastLease {
-                lease: chosen.plan.replacement_lease.clone(),
-                cell_idx: chosen.replacement_cell_idx,
-                resources: chosen.replacement_resources,
-                resource_hours_reserved: chosen.replacement_resource_hours,
-                scopes: workload.scopes.clone(),
-            };
+        if let Some(chosen) = best_preempt {
+            let cell_idx = chosen.replacement.cell_idx;
             return OneDecision::Preempted {
                 plan: Box::new(chosen.plan),
-                replacement: Box::new(replacement),
-                cell_idx: chosen.replacement_cell_idx,
+                replacement: Box::new(chosen.replacement),
+                cell_idx,
             };
         }
 
-        let (code, message) = if budget_allowed_indices.is_empty() {
-            if !dynamic_failures.is_empty()
-                && dynamic_failures
+        let (code, message) = if budget_ok.is_empty() {
+            if !dyn_f.is_empty()
+                && dyn_f
                     .iter()
                     .all(|f| f.code == InfeasibilityCode::UnpricedCell)
             {
                 (
                     InfeasibilityCode::UnpricedCell,
-                    "every feasible cell lacks declared prices entirely, so costs are unknown; hard budgets cannot be enforced against unknown prices".to_string(),
+                    ALL_UNPRICED_MSG.to_string(),
                 )
             } else {
                 (
@@ -1104,9 +877,9 @@ impl Scheduler {
                     "every feasible cell exceeds an ancestor budget".to_string(),
                 )
             }
-        } else if let Some(qf) = quota_failure {
+        } else if let Some(qf) = quota_fail {
             (InfeasibilityCode::QuotaExceeded, qf.message)
-        } else if unsafe_preemption {
+        } else if unsafe_preempt {
             (
                 InfeasibilityCode::PreemptionUnsafe,
                 "capacity exists only behind lower-priority leases that cannot be safely preempted"
@@ -1118,188 +891,103 @@ impl Scheduler {
                 "no feasible cell has enough unleased or safely reclaimable capacity for the whole gang".to_string(),
             )
         };
-        dynamic_failures.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
-        OneDecision::Infeasible(Infeasibility {
-            workload_id: workload.spec.workload_id.clone(),
-            code,
-            message,
-            cells: dynamic_failures,
-        })
+        dyn_f.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
+        infeasible(&w.workload_id, code, message, dyn_f)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn schedule_elastic(
-        &self,
-        workload: &FastWorkload,
-        cells: &[FastCell],
-        alive_cells: usize,
-        accounting: &LeaseAccounting,
-        quotas: &FxHashMap<IdentityScope, FastQuota>,
-        budgets: &FxHashMap<IdentityScope, FastBudget>,
-        interner: &ResourceInterner,
-    ) -> OneDecision {
-        if workload.spec.worker_resource_scope != WorkerResourceScope::PerWorker {
-            return OneDecision::Infeasible(Infeasibility {
-                workload_id: workload.spec.workload_id.clone(),
-                code: InfeasibilityCode::HardConstraint,
-                message: "elastic placement requires a per-worker resource scope; a gang that encodes a whole atomic cell has no per-worker shape to pack".to_string(),
-                cells: Vec::new(),
-            });
-        }
-        if alive_cells == 0 {
-            return OneDecision::Infeasible(Infeasibility {
-                workload_id: workload.spec.workload_id.clone(),
-                code: InfeasibilityCode::NoCells,
-                message: "no capacity cells are registered".to_string(),
-                cells: Vec::new(),
-            });
-        }
-
-        let per_worker = &workload.total_resources;
-        let need = workload.spec.worker_count;
-        let requested_total = per_worker.scale(&Dec::from_u64(need as u64), self.prec);
-        let quota_failure = self.quota_infeasibility(
-            workload,
-            &requested_total,
-            accounting,
-            quotas,
-            &[],
-            interner,
-        );
-
-        let duration_hours = Dec::from_i64(workload.spec.estimated_duration_seconds)
-            .div(&Dec::from_i64(3600), self.prec);
-        let has_hard_budget = has_hard_budget_for_workload(&workload.scopes, budgets);
-
-        let mut static_failures: Vec<CellInfeasibility> = Vec::new();
-        let mut dynamic_failures: Vec<CellInfeasibility> = Vec::new();
-        let mut candidates: Vec<CandidatePack> = Vec::new();
-
-        // Cache per_cell and resource_hours by cell worker_count to avoid repeated scaling across 10k cells.
-        let mut per_cell_cache: FxHashMap<usize, (FastVec, FastVec)> = FxHashMap::default();
-
-        for (cell_idx, cell) in cells.iter().enumerate() {
-            if !cell.alive {
-                continue;
-            }
-            let wc = cell.cell.worker_count;
-            let (per_cell, _) = per_cell_cache.entry(wc).or_insert_with(|| {
-                let pc = per_worker.scale(&Dec::from_u64(wc as u64), self.prec);
-                let rh = pc.scale(&duration_hours, self.prec);
-                (pc, rh)
-            });
-            if let Some(failure) = self.static_cell_failure(workload, per_cell, cell, false) {
-                static_failures.push(failure);
-                continue;
-            }
-            if wc > need {
-                continue;
-            }
-            let exclusive_busy =
-                cell.cell.exclusive_workloads && accounting.cell_has_leases(cell_idx);
-            let cell_empty = !accounting.cell_has_leases(cell_idx);
-            let remaining_owned;
-            let remaining: &FastVec = if cell_empty {
-                &cell.capacity
-            } else {
-                remaining_owned = accounting.remaining(cell_idx, &cell.capacity);
-                &remaining_owned
-            };
-            if exclusive_busy || !per_cell.fits_within(remaining) {
-                let message = if exclusive_busy {
-                    "cell permits exactly one active workload".to_string()
-                } else {
-                    let rem_exact = accounting.remaining(cell_idx, &cell.capacity);
-                    format!(
-                        "packed workers require {}, available {}",
-                        interner.py_dict_repr(per_cell),
-                        interner.py_dict_repr(&rem_exact)
-                    )
-                };
-                dynamic_failures.push(CellInfeasibility {
-                    cell_id: cell.cell.cell_id.clone(),
-                    code: InfeasibilityCode::InsufficientCapacity,
-                    message,
-                });
-                continue;
-            }
-            let (per_cell_ref, resource_hours_ref) = &per_cell_cache[&wc];
-            let hourly_cost = per_cell_ref.dot(&cell.unit_prices, self.prec);
-            let reserved_cost = hourly_cost.mul(&duration_hours, self.prec);
-            if has_hard_budget && !cell.declares_prices {
-                dynamic_failures.push(CellInfeasibility {
-                    cell_id: cell.cell.cell_id.clone(),
-                    code: InfeasibilityCode::UnpricedCell,
-                    message: "cell declares no unit prices at all, so its cost is unknown"
-                        .to_string(),
-                });
-                continue;
-            }
-            let score = self.placement_score(
-                workload,
-                per_cell_ref,
-                cell,
-                remaining,
-                reserved_cost.clone(),
+    fn schedule_elastic(&self, w: &WorkloadSpec) -> OneDecision {
+        if w.worker_resource_scope != WorkerResourceScope::PerWorker {
+            return infeasible(
+                &w.workload_id,
+                InfeasibilityCode::HardConstraint,
+                "elastic placement requires a per-worker resource scope; a gang that encodes a whole atomic cell has no per-worker shape to pack",
+                Vec::new(),
             );
-            candidates.push(CandidatePack {
-                cell_idx,
-                hourly_cost,
-                reserved_cost,
-                resource_hours: resource_hours_ref.clone(),
-                score,
-            });
+        }
+        if self.alive_cells == 0 {
+            return no_cells_infeasible(&w.workload_id);
         }
 
-        if let Some(qf) = quota_failure {
+        let per_w = &w.total_resources;
+        let need = w.worker_count;
+        if let Some(qf) =
+            self.quota_infeasibility(w, &per_w.scale(&Dec::from_u64(need as u64), self.prec), &[])
+        {
             return OneDecision::Infeasible(qf);
         }
 
-        candidates.sort_by(|a, b| {
-            cells[b.cell_idx]
-                .cell
+        let dur_h =
+            Dec::from_i64(w.estimated_duration_seconds).div(&Dec::from_i64(3600), self.prec);
+        let has_hard = has_hard_budget(&w.scopes, self.budgets);
+        let prune = self.budgets.is_empty();
+        let mut width_cache: FxHashMap<usize, (FastVec, FastVec, Dec, Dec)> = FxHashMap::default();
+        let mut cands = Vec::new();
+        let mut by_width: FxHashMap<usize, BinaryHeap<CandidatePack>> = FxHashMap::default();
+
+        for (ci, cell) in self.cells.iter().enumerate() {
+            if !cell.alive || cell.worker_count > need {
+                continue;
+            }
+            let wc = cell.worker_count;
+            let (pc, rh, uh, ur) = width_cache.entry(wc).or_insert_with(|| {
+                let pc = per_w.scale(&Dec::from_u64(wc as u64), self.prec);
+                let rh = pc.scale(&dur_h, self.prec);
+                let uh = pc.dot(&FastVec::empty(), self.prec);
+                let ur = uh.mul(&dur_h, self.prec);
+                (pc, rh, uh, ur)
+            });
+            let spec = CostSpec {
+                req: pc,
+                res_h: rh,
+                dur_h: &dur_h,
+                uh,
+                ur,
+                has_hard,
+                req_wc_eq: false,
+            };
+            let heap = prune.then(|| (by_width.entry(wc).or_default(), need / wc));
+            if let Some(c) =
+                self.eval_pack_cell(w, ci, &spec, heap.as_ref().map(|(h, cap)| (&**h, *cap)))
+            {
+                match heap {
+                    Some((h, cap)) => push_top_k(h, cap, c),
+                    None => cands.push(c),
+                }
+            }
+        }
+        if prune {
+            cands.extend(by_width.into_values().flatten());
+        }
+        cands.sort_by(|a, b| {
+            self.cells[b.cell_idx]
                 .worker_count
-                .cmp(&cells[a.cell_idx].cell.worker_count)
+                .cmp(&self.cells[a.cell_idx].worker_count)
                 .then_with(|| a.score.cmp(&b.score))
-                .then_with(|| {
-                    cells[a.cell_idx]
-                        .cell
-                        .cell_id
-                        .cmp(&cells[b.cell_idx].cell.cell_id)
-                })
         });
 
-        // DP 1: fewest-cell subset for every reachable worker total `0..=need`.
-        // Candidates are grouped contiguously by descending width. For any width `w`,
-        // at most `need / w` cells can ever participate in a subset summing to `<= need`,
-        // so processing additional cells of width `w` is a mathematical no-op.
         let mut packs: Vec<Option<Vec<usize>>> = vec![None; need + 1];
         packs[0] = Some(Vec::new());
-        let mut last_width = 0usize;
-        let mut seen_this_width = 0usize;
-        for (index, cand) in candidates.iter().enumerate() {
-            let width = cells[cand.cell_idx].cell.worker_count;
-            if width == last_width {
-                seen_this_width += 1;
+        let mut last_w = 0usize;
+        let mut seen_w = 0usize;
+        for (i, c) in cands.iter().enumerate() {
+            let width = self.cells[c.cell_idx].worker_count;
+            seen_w = if width == last_w {
+                seen_w + 1
             } else {
-                last_width = width;
-                seen_this_width = 1;
-            }
-            if seen_this_width > need / width {
+                last_w = width;
+                1
+            };
+            if seen_w > need / width {
                 continue;
             }
             for total in (0..=(need - width)).rev() {
-                if let Some(ref members) = packs[total] {
-                    let combined = total + width;
-                    let replace = match &packs[combined] {
-                        None => true,
-                        Some(prev) => members.len() + 1 < prev.len(),
-                    };
-                    if replace {
-                        let mut next = Vec::with_capacity(members.len() + 1);
-                        next.extend_from_slice(members);
-                        next.push(index);
-                        packs[combined] = Some(next);
+                if let Some(ref m) = packs[total] {
+                    let comb = total + width;
+                    if packs[comb].as_ref().is_none_or(|p| m.len() + 1 < p.len()) {
+                        let mut next = Vec::with_capacity(m.len() + 1);
+                        next.extend_from_slice(m);
+                        next.push(i);
+                        packs[comb] = Some(next);
                     }
                 }
             }
@@ -1307,690 +995,558 @@ impl Scheduler {
 
         let packed = (0..=need).rev().find(|&t| packs[t].is_some()).unwrap_or(0);
         if packed < need {
-            if candidates.is_empty() && !static_failures.is_empty() {
-                return OneDecision::Infeasible(summarize_static_failures(
-                    &workload.spec.workload_id,
-                    static_failures,
-                ));
+            for c in self.cells.iter().filter(|c| c.alive) {
+                width_cache.entry(c.worker_count).or_insert_with(|| {
+                    (
+                        per_w.scale(&Dec::from_u64(c.worker_count as u64), self.prec),
+                        FastVec::empty(),
+                        Dec::ZERO,
+                        Dec::ZERO,
+                    )
+                });
             }
-            let mut all_failures = static_failures;
-            all_failures.extend(dynamic_failures);
-            all_failures.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
-            return OneDecision::Infeasible(Infeasibility {
-                workload_id: workload.spec.workload_id.clone(),
-                code: InfeasibilityCode::InsufficientCapacity,
-                message: format!(
+            let (mut all, dyn_f) = self.collect_pack_failures(
+                w,
+                has_hard,
+                false,
+                Some(need),
+                "packed workers require",
+                ELASTIC_UNPRICED_MSG,
+                |c| &width_cache[&c.worker_count].0,
+            );
+            if cands.is_empty() && !all.is_empty() {
+                return OneDecision::Infeasible(summarize_static_failures(&w.workload_id, all));
+            }
+            all.extend(dyn_f);
+            all.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
+            return infeasible(
+                &w.workload_id,
+                InfeasibilityCode::InsufficientCapacity,
+                format!(
                     "elastic placement requires {need} workers; warm cells cover {packed} and no cell fits the remaining {}",
                     need - packed
                 ),
-                cells: all_failures,
-            });
+                all,
+            );
         }
 
-        let mut selected_indices = packs[need].take().expect("packed == need");
-        let mut total_reserved_cost = Dec::ZERO;
-        let mut total_resource_hours = FastVec::empty();
-        for &idx in &selected_indices {
-            total_reserved_cost =
-                total_reserved_cost.add(&candidates[idx].reserved_cost, self.prec);
-            total_resource_hours.add_assign(&candidates[idx].resource_hours, self.prec);
-        }
+        let mut selected = packs[need].take().expect("packed == need");
+        let (mut total_cost, total_hours) = sum_pack_totals(&cands, &selected, self.prec);
 
-        if !budgets.is_empty()
-            && !self.budget_allows(
-                &workload.scopes,
-                &total_reserved_cost,
-                &total_resource_hours,
-                accounting,
-                budgets,
-            )
-        {
-            // DP 2: cheapest pack at each `(total, count)`, then choose fewest affordable worlds.
-            // Prune candidates of width `w` when `need / w` strictly-earlier candidates of the
-            // same width already have cost `<= candidate.reserved_cost` (mathematically exact).
-            let mut affordable: FxHashMap<(usize, usize), (Dec, Vec<usize>)> = FxHashMap::default();
-            affordable.insert((0, 0), (Dec::ZERO, Vec::new()));
-            let mut cheapest_by_width: FxHashMap<usize, BinaryHeap<Dec>> = FxHashMap::default();
-
-            for (index, cand) in candidates.iter().enumerate() {
-                let width = cells[cand.cell_idx].cell.worker_count;
-                let max_useful = need / width;
-                let heap = cheapest_by_width.entry(width).or_default();
-                if heap.len() >= max_useful {
-                    if let Some(worst) = heap.peek() {
-                        if cand.reserved_cost >= *worst {
-                            continue;
-                        }
-                    }
-                    heap.pop();
-                }
-                heap.push(cand.reserved_cost.clone());
-
-                let snapshot: AffordableSnapshot =
-                    affordable.iter().map(|(&k, v)| (k, v.clone())).collect();
-                for ((total, count), (cost, members)) in snapshot {
-                    let combined = total + width;
-                    if combined > need {
+        if !self.budgets.is_empty() && !self.budget_allows(&w.scopes, &total_cost, &total_hours) {
+            let mut aff: FxHashMap<(usize, usize), (Dec, Vec<usize>)> = FxHashMap::default();
+            aff.insert((0, 0), (Dec::ZERO, Vec::new()));
+            let mut cheapest: FxHashMap<usize, BinaryHeap<Dec>> = FxHashMap::default();
+            for (i, c) in cands.iter().enumerate() {
+                let width = self.cells[c.cell_idx].worker_count;
+                let h = cheapest.entry(width).or_default();
+                if h.len() >= need / width {
+                    if h.peek().is_some_and(|worst| c.reserved_cost >= *worst) {
                         continue;
                     }
-                    let key = (combined, count + 1);
-                    let price = cost.add(&cand.reserved_cost, self.prec);
-                    let better = match affordable.get(&key) {
-                        None => true,
-                        Some((prior_price, _)) => price < *prior_price,
-                    };
-                    if better {
-                        let mut next = Vec::with_capacity(members.len() + 1);
-                        next.extend_from_slice(&members);
-                        next.push(index);
-                        affordable.insert(key, (price, next));
+                    h.pop();
+                }
+                h.push(c.reserved_cost.clone());
+                for ((tot, cnt), (cost, m)) in
+                    aff.iter().map(|(&k, v)| (k, v.clone())).collect::<Vec<_>>()
+                {
+                    let comb = tot + width;
+                    if comb <= need {
+                        let key = (comb, cnt + 1);
+                        let price = cost.add(&c.reserved_cost, self.prec);
+                        if aff.get(&key).is_none_or(|(p, _)| price < *p) {
+                            let mut next = Vec::with_capacity(m.len() + 1);
+                            next.extend_from_slice(&m);
+                            next.push(i);
+                            aff.insert(key, (price, next));
+                        }
                     }
                 }
             }
-
-            let mut alternatives: Vec<(usize, Dec, Vec<usize>)> = affordable
+            let mut alts: Vec<_> = aff
                 .into_iter()
-                .filter_map(|((total, count), (cost, members))| {
-                    (total == need).then_some((count, cost, members))
-                })
+                .filter_map(|((t, c), (cost, m))| (t == need).then_some((c, cost, m)))
                 .collect();
-            alternatives.sort();
-
-            let mut found = false;
-            for (_count, cost, members) in alternatives {
-                if self.budget_allows(
-                    &workload.scopes,
-                    &cost,
-                    &total_resource_hours,
-                    accounting,
-                    budgets,
-                ) {
-                    selected_indices = members;
-                    total_reserved_cost = cost;
-                    found = true;
-                    break;
+            alts.sort();
+            match alts
+                .into_iter()
+                .find(|(_, cost, _)| self.budget_allows(&w.scopes, cost, &total_hours))
+            {
+                Some((_, cost, members)) => {
+                    selected = members;
+                    total_cost = cost;
+                }
+                None => {
+                    return infeasible(
+                        &w.workload_id,
+                        InfeasibilityCode::BudgetExceeded,
+                        format!(
+                            "elastic reservation cost {} exceeds an ancestor budget",
+                            total_cost.to_sci_string()
+                        ),
+                        Vec::new(),
+                    );
                 }
             }
-            if !found {
-                return OneDecision::Infeasible(Infeasibility {
-                    workload_id: workload.spec.workload_id.clone(),
-                    code: InfeasibilityCode::BudgetExceeded,
-                    message: format!(
-                        "elastic reservation cost {} exceeds an ancestor budget",
-                        total_reserved_cost.to_sci_string()
-                    ),
-                    cells: Vec::new(),
-                });
-            }
         }
 
-        let mut leases: Vec<CapacityLease> = Vec::with_capacity(selected_indices.len());
-        let mut fast_leases: Vec<FastLease> = Vec::with_capacity(selected_indices.len());
-        let mut cost_unknown = false;
-        let mut total_waste = Dec::ZERO;
-        for &idx in &selected_indices {
-            let cand = &candidates[idx];
-            let cell = &cells[cand.cell_idx];
-            let per_cell = &per_cell_cache[&cell.cell.worker_count].0;
-            cost_unknown |= cand.score.cost_unknown;
-            total_waste = total_waste.add(&cand.score.fractional_waste, self.prec);
-            let lease = make_lease(
-                &workload.spec,
-                per_cell,
-                &cell.cell.cell_id,
-                cand.hourly_cost.clone(),
-                cand.reserved_cost.clone(),
-                &cand.resource_hours,
-                Vec::new(),
-                interner,
-            );
-            fast_leases.push(FastLease {
-                lease: lease.clone(),
-                cell_idx: cand.cell_idx,
-                resources: per_cell.clone(),
-                resource_hours_reserved: cand.resource_hours.clone(),
-                scopes: workload.scopes.clone(),
-            });
-            leases.push(lease);
-        }
-        let leader = &candidates[selected_indices[0]].score;
-        let score = PlacementScore {
-            preferred_cell_rank: leader.preferred_cell_rank,
-            preferred_label_misses: leader.preferred_label_misses,
-            route_priority: leader.route_priority,
-            capacity_class_rank: leader.capacity_class_rank,
-            startup_latency_seconds: leader.startup_latency_seconds,
-            cost_unknown,
-            estimated_cost: total_reserved_cost,
-            fractional_waste: total_waste,
-            cell_id: leader.cell_id.clone(),
-        };
-        let leader_lease = leases.remove(0);
-        OneDecision::Placed {
-            decision: Box::new(PlacementDecision {
-                workload_id: workload.spec.workload_id.clone(),
-                lease: leader_lease,
-                score,
-                member_leases: leases,
-            }),
-            leases: fast_leases,
-        }
+        self.finalize_multi_cell(w, &cands, &selected, total_cost, |c| {
+            &width_cache[&c.worker_count].0
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn schedule_cell_group(
-        &self,
-        workload: &FastWorkload,
-        cells: &[FastCell],
-        alive_cells: usize,
-        accounting: &LeaseAccounting,
-        quotas: &FxHashMap<IdentityScope, FastQuota>,
-        budgets: &FxHashMap<IdentityScope, FastBudget>,
-        interner: &ResourceInterner,
-    ) -> OneDecision {
-        if alive_cells == 0 {
-            return OneDecision::Infeasible(Infeasibility {
-                workload_id: workload.spec.workload_id.clone(),
-                code: InfeasibilityCode::NoCells,
-                message: "no capacity cells are registered".to_string(),
-                cells: Vec::new(),
-            });
+    fn schedule_cell_group(&self, w: &WorkloadSpec) -> OneDecision {
+        if self.alive_cells == 0 {
+            return no_cells_infeasible(&w.workload_id);
         }
-
-        let group_count = workload.spec.cell_group_count;
-        let requested = &workload.allocation_resources;
-        let requested_total = requested.scale(&Dec::from_u64(group_count as u64), self.prec);
-        let quota_failure = self.quota_infeasibility(
-            workload,
-            &requested_total,
-            accounting,
-            quotas,
-            &[],
-            interner,
-        );
-
-        let duration_hours = Dec::from_i64(workload.spec.estimated_duration_seconds)
-            .div(&Dec::from_i64(3600), self.prec);
-        let resource_hours = requested.scale(&duration_hours, self.prec);
-        let has_hard_budget = has_hard_budget_for_workload(&workload.scopes, budgets);
-
-        let mut static_failures: Vec<CellInfeasibility> = Vec::new();
-        let mut dynamic_failures: Vec<CellInfeasibility> = Vec::new();
-        let mut candidates: Vec<CandidatePack> = Vec::new();
-
-        for (cell_idx, cell) in cells.iter().enumerate() {
-            if !cell.alive {
-                continue;
-            }
-            if let Some(failure) = self.static_cell_failure(workload, requested, cell, true) {
-                static_failures.push(failure);
-                continue;
-            }
-            let exclusive_busy =
-                cell.cell.exclusive_workloads && accounting.cell_has_leases(cell_idx);
-            let cell_empty = !accounting.cell_has_leases(cell_idx);
-            let remaining_owned;
-            let remaining: &FastVec = if cell_empty {
-                &cell.capacity
-            } else {
-                remaining_owned = accounting.remaining(cell_idx, &cell.capacity);
-                &remaining_owned
-            };
-            if exclusive_busy || !requested.fits_within(remaining) {
-                let message = if exclusive_busy {
-                    "cell permits exactly one active workload".to_string()
-                } else {
-                    let rem_exact = accounting.remaining(cell_idx, &cell.capacity);
-                    format!(
-                        "pod requires {}, available {}",
-                        interner.py_dict_repr(requested),
-                        interner.py_dict_repr(&rem_exact)
-                    )
-                };
-                dynamic_failures.push(CellInfeasibility {
-                    cell_id: cell.cell.cell_id.clone(),
-                    code: InfeasibilityCode::InsufficientCapacity,
-                    message,
-                });
-                continue;
-            }
-            let hourly_cost = requested.dot(&cell.unit_prices, self.prec);
-            let reserved_cost = hourly_cost.mul(&duration_hours, self.prec);
-            if has_hard_budget && !cell.declares_prices {
-                dynamic_failures.push(CellInfeasibility {
-                    cell_id: cell.cell.cell_id.clone(),
-                    code: InfeasibilityCode::UnpricedCell,
-                    message: "cell declares no unit prices at all, so its cost is unknown; a hard budget cannot be enforced against unknown prices".to_string(),
-                });
-                continue;
-            }
-            let score =
-                self.placement_score(workload, requested, cell, remaining, reserved_cost.clone());
-            candidates.push(CandidatePack {
-                cell_idx,
-                hourly_cost,
-                reserved_cost,
-                resource_hours: resource_hours.clone(),
-                score,
-            });
-        }
-
-        if let Some(qf) = quota_failure {
+        let n = w.cell_group_count;
+        let req = &w.allocation_resources;
+        if let Some(qf) =
+            self.quota_infeasibility(w, &req.scale(&Dec::from_u64(n as u64), self.prec), &[])
+        {
             return OneDecision::Infeasible(qf);
         }
-        if candidates.len() < group_count {
-            if candidates.is_empty() && !static_failures.is_empty() {
-                return OneDecision::Infeasible(summarize_static_failures(
-                    &workload.spec.workload_id,
-                    static_failures,
-                ));
+
+        let dur_h =
+            Dec::from_i64(w.estimated_duration_seconds).div(&Dec::from_i64(3600), self.prec);
+        let res_h = req.scale(&dur_h, self.prec);
+        let has_hard = has_hard_budget(&w.scopes, self.budgets);
+        let uh = req.dot(&FastVec::empty(), self.prec);
+        let ur = uh.mul(&dur_h, self.prec);
+        let spec = CostSpec {
+            req,
+            res_h: &res_h,
+            dur_h: &dur_h,
+            uh: &uh,
+            ur: &ur,
+            has_hard,
+            req_wc_eq: true,
+        };
+        let prune = self.budgets.is_empty();
+        let mut cands = Vec::new();
+        let mut heap = BinaryHeap::new();
+
+        for ci in 0..self.cells.len() {
+            if !self.cells[ci].alive {
+                continue;
             }
-            if candidates.is_empty()
-                && !dynamic_failures.is_empty()
-                && dynamic_failures
+            if let Some(c) = self.eval_pack_cell(w, ci, &spec, prune.then_some((&heap, n))) {
+                if prune {
+                    push_top_k(&mut heap, n, c);
+                } else {
+                    cands.push(c);
+                }
+            }
+        }
+        if prune {
+            cands = heap.into_vec();
+        }
+
+        if cands.len() < n {
+            let (mut all, mut dyn_f) = self.collect_pack_failures(
+                w,
+                has_hard,
+                true,
+                None,
+                "pod requires",
+                UNPRICED_MSG,
+                |_| req,
+            );
+            if cands.is_empty() && !all.is_empty() {
+                return OneDecision::Infeasible(summarize_static_failures(&w.workload_id, all));
+            }
+            if cands.is_empty()
+                && !dyn_f.is_empty()
+                && dyn_f
                     .iter()
                     .all(|f| f.code == InfeasibilityCode::UnpricedCell)
             {
-                dynamic_failures.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
-                return OneDecision::Infeasible(Infeasibility {
-                    workload_id: workload.spec.workload_id.clone(),
-                    code: InfeasibilityCode::UnpricedCell,
-                    message: "every feasible cell lacks declared prices entirely, so costs are unknown; hard budgets cannot be enforced against unknown prices".to_string(),
-                    cells: dynamic_failures,
-                });
+                dyn_f.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
+                return infeasible(
+                    &w.workload_id,
+                    InfeasibilityCode::UnpricedCell,
+                    ALL_UNPRICED_MSG,
+                    dyn_f,
+                );
             }
-            let mut all_failures = static_failures;
-            all_failures.extend(dynamic_failures);
-            all_failures.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
-            return OneDecision::Infeasible(Infeasibility {
-                workload_id: workload.spec.workload_id.clone(),
-                code: InfeasibilityCode::InsufficientCapacity,
-                message: format!(
-                    "pod group requires {group_count} distinct cells, but only {} are currently free",
-                    candidates.len()
+            all.extend(dyn_f);
+            all.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
+            return infeasible(
+                &w.workload_id,
+                InfeasibilityCode::InsufficientCapacity,
+                format!(
+                    "pod group requires {n} distinct cells, but only {} are currently free",
+                    cands.len()
                 ),
-                cells: all_failures,
-            });
+                all,
+            );
         }
 
-        candidates.sort_by(|a, b| a.score.cmp(&b.score));
-        let mut selected_indices: Vec<usize> = (0..group_count).collect();
-        let mut total_reserved_cost = Dec::ZERO;
-        let mut total_resource_hours = FastVec::empty();
-        for &idx in &selected_indices {
-            total_reserved_cost =
-                total_reserved_cost.add(&candidates[idx].reserved_cost, self.prec);
-            total_resource_hours.add_assign(&candidates[idx].resource_hours, self.prec);
-        }
+        cands.sort_by(|a, b| a.score.cmp(&b.score));
+        let mut selected: Vec<usize> = (0..n).collect();
+        let (mut total_cost, total_hours) = sum_pack_totals(&cands, &selected, self.prec);
 
-        if !budgets.is_empty()
-            && !self.budget_allows(
-                &workload.scopes,
-                &total_reserved_cost,
-                &total_resource_hours,
-                accounting,
-                budgets,
-            )
-        {
-            let mut picked: Vec<usize> = Vec::with_capacity(group_count);
-            for index in 0..candidates.len() {
-                let remaining_count = group_count - picked.len() - 1;
-                let tail_len = candidates.len() - (index + 1);
-                if tail_len < remaining_count {
+        if !self.budgets.is_empty() && !self.budget_allows(&w.scopes, &total_cost, &total_hours) {
+            let mut picked: Vec<usize> = Vec::with_capacity(n);
+            for i in 0..cands.len() {
+                let rem_n = n - picked.len() - 1;
+                if cands.len() - (i + 1) < rem_n {
                     break;
                 }
-                let mut completion_costs: Vec<&Dec> = candidates[index + 1..]
+                let mut rest: Vec<&Dec> = cands[i + 1..].iter().map(|c| &c.reserved_cost).collect();
+                if rem_n > 0 && rem_n < rest.len() {
+                    rest.select_nth_unstable(rem_n);
+                }
+                rest.truncate(rem_n);
+                rest.sort_unstable();
+                let mut cost = picked
                     .iter()
-                    .map(|c| &c.reserved_cost)
-                    .collect();
-                if remaining_count > 0 && remaining_count < completion_costs.len() {
-                    completion_costs.select_nth_unstable(remaining_count);
-                    completion_costs.truncate(remaining_count);
-                    completion_costs.sort_unstable();
-                } else {
-                    completion_costs.sort_unstable();
-                    completion_costs.truncate(remaining_count);
+                    .fold(Dec::ZERO, |a, &s| a.add(&cands[s].reserved_cost, self.prec))
+                    .add(&cands[i].reserved_cost, self.prec);
+                for c in rest {
+                    cost = cost.add(c, self.prec);
                 }
-                let mut completion_cost = Dec::ZERO;
-                for &sel in &picked {
-                    completion_cost =
-                        completion_cost.add(&candidates[sel].reserved_cost, self.prec);
-                }
-                completion_cost = completion_cost.add(&candidates[index].reserved_cost, self.prec);
-                for c in completion_costs {
-                    completion_cost = completion_cost.add(c, self.prec);
-                }
-                if self.budget_allows(
-                    &workload.scopes,
-                    &completion_cost,
-                    &total_resource_hours,
-                    accounting,
-                    budgets,
-                ) {
-                    picked.push(index);
-                    if picked.len() == group_count {
+                if self.budget_allows(&w.scopes, &cost, &total_hours) {
+                    picked.push(i);
+                    if picked.len() == n {
                         break;
                     }
                 }
             }
-            if picked.len() != group_count {
-                return OneDecision::Infeasible(Infeasibility {
-                    workload_id: workload.spec.workload_id.clone(),
-                    code: InfeasibilityCode::BudgetExceeded,
-                    message: format!(
+            if picked.len() != n {
+                return infeasible(
+                    &w.workload_id,
+                    InfeasibilityCode::BudgetExceeded,
+                    format!(
                         "pod group reservation cost {} exceeds an ancestor budget",
-                        total_reserved_cost.to_sci_string()
+                        total_cost.to_sci_string()
                     ),
-                    cells: Vec::new(),
-                });
+                    Vec::new(),
+                );
             }
-            selected_indices = picked;
-            total_reserved_cost = Dec::ZERO;
-            for &idx in &selected_indices {
-                total_reserved_cost =
-                    total_reserved_cost.add(&candidates[idx].reserved_cost, self.prec);
-            }
+            selected = picked;
+            total_cost = selected
+                .iter()
+                .fold(Dec::ZERO, |a, &i| a.add(&cands[i].reserved_cost, self.prec));
         }
 
-        let mut leases: Vec<CapacityLease> = Vec::with_capacity(selected_indices.len());
-        let mut fast_leases: Vec<FastLease> = Vec::with_capacity(selected_indices.len());
-        let mut cost_unknown = false;
-        let mut total_waste = Dec::ZERO;
-        for &idx in &selected_indices {
-            let cand = &candidates[idx];
-            let cell = &cells[cand.cell_idx];
-            cost_unknown |= cand.score.cost_unknown;
-            total_waste = total_waste.add(&cand.score.fractional_waste, self.prec);
-            let lease = make_lease(
-                &workload.spec,
-                requested,
-                &cell.cell.cell_id,
-                cand.hourly_cost.clone(),
-                cand.reserved_cost.clone(),
-                &cand.resource_hours,
-                Vec::new(),
-                interner,
-            );
-            fast_leases.push(FastLease {
-                lease: lease.clone(),
-                cell_idx: cand.cell_idx,
-                resources: requested.clone(),
-                resource_hours_reserved: cand.resource_hours.clone(),
-                scopes: workload.scopes.clone(),
-            });
-            leases.push(lease);
-        }
-        let leader = &candidates[selected_indices[0]].score;
-        let score = PlacementScore {
-            preferred_cell_rank: leader.preferred_cell_rank,
-            preferred_label_misses: leader.preferred_label_misses,
-            route_priority: leader.route_priority,
-            capacity_class_rank: leader.capacity_class_rank,
-            startup_latency_seconds: leader.startup_latency_seconds,
-            cost_unknown,
-            estimated_cost: total_reserved_cost,
-            fractional_waste: total_waste,
-            cell_id: leader.cell_id.clone(),
-        };
-        let leader_lease = leases.remove(0);
-        OneDecision::Placed {
-            decision: Box::new(PlacementDecision {
-                workload_id: workload.spec.workload_id.clone(),
-                lease: leader_lease,
-                score,
-                member_leases: leases,
-            }),
-            leases: fast_leases,
-        }
+        self.finalize_multi_cell(w, &cands, &selected, total_cost, |_| req)
     }
 
-    fn static_cell_failure(
+    fn eval_pack_cell(
         &self,
-        workload: &FastWorkload,
-        requested: &FastVec,
-        cell: &FastCell,
-        require_worker_count_equality: bool,
-    ) -> Option<CellInfeasibility> {
-        let c = &cell.cell;
-        let w = &workload.spec;
-        if !c.enabled {
-            return Some(CellInfeasibility {
-                cell_id: c.cell_id.clone(),
-                code: InfeasibilityCode::HardConstraint,
-                message: "cell is disabled".to_string(),
-            });
+        w: &WorkloadSpec,
+        ci: usize,
+        s: &CostSpec<'_>,
+        prune: Option<(&BinaryHeap<CandidatePack>, usize)>,
+    ) -> Option<CandidatePack> {
+        let cell = &self.cells[ci];
+        if self
+            .static_cell_failure::<false>(w, s.req, cell, s.req_wc_eq)
+            .is_some()
+            || (s.has_hard && !cell.declares_prices())
+            || (cell.exclusive_workloads && self.acct.cell_has_leases(ci))
+        {
+            return None;
         }
-        if w.tpu_chip_count.is_some() && (!c.chip_sharing || c.chips_per_host.is_none()) {
-            return Some(CellInfeasibility {
-                cell_id: c.cell_id.clone(),
-                code: InfeasibilityCode::HardConstraint,
-                message:
-                    "cell does not allow TPU chip sharing (set chip_sharing: true on its pool)"
-                        .to_string(),
-            });
+        let rem = self.acct.remaining_fast(ci, &cell.capacity);
+        if !s.req.fits_within(&rem) {
+            return None;
         }
-        if require_worker_count_equality && w.worker_count != c.worker_count {
-            return Some(CellInfeasibility {
-                cell_id: c.cell_id.clone(),
-                code: InfeasibilityCode::HardConstraint,
-                message: format!(
-                    "atomic worker count {} does not match workload worker count {}",
-                    c.worker_count, w.worker_count
-                ),
-            });
+        let prefix = score_prefix(w, s.req, cell);
+        let worst = prune
+            .and_then(|(h, cap)| (h.len() >= cap).then(|| &h.peek().expect("non-empty").score));
+        if worst.is_some_and(|bs| prefix > bs.prefix) {
+            return None;
         }
-        if let Some(ref owner) = c.autoscale_request_workload_id {
-            if owner != &w.workload_id {
-                return Some(CellInfeasibility {
-                    cell_id: c.cell_id.clone(),
-                    code: InfeasibilityCode::HardConstraint,
-                    message: "cell is reserved for another autoscale request".to_string(),
-                });
+        let (hc, rc) = cell_costs(s.req, cell, s.dur_h, s.uh, s.ur, self.prec);
+        if worst.is_some_and(|bs| score_cannot_beat(prefix, &rc, bs)) {
+            return None;
+        }
+        Some(CandidatePack {
+            cell_idx: ci,
+            hourly_cost: hc,
+            reserved_cost: rc.clone(),
+            resource_hours: s.res_h.clone(),
+            score: FastScore {
+                prefix,
+                estimated_cost: rc,
+                fractional_waste: self.fractional_waste(s.req, cell, &rem),
+                cell_idx: ci,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_pack_failures<'b>(
+        &self,
+        w: &WorkloadSpec,
+        has_hard: bool,
+        req_wc_eq: bool,
+        max_wc: Option<usize>,
+        cap_prefix: &str,
+        unpriced_msg: &str,
+        mut req_for: impl FnMut(&'a CapacityCell) -> &'b FastVec,
+    ) -> (Vec<CellInfeasibility>, Vec<CellInfeasibility>) {
+        let mut static_f = Vec::new();
+        let mut dyn_f = Vec::new();
+        for (ci, cell) in self.cells.iter().enumerate() {
+            if !cell.alive {
+                continue;
             }
+            let req = req_for(cell);
+            if let Some(f) = self.static_cell_failure::<true>(w, req, cell, req_wc_eq) {
+                static_f.push(f);
+                continue;
+            }
+            if max_wc.is_some_and(|m| cell.worker_count > m) {
+                continue;
+            }
+            let excl = cell.exclusive_workloads && self.acct.cell_has_leases(ci);
+            let rem = self.acct.remaining_fast(ci, &cell.capacity);
+            if excl || !req.fits_within(&rem) {
+                let msg = if excl {
+                    "cell permits exactly one active workload".to_string()
+                } else {
+                    let exact = self.acct.remaining(ci, &cell.capacity);
+                    format!(
+                        "{cap_prefix} {}, available {}",
+                        self.interner.py_dict_repr(req),
+                        self.interner.py_dict_repr(&exact)
+                    )
+                };
+                dyn_f.push(cell_fail(
+                    &cell.cell_id,
+                    InfeasibilityCode::InsufficientCapacity,
+                    msg,
+                ));
+            } else if has_hard && !cell.declares_prices() {
+                dyn_f.push(cell_fail(
+                    &cell.cell_id,
+                    InfeasibilityCode::UnpricedCell,
+                    unpriced_msg,
+                ));
+            }
+        }
+        (static_f, dyn_f)
+    }
+
+    fn static_cell_failure<const DETAILED: bool>(
+        &self,
+        w: &WorkloadSpec,
+        req: &FastVec,
+        cell: &CapacityCell,
+        req_wc_eq: bool,
+    ) -> Option<CellInfeasibility> {
+        macro_rules! fail {
+            ($code:expr, $msg:expr) => {
+                return Some(if DETAILED {
+                    cell_fail(&cell.cell_id, $code, $msg)
+                } else {
+                    CellInfeasibility {
+                        cell_id: String::new(),
+                        code: $code,
+                        message: String::new(),
+                    }
+                })
+            };
+        }
+        if !cell.enabled {
+            fail!(InfeasibilityCode::HardConstraint, "cell is disabled");
+        }
+        if w.tpu_chip_count.is_some() && (!cell.chip_sharing || cell.chips_per_host.is_none()) {
+            fail!(
+                InfeasibilityCode::HardConstraint,
+                "cell does not allow TPU chip sharing (set chip_sharing: true on its pool)"
+            );
+        }
+        if req_wc_eq && w.worker_count != cell.worker_count {
+            fail!(
+                InfeasibilityCode::HardConstraint,
+                format!(
+                    "atomic worker count {} does not match workload worker count {}",
+                    cell.worker_count, w.worker_count
+                )
+            );
+        }
+        if cell
+            .autoscale_request_workload_id
+            .as_deref()
+            .is_some_and(|o| o != w.workload_id)
+        {
+            fail!(
+                InfeasibilityCode::HardConstraint,
+                "cell is reserved for another autoscale request"
+            );
         }
         if let Some(ref rt) = w.runtime {
-            if !c.runtimes.contains(rt) {
-                return Some(CellInfeasibility {
-                    cell_id: c.cell_id.clone(),
-                    code: InfeasibilityCode::RuntimeUnsupported,
-                    message: format!("runtime {} is not supported", py_str_repr(rt)),
-                });
+            if !cell.supports_runtime(rt) {
+                fail!(
+                    InfeasibilityCode::RuntimeUnsupported,
+                    format!("runtime {} is not supported", py_str_repr(rt))
+                );
             }
         }
-        if (w.allowed_capacity_classes_mask & c.capacity_class.bit()) == 0 {
-            return Some(CellInfeasibility {
-                cell_id: c.cell_id.clone(),
-                code: InfeasibilityCode::CapacityClassMismatch,
-                message: format!(
+        if (w.allowed_capacity_classes_mask & cell.capacity_class.bit()) == 0 {
+            fail!(
+                InfeasibilityCode::CapacityClassMismatch,
+                format!(
                     "capacity class {} is not allowed",
-                    py_str_repr(c.capacity_class.as_str())
-                ),
-            });
+                    py_str_repr(cell.capacity_class.as_str())
+                )
+            );
         }
-
-        if !w.required_labels.is_empty() {
-            let mut missing: Vec<(&str, &str)> = Vec::new();
-            for (k, v) in &w.required_labels {
-                if cell.label(k) != Some(v.as_str()) {
-                    missing.push((k.as_str(), v.as_str()));
-                }
-            }
-            if !missing.is_empty() {
-                let items = missing
-                    .iter()
-                    .map(|(k, v)| format!("({}, {})", py_str_repr(k), py_str_repr(v)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Some(CellInfeasibility {
-                    cell_id: c.cell_id.clone(),
-                    code: InfeasibilityCode::HardConstraint,
-                    message: format!("required labels do not match: [{items}]"),
-                });
-            }
+        if w.required_labels
+            .iter()
+            .any(|(k, v)| cell.label(k) != Some(v.as_str()))
+        {
+            fail!(
+                InfeasibilityCode::HardConstraint,
+                format!(
+                    "required labels do not match: [{}]",
+                    fmt_pair_mismatches(&w.required_labels, |k| cell.label(k))
+                )
+            );
         }
-
-        if !w.allowed_label_combinations.is_empty() {
-            let any_match = w
+        if !w.allowed_label_combinations.is_empty()
+            && !w
                 .allowed_label_combinations
                 .iter()
-                .any(|combo| combo.iter().all(|(k, v)| cell.label(k) == Some(v.as_str())));
-            if !any_match {
-                return Some(CellInfeasibility {
-                    cell_id: c.cell_id.clone(),
-                    code: InfeasibilityCode::HardConstraint,
-                    message: "cell does not match an allowed label combination".to_string(),
-                });
-            }
+                .any(|c| c.iter().all(|(k, v)| cell.label(k) == Some(v.as_str())))
+        {
+            fail!(
+                InfeasibilityCode::HardConstraint,
+                "cell does not match an allowed label combination"
+            );
         }
-
-        if !w.allowed_label_values.is_empty() || !w.denied_label_values.is_empty() {
-            let mut disallowed: Vec<(&str, Option<&str>, &[String])> = Vec::new();
-            for (k, vals) in &w.allowed_label_values {
-                let actual = cell.label(k);
-                let ok = actual.is_some_and(|a| vals.iter().any(|v| v == a));
-                if !ok {
-                    disallowed.push((k.as_str(), actual, vals.as_slice()));
-                }
-            }
-            let mut denied: Vec<(&str, &str)> = Vec::new();
-            for (k, vals) in &w.denied_label_values {
-                if let Some(actual) = cell.label(k) {
-                    if vals.iter().any(|v| v == actual) {
-                        denied.push((k.as_str(), actual));
-                    }
-                }
-            }
-            if !disallowed.is_empty() || !denied.is_empty() {
-                let disallowed_str = disallowed
+        if w.allowed_label_values
+            .iter()
+            .any(|(k, vs)| !cell.label(k).is_some_and(|a| vs.iter().any(|v| v == a)))
+            || w.denied_label_values
+                .iter()
+                .any(|(k, vs)| cell.label(k).is_some_and(|a| vs.iter().any(|v| v == a)))
+        {
+            fail!(InfeasibilityCode::HardConstraint, {
+                let dis: Vec<_> = w
+                    .allowed_label_values
                     .iter()
-                    .map(|(k, actual, vals)| {
-                        let a_str = actual.map_or_else(|| "None".to_string(), py_str_repr);
-                        let vals_inner = vals
+                    .filter_map(|(k, vs)| {
+                        let act = cell.label(k);
+                        if act.is_some_and(|a| vs.iter().any(|v| v == a)) {
+                            return None;
+                        }
+                        let a_s = act.map_or_else(|| "None".to_string(), py_str_repr);
+                        let inner = vs
                             .iter()
                             .map(|v| py_str_repr(v))
                             .collect::<Vec<_>>()
                             .join(", ");
-                        let tuple_str = if vals.len() == 1 {
-                            format!("({vals_inner},)")
+                        let tup = if vs.len() == 1 {
+                            format!("({inner},)")
                         } else {
-                            format!("({vals_inner})")
+                            format!("({inner})")
                         };
-                        format!("({}, {a_str}, {tuple_str})", py_str_repr(k))
+                        Some(format!("({}, {a_s}, {tup})", py_str_repr(k)))
                     })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let denied_str = denied
+                    .collect();
+                let den: Vec<_> = w
+                    .denied_label_values
                     .iter()
-                    .map(|(k, a)| format!("({}, {})", py_str_repr(k), py_str_repr(a)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Some(CellInfeasibility {
-                    cell_id: c.cell_id.clone(),
-                    code: InfeasibilityCode::HardConstraint,
-                    message: format!(
-                        "cell violates allowed or denied label policy: allowed=[{disallowed_str}], denied=[{denied_str}]"
-                    ),
-                });
-            }
-        }
-
-        for gang in &workload.gangs {
-            if let Some(max_r) = c.max_gang_replicas {
-                if gang.replicas > max_r {
-                    return Some(CellInfeasibility {
-                        cell_id: c.cell_id.clone(),
-                        code: InfeasibilityCode::ReplicaCountUnsupported,
-                        message: format!(
-                            "gang {} has {} replicas; cell supports at most {max_r}",
-                            py_str_repr(&gang.gang_id),
-                            gang.replicas
-                        ),
-                    });
-                }
-            }
-            if !gang.required_topology.is_empty() {
-                let mut mismatch: Vec<(&str, &str)> = Vec::new();
-                for (k, v) in &gang.required_topology {
-                    if cell.topology_val(k) != Some(v.as_str()) {
-                        mismatch.push((k.as_str(), v.as_str()));
-                    }
-                }
-                if !mismatch.is_empty() {
-                    let items = mismatch
-                        .iter()
-                        .map(|(k, v)| format!("({}, {})", py_str_repr(k), py_str_repr(v)))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return Some(CellInfeasibility {
-                        cell_id: c.cell_id.clone(),
-                        code: InfeasibilityCode::TopologyMismatch,
-                        message: format!(
-                            "gang {} topology does not match: [{items}]",
-                            py_str_repr(&gang.gang_id)
-                        ),
-                    });
-                }
-            }
-            if let Some(ref max_rep) = cell.max_replica_resources {
-                if !gang.resources_per_replica.fits_within(max_rep) {
-                    return Some(CellInfeasibility {
-                        cell_id: c.cell_id.clone(),
-                        code: InfeasibilityCode::ReplicaTooLarge,
-                        message: format!(
-                            "gang {} has a replica larger than the cell's placement unit",
-                            py_str_repr(&gang.gang_id)
-                        ),
-                    });
-                }
-            }
-        }
-
-        if !requested.fits_within(&cell.capacity) {
-            return Some(CellInfeasibility {
-                cell_id: c.cell_id.clone(),
-                code: InfeasibilityCode::InsufficientCapacity,
-                message: "the whole gang is larger than the cell's total capacity".to_string(),
+                    .filter_map(|(k, vs)| {
+                        let a = cell.label(k)?;
+                        vs.iter()
+                            .any(|v| v == a)
+                            .then(|| format!("({}, {})", py_str_repr(k), py_str_repr(a)))
+                    })
+                    .collect();
+                format!(
+                    "cell violates allowed or denied label policy: allowed=[{}], denied=[{}]",
+                    dis.join(", "),
+                    den.join(", ")
+                )
             });
+        }
+        for g in &w.gangs {
+            if let Some(max_r) = cell.max_gang_replicas {
+                if g.replicas > max_r {
+                    fail!(
+                        InfeasibilityCode::ReplicaCountUnsupported,
+                        format!(
+                            "gang {} has {} replicas; cell supports at most {max_r}",
+                            py_str_repr(&g.gang_id),
+                            g.replicas
+                        )
+                    );
+                }
+            }
+            if g.required_topology
+                .iter()
+                .any(|(k, v)| cell.topology_val(k) != Some(v.as_str()))
+            {
+                fail!(
+                    InfeasibilityCode::TopologyMismatch,
+                    format!(
+                        "gang {} topology does not match: [{}]",
+                        py_str_repr(&g.gang_id),
+                        fmt_pair_mismatches(&g.required_topology, |k| cell.topology_val(k))
+                    )
+                );
+            }
+            if cell
+                .max_replica_resources
+                .as_deref()
+                .is_some_and(|m| !g.resources_per_replica.fits_within(m))
+            {
+                fail!(
+                    InfeasibilityCode::ReplicaTooLarge,
+                    format!(
+                        "gang {} has a replica larger than the cell's placement unit",
+                        py_str_repr(&g.gang_id)
+                    )
+                );
+            }
+        }
+        if !req.fits_within(&cell.capacity) {
+            fail!(
+                InfeasibilityCode::InsufficientCapacity,
+                "the whole gang is larger than the cell's total capacity"
+            );
         }
         None
     }
 
     fn quota_infeasibility(
         &self,
-        workload: &FastWorkload,
-        requested: &FastVec,
-        accounting: &LeaseAccounting,
-        quotas: &FxHashMap<IdentityScope, FastQuota>,
+        w: &WorkloadSpec,
+        req: &FastVec,
         victims: &[usize],
-        interner: &ResourceInterner,
     ) -> Option<Infeasibility> {
-        if quotas.is_empty() {
+        if self.quotas.is_empty() {
             return None;
         }
-        for scope in &workload.scopes {
-            let Some(quota) = quotas.get(scope) else {
+        for scope in &w.scopes {
+            let Some(q) = self.quotas.get(scope) else {
                 continue;
             };
-            let mut reclaimed = FastVec::empty();
-            for &v_idx in victims {
-                let victim = &accounting.leases[v_idx];
-                if victim.scopes.iter().any(|s| s == scope) {
-                    reclaimed.add_assign(&victim.resources, self.prec);
+            let mut rec = FastVec::empty();
+            for &vi in victims {
+                let v = &self.acct.leases[vi];
+                if v.scopes.iter().any(|s| s == scope) {
+                    rec.add_assign(&v.resources, self.prec);
                 }
             }
-            let current = accounting.usage(scope);
-            let after_reclaim = match current {
-                Some(u) => u.sub(&reclaimed, self.prec),
-                None => FastVec::empty().sub(&reclaimed, self.prec),
+            let after = match self.acct.usage_by_scope.get(scope) {
+                Some(u) => u.sub(&rec, self.prec),
+                None => FastVec::empty().sub(&rec, self.prec),
             };
-            let projected = after_reclaim.add(requested, self.prec);
-            if !projected.within_limits(&quota.limit) {
+            let proj = after.add(req, self.prec);
+            if !proj.within_limits(&q.limit) {
                 return Some(Infeasibility {
-                    workload_id: workload.spec.workload_id.clone(),
+                    workload_id: w.workload_id.clone(),
                     code: InfeasibilityCode::QuotaExceeded,
                     message: format!(
                         "projected usage {} exceeds quota at {}",
-                        interner.py_dict_repr(&projected),
+                        self.interner.py_dict_repr(&proj),
                         scope.py_repr()
                     ),
                     cells: Vec::new(),
@@ -2000,39 +1556,29 @@ impl Scheduler {
         None
     }
 
-    fn budget_allows(
-        &self,
-        scopes: &[IdentityScope; 3],
-        reserved_cost: &Dec,
-        resource_hours: &FastVec,
-        accounting: &LeaseAccounting,
-        budgets: &FxHashMap<IdentityScope, FastBudget>,
-    ) -> bool {
+    fn budget_allows(&self, scopes: &[IdentityScope; 3], rc: &Dec, res_h: &FastVec) -> bool {
         for scope in scopes {
-            let Some(budget) = budgets.get(scope) else {
+            let Some(b) = self.budgets.get(scope).filter(|b| b.hard_limit) else {
                 continue;
             };
-            if !budget.hard_limit {
-                continue;
-            }
-            let existing = accounting.reserved_cost(scope);
-            let projected_cost = budget
-                .spent
-                .add(existing, self.prec)
-                .add(reserved_cost, self.prec);
-            if projected_cost > budget.limit {
+            let ex = self
+                .acct
+                .reserved_cost_by_scope
+                .get(scope)
+                .unwrap_or(&Dec::ZERO);
+            if b.spent.add(ex, self.prec).add(rc, self.prec) > b.limit {
                 return false;
             }
-            if !budget.accelerator_hour_limits.is_empty() {
-                let existing_hours = accounting.resource_hours(scope);
-                let mut projected_hours = match existing_hours {
-                    Some(eh) => budget.accelerator_hours_spent.add(eh, self.prec),
-                    None => budget
-                        .accelerator_hours_spent
-                        .add(&FastVec::empty(), self.prec),
-                };
-                projected_hours.add_assign(resource_hours, self.prec);
-                if !projected_hours.within_limits(&budget.accelerator_hour_limits) {
+            if !b.accelerator_hour_limits.is_empty() {
+                let empty = FastVec::empty();
+                let ex_h = self
+                    .acct
+                    .resource_hours_by_scope
+                    .get(scope)
+                    .unwrap_or(&empty);
+                let mut proj = b.accelerator_hours_spent.add(ex_h, self.prec);
+                proj.add_assign(res_h, self.prec);
+                if !proj.within_limits(&b.accelerator_hour_limits) {
                     return false;
                 }
             }
@@ -2040,66 +1586,59 @@ impl Scheduler {
         true
     }
 
-    fn cell_occupancy(
+    fn cell_occupancy<const DETAILED: bool>(
         &self,
-        workload: &FastWorkload,
-        cell_idx: usize,
-        cell: &FastCell,
-        accounting: &LeaseAccounting,
-        interner: &ResourceInterner,
+        w: &WorkloadSpec,
+        ci: usize,
+        cell: &CapacityCell,
     ) -> (Option<String>, Vec<i64>) {
-        let leases = accounting.leases_for_cell(cell_idx);
-        let Some(chip_count) = workload.spec.tpu_chip_count else {
-            if cell.cell.exclusive_workloads && !leases.is_empty() {
-                return (
-                    Some("cell permits exactly one active workload".to_string()),
-                    Vec::new(),
-                );
-            }
-            return (None, Vec::new());
+        let busy = |msg: &str| {
+            (
+                Some(if DETAILED {
+                    msg.to_string()
+                } else {
+                    String::new()
+                }),
+                Vec::new(),
+            )
         };
-
+        let leases = self.acct.leases_for_cell(ci);
+        let Some(chip_count) = w.tpu_chip_count else {
+            return if cell.exclusive_workloads && !leases.is_empty() {
+                busy("cell permits exactly one active workload")
+            } else {
+                (None, Vec::new())
+            };
+        };
         if leases
             .iter()
-            .any(|&idx| accounting.leases[idx].lease.tpu_chips.is_empty())
+            .any(|&i| self.acct.leases[i].tpu_chips.is_empty())
         {
-            return (
-                Some("cell is held whole by another workload".to_string()),
-                Vec::new(),
-            );
+            return busy("cell is held whole by another workload");
         }
-        let Some(chips_per_host) = cell.cell.chips_per_host else {
-            return (
-                Some("cell does not allow TPU chip sharing".to_string()),
-                Vec::new(),
-            );
+        let Some(cph) = cell.chips_per_host else {
+            return busy("cell does not allow TPU chip sharing");
         };
-        let total = interner
+        let total = self
+            .interner
             .tpu_id()
             .and_then(|id| cell.capacity.get(id))
             .map_or(0, Dec::to_i64_trunc);
-        let mut used: FxHashSet<i64> = FxHashSet::default();
-        for &idx in leases {
-            for &chip in &accounting.leases[idx].lease.tpu_chips {
-                used.insert(chip);
-            }
-        }
+        let used: FxHashSet<i64> = leases
+            .iter()
+            .flat_map(|&i| self.acct.leases[i].tpu_chips.iter().copied())
+            .collect();
         let free: FxHashSet<i64> = (0..total).filter(|c| !used.contains(c)).collect();
-        if let Some(chips) = pick_chips(
-            &free,
-            chip_count,
-            workload.spec.tpu_chip_indexes.as_deref(),
-            total,
-            chips_per_host,
-        ) {
+        if let Some(chips) =
+            pick_chips(&free, chip_count, w.tpu_chip_indexes.as_deref(), total, cph)
+        {
             return (None, chips);
         }
-        if let Some(ref indexes) = workload.spec.tpu_chip_indexes {
-            let mut held: Vec<i64> = indexes
-                .iter()
-                .copied()
-                .filter(|c| used.contains(c))
-                .collect();
+        if !DETAILED {
+            return (Some(String::new()), Vec::new());
+        }
+        if let Some(ref idxs) = w.tpu_chip_indexes {
+            let mut held: Vec<i64> = idxs.iter().copied().filter(|c| used.contains(c)).collect();
             held.sort_unstable();
             held.dedup();
             return (
@@ -2113,184 +1652,117 @@ impl Scheduler {
         )
     }
 
-    fn placement_score(
-        &self,
-        workload: &FastWorkload,
-        requested: &FastVec,
-        cell: &FastCell,
-        remaining_before: &FastVec,
-        estimated_cost: Dec,
-    ) -> PlacementScore {
-        let w = &workload.spec;
-        let preferred_cell_rank = if w.preferred_cells.is_empty() {
-            0
-        } else {
-            w.preferred_cells
-                .iter()
-                .position(|id| id == &cell.cell.cell_id)
-                .unwrap_or(w.preferred_cells.len())
-        };
-        let preferred_label_misses = w
-            .preferred_labels
-            .iter()
-            .filter(|(k, v)| cell.label(k) != Some(v.as_str()))
-            .count();
-        let capacity_class_rank = w
-            .capacity_class_preference
-            .iter()
-            .position(|&cc| cc == cell.cell.capacity_class)
-            .unwrap_or(w.capacity_class_preference.len());
-
-        let mut fractional_waste = Dec::ZERO;
+    fn fractional_waste(&self, req: &FastVec, cell: &CapacityCell, rem_before: &FastVec) -> Dec {
+        let mut waste = Dec::ZERO;
         for (id, cap) in &cell.capacity.items {
-            if !cap.is_positive() {
-                continue;
+            if cap.is_positive() {
+                let rem = rem_before.get(*id).unwrap_or(&Dec::ZERO);
+                let r = req.get(*id).unwrap_or(&Dec::ZERO);
+                waste = waste.add(&rem.sub(r, self.prec).div(cap, self.prec), self.prec);
             }
-            let rem = remaining_before.get(*id).unwrap_or(&Dec::ZERO);
-            let req = requested.get(*id).unwrap_or(&Dec::ZERO);
-            let after = rem.sub(req, self.prec);
-            let frac = after.div(cap, self.prec);
-            fractional_waste = fractional_waste.add(&frac, self.prec);
         }
-
-        PlacementScore {
-            preferred_cell_rank,
-            preferred_label_misses,
-            route_priority: cell.cell.route_priority,
-            capacity_class_rank,
-            startup_latency_seconds: cell.cell.startup_latency_seconds,
-            cost_unknown: !cell.unit_prices.prices_cover(requested),
-            estimated_cost,
-            fractional_waste,
-            cell_id: cell.cell.cell_id.clone(),
-        }
+        waste
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn preemption_candidate(
         &self,
-        workload: &FastWorkload,
-        requested: &FastVec,
-        cell_idx: usize,
-        cell: &FastCell,
-        duration_hours: &Dec,
-        resource_hours: &FastVec,
-        accounting: &LeaseAccounting,
-        quotas: &FxHashMap<IdentityScope, FastQuota>,
-        interner: &ResourceInterner,
+        w: &WorkloadSpec,
+        req: &FastVec,
+        ci: usize,
+        dur_h: &Dec,
+        res_h: &FastVec,
     ) -> (Option<PreemptionCandidate>, bool) {
-        let cell_leases = accounting.leases_for_cell(cell_idx);
-        let exclusive_busy = cell.cell.exclusive_workloads && !cell_leases.is_empty();
-        let remaining = if exclusive_busy {
+        let cell = &self.cells[ci];
+        let cell_leases = self.acct.leases_for_cell(ci);
+        let excl = cell.exclusive_workloads && !cell_leases.is_empty();
+        let rem = if excl {
             FastVec::empty()
         } else {
-            accounting.remaining(cell_idx, &cell.capacity)
+            self.acct.remaining(ci, &cell.capacity)
         };
-        let deficit = compute_deficit(requested, &remaining, self.prec);
+        let deficit = compute_deficit(req, &rem, self.prec);
 
-        let lower_priority: Vec<usize> = cell_leases
+        let lower: Vec<usize> = cell_leases
             .iter()
             .copied()
-            .filter(|&idx| {
-                let l = &accounting.leases[idx].lease;
-                l.priority < workload.spec.priority && l.revocable
-            })
+            .filter(|&i| self.acct.leases[i].priority < w.priority && self.acct.leases[i].revocable)
             .collect();
-
-        let mut eligible: Vec<(VictimSortKey, usize)> = lower_priority
+        let mut elig: Vec<_> = lower
             .iter()
             .copied()
-            .filter(|&idx| victim_eligible(&accounting.leases[idx].lease, workload.spec.priority))
-            .map(|idx| {
-                let key = victim_sort_key(&accounting.leases[idx], &deficit, self.prec);
-                (key, idx)
+            .filter(|&i| victim_eligible(&self.acct.leases[i], w.priority))
+            .map(|i| {
+                (
+                    victim_sort_key(&self.acct.leases[i], &deficit, self.prec),
+                    i,
+                )
             })
             .collect();
-        eligible.sort_by(|a, b| a.0.cmp(&b.0));
+        elig.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut reclaimed = FastVec::empty();
-        let mut selected: Vec<usize> = Vec::new();
-        let mut chosen_ids: FxHashSet<&str> = FxHashSet::default();
-        let mut selected_here = 0usize;
-
-        for (_, lease_idx) in &eligible {
-            let lease = &accounting.leases[*lease_idx];
-            if chosen_ids.contains(lease.lease.lease_id.as_str()) {
+        let (mut rec, mut sel, mut chosen_ids, mut sel_here) =
+            (FastVec::empty(), Vec::new(), FxHashSet::default(), 0usize);
+        for (_, li) in &elig {
+            let l = &self.acct.leases[*li];
+            if chosen_ids.contains(l.lease_id.as_str()) {
                 continue;
             }
-            // All same-attempt sibling leases of this workload form one atomic gang.
-            let siblings: Vec<usize> = accounting
-                .leases_for_workload(&lease.lease.workload_id)
+            let sibs: Vec<usize> = self
+                .acct
+                .leases_for_workload(&l.workload_id)
                 .iter()
                 .copied()
-                .filter(|&s_idx| accounting.leases[s_idx].lease.attempt == lease.lease.attempt)
+                .filter(|&si| self.acct.leases[si].attempt == l.attempt)
                 .collect();
-            if siblings.iter().any(|&s_idx| {
-                !victim_eligible(&accounting.leases[s_idx].lease, workload.spec.priority)
-            }) {
+            if sibs
+                .iter()
+                .any(|&si| !victim_eligible(&self.acct.leases[si], w.priority))
+            {
                 continue;
             }
-            for s_idx in siblings {
-                let sib = &accounting.leases[s_idx];
-                if !chosen_ids.insert(sib.lease.lease_id.as_str()) {
-                    continue;
-                }
-                selected.push(s_idx);
-                if sib.cell_idx == cell_idx {
-                    reclaimed.add_assign(&sib.resources, self.prec);
-                    selected_here += 1;
+            for si in sibs {
+                let sib = &self.acct.leases[si];
+                if chosen_ids.insert(sib.lease_id.as_str()) {
+                    sel.push(si);
+                    if sib.cell_idx == ci {
+                        rec.add_assign(&sib.resources, self.prec);
+                        sel_here += 1;
+                    }
                 }
             }
-            let available_after = remaining.add(&reclaimed, self.prec);
-            if (!exclusive_busy || selected_here == cell_leases.len())
-                && requested.fits_within(&available_after)
-                && self
-                    .quota_infeasibility(
-                        workload, requested, accounting, quotas, &selected, interner,
-                    )
-                    .is_none()
+            let avail = rem.add(&rec, self.prec);
+            if (!excl || sel_here == cell_leases.len())
+                && req.fits_within(&avail)
+                && self.quota_infeasibility(w, req, &sel).is_none()
             {
                 break;
             }
         }
 
-        let available_after = remaining.add(&reclaimed, self.prec);
-        let quota_satisfied = self
-            .quota_infeasibility(workload, requested, accounting, quotas, &selected, interner)
-            .is_none();
-        let replacement_fits = requested.fits_within(&available_after)
-            && (!exclusive_busy || selected_here == cell_leases.len());
-
-        if !replacement_fits || !quota_satisfied {
-            let mut all_reclaimable = FastVec::empty();
-            for &idx in &lower_priority {
-                all_reclaimable.add_assign(&accounting.leases[idx].resources, self.prec);
+        let avail = rem.add(&rec, self.prec);
+        if !req.fits_within(&avail)
+            || (excl && sel_here != cell_leases.len())
+            || self.quota_infeasibility(w, req, &sel).is_some()
+        {
+            let mut all_rec = FastVec::empty();
+            for &i in &lower {
+                all_rec.add_assign(&self.acct.leases[i].resources, self.prec);
             }
-            let total_avail = remaining.add(&all_reclaimable, self.prec);
-            let is_unsafe = requested.fits_within(&total_avail)
-                && (!exclusive_busy || lower_priority.len() == cell_leases.len())
-                && self
-                    .quota_infeasibility(
-                        workload,
-                        requested,
-                        accounting,
-                        quotas,
-                        &lower_priority,
-                        interner,
-                    )
-                    .is_none()
-                && eligible.len() < lower_priority.len();
+            let is_unsafe = req.fits_within(&rem.add(&all_rec, self.prec))
+                && (!excl || lower.len() == cell_leases.len())
+                && self.quota_infeasibility(w, req, &lower).is_none()
+                && elig.len() < lower.len();
             return (None, is_unsafe);
         }
 
-        let mut victim_actions: Vec<PreemptionVictim> = Vec::with_capacity(selected.len());
-        let mut victim_priority_sum: i64 = 0;
-        let mut victim_lease_ids: Vec<String> = Vec::with_capacity(selected.len());
-        for &idx in &selected {
-            let l = &accounting.leases[idx].lease;
-            victim_priority_sum += l.priority.as_i32() as i64;
-            victim_lease_ids.push(l.lease_id.clone());
-            victim_actions.push(PreemptionVictim {
+        let mut actions = Vec::with_capacity(sel.len());
+        let mut prio_sum = 0i64;
+        let mut victim_ids = Vec::with_capacity(sel.len());
+        for &i in &sel {
+            let l = &self.acct.leases[i];
+            prio_sum += l.priority.as_i32() as i64;
+            victim_ids.push(l.lease_id.clone());
+            actions.push(PreemptionVictim {
                 lease_id: l.lease_id.clone(),
                 workload_id: l.workload_id.clone(),
                 action: if l.checkpoint_policy.checkpointable() {
@@ -2302,93 +1774,291 @@ impl Scheduler {
             });
         }
 
-        let hourly_cost = requested.dot(&cell.unit_prices, self.prec);
-        let reserved_cost = hourly_cost.mul(duration_hours, self.prec);
-        let replacement_lease = make_lease(
-            &workload.spec,
-            requested,
-            &cell.cell.cell_id,
-            hourly_cost,
-            reserved_cost.clone(),
-            resource_hours,
-            Vec::new(),
-            interner,
+        let hc = cell.unit_prices.as_deref().map_or_else(
+            || req.dot(&FastVec::empty(), self.prec),
+            |p| req.dot(p, self.prec),
         );
-        let score =
-            self.placement_score(workload, requested, cell, &available_after, reserved_cost);
+        let rc = hc.mul(dur_h, self.prec);
+        let (replacement_lease, replacement) =
+            self.make_lease_pair(w, req, ci, hc, rc.clone(), res_h, Vec::new());
+        let prefix = score_prefix(w, req, cell);
+        let score = prefix.into_score(
+            rc,
+            self.fractional_waste(req, cell, &avail),
+            cell.cell_id.clone(),
+        );
         let sort_key = PreemptionSortKey {
-            preferred_cell_rank: score.preferred_cell_rank,
-            preferred_label_misses: score.preferred_label_misses,
-            route_priority: score.route_priority,
-            capacity_class_rank: score.capacity_class_rank,
-            startup_latency_seconds: score.startup_latency_seconds,
-            cost_unknown: score.cost_unknown,
+            prefix,
             estimated_cost: score.estimated_cost.clone(),
-            victim_priority_sum,
-            victim_count: selected.len(),
+            victim_priority_sum: prio_sum,
+            victim_count: sel.len(),
             fractional_waste: score.fractional_waste.clone(),
-            victim_lease_ids,
+            victim_lease_ids: victim_ids,
             cell_id: score.cell_id.clone(),
-        };
-        let plan = PreemptionPlan {
-            workload_id: workload.spec.workload_id.clone(),
-            cell_id: cell.cell.cell_id.clone(),
-            victims: victim_actions,
-            replacement_lease,
-            score,
         };
         (
             Some(PreemptionCandidate {
-                plan,
-                replacement_cell_idx: cell_idx,
-                replacement_resources: requested.clone(),
-                replacement_resource_hours: resource_hours.clone(),
+                plan: PreemptionPlan {
+                    workload_id: w.workload_id.clone(),
+                    cell_id: cell.cell_id.clone(),
+                    victims: actions,
+                    replacement_lease,
+                    score,
+                },
+                replacement,
                 sort_key,
             }),
             false,
         )
     }
+
+    fn finalize_multi_cell<'b>(
+        &self,
+        w: &WorkloadSpec,
+        cands: &[CandidatePack],
+        selected: &[usize],
+        total_cost: Dec,
+        resources_for: impl Fn(&'a CapacityCell) -> &'b FastVec,
+    ) -> OneDecision {
+        let mut leases = Vec::with_capacity(selected.len());
+        let mut fls = Vec::with_capacity(selected.len());
+        let mut cost_unknown = false;
+        let mut waste = Dec::ZERO;
+        for &i in selected {
+            let c = &cands[i];
+            cost_unknown |= c.score.prefix.cost_unknown;
+            waste = waste.add(&c.score.fractional_waste, self.prec);
+            let (l, fl) = self.make_lease_pair(
+                w,
+                resources_for(&self.cells[c.cell_idx]),
+                c.cell_idx,
+                c.hourly_cost.clone(),
+                c.reserved_cost.clone(),
+                &c.resource_hours,
+                Vec::new(),
+            );
+            fls.push(fl);
+            leases.push(l);
+        }
+        let leader = &cands[selected[0]].score;
+        let mut prefix = leader.prefix;
+        prefix.cost_unknown = cost_unknown;
+        let leader_lease = leases.remove(0);
+        OneDecision::Placed {
+            decision: Box::new(PlacementDecision {
+                workload_id: w.workload_id.clone(),
+                lease: leader_lease,
+                score: prefix.into_score(
+                    total_cost,
+                    waste,
+                    self.cells[leader.cell_idx].cell_id.clone(),
+                ),
+                member_leases: leases,
+            }),
+            leases: fls,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_lease_pair(
+        &self,
+        w: &WorkloadSpec,
+        req: &FastVec,
+        ci: usize,
+        hc: Dec,
+        rc: Dec,
+        res_h: &FastVec,
+        tpu_chips: Vec<i64>,
+    ) -> (CapacityLease, ActiveLease) {
+        let cell_id = &self.cells[ci].cell_id;
+        let lease_id = make_lease_id(&w.workload_id, w.attempt, w.generation, cell_id);
+        let fl = ActiveLease {
+            lease_id: lease_id.clone(),
+            workload_id: w.workload_id.clone(),
+            attempt: w.attempt,
+            cell_id: String::new(),
+            cell_idx: ci,
+            resources: req.clone(),
+            resource_hours_reserved: res_h.clone(),
+            priority: w.priority,
+            reserved_cost: rc.clone(),
+            checkpoint_policy: w.checkpoint_policy.clone(),
+            revocable: w.revocable,
+            tpu_chips: tpu_chips.clone(),
+            scopes: w.scopes.clone(),
+        };
+        let l = CapacityLease {
+            lease_id,
+            workload_id: w.workload_id.clone(),
+            attempt: w.attempt,
+            identity: w.identity.clone(),
+            cell_id: cell_id.clone(),
+            resources: self.interner.materialize(req),
+            priority: w.priority,
+            hourly_cost: hc,
+            reserved_cost: rc,
+            resource_hours_reserved: self.interner.materialize(res_h),
+            checkpoint_policy: w.checkpoint_policy.clone(),
+            revocable: w.revocable,
+            fencing_epoch: 0,
+            tpu_chips,
+        };
+        (l, fl)
+    }
 }
 
-fn weighted_dominant_share(
-    scope: &IdentityScope,
-    accounting: &LeaseAccounting,
-    quotas: &FxHashMap<IdentityScope, FastQuota>,
-    aggregate_capacity: &FastVec,
+fn cell_fail(cell_id: &str, code: InfeasibilityCode, msg: impl Into<String>) -> CellInfeasibility {
+    CellInfeasibility {
+        cell_id: cell_id.to_string(),
+        code,
+        message: msg.into(),
+    }
+}
+
+fn push_top_k(heap: &mut BinaryHeap<CandidatePack>, cap: usize, cand: CandidatePack) {
+    if heap.len() < cap {
+        heap.push(cand);
+    } else if cand.score < heap.peek().expect("non-empty").score {
+        heap.pop();
+        heap.push(cand);
+    }
+}
+
+fn check_unique<T: Eq + Hash>(
+    items: impl ExactSizeIterator<Item = T>,
+    err_msg: impl FnOnce(&T) -> String,
+) -> Result<(), String> {
+    if items.len() <= 1 {
+        return Ok(());
+    }
+    let mut seen = FxHashSet::with_capacity_and_hasher(items.len(), Default::default());
+    for item in items {
+        if let Some(dup) = seen.replace(item) {
+            return Err(err_msg(&dup));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn score_prefix(w: &WorkloadSpec, req: &FastVec, cell: &CapacityCell) -> ScorePrefix {
+    ScorePrefix {
+        preferred_cell_rank: if w.preferred_cells.is_empty() {
+            0
+        } else {
+            w.preferred_cells
+                .iter()
+                .position(|id| id == &cell.cell_id)
+                .unwrap_or(w.preferred_cells.len())
+        },
+        preferred_label_misses: w
+            .preferred_labels
+            .iter()
+            .filter(|(k, v)| cell.label(k) != Some(v.as_str()))
+            .count(),
+        route_priority: cell.route_priority,
+        capacity_class_rank: w
+            .capacity_class_preference
+            .iter()
+            .position(|&cc| cc == cell.capacity_class)
+            .unwrap_or(w.capacity_class_preference.len()),
+        startup_latency_seconds: cell.startup_latency_seconds,
+        cost_unknown: !cell.prices_cover(req),
+    }
+}
+
+#[inline]
+fn cell_costs(
+    req: &FastVec,
+    cell: &CapacityCell,
+    dur_h: &Dec,
+    uh: &Dec,
+    ur: &Dec,
     prec: usize,
-) -> Dec {
-    let Some(usage) = accounting.usage(scope) else {
-        return Dec::ZERO;
-    };
-    if let Some(quota) = quotas.get(scope) {
-        let denominator = aggregate_capacity.overlay(&quota.limit);
-        usage
-            .dominant_share(&denominator, prec)
-            .div(&quota.weight, prec)
-    } else {
-        usage.dominant_share(aggregate_capacity, prec)
+) -> (Dec, Dec) {
+    match cell.unit_prices.as_deref() {
+        Some(prices) => {
+            let h = req.dot(prices, prec);
+            let r = h.mul(dur_h, prec);
+            (h, r)
+        }
+        None => (uh.clone(), ur.clone()),
     }
 }
 
-fn has_hard_budget_for_workload(
-    scopes: &[IdentityScope; 3],
-    budgets: &FxHashMap<IdentityScope, FastBudget>,
-) -> bool {
-    if budgets.is_empty() {
-        return false;
+#[inline]
+fn score_cannot_beat(prefix: ScorePrefix, rc: &Dec, best: &FastScore) -> bool {
+    match prefix
+        .cmp(&best.prefix)
+        .then_with(|| rc.cmp(&best.estimated_cost))
+    {
+        Ordering::Greater => true,
+        Ordering::Equal => best.fractional_waste.is_zero(),
+        Ordering::Less => false,
     }
-    scopes
+}
+
+fn sum_pack_totals(cands: &[CandidatePack], selected: &[usize], prec: usize) -> (Dec, FastVec) {
+    let mut cost = Dec::ZERO;
+    let mut hours = FastVec::empty();
+    for &i in selected {
+        cost = cost.add(&cands[i].reserved_cost, prec);
+        hours.add_assign(&cands[i].resource_hours, prec);
+    }
+    (cost, hours)
+}
+
+fn fmt_pair_mismatches<'a>(
+    pairs: &[(String, String)],
+    lookup: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    pairs
         .iter()
-        .any(|s| budgets.get(s).is_some_and(|b| b.hard_limit))
+        .filter(|(k, v)| lookup(k) != Some(v.as_str()))
+        .map(|(k, v)| format!("({}, {})", py_str_repr(k), py_str_repr(v)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-fn summarize_static_failures(workload_id: &str, failures: Vec<CellInfeasibility>) -> Infeasibility {
-    let first_code = failures[0].code;
-    let all_same = failures.iter().all(|f| f.code == first_code);
+fn infeasible(
+    wid: &str,
+    code: InfeasibilityCode,
+    msg: impl Into<String>,
+    cells: Vec<CellInfeasibility>,
+) -> OneDecision {
+    OneDecision::Infeasible(Infeasibility {
+        workload_id: wid.to_string(),
+        code,
+        message: msg.into(),
+        cells,
+    })
+}
+
+fn no_cells_infeasible(wid: &str) -> OneDecision {
+    infeasible(
+        wid,
+        InfeasibilityCode::NoCells,
+        "no capacity cells are registered",
+        Vec::new(),
+    )
+}
+
+fn has_hard_budget(
+    scopes: &[IdentityScope; 3],
+    budgets: &FxHashMap<IdentityScope, Budget>,
+) -> bool {
+    !budgets.is_empty()
+        && scopes
+            .iter()
+            .any(|s| budgets.get(s).is_some_and(|b| b.hard_limit))
+}
+
+fn summarize_static_failures(wid: &str, failures: Vec<CellInfeasibility>) -> Infeasibility {
+    let first = failures[0].code;
     Infeasibility {
-        workload_id: workload_id.to_string(),
-        code: if all_same {
-            first_code
+        workload_id: wid.to_string(),
+        code: if failures.iter().all(|f| f.code == first) {
+            first
         } else {
             InfeasibilityCode::HardConstraint
         },
@@ -2397,80 +2067,40 @@ fn summarize_static_failures(workload_id: &str, failures: Vec<CellInfeasibility>
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_lease(
-    workload: &WorkloadSpec,
-    requested: &FastVec,
-    cell_id: &str,
-    hourly_cost: Dec,
-    reserved_cost: Dec,
-    resource_hours: &FastVec,
-    tpu_chips: Vec<i64>,
-    interner: &ResourceInterner,
-) -> CapacityLease {
-    CapacityLease {
-        lease_id: make_lease_id(
-            &workload.workload_id,
-            workload.attempt,
-            workload.generation,
-            cell_id,
-        ),
-        workload_id: workload.workload_id.clone(),
-        attempt: workload.attempt,
-        identity: workload.identity.clone(),
-        cell_id: cell_id.to_string(),
-        resources: interner.materialize(requested),
-        priority: workload.priority,
-        hourly_cost,
-        reserved_cost,
-        resource_hours_reserved: interner.materialize(resource_hours),
-        checkpoint_policy: workload.checkpoint_policy.clone(),
-        revocable: workload.revocable,
-        fencing_epoch: 0,
-        tpu_chips,
+fn victim_eligible(l: &ActiveLease, prio: PriorityBand) -> bool {
+    l.priority < prio
+        && l.revocable
+        && (l.checkpoint_policy.checkpointable() || l.checkpoint_policy.allow_forced_termination)
+}
+
+fn compute_deficit(req: &FastVec, avail: &FastVec, prec: usize) -> FastVec {
+    FastVec {
+        items: req
+            .items
+            .iter()
+            .map(|(id, q)| {
+                let d = q.sub(avail.get(*id).unwrap_or(&Dec::ZERO), prec);
+                (*id, if d.is_negative() { Dec::ZERO } else { d })
+            })
+            .collect(),
     }
 }
 
-fn victim_eligible(lease: &CapacityLease, priority: PriorityBand) -> bool {
-    lease.priority < priority
-        && lease.revocable
-        && (lease.checkpoint_policy.checkpointable()
-            || lease.checkpoint_policy.allow_forced_termination)
-}
-
-fn compute_deficit(requested: &FastVec, available: &FastVec, prec: usize) -> FastVec {
-    let mut items = smallvec::SmallVec::with_capacity(requested.items.len());
-    for (id, qty) in &requested.items {
-        let avail = available.get(*id).unwrap_or(&Dec::ZERO);
-        let diff = qty.sub(avail, prec);
-        items.push((*id, if diff.is_negative() { Dec::ZERO } else { diff }));
-    }
-    FastVec { items }
-}
-
-fn victim_sort_key(lease: &FastLease, deficit: &FastVec, prec: usize) -> VictimSortKey {
-    let mut coverage = Dec::ZERO;
+fn victim_sort_key(l: &ActiveLease, deficit: &FastVec, prec: usize) -> VictimSortKey {
+    let mut cov = Dec::ZERO;
     for (id, qty) in &deficit.items {
-        if !qty.is_positive() {
-            continue;
+        if qty.is_positive() {
+            let held = l.resources.get(*id).unwrap_or(&Dec::ZERO);
+            cov = cov.add(&(if held < qty { held } else { qty }).div(qty, prec), prec);
         }
-        let held = lease.resources.get(*id).unwrap_or(&Dec::ZERO);
-        let covered = if held < qty { held } else { qty };
-        let ratio = covered.div(qty, prec);
-        coverage = coverage.add(&ratio, prec);
     }
-    let action_rank = if lease.lease.checkpoint_policy.checkpointable() {
-        0
-    } else {
-        1
-    };
     VictimSortKey {
-        priority: lease.lease.priority.as_i32(),
-        action_rank,
-        neg_coverage: coverage.neg(),
-        grace_period_seconds: lease.lease.checkpoint_policy.grace_period_seconds,
-        reserved_cost: lease.lease.reserved_cost.clone(),
-        lease_id: lease.lease.lease_id.clone(),
+        priority: l.priority.as_i32(),
+        action_rank: u8::from(!l.checkpoint_policy.checkpointable()),
+        neg_coverage: cov.neg(),
+        grace_period_seconds: l.checkpoint_policy.grace_period_seconds,
+        reserved_cost: l.reserved_cost.clone(),
+        lease_id: l.lease_id.clone(),
     }
 }
 
@@ -2478,33 +2108,36 @@ fn victim_sort_key(lease: &FastLease, deficit: &FastVec, prec: usize) -> VictimS
 mod tests {
     use super::*;
     use crate::models::{
-        CapacityClass, CheckpointMode, CheckpointPolicy, ResourceGang, ResourceVector,
-        WorkloadIdentity,
+        CapacityClass, CheckpointMode, CheckpointPolicy, ResourceGang, WorkloadIdentity,
     };
 
-    fn rv(pairs: &[(&str, &str)]) -> ResourceVector {
-        ResourceVector::new(
-            pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), Dec::parse(v).unwrap()))
-                .collect(),
-        )
+    fn fv(interner: &mut ResourceInterner, pairs: &[(&str, &str)]) -> FastVec {
+        let p: Vec<_> = pairs
+            .iter()
+            .map(|(k, v)| (*k, Dec::parse(v).unwrap()))
+            .collect();
+        interner.intern_pairs(&p)
     }
 
-    fn base_cell(id: &str, cpu: &str, worker_count: usize) -> CapacityCell {
-        let mut runtimes = FxHashSet::default();
-        runtimes.insert("eyvan-native".to_string());
+    fn base_cell(
+        interner: &mut ResourceInterner,
+        id: &str,
+        cpu: &str,
+        worker_count: usize,
+    ) -> CapacityCell {
+        let mut rt = FxHashSet::default();
+        rt.insert("eyvan-native".to_string());
         CapacityCell {
             cell_id: id.to_string(),
-            capacity: rv(&[("cpu", cpu)]),
+            capacity: fv(interner, &[("cpu", cpu)]),
+            unit_prices: Some(Box::new(fv(interner, &[("cpu", "1")]))),
+            max_replica_resources: None,
             capacity_class: CapacityClass::OnDemand,
             labels: Vec::new(),
             topology: Vec::new(),
-            runtimes,
-            unit_prices: rv(&[("cpu", "1")]),
+            runtimes: Some(Box::new(rt)),
             route_priority: 0,
             startup_latency_seconds: 0,
-            max_replica_resources: None,
             max_gang_replicas: None,
             exclusive_workloads: false,
             autoscale_request_workload_id: None,
@@ -2512,17 +2145,25 @@ mod tests {
             worker_count,
             chip_sharing: false,
             chips_per_host: None,
+            alive: true,
         }
     }
 
-    fn base_workload(id: &str, cpu: &str, priority: PriorityBand) -> WorkloadSpec {
+    fn base_workload(
+        interner: &mut ResourceInterner,
+        id: &str,
+        cpu: &str,
+        priority: PriorityBand,
+    ) -> WorkloadSpec {
+        let identity = WorkloadIdentity::new("tenant", "project", "user");
+        let scopes = identity.scopes();
         WorkloadSpec {
             workload_id: id.to_string(),
-            identity: WorkloadIdentity::new("tenant", "project", "user"),
+            identity,
             gangs: vec![ResourceGang {
                 gang_id: "workers".to_string(),
                 replicas: 1,
-                resources_per_replica: rv(&[("cpu", cpu)]),
+                resources_per_replica: fv(interner, &[("cpu", cpu)]),
                 required_topology: Vec::new(),
             }],
             priority,
@@ -2552,21 +2193,32 @@ mod tests {
             allowed_label_combinations: Vec::new(),
             tpu_chip_count: None,
             tpu_chip_indexes: None,
+            total_resources: FastVec::empty(),
+            allocation_resources: FastVec::empty(),
+            scopes,
         }
     }
 
     #[test]
     fn priority_bands_and_determinism() {
         let sched = Scheduler::new("USD", 28).unwrap();
-        let workloads = vec![
-            base_workload("batch", "1", PriorityBand::Batch),
-            base_workload("prod", "1", PriorityBand::Production),
-            base_workload("interactive", "1", PriorityBand::Interactive),
-        ];
-        let cells = vec![base_cell("z-cell", "2", 1), base_cell("a-cell", "2", 1)];
-        let res = sched
-            .schedule(workloads, cells, Vec::new(), Vec::new(), Vec::new())
-            .unwrap();
+        let mut i = ResourceInterner::default();
+        let snap = SchedulingSnapshot {
+            workloads: vec![
+                base_workload(&mut i, "batch", "1", PriorityBand::Batch),
+                base_workload(&mut i, "prod", "1", PriorityBand::Production),
+                base_workload(&mut i, "interactive", "1", PriorityBand::Interactive),
+            ],
+            cells: vec![
+                base_cell(&mut i, "z-cell", "2", 1),
+                base_cell(&mut i, "a-cell", "2", 1),
+            ],
+            leases: Vec::new(),
+            quotas: Vec::new(),
+            budgets: Vec::new(),
+            interner: i,
+        };
+        let res = sched.schedule(snap).unwrap();
         assert_eq!(res.considered_order, vec!["prod", "interactive", "batch"]);
         assert_eq!(res.placements.len(), 3);
         assert_eq!(res.placements[0].lease.cell_id, "a-cell");
@@ -2575,19 +2227,25 @@ mod tests {
     #[test]
     fn elastic_dp_finds_exact_fewest_worlds_and_budget_fallback() {
         let sched = Scheduler::new("USD", 28).unwrap();
-        let mut wl = base_workload("pack", "8", PriorityBand::Interactive);
+        let mut i = ResourceInterner::default();
+        let mut wl = base_workload(&mut i, "pack", "8", PriorityBand::Interactive);
         wl.worker_count = 4;
         wl.worker_resource_scope = WorkerResourceScope::PerWorker;
         wl.placement = PlacementMode::Elastic;
-
-        // 3+2+2 -> must choose 2+2
         let cells = vec![
-            base_cell("c0", "24", 3),
-            base_cell("c1", "16", 2),
-            base_cell("c2", "16", 2),
+            base_cell(&mut i, "c0", "24", 3),
+            base_cell(&mut i, "c1", "16", 2),
+            base_cell(&mut i, "c2", "16", 2),
         ];
         let res = sched
-            .schedule(vec![wl.clone()], cells, Vec::new(), Vec::new(), Vec::new())
+            .schedule(SchedulingSnapshot {
+                interner: i.clone(),
+                workloads: vec![wl.clone()],
+                cells,
+                leases: Vec::new(),
+                quotas: Vec::new(),
+                budgets: Vec::new(),
+            })
             .unwrap();
         assert_eq!(res.placements.len(), 1);
         let chosen: Vec<&str> = std::iter::once(res.placements[0].lease.cell_id.as_str())
@@ -2600,30 +2258,28 @@ mod tests {
             .collect();
         assert_eq!(chosen, vec!["c1", "c2"]);
 
-        // Budget fallback: 4-worker cell is too expensive, 2+2 is affordable.
-        let mut expensive = base_cell("expensive", "32", 4);
-        expensive.unit_prices = rv(&[("cpu", "10")]);
-        let mut cheap_a = base_cell("cheap-a", "16", 2);
-        cheap_a.unit_prices = rv(&[("cpu", "1")]);
-        let mut cheap_b = base_cell("cheap-b", "16", 2);
-        cheap_b.unit_prices = rv(&[("cpu", "1")]);
+        let mut exp = base_cell(&mut i, "expensive", "32", 4);
+        exp.unit_prices = Some(Box::new(fv(&mut i, &[("cpu", "10")])));
+        let cheap_a = base_cell(&mut i, "cheap-a", "16", 2);
+        let cheap_b = base_cell(&mut i, "cheap-b", "16", 2);
         let budget = Budget {
             scope: IdentityScope::tenant("tenant"),
             limit: Dec::parse("40").unwrap(),
             spent: Dec::ZERO,
             currency: "USD".to_string(),
-            accelerator_hour_limits: ResourceVector::default(),
-            accelerator_hours_spent: ResourceVector::default(),
+            accelerator_hour_limits: FastVec::empty(),
+            accelerator_hours_spent: FastVec::empty(),
             hard_limit: true,
         };
         let res2 = sched
-            .schedule(
-                vec![wl],
-                vec![expensive, cheap_a, cheap_b],
-                Vec::new(),
-                Vec::new(),
-                vec![budget],
-            )
+            .schedule(SchedulingSnapshot {
+                interner: i,
+                workloads: vec![wl],
+                cells: vec![exp, cheap_a, cheap_b],
+                leases: Vec::new(),
+                quotas: Vec::new(),
+                budgets: vec![budget],
+            })
             .unwrap();
         assert_eq!(res2.placements.len(), 1);
         let chosen2: Vec<&str> = std::iter::once(res2.placements[0].lease.cell_id.as_str())
@@ -2640,17 +2296,19 @@ mod tests {
     #[test]
     fn gang_preemption_is_atomic() {
         let sched = Scheduler::new("USD", 28).unwrap();
-        let make_member = |lid: &str, cid: &str, revocable: bool| CapacityLease {
+        let mut i = ResourceInterner::default();
+        let cpu8 = fv(&mut i, &[("cpu", "8")]);
+        let scopes = WorkloadIdentity::new("tenant", "project", "user").scopes();
+        let make_member = |lid: &str, cid: &str, revocable: bool| ActiveLease {
             lease_id: lid.to_string(),
             workload_id: "gang".to_string(),
             attempt: 1,
-            identity: WorkloadIdentity::new("tenant", "project", "user"),
             cell_id: cid.to_string(),
-            resources: rv(&[("cpu", "8")]),
+            cell_idx: 0,
+            resources: cpu8.clone(),
+            resource_hours_reserved: FastVec::empty(),
             priority: PriorityBand::Batch,
-            hourly_cost: Dec::ZERO,
             reserved_cost: Dec::ZERO,
-            resource_hours_reserved: ResourceVector::default(),
             checkpoint_policy: CheckpointPolicy {
                 mode: CheckpointMode::None,
                 grace_period_seconds: 0,
@@ -2658,45 +2316,48 @@ mod tests {
                 allow_forced_termination: true,
             },
             revocable,
-            fencing_epoch: 0,
             tpu_chips: Vec::new(),
+            scopes: scopes.clone(),
         };
-        let urgent = base_workload("urgent", "8", PriorityBand::Production);
-        let cells = vec![base_cell("cell-a", "8", 1), base_cell("cell-b", "8", 1)];
+        let urgent = base_workload(&mut i, "urgent", "8", PriorityBand::Production);
+        let cells = vec![
+            base_cell(&mut i, "cell-a", "8", 1),
+            base_cell(&mut i, "cell-b", "8", 1),
+        ];
 
-        // Both revocable -> both preempted atomically
         let res = sched
-            .schedule(
-                vec![urgent.clone()],
-                cells.clone(),
-                vec![
+            .schedule(SchedulingSnapshot {
+                interner: i.clone(),
+                workloads: vec![urgent.clone()],
+                cells: cells.clone(),
+                leases: vec![
                     make_member("l-a", "cell-a", true),
                     make_member("l-b", "cell-b", true),
                 ],
-                Vec::new(),
-                Vec::new(),
-            )
+                quotas: Vec::new(),
+                budgets: Vec::new(),
+            })
             .unwrap();
         assert_eq!(res.preemptions.len(), 1);
-        let victim_ids: Vec<&str> = res.preemptions[0]
+        let vids: Vec<&str> = res.preemptions[0]
             .victims
             .iter()
             .map(|v| v.lease_id.as_str())
             .collect();
-        assert_eq!(victim_ids, vec!["l-a", "l-b"]);
+        assert_eq!(vids, vec!["l-a", "l-b"]);
 
-        // One unrevocable sibling protects the whole gang
         let res2 = sched
-            .schedule(
-                vec![urgent],
+            .schedule(SchedulingSnapshot {
+                interner: i,
+                workloads: vec![urgent],
                 cells,
-                vec![
+                leases: vec![
                     make_member("l-a", "cell-a", true),
                     make_member("l-b", "cell-b", false),
                 ],
-                Vec::new(),
-                Vec::new(),
-            )
+                quotas: Vec::new(),
+                budgets: Vec::new(),
+            })
             .unwrap();
         assert!(res2.preemptions.is_empty());
     }

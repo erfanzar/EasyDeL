@@ -5,13 +5,13 @@
 
 //! Static Rust host execution daemon for Eyvan native TPU/GPU/CPU worker nodes.
 
-pub mod auth;
+pub use eyvan_common::{auth, redact};
+
 pub mod executor;
 pub mod interruption_watcher;
 pub mod local_process;
 pub mod log_records;
 pub mod models;
-pub mod redact;
 pub mod server;
 pub mod stage_executor;
 pub mod systemd_transient;

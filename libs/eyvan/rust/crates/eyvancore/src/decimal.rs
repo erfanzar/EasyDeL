@@ -6,14 +6,14 @@
 //! Exact IBM General Decimal Arithmetic (`ROUND_HALF_EVEN`, configurable `prec`)
 //! matching Python's `decimal.Decimal`.
 //!
-//! Uses a stack-only `Small { coeff: i128, exp: i32 }` fast path for common values
-//! (up to 38 significant digits, covering standard `prec = 28` with zero heap allocation),
+//! Uses a compact 24-byte stack-only `Small` fast path for common values (up to 38
+//! significant digits, covering standard `prec = 28` with zero heap allocation),
 //! falling back transparently to base-`10^9` `BigDec` for arbitrary precision (such as
 //! Eyvan's `prec = 2048` federated quota/budget arithmetic), plus `PosInf` for
 //! `Decimal("Infinity")` in `dominant_share`.
 
 use std::cmp::Ordering;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 const BASE: u64 = 1_000_000_000;
 const BASE_U32: u32 = 1_000_000_000;
@@ -32,68 +32,33 @@ const POW10_U32: [u32; 10] = [
     1_000_000_000,
 ];
 
-const POW10_U128: [u128; 39] = [
-    1,
-    10,
-    100,
-    1_000,
-    10_000,
-    100_000,
-    1_000_000,
-    10_000_000,
-    100_000_000,
-    1_000_000_000,
-    10_000_000_000,
-    100_000_000_000,
-    1_000_000_000_000,
-    10_000_000_000_000,
-    100_000_000_000_000,
-    1_000_000_000_000_000,
-    10_000_000_000_000_000,
-    100_000_000_000_000_000,
-    1_000_000_000_000_000_000,
-    10_000_000_000_000_000_000,
-    100_000_000_000_000_000_000,
-    1_000_000_000_000_000_000_000,
-    10_000_000_000_000_000_000_000,
-    100_000_000_000_000_000_000_000,
-    1_000_000_000_000_000_000_000_000,
-    10_000_000_000_000_000_000_000_000,
-    100_000_000_000_000_000_000_000_000,
-    1_000_000_000_000_000_000_000_000_000,
-    10_000_000_000_000_000_000_000_000_000,
-    100_000_000_000_000_000_000_000_000_000,
-    1_000_000_000_000_000_000_000_000_000_000,
-    10_000_000_000_000_000_000_000_000_000_000,
-    100_000_000_000_000_000_000_000_000_000_000,
-    1_000_000_000_000_000_000_000_000_000_000_000,
-    10_000_000_000_000_000_000_000_000_000_000_000,
-    100_000_000_000_000_000_000_000_000_000_000_000,
-    1_000_000_000_000_000_000_000_000_000_000_000_000,
-    10_000_000_000_000_000_000_000_000_000_000_000_000,
-    100_000_000_000_000_000_000_000_000_000_000_000_000,
-];
+const POW10_U128: [u128; 39] = {
+    let mut t = [1u128; 39];
+    let mut i = 1;
+    while i < 39 {
+        t[i] = t[i - 1] * 10;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+const fn split_i128(v: i128) -> (u64, u64) {
+    let u = v as u128;
+    (u as u64, (u >> 64) as u64)
+}
+
+#[inline]
+const fn join_i128(lo: u64, hi: u64) -> i128 {
+    (((hi as u128) << 64) | (lo as u128)) as i128
+}
 
 #[inline]
 fn digits_u32(v: u32) -> usize {
-    if v >= 100_000_000 {
-        9
-    } else if v >= 10_000_000 {
-        8
-    } else if v >= 1_000_000 {
-        7
-    } else if v >= 100_000 {
-        6
-    } else if v >= 10_000 {
-        5
-    } else if v >= 1_000 {
-        4
-    } else if v >= 100 {
-        3
-    } else if v >= 10 {
-        2
-    } else {
+    if v == 0 {
         1
+    } else {
+        v.ilog10() as usize + 1
     }
 }
 
@@ -103,8 +68,7 @@ fn digits_u128(v: u128) -> usize {
         return 1;
     }
     let bits = 128 - v.leading_zeros() as usize;
-    let approx = (bits * 1233) >> 12; // floor(bits * log10(2))
-    let d = approx + 1;
+    let d = ((bits * 1233) >> 12) + 1;
     if d < 39 && v >= POW10_U128[d] {
         d + 1
     } else if d > 1 && v < POW10_U128[d - 1] {
@@ -131,7 +95,7 @@ impl BigDec {
             v /= BASE as u128;
         }
         Self {
-            neg: if limbs.is_empty() { false } else { neg },
+            neg: !limbs.is_empty() && neg,
             limbs,
             exp,
         }
@@ -150,28 +114,19 @@ impl BigDec {
     }
 
     fn into_dec(self) -> Dec {
-        if self.limbs.is_empty() {
-            if let Ok(exp32) = i32::try_from(self.exp) {
-                return Dec::Small {
-                    coeff: 0,
-                    exp: exp32,
-                };
+        if let Ok(exp32) = i32::try_from(self.exp) {
+            if self.limbs.is_empty() {
+                return Dec::small(0, exp32);
             }
-            return Dec::Big(Box::new(self));
-        }
-        if let (Some(mag), Ok(exp32)) = (limbs_to_u128(&self.limbs), i32::try_from(self.exp)) {
-            if self.neg {
-                if mag <= (i128::MAX as u128) {
-                    return Dec::Small {
-                        coeff: -(mag as i128),
-                        exp: exp32,
+            if let Some(mag) = limbs_to_u128(&self.limbs) {
+                if mag <= i128::MAX as u128 {
+                    let coeff = if self.neg {
+                        -(mag as i128)
+                    } else {
+                        mag as i128
                     };
+                    return Dec::small(coeff, exp32);
                 }
-            } else if mag <= (i128::MAX as u128) {
-                return Dec::Small {
-                    coeff: mag as i128,
-                    exp: exp32,
-                };
             }
         }
         Dec::Big(Box::new(self))
@@ -195,7 +150,7 @@ fn limbs_to_u128(limbs: &[u32]) -> Option<u128> {
     if limbs.len() > 5 {
         return None;
     }
-    let mut acc: u128 = 0;
+    let mut acc = 0u128;
     for &limb in limbs.iter().rev() {
         acc = acc.checked_mul(BASE as u128)?.checked_add(limb as u128)?;
     }
@@ -204,20 +159,21 @@ fn limbs_to_u128(limbs: &[u32]) -> Option<u128> {
 
 fn cmp_limbs(a: &[u32], b: &[u32]) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| {
-        for (&la, &lb) in a.iter().rev().zip(b.iter().rev()) {
-            match la.cmp(&lb) {
-                Ordering::Equal => continue,
-                ord => return ord,
-            }
-        }
-        Ordering::Equal
+        a.iter()
+            .rev()
+            .zip(b.iter().rev())
+            .find_map(|(la, lb)| match la.cmp(lb) {
+                Ordering::Equal => None,
+                ord => Some(ord),
+            })
+            .unwrap_or(Ordering::Equal)
     })
 }
 
 fn add_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
     let n = a.len().max(b.len());
     let mut out = Vec::with_capacity(n + 1);
-    let mut carry: u64 = 0;
+    let mut carry = 0u64;
     for i in 0..n {
         let sum = carry + *a.get(i).unwrap_or(&0) as u64 + *b.get(i).unwrap_or(&0) as u64;
         if sum >= BASE {
@@ -237,7 +193,7 @@ fn add_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
 /// Assumes `a >= b`.
 fn sub_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(a.len());
-    let mut borrow: i64 = 0;
+    let mut borrow = 0i64;
     for (i, &la) in a.iter().enumerate() {
         let diff = la as i64 - *b.get(i).unwrap_or(&0) as i64 - borrow;
         if diff < 0 {
@@ -253,21 +209,16 @@ fn sub_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
 }
 
 fn add_one_limbs(limbs: &mut Vec<u32>) {
-    let mut carry = 1u64;
     for limb in limbs.iter_mut() {
-        let sum = *limb as u64 + carry;
+        let sum = *limb as u64 + 1;
         if sum >= BASE {
             *limb = (sum - BASE) as u32;
-            carry = 1;
         } else {
             *limb = sum as u32;
-            carry = 0;
-            break;
+            return;
         }
     }
-    if carry > 0 {
-        limbs.push(carry as u32);
-    }
+    limbs.push(1);
 }
 
 fn mul_limbs_u32(a: &[u32], m: u32) -> Vec<u32> {
@@ -279,7 +230,7 @@ fn mul_limbs_u32(a: &[u32], m: u32) -> Vec<u32> {
     }
     let m64 = m as u64;
     let mut out = Vec::with_capacity(a.len() + 1);
-    let mut carry: u64 = 0;
+    let mut carry = 0u64;
     for &limb in a {
         let prod = limb as u64 * m64 + carry;
         out.push((prod % BASE) as u32);
@@ -298,11 +249,10 @@ fn mul_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
     let mut out = vec![0u32; a.len() + b.len()];
     for (i, &la) in a.iter().enumerate() {
         let la64 = la as u64;
-        let mut carry: u64 = 0;
+        let mut carry = 0u64;
         for (j, &lb) in b.iter().enumerate() {
-            let idx = i + j;
-            let prod = out[idx] as u64 + la64 * lb as u64 + carry;
-            out[idx] = (prod % BASE) as u32;
+            let prod = out[i + j] as u64 + la64 * lb as u64 + carry;
+            out[i + j] = (prod % BASE) as u32;
             carry = prod / BASE;
         }
         let mut idx = i + b.len();
@@ -322,8 +272,7 @@ fn mul_pow10_limbs(a: &[u32], k: usize) -> Vec<u32> {
         return a.to_vec();
     }
     let whole_limbs = k / BASE_DIGITS;
-    let rem_digits = k % BASE_DIGITS;
-    let factor = POW10_U32[rem_digits];
+    let factor = POW10_U32[k % BASE_DIGITS];
     let mut out = Vec::with_capacity(whole_limbs + a.len() + 1);
     out.resize(whole_limbs, 0);
     if factor == 1 {
@@ -350,7 +299,7 @@ fn div_rem_limbs_u32(a: &[u32], d: u32) -> (Vec<u32>, u32) {
     }
     let d64 = d as u64;
     let mut q = vec![0u32; a.len()];
-    let mut rem: u64 = 0;
+    let mut rem = 0u64;
     for i in (0..a.len()).rev() {
         let cur = rem * BASE + a[i] as u64;
         q[i] = (cur / d64) as u32;
@@ -368,35 +317,28 @@ fn div_rem_limbs(num: &[u32], den: &[u32]) -> (Vec<u32>, Vec<u32>) {
     }
     if den.len() == 1 {
         let (q, r) = div_rem_limbs_u32(num, den[0]);
-        let rem = if r == 0 { Vec::new() } else { vec![r] };
-        return (q, rem);
+        return (q, if r == 0 { Vec::new() } else { vec![r] });
     }
 
     let mut q = vec![0u32; num.len()];
     let mut rem: Vec<u32> = Vec::with_capacity(den.len() + 1);
     for i in (0..num.len()).rev() {
-        // rem = rem * BASE + num[i]
         if !rem.is_empty() || num[i] != 0 {
             rem.insert(0, num[i]);
         }
         if cmp_limbs(&rem, den) == Ordering::Less {
-            q[i] = 0;
             continue;
         }
-        // Binary search quotient digit in [1, BASE - 1].
-        let mut lo: u32 = 1;
-        let mut hi: u32 = BASE_U32 - 1;
+        let (mut lo, mut hi) = (1u32, BASE_U32 - 1);
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
-            let prod = mul_limbs_u32(den, mid);
-            if cmp_limbs(&prod, &rem) != Ordering::Greater {
+            if cmp_limbs(&mul_limbs_u32(den, mid), &rem) != Ordering::Greater {
                 lo = mid;
             } else {
                 hi = mid - 1;
             }
         }
-        let prod = mul_limbs_u32(den, lo);
-        rem = sub_limbs(&rem, &prod);
+        rem = sub_limbs(&rem, &mul_limbs_u32(den, lo));
         q[i] = lo;
     }
     trim_limbs(&mut q);
@@ -443,31 +385,27 @@ fn round_limbs_to_prec(neg: bool, mut limbs: Vec<u32>, mut exp: i64, prec: usize
     };
 
     exp += drop as i64;
-    let round_up = guard > 5 || (guard == 5 && (sticky || limbs_is_odd(&q)));
-    if round_up {
+    if guard > 5 || (guard == 5 && (sticky || limbs_is_odd(&q))) {
         add_one_limbs(&mut q);
         if limbs_num_digits(&q) > prec {
-            let (q10, _) = div_rem_limbs_u32(&q, 10);
-            q = q10;
+            (q, _) = div_rem_limbs_u32(&q, 10);
             exp += 1;
         }
     }
     BigDec {
-        neg: if q.is_empty() { false } else { neg },
+        neg: !q.is_empty() && neg,
         limbs: q,
         exp,
     }
 }
 
 fn limbs_to_digit_string(limbs: &[u32]) -> String {
-    if limbs.is_empty() {
+    let Some((&top, rest)) = limbs.split_last() else {
         return "0".to_string();
-    }
+    };
     let mut s = String::with_capacity(limbs.len() * BASE_DIGITS);
-    use std::fmt::Write;
-    let last = limbs.len() - 1;
-    let _ = write!(s, "{}", limbs[last]);
-    for &limb in limbs[..last].iter().rev() {
+    let _ = write!(s, "{top}");
+    for &limb in rest.iter().rev() {
         let _ = write!(s, "{limb:09}");
     }
     s
@@ -503,23 +441,24 @@ fn format_sci(neg: bool, digits: &str, exp: i64) -> String {
             out.push('.');
             out.push_str(&digits[1..]);
         }
-        out.push('E');
-        if adj >= 0 {
-            out.push('+');
-            out.push_str(&adj.to_string());
-        } else {
-            out.push('-');
-            out.push_str(&adj.unsigned_abs().to_string());
-        }
+        let _ = write!(
+            out,
+            "E{}{}",
+            if adj >= 0 { '+' } else { '-' },
+            adj.unsigned_abs()
+        );
     }
     out
 }
 
 /// Exact decimal value with IEEE 754 / Python `decimal.Decimal` semantics.
+///
+/// Stores the `Small` 128-bit coefficient as `(lo, hi)` `u64` words so `Dec` stays
+/// 24 bytes (8-byte aligned) instead of 32 bytes (16-byte aligned).
 #[derive(Clone, Debug)]
 pub enum Dec {
     /// Inline fixed-point `coeff * 10^exp` (stack-only fast path).
-    Small { coeff: i128, exp: i32 },
+    Small { lo: u64, hi: u64, exp: i32 },
     /// Arbitrary-precision fallback for `prec > 28` or huge magnitudes/exponents.
     Big(Box<BigDec>),
     /// Positive infinity (`Decimal("Infinity")`).
@@ -527,29 +466,45 @@ pub enum Dec {
 }
 
 impl Dec {
-    pub const ZERO: Self = Self::Small { coeff: 0, exp: 0 };
-    pub const ONE: Self = Self::Small { coeff: 1, exp: 0 };
+    pub const ZERO: Self = Self::Small {
+        lo: 0,
+        hi: 0,
+        exp: 0,
+    };
+    pub const ONE: Self = Self::Small {
+        lo: 1,
+        hi: 0,
+        exp: 0,
+    };
 
     #[inline]
-    pub const fn from_i64(v: i64) -> Self {
-        Self::Small {
-            coeff: v as i128,
-            exp: 0,
+    const fn small(coeff: i128, exp: i32) -> Self {
+        let (lo, hi) = split_i128(coeff);
+        Self::Small { lo, hi, exp }
+    }
+
+    #[inline]
+    const fn as_small(&self) -> Option<(i128, i32)> {
+        match *self {
+            Self::Small { lo, hi, exp } => Some((join_i128(lo, hi), exp)),
+            _ => None,
         }
     }
 
     #[inline]
+    pub const fn from_i64(v: i64) -> Self {
+        Self::small(v as i128, 0)
+    }
+
+    #[inline]
     pub const fn from_u64(v: u64) -> Self {
-        Self::Small {
-            coeff: v as i128,
-            exp: 0,
-        }
+        Self::small(v as i128, 0)
     }
 
     #[inline]
     pub fn is_zero(&self) -> bool {
         match self {
-            Self::Small { coeff, .. } => *coeff == 0,
+            Self::Small { lo, hi, .. } => (*lo | *hi) == 0,
             Self::Big(b) => b.is_zero(),
             Self::PosInf => false,
         }
@@ -558,7 +513,7 @@ impl Dec {
     #[inline]
     pub fn is_positive(&self) -> bool {
         match self {
-            Self::Small { coeff, .. } => *coeff > 0,
+            Self::Small { lo, hi, .. } => join_i128(*lo, *hi) > 0,
             Self::Big(b) => !b.is_zero() && !b.neg,
             Self::PosInf => true,
         }
@@ -567,7 +522,7 @@ impl Dec {
     #[inline]
     pub fn is_negative(&self) -> bool {
         match self {
-            Self::Small { coeff, .. } => *coeff < 0,
+            Self::Small { lo, hi, .. } => join_i128(*lo, *hi) < 0,
             Self::Big(b) => !b.is_zero() && b.neg,
             Self::PosInf => false,
         }
@@ -575,16 +530,14 @@ impl Dec {
 
     pub fn neg(&self) -> Self {
         match self {
-            Self::Small { coeff, exp } => {
-                if *coeff == i128::MIN {
+            Self::Small { lo, hi, exp } => {
+                let coeff = join_i128(*lo, *hi);
+                if coeff == i128::MIN {
                     let mut big = self.to_big();
                     big.neg = false;
                     big.into_dec()
                 } else {
-                    Self::Small {
-                        coeff: -*coeff,
-                        exp: *exp,
-                    }
+                    Self::small(-coeff, *exp)
                 }
             }
             Self::Big(b) => {
@@ -594,29 +547,27 @@ impl Dec {
                 }
                 Self::Big(Box::new(cloned))
             }
-            Self::PosInf => Self::PosInf, // Never negated in Eyvan scheduler
+            Self::PosInf => Self::PosInf,
         }
     }
 
     /// Truncate towards zero to `i64` (matches Python `int(Decimal)` for non-negative TPU counts).
     pub fn to_i64_trunc(&self) -> i64 {
         match self {
-            Self::Small { coeff, exp } => {
-                if *coeff == 0 {
-                    return 0;
-                }
-                if *exp == 0 {
-                    return *coeff as i64;
+            Self::Small { lo, hi, exp } => {
+                let coeff = join_i128(*lo, *hi);
+                if coeff == 0 || *exp == 0 {
+                    return coeff as i64;
                 }
                 if *exp > 0 {
                     let e = (*exp as usize).min(38);
-                    return (*coeff).saturating_mul(POW10_U128[e] as i128) as i64;
+                    return coeff.saturating_mul(POW10_U128[e] as i128) as i64;
                 }
                 let neg_e = (-*exp) as usize;
                 if neg_e >= 39 {
                     0
                 } else {
-                    (*coeff / (POW10_U128[neg_e] as i128)) as i64
+                    (coeff / (POW10_U128[neg_e] as i128)) as i64
                 }
             }
             Self::Big(b) => {
@@ -630,9 +581,7 @@ impl Dec {
                 }
                 let mut s = if int_len as usize >= digits.len() {
                     let mut out = digits;
-                    for _ in 0..(int_len as usize - out.len()) {
-                        out.push('0');
-                    }
+                    out.extend(std::iter::repeat_n('0', int_len as usize - out.len()));
                     out
                 } else {
                     digits[..int_len as usize].to_string()
@@ -649,77 +598,84 @@ impl Dec {
     /// Parse a Python `Decimal` string representation (e.g. `"0"`, `"1.25"`, `"1E-7"`, `"Infinity"`).
     pub fn parse(raw: &str) -> Result<Self, String> {
         let s = raw.trim();
-        if s.is_empty() {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
             return Err("empty decimal string".to_string());
         }
-        let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
-            (true, r)
-        } else if let Some(r) = s.strip_prefix('+') {
-            (false, r)
-        } else {
-            (false, s)
-        };
-        if rest.eq_ignore_ascii_case("infinity") || rest.eq_ignore_ascii_case("inf") {
-            if neg {
-                return Err("negative infinity is not supported".to_string());
+        let mut idx = 0;
+        let neg = match bytes[0] {
+            b'-' => {
+                idx = 1;
+                true
             }
-            return Ok(Self::PosInf);
+            b'+' => {
+                idx = 1;
+                false
+            }
+            _ => false,
+        };
+        let rest = &s[idx..];
+        if rest.eq_ignore_ascii_case("infinity") || rest.eq_ignore_ascii_case("inf") {
+            return if neg {
+                Err("negative infinity is not supported".to_string())
+            } else {
+                Ok(Self::PosInf)
+            };
         }
 
-        let (mantissa, exp_part) = match rest.find(['e', 'E']) {
-            Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
-            None => (rest, None),
-        };
-        let explicit_exp: i64 = match exp_part {
-            Some(e) => e
-                .parse::<i64>()
-                .map_err(|_| format!("invalid decimal exponent in {raw:?}"))?,
-            None => 0,
-        };
+        // Single-pass scan over mantissa digits + optional `.` + optional `e`/`E` exponent.
+        let rbytes = rest.as_bytes();
+        let mut pos = 0usize;
+        let mut seen_dot = false;
+        let mut digit_count = 0usize;
+        let mut frac_len = 0i64;
+        let mut mag = 0u128;
+        let mut sig_count = 0usize;
+        let mut overflow = false;
 
-        let (int_part, frac_part) = match mantissa.find('.') {
-            Some(pos) => (&mantissa[..pos], &mantissa[pos + 1..]),
-            None => (mantissa, ""),
-        };
-        if int_part.is_empty() && frac_part.is_empty() {
+        while pos < rbytes.len() {
+            let b = rbytes[pos];
+            if b.is_ascii_digit() {
+                digit_count += 1;
+                if seen_dot {
+                    frac_len += 1;
+                }
+                let d = (b - b'0') as u128;
+                if !overflow && (sig_count > 0 || d != 0) {
+                    sig_count += 1;
+                    if sig_count > 38 {
+                        overflow = true;
+                    } else {
+                        match mag.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                            Some(v) if v <= i128::MAX as u128 => mag = v,
+                            _ => overflow = true,
+                        }
+                    }
+                }
+                pos += 1;
+            } else if b == b'.' && !seen_dot {
+                seen_dot = true;
+                pos += 1;
+            } else if b == b'e' || b == b'E' {
+                break;
+            } else {
+                return Err(format!("invalid decimal digits in {raw:?}"));
+            }
+        }
+        if digit_count == 0 {
             return Err(format!("invalid decimal mantissa in {raw:?}"));
         }
-        if !int_part.bytes().all(|b| b.is_ascii_digit())
-            || !frac_part.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(format!("invalid decimal digits in {raw:?}"));
-        }
-
+        let mantissa_bytes = &rbytes[..pos];
+        let explicit_exp: i64 = if pos < rbytes.len() {
+            rest[pos + 1..]
+                .parse::<i64>()
+                .map_err(|_| format!("invalid decimal exponent in {raw:?}"))?
+        } else {
+            0
+        };
         let exp = explicit_exp
-            .checked_sub(frac_part.len() as i64)
+            .checked_sub(frac_len)
             .ok_or_else(|| format!("decimal exponent overflow in {raw:?}"))?;
-
-        // Fast path: attempt direct parse into u128 (up to 38 significant digits).
-        let mut mag: u128 = 0;
-        let mut overflow = false;
-        let mut sig_started = false;
-        let mut sig_count = 0usize;
-        for b in int_part.bytes().chain(frac_part.bytes()) {
-            let d = (b - b'0') as u128;
-            if !sig_started {
-                if d == 0 {
-                    continue;
-                }
-                sig_started = true;
-            }
-            sig_count += 1;
-            if sig_count > 38 {
-                overflow = true;
-                break;
-            }
-            match mag.checked_mul(10).and_then(|v| v.checked_add(d)) {
-                Some(v) if v <= i128::MAX as u128 => mag = v,
-                _ => {
-                    overflow = true;
-                    break;
-                }
-            }
-        }
 
         if !overflow {
             if let Ok(exp32) = i32::try_from(exp) {
@@ -730,15 +686,15 @@ impl Dec {
                 } else {
                     mag as i128
                 };
-                return Ok(Self::Small { coeff, exp: exp32 });
+                return Ok(Self::small(coeff, exp32));
             }
         }
 
         // Slow path: parse arbitrary-length digit string into base-10^9 limbs.
-        let mut all_digits = Vec::with_capacity(int_part.len() + frac_part.len());
+        let mut all_digits = Vec::with_capacity(mantissa_bytes.len());
         let mut started = false;
-        for b in int_part.bytes().chain(frac_part.bytes()) {
-            if !started && b == b'0' {
+        for &b in mantissa_bytes {
+            if b == b'.' || (!started && b == b'0') {
                 continue;
             }
             started = true;
@@ -748,7 +704,7 @@ impl Dec {
         let mut end = all_digits.len();
         while end > 0 {
             let start = end.saturating_sub(BASE_DIGITS);
-            let mut val: u32 = 0;
+            let mut val = 0u32;
             for &b in &all_digits[start..end] {
                 val = val * 10 + (b - b'0') as u32;
             }
@@ -757,7 +713,7 @@ impl Dec {
         }
         trim_limbs(&mut limbs);
         Ok(BigDec {
-            neg: if limbs.is_empty() { false } else { neg },
+            neg: !limbs.is_empty() && neg,
             limbs,
             exp,
         }
@@ -766,8 +722,9 @@ impl Dec {
 
     fn to_big(&self) -> BigDec {
         match self {
-            Self::Small { coeff, exp } => {
-                BigDec::from_u128(*coeff < 0, coeff.unsigned_abs(), *exp as i64)
+            Self::Small { lo, hi, exp } => {
+                let coeff = join_i128(*lo, *hi);
+                BigDec::from_u128(coeff < 0, coeff.unsigned_abs(), *exp as i64)
             }
             Self::Big(b) => (**b).clone(),
             Self::PosInf => unreachable!("to_big called on PosInf"),
@@ -776,41 +733,34 @@ impl Dec {
 
     /// Exact addition rounded to `prec` significant digits (`ROUND_HALF_EVEN`).
     pub fn add(&self, other: &Self, prec: usize) -> Self {
-        match (self, other) {
-            (Self::PosInf, _) | (_, Self::PosInf) => Self::PosInf,
-            (Self::Small { coeff: ca, exp: ea }, Self::Small { coeff: cb, exp: eb }) => {
-                if ea == eb {
-                    if let Some(sum) = ca.checked_add(*cb) {
-                        if digits_u128(sum.unsigned_abs()) <= prec {
-                            return Self::Small {
-                                coeff: sum,
-                                exp: *ea,
-                            };
-                        }
+        if matches!(self, Self::PosInf) || matches!(other, Self::PosInf) {
+            return Self::PosInf;
+        }
+        if let (Some((ca, ea)), Some((cb, eb))) = (self.as_small(), other.as_small()) {
+            if ea == eb {
+                if let Some(sum) = ca.checked_add(cb) {
+                    if digits_u128(sum.unsigned_abs()) <= prec {
+                        return Self::small(sum, ea);
                     }
-                } else if let Some(diff) = ea.checked_sub(*eb) {
-                    let abs_diff = diff.unsigned_abs() as usize;
-                    if abs_diff <= 38 {
-                        let scale = POW10_U128[abs_diff] as i128;
-                        let aligned = if diff > 0 {
-                            ca.checked_mul(scale).and_then(|a| a.checked_add(*cb))
-                        } else {
-                            cb.checked_mul(scale).and_then(|b| ca.checked_add(b))
-                        };
-                        if let Some(sum) = aligned {
-                            if digits_u128(sum.unsigned_abs()) <= prec {
-                                return Self::Small {
-                                    coeff: sum,
-                                    exp: (*ea).min(*eb),
-                                };
-                            }
+                }
+            } else if let Some(diff) = ea.checked_sub(eb) {
+                let abs_diff = diff.unsigned_abs() as usize;
+                if abs_diff <= 38 {
+                    let scale = POW10_U128[abs_diff] as i128;
+                    let aligned = if diff > 0 {
+                        ca.checked_mul(scale).and_then(|a| a.checked_add(cb))
+                    } else {
+                        cb.checked_mul(scale).and_then(|b| ca.checked_add(b))
+                    };
+                    if let Some(sum) = aligned {
+                        if digits_u128(sum.unsigned_abs()) <= prec {
+                            return Self::small(sum, ea.min(eb));
                         }
                     }
                 }
-                add_big(self.to_big(), other.to_big(), prec).into_dec()
             }
-            _ => add_big(self.to_big(), other.to_big(), prec).into_dec(),
         }
+        add_big(self.to_big(), other.to_big(), prec).into_dec()
     }
 
     /// Exact subtraction rounded to `prec` significant digits (`ROUND_HALF_EVEN`).
@@ -823,34 +773,30 @@ impl Dec {
     pub fn mul(&self, other: &Self, prec: usize) -> Self {
         match (self, other) {
             (Self::PosInf, x) | (x, Self::PosInf) => {
-                if x.is_zero() {
+                return if x.is_zero() {
                     Self::ZERO
                 } else {
                     Self::PosInf
-                }
+                };
             }
-            (Self::Small { coeff: ca, exp: ea }, Self::Small { coeff: cb, exp: eb }) => {
-                if let (Some(prod), Some(exp)) = (ca.checked_mul(*cb), ea.checked_add(*eb)) {
-                    if digits_u128(prod.unsigned_abs()) <= prec {
-                        return Self::Small { coeff: prod, exp };
-                    }
+            _ => {}
+        }
+        if let (Some((ca, ea)), Some((cb, eb))) = (self.as_small(), other.as_small()) {
+            if let (Some(prod), Some(exp)) = (ca.checked_mul(cb), ea.checked_add(eb)) {
+                if digits_u128(prod.unsigned_abs()) <= prec {
+                    return Self::small(prod, exp);
                 }
-                let ba = self.to_big();
-                let bb = other.to_big();
-                let neg = ba.neg ^ bb.neg;
-                let limbs = mul_limbs(&ba.limbs, &bb.limbs);
-                let exp = ba.exp + bb.exp;
-                round_limbs_to_prec(neg, limbs, exp, prec).into_dec()
-            }
-            _ => {
-                let ba = self.to_big();
-                let bb = other.to_big();
-                let neg = ba.neg ^ bb.neg;
-                let limbs = mul_limbs(&ba.limbs, &bb.limbs);
-                let exp = ba.exp + bb.exp;
-                round_limbs_to_prec(neg, limbs, exp, prec).into_dec()
             }
         }
+        let ba = self.to_big();
+        let bb = other.to_big();
+        round_limbs_to_prec(
+            ba.neg ^ bb.neg,
+            mul_limbs(&ba.limbs, &bb.limbs),
+            ba.exp + bb.exp,
+            prec,
+        )
+        .into_dec()
     }
 
     /// Exact IBM General Decimal division rounded to `prec` significant digits (`ROUND_HALF_EVEN`).
@@ -865,62 +811,48 @@ impl Dec {
             return Self::PosInf;
         }
         if self.is_zero() {
-            let ea = match self {
+            let exp_of = |d: &Self| match d {
                 Self::Small { exp, .. } => *exp as i64,
                 Self::Big(b) => b.exp,
                 Self::PosInf => 0,
             };
-            let eb = match other {
-                Self::Small { exp, .. } => *exp as i64,
-                Self::Big(b) => b.exp,
-                Self::PosInf => 0,
-            };
-            let exp = ea - eb;
-            return if let Ok(e32) = i32::try_from(exp) {
-                Self::Small { coeff: 0, exp: e32 }
-            } else {
-                Self::Big(Box::new(BigDec {
+            let exp = exp_of(self) - exp_of(other);
+            return match i32::try_from(exp) {
+                Ok(e32) => Self::small(0, e32),
+                Err(_) => Self::Big(Box::new(BigDec {
                     neg: false,
                     limbs: Vec::new(),
                     exp,
-                }))
+                })),
             };
         }
 
         // Fast path for `Small / Small` when `prec <= 28`.
-        if let (Self::Small { coeff: ca, exp: ea }, Self::Small { coeff: cb, exp: eb }) =
-            (self, other)
-        {
-            let neg = (*ca < 0) ^ (*cb < 0);
+        if let (Some((ca, ea)), Some((cb, eb))) = (self.as_small(), other.as_small()) {
+            let neg = (ca < 0) ^ (cb < 0);
             let ua = ca.unsigned_abs();
             let ub = cb.unsigned_abs();
-            if ub == 1 && *eb == 0 && digits_u128(ua) <= prec {
-                return Self::Small {
-                    coeff: if neg { -(ua as i128) } else { ua as i128 },
-                    exp: *ea,
-                };
+            if ub == 1 && eb == 0 && digits_u128(ua) <= prec {
+                return Self::small(if neg { -(ua as i128) } else { ua as i128 }, ea);
             }
             if prec <= 28 {
-                let da = digits_u128(ua);
-                let db = digits_u128(ub);
-                // Compare aligned leading digits without overflow if both <= 38 digits.
+                let (da, db) = (digits_u128(ua), digits_u128(ub));
                 if let Some(cmp_aligned) = cmp_aligned_u128(ua, da, ub, db) {
-                    let adjust: isize = if cmp_aligned != Ordering::Less { -1 } else { 0 };
+                    let adjust = if cmp_aligned != Ordering::Less { -1 } else { 0 };
                     let shift = db as isize - da as isize + prec as isize + adjust;
                     if shift >= 0 && da + (shift as usize) <= 38 && ub <= (u128::MAX / 2) {
                         if let Some(scaled) = ua.checked_mul(POW10_U128[shift as usize]) {
                             let mut q = scaled / ub;
                             let r = scaled % ub;
-                            let ideal_exp = (*ea as i64) - (*eb as i64);
-                            let mut q_exp = ideal_exp - (shift as i64);
+                            let ideal_exp = ea as i64 - eb as i64;
+                            let mut q_exp = ideal_exp - shift as i64;
                             if r == 0 {
                                 while q_exp < ideal_exp && q % 10 == 0 {
                                     q /= 10;
                                     q_exp += 1;
                                 }
                             } else {
-                                let twice_r = r * 2;
-                                let round_up = match twice_r.cmp(&ub) {
+                                let round_up = match (r * 2).cmp(&ub) {
                                     Ordering::Greater => true,
                                     Ordering::Equal => q & 1 == 1,
                                     Ordering::Less => false,
@@ -935,10 +867,10 @@ impl Dec {
                             }
                             if q <= i128::MAX as u128 {
                                 if let Ok(e32) = i32::try_from(q_exp) {
-                                    return Self::Small {
-                                        coeff: if neg { -(q as i128) } else { q as i128 },
-                                        exp: e32,
-                                    };
+                                    return Self::small(
+                                        if neg { -(q as i128) } else { q as i128 },
+                                        e32,
+                                    );
                                 }
                             }
                         }
@@ -954,20 +886,19 @@ impl Dec {
     pub fn to_sci_string(&self) -> String {
         match self {
             Self::PosInf => "Infinity".to_string(),
-            Self::Small { coeff, exp } => {
-                if *coeff == 0 {
+            Self::Small { lo, hi, exp } => {
+                let coeff = join_i128(*lo, *hi);
+                if coeff == 0 {
                     format_sci(false, "0", *exp as i64)
                 } else {
-                    let digits = coeff.unsigned_abs().to_string();
-                    format_sci(*coeff < 0, &digits, *exp as i64)
+                    format_sci(coeff < 0, &coeff.unsigned_abs().to_string(), *exp as i64)
                 }
             }
             Self::Big(b) => {
                 if b.is_zero() {
                     format_sci(false, "0", b.exp)
                 } else {
-                    let digits = limbs_to_digit_string(&b.limbs);
-                    format_sci(b.neg, &digits, b.exp)
+                    format_sci(b.neg, &limbs_to_digit_string(&b.limbs), b.exp)
                 }
             }
         }
@@ -975,31 +906,18 @@ impl Dec {
 }
 
 fn cmp_aligned_u128(ua: u128, da: usize, ub: u128, db: usize) -> Option<Ordering> {
-    if da == db {
-        return Some(ua.cmp(&ub));
-    }
-    if da < db {
-        let diff = db - da;
-        let scaled = ua.checked_mul(*POW10_U128.get(diff)?)?;
-        Some(scaled.cmp(&ub))
-    } else {
-        let diff = da - db;
-        let scaled = ub.checked_mul(*POW10_U128.get(diff)?)?;
-        Some(ua.cmp(&scaled))
+    match da.cmp(&db) {
+        Ordering::Equal => Some(ua.cmp(&ub)),
+        Ordering::Less => Some(ua.checked_mul(*POW10_U128.get(db - da)?)?.cmp(&ub)),
+        Ordering::Greater => Some(ua.cmp(&ub.checked_mul(*POW10_U128.get(da - db)?)?)),
     }
 }
 
 fn cmp_aligned_limbs(a: &[u32], da: usize, b: &[u32], db: usize) -> Ordering {
     match da.cmp(&db) {
         Ordering::Equal => cmp_limbs(a, b),
-        Ordering::Less => {
-            let scaled = mul_pow10_limbs(a, db - da);
-            cmp_limbs(&scaled, b)
-        }
-        Ordering::Greater => {
-            let scaled = mul_pow10_limbs(b, da - db);
-            cmp_limbs(a, &scaled)
-        }
+        Ordering::Less => cmp_limbs(&mul_pow10_limbs(a, db - da), b),
+        Ordering::Greater => cmp_limbs(a, &mul_pow10_limbs(b, da - db)),
     }
 }
 
@@ -1012,7 +930,6 @@ fn add_big(a: BigDec, b: BigDec, prec: usize) -> BigDec {
         };
     }
 
-    // Order so `hi` is non-zero with the larger adjusted exponent (if both non-zero).
     let (hi, lo) = if a.is_zero() {
         (b, a)
     } else if b.is_zero() || a.adjusted_exp() >= b.adjusted_exp() {
@@ -1022,11 +939,8 @@ fn add_big(a: BigDec, b: BigDec, prec: usize) -> BigDec {
     };
 
     let hi_adj = hi.adjusted_exp();
-    let min_exp_for_zero = hi_adj - (prec as i64) + 1;
-
     if lo.is_zero() {
-        // IBM spec: adding zero adjusts exponent down to min(hi.exp, lo.exp),
-        // clamped so total digits never exceed `prec`.
+        let min_exp_for_zero = hi_adj - (prec as i64) + 1;
         let target_exp = hi.exp.min(lo.exp).max(min_exp_for_zero.min(hi.exp));
         let shifted = if hi.exp > target_exp {
             mul_pow10_limbs(&hi.limbs, (hi.exp - target_exp) as usize)
@@ -1036,8 +950,7 @@ fn add_big(a: BigDec, b: BigDec, prec: usize) -> BigDec {
         return round_limbs_to_prec(hi.neg, shifted, target_exp, prec);
     }
 
-    // Bound exponent gap to O(prec) using a sticky digit so adversarial exponents
-    // like 1e999999 + 1e-999999 stay O(prec) in time and memory.
+    // Bound exponent gap to O(prec) with a sticky digit for adversarial exponents.
     let sticky_cutoff = hi_adj - (prec as i64) - 2;
     let lo_eff = if lo.adjusted_exp() < sticky_cutoff {
         BigDec {
@@ -1050,10 +963,8 @@ fn add_big(a: BigDec, b: BigDec, prec: usize) -> BigDec {
     };
 
     let target_exp = hi.exp.min(lo_eff.exp);
-    let hi_shift = (hi.exp - target_exp) as usize;
-    let lo_shift = (lo_eff.exp - target_exp) as usize;
-    let hi_aligned = mul_pow10_limbs(&hi.limbs, hi_shift);
-    let lo_aligned = mul_pow10_limbs(&lo_eff.limbs, lo_shift);
+    let hi_aligned = mul_pow10_limbs(&hi.limbs, (hi.exp - target_exp) as usize);
+    let lo_aligned = mul_pow10_limbs(&lo_eff.limbs, (lo_eff.exp - target_exp) as usize);
 
     let (neg, sum) = if hi.neg == lo_eff.neg {
         (hi.neg, add_limbs(&hi_aligned, &lo_aligned))
@@ -1070,10 +981,12 @@ fn add_big(a: BigDec, b: BigDec, prec: usize) -> BigDec {
 
 fn div_big(a: BigDec, b: BigDec, prec: usize) -> BigDec {
     let neg = a.neg ^ b.neg;
-    let da = a.num_digits();
-    let db = b.num_digits();
-    let cmp = cmp_aligned_limbs(&a.limbs, da, &b.limbs, db);
-    let adjust: isize = if cmp != Ordering::Less { -1 } else { 0 };
+    let (da, db) = (a.num_digits(), b.num_digits());
+    let adjust = if cmp_aligned_limbs(&a.limbs, da, &b.limbs, db) != Ordering::Less {
+        -1
+    } else {
+        0
+    };
     let shift = db as isize - da as isize + prec as isize + adjust;
     let ideal_exp = a.exp - b.exp;
 
@@ -1088,13 +1001,11 @@ fn div_big(a: BigDec, b: BigDec, prec: usize) -> BigDec {
 
     if r.is_empty() {
         while q_exp < ideal_exp && !q.is_empty() && q[0] % 10 == 0 {
-            let (q10, _) = div_rem_limbs_u32(&q, 10);
-            q = q10;
+            (q, _) = div_rem_limbs_u32(&q, 10);
             q_exp += 1;
         }
     } else {
-        let twice_r = mul_limbs_u32(&r, 2);
-        let round_up = match cmp_limbs(&twice_r, &den) {
+        let round_up = match cmp_limbs(&mul_limbs_u32(&r, 2), &den) {
             Ordering::Greater => true,
             Ordering::Equal => limbs_is_odd(&q),
             Ordering::Less => false,
@@ -1102,49 +1013,41 @@ fn div_big(a: BigDec, b: BigDec, prec: usize) -> BigDec {
         if round_up {
             add_one_limbs(&mut q);
             if limbs_num_digits(&q) > prec {
-                let (q10, _) = div_rem_limbs_u32(&q, 10);
-                q = q10;
+                (q, _) = div_rem_limbs_u32(&q, 10);
                 q_exp += 1;
             }
         }
     }
 
     BigDec {
-        neg: if q.is_empty() { false } else { neg },
+        neg: !q.is_empty() && neg,
         limbs: q,
         exp: q_exp,
     }
 }
 
 fn cmp_big(a: &BigDec, b: &BigDec) -> Ordering {
-    let az = a.is_zero();
-    let bz = b.is_zero();
-    if az && bz {
+    let sign = |d: &BigDec| -> i8 {
+        if d.is_zero() {
+            0
+        } else if d.neg {
+            -1
+        } else {
+            1
+        }
+    };
+    let (sa, sb) = (sign(a), sign(b));
+    if sa != sb {
+        return sa.cmp(&sb);
+    }
+    if sa == 0 {
         return Ordering::Equal;
     }
-    let sign_a: i8 = if az {
-        0
-    } else if a.neg {
-        -1
-    } else {
-        1
-    };
-    let sign_b: i8 = if bz {
-        0
-    } else if b.neg {
-        -1
-    } else {
-        1
-    };
-    if sign_a != sign_b {
-        return sign_a.cmp(&sign_b);
-    }
-    let ord_mag = a.adjusted_exp().cmp(&b.adjusted_exp()).then_with(|| {
-        let da = a.num_digits();
-        let db = b.num_digits();
-        cmp_aligned_limbs(&a.limbs, da, &b.limbs, db)
-    });
-    if sign_a < 0 {
+    let ord_mag = a
+        .adjusted_exp()
+        .cmp(&b.adjusted_exp())
+        .then_with(|| cmp_aligned_limbs(&a.limbs, a.num_digits(), &b.limbs, b.num_digits()));
+    if sa < 0 {
         ord_mag.reverse()
     } else {
         ord_mag
@@ -1157,38 +1060,32 @@ impl Ord for Dec {
             (Self::PosInf, Self::PosInf) => Ordering::Equal,
             (Self::PosInf, _) => Ordering::Greater,
             (_, Self::PosInf) => Ordering::Less,
-            (Self::Small { coeff: ca, exp: ea }, Self::Small { coeff: cb, exp: eb }) => {
-                if *ca == 0 && *cb == 0 {
-                    return Ordering::Equal;
+            _ => {
+                if let (Some((ca, ea)), Some((cb, eb))) = (self.as_small(), other.as_small()) {
+                    if ca == 0 && cb == 0 {
+                        return Ordering::Equal;
+                    }
+                    let (sa, sb) = (ca.signum(), cb.signum());
+                    if sa != sb {
+                        return sa.cmp(&sb);
+                    }
+                    if ea == eb {
+                        return ca.cmp(&cb);
+                    }
+                    let (ua, ub) = (ca.unsigned_abs(), cb.unsigned_abs());
+                    let (da, db) = (digits_u128(ua), digits_u128(ub));
+                    let adj_a = ea as i64 + da as i64 - 1;
+                    let adj_b = eb as i64 + db as i64 - 1;
+                    let ord_mag = adj_a.cmp(&adj_b).then_with(|| {
+                        cmp_aligned_u128(ua, da, ub, db).unwrap_or_else(|| {
+                            let (ba, bb) = (self.to_big(), other.to_big());
+                            cmp_aligned_limbs(&ba.limbs, da, &bb.limbs, db)
+                        })
+                    });
+                    return if sa < 0 { ord_mag.reverse() } else { ord_mag };
                 }
-                let sa = ca.signum();
-                let sb = cb.signum();
-                if sa != sb {
-                    return sa.cmp(&sb);
-                }
-                if ea == eb {
-                    return ca.cmp(cb);
-                }
-                let ua = ca.unsigned_abs();
-                let ub = cb.unsigned_abs();
-                let da = digits_u128(ua);
-                let db = digits_u128(ub);
-                let adj_a = *ea as i64 + da as i64 - 1;
-                let adj_b = *eb as i64 + db as i64 - 1;
-                let ord_mag = adj_a.cmp(&adj_b).then_with(|| {
-                    cmp_aligned_u128(ua, da, ub, db).unwrap_or_else(|| {
-                        let ba = self.to_big();
-                        let bb = other.to_big();
-                        cmp_aligned_limbs(&ba.limbs, da, &bb.limbs, db)
-                    })
-                });
-                if sa < 0 {
-                    ord_mag.reverse()
-                } else {
-                    ord_mag
-                }
+                cmp_big(&self.to_big(), &other.to_big())
             }
-            _ => cmp_big(&self.to_big(), &other.to_big()),
         }
     }
 }
@@ -1220,6 +1117,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_dec_layout() {
+        assert_eq!(std::mem::size_of::<Dec>(), 24);
+        assert_eq!(std::mem::align_of::<Dec>(), 8);
+    }
+
+    #[test]
     fn division_matches_python_decimal_28() {
         let cases = [
             ("1000", "3600", "0.2777777777777777777777777778"),
@@ -1243,8 +1146,7 @@ mod tests {
         for (a, b, expected) in cases {
             let da = Dec::parse(a).unwrap();
             let db = Dec::parse(b).unwrap();
-            let q = da.div(&db, 28);
-            assert_eq!(q.to_sci_string(), expected, "{a} / {b}");
+            assert_eq!(da.div(&db, 28).to_sci_string(), expected, "{a} / {b}");
         }
     }
 
@@ -1270,12 +1172,11 @@ mod tests {
                 .to_sci_string(),
             "1.000000000000000000000000000E+30"
         );
-        // High-precision federation case (prec=2048)
         let big = Dec::parse("1E+300").unwrap();
         let tiny = Dec::parse("1E-300").unwrap();
         let sum = big.add(&tiny, 2048);
         assert!(sum > big);
-        assert!(sum.sub(&big, 2048) == tiny);
+        assert_eq!(sum.sub(&big, 2048), tiny);
     }
 
     #[test]

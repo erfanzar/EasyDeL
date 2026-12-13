@@ -13,7 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use reqwest::redirect::Policy;
+use eyvan_common::http::LinkLocalMetadataClient;
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -22,6 +22,7 @@ pub const GCP_METADATA_BASE: &str = "http://metadata.google.internal/computeMeta
 pub const AWS_METADATA_BASE: &str = "http://169.254.169.254/latest";
 pub const AZURE_METADATA_URL: &str =
     "http://169.254.169.254/metadata/scheduledevents?api-version=2020-07-01";
+const MAX_METADATA_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedInterruption {
@@ -35,11 +36,29 @@ pub struct DetectedInterruption {
     pub detail: String,
 }
 
+impl DetectedInterruption {
+    fn new(
+        kind: &str,
+        now: OffsetDateTime,
+        deadline: Option<OffsetDateTime>,
+        notice_window_s: Option<u64>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: kind.to_string(),
+            source: "worker_metadata".to_string(),
+            detected_at: format_utc(now),
+            deadline_at: deadline.map(format_utc),
+            notice_window_s,
+            detail: detail.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MetadataHttpResponse {
     pub status: u16,
     pub body: String,
-    /// Value of the `Metadata-Flavor` HTTP response header, if present.
     pub metadata_flavor: Option<String>,
 }
 
@@ -57,15 +76,12 @@ pub trait MetadataFetcher: Send + Sync {
 /// and never follows redirects.
 #[derive(Clone)]
 pub struct DirectMetadataFetcher {
-    client: reqwest::Client,
+    client: LinkLocalMetadataClient,
 }
 
 impl DirectMetadataFetcher {
     pub fn new() -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .build()
+        let client = LinkLocalMetadataClient::new(None)
             .map_err(|e| format!("could not build direct metadata HTTP client: {e}"))?;
         Ok(Self { client })
     }
@@ -80,32 +96,26 @@ impl MetadataFetcher for DirectMetadataFetcher {
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = MetadataHttpResponse> + Send + 'a>> {
         Box::pin(async move {
-            let http_method = match method {
-                "PUT" => reqwest::Method::PUT,
-                _ => reqwest::Method::GET,
+            let m = if method == "PUT" {
+                reqwest::Method::PUT
+            } else {
+                reqwest::Method::GET
             };
-            let mut req = self.client.request(http_method, url).timeout(timeout);
-            for &(k, v) in headers {
-                req = req.header(k, v);
-            }
-            let Ok(resp) = req.send().await else {
-                return MetadataHttpResponse {
+            match self
+                .client
+                .request(m, url, headers, Some(timeout), MAX_METADATA_BODY_BYTES)
+                .await
+            {
+                Ok(resp) => MetadataHttpResponse {
+                    status: resp.status,
+                    body: String::from_utf8_lossy(&resp.body).into_owned(),
+                    metadata_flavor: resp.metadata_flavor,
+                },
+                Err(_) => MetadataHttpResponse {
                     status: 0,
                     body: String::new(),
                     metadata_flavor: None,
-                };
-            };
-            let status = resp.status().as_u16();
-            let metadata_flavor = resp
-                .headers()
-                .get("Metadata-Flavor")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string());
-            let body = resp.text().await.unwrap_or_default();
-            MetadataHttpResponse {
-                status,
-                body,
-                metadata_flavor,
+                },
             }
         })
     }
@@ -118,14 +128,30 @@ fn format_utc(dt: OffsetDateTime) -> String {
 
 fn parse_iso_utc(raw: Option<&str>) -> Option<OffsetDateTime> {
     let trimmed = raw?.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    OffsetDateTime::parse(trimmed, &Rfc3339).ok()
+    (!trimmed.is_empty())
+        .then(|| OffsetDateTime::parse(trimmed, &Rfc3339).ok())
+        .flatten()
 }
 
-fn has_google_metadata_flavor(resp: &MetadataHttpResponse) -> bool {
-    resp.metadata_flavor.as_deref() == Some("Google")
+fn seconds_until(deadline: OffsetDateTime, now: OffsetDateTime) -> u64 {
+    (deadline - now).as_seconds_f64().max(0.0).round() as u64
+}
+
+async fn gcp_get(
+    fetcher: &dyn MetadataFetcher,
+    base: &str,
+    path: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let resp = fetcher
+        .fetch(
+            "GET",
+            &format!("{base}/{path}"),
+            &[("Metadata-Flavor", "Google")],
+            timeout,
+        )
+        .await;
+    (resp.status == 200 && resp.metadata_flavor.as_deref() == Some("Google")).then_some(resp.body)
 }
 
 /// Parse GCP `instance/upcoming-maintenance` key-value text.
@@ -138,15 +164,12 @@ pub fn parse_gcp_upcoming_maintenance(
         return None;
     }
     let mut status = String::new();
-    let mut window_start: Option<String> = None;
-    let mut latest_window_start: Option<String> = None;
     let mut maint_type = String::new();
+    let mut window_start = None;
+    let mut latest_window_start = None;
     for line in stripped.lines() {
         let mut parts = line.trim().splitn(2, char::is_whitespace);
-        let Some(k) = parts.next() else {
-            continue;
-        };
-        let Some(v) = parts.next() else {
+        let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
             continue;
         };
         let val = v.trim();
@@ -163,38 +186,26 @@ pub fn parse_gcp_upcoming_maintenance(
         return None;
     }
     let deadline = parse_iso_utc(start_str.as_deref());
-    let notice_window_s = deadline.map(|d| {
-        let diff = (d - now).as_seconds_f64();
-        if diff <= 0.0 {
-            0
-        } else {
-            diff.round() as u64
-        }
-    });
-    Some(DetectedInterruption {
-        kind: "scheduled_maintenance".to_string(),
-        source: "worker_metadata".to_string(),
-        detected_at: format_utc(now),
-        deadline_at: deadline.map(format_utc),
-        notice_window_s,
-        detail: format!(
-            "gcp upcoming-maintenance status={} type={}",
-            if status.is_empty() {
-                "UNKNOWN"
-            } else {
-                &status
-            },
-            if maint_type.is_empty() {
-                "UNKNOWN"
-            } else {
-                &maint_type
-            }
-        ),
-    })
+    let st = if status.is_empty() {
+        "UNKNOWN"
+    } else {
+        &status
+    };
+    let mt = if maint_type.is_empty() {
+        "UNKNOWN"
+    } else {
+        &maint_type
+    };
+    Some(DetectedInterruption::new(
+        "scheduled_maintenance",
+        now,
+        deadline,
+        deadline.map(|d| seconds_until(d, now)),
+        format!("gcp upcoming-maintenance status={st} type={mt}"),
+    ))
 }
 
-/// Probe GCP metadata endpoints with strict `Metadata-Flavor: Google` verification
-/// on both the request and every accepted response.
+/// Probe GCP metadata endpoints with strict `Metadata-Flavor: Google` verification.
 pub async fn probe_gcp_interruption(
     fetcher: &dyn MetadataFetcher,
     base_url: &str,
@@ -202,66 +213,33 @@ pub async fn probe_gcp_interruption(
     now: OffsetDateTime,
 ) -> Option<DetectedInterruption> {
     let base = base_url.trim_end_matches('/');
-    let headers = [("Metadata-Flavor", "Google")];
-
-    let resp = fetcher
-        .fetch(
-            "GET",
-            &format!("{base}/instance/preempted"),
-            &headers,
-            timeout,
-        )
-        .await;
-    if resp.status == 200
-        && has_google_metadata_flavor(&resp)
-        && resp.body.trim().eq_ignore_ascii_case("TRUE")
+    if gcp_get(fetcher, base, "instance/preempted", timeout)
+        .await
+        .is_some_and(|b| b.trim().eq_ignore_ascii_case("TRUE"))
     {
-        return Some(DetectedInterruption {
-            kind: "spot_preemption".to_string(),
-            source: "worker_metadata".to_string(),
-            detected_at: format_utc(now),
-            deadline_at: None,
-            notice_window_s: Some(30),
-            detail: "gcp metadata instance/preempted=TRUE".to_string(),
-        });
+        return Some(DetectedInterruption::new(
+            "spot_preemption",
+            now,
+            None,
+            Some(30),
+            "gcp metadata instance/preempted=TRUE",
+        ));
     }
-
-    let resp = fetcher
-        .fetch(
-            "GET",
-            &format!("{base}/instance/maintenance-event"),
-            &headers,
-            timeout,
-        )
-        .await;
-    if resp.status == 200 && has_google_metadata_flavor(&resp) {
-        let event = resp.body.trim().to_ascii_uppercase();
+    if let Some(body) = gcp_get(fetcher, base, "instance/maintenance-event", timeout).await {
+        let event = body.trim().to_ascii_uppercase();
         if !event.is_empty() && event != "NONE" {
-            let notice_window_s = if event.contains("TERMINATE") { 60 } else { 300 };
-            return Some(DetectedInterruption {
-                kind: "scheduled_maintenance".to_string(),
-                source: "worker_metadata".to_string(),
-                detected_at: format_utc(now),
-                deadline_at: None,
-                notice_window_s: Some(notice_window_s),
-                detail: format!("gcp metadata instance/maintenance-event={event}"),
-            });
+            let notice_s = if event.contains("TERMINATE") { 60 } else { 300 };
+            return Some(DetectedInterruption::new(
+                "scheduled_maintenance",
+                now,
+                None,
+                Some(notice_s),
+                format!("gcp metadata instance/maintenance-event={event}"),
+            ));
         }
     }
-
-    let resp = fetcher
-        .fetch(
-            "GET",
-            &format!("{base}/instance/upcoming-maintenance"),
-            &headers,
-            timeout,
-        )
-        .await;
-    if resp.status == 200 && has_google_metadata_flavor(&resp) {
-        return parse_gcp_upcoming_maintenance(&resp.body, now);
-    }
-
-    None
+    let body = gcp_get(fetcher, base, "instance/upcoming-maintenance", timeout).await?;
+    parse_gcp_upcoming_maintenance(&body, now)
 }
 
 /// Probe AWS EC2 IMDSv2 Spot instance-action and rebalance recommendation endpoints.
@@ -272,7 +250,7 @@ pub async fn probe_aws_interruption(
     now: OffsetDateTime,
 ) -> Option<DetectedInterruption> {
     let base = base_url.trim_end_matches('/');
-    let token_resp = fetcher
+    let tok = fetcher
         .fetch(
             "PUT",
             &format!("{base}/api/token"),
@@ -280,67 +258,53 @@ pub async fn probe_aws_interruption(
             timeout,
         )
         .await;
-    let token = token_resp.body.trim().to_string();
-    let hdr_storage: Vec<(&str, &str)> = if token_resp.status == 200 && !token.is_empty() {
+    let token = tok.body.trim().to_string();
+    let hdrs: Vec<(&str, &str)> = if tok.status == 200 && !token.is_empty() {
         vec![("X-aws-ec2-metadata-token", token.as_str())]
     } else {
         Vec::new()
     };
-
     let spot = fetcher
         .fetch(
             "GET",
             &format!("{base}/meta-data/spot/instance-action"),
-            &hdr_storage,
+            &hdrs,
             timeout,
         )
         .await;
     if spot.status == 200 && !spot.body.trim().is_empty() {
         let doc: serde_json::Value = serde_json::from_str(&spot.body).unwrap_or_default();
         let deadline = parse_iso_utc(doc.get("time").and_then(|v| v.as_str()));
-        let notice_window_s = deadline
-            .map(|d| {
-                let diff = (d - now).as_seconds_f64();
-                if diff <= 0.0 {
-                    0
-                } else {
-                    diff.round() as u64
-                }
-            })
-            .unwrap_or(120);
+        let window = deadline.map(|d| seconds_until(d, now)).unwrap_or(120);
         let action = doc
             .get("action")
             .and_then(|v| v.as_str())
             .unwrap_or("terminate");
-        return Some(DetectedInterruption {
-            kind: "spot_preemption".to_string(),
-            source: "worker_metadata".to_string(),
-            detected_at: format_utc(now),
-            deadline_at: deadline.map(format_utc),
-            notice_window_s: Some(notice_window_s),
-            detail: format!("aws ec2 spot instance-action={action}"),
-        });
+        return Some(DetectedInterruption::new(
+            "spot_preemption",
+            now,
+            deadline,
+            Some(window),
+            format!("aws ec2 spot instance-action={action}"),
+        ));
     }
-
     let rebal = fetcher
         .fetch(
             "GET",
             &format!("{base}/meta-data/events/recommendations/rebalance"),
-            &hdr_storage,
+            &hdrs,
             timeout,
         )
         .await;
-    if rebal.status == 200 && !rebal.body.trim().is_empty() {
-        return Some(DetectedInterruption {
-            kind: "scheduled_maintenance".to_string(),
-            source: "worker_metadata".to_string(),
-            detected_at: format_utc(now),
-            deadline_at: None,
-            notice_window_s: Some(300),
-            detail: "aws ec2 spot rebalance recommendation".to_string(),
-        });
-    }
-    None
+    (rebal.status == 200 && !rebal.body.trim().is_empty()).then(|| {
+        DetectedInterruption::new(
+            "scheduled_maintenance",
+            now,
+            None,
+            Some(300),
+            "aws ec2 spot rebalance recommendation",
+        )
+    })
 }
 
 /// Probe Azure Instance Metadata Scheduled Events.
@@ -357,8 +321,7 @@ pub async fn probe_azure_interruption(
         return None;
     }
     let doc: serde_json::Value = serde_json::from_str(&resp.body).ok()?;
-    let events = doc.get("Events")?.as_array()?;
-    for event in events {
+    for event in doc.get("Events")?.as_array()? {
         let Some(obj) = event.as_object() else {
             continue;
         };
@@ -367,36 +330,20 @@ pub async fn probe_azure_interruption(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if !matches!(
-            event_type,
-            "Preempt" | "Freeze" | "Reboot" | "Redeploy" | "Terminate"
-        ) {
-            continue;
-        }
-        let kind = if matches!(event_type, "Preempt" | "Terminate") {
-            "spot_preemption"
-        } else {
-            "scheduled_maintenance"
+        let kind = match event_type {
+            "Preempt" | "Terminate" => "spot_preemption",
+            "Freeze" | "Reboot" | "Redeploy" => "scheduled_maintenance",
+            _ => continue,
         };
         let deadline = parse_iso_utc(obj.get("NotBefore").and_then(|v| v.as_str()));
-        let notice_window_s = deadline
-            .map(|d| {
-                let diff = (d - now).as_seconds_f64();
-                if diff <= 0.0 {
-                    0
-                } else {
-                    diff.round() as u64
-                }
-            })
-            .unwrap_or(30);
-        return Some(DetectedInterruption {
-            kind: kind.to_string(),
-            source: "worker_metadata".to_string(),
-            detected_at: format_utc(now),
-            deadline_at: deadline.map(format_utc),
-            notice_window_s: Some(notice_window_s),
-            detail: format!("azure scheduled-event={event_type}"),
-        });
+        let window = deadline.map(|d| seconds_until(d, now)).unwrap_or(30);
+        return Some(DetectedInterruption::new(
+            kind,
+            now,
+            deadline,
+            Some(window),
+            format!("azure scheduled-event={event_type}"),
+        ));
     }
     None
 }
@@ -449,7 +396,6 @@ mod tests {
         let base = "http://127.0.0.1:18080/computeMetadata/v1";
         let now = OffsetDateTime::from_unix_timestamp(1_780_000_000).unwrap();
 
-        // Spoofed reply missing Metadata-Flavor: Google MUST be ignored!
         let mut bad_responses = HashMap::new();
         bad_responses.insert(
             format!("{base}/instance/preempted"),
@@ -469,7 +415,6 @@ mod tests {
                 .is_none()
         );
 
-        // Authentic reply with Metadata-Flavor: Google succeeds
         let mut ok_responses = HashMap::new();
         ok_responses.insert(
             format!("{base}/instance/preempted"),
@@ -550,7 +495,6 @@ mod tests {
             Err(err) => panic!("failed to bind loopback listener: {err}"),
         };
         let addr = listener.local_addr().unwrap();
-        // Skip only when an OS sandbox blocks local loopback TCP connect.
         if let Err(err) = tokio::net::TcpStream::connect(addr).await {
             if err.kind() == std::io::ErrorKind::PermissionDenied {
                 return;

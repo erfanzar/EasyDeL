@@ -4,21 +4,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Rebuildable SQLite WAL tracking index with bounded read pooling and parallel segment ingest.
-//!
-//! Shares the exact SQLite schema and query semantics of `eyvan/track/tracker/index.py`,
-//! `phase2.py`, `phase3.py`, `rich_sql.py`, and `replay.py` so databases created by
-//! Python and Rust are 100% interchangeable.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use eyvan_common::auth::sha256_hex;
+use eyvan_common::path::expand_tilde;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
-use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
+use serde_json::{json, Map, Number, Value};
 
 use crate::aggregates::{
     self, completion_stats_buckets, completion_summary, f64_value, opt_f64_value, round_3,
@@ -27,22 +25,42 @@ use crate::aggregates::{
 use crate::format::{
     blob_key, decode_segment, is_allowed_media_type, segment_identity, validate_metric_key,
     validate_run_id, validate_sha256, FormatError, SegmentIdentity, SegmentName,
-    STREAM_COMPLETIONS, STREAM_EPISODES, STREAM_HIST, STREAM_MEDIA, STREAM_META, STREAM_ROLLOUTS,
+    STREAM_COMPLETIONS, STREAM_EPISODES, STREAM_HIST, STREAM_MEDIA, STREAM_ROLLOUTS,
     STREAM_SCALARS, STREAM_TABLES,
 };
 use crate::records::{
     decode_and_validate_scalar_segment, is_phase3_stream, validate_records, DecodedScalarSegment,
-    ValidatedRecord, DROP_KEYS, MAX_BLOB_BYTES,
+    ScalarMetricSeries, ValidatedRecord, DROP_KEYS, MAX_BLOB_BYTES,
 };
-use crate::store::{expand_tilde, StoreError, TrackingStore};
+use crate::store::{StoreError, TrackingStore};
 
-const MAX_LATEST_METRICS: i64 = 256;
+const MAX_LATEST_METRICS: usize = 256;
 const DEFAULT_READ_POOL_SIZE: usize = 8;
 const SCAN_CONCURRENCY: usize = 16;
 const SCAN_CHANNEL_BOUND: usize = 32;
 const ACCESS_CACHE_MAX_ENTRIES: usize = 512;
-const SCALAR_MULTI_INSERT_BATCH: usize = 128;
-const SCALAR_RECORD_MULTI_INSERT_BATCH: usize = 128;
+const BATCH_TIERS: [usize; 4] = [500, 100, 20, 1];
+
+#[derive(Clone, Copy)]
+pub struct RunScope<'a>(pub &'a str, pub &'a str, pub &'a str);
+
+#[derive(Clone, Copy)]
+pub struct Page {
+    pub limit: usize,
+    pub offset: u64,
+    pub include_replayed: bool,
+}
+
+impl Page {
+    fn sql_args(self, max_limit: usize, msg: &str) -> Result<(i64, i64, i64), IndexError> {
+        ensure((1..=max_limit).contains(&self.limit), msg)?;
+        Ok((
+            i64::from(self.include_replayed),
+            self.limit as i64,
+            self.offset.min(i64::MAX as u64) as i64,
+        ))
+    }
+}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS segments (
@@ -53,13 +71,11 @@ CREATE TABLE IF NOT EXISTS segments (
 CREATE INDEX IF NOT EXISTS segments_scope ON segments(org, project, run);
 CREATE TABLE IF NOT EXISTS metadata (
     segment TEXT NOT NULL REFERENCES segments(segment), line INTEGER NOT NULL,
-    t REAL NOT NULL, op TEXT NOT NULL, payload TEXT NOT NULL,
-    PRIMARY KEY(segment, line)
+    t REAL NOT NULL, op TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(segment, line)
 );
 CREATE TABLE IF NOT EXISTS scalar_records (
     segment TEXT NOT NULL REFERENCES segments(segment), line INTEGER NOT NULL,
-    step INTEGER NOT NULL, t REAL NOT NULL, axes TEXT NOT NULL,
-    PRIMARY KEY(segment, line)
+    step INTEGER NOT NULL, t REAL NOT NULL, axes TEXT NOT NULL, PRIMARY KEY(segment, line)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS scalars (
     segment TEXT NOT NULL REFERENCES segments(segment), line INTEGER NOT NULL,
@@ -67,9 +83,8 @@ CREATE TABLE IF NOT EXISTS scalars (
     axes TEXT NOT NULL, PRIMARY KEY(segment, metric, line)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS latest_scalars (
-    org TEXT NOT NULL, project TEXT NOT NULL, run TEXT NOT NULL,
-    metric TEXT NOT NULL, rank INTEGER NOT NULL,
-    step INTEGER NOT NULL, attempt INTEGER NOT NULL, seq INTEGER NOT NULL,
+    org TEXT NOT NULL, project TEXT NOT NULL, run TEXT NOT NULL, metric TEXT NOT NULL,
+    rank INTEGER NOT NULL, step INTEGER NOT NULL, attempt INTEGER NOT NULL, seq INTEGER NOT NULL,
     line INTEGER NOT NULL, writer TEXT NOT NULL, value REAL NOT NULL,
     PRIMARY KEY(org, project, run, metric, rank)
 ) WITHOUT ROWID;
@@ -79,69 +94,45 @@ CREATE TABLE IF NOT EXISTS run_metrics (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS segment_record_stats (
     segment TEXT PRIMARY KEY REFERENCES segments(segment) ON DELETE CASCADE,
-    first_t REAL, last_t REAL, first_step INTEGER, last_step INTEGER,
-    axes_keys TEXT
+    first_t REAL, last_t REAL, first_step INTEGER, last_step INTEGER, axes_keys TEXT
 );
 CREATE TABLE IF NOT EXISTS scan_state (id INTEGER PRIMARY KEY CHECK(id = 1), last_scan_at REAL);
 CREATE TABLE IF NOT EXISTS histogram_records (
     segment TEXT NOT NULL REFERENCES segments(segment), line INTEGER NOT NULL,
-    metric TEXT NOT NULL, step INTEGER NOT NULL, t REAL NOT NULL, axes TEXT NOT NULL, payload TEXT NOT NULL,
-    PRIMARY KEY(segment, line)
+    metric TEXT NOT NULL, step INTEGER NOT NULL, t REAL NOT NULL, axes TEXT NOT NULL,
+    payload TEXT NOT NULL, PRIMARY KEY(segment, line)
 );
 CREATE INDEX IF NOT EXISTS histogram_metric ON histogram_records(metric, segment, step);
 CREATE TABLE IF NOT EXISTS episode_records (
     segment TEXT NOT NULL REFERENCES segments(segment), line INTEGER NOT NULL,
-    step INTEGER, t REAL NOT NULL, axes TEXT NOT NULL, payload TEXT NOT NULL,
-    PRIMARY KEY(segment, line)
+    step INTEGER, t REAL NOT NULL, axes TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(segment, line)
 );
 CREATE TABLE IF NOT EXISTS content_records (
     segment TEXT NOT NULL REFERENCES segments(segment), line INTEGER NOT NULL,
-    step INTEGER, t REAL NOT NULL, payload TEXT NOT NULL,
-    PRIMARY KEY(segment, line)
+    step INTEGER, t REAL NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(segment, line)
 );
 CREATE TABLE IF NOT EXISTS content_summaries (
-    segment TEXT NOT NULL, line INTEGER NOT NULL, payload TEXT NOT NULL,
-    PRIMARY KEY(segment, line),
+    segment TEXT NOT NULL, line INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(segment, line),
     FOREIGN KEY(segment, line) REFERENCES content_records(segment, line) ON DELETE CASCADE
 );
 CREATE TRIGGER IF NOT EXISTS invalidate_content_summary AFTER UPDATE ON content_records
 BEGIN DELETE FROM content_summaries WHERE segment = OLD.segment AND line = OLD.line; END;
 "#;
 
-const LATEST_METRIC_PRIORITY_SQL: &str = "CASE
-    WHEN metric LIKE 'grad_norm/parameters/%'
-      OR metric LIKE 'parameters/%'
-      OR metric LIKE 'weights/%'
-      OR metric LIKE 'activations/%' THEN 3
-    WHEN metric LIKE 'grad_norm/%' THEN 2
-    WHEN metric LIKE 'train/%'
-      OR metric LIKE 'eval/%'
-      OR metric LIKE 'val/%'
-      OR metric LIKE 'rl/%'
-      OR metric LIKE 'reward%'
-      OR metric LIKE 'loss%' THEN 0
-    ELSE 1
-  END";
-
 const RUN_RECORD_STATS_SQL: &str =
-    "SELECT s.attempt, MIN(st.first_t) first_t, MAX(st.last_t) last_t, \
-    MIN(st.first_step) first_step, MAX(st.last_step) last_step \
-    FROM segments s JOIN segment_record_stats st USING(segment) \
-    WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 GROUP BY s.attempt";
-
+    "SELECT s.attempt, MIN(st.first_t), MAX(st.last_t), MIN(st.first_step), MAX(st.last_step) \
+     FROM segments s JOIN segment_record_stats st USING(segment) \
+     WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 GROUP BY s.attempt";
 const PROJECT_RECORD_STATS_SQL: &str =
-    "SELECT s.run, s.attempt, MIN(st.first_t) first_t, MAX(st.last_t) last_t, \
-    MIN(st.first_step) first_step, MAX(st.last_step) last_step \
-    FROM segments s JOIN segment_record_stats st USING(segment) \
-    WHERE s.org = ?1 AND s.project = ?2 GROUP BY s.run, s.attempt";
+    "SELECT s.run, s.attempt, MIN(st.first_t), MAX(st.last_t), MIN(st.first_step), MAX(st.last_step) \
+     FROM segments s JOIN segment_record_stats st USING(segment) \
+     WHERE s.org = ?1 AND s.project = ?2 GROUP BY s.run, s.attempt";
 
-const RICH_CTE: &str = "
-WITH scoped AS (
+const RICH_CTE: &str = "WITH scoped AS (
     SELECT * FROM segments WHERE org = ?1 AND project = ?2 AND run = ?3 AND error IS NULL
 ), frontiers AS (
     SELECT s.attempt, MIN(r.step) frontier FROM (
-        SELECT segment, step FROM episode_records
-        UNION ALL SELECT segment, step FROM content_records
+        SELECT segment, step FROM episode_records UNION ALL SELECT segment, step FROM content_records
     ) r JOIN scoped s USING(segment) GROUP BY s.attempt
 ), later AS (
     SELECT attempt, MIN(frontier) OVER (
@@ -152,10 +143,108 @@ WITH scoped AS (
            COALESCE(r.step >= later.frontier, 0) replayed
     FROM content_records r JOIN scoped s USING(segment)
     JOIN content_summaries q USING(segment, line) LEFT JOIN later USING(attempt)
-)
-";
-
+) ";
 const RICH_ORDER: &str = "t DESC, attempt DESC, seq DESC, line DESC, writer DESC, rank DESC";
+const EP_SEL: &str = ", episode_selection AS (
+    SELECT e.*, s.attempt, s.rank, s.writer, s.seq, COALESCE(e.step >= later.frontier, 0) replayed
+    FROM episode_records e JOIN scoped s USING(segment) LEFT JOIN later USING(attempt)
+)";
+const EP_WHERE: &str = "WHERE (?4 OR NOT replayed) AND (?5 IS NULL OR json_extract(payload, '$.kind') = ?5) \
+    AND (?6 IS NULL OR json_extract(payload, '$.actor') = ?6) AND (?7 IS NULL OR json_extract(payload, '$.env') = ?7)";
+const RL_WHERE: &str = "WHERE stream = 'rollouts' AND (?4 OR NOT replayed) \
+    AND (?5 IS NULL OR json_extract(summary, '$.kind') = ?5) AND (?6 IS NULL OR json_extract(summary, '$.actor') = ?6)";
+const MD_WHERE: &str =
+    "WHERE stream = 'media' AND NOT replayed AND (?4 IS NULL OR json_extract(summary, '$.key') = ?4)";
+
+macro_rules! rich_sql {
+    ($($name:ident => $body:expr;)*) => {
+        $(fn $name() -> &'static str {
+            static SQL: OnceLock<String> = OnceLock::new();
+            SQL.get_or_init(|| format!("{RICH_CTE}{}", $body))
+        })*
+    };
+}
+
+rich_sql! {
+    p3_counts_sql => "SELECT stream, COUNT(*) FROM records WHERE NOT replayed GROUP BY stream";
+    p3_keys_sql => "SELECT DISTINCT json_extract(summary, '$.key') name FROM records WHERE NOT replayed AND stream = ?4 ORDER BY name";
+    episodes_count_sql => format!("{EP_SEL} SELECT COUNT(*) FROM episode_selection {EP_WHERE}");
+    episodes_page_sql => format!("{EP_SEL} SELECT payload, attempt, rank, replayed FROM episode_selection {EP_WHERE} ORDER BY {RICH_ORDER} LIMIT ?8 OFFSET ?9");
+    rollouts_count_sql => format!("SELECT COUNT(*) FROM records {RL_WHERE}");
+    rollouts_page_sql => format!("SELECT summary, attempt, rank, writer, seq, line, replayed FROM records {RL_WHERE} ORDER BY {RICH_ORDER} LIMIT ?7 OFFSET ?8");
+    completions_count_sql => "SELECT COUNT(*) FROM records WHERE stream = 'completions' AND (?4 OR NOT replayed) AND (?5 IS NULL OR step = ?5)";
+    completion_prompt_sql => "SELECT json_extract(payload, '$.prompt') FROM records WHERE stream = 'completions' AND attempt = ?4 AND rank = ?5 AND writer = ?6 AND seq = ?7 AND line = ?8 LIMIT 1";
+    completions_steps_sql => "SELECT DISTINCT step FROM records WHERE stream = 'completions' AND (?4 OR NOT replayed) AND step IS NOT NULL ORDER BY step LIMIT 2000";
+    completion_stats_sql => "SELECT summary, attempt, rank, writer, seq, line, replayed FROM records WHERE stream = 'completions' AND NOT replayed AND step IS NOT NULL";
+    tables_keys_sql => "SELECT json_extract(summary, '$.key') name, COUNT(*), MAX(step) FROM records WHERE stream = 'tables' AND NOT replayed GROUP BY name ORDER BY name";
+    tables_select_sql => "SELECT payload, attempt, rank, writer, seq, line, replayed FROM records WHERE stream = 'tables' AND NOT replayed AND json_extract(summary, '$.key') = ?4 AND (?5 IS NULL OR step = ?5) ORDER BY step IS NOT NULL DESC, step DESC, attempt DESC, seq DESC, line DESC, writer DESC, rank DESC LIMIT 1";
+    tables_steps_sql => "SELECT DISTINCT step FROM records WHERE stream = 'tables' AND NOT replayed AND json_extract(summary, '$.key') = ?4 AND step IS NOT NULL ORDER BY step";
+    media_count_sql => format!("SELECT COUNT(*) FROM records {MD_WHERE}");
+    media_page_sql => format!("SELECT payload, attempt, rank, writer, seq, line, replayed FROM records {MD_WHERE} ORDER BY {RICH_ORDER} LIMIT ?5 OFFSET ?6");
+    rich_detail_sql => "SELECT payload, attempt, rank, writer, seq, line, replayed FROM records WHERE stream = ?4 AND attempt = ?5 AND rank = ?6 AND writer = ?7 AND seq = ?8 AND line = ?9 LIMIT 1";
+}
+
+fn completions_page_sql(sort: &str) -> &'static str {
+    static CACHE: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+    let (slot, ord) = match sort {
+        "zero_variance" => (1, format!("json_extract(summary, '$.zero_variance') DESC, {RICH_ORDER}")),
+        "reward" => (2, format!("json_extract(summary, '$.mean_reward') IS NULL, json_extract(summary, '$.mean_reward') DESC, {RICH_ORDER}")),
+        _ => (0, RICH_ORDER.to_owned()),
+    };
+    CACHE[slot].get_or_init(|| {
+        format!(
+            "{RICH_CTE}SELECT summary, attempt, rank, writer, seq, line, replayed FROM records \
+             WHERE stream = 'completions' AND (?4 OR NOT replayed) AND (?5 IS NULL OR step = ?5) \
+             ORDER BY {ord} LIMIT ?6 OFFSET ?7"
+        )
+    })
+}
+
+fn like_prefix(s: &str, pat: &str) -> bool {
+    let mut sc = s.chars();
+    for pc in pat.chars() {
+        if !sc
+            .next()
+            .is_some_and(|c| pc == '_' || c.eq_ignore_ascii_case(&pc))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn metric_priority(m: &str) -> u8 {
+    if [
+        "grad_norm/parameters/",
+        "parameters/",
+        "weights/",
+        "activations/",
+    ]
+    .iter()
+    .any(|p| like_prefix(m, p))
+    {
+        3
+    } else if like_prefix(m, "grad_norm/") {
+        2
+    } else if ["train/", "eval/", "val/", "rl/", "reward", "loss"]
+        .iter()
+        .any(|p| like_prefix(m, p))
+    {
+        0
+    } else {
+        1
+    }
+}
+
+fn sort_and_cap_latest(rows: &mut Vec<(String, f64)>) {
+    rows.sort_by(|a, b| {
+        metric_priority(&a.0)
+            .cmp(&metric_priority(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows.truncate(MAX_LATEST_METRICS);
+    rows.retain(|(_, v)| v.is_finite());
+}
 
 #[derive(Debug)]
 pub enum IndexError {
@@ -168,25 +257,31 @@ pub enum IndexError {
 impl fmt::Display for IndexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            IndexError::Validation(m) => f.write_str(m),
-            IndexError::BlobIntegrity(m) => f.write_str(m),
+            IndexError::Validation(m) | IndexError::BlobIntegrity(m) | IndexError::Db(m) => {
+                f.write_str(m)
+            }
             IndexError::Store(e) => write!(f, "{e}"),
-            IndexError::Db(m) => f.write_str(m),
         }
     }
 }
 
 impl std::error::Error for IndexError {}
-
 impl From<FormatError> for IndexError {
-    fn from(err: FormatError) -> Self {
-        IndexError::Validation(err.0)
+    fn from(e: FormatError) -> Self {
+        IndexError::Validation(e.0)
+    }
+}
+impl From<rusqlite::Error> for IndexError {
+    fn from(e: rusqlite::Error) -> Self {
+        IndexError::Db(e.to_string())
     }
 }
 
-impl From<rusqlite::Error> for IndexError {
-    fn from(err: rusqlite::Error) -> Self {
-        IndexError::Db(err.to_string())
+fn ensure(ok: bool, msg: &str) -> Result<(), IndexError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(IndexError::Validation(msg.into()))
     }
 }
 
@@ -214,11 +309,79 @@ pub struct BlobReference {
 fn unix_now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// Bounded read-only SQLite connection pool (`PRAGMA query_only = ON`, WAL snapshots).
+fn validate_scope(s: RunScope<'_>) -> Result<(), IndexError> {
+    validate_run_id(s.0)?;
+    validate_run_id(s.1)?;
+    validate_run_id(s.2)?;
+    Ok(())
+}
+
+fn strip_keys(map: &mut Map<String, Value>, keys: &[&str]) {
+    for k in keys {
+        map.remove(*k);
+    }
+}
+
+fn set_unavail(v: &mut Value) {
+    if let Value::Object(m) = v {
+        m.insert("available".into(), Value::Bool(false));
+    }
+}
+
+fn update_f64_min(dst: &mut Option<f64>, val: f64) {
+    if dst.is_none_or(|c| c.total_cmp(&val) == Ordering::Greater) {
+        *dst = Some(val);
+    }
+}
+
+fn update_f64_max(dst: &mut Option<f64>, val: f64) {
+    if dst.is_none_or(|c| c.total_cmp(&val) == Ordering::Less) {
+        *dst = Some(val);
+    }
+}
+
+fn query_vec<T, P, F>(db: &Connection, sql: &str, p: P, mut f: F) -> Result<Vec<T>, IndexError>
+where
+    P: rusqlite::Params,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = db.prepare_cached(sql)?;
+    let mut rows = stmt.query(p)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(f(row)?);
+    }
+    Ok(out)
+}
+
+fn for_each_row<P, F>(db: &Connection, sql: &str, p: P, mut f: F) -> Result<(), IndexError>
+where
+    P: rusqlite::Params,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<()>,
+{
+    let mut stmt = db.prepare_cached(sql)?;
+    let mut rows = stmt.query(p)?;
+    while let Some(row) = rows.next()? {
+        f(row)?;
+    }
+    Ok(())
+}
+
+fn query_opt<T, P, F>(db: &Connection, sql: &str, p: P, f: F) -> Result<Option<T>, IndexError>
+where
+    P: rusqlite::Params,
+    F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+{
+    Ok(db.prepare_cached(sql)?.query_row(p, f).optional()?)
+}
+
+fn query_i64<P: rusqlite::Params>(db: &Connection, sql: &str, p: P) -> Result<i64, IndexError> {
+    Ok(db.prepare_cached(sql)?.query_row(p, |r| r.get(0))?)
+}
+
 struct ReadPool {
     db_path: PathBuf,
     max_size: usize,
@@ -239,126 +402,122 @@ struct PooledReadConn<'a> {
     generation: u64,
 }
 
-impl<'a> std::ops::Deref for PooledReadConn<'a> {
+impl Deref for PooledReadConn<'_> {
     type Target = Connection;
-    fn deref(&self) -> &Self::Target {
+    fn deref(&self) -> &Connection {
         self.conn.as_ref().expect("connection present")
     }
 }
 
-impl<'a> Drop for PooledReadConn<'a> {
+impl Drop for PooledReadConn<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
             let _ = conn.execute_batch("ROLLBACK");
-            let mut guard = self.pool.state.lock().unwrap();
-            guard.checked_out = guard.checked_out.saturating_sub(1);
-            if !guard.closed
-                && self.generation == guard.generation
-                && guard.idle.len() < self.pool.max_size
-            {
-                guard.idle.push(conn);
+            let mut g = self.pool.state.lock().unwrap();
+            g.checked_out = g.checked_out.saturating_sub(1);
+            if !g.closed && self.generation == g.generation && g.idle.len() < self.pool.max_size {
+                g.idle.push(conn);
             }
-            // Otherwise `conn` is dropped and cleanly closed.
             self.pool.available.notify_one();
+        }
+    }
+}
+
+enum ReadGuard<'a> {
+    Pooled(PooledReadConn<'a>),
+    Writer(MutexGuard<'a, Connection>),
+}
+
+impl Deref for ReadGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self {
+            ReadGuard::Pooled(c) => c,
+            ReadGuard::Writer(c) => c,
         }
     }
 }
 
 impl ReadPool {
     fn new(db_path: PathBuf, max_size: usize) -> Self {
+        let state = ReadPoolState {
+            idle: Vec::new(),
+            checked_out: 0,
+            generation: 0,
+            closed: false,
+        };
         Self {
             db_path,
             max_size: max_size.max(1),
-            state: Mutex::new(ReadPoolState {
-                idle: Vec::new(),
-                checked_out: 0,
-                generation: 0,
-                closed: false,
-            }),
+            state: Mutex::new(state),
             available: Condvar::new(),
         }
     }
 
     fn open_readonly(path: &Path) -> Result<Connection, rusqlite::Error> {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 30000;
-             PRAGMA query_only = ON;
-             PRAGMA cache_size = -2000;
-             PRAGMA temp_store = MEMORY;",
-        )?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.set_prepared_statement_cache_capacity(64);
+        conn.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA query_only = ON; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;")?;
         Ok(conn)
     }
 
+    fn drain_idle_if_unused(&self) -> bool {
+        let mut g = self.state.lock().unwrap();
+        if g.checked_out == 0 {
+            g.idle.clear();
+            true
+        } else {
+            false
+        }
+    }
+
     fn acquire(&self) -> Result<PooledReadConn<'_>, IndexError> {
-        let mut guard = self.state.lock().unwrap();
+        let mut g = self.state.lock().unwrap();
         loop {
-            if guard.closed {
+            if g.closed {
                 return Err(IndexError::Db("tracking index pool is closed".into()));
             }
-            if let Some(conn) = guard.idle.pop() {
-                let generation = guard.generation;
-                guard.checked_out += 1;
-                drop(guard);
-                if conn.execute_batch("BEGIN").is_ok() {
-                    return Ok(PooledReadConn {
-                        pool: self,
-                        conn: Some(conn),
-                        generation,
-                    });
-                }
-                // Stale/broken connection: drop it and open a fresh one below.
-                let mut g = self.state.lock().unwrap();
-                g.checked_out = g.checked_out.saturating_sub(1);
-                self.available.notify_one();
-                guard = g;
-                continue;
-            }
-            if guard.checked_out < self.max_size {
-                let generation = guard.generation;
-                guard.checked_out += 1;
-                drop(guard);
-                match Self::open_readonly(&self.db_path) {
+            let reused = g.idle.pop();
+            let was_reused = reused.is_some();
+            if was_reused || g.checked_out < self.max_size {
+                let generation = g.generation;
+                g.checked_out += 1;
+                drop(g);
+                let res = match reused {
+                    Some(c) => c.execute_batch("BEGIN").map(|()| c),
+                    None => Self::open_readonly(&self.db_path)
+                        .and_then(|c| c.execute_batch("BEGIN").map(|()| c)),
+                };
+                match res {
                     Ok(conn) => {
-                        if let Err(err) = conn.execute_batch("BEGIN") {
-                            let mut g = self.state.lock().unwrap();
-                            g.checked_out = g.checked_out.saturating_sub(1);
-                            self.available.notify_one();
-                            return Err(err.into());
-                        }
                         return Ok(PooledReadConn {
                             pool: self,
                             conn: Some(conn),
                             generation,
-                        });
+                        })
                     }
                     Err(err) => {
-                        let mut g = self.state.lock().unwrap();
+                        g = self.state.lock().unwrap();
                         g.checked_out = g.checked_out.saturating_sub(1);
                         self.available.notify_one();
+                        if was_reused {
+                            continue;
+                        }
                         return Err(err.into());
                     }
                 }
             }
-            guard = self.available.wait(guard).unwrap();
+            g = self.available.wait(g).unwrap();
         }
     }
 
     fn close(&self) {
-        let mut guard = self.state.lock().unwrap();
-        guard.closed = true;
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.idle.clear();
+        let mut g = self.state.lock().unwrap();
+        g.closed = true;
+        g.generation = g.generation.wrapping_add(1);
+        g.idle.clear();
         self.available.notify_all();
-    }
-
-    #[cfg(test)]
-    fn stats(&self) -> (usize, usize) {
-        let guard = self.state.lock().unwrap();
-        (guard.idle.len(), guard.checked_out)
     }
 }
 
@@ -387,60 +546,40 @@ impl TrackingIndex {
             PathBuf::from(":memory:")
         } else {
             let expanded = expand_tilde(&raw);
-            if let Some(parent) = expanded.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| IndexError::Db(format!("cannot create db dir: {e}")))?;
-                }
+            if let Some(p) = expanded.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(p)
+                    .map_err(|e| IndexError::Db(format!("cannot create db dir: {e}")))?;
             }
             expanded
         };
-
         let mut conn = if is_memory {
             Connection::open_in_memory()?
         } else {
-            Connection::open_with_flags(
-                &resolved_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | OpenFlags::SQLITE_OPEN_CREATE
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(&resolved_path, flags)?
         };
-
-        if is_memory {
-            conn.execute_batch(
-                "PRAGMA foreign_keys = ON;
-                 PRAGMA busy_timeout = 30000;
-                 PRAGMA temp_store = MEMORY;",
-            )?;
+        conn.set_prepared_statement_cache_capacity(64);
+        conn.execute_batch(if is_memory {
+            "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 30000; PRAGMA temp_store = MEMORY;"
         } else {
-            conn.execute_batch(
-                "PRAGMA page_size = 8192;
-                 PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;
-                 PRAGMA busy_timeout = 30000;
-                 PRAGMA foreign_keys = ON;
-                 PRAGMA cache_size = -4000;
-                 PRAGMA temp_store = MEMORY;",
-            )?;
-        }
+            "PRAGMA page_size = 16384; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 30000; PRAGMA foreign_keys = ON; PRAGMA cache_size = -4000; PRAGMA temp_store = MEMORY;"
+        })?;
         conn.execute_batch(SCHEMA_SQL)?;
+        ensure_axes_keys_column(&conn)?;
+        if query_opt(&conn, "SELECT 1 FROM segments LIMIT 1", [], |r| {
+            r.get::<_, i64>(0)
+        })?
+        .is_some()
         {
             let tx = conn.transaction()?;
-            populate_summaries(&tx)?;
-            populate_latest_scalars(&tx)?;
-            populate_run_metrics(&tx)?;
-            populate_segment_record_stats(&tx)?;
+            populate_backfills(&tx)?;
             tx.commit()?;
         }
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
-
-        let read_pool = if is_memory {
-            None
-        } else {
-            Some(ReadPool::new(resolved_path.clone(), read_pool_size))
-        };
-
+        let read_pool = (!is_memory).then(|| ReadPool::new(resolved_path.clone(), read_pool_size));
         Ok(Self {
             db_path: resolved_path,
             writer: Mutex::new(conn),
@@ -461,208 +600,70 @@ impl TrackingIndex {
         }
     }
 
-    fn with_reader<T, F>(&self, f: F) -> Result<T, IndexError>
-    where
-        F: FnOnce(&Connection) -> Result<T, IndexError>,
-    {
-        if let Some(ref pool) = self.read_pool {
-            let conn = pool.acquire()?;
-            f(&conn)
-        } else {
-            let guard = self.writer.lock().unwrap();
-            f(&guard)
+    fn reader(&self) -> Result<ReadGuard<'_>, IndexError> {
+        match self.read_pool {
+            Some(ref pool) => Ok(ReadGuard::Pooled(pool.acquire()?)),
+            None => Ok(ReadGuard::Writer(self.writer.lock().unwrap())),
         }
     }
 
-    pub fn scan_state(&self) -> Result<(i64, Option<f64>), IndexError> {
-        self.with_reader(|db| {
-            let last_scan_at: Option<f64> = db
-                .query_row(
-                    "SELECT last_scan_at FROM scan_state WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            let indexed_segments: i64 =
-                db.query_row("SELECT COUNT(*) FROM segments", [], |r| r.get(0))?;
-            Ok((indexed_segments, last_scan_at))
-        })
+    fn open_run(&self, s: RunScope<'_>) -> Result<Option<ReadGuard<'_>>, IndexError> {
+        validate_scope(s)?;
+        let db = self.reader()?;
+        Ok(run_exists(&db, s)?.then_some(db))
     }
 
-    /// Parallel async segment scan with bounded channel pipeline and batched SQLite writes.
+    pub fn scan_state(&self) -> Result<(i64, Option<f64>), IndexError> {
+        let db = self.reader()?;
+        let sql = "SELECT last_scan_at FROM scan_state WHERE id = 1";
+        let last_scan_at = query_opt(&db, sql, [], |r| r.get(0))?.flatten();
+        Ok((
+            query_i64(&db, "SELECT COUNT(*) FROM segments", [])?,
+            last_scan_at,
+        ))
+    }
+
     pub async fn scan(self: &Arc<Self>, store: &TrackingStore) -> Result<ScanResult, IndexError> {
         let _scan_guard = self.scan_lock.lock().await;
-
-        let seen: HashSet<String> = {
-            let this = Arc::clone(self);
-            tokio::task::spawn_blocking(move || -> Result<HashSet<String>, IndexError> {
-                this.with_reader(|db| {
-                    let mut stmt = db.prepare("SELECT segment FROM segments")?;
-                    let mut rows = stmt.query([])?;
-                    let mut set = HashSet::new();
-                    while let Some(row) = rows.next()? {
-                        set.insert(row.get::<_, String>(0)?);
-                    }
-                    Ok(set)
-                })
+        let this = Arc::clone(self);
+        let seen: HashSet<String> =
+            tokio::task::spawn_blocking(move || -> Result<_, IndexError> {
+                let db = this.writer.lock().unwrap();
+                let mut set = HashSet::new();
+                for_each_row(&db, "SELECT segment FROM segments", [], |r| {
+                    set.insert(r.get::<_, String>(0)?);
+                    Ok(())
+                })?;
+                Ok(set)
             })
             .await
-            .map_err(|_| IndexError::Db("scan seen-set task failed".into()))??
-        };
+            .map_err(|_| IndexError::Db("scan seen-set task failed".into()))??;
 
         let listed = store.list("").await.map_err(IndexError::Store)?;
         let mut pending: Vec<(String, SegmentIdentity)> = listed
             .into_iter()
             .filter(|k| !seen.contains(k))
-            .filter_map(|k| {
-                let id = segment_identity(&k)?;
-                Some((k, id))
-            })
+            .filter_map(|k| segment_identity(&k).map(|id| (k, id)))
             .collect();
-        // Sort by segment key so clustered WITHOUT ROWID inserts append monotonically.
         pending.sort_by(|a, b| a.0.cmp(&b.0));
 
         let is_cold_bulk = seen.is_empty() && pending.len() >= 16;
         let (ingested, errors) = if pending.is_empty() {
-            (0usize, 0usize)
+            (0, 0)
         } else {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<PreparedSegment>(SCAN_CHANNEL_BOUND);
-            let store_for_prod = store.clone();
-            let producer = tokio::spawn(async move {
-                let mut in_flight: VecDeque<tokio::task::JoinHandle<Option<PreparedSegment>>> =
-                    VecDeque::with_capacity(SCAN_CONCURRENCY);
-                for (key, identity) in pending {
-                    let store_c = store_for_prod.clone();
-                    in_flight.push_back(tokio::spawn(async move {
-                        let data = match store_c.get(&key).await {
-                            Ok(bytes) => bytes,
-                            // Transient download failures retry on the next scan.
-                            Err(_) => return None,
-                        };
-                        let stream = identity.stream.clone();
-                        let parsed = tokio::task::spawn_blocking(move || {
-                            if stream == STREAM_SCALARS {
-                                decode_and_validate_scalar_segment(&data)
-                                    .map(PreparedPayload::Scalars)
-                            } else {
-                                let raw = decode_segment(&data)?;
-                                validate_records(&stream, raw).map(PreparedPayload::Other)
-                            }
-                        })
-                        .await;
-                        Some(match parsed {
-                            Ok(Ok(payload)) => PreparedSegment {
-                                key,
-                                identity,
-                                payload,
-                                error: None,
-                            },
-                            _ => PreparedSegment {
-                                key,
-                                identity,
-                                payload: PreparedPayload::Empty,
-                                error: Some("corrupt or invalid tracking segment"),
-                            },
-                        })
-                    }));
-                    if in_flight.len() >= SCAN_CONCURRENCY {
-                        if let Some(handle) = in_flight.pop_front() {
-                            if let Ok(Some(seg)) = handle.await {
-                                if tx.send(seg).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                while let Some(handle) = in_flight.pop_front() {
-                    if let Ok(Some(seg)) = handle.await {
-                        if tx.send(seg).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            });
-
+            let (tx, rx) = tokio::sync::mpsc::channel(SCAN_CHANNEL_BOUND);
+            let producer = tokio::spawn(produce_segments(store.clone(), pending, tx));
             let this = Arc::clone(self);
-            let writer_res = tokio::task::spawn_blocking(move || -> Result<(usize, usize), IndexError> {
-                let mut conn = this.writer.lock().unwrap();
-                let mut ingested = 0usize;
-                let mut errors = 0usize;
-                if is_cold_bulk {
-                    // Cold initial bulk ingest: single WAL transaction with larger page cache.
-                    // If opening an empty Python-created DB that already has `scalar_metric`,
-                    // drop and rebuild it in one pass.
-                    let had_scalar_metric: bool = conn
-                        .query_row(
-                            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'scalar_metric'",
-                            [],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .optional()?
-                        .is_some();
-                    let _ = conn.execute_batch(
-                        "PRAGMA foreign_keys = OFF; PRAGMA cache_size = -32000;",
-                    );
-                    let bulk_res = (|| -> Result<(), IndexError> {
-                        let tx = conn.transaction()?;
-                        if had_scalar_metric {
-                            tx.execute_batch("DROP INDEX IF EXISTS scalar_metric;")?;
-                        }
-                        while let Some(seg) = rx.blocking_recv() {
-                            insert_one_segment(&tx, seg, &mut ingested, &mut errors)?;
-                        }
-                        if had_scalar_metric {
-                            tx.execute_batch(
-                                "CREATE INDEX IF NOT EXISTS scalar_metric ON scalars(metric, segment, step);",
-                            )?;
-                        }
-                        tx.commit()?;
-                        Ok(())
-                    })();
-                    let _ = conn.execute_batch(
-                        "PRAGMA foreign_keys = ON; PRAGMA cache_size = -4000; PRAGMA shrink_memory;",
-                    );
-                    bulk_res?;
-                } else {
-                    let _ = conn.execute_batch("PRAGMA foreign_keys = OFF;");
-                    let inc_res = (|| -> Result<(), IndexError> {
-                        loop {
-                            let Some(first) = rx.blocking_recv() else {
-                                break;
-                            };
-                            let tx = conn.transaction()?;
-                            insert_one_segment(&tx, first, &mut ingested, &mut errors)?;
-                            let mut batch_count = 1usize;
-                            while batch_count < 64 {
-                                match rx.try_recv() {
-                                    Ok(seg) => {
-                                        insert_one_segment(&tx, seg, &mut ingested, &mut errors)?;
-                                        batch_count += 1;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            tx.commit()?;
-                        }
-                        Ok(())
-                    })();
-                    let _ = conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA shrink_memory;");
-                    inc_res?;
-                }
-                Ok((ingested, errors))
-            })
-            .await
-            .map_err(|_| IndexError::Db("scan writer task failed".into()))?;
+            let wres = tokio::task::spawn_blocking(move || this.write_scanned(rx, is_cold_bulk))
+                .await
+                .map_err(|_| IndexError::Db("scan writer task failed".into()))?;
             let _ = producer.await;
-            writer_res?
+            wres?
         };
 
         if ingested > 0 {
             self.access_cache.lock().unwrap().clear();
         }
-
         let now = unix_now();
         let this = Arc::clone(self);
         let total = tokio::task::spawn_blocking(move || -> Result<i64, IndexError> {
@@ -672,7 +673,7 @@ impl TrackingIndex {
                 "INSERT OR REPLACE INTO scan_state VALUES (1, ?1)",
                 params![now],
             )?;
-            let count: i64 = tx.query_row("SELECT COUNT(*) FROM segments", [], |r| r.get(0))?;
+            let count = query_i64(&tx, "SELECT COUNT(*) FROM segments", [])?;
             tx.commit()?;
             let _ = conn.execute_batch("PRAGMA shrink_memory;");
             Ok(count)
@@ -688,58 +689,112 @@ impl TrackingIndex {
         })
     }
 
+    fn write_scanned(
+        &self,
+        mut rx: tokio::sync::mpsc::Receiver<PreparedSegment>,
+        is_cold_bulk: bool,
+    ) -> Result<(usize, usize), IndexError> {
+        let mut conn = self.writer.lock().unwrap();
+        let mut ingested = 0usize;
+        let mut errors = 0usize;
+        if is_cold_bulk {
+            let can_excl = self
+                .read_pool
+                .as_ref()
+                .is_some_and(ReadPool::drain_idle_if_unused);
+            let idx_sql = "SELECT 1 FROM sqlite_master WHERE type='index' AND name='scalar_metric'";
+            let had_idx = query_opt(&conn, idx_sql, [], |r| r.get::<_, i64>(0))?.is_some();
+            if can_excl {
+                let _ = conn.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF; PRAGMA locking_mode = EXCLUSIVE;");
+            }
+            let _ = conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA cache_size = -131072;");
+            let bulk_res = (|| -> Result<(), IndexError> {
+                let tx = conn.transaction()?;
+                if had_idx {
+                    tx.execute_batch("DROP INDEX IF EXISTS scalar_metric;")?;
+                }
+                let mut bulk = BulkScalarAgg::default();
+                while let Some(seg) = rx.blocking_recv() {
+                    insert_one_segment(&tx, seg, Some(&mut bulk), &mut ingested, &mut errors)?;
+                }
+                bulk.flush(&tx)?;
+                if had_idx {
+                    tx.execute_batch("CREATE INDEX IF NOT EXISTS scalar_metric ON scalars(metric, segment, step);")?;
+                }
+                tx.commit()?;
+                Ok(())
+            })();
+            if can_excl {
+                let _ = conn.execute_batch("PRAGMA locking_mode = NORMAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+            }
+            let _ = conn.execute_batch(
+                "PRAGMA foreign_keys = ON; PRAGMA cache_size = -4000; PRAGMA shrink_memory;",
+            );
+            bulk_res?;
+        } else {
+            let _ = conn.execute_batch("PRAGMA foreign_keys = OFF;");
+            let inc_res = (|| -> Result<(), IndexError> {
+                while let Some(first) = rx.blocking_recv() {
+                    let tx = conn.transaction()?;
+                    insert_one_segment(&tx, first, None, &mut ingested, &mut errors)?;
+                    for _ in 1..64 {
+                        match rx.try_recv() {
+                            Ok(seg) => {
+                                insert_one_segment(&tx, seg, None, &mut ingested, &mut errors)?
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    tx.commit()?;
+                }
+                Ok(())
+            })();
+            let _ = conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA shrink_memory;");
+            inc_res?;
+        }
+        Ok((ingested, errors))
+    }
+
     pub fn run_access_metadata(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
     ) -> Result<Option<RunAccessMetadata>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
-        let cache_key = (org.to_owned(), project.to_owned(), run_id.to_owned());
+        validate_scope(s)?;
+        let cache_key = (s.0.to_owned(), s.1.to_owned(), s.2.to_owned());
         if let Some(cached) = self.access_cache.lock().unwrap().get(&cache_key).cloned() {
             return Ok(cached);
         }
-        let result = self.with_reader(|db| {
-            let exists: Option<i64> = db
-                .query_row(
-                    "SELECT 1 FROM segments WHERE org = ?1 AND project = ?2 AND run = ?3 LIMIT 1",
-                    params![org, project, run_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_none() {
-                return Ok(None);
+        let result = match self.open_run(s)? {
+            None => None,
+            Some(db) => {
+                let mut id = RunIdentityState::new(s.2);
+                let sql = "SELECT m.t, m.line, m.payload, s.attempt, s.rank, s.writer, s.seq
+                    FROM metadata m JOIN segments s USING(segment)
+                    WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND m.op = 'start'
+                    ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer";
+                for_each_row(&db, sql, params![s.0, s.1, s.2], |r| {
+                    if let Ok(Value::Object(rec)) =
+                        serde_json::from_str::<Value>(&r.get::<_, String>(2)?)
+                    {
+                        let o = MetaOrder(
+                            r.get(3)?,
+                            r.get(0)?,
+                            r.get(6)?,
+                            r.get(1)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        );
+                        id.apply_start(&rec, &o);
+                    }
+                    Ok(())
+                })?;
+                Some(RunAccessMetadata {
+                    owner: id.owner,
+                    visibility: id.visibility,
+                    workload_id: id.workload_id,
+                })
             }
-            let mut stmt = db.prepare_cached(
-                "SELECT m.t, m.line, m.payload, s.attempt, s.rank, s.writer, s.seq
-                 FROM metadata m
-                 JOIN segments s USING(segment)
-                 WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND m.op = 'start'
-                 ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer",
-            )?;
-            let mut rows = stmt.query(params![org, project, run_id])?;
-            let mut identity = RunIdentityState::new(run_id);
-            while let Some(row) = rows.next()? {
-                let t: f64 = row.get(0)?;
-                let line: i64 = row.get(1)?;
-                let payload: String = row.get(2)?;
-                let attempt: i64 = row.get(3)?;
-                let rank: i64 = row.get(4)?;
-                let writer: String = row.get(5)?;
-                let seq: i64 = row.get(6)?;
-                if let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(&payload) {
-                    let order = MetaOrder::new(attempt, t, seq, line, rank, writer);
-                    identity.apply_start(&rec, &order);
-                }
-            }
-            Ok(Some(RunAccessMetadata {
-                owner: identity.owner,
-                visibility: identity.visibility,
-                workload_id: identity.workload_id,
-            }))
-        })?;
+        };
         let mut cache = self.access_cache.lock().unwrap();
         if cache.len() >= ACCESS_CACHE_MAX_ENTRIES {
             cache.clear();
@@ -757,727 +812,411 @@ impl TrackingIndex {
     ) -> Result<Vec<Value>, IndexError> {
         validate_run_id(org)?;
         validate_run_id(project)?;
-        if limit == 0 {
-            return Err(IndexError::Validation(
-                "limit must be a positive integer".into(),
-            ));
+        ensure(limit > 0, "limit must be a positive integer")?;
+        let now = unix_now();
+        let db = self.reader()?;
+        let p = params![org, project];
+
+        let mut attempts_by_run: HashMap<String, Vec<i64>> = HashMap::new();
+        let sql = "SELECT DISTINCT run, attempt FROM segments WHERE org = ?1 AND project = ?2";
+        for_each_row(&db, sql, p, |r| {
+            attempts_by_run
+                .entry(r.get(0)?)
+                .or_default()
+                .push(r.get(1)?);
+            Ok(())
+        })?;
+        if attempts_by_run.is_empty() {
+            return Ok(Vec::new());
         }
-        let now = unix_now();
-        self.with_reader(|db| {
-            let mut attempts_by_run: HashMap<String, Vec<i64>> = HashMap::new();
-            {
-                let mut stmt = db.prepare_cached(
-                    "SELECT DISTINCT run, attempt FROM segments WHERE org = ?1 AND project = ?2",
-                )?;
-                let mut rows = stmt.query(params![org, project])?;
-                while let Some(row) = rows.next()? {
-                    let run: String = row.get(0)?;
-                    let attempt: i64 = row.get(1)?;
-                    attempts_by_run.entry(run).or_default().push(attempt);
+
+        let mut meta_by_run: HashMap<String, Vec<MetaRow>> = HashMap::new();
+        let sql = "SELECT s.run, m.t, m.line, m.op, m.payload, s.attempt, s.rank, s.writer, s.seq
+            FROM segments s JOIN metadata m USING(segment) WHERE s.org = ?1 AND s.project = ?2
+            ORDER BY s.run, m.t, s.attempt, s.seq, m.line, s.rank, s.writer";
+        for_each_row(&db, sql, p, |r| {
+            meta_by_run
+                .entry(r.get(0)?)
+                .or_default()
+                .push(MetaRow::from_row(r, 1)?);
+            Ok(())
+        })?;
+
+        let mut stats_by_run: HashMap<String, Vec<RecordStatRow>> = HashMap::new();
+        for_each_row(&db, PROJECT_RECORD_STATS_SQL, p, |r| {
+            stats_by_run
+                .entry(r.get(0)?)
+                .or_default()
+                .push(RecordStatRow::from_row(r, 1)?);
+            Ok(())
+        })?;
+
+        let mut keys_count_by_run: HashMap<String, i64> = HashMap::new();
+        let sql =
+            "SELECT run, COUNT(*) FROM run_metrics WHERE org = ?1 AND project = ?2 GROUP BY run";
+        for_each_row(&db, sql, p, |r| {
+            keys_count_by_run.insert(r.get(0)?, r.get(1)?);
+            Ok(())
+        })?;
+
+        let mut latest_by_run: HashMap<String, Vec<(String, f64)>> =
+            HashMap::with_capacity(attempts_by_run.len());
+        let mut last_run = String::new();
+        let mut last_metric = String::new();
+        let sql = "SELECT run, metric, value FROM latest_scalars WHERE org = ?1 AND project = ?2";
+        for_each_row(&db, sql, p, |r| {
+            let run = r.get_ref(0)?.as_str()?;
+            let metric = r.get_ref(1)?.as_str()?;
+            if run == last_run && metric == last_metric {
+                return Ok(());
+            }
+            last_run.clear();
+            last_run.push_str(run);
+            last_metric.clear();
+            last_metric.push_str(metric);
+            if let Some(v) = r.get::<_, Option<f64>>(2)? {
+                if let Some(slot) = latest_by_run.get_mut(run) {
+                    slot.push((metric.to_owned(), v));
+                } else {
+                    latest_by_run.insert(run.to_owned(), vec![(metric.to_owned(), v)]);
                 }
             }
-            if attempts_by_run.is_empty() {
-                return Ok(Vec::new());
-            }
+            Ok(())
+        })?;
+        latest_by_run.values_mut().for_each(sort_and_cap_latest);
 
-            let mut meta_by_run: HashMap<String, Vec<MetaRow>> = HashMap::new();
-            {
-                let mut stmt = db.prepare_cached(
-                    "SELECT s.run, m.t, m.line, m.op, m.payload, s.attempt, s.rank, s.writer, s.seq
-                     FROM segments s JOIN metadata m USING(segment)
-                     WHERE s.org = ?1 AND s.project = ?2
-                     ORDER BY s.run, m.t, s.attempt, s.seq, m.line, s.rank, s.writer",
-                )?;
-                let mut rows = stmt.query(params![org, project])?;
-                while let Some(row) = rows.next()? {
-                    let run: String = row.get(0)?;
-                    meta_by_run.entry(run).or_default().push(MetaRow {
-                        t: row.get(1)?,
-                        line: row.get(2)?,
-                        op: row.get(3)?,
-                        payload: row.get(4)?,
-                        attempt: row.get(5)?,
-                        rank: row.get(6)?,
-                        writer: row.get(7)?,
-                        seq: row.get(8)?,
-                    });
-                }
-            }
-
-            let mut stats_by_run: HashMap<String, Vec<RecordStatRow>> = HashMap::new();
-            {
-                let mut stmt = db.prepare_cached(PROJECT_RECORD_STATS_SQL)?;
-                let mut rows = stmt.query(params![org, project])?;
-                while let Some(row) = rows.next()? {
-                    let run: String = row.get(0)?;
-                    stats_by_run.entry(run).or_default().push(RecordStatRow {
-                        attempt: row.get(1)?,
-                        first_t: row.get(2)?,
-                        last_t: row.get(3)?,
-                        first_step: row.get(4)?,
-                        last_step: row.get(5)?,
-                    });
-                }
-            }
-
-            let mut keys_count_by_run: HashMap<String, i64> = HashMap::new();
-            {
-                let mut stmt = db.prepare_cached(
-                    "SELECT run, COUNT(*) AS keys_count FROM run_metrics
-                     WHERE org = ?1 AND project = ?2 GROUP BY run",
-                )?;
-                let mut rows = stmt.query(params![org, project])?;
-                while let Some(row) = rows.next()? {
-                    keys_count_by_run.insert(row.get(0)?, row.get(1)?);
-                }
-            }
-
-            let mut latest_by_run: HashMap<String, Vec<(String, f64)>> = HashMap::new();
-            {
-                let sql = format!(
-                    "SELECT run, metric, value
-                     FROM (
-                         SELECT run, metric, value,
-                                ROW_NUMBER() OVER (
-                                    PARTITION BY run
-                                    ORDER BY {LATEST_METRIC_PRIORITY_SQL}, metric
-                                ) AS metric_rn
-                         FROM (
-                             SELECT ls.run, ls.metric, ls.value,
-                                    ROW_NUMBER() OVER (
-                                        PARTITION BY ls.run, ls.metric ORDER BY ls.rank
-                                    ) AS rank_rn
-                             FROM latest_scalars ls
-                             WHERE ls.org = ?1 AND ls.project = ?2
-                         )
-                         WHERE rank_rn = 1
-                     )
-                     WHERE metric_rn <= ?3
-                     ORDER BY run, metric_rn"
-                );
-                let mut stmt = db.prepare(&sql)?;
-                let mut rows = stmt.query(params![org, project, MAX_LATEST_METRICS])?;
-                while let Some(row) = rows.next()? {
-                    let run: String = row.get(0)?;
-                    let metric: String = row.get(1)?;
-                    let val: Option<f64> = row.get(2)?;
-                    if let Some(v) = val.filter(|v| v.is_finite()) {
-                        latest_by_run.entry(run).or_default().push((metric, v));
-                    }
-                }
-            }
-
-            let mut summaries: Vec<(Option<f64>, String, Value)> = Vec::new();
-            for (run, attempt_nums) in attempts_by_run {
-                let built = build_run_summary(
-                    org,
-                    project,
-                    &run,
-                    &attempt_nums,
-                    meta_by_run.get(&run).map(Vec::as_slice).unwrap_or(&[]),
-                    stats_by_run.get(&run).map(Vec::as_slice).unwrap_or(&[]),
-                    keys_count_by_run.get(&run).copied().unwrap_or(0),
-                    latest_by_run.get(&run).map(Vec::as_slice).unwrap_or(&[]),
-                    now,
-                );
-                if let Some(want) = status_filter {
-                    if built.status != want {
-                        continue;
-                    }
-                }
-                summaries.push((built.updated_at, run, Value::Object(built.summary_map)));
-            }
-            summaries.sort_by(|a, b| {
-                let ta = a.0.unwrap_or(f64::NEG_INFINITY);
-                let tb = b.0.unwrap_or(f64::NEG_INFINITY);
-                tb.total_cmp(&ta).then_with(|| a.1.cmp(&b.1))
-            });
-            summaries.truncate(limit);
-            Ok(summaries.into_iter().map(|(_, _, v)| v).collect())
-        })
-    }
-
-    pub fn run_detail(
-        &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
-    ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
-        let now = unix_now();
-        self.with_reader(|db| {
-            let mut segments_attempts: Vec<i64> = Vec::new();
-            let mut seg_errors: Vec<Value> = Vec::new();
-            {
-                let mut stmt = db.prepare_cached(
-                    "SELECT segment, attempt, error FROM segments
-                     WHERE org = ?1 AND project = ?2 AND run = ?3 ORDER BY segment",
-                )?;
-                let mut rows = stmt.query(params![org, project, run_id])?;
-                while let Some(row) = rows.next()? {
-                    let seg: String = row.get(0)?;
-                    let attempt: i64 = row.get(1)?;
-                    let err: Option<String> = row.get(2)?;
-                    segments_attempts.push(attempt);
-                    if let Some(e) = err {
-                        let mut emap = Map::new();
-                        emap.insert("segment".into(), Value::String(seg));
-                        emap.insert("error".into(), Value::String(e));
-                        seg_errors.push(Value::Object(emap));
-                    }
-                }
-            }
-            if segments_attempts.is_empty() {
-                return Ok(None);
-            }
-
-            let mut meta = Vec::new();
-            {
-                let mut stmt = db.prepare_cached(
-                    "SELECT m.t, m.line, m.op, m.payload, s.attempt, s.rank, s.writer, s.seq
-                     FROM metadata m JOIN segments s USING(segment)
-                     WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3
-                     ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer",
-                )?;
-                let mut rows = stmt.query(params![org, project, run_id])?;
-                while let Some(row) = rows.next()? {
-                    meta.push(MetaRow {
-                        t: row.get(0)?,
-                        line: row.get(1)?,
-                        op: row.get(2)?,
-                        payload: row.get(3)?,
-                        attempt: row.get(4)?,
-                        rank: row.get(5)?,
-                        writer: row.get(6)?,
-                        seq: row.get(7)?,
-                    });
-                }
-            }
-
-            let mut scalar_stats = Vec::new();
-            {
-                let mut stmt = db.prepare_cached(RUN_RECORD_STATS_SQL)?;
-                let mut rows = stmt.query(params![org, project, run_id])?;
-                while let Some(row) = rows.next()? {
-                    scalar_stats.push(RecordStatRow {
-                        attempt: row.get(0)?,
-                        first_t: row.get(1)?,
-                        last_t: row.get(2)?,
-                        first_step: row.get(3)?,
-                        last_step: row.get(4)?,
-                    });
-                }
-            }
-
-            let mut keys: Vec<String> = Vec::new();
-            {
-                let mut stmt = db.prepare_cached(
-                    "SELECT metric FROM run_metrics
-                     WHERE org = ?1 AND project = ?2 AND run = ?3 ORDER BY metric",
-                )?;
-                let mut rows = stmt.query(params![org, project, run_id])?;
-                while let Some(row) = rows.next()? {
-                    keys.push(row.get(0)?);
-                }
-            }
-
-            let mut latest_rows: Vec<(String, f64)> = Vec::new();
-            {
-                let sql = format!(
-                    "SELECT ls.metric, ls.value
-                     FROM latest_scalars ls
-                     WHERE ls.org = ?1 AND ls.project = ?2 AND ls.run = ?3
-                       AND ls.rank = (
-                           SELECT MIN(rank) FROM latest_scalars
-                           WHERE org = ls.org AND project = ls.project AND run = ls.run AND metric = ls.metric
-                       )
-                     ORDER BY {LATEST_METRIC_PRIORITY_SQL}, ls.metric
-                     LIMIT ?4"
-                );
-                let mut stmt = db.prepare(&sql)?;
-                let mut rows = stmt.query(params![org, project, run_id, MAX_LATEST_METRICS])?;
-                while let Some(row) = rows.next()? {
-                    let m: String = row.get(0)?;
-                    let v: Option<f64> = row.get(1)?;
-                    if let Some(f) = v.filter(|x| x.is_finite()) {
-                        latest_rows.push((m, f));
-                    }
-                }
-            }
-
+        let mut summaries = Vec::with_capacity(attempts_by_run.len());
+        for (run, att_nums) in attempts_by_run {
             let built = build_run_summary(
-                org,
-                project,
-                run_id,
-                &segments_attempts,
-                &meta,
-                &scalar_stats,
-                keys.len() as i64,
-                &latest_rows,
+                RunScope(org, project, &run),
+                &att_nums,
+                meta_by_run.get(&run).map_or(&[], Vec::as_slice),
+                stats_by_run.get(&run).map_or(&[], Vec::as_slice),
+                keys_count_by_run.get(&run).copied().unwrap_or(0),
+                latest_by_run.get(&run).map_or(&[], Vec::as_slice),
                 now,
             );
-
-            let mut axes_set = BTreeSet::new();
-            {
-                let mut stmt = db.prepare_cached(
-                    "SELECT st.axes_keys FROM segments s
-                     JOIN segment_record_stats st USING(segment)
-                     WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3
-                       AND s.stream = 'scalars' AND st.axes_keys IS NOT NULL",
-                )?;
-                let mut rows = stmt.query(params![org, project, run_id])?;
-                while let Some(row) = rows.next()? {
-                    let s: String = row.get(0)?;
-                    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&s) {
-                        for item in items {
-                            if let Some(k) = item.as_str() {
-                                axes_set.insert(k.to_owned());
-                            }
-                        }
-                    }
-                }
-                // Fallback for any scalar segment inserted externally without `axes_keys`.
-                let mut fb_stmt = db.prepare_cached(
-                    "SELECT DISTINCT sr.axes FROM scalar_records sr
-                     JOIN segments s USING(segment)
-                     LEFT JOIN segment_record_stats st USING(segment)
-                     WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3
-                       AND (st.segment IS NULL OR st.axes_keys IS NULL)",
-                )?;
-                let mut fb_rows = fb_stmt.query(params![org, project, run_id])?;
-                while let Some(row) = fb_rows.next()? {
-                    let s: String = row.get(0)?;
-                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&s) {
-                        for k in map.keys() {
-                            axes_set.insert(k.clone());
-                        }
-                    }
-                }
+            if status_filter.is_none_or(|want| built.status == want) {
+                summaries.push((built.updated_at, run, Value::Object(built.summary_map)));
             }
+        }
+        summaries.sort_by(|a, b| {
+            let ka = a.0.unwrap_or(f64::NEG_INFINITY);
+            let kb = b.0.unwrap_or(f64::NEG_INFINITY);
+            kb.total_cmp(&ka).then_with(|| a.1.cmp(&b.1))
+        });
+        summaries.truncate(limit);
+        Ok(summaries.into_iter().map(|(_, _, v)| v).collect())
+    }
 
-            let mut hist_keys = Vec::new();
-            {
-                let mut stmt = db.prepare_cached(
-                    "SELECT DISTINCT metric FROM histogram_records JOIN segments USING(segment)
-                     WHERE org = ?1 AND project = ?2 AND run = ?3 ORDER BY metric",
-                )?;
-                let mut rows = stmt.query(params![org, project, run_id])?;
-                while let Some(row) = rows.next()? {
-                    hist_keys.push(Value::String(row.get(0)?));
-                }
+    pub fn run_detail(&self, s: RunScope<'_>) -> Result<Option<Value>, IndexError> {
+        validate_scope(s)?;
+        let now = unix_now();
+        let db = self.reader()?;
+        let p = params![s.0, s.1, s.2];
+        let mut attempts = Vec::new();
+        let mut seg_errors = Vec::new();
+        let mut has_scalars = false;
+        let mut has_hist = false;
+        let mut has_ep = false;
+        let mut has_p3 = false;
+        let sql = "SELECT segment, stream, attempt, error FROM segments \
+            WHERE org = ?1 AND project = ?2 AND run = ?3 ORDER BY segment";
+        for_each_row(&db, sql, p, |r| {
+            let seg: String = r.get(0)?;
+            let stream: String = r.get(1)?;
+            let att: i64 = r.get(2)?;
+            let err: Option<String> = r.get(3)?;
+            attempts.push(att);
+            match stream.as_str() {
+                STREAM_SCALARS => has_scalars = true,
+                STREAM_HIST => has_hist = true,
+                STREAM_EPISODES => has_ep = true,
+                st if is_phase3_stream(st) => has_p3 = true,
+                _ => {}
             }
+            if let Some(e) = err {
+                seg_errors.push(json!({ "segment": seg, "error": e }));
+            }
+            Ok(())
+        })?;
+        if attempts.is_empty() {
+            return Ok(None);
+        }
 
-            let episode_rows = load_episode_rows(db, org, project, run_id)?;
-            let mut train_eps = 0i64;
-            let mut eval_eps = 0i64;
-            let mut ep_axes = BTreeSet::new();
-            let mut envs = BTreeSet::new();
-            let mut actors = HashSet::new();
-            for row in &episode_rows {
-                if row.replayed {
-                    continue;
-                }
+        let meta_sql = "SELECT m.t, m.line, m.op, m.payload, s.attempt, s.rank, s.writer, s.seq \
+            FROM metadata m JOIN segments s USING(segment) \
+            WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 \
+            ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer";
+        let meta = query_vec(&db, meta_sql, p, |r| MetaRow::from_row(r, 0))?;
+        let stats = query_vec(&db, RUN_RECORD_STATS_SQL, p, |r| {
+            RecordStatRow::from_row(r, 0)
+        })?;
+        let (keys, latest, axes_set) = if has_scalars {
+            load_run_scalar_meta(&db, s)?
+        } else {
+            Default::default()
+        };
+        let built = build_run_summary(s, &attempts, &meta, &stats, keys.len() as i64, &latest, now);
+
+        let hist_keys = if has_hist {
+            let sql = "SELECT DISTINCT metric FROM histogram_records JOIN segments USING(segment) \
+                WHERE org = ?1 AND project = ?2 AND run = ?3 ORDER BY metric";
+            query_vec(&db, sql, p, |r| Ok(Value::String(r.get(0)?)))?
+        } else {
+            Vec::new()
+        };
+
+        let mut train_eps = 0i64;
+        let mut eval_eps = 0i64;
+        let mut ep_axes = BTreeSet::new();
+        let mut envs = BTreeSet::new();
+        let mut actors = HashSet::new();
+        if has_ep {
+            for row in load_episode_rows(&db, s)?
+                .into_iter()
+                .filter(|r| !r.replayed)
+            {
                 if row.kind == "train" {
                     train_eps += 1;
                 } else if row.kind == "eval" {
                     eval_eps += 1;
                 }
-                for k in row.x.keys() {
-                    ep_axes.insert(k.clone());
+                ep_axes.extend(row.x.into_iter().map(|(k, _)| k));
+                if let Some(e) = row.env {
+                    envs.insert(e);
                 }
-                if let Some(ref e) = row.env {
-                    envs.insert(e.clone());
-                }
-                if let Some(ref a) = row.actor {
-                    actors.insert(a.clone());
+                if let Some(a) = row.actor {
+                    actors.insert(a);
                 }
             }
-            let mut episodes_counts = Map::new();
-            episodes_counts.insert("train".into(), Value::Number(Number::from(train_eps)));
-            episodes_counts.insert("eval".into(), Value::Number(Number::from(eval_eps)));
+        }
 
-            // Phase 3 detail fields
-            let mut p3_counts: HashMap<String, i64> = HashMap::new();
-            {
-                let sql = format!(
-                    "{RICH_CTE} SELECT stream, COUNT(*) FROM records WHERE NOT replayed GROUP BY stream"
-                );
-                let mut stmt = db.prepare_cached(&sql)?;
-                let mut rows = stmt.query(params![org, project, run_id])?;
-                while let Some(row) = rows.next()? {
-                    p3_counts.insert(row.get(0)?, row.get(1)?);
-                }
-            }
-            let fetch_p3_keys = |stream: &str| -> Result<Vec<Value>, IndexError> {
-                let sql = format!(
-                    "{RICH_CTE} SELECT DISTINCT json_extract(summary, '$.key') name
-                     FROM records WHERE NOT replayed AND stream = ?4 ORDER BY name"
-                );
-                let mut stmt = db.prepare_cached(&sql)?;
-                let mut rows = stmt.query(params![org, project, run_id, stream])?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next()? {
-                    if let Some(name) = row.get::<_, Option<String>>(0)? {
-                        out.push(Value::String(name));
-                    }
-                }
-                Ok(out)
+        let mut p3_counts: HashMap<String, i64> = HashMap::new();
+        let mut table_keys = Vec::new();
+        let mut media_keys = Vec::new();
+        if has_p3 {
+            for_each_row(&db, p3_counts_sql(), p, |r| {
+                p3_counts.insert(r.get(0)?, r.get(1)?);
+                Ok(())
+            })?;
+            let fetch_p3 = |st: &str| -> Result<Vec<Value>, IndexError> {
+                let rows = query_vec(&db, p3_keys_sql(), params![s.0, s.1, s.2, st], |r| {
+                    r.get::<_, Option<String>>(0)
+                })?;
+                Ok(rows.into_iter().flatten().map(Value::String).collect())
             };
-            let table_keys = fetch_p3_keys("tables")?;
-            let media_keys = fetch_p3_keys("media")?;
-
-            // Stats aggregation across per-writer latest records
-            let mut total_records = 0i64;
-            let mut total_spilled = 0i64;
-            let mut dropped_map = Map::new();
-            for &dk in DROP_KEYS {
-                dropped_map.insert(dk.into(), Value::Number(Number::from(0)));
+            if p3_counts.contains_key("tables") {
+                table_keys = fetch_p3("tables")?;
             }
-            for rec in built.writer_stats.values() {
-                total_records += rec.get("records").and_then(Value::as_i64).unwrap_or(0);
-                total_spilled += rec.get("spilled").and_then(Value::as_i64).unwrap_or(0);
-                if let Some(drops) = rec.get("dropped").and_then(Value::as_object) {
-                    for &dk in DROP_KEYS {
-                        let prev = dropped_map[dk].as_i64().unwrap_or(0);
-                        let add = drops.get(dk).and_then(Value::as_i64).unwrap_or(0);
-                        dropped_map.insert(dk.into(), Value::Number(Number::from(prev + add)));
-                    }
+            if p3_counts.contains_key("media") {
+                media_keys = fetch_p3("media")?;
+            }
+        }
+
+        let mut total_records = 0i64;
+        let mut total_spilled = 0i64;
+        let mut dropped = [0i64; 4];
+        for rec in built.writer_stats.values() {
+            total_records += rec.get("records").and_then(Value::as_i64).unwrap_or(0);
+            total_spilled += rec.get("spilled").and_then(Value::as_i64).unwrap_or(0);
+            if let Some(drops) = rec.get("dropped").and_then(Value::as_object) {
+                for (i, &dk) in DROP_KEYS.iter().enumerate() {
+                    dropped[i] += drops.get(dk).and_then(Value::as_i64).unwrap_or(0);
                 }
             }
-            let mut stats_obj = Map::new();
-            stats_obj.insert("records".into(), Value::Number(Number::from(total_records)));
-            stats_obj.insert("dropped".into(), Value::Object(dropped_map));
-            stats_obj.insert("spilled".into(), Value::Number(Number::from(total_spilled)));
+        }
+        let dropped_map: Map<String, Value> = DROP_KEYS
+            .iter()
+            .zip(dropped)
+            .map(|(&k, v)| (k.into(), Value::Number(Number::from(v))))
+            .collect();
 
-            let mut out = built.summary_map;
-            out.insert(
-                "rollouts".into(),
-                Value::Number(Number::from(p3_counts.get("rollouts").copied().unwrap_or(0))),
-            );
-            out.insert(
-                "completion_groups".into(),
-                Value::Number(Number::from(
-                    p3_counts.get("completions").copied().unwrap_or(0),
-                )),
-            );
-            out.insert("table_keys".into(), Value::Array(table_keys));
-            out.insert("media_keys".into(), Value::Array(media_keys));
-            out.insert("hist_keys".into(), Value::Array(hist_keys));
-            out.insert("episodes".into(), Value::Object(episodes_counts));
-            out.insert(
-                "episode_axes".into(),
-                Value::Array(ep_axes.into_iter().map(Value::String).collect()),
-            );
-            out.insert(
-                "envs".into(),
-                Value::Array(envs.into_iter().map(Value::String).collect()),
-            );
-            out.insert("actors".into(), Value::Number(Number::from(actors.len())));
-            out.insert("config".into(), Value::Object(built.config));
-            out.insert(
-                "keys".into(),
-                Value::Array(keys.into_iter().map(Value::String).collect()),
-            );
-            out.insert(
-                "axes".into(),
-                Value::Array(axes_set.into_iter().map(Value::String).collect()),
-            );
-            out.insert("attempt_list".into(), Value::Array(built.attempt_list));
-            out.insert("stats".into(), Value::Object(stats_obj));
-            out.insert("errors".into(), Value::Array(seg_errors));
-            Ok(Some(Value::Object(out)))
-        })
+        let mut out = built.summary_map;
+        if let Value::Object(m) = json!({
+            "rollouts": p3_counts.get("rollouts").copied().unwrap_or(0),
+            "completion_groups": p3_counts.get("completions").copied().unwrap_or(0),
+            "table_keys": table_keys, "media_keys": media_keys, "hist_keys": hist_keys,
+            "episodes": { "train": train_eps, "eval": eval_eps },
+            "episode_axes": ep_axes.into_iter().collect::<Vec<_>>(),
+            "envs": envs.into_iter().collect::<Vec<_>>(), "actors": actors.len(),
+            "config": built.config, "keys": keys, "axes": axes_set.into_iter().collect::<Vec<_>>(),
+            "attempt_list": built.attempt_list,
+            "stats": { "records": total_records, "dropped": dropped_map, "spilled": total_spilled },
+            "errors": seg_errors,
+        }) {
+            out.extend(m);
+        }
+        Ok(Some(Value::Object(out)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn series(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         keys: &[String],
         x: &str,
         points: usize,
         rank: Option<i64>,
         include_replayed: bool,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
-        if !(1..=5000).contains(&points) {
-            return Err(IndexError::Validation(
-                "points must be an integer from 1 through 5000".into(),
-            ));
-        }
-        if !(1..=32).contains(&keys.len()) {
-            return Err(IndexError::Validation(
-                "request between 1 and 32 metric keys".into(),
-            ));
-        }
-        for key in keys {
-            validate_metric_key(key)?;
+        ensure(
+            (1..=5000).contains(&points),
+            "points must be an integer from 1 through 5000",
+        )?;
+        ensure(
+            (1..=32).contains(&keys.len()),
+            "request between 1 and 32 metric keys",
+        )?;
+        for k in keys {
+            validate_metric_key(k)?;
         }
         validate_metric_key(x)?;
-        if let Some(r) = rank {
-            if !(0..=9999).contains(&r) {
-                return Err(IndexError::Validation("invalid rank".into()));
-            }
-        }
-
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let mut series_list = Vec::with_capacity(keys.len());
-            for key in keys {
-                series_list.push(query_one_series(
-                    db,
-                    org,
-                    project,
-                    run_id,
-                    key,
-                    x,
-                    points,
-                    rank,
-                    include_replayed,
-                )?);
-            }
-            let mut out = Map::new();
-            out.insert("run_id".into(), Value::String(run_id.to_owned()));
-            out.insert("x".into(), Value::String(x.to_owned()));
-            out.insert("series".into(), Value::Array(series_list));
-            Ok(Some(Value::Object(out)))
-        })
+        ensure(rank.is_none_or(|r| (0..=9999).contains(&r)), "invalid rank")?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let list = keys
+            .iter()
+            .map(|k| query_one_series(&db, s, k, x, points, rank, include_replayed))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(json!({ "run_id": s.2, "x": x, "series": list })))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn histograms(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         key: &str,
         x: &str,
         points: usize,
         bins: usize,
         rank: Option<i64>,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
         validate_metric_key(key)?;
         validate_metric_key(x)?;
-        if !(1..=1000).contains(&points) || !(1..=256).contains(&bins) {
-            return Err(IndexError::Validation("invalid histogram query".into()));
-        }
-        if let Some(r) = rank {
-            if !(0..=9999).contains(&r) {
-                return Err(IndexError::Validation("invalid rank".into()));
+        ensure(
+            (1..=1000).contains(&points) && (1..=256).contains(&bins),
+            "invalid histogram query",
+        )?;
+        ensure(rank.is_none_or(|r| (0..=9999).contains(&r)), "invalid rank")?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let sel_rank: i64 = match rank {
+            Some(r) => r,
+            None => {
+                let sql = "SELECT MIN(rank) FROM histogram_records JOIN segments USING(segment) \
+                    WHERE org = ?1 AND project = ?2 AND run = ?3 AND metric = ?4";
+                query_opt(&db, sql, params![s.0, s.1, s.2, key], |r| r.get(0))?
+                    .flatten()
+                    .unwrap_or(0)
             }
-        }
-
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let selected_rank: i64 = match rank {
-                Some(r) => r,
-                None => {
-                    let min_r: Option<i64> = db
-                        .query_row(
-                            "SELECT MIN(rank) FROM histogram_records JOIN segments USING(segment)
-                             WHERE org = ?1 AND project = ?2 AND run = ?3 AND metric = ?4",
-                            params![org, project, run_id, key],
-                            |r| r.get(0),
-                        )
-                        .optional()?
-                        .flatten();
-                    min_r.unwrap_or(0)
-                }
-            };
-
-            let mut display: BTreeMap<i64, (i64, String)> = BTreeMap::new();
-            {
-                let mut stmt = db.prepare_cached(
-                    "SELECT h.payload, h.step, s.attempt FROM histogram_records h JOIN segments s USING(segment)
-                     WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND h.metric = ?4 AND s.rank = ?5
-                     ORDER BY s.attempt, s.seq, h.line, s.writer",
-                )?;
-                let mut rows = stmt.query(params![org, project, run_id, key, selected_rank])?;
-                while let Some(row) = rows.next()? {
-                    let payload: String = row.get(0)?;
-                    let step: i64 = row.get(1)?;
-                    let attempt: i64 = row.get(2)?;
-                    display.insert(step, (attempt, payload));
-                }
-            }
-
-            let mut columns = Vec::new();
-            for (step, (attempt, payload)) in display {
-                let obj: Map<String, Value> = match serde_json::from_str(&payload) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
+        };
+        let mut display: BTreeMap<i64, (i64, String)> = BTreeMap::new();
+        let sql = "SELECT h.payload, h.step, s.attempt FROM histogram_records h JOIN segments s USING(segment) \
+            WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND h.metric = ?4 AND s.rank = ?5 \
+            ORDER BY s.attempt, s.seq, h.line, s.writer";
+        for_each_row(&db, sql, params![s.0, s.1, s.2, key, sel_rank], |r| {
+            display.insert(r.get(1)?, (r.get(2)?, r.get(0)?));
+            Ok(())
+        })?;
+        let mut columns: Vec<HistColumnInput> = display
+            .into_iter()
+            .filter_map(|(step, (attempt, payload))| {
+                let obj = serde_json::from_str::<Map<String, Value>>(&payload).ok()?;
+                let empty = Map::new();
                 let t = obj.get("t").and_then(Value::as_f64).unwrap_or(0.0);
-                let axes = obj
-                    .get("x")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                let Some(display_x) = aggregates::resolve_axis(Some(step), t, &axes, x) else {
-                    continue;
+                let ax = obj.get("x").and_then(Value::as_object).unwrap_or(&empty);
+                let display_x = aggregates::resolve_axis(Some(step), t, ax, x)?;
+                let f64_vec = |f: &str| {
+                    obj.get(f)
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                        .unwrap_or_default()
                 };
-                let edges: Vec<f64> = obj
-                    .get("edges")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_f64).collect())
-                    .unwrap_or_default();
-                let counts: Vec<f64> = obj
-                    .get("counts")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_f64).collect())
-                    .unwrap_or_default();
-                columns.push(HistColumnInput {
+                let val = |f: &str| obj.get(f).cloned().unwrap_or(Value::Null);
+                let meta = [
+                    "n",
+                    "under",
+                    "over",
+                    "nonfinite",
+                    "min",
+                    "max",
+                    "mean",
+                    "std",
+                ]
+                .map(val);
+                Some(HistColumnInput {
                     step,
                     attempt,
                     display_x,
-                    edges,
-                    counts,
-                    n: obj.get("n").cloned().unwrap_or(Value::Null),
-                    under: obj.get("under").cloned().unwrap_or(Value::Null),
-                    over: obj.get("over").cloned().unwrap_or(Value::Null),
-                    nonfinite: obj.get("nonfinite").cloned().unwrap_or(Value::Null),
-                    min: obj.get("min").cloned().unwrap_or(Value::Null),
-                    max: obj.get("max").cloned().unwrap_or(Value::Null),
-                    mean: obj.get("mean").cloned().unwrap_or(Value::Null),
-                    std: obj.get("std").cloned().unwrap_or(Value::Null),
-                });
-            }
-
-            let total = columns.len();
-            let downsampled = total > points;
-            if downsampled {
-                let indices: Vec<usize> = if points == 1 {
-                    vec![total - 1]
-                } else {
-                    let mut set = BTreeSet::new();
-                    for i in 0..points {
-                        let idx = ((i * (total - 1)) as f64 / ((points - 1) as f64))
-                            .round_ties_even() as usize;
-                        set.insert(idx);
-                    }
-                    set.into_iter().collect()
-                };
-                columns = indices.into_iter().map(|i| columns[i].clone()).collect();
-            }
-            let (edges, grid_columns) = aggregates::histogram_grid(&columns, bins);
-
-            let mut out = Map::new();
-            out.insert("run_id".into(), Value::String(run_id.to_owned()));
-            out.insert("key".into(), Value::String(key.to_owned()));
-            out.insert("rank".into(), Value::Number(Number::from(selected_rank)));
-            out.insert("x".into(), Value::String(x.to_owned()));
-            out.insert(
-                "edges".into(),
-                Value::Array(edges.into_iter().map(f64_value).collect()),
-            );
-            out.insert("columns".into(), Value::Array(grid_columns));
-            out.insert("total".into(), Value::Number(Number::from(total)));
-            out.insert("downsampled".into(), Value::Bool(downsampled));
-            Ok(Some(Value::Object(out)))
-        })
+                    edges: f64_vec("edges"),
+                    counts: f64_vec("counts"),
+                    meta,
+                })
+            })
+            .collect();
+        let total = columns.len();
+        let downsampled = total > points;
+        if downsampled {
+            let idxs: Vec<usize> = if points == 1 {
+                vec![total - 1]
+            } else {
+                let d = (points - 1) as f64;
+                let set: BTreeSet<_> = (0..points)
+                    .map(|i| (((i * (total - 1)) as f64) / d).round_ties_even() as usize)
+                    .collect();
+                set.into_iter().collect()
+            };
+            columns = idxs.into_iter().map(|i| columns[i].clone()).collect();
+        }
+        let (edges, grid_columns) = aggregates::histogram_grid(&columns, bins);
+        let edges_v: Vec<Value> = edges.into_iter().map(f64_value).collect();
+        Ok(Some(json!({
+            "run_id": s.2, "key": key, "rank": sel_rank, "x": x,
+            "edges": edges_v, "columns": grid_columns, "total": total, "downsampled": downsampled,
+        })))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn episodes(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         kind: Option<&str>,
         actor: Option<&str>,
         env: Option<&str>,
-        limit: usize,
-        offset: u64,
-        include_replayed: bool,
+        page: Page,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
         validate_episode_filters(kind, actor, env)?;
-        if !(1..=1000).contains(&limit) {
-            return Err(IndexError::Validation("invalid episode limit".into()));
-        }
-        let sql_offset = offset.min(i64::MAX as u64) as i64;
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let base = format!(
-                "{RICH_CTE}, episode_selection AS (
-                    SELECT e.*, s.attempt, s.rank, s.writer, s.seq,
-                           COALESCE(e.step >= later.frontier, 0) replayed
-                    FROM episode_records e JOIN scoped s USING(segment) LEFT JOIN later USING(attempt)
-                ) "
+        let (inc, lim, off) = page.sql_args(1000, "invalid episode limit")?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let total = query_i64(
+            &db,
+            episodes_count_sql(),
+            params![s.0, s.1, s.2, inc, kind, actor, env],
+        )?;
+        let p = params![s.0, s.1, s.2, inc, kind, actor, env, lim, off];
+        let items = query_vec(&db, episodes_page_sql(), p, |r| {
+            let mut m: Map<String, Value> =
+                serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or_default();
+            m.insert(
+                "attempt".into(),
+                Value::Number(Number::from(r.get::<_, i64>(1)?)),
             );
-            let where_clause = "WHERE (?4 OR NOT replayed) \
-                AND (?5 IS NULL OR json_extract(payload, '$.kind') = ?5) \
-                AND (?6 IS NULL OR json_extract(payload, '$.actor') = ?6) \
-                AND (?7 IS NULL OR json_extract(payload, '$.env') = ?7)";
-            let inc_int: i64 = i64::from(include_replayed);
-            let total: i64 = {
-                let sql = format!("{base} SELECT COUNT(*) FROM episode_selection {where_clause}");
-                let mut stmt = db.prepare_cached(&sql)?;
-                stmt.query_row(params![org, project, run_id, inc_int, kind, actor, env], |r| {
-                    r.get(0)
-                })?
-            };
-            let mut items = Vec::new();
-            {
-                let sql = format!(
-                    "{base} SELECT payload, attempt, rank, replayed FROM episode_selection \
-                     {where_clause} ORDER BY {RICH_ORDER} LIMIT ?8 OFFSET ?9"
-                );
-                let mut stmt = db.prepare_cached(&sql)?;
-                let mut rows = stmt.query(params![
-                    org,
-                    project,
-                    run_id,
-                    inc_int,
-                    kind,
-                    actor,
-                    env,
-                    limit as i64,
-                    sql_offset
-                ])?;
-                while let Some(row) = rows.next()? {
-                    let payload: String = row.get(0)?;
-                    let attempt: i64 = row.get(1)?;
-                    let rank: i64 = row.get(2)?;
-                    let replayed: i64 = row.get(3)?;
-                    let mut map: Map<String, Value> = serde_json::from_str(&payload)
-                        .map_err(|e| IndexError::Db(e.to_string()))?;
-                    map.insert("attempt".into(), Value::Number(Number::from(attempt)));
-                    map.insert("rank".into(), Value::Number(Number::from(rank)));
-                    map.insert("replayed".into(), Value::Bool(replayed != 0));
-                    items.push(Value::Object(map));
-                }
-            }
-            let mut out = Map::new();
-            out.insert("episodes".into(), Value::Array(items));
-            out.insert("total".into(), Value::Number(Number::from(total)));
-            Ok(Some(Value::Object(out)))
-        })
+            m.insert(
+                "rank".into(),
+                Value::Number(Number::from(r.get::<_, i64>(2)?)),
+            );
+            m.insert("replayed".into(), Value::Bool(r.get::<_, i64>(3)? != 0));
+            Ok(Value::Object(m))
+        })?;
+        Ok(Some(json!({ "episodes": items, "total": total })))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn episode_curve(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         metric: &str,
         kind: &str,
         x: &str,
@@ -1485,620 +1224,449 @@ impl TrackingIndex {
         env: Option<&str>,
         actor: Option<&str>,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
         validate_episode_filters(Some(kind), actor, env)?;
-        if !matches!(metric, "return" | "length") {
-            return Err(IndexError::Validation(
-                "invalid episode curve metric".into(),
-            ));
-        }
+        ensure(
+            matches!(metric, "return" | "length"),
+            "invalid episode curve metric",
+        )?;
         validate_metric_key(x)?;
-        if !(1..=2000).contains(&points) {
-            return Err(IndexError::Validation("invalid points".into()));
-        }
-
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let all_rows = load_episode_rows(db, org, project, run_id)?;
-            let filtered: Vec<&EpisodeRow> = all_rows
-                .iter()
-                .filter(|r| {
-                    r.kind == kind
-                        && actor.is_none_or(|a| r.actor.as_deref() == Some(a))
-                        && env.is_none_or(|e| r.env.as_deref() == Some(e))
-                })
-                .collect();
-            let excluded = filtered.iter().filter(|r| r.replayed).count();
-            let visible: Vec<&EpisodeRow> = filtered
-                .into_iter()
-                .filter(|r| !r.replayed && aggregates::resolve_axis(r.step, r.t, &r.x, x).is_some())
-                .collect();
-            let nonfinite = if metric == "return" {
-                visible.iter().filter(|r| r.ret_is_str).count()
-            } else {
-                0
-            };
-            let buckets = aggregates::curve_buckets(&visible, metric, x, points);
-            let mut out = Map::new();
-            out.insert("run_id".into(), Value::String(run_id.to_owned()));
-            out.insert("metric".into(), Value::String(metric.to_owned()));
-            out.insert("kind".into(), Value::String(kind.to_owned()));
-            out.insert("x".into(), Value::String(x.to_owned()));
-            out.insert("buckets".into(), Value::Array(buckets));
-            out.insert("total".into(), Value::Number(Number::from(visible.len())));
-            out.insert("nonfinite".into(), Value::Number(Number::from(nonfinite)));
-            out.insert(
-                "replayed_excluded".into(),
-                Value::Number(Number::from(excluded)),
-            );
-            Ok(Some(Value::Object(out)))
-        })
+        ensure((1..=2000).contains(&points), "invalid points")?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let all = load_episode_rows(&db, s)?;
+        let filtered: Vec<&EpisodeRow> = all
+            .iter()
+            .filter(|r| {
+                r.kind == kind
+                    && actor.is_none_or(|a| r.actor.as_deref() == Some(a))
+                    && env.is_none_or(|e| r.env.as_deref() == Some(e))
+            })
+            .collect();
+        let excluded = filtered.iter().filter(|r| r.replayed).count();
+        let vis: Vec<&EpisodeRow> = filtered
+            .into_iter()
+            .filter(|r| !r.replayed && aggregates::resolve_axis(r.step, r.t, &r.x, x).is_some())
+            .collect();
+        let nonfinite = if metric == "return" {
+            vis.iter().filter(|r| r.ret_is_str).count()
+        } else {
+            0
+        };
+        Ok(Some(json!({
+            "run_id": s.2, "metric": metric, "kind": kind, "x": x,
+            "buckets": aggregates::curve_buckets(&vis, metric, x, points),
+            "total": vis.len(), "nonfinite": nonfinite, "replayed_excluded": excluded,
+        })))
     }
 
     pub fn episode_breakdown(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         kind: &str,
         last: usize,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
         validate_episode_filters(Some(kind), None, None)?;
-        if !(1..=5000).contains(&last) {
-            return Err(IndexError::Validation("invalid last window".into()));
-        }
-
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let all_rows = load_episode_rows(db, org, project, run_id)?;
-            let excluded = all_rows.iter().filter(|r| r.replayed).count();
-            let visible: Vec<&EpisodeRow> = all_rows.iter().filter(|r| !r.replayed).collect();
-            let mut out = aggregates::breakdown(&visible, kind, last);
-            out.insert(
-                "replayed_excluded".into(),
-                Value::Number(Number::from(excluded)),
-            );
-            Ok(Some(Value::Object(out)))
-        })
+        ensure((1..=5000).contains(&last), "invalid last window")?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let all = load_episode_rows(&db, s)?;
+        let excluded = all.iter().filter(|r| r.replayed).count();
+        let vis: Vec<&EpisodeRow> = all.iter().filter(|r| !r.replayed).collect();
+        let mut out = aggregates::breakdown(&vis, kind, last);
+        out.insert(
+            "replayed_excluded".into(),
+            Value::Number(Number::from(excluded)),
+        );
+        Ok(Some(Value::Object(out)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn rollouts_db(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         kind: Option<&str>,
         actor: Option<&str>,
-        limit: usize,
-        offset: u64,
-        include_replayed: bool,
+        page: Page,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
         validate_episode_filters(kind, actor, None)?;
-        if !(1..=500).contains(&limit) {
-            return Err(IndexError::Validation("invalid rollouts limit".into()));
-        }
-        let sql_offset = offset.min(i64::MAX as u64) as i64;
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
+        let (inc, lim, off) = page.sql_args(500, "invalid rollouts limit")?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let total = query_i64(
+            &db,
+            rollouts_count_sql(),
+            params![s.0, s.1, s.2, inc, kind, actor],
+        )?;
+        let p = params![s.0, s.1, s.2, inc, kind, actor, lim, off];
+        let items = query_vec(&db, rollouts_page_sql(), p, |row| {
+            let mut m = decode_rich_row(row)?;
+            strip_keys(&mut m, &["writer", "_stream", "_refs"]);
+            if let Some(v) = m.get_mut("video") {
+                set_unavail(v);
             }
-            let inc_int = i64::from(include_replayed);
-            let where_clause = "stream = 'rollouts' AND (?4 OR NOT replayed) \
-                AND (?5 IS NULL OR json_extract(summary, '$.kind') = ?5) \
-                AND (?6 IS NULL OR json_extract(summary, '$.actor') = ?6)";
-            let total: i64 = {
-                let sql = format!("{RICH_CTE} SELECT COUNT(*) FROM records WHERE {where_clause}");
-                let mut stmt = db.prepare_cached(&sql)?;
-                stmt.query_row(params![org, project, run_id, inc_int, kind, actor], |r| {
-                    r.get(0)
-                })?
-            };
-            let mut items = Vec::new();
-            {
-                let sql = format!(
-                    "{RICH_CTE} SELECT summary, attempt, rank, writer, seq, line, replayed \
-                     FROM records WHERE {where_clause} ORDER BY {RICH_ORDER} LIMIT ?7 OFFSET ?8"
-                );
-                let mut stmt = db.prepare_cached(&sql)?;
-                let mut rows = stmt.query(params![
-                    org,
-                    project,
-                    run_id,
-                    inc_int,
-                    kind,
-                    actor,
-                    limit as i64,
-                    sql_offset
-                ])?;
-                while let Some(row) = rows.next()? {
-                    let mut map = decode_rich_row(row)?;
-                    map.remove("writer");
-                    map.remove("_stream");
-                    map.remove("_refs");
-                    // Mark video ref for availability annotation outside DB lock.
-                    if let Some(Value::Object(ref mut vid)) = map.get_mut("video") {
-                        vid.insert("available".into(), Value::Bool(false));
-                    }
-                    items.push(Value::Object(map));
-                }
-            }
-            let mut out = Map::new();
-            out.insert("rollouts".into(), Value::Array(items));
-            out.insert("total".into(), Value::Number(Number::from(total)));
-            Ok(Some(Value::Object(out)))
-        })
+            Ok(Value::Object(m))
+        })?;
+        Ok(Some(json!({ "rollouts": items, "total": total })))
     }
 
     pub fn rollout_detail_db(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         rollout_id: &str,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
         let parsed = parse_rich_id(rollout_id)?;
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let Some(mut map) = fetch_rich_detail(db, org, project, run_id, "rollouts", &parsed)?
-            else {
-                return Ok(None);
-            };
-            strip_internal_public_keys(&mut map);
-            if let Some(Value::Object(ref mut vid)) = map.get_mut("video") {
-                vid.insert("available".into(), Value::Bool(false));
-            }
-            Ok(Some(Value::Object(map)))
-        })
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let Some(mut m) = fetch_rich_detail(&db, s, "rollouts", &parsed)? else {
+            return Ok(None);
+        };
+        strip_keys(&mut m, &["writer", "_stream", "seq", "line"]);
+        if let Some(v) = m.get_mut("video") {
+            set_unavail(v);
+        }
+        Ok(Some(Value::Object(m)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn completions(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         step: Option<i64>,
-        limit: usize,
-        offset: u64,
         sort: &str,
-        include_replayed: bool,
+        page: Page,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
-        if let Some(s) = step {
-            if s < 0 {
-                return Err(IndexError::Validation("invalid step".into()));
-            }
-        }
-        if !matches!(sort, "recent" | "zero_variance" | "reward") {
-            return Err(IndexError::Validation("invalid completion sort".into()));
-        }
-        if !(1..=500).contains(&limit) {
-            return Err(IndexError::Validation("invalid completions limit".into()));
-        }
-        let sql_offset = offset.min(i64::MAX as u64) as i64;
-
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let inc_int = i64::from(include_replayed);
-            let where_clause =
-                "stream = 'completions' AND (?4 OR NOT replayed) AND (?5 IS NULL OR step = ?5)";
-            let order_clause = match sort {
-                "zero_variance" => {
-                    format!("json_extract(summary, '$.zero_variance') DESC, {RICH_ORDER}")
-                }
-                "reward" => format!(
-                    "json_extract(summary, '$.mean_reward') IS NULL, \
-                     json_extract(summary, '$.mean_reward') DESC, {RICH_ORDER}"
-                ),
-                _ => RICH_ORDER.to_owned(),
-            };
-            let total: i64 = {
-                let sql = format!("{RICH_CTE} SELECT COUNT(*) FROM records WHERE {where_clause}");
-                let mut stmt = db.prepare_cached(&sql)?;
-                stmt.query_row(params![org, project, run_id, inc_int, step], |r| r.get(0))?
-            };
-
-            let mut groups = Vec::new();
-            {
-                let sql = format!(
-                    "{RICH_CTE} SELECT summary, attempt, rank, writer, seq, line, replayed \
-                     FROM records WHERE {where_clause} ORDER BY {order_clause} LIMIT ?6 OFFSET ?7"
-                );
-                let mut stmt = db.prepare(&sql)?;
-                let mut rows = stmt.query(params![
-                    org,
-                    project,
-                    run_id,
-                    inc_int,
-                    step,
-                    limit as i64,
-                    sql_offset
-                ])?;
-                while let Some(row) = rows.next()? {
-                    let attempt: i64 = row.get(1)?;
-                    let rank: i64 = row.get(2)?;
-                    let writer: String = row.get(3)?;
-                    let seq: i64 = row.get(4)?;
-                    let line: i64 = row.get(5)?;
-                    let mut map = decode_rich_row(row)?;
-                    let needs_preview = map
-                        .get("prompt_preview")
+        ensure(step.is_none_or(|v| v >= 0), "invalid step")?;
+        ensure(
+            matches!(sort, "recent" | "zero_variance" | "reward"),
+            "invalid completion sort",
+        )?;
+        let (inc, lim, off) = page.sql_args(500, "invalid completions limit")?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let total = query_i64(
+            &db,
+            completions_count_sql(),
+            params![s.0, s.1, s.2, inc, step],
+        )?;
+        let p = params![s.0, s.1, s.2, inc, step, lim, off];
+        let raw = query_vec(&db, completions_page_sql(sort), p, decode_rich_row)?;
+        let mut groups = Vec::with_capacity(raw.len());
+        for mut m in raw {
+            let needs = m
+                .get("prompt_preview")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty);
+            let coords = needs.then(|| {
+                (
+                    m.get("attempt").and_then(Value::as_i64).unwrap_or(0),
+                    m.get("rank").and_then(Value::as_i64).unwrap_or(0),
+                    m.get("writer")
                         .and_then(Value::as_str)
-                        .is_none_or(str::is_empty);
-                    map.remove("writer");
-                    map.remove("seq");
-                    map.remove("line");
-                    map.remove("_stream");
-                    map.remove("_refs");
-                    map.remove("_stats");
-                    if needs_preview {
-                        let sql_full = format!(
-                            "{RICH_CTE} SELECT json_extract(payload, '$.prompt') FROM records \
-                             WHERE stream = 'completions' AND attempt = ?4 AND rank = ?5 \
-                             AND writer = ?6 AND seq = ?7 AND line = ?8 LIMIT 1"
-                        );
-                        let full_prompt: Option<String> = db
-                            .query_row(
-                                &sql_full,
-                                params![org, project, run_id, attempt, rank, writer, seq, line],
-                                |r| r.get(0),
-                            )
-                            .optional()?
-                            .flatten();
-                        let fallback = map.get("prompt").and_then(Value::as_str).unwrap_or("");
-                        let source = full_prompt.as_deref().unwrap_or(fallback);
-                        map.insert(
-                            "prompt_preview".into(),
-                            Value::String(aggregates::extract_prompt_preview(source, 240)),
-                        );
-                    }
-                    groups.push(Value::Object(map));
-                }
+                        .unwrap_or("")
+                        .to_owned(),
+                    m.get("seq").and_then(Value::as_i64).unwrap_or(0),
+                    m.get("line").and_then(Value::as_i64).unwrap_or(0),
+                )
+            });
+            strip_keys(
+                &mut m,
+                &["writer", "seq", "line", "_stream", "_refs", "_stats"],
+            );
+            if let Some((att, rk, wr, seq, ln)) = coords {
+                let qp = params![s.0, s.1, s.2, att, rk, wr, seq, ln];
+                let full: Option<String> =
+                    query_opt(&db, completion_prompt_sql(), qp, |r| r.get(0))?.flatten();
+                let fb = m.get("prompt").and_then(Value::as_str).unwrap_or("");
+                let prev = aggregates::extract_prompt_preview(full.as_deref().unwrap_or(fb), 240);
+                m.insert("prompt_preview".into(), Value::String(prev));
             }
-
-            let mut steps = Vec::new();
-            {
-                let sql = format!(
-                    "{RICH_CTE} SELECT DISTINCT step FROM records \
-                     WHERE stream = 'completions' AND (?4 OR NOT replayed) AND step IS NOT NULL \
-                     ORDER BY step LIMIT 2000"
-                );
-                let mut stmt = db.prepare_cached(&sql)?;
-                let mut rows = stmt.query(params![org, project, run_id, inc_int])?;
-                while let Some(row) = rows.next()? {
-                    steps.push(Value::Number(Number::from(row.get::<_, i64>(0)?)));
-                }
-            }
-
-            let mut out = Map::new();
-            out.insert("groups".into(), Value::Array(groups));
-            out.insert("total".into(), Value::Number(Number::from(total)));
-            out.insert("steps".into(), Value::Array(steps));
-            Ok(Some(Value::Object(out)))
-        })
+            groups.push(Value::Object(m));
+        }
+        let steps = query_vec(
+            &db,
+            completions_steps_sql(),
+            params![s.0, s.1, s.2, inc],
+            |r| r.get::<_, i64>(0),
+        )?;
+        Ok(Some(
+            json!({ "groups": groups, "total": total, "steps": steps }),
+        ))
     }
 
     pub fn completion_detail(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
-        completion_id: &str,
+        s: RunScope<'_>,
+        cid: &str,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
-        let parsed = parse_rich_id(completion_id)?;
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let Some(mut row) =
-                fetch_rich_detail(db, org, project, run_id, "completions", &parsed)?
-            else {
-                return Ok(None);
-            };
-            let id = row
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let attempt = row.get("attempt").and_then(Value::as_i64).unwrap_or(0);
-            let rank = row.get("rank").and_then(Value::as_i64).unwrap_or(0);
-            let replayed = row
-                .get("replayed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let mut merged = completion_summary(&row, &id, attempt, rank, replayed);
-            strip_internal_public_keys(&mut row);
-            // Public full record overrides truncated prompt from completion_summary.
-            for (k, v) in row {
-                merged.insert(k, v);
-            }
-            Ok(Some(Value::Object(merged)))
-        })
+        let parsed = parse_rich_id(cid)?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let Some(mut row) = fetch_rich_detail(&db, s, "completions", &parsed)? else {
+            return Ok(None);
+        };
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let att = row.get("attempt").and_then(Value::as_i64).unwrap_or(0);
+        let rk = row.get("rank").and_then(Value::as_i64).unwrap_or(0);
+        let rep = row
+            .get("replayed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut merged = completion_summary(&row, &id, att, rk, rep);
+        strip_keys(&mut row, &["writer", "_stream", "seq", "line"]);
+        merged.extend(row);
+        Ok(Some(Value::Object(merged)))
     }
 
     pub fn completion_stats(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         points: usize,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
-        if !(1..=2000).contains(&points) {
-            return Err(IndexError::Validation("invalid points".into()));
-        }
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
+        ensure((1..=2000).contains(&points), "invalid points")?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let mut by_step: BTreeMap<i64, Vec<Map<String, Value>>> = BTreeMap::new();
+        for_each_row(&db, completion_stats_sql(), params![s.0, s.1, s.2], |r| {
+            let m = decode_rich_row(r)?;
+            if let Some(st) = m.get("step").and_then(Value::as_i64) {
+                by_step.entry(st).or_default().push(m);
             }
-            let mut by_step: BTreeMap<i64, Vec<Map<String, Value>>> = BTreeMap::new();
-            let sql = format!(
-                "{RICH_CTE} SELECT summary, attempt, rank, writer, seq, line, replayed \
-                 FROM records WHERE stream = 'completions' AND NOT replayed AND step IS NOT NULL"
-            );
-            let mut stmt = db.prepare_cached(&sql)?;
-            let mut rows = stmt.query(params![org, project, run_id])?;
-            while let Some(row) = rows.next()? {
-                let map = decode_rich_row(row)?;
-                if let Some(s) = map.get("step").and_then(Value::as_i64) {
-                    by_step.entry(s).or_default().push(map);
-                }
-            }
-            let buckets = completion_stats_buckets(&by_step, points);
-            let mut out = Map::new();
-            out.insert("steps".into(), Value::Array(buckets));
-            Ok(Some(Value::Object(out)))
-        })
+            Ok(())
+        })?;
+        Ok(Some(
+            json!({ "steps": completion_stats_buckets(&by_step, points) }),
+        ))
     }
 
     pub fn tables_db(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         key: Option<&str>,
         step: Option<i64>,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
         if let Some(k) = key {
             validate_metric_key(k)?;
         }
-        if let Some(s) = step {
-            if s < 0 {
-                return Err(IndexError::Validation("invalid step".into()));
-            }
-        }
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let Some(table_key) = key else {
-                let sql = format!(
-                    "{RICH_CTE} SELECT json_extract(summary, '$.key') name, COUNT(*), MAX(step) \
-                     FROM records WHERE stream = 'tables' AND NOT replayed \
-                     GROUP BY name ORDER BY name"
-                );
-                let mut stmt = db.prepare_cached(&sql)?;
-                let mut rows = stmt.query(params![org, project, run_id])?;
-                let mut keys = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let name: String = row.get(0)?;
-                    let count: i64 = row.get(1)?;
-                    let last_step: Option<i64> = row.get(2)?;
-                    let mut entry = Map::new();
-                    entry.insert("key".into(), Value::String(name));
-                    entry.insert("count".into(), Value::Number(Number::from(count)));
-                    entry.insert(
-                        "last_step".into(),
-                        last_step
-                            .map(|s| Value::Number(Number::from(s)))
-                            .unwrap_or(Value::Null),
-                    );
-                    keys.push(Value::Object(entry));
-                }
-                let mut out = Map::new();
-                out.insert("keys".into(), Value::Array(keys));
-                return Ok(Some(Value::Object(out)));
-            };
-
-            let sql = format!(
-                "{RICH_CTE} SELECT payload, attempt, rank, writer, seq, line, replayed \
-                 FROM records WHERE stream = 'tables' AND NOT replayed \
-                 AND json_extract(summary, '$.key') = ?4 AND (?5 IS NULL OR step = ?5) \
-                 ORDER BY step IS NOT NULL DESC, step DESC, attempt DESC, seq DESC, line DESC, writer DESC, rank DESC \
-                 LIMIT 1"
-            );
-            let mut stmt = db.prepare_cached(&sql)?;
-            let selected = stmt
-                .query_row(params![org, project, run_id, table_key, step], decode_rich_row)
-                .optional()?;
-            let Some(row_map) = selected else {
-                return Ok(None);
-            };
-            let mut steps = Vec::new();
-            {
-                let steps_sql = format!(
-                    "{RICH_CTE} SELECT DISTINCT step FROM records \
-                     WHERE stream = 'tables' AND NOT replayed \
-                     AND json_extract(summary, '$.key') = ?4 AND step IS NOT NULL ORDER BY step"
-                );
-                let mut sstmt = db.prepare_cached(&steps_sql)?;
-                let mut srows = sstmt.query(params![org, project, run_id, table_key])?;
-                while let Some(r) = srows.next()? {
-                    steps.push(Value::Number(Number::from(r.get::<_, i64>(0)?)));
-                }
-            }
-            let mut annotated_rows = Vec::new();
-            if let Some(Value::Array(raw_rows)) = row_map.get("rows") {
-                for r in raw_rows {
-                    if let Some(cells) = r.as_array() {
-                        let mut out_cells = Vec::with_capacity(cells.len());
-                        for cell in cells {
-                            if let Some(obj) = cell.as_object() {
-                                let mut c = obj.clone();
-                                c.insert("available".into(), Value::Bool(false));
-                                out_cells.push(Value::Object(c));
-                            } else {
-                                out_cells.push(cell.clone());
-                            }
-                        }
-                        annotated_rows.push(Value::Array(out_cells));
-                    }
-                }
-            }
-            let mut out = Map::new();
-            for field in ["key", "step", "t", "columns"] {
-                out.insert(
-                    field.into(),
-                    row_map.get(field).cloned().unwrap_or(Value::Null),
-                );
-            }
-            out.insert("rows".into(), Value::Array(annotated_rows));
-            out.insert("steps".into(), Value::Array(steps));
-            Ok(Some(Value::Object(out)))
-        })
+        ensure(step.is_none_or(|v| v >= 0), "invalid step")?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let Some(tkey) = key else {
+            let keys = query_vec(&db, tables_keys_sql(), params![s.0, s.1, s.2], |r| {
+                let k: String = r.get(0)?;
+                let cnt: i64 = r.get(1)?;
+                let last: Option<i64> = r.get(2)?;
+                Ok(json!({ "key": k, "count": cnt, "last_step": last }))
+            })?;
+            return Ok(Some(json!({ "keys": keys })));
+        };
+        let Some(m) = query_opt(
+            &db,
+            tables_select_sql(),
+            params![s.0, s.1, s.2, tkey, step],
+            decode_rich_row,
+        )?
+        else {
+            return Ok(None);
+        };
+        let steps = query_vec(&db, tables_steps_sql(), params![s.0, s.1, s.2, tkey], |r| {
+            r.get::<_, i64>(0)
+        })?;
+        let rows: Vec<Value> = m
+            .get("rows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .map(|cells| {
+                Value::Array(
+                    cells
+                        .iter()
+                        .map(|c| {
+                            let mut out = c.clone();
+                            set_unavail(&mut out);
+                            out
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let f = |k: &str| m.get(k).cloned().unwrap_or(Value::Null);
+        Ok(Some(
+            json!({ "key": f("key"), "step": f("step"), "t": f("t"), "columns": f("columns"), "rows": rows, "steps": steps }),
+        ))
     }
 
     pub fn media_db(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         key: Option<&str>,
-        limit: usize,
-        offset: u64,
+        page: Page,
     ) -> Result<Option<Value>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
         if let Some(k) = key {
             validate_metric_key(k)?;
         }
-        if !(1..=1000).contains(&limit) {
-            return Err(IndexError::Validation("invalid media limit".into()));
-        }
-        let sql_offset = offset.min(i64::MAX as u64) as i64;
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let where_clause = "stream = 'media' AND NOT replayed \
-                AND (?4 IS NULL OR json_extract(summary, '$.key') = ?4)";
-            let total: i64 = {
-                let sql = format!("{RICH_CTE} SELECT COUNT(*) FROM records WHERE {where_clause}");
-                let mut stmt = db.prepare_cached(&sql)?;
-                stmt.query_row(params![org, project, run_id, key], |r| r.get(0))?
-            };
-            let mut items = Vec::new();
-            {
-                let sql = format!(
-                    "{RICH_CTE} SELECT payload, attempt, rank, writer, seq, line, replayed \
-                     FROM records WHERE {where_clause} ORDER BY {RICH_ORDER} LIMIT ?5 OFFSET ?6"
-                );
-                let mut stmt = db.prepare_cached(&sql)?;
-                let mut rows =
-                    stmt.query(params![org, project, run_id, key, limit as i64, sql_offset])?;
-                while let Some(row) = rows.next()? {
-                    let row_map = decode_rich_row(row)?;
-                    let mut entry = Map::new();
-                    for field in ["key", "step", "t", "caption"] {
-                        entry.insert(
-                            field.into(),
-                            row_map.get(field).cloned().unwrap_or(Value::Null),
-                        );
-                    }
-                    let mut blob_val = row_map.get("blob").cloned().unwrap_or(Value::Null);
-                    if let Value::Object(ref mut bmap) = blob_val {
-                        bmap.insert("available".into(), Value::Bool(false));
-                    }
-                    entry.insert("blob".into(), blob_val);
-                    items.push(Value::Object(entry));
-                }
-            }
-            let mut out = Map::new();
-            out.insert("media".into(), Value::Array(items));
-            out.insert("total".into(), Value::Number(Number::from(total)));
-            Ok(Some(Value::Object(out)))
-        })
+        let (_, lim, off) = page.sql_args(1000, "invalid media limit")?;
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let total = query_i64(&db, media_count_sql(), params![s.0, s.1, s.2, key])?;
+        let items = query_vec(
+            &db,
+            media_page_sql(),
+            params![s.0, s.1, s.2, key, lim, off],
+            |row| {
+                let m = decode_rich_row(row)?;
+                let mut blob = m.get("blob").cloned().unwrap_or(Value::Null);
+                set_unavail(&mut blob);
+                let f = |k: &str| m.get(k).cloned().unwrap_or(Value::Null);
+                Ok(
+                    json!({ "key": f("key"), "step": f("step"), "t": f("t"), "caption": f("caption"), "blob": blob }),
+                )
+            },
+        )?;
+        Ok(Some(json!({ "media": items, "total": total })))
     }
 
     pub fn blob_reference(
         &self,
-        org: &str,
-        project: &str,
-        run_id: &str,
+        s: RunScope<'_>,
         digest: &str,
     ) -> Result<Option<BlobReference>, IndexError> {
-        validate_run_id(org)?;
-        validate_run_id(project)?;
-        validate_run_id(run_id)?;
         validate_sha256(digest)?;
-        self.with_reader(|db| {
-            if !run_exists(db, org, project, run_id)? {
-                return Ok(None);
-            }
-            let mut stmt = db.prepare_cached(
-                "SELECT json_extract(ref.value, '$.content_type'), json_extract(ref.value, '$.bytes')
-                 FROM content_summaries q JOIN content_records c USING(segment, line)
-                 JOIN segments s USING(segment), json_each(q.payload, '$._refs') ref
-                 WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND s.error IS NULL
-                   AND json_extract(ref.value, '$.sha256') = ?4
-                 ORDER BY s.attempt, s.seq, c.line, s.writer, s.rank, s.stream LIMIT 1",
-            )?;
-            let row = stmt
-                .query_row(params![org, project, run_id, digest], |r| {
-                    Ok(BlobReference {
-                        content_type: r.get(0)?,
-                        bytes: r.get(1)?,
-                    })
-                })
-                .optional()?;
-            Ok(row)
+        let Some(db) = self.open_run(s)? else {
+            return Ok(None);
+        };
+        let sql =
+            "SELECT json_extract(ref.value, '$.content_type'), json_extract(ref.value, '$.bytes') \
+            FROM content_summaries q JOIN content_records c USING(segment, line) \
+            JOIN segments s USING(segment), json_each(q.payload, '$._refs') ref \
+            WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND s.error IS NULL \
+              AND json_extract(ref.value, '$.sha256') = ?4 \
+            ORDER BY s.attempt, s.seq, c.line, s.writer, s.rank, s.stream LIMIT 1";
+        query_opt(&db, sql, params![s.0, s.1, s.2, digest], |r| {
+            Ok(BlobReference {
+                content_type: r.get(0)?,
+                bytes: r.get(1)?,
+            })
         })
     }
 }
 
-/// Annotate blob reference availability via a single lazy store listing (after DB connection release).
-pub async fn annotate_availability(
-    value: &mut Value,
-    store: &TrackingStore,
-    org: &str,
-    project: &str,
-    run_id: &str,
+async fn produce_segments(
+    store: TrackingStore,
+    pending: Vec<(String, SegmentIdentity)>,
+    tx: tokio::sync::mpsc::Sender<PreparedSegment>,
 ) {
+    let mut in_flight: VecDeque<tokio::task::JoinHandle<Option<PreparedSegment>>> =
+        VecDeque::with_capacity(SCAN_CONCURRENCY);
+    for (key, identity) in pending {
+        let handle = match store.clone() {
+            TrackingStore::Local(local) => tokio::task::spawn_blocking(move || {
+                Some(parse_segment_bytes(
+                    key.clone(),
+                    identity,
+                    &local.get(&key).ok()?,
+                ))
+            }),
+            TrackingStore::Gcs(gcs) => tokio::spawn(async move {
+                let data = gcs.get(&key).await.ok()?;
+                tokio::task::spawn_blocking(move || parse_segment_bytes(key, identity, &data))
+                    .await
+                    .ok()
+            }),
+        };
+        in_flight.push_back(handle);
+        while in_flight.len() >= SCAN_CONCURRENCY {
+            if let Some(Ok(Some(seg))) = in_flight.pop_front().unwrap().await.ok().map(Ok::<_, ()>)
+            {
+                if tx.send(seg).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    while let Some(h) = in_flight.pop_front() {
+        if let Ok(Some(seg)) = h.await {
+            if tx.send(seg).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn load_run_scalar_meta(
+    db: &Connection,
+    s: RunScope<'_>,
+) -> Result<(Vec<String>, Vec<(String, f64)>, BTreeSet<String>), IndexError> {
+    let p = params![s.0, s.1, s.2];
+    let sql = "SELECT metric FROM run_metrics WHERE org = ?1 AND project = ?2 AND run = ?3 ORDER BY metric";
+    let keys = query_vec(db, sql, p, |r| r.get::<_, String>(0))?;
+    let mut latest = Vec::new();
+    let mut prev: Option<String> = None;
+    let sql =
+        "SELECT metric, value FROM latest_scalars WHERE org = ?1 AND project = ?2 AND run = ?3";
+    for_each_row(db, sql, p, |r| {
+        let metric: String = r.get(0)?;
+        let val: Option<f64> = r.get(1)?;
+        if prev.as_deref() == Some(metric.as_str()) {
+            return Ok(());
+        }
+        prev = Some(metric.clone());
+        if let Some(f) = val {
+            latest.push((metric, f));
+        }
+        Ok(())
+    })?;
+    sort_and_cap_latest(&mut latest);
+
+    let mut axes_set = BTreeSet::new();
+    let mut missing = false;
+    let sql = "SELECT st.axes_keys FROM segments s LEFT JOIN segment_record_stats st USING(segment) \
+        WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND s.stream = 'scalars' AND s.error IS NULL";
+    for_each_row(db, sql, p, |r| {
+        match r.get::<_, Option<String>>(0)? {
+            Some(raw) => {
+                if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
+                    axes_set.extend(items.into_iter().filter_map(|v| match v {
+                        Value::String(k) => Some(k),
+                        _ => None,
+                    }));
+                }
+            }
+            None => missing = true,
+        }
+        Ok(())
+    })?;
+    if missing {
+        let sql = "SELECT DISTINCT sr.axes FROM scalar_records sr JOIN segments s USING(segment) \
+            LEFT JOIN segment_record_stats st USING(segment) \
+            WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND (st.segment IS NULL OR st.axes_keys IS NULL)";
+        for_each_row(db, sql, p, |r| {
+            if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&r.get::<_, String>(0)?) {
+                axes_set.extend(m.into_iter().map(|(k, _)| k));
+            }
+            Ok(())
+        })?;
+    }
+    Ok((keys, latest, axes_set))
+}
+
+pub async fn annotate_availability(value: &mut Value, store: &TrackingStore, s: RunScope<'_>) {
     if !contains_blob_ref(value) {
         return;
     }
-    let prefix = format!("{org}/{project}/{run_id}/blobs/");
+    let prefix = format!("{}/{}/{}/blobs/", s.0, s.1, s.2);
     let keys: HashSet<String> = store
         .list(&prefix)
         .await
@@ -2109,11 +1677,9 @@ pub async fn annotate_availability(
 
 fn contains_blob_ref(value: &Value) -> bool {
     match value {
-        Value::Object(map) => {
-            if map.contains_key("available") && map.contains_key("sha256") {
-                return true;
-            }
-            map.values().any(contains_blob_ref)
+        Value::Object(m) => {
+            (m.contains_key("available") && m.contains_key("sha256"))
+                || m.values().any(contains_blob_ref)
         }
         Value::Array(items) => items.iter().any(contains_blob_ref),
         _ => false,
@@ -2122,94 +1688,55 @@ fn contains_blob_ref(value: &Value) -> bool {
 
 fn mark_availability(value: &mut Value, prefix: &str, keys: &HashSet<String>) {
     match value {
-        Value::Object(map) => {
-            if map.contains_key("available") && map.contains_key("sha256") {
-                let is_avail = map
+        Value::Object(m) => {
+            if m.contains_key("available") && m.contains_key("sha256") {
+                let ok = m
                     .get("sha256")
                     .and_then(Value::as_str)
-                    .is_some_and(|sha| keys.contains(&format!("{prefix}{sha}")));
-                map.insert("available".into(), Value::Bool(is_avail));
+                    .is_some_and(|s| keys.contains(&format!("{prefix}{s}")));
+                m.insert("available".into(), Value::Bool(ok));
                 return;
             }
-            for v in map.values_mut() {
-                mark_availability(v, prefix, keys);
-            }
+            m.values_mut()
+                .for_each(|v| mark_availability(v, prefix, keys));
         }
-        Value::Array(items) => {
-            for item in items {
-                mark_availability(item, prefix, keys);
-            }
-        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|i| mark_availability(i, prefix, keys)),
         _ => {}
     }
 }
 
-/// Verify and load an authorized blob from the object store (after DB connection release).
 pub async fn fetch_verified_blob(
     reference: Option<BlobReference>,
-    org: &str,
-    project: &str,
-    run_id: &str,
+    s: RunScope<'_>,
     digest: &str,
     store: &TrackingStore,
 ) -> Result<Option<(Vec<u8>, String)>, IndexError> {
     validate_sha256(digest)?;
-    let Some(r) = reference else {
+    let Some(r) = reference else { return Ok(None) };
+    let Some(ct) = r.content_type.filter(|c| is_allowed_media_type(c)) else {
         return Ok(None);
     };
-    let Some(content_type) = r.content_type else {
-        return Ok(None);
-    };
-    if !is_allowed_media_type(&content_type) {
-        return Ok(None);
+    let bad = || IndexError::BlobIntegrity("blob integrity check failed".into());
+    if !r
+        .bytes
+        .is_some_and(|n| n >= 0 && (n as u64) <= MAX_BLOB_BYTES)
+    {
+        return Err(bad());
     }
-    match r.bytes {
-        Some(n) if n >= 0 && (n as u64) <= MAX_BLOB_BYTES => {}
-        _ => {
-            return Err(IndexError::BlobIntegrity(
-                "blob integrity check failed".into(),
-            ))
-        }
-    }
-    let rel = blob_key(run_id, digest)?;
-    let key = format!("{org}/{project}/{rel}");
+    let key = format!("{}/{}/{}", s.0, s.1, blob_key(s.2, digest)?);
     let data = match store.get_bounded(&key, (MAX_BLOB_BYTES as usize) + 1).await {
-        Ok(bytes) => bytes,
+        Ok(b) => b,
         Err(StoreError::NotFound) => return Ok(None),
-        Err(StoreError::SizeLimit) => {
-            return Err(IndexError::BlobIntegrity(
-                "blob integrity check failed".into(),
-            ))
-        }
+        Err(StoreError::SizeLimit) => return Err(bad()),
         Err(err) => return Err(IndexError::Store(err)),
     };
-    if (data.len() as u64) > MAX_BLOB_BYTES {
-        return Err(IndexError::BlobIntegrity(
-            "blob integrity check failed".into(),
-        ));
+    if (data.len() as u64) > MAX_BLOB_BYTES || sha256_hex(&data) != digest {
+        return Err(bad());
     }
-    let actual_hex = sha256_hex(&data);
-    if actual_hex != digest {
-        return Err(IndexError::BlobIntegrity(
-            "blob integrity check failed".into(),
-        ));
-    }
-    Ok(Some((data, content_type)))
+    Ok(Some((data, ct)))
 }
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
-}
-
-// =========================================================================
-// Internal helpers
-// =========================================================================
 
 enum PreparedPayload {
     Empty,
@@ -2224,441 +1751,388 @@ struct PreparedSegment {
     error: Option<&'static str>,
 }
 
-fn populate_summaries(db: &Connection) -> Result<(), IndexError> {
-    let mut to_insert: Vec<(String, i64, String, String)> = Vec::new();
-    {
-        let mut stmt = db.prepare(
-            "SELECT c.segment, c.line, c.payload, s.stream FROM content_records c
-             JOIN segments s USING(segment) LEFT JOIN content_summaries q USING(segment, line)
-             WHERE q.segment IS NULL",
+fn parse_segment_bytes(key: String, identity: SegmentIdentity, data: &[u8]) -> PreparedSegment {
+    let parsed = if identity.stream == STREAM_SCALARS {
+        decode_and_validate_scalar_segment(data).map(PreparedPayload::Scalars)
+    } else {
+        decode_segment(data)
+            .and_then(|raw| validate_records(&identity.stream, raw))
+            .map(PreparedPayload::Other)
+    };
+    match parsed {
+        Ok(payload) => PreparedSegment {
+            key,
+            identity,
+            payload,
+            error: None,
+        },
+        Err(_) => PreparedSegment {
+            key,
+            identity,
+            payload: PreparedPayload::Empty,
+            error: Some("corrupt or invalid tracking segment"),
+        },
+    }
+}
+
+type LatestKey = (String, String, String, String, i64);
+type LatestVal = (i64, i64, i64, i64, String, f64);
+
+#[derive(Default)]
+struct BulkScalarAgg {
+    run_metrics: HashSet<(String, String, String, String)>,
+    latest: HashMap<LatestKey, LatestVal>,
+}
+
+impl BulkScalarAgg {
+    fn observe(&mut self, id: &SegmentIdentity, ser: &ScalarMetricSeries) {
+        self.run_metrics.insert((
+            id.org.clone(),
+            id.project.clone(),
+            id.run.clone(),
+            ser.metric.clone(),
+        ));
+        if let Some((step, line, val)) = ser.latest_finite {
+            let k = (
+                id.org.clone(),
+                id.project.clone(),
+                id.run.clone(),
+                ser.metric.clone(),
+                i64::from(id.name.rank),
+            );
+            let c = (
+                step,
+                i64::from(id.name.attempt),
+                i64::from(id.name.seq),
+                line,
+                id.name.writer.clone(),
+                val,
+            );
+            match self.latest.get_mut(&k) {
+                Some(p) if (&c.0, &c.1, &c.2, &c.3, &c.4) >= (&p.0, &p.1, &p.2, &p.3, &p.4) => {
+                    *p = c
+                }
+                Some(_) => {}
+                None => {
+                    self.latest.insert(k, c);
+                }
+            }
+        }
+    }
+
+    fn flush(self, db: &Connection) -> Result<(), IndexError> {
+        let mut ins_rm = db.prepare_cached(
+            "INSERT OR IGNORE INTO run_metrics (org, project, run, metric) VALUES (?1, ?2, ?3, ?4)",
         )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            to_insert.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+        for (o, p, r, m) in self.run_metrics {
+            ins_rm.execute(params![o, p, r, m])?;
         }
+        let mut ins_ls = db.prepare_cached(
+            "INSERT OR REPLACE INTO latest_scalars (org, project, run, metric, rank, step, attempt, seq, line, writer, value) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        for ((o, p, r, m, rk), (st, att, seq, ln, wr, v)) in self.latest {
+            ins_ls.execute(params![o, p, r, m, rk, st, att, seq, ln, wr, v])?;
+        }
+        Ok(())
     }
-    for (segment, line, payload, stream) in to_insert {
-        if let Ok(Value::Object(record)) = serde_json::from_str::<Value>(&payload) {
-            insert_content_summary(db, &segment, line, &stream, &record)?;
-        }
+}
+
+fn ensure_axes_keys_column(db: &Connection) -> Result<(), IndexError> {
+    let cols = query_vec(db, "PRAGMA table_info(segment_record_stats)", [], |r| {
+        r.get::<_, String>(1)
+    })?;
+    if !cols.iter().any(|c| c == "axes_keys") {
+        db.execute_batch("ALTER TABLE segment_record_stats ADD COLUMN axes_keys TEXT;")?;
     }
     Ok(())
 }
 
-fn populate_latest_scalars(db: &Connection) -> Result<(), IndexError> {
-    let missing: Option<i64> = db
-        .query_row(
-            "SELECT 1
-             FROM scalars v
-             JOIN segments s USING(segment)
-             WHERE v.value IS NOT NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM latest_scalars ls
-                   WHERE ls.org = s.org AND ls.project = s.project AND ls.run = s.run
-                     AND ls.metric = v.metric AND ls.rank = s.rank
-               )
-             LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if missing.is_none() {
-        return Ok(());
+fn populate_backfills(db: &Connection) -> Result<(), IndexError> {
+    let sql = "SELECT c.segment, c.line, c.payload, s.stream FROM content_records c \
+        JOIN segments s USING(segment) LEFT JOIN content_summaries q USING(segment, line) WHERE q.segment IS NULL";
+    for (seg, ln, payload, st) in query_vec(db, sql, [], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        if let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(&payload) {
+            insert_content_summary(db, &seg, ln, &st, &rec)?;
+        }
     }
-    db.execute(
-        "INSERT OR REPLACE INTO latest_scalars
-         (org, project, run, metric, rank, step, attempt, seq, line, writer, value)
-         SELECT org, project, run, metric, rank, step, attempt, seq, line, writer, value
-         FROM (
-             SELECT s.org, s.project, s.run, v.metric, s.rank, v.step, s.attempt, s.seq,
-                    v.line, s.writer, v.value,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY s.org, s.project, s.run, v.metric, s.rank
-                        ORDER BY v.step DESC, s.attempt DESC, s.seq DESC, v.line DESC, s.writer DESC
-                    ) AS rn
-             FROM scalars v
-             JOIN segments s USING(segment)
-             WHERE v.value IS NOT NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM latest_scalars ls
-                   WHERE ls.org = s.org AND ls.project = s.project AND ls.run = s.run
-                     AND ls.metric = v.metric AND ls.rank = s.rank
-               )
-         )
-         WHERE rn = 1",
-        [],
-    )?;
-    Ok(())
-}
-
-fn populate_run_metrics(db: &Connection) -> Result<(), IndexError> {
-    let missing: Option<i64> = db
-        .query_row(
-            "SELECT 1
-             FROM (SELECT DISTINCT metric, segment FROM scalars) v
-             JOIN segments s USING(segment)
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM run_metrics rm
-                 WHERE rm.org = s.org AND rm.project = s.project
-                   AND rm.run = s.run AND rm.metric = v.metric
-             )
-             LIMIT 1",
+    let ls_check = "SELECT 1 FROM scalars v JOIN segments s USING(segment) WHERE v.value IS NOT NULL \
+        AND NOT EXISTS (SELECT 1 FROM latest_scalars ls WHERE ls.org = s.org AND ls.project = s.project AND ls.run = s.run AND ls.metric = v.metric AND ls.rank = s.rank) LIMIT 1";
+    if query_opt(db, ls_check, [], |r| r.get::<_, i64>(0))?.is_some() {
+        db.execute(
+            "INSERT OR REPLACE INTO latest_scalars (org, project, run, metric, rank, step, attempt, seq, line, writer, value)
+             SELECT org, project, run, metric, rank, step, attempt, seq, line, writer, value FROM (
+                 SELECT s.org, s.project, s.run, v.metric, s.rank, v.step, s.attempt, s.seq, v.line, s.writer, v.value,
+                        ROW_NUMBER() OVER (PARTITION BY s.org, s.project, s.run, v.metric, s.rank ORDER BY v.step DESC, s.attempt DESC, s.seq DESC, v.line DESC, s.writer DESC) rn
+                 FROM scalars v JOIN segments s USING(segment)
+                 WHERE v.value IS NOT NULL AND NOT EXISTS (SELECT 1 FROM latest_scalars ls WHERE ls.org = s.org AND ls.project = s.project AND ls.run = s.run AND ls.metric = v.metric AND ls.rank = s.rank)
+             ) WHERE rn = 1",
             [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if missing.is_none() {
-        return Ok(());
+        )?;
     }
-    db.execute(
-        "INSERT OR IGNORE INTO run_metrics (org, project, run, metric)
-         SELECT DISTINCT s.org, s.project, s.run, v.metric
-         FROM (SELECT DISTINCT metric, segment FROM scalars) v
-         JOIN segments s USING(segment)
-         WHERE NOT EXISTS (
-             SELECT 1 FROM run_metrics rm
-             WHERE rm.org = s.org AND rm.project = s.project
-               AND rm.run = s.run AND rm.metric = v.metric
-         )",
-        [],
-    )?;
+    let rm_check = "SELECT 1 FROM (SELECT DISTINCT metric, segment FROM scalars) v JOIN segments s USING(segment) \
+        WHERE NOT EXISTS (SELECT 1 FROM run_metrics rm WHERE rm.org = s.org AND rm.project = s.project AND rm.run = s.run AND rm.metric = v.metric) LIMIT 1";
+    if query_opt(db, rm_check, [], |r| r.get::<_, i64>(0))?.is_some() {
+        db.execute(
+            "INSERT OR IGNORE INTO run_metrics (org, project, run, metric)
+             SELECT DISTINCT s.org, s.project, s.run, v.metric FROM (SELECT DISTINCT metric, segment FROM scalars) v JOIN segments s USING(segment)
+             WHERE NOT EXISTS (SELECT 1 FROM run_metrics rm WHERE rm.org = s.org AND rm.project = s.project AND rm.run = s.run AND rm.metric = v.metric)",
+            [],
+        )?;
+    }
+    let st_check = "SELECT 1 FROM segments s WHERE s.error IS NULL AND s.stream != 'meta' \
+        AND NOT EXISTS (SELECT 1 FROM segment_record_stats st WHERE st.segment = s.segment) \
+        AND (EXISTS (SELECT 1 FROM scalar_records r WHERE r.segment = s.segment) \
+          OR EXISTS (SELECT 1 FROM histogram_records r WHERE r.segment = s.segment) \
+          OR EXISTS (SELECT 1 FROM episode_records r WHERE r.segment = s.segment) \
+          OR EXISTS (SELECT 1 FROM content_records r WHERE r.segment = s.segment)) LIMIT 1";
+    if query_opt(db, st_check, [], |r| r.get::<_, i64>(0))?.is_some() {
+        for tbl in [
+            "scalar_records",
+            "histogram_records",
+            "episode_records",
+            "content_records",
+        ] {
+            let q = format!(
+                "INSERT OR IGNORE INTO segment_record_stats (segment, first_t, last_t, first_step, last_step) \
+                 SELECT segment, MIN(t), MAX(t), MIN(step), MAX(step) FROM {tbl} GROUP BY segment"
+            );
+            db.execute(&q, [])?;
+        }
+    }
+    let ax_sql = "SELECT s.segment FROM segments s JOIN segment_record_stats st USING(segment) \
+        WHERE s.stream = 'scalars' AND s.error IS NULL AND st.axes_keys IS NULL";
+    for seg in query_vec(db, ax_sql, [], |r| r.get::<_, String>(0))? {
+        let mut ks = BTreeSet::new();
+        for_each_row(
+            db,
+            "SELECT DISTINCT axes FROM scalar_records WHERE segment = ?1",
+            params![&seg],
+            |r| {
+                if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&r.get::<_, String>(0)?)
+                {
+                    ks.extend(m.into_iter().map(|(k, _)| k));
+                }
+                Ok(())
+            },
+        )?;
+        let json = serde_json::to_string(&ks.into_iter().collect::<Vec<_>>())
+            .unwrap_or_else(|_| "[]".into());
+        let mut upd =
+            db.prepare_cached("UPDATE segment_record_stats SET axes_keys = ?2 WHERE segment = ?1")?;
+        upd.execute(params![&seg, &json])?;
+    }
     Ok(())
 }
 
 fn insert_one_segment(
     tx: &Connection,
     seg: PreparedSegment,
+    bulk: Option<&mut BulkScalarAgg>,
     ingested: &mut usize,
     errors: &mut usize,
 ) -> Result<(), IndexError> {
-    let exists: Option<i64> = {
-        let mut check = tx.prepare_cached("SELECT 1 FROM segments WHERE segment = ?1")?;
-        check
-            .query_row(params![&seg.key], |r| r.get(0))
-            .optional()?
-    };
-    if exists.is_some() {
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO segments VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )?;
+    let id = &seg.identity;
+    let p = params![
+        &seg.key,
+        &id.org,
+        &id.project,
+        &id.run,
+        &id.stream,
+        i64::from(id.name.attempt),
+        i64::from(id.name.rank),
+        &id.name.writer,
+        i64::from(id.name.seq),
+        seg.error,
+    ];
+    if stmt.execute(p)? == 0 {
         return Ok(());
     }
-    if seg.error.is_some() {
-        *errors += 1;
-    }
-    {
-        let mut ins_seg = tx.prepare_cached(
-            "INSERT INTO segments VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        )?;
-        ins_seg.execute(params![
-            &seg.key,
-            &seg.identity.org,
-            &seg.identity.project,
-            &seg.identity.run,
-            &seg.identity.stream,
-            i64::from(seg.identity.name.attempt),
-            i64::from(seg.identity.name.rank),
-            &seg.identity.name.writer,
-            i64::from(seg.identity.name.seq),
-            seg.error,
-        ])?;
-    }
+    *errors += usize::from(seg.error.is_some());
     match seg.payload {
         PreparedPayload::Empty => {}
-        PreparedPayload::Scalars(decoded) => {
-            insert_scalar_segment(tx, &seg.key, &seg.identity, &decoded)?;
+        PreparedPayload::Scalars(dec) => {
+            insert_scalar_segment(tx, &seg.key, &seg.identity, &dec, bulk)?
         }
-        PreparedPayload::Other(records) => {
-            insert_segment_records(tx, &seg.key, &seg.identity, &records)?;
-        }
+        PreparedPayload::Other(recs) => insert_segment_records(tx, &seg.key, &seg.identity, &recs)?,
     }
     *ingested += 1;
     Ok(())
 }
 
-fn populate_segment_record_stats(db: &Connection) -> Result<(), IndexError> {
-    // Ensure `axes_keys` column exists when opening a pre-existing DB created before it was added.
-    let has_axes_col: bool = {
-        let mut stmt = db.prepare("PRAGMA table_info(segment_record_stats)")?;
-        let mut rows = stmt.query([])?;
-        let mut found = false;
-        while let Some(row) = rows.next()? {
-            if row.get::<_, String>(1)?.as_str() == "axes_keys" {
-                found = true;
-                break;
-            }
-        }
-        found
-    };
-    if !has_axes_col {
-        db.execute_batch("ALTER TABLE segment_record_stats ADD COLUMN axes_keys TEXT;")?;
-    }
-
-    let missing_stats: Option<i64> = db
-        .query_row(
-            "SELECT 1 FROM segments s
-             WHERE s.error IS NULL AND s.stream != 'meta'
-               AND NOT EXISTS (SELECT 1 FROM segment_record_stats st WHERE st.segment = s.segment)
-               AND (
-                   EXISTS (SELECT 1 FROM scalar_records r WHERE r.segment = s.segment)
-                   OR EXISTS (SELECT 1 FROM histogram_records r WHERE r.segment = s.segment)
-                   OR EXISTS (SELECT 1 FROM episode_records r WHERE r.segment = s.segment)
-                   OR EXISTS (SELECT 1 FROM content_records r WHERE r.segment = s.segment)
-               )
-             LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if missing_stats.is_some() {
-        db.execute_batch(
-            "INSERT OR IGNORE INTO segment_record_stats (segment, first_t, last_t, first_step, last_step)
-             SELECT segment, MIN(t), MAX(t), MIN(step), MAX(step) FROM scalar_records GROUP BY segment;
-             INSERT OR IGNORE INTO segment_record_stats (segment, first_t, last_t, first_step, last_step)
-             SELECT segment, MIN(t), MAX(t), MIN(step), MAX(step) FROM histogram_records GROUP BY segment;
-             INSERT OR IGNORE INTO segment_record_stats (segment, first_t, last_t, first_step, last_step)
-             SELECT segment, MIN(t), MAX(t), MIN(step), MAX(step) FROM episode_records GROUP BY segment;
-             INSERT OR IGNORE INTO segment_record_stats (segment, first_t, last_t, first_step, last_step)
-             SELECT segment, MIN(t), MAX(t), MIN(step), MAX(step) FROM content_records GROUP BY segment;",
-        )?;
-    }
-
-    // Backfill `axes_keys` for any scalar segment missing it (e.g. Python-created DBs).
-    let mut segs_needing_axes: Vec<String> = Vec::new();
-    {
-        let mut stmt = db.prepare(
-            "SELECT s.segment FROM segments s
-             JOIN segment_record_stats st USING(segment)
-             WHERE s.stream = 'scalars' AND s.error IS NULL AND st.axes_keys IS NULL",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            segs_needing_axes.push(row.get(0)?);
-        }
-    }
-    if !segs_needing_axes.is_empty() {
-        let mut q_axes =
-            db.prepare_cached("SELECT DISTINCT axes FROM scalar_records WHERE segment = ?1")?;
-        let mut upd =
-            db.prepare_cached("UPDATE segment_record_stats SET axes_keys = ?2 WHERE segment = ?1")?;
-        for seg in segs_needing_axes {
-            let mut key_set = BTreeSet::new();
-            let mut rows = q_axes.query(params![&seg])?;
-            while let Some(row) = rows.next()? {
-                let raw: String = row.get(0)?;
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
-                    for k in map.keys() {
-                        key_set.insert(k.clone());
-                    }
-                }
-            }
-            let json = serde_json::to_string(&key_set.into_iter().collect::<Vec<_>>())
-                .unwrap_or_else(|_| "[]".to_owned());
-            upd.execute(params![&seg, &json])?;
-        }
-    }
-    Ok(())
-}
-
-fn build_multi_insert_sql(prefix: &str, cols: usize, rows: usize) -> String {
-    let mut sql = String::with_capacity(prefix.len() + rows * (cols * 3 + 3));
-    sql.push_str(prefix);
-    let mut param_idx = 1usize;
-    for r in 0..rows {
-        if r > 0 {
-            sql.push(',');
-        }
-        sql.push('(');
-        for c in 0..cols {
-            if c > 0 {
+fn multi_insert_sql(is_scalars: bool, with_axes: bool, tier: usize) -> &'static str {
+    static CACHE: [OnceLock<String>; 16] = [const { OnceLock::new() }; 16];
+    let slot = (usize::from(is_scalars) * 2 + usize::from(with_axes)) * 4 + tier;
+    CACHE[slot].get_or_init(|| {
+        let mut sql = String::from(if is_scalars {
+            "INSERT INTO scalars VALUES "
+        } else {
+            "INSERT INTO scalar_records VALUES "
+        });
+        let mut p = if is_scalars { 3usize } else { 2usize };
+        for r in 0..BATCH_TIERS[tier] {
+            if r > 0 {
                 sql.push(',');
             }
-            use std::fmt::Write as _;
-            let _ = write!(&mut sql, "?{param_idx}");
-            param_idx += 1;
+            let ax = if with_axes {
+                format!("?{}", p + if is_scalars { 4 } else { 3 })
+            } else {
+                "'{}'".into()
+            };
+            if is_scalars {
+                let _ = write!(
+                    &mut sql,
+                    "(?1,?{},?2,?{},?{},?{},{ax})",
+                    p,
+                    p + 1,
+                    p + 2,
+                    p + 3
+                );
+                p += 4 + usize::from(with_axes);
+            } else {
+                let _ = write!(&mut sql, "(?1,?{},?{},?{},{ax})", p, p + 1, p + 2);
+                p += 3 + usize::from(with_axes);
+            }
         }
-        sql.push(')');
-    }
-    sql
-}
-
-fn scalar_batch_sql() -> &'static str {
-    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SQL.get_or_init(|| {
-        build_multi_insert_sql("INSERT INTO scalars VALUES ", 7, SCALAR_MULTI_INSERT_BATCH)
-    })
-}
-
-fn scalar_record_batch_sql() -> &'static str {
-    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SQL.get_or_init(|| {
-        build_multi_insert_sql(
-            "INSERT INTO scalar_records VALUES ",
-            5,
-            SCALAR_RECORD_MULTI_INSERT_BATCH,
-        )
+        sql
     })
 }
 
 fn insert_scalar_segment(
     db: &Connection,
     key: &str,
-    identity: &SegmentIdentity,
-    decoded: &DecodedScalarSegment,
+    id: &SegmentIdentity,
+    dec: &DecodedScalarSegment,
+    bulk: Option<&mut BulkScalarAgg>,
 ) -> Result<(), IndexError> {
-    if decoded.records.is_empty() {
+    if dec.records.is_empty() {
         return Ok(());
     }
-    // 1. Batch-insert `scalar_records` in ascending `(segment, line)` order.
-    {
-        let mut ins_sr_batch = db.prepare_cached(scalar_record_batch_sql())?;
-        let mut ins_sr_one =
-            db.prepare_cached("INSERT INTO scalar_records VALUES (?1, ?2, ?3, ?4, ?5)")?;
-        let total = decoded.records.len();
-        let full_chunks = total / SCALAR_RECORD_MULTI_INSERT_BATCH;
-        for chunk_idx in 0..full_chunks {
-            let base = chunk_idx * SCALAR_RECORD_MULTI_INSERT_BATCH;
-            let mut idx = 1usize;
-            for offset in 0..SCALAR_RECORD_MULTI_INSERT_BATCH {
-                let line = (base + offset) as i64;
-                let rec = &decoded.records[base + offset];
-                ins_sr_batch.raw_bind_parameter(idx, key)?;
-                ins_sr_batch.raw_bind_parameter(idx + 1, line)?;
-                ins_sr_batch.raw_bind_parameter(idx + 2, rec.step)?;
-                ins_sr_batch.raw_bind_parameter(idx + 3, rec.t)?;
-                ins_sr_batch.raw_bind_parameter(idx + 4, rec.axes_json.as_str())?;
-                idx += 5;
-            }
-            ins_sr_batch.raw_execute()?;
+    let with_axes = !dec.axes_keys.is_empty();
+    let mut off = 0usize;
+    for (tier, &sz) in BATCH_TIERS.iter().enumerate() {
+        if dec.records.len() - off < sz {
+            continue;
         }
-        for (line_idx, rec) in decoded
-            .records
-            .iter()
-            .enumerate()
-            .skip(full_chunks * SCALAR_RECORD_MULTI_INSERT_BATCH)
-        {
-            ins_sr_one.execute(params![
-                key,
-                line_idx as i64,
-                rec.step,
-                rec.t,
-                rec.axes_json.as_str()
-            ])?;
+        let mut stmt = db.prepare_cached(multi_insert_sql(false, with_axes, tier))?;
+        stmt.raw_bind_parameter(1, key)?;
+        while dec.records.len() - off >= sz {
+            let mut p = 2usize;
+            for i in 0..sz {
+                let rec = &dec.records[off + i];
+                stmt.raw_bind_parameter(p, (off + i) as i64)?;
+                stmt.raw_bind_parameter(p + 1, rec.step)?;
+                stmt.raw_bind_parameter(p + 2, rec.t)?;
+                if with_axes {
+                    stmt.raw_bind_parameter(p + 3, rec.axes_str())?;
+                }
+                p += 3 + usize::from(with_axes);
+            }
+            stmt.raw_execute()?;
+            off += sz;
         }
     }
 
-    // 2. Batch-insert `scalars` grouped by sorted `(metric, line)` so inserts into
-    //    `PRIMARY KEY(segment, metric, line) WITHOUT ROWID` append monotonically.
-    if !decoded.series.is_empty() {
-        let mut ins_s_batch = db.prepare_cached(scalar_batch_sql())?;
-        let mut ins_s_one =
-            db.prepare_cached("INSERT INTO scalars VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
-        let mut batch_count = 0usize;
-        for ser in &decoded.series {
-            let metric = ser.metric.as_str();
-            for &(line_u32, val_opt) in &ser.points {
-                let rec = &decoded.records[line_u32 as usize];
-                let base_idx = batch_count * 7 + 1;
-                ins_s_batch.raw_bind_parameter(base_idx, key)?;
-                ins_s_batch.raw_bind_parameter(base_idx + 1, i64::from(line_u32))?;
-                ins_s_batch.raw_bind_parameter(base_idx + 2, metric)?;
-                ins_s_batch.raw_bind_parameter(base_idx + 3, rec.step)?;
-                ins_s_batch.raw_bind_parameter(base_idx + 4, rec.t)?;
-                ins_s_batch.raw_bind_parameter(base_idx + 5, val_opt)?;
-                ins_s_batch.raw_bind_parameter(base_idx + 6, rec.axes_json.as_str())?;
-                batch_count += 1;
-                if batch_count == SCALAR_MULTI_INSERT_BATCH {
-                    ins_s_batch.raw_execute()?;
-                    batch_count = 0;
-                }
-            }
+    if !dec.series.is_empty() {
+        let mut stmts = [
+            db.prepare_cached(multi_insert_sql(true, with_axes, 0))?,
+            db.prepare_cached(multi_insert_sql(true, with_axes, 1))?,
+            db.prepare_cached(multi_insert_sql(true, with_axes, 2))?,
+            db.prepare_cached(multi_insert_sql(true, with_axes, 3))?,
+        ];
+        for s in &mut stmts {
+            s.raw_bind_parameter(1, key)?;
         }
-        if batch_count > 0 {
-            // Re-walk the tail `batch_count` entries directly without allocating a buffer.
-            let mut rem = batch_count;
-            let mut tail: Vec<(&str, u32, Option<f64>)> = Vec::with_capacity(batch_count);
-            'outer: for ser in decoded.series.iter().rev() {
-                for &(line_u32, val_opt) in ser.points.iter().rev() {
-                    tail.push((ser.metric.as_str(), line_u32, val_opt));
-                    rem -= 1;
-                    if rem == 0 {
-                        break 'outer;
+        for ser in &dec.series {
+            let mut pts = ser.points.as_slice();
+            for (tier, &sz) in BATCH_TIERS.iter().enumerate() {
+                if pts.len() < sz {
+                    continue;
+                }
+                let stmt = &mut stmts[tier];
+                stmt.raw_bind_parameter(2, ser.metric.as_str())?;
+                while pts.len() >= sz {
+                    let (chunk, rest) = pts.split_at(sz);
+                    let mut p = 3usize;
+                    for &(line_u32, val_opt) in chunk {
+                        let rec = &dec.records[line_u32 as usize];
+                        stmt.raw_bind_parameter(p, i64::from(line_u32))?;
+                        stmt.raw_bind_parameter(p + 1, rec.step)?;
+                        stmt.raw_bind_parameter(p + 2, rec.t)?;
+                        stmt.raw_bind_parameter(p + 3, val_opt)?;
+                        if with_axes {
+                            stmt.raw_bind_parameter(p + 4, rec.axes_str())?;
+                        }
+                        p += 4 + usize::from(with_axes);
                     }
+                    stmt.raw_execute()?;
+                    pts = rest;
                 }
             }
-            for (metric, line_u32, val_opt) in tail.into_iter().rev() {
-                let rec = &decoded.records[line_u32 as usize];
-                ins_s_one.execute(params![
-                    key,
-                    i64::from(line_u32),
-                    metric,
-                    rec.step,
-                    rec.t,
-                    val_opt,
-                    rec.axes_json.as_str()
-                ])?;
-            }
         }
-
-        // 3. Populate `run_metrics` and `latest_scalars` from pre-computed worker summaries.
-        let mut ins_rm = db.prepare_cached(
-            "INSERT OR IGNORE INTO run_metrics (org, project, run, metric) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        let mut ins_ls = db.prepare_cached(
-            "INSERT INTO latest_scalars
-             (org, project, run, metric, rank, step, attempt, seq, line, writer, value)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(org, project, run, metric, rank) DO UPDATE SET
-                 step = excluded.step,
-                 attempt = excluded.attempt,
-                 seq = excluded.seq,
-                 line = excluded.line,
-                 writer = excluded.writer,
-                 value = excluded.value
-             WHERE (excluded.step, excluded.attempt, excluded.seq, excluded.line, excluded.writer)
-                 >= (latest_scalars.step, latest_scalars.attempt, latest_scalars.seq,
-                     latest_scalars.line, latest_scalars.writer)",
-        )?;
-        let rank_i64 = i64::from(identity.name.rank);
-        let attempt_i64 = i64::from(identity.name.attempt);
-        let seq_i64 = i64::from(identity.name.seq);
-        for ser in &decoded.series {
-            ins_rm.execute(params![
-                &identity.org,
-                &identity.project,
-                &identity.run,
-                ser.metric.as_str()
-            ])?;
-            if let Some((step, line, val)) = ser.latest_finite {
-                ins_ls.execute(params![
-                    &identity.org,
-                    &identity.project,
-                    &identity.run,
-                    ser.metric.as_str(),
-                    rank_i64,
-                    step,
-                    attempt_i64,
-                    seq_i64,
-                    line,
-                    &identity.name.writer,
-                    val,
-                ])?;
+        if let Some(agg) = bulk {
+            for ser in &dec.series {
+                agg.observe(id, ser);
+            }
+        } else {
+            let mut ins_rm = db.prepare_cached("INSERT OR IGNORE INTO run_metrics (org, project, run, metric) VALUES (?1, ?2, ?3, ?4)")?;
+            let mut ins_ls = db.prepare_cached(
+                "INSERT INTO latest_scalars (org, project, run, metric, rank, step, attempt, seq, line, writer, value) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                 ON CONFLICT(org, project, run, metric, rank) DO UPDATE SET \
+                     step = excluded.step, attempt = excluded.attempt, seq = excluded.seq, \
+                     line = excluded.line, writer = excluded.writer, value = excluded.value \
+                 WHERE (excluded.step, excluded.attempt, excluded.seq, excluded.line, excluded.writer) \
+                     >= (latest_scalars.step, latest_scalars.attempt, latest_scalars.seq, latest_scalars.line, latest_scalars.writer)",
+            )?;
+            let rk = i64::from(id.name.rank);
+            let att = i64::from(id.name.attempt);
+            let seq = i64::from(id.name.seq);
+            for ser in &dec.series {
+                ins_rm.execute(params![&id.org, &id.project, &id.run, ser.metric.as_str()])?;
+                if let Some((step, line, val)) = ser.latest_finite {
+                    let p = params![
+                        &id.org,
+                        &id.project,
+                        &id.run,
+                        ser.metric.as_str(),
+                        rk,
+                        step,
+                        att,
+                        seq,
+                        line,
+                        &id.name.writer,
+                        val
+                    ];
+                    ins_ls.execute(p)?;
+                }
             }
         }
     }
 
-    // 4. Persist pre-computed `segment_record_stats` including `axes_keys`.
-    let axes_keys_json =
-        serde_json::to_string(&decoded.axes_keys).unwrap_or_else(|_| "[]".to_owned());
-    let mut ins_st = db.prepare_cached(
-        "INSERT OR REPLACE INTO segment_record_stats
-         (segment, first_t, last_t, first_step, last_step, axes_keys)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?;
-    ins_st.execute(params![
+    let axes_json = if with_axes {
+        serde_json::to_string(&dec.axes_keys).unwrap_or_else(|_| "[]".into())
+    } else {
+        "[]".into()
+    };
+    let mut st = db.prepare_cached("INSERT OR REPLACE INTO segment_record_stats (segment, first_t, last_t, first_step, last_step, axes_keys) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+    st.execute(params![
         key,
-        decoded.min_t,
-        decoded.max_t,
-        decoded.min_step,
-        decoded.max_step,
-        &axes_keys_json,
+        dec.min_t,
+        dec.max_t,
+        dec.min_step,
+        dec.max_step,
+        &axes_json
     ])?;
     Ok(())
 }
@@ -2666,118 +2140,90 @@ fn insert_scalar_segment(
 fn insert_segment_records(
     db: &Connection,
     key: &str,
-    identity: &SegmentIdentity,
-    records: &[ValidatedRecord],
+    id: &SegmentIdentity,
+    recs: &[ValidatedRecord],
 ) -> Result<(), IndexError> {
-    if records.is_empty() {
+    if recs.is_empty() {
         return Ok(());
     }
-    let mut min_t: Option<f64> = None;
-    let mut max_t: Option<f64> = None;
-    let mut min_step: Option<i64> = None;
-    let mut max_step: Option<i64> = None;
-    let mut has_record_stats = false;
-
-    let mut track_stat = |t: f64, step: Option<i64>| {
-        has_record_stats = true;
-        min_t = Some(min_t.map_or(t, |cur| cur.min(t)));
-        max_t = Some(max_t.map_or(t, |cur| cur.max(t)));
+    let mut min_t = None;
+    let mut max_t = None;
+    let mut min_step = None;
+    let mut max_step = None;
+    let mut has_stats = false;
+    let mut track = |t: f64, step: Option<i64>| {
+        has_stats = true;
+        min_t = Some(min_t.map_or(t, |c: f64| c.min(t)));
+        max_t = Some(max_t.map_or(t, |c: f64| c.max(t)));
         if let Some(s) = step {
-            min_step = Some(min_step.map_or(s, |cur| cur.min(s)));
-            max_step = Some(max_step.map_or(s, |cur| cur.max(s)));
+            min_step = Some(min_step.map_or(s, |c: i64| c.min(s)));
+            max_step = Some(max_step.map_or(s, |c: i64| c.max(s)));
         }
     };
-
-    match identity.stream.as_str() {
-        STREAM_META => {
-            let mut ins = db.prepare_cached("INSERT INTO metadata VALUES (?1, ?2, ?3, ?4, ?5)")?;
-            for (line_idx, rec) in records.iter().enumerate() {
-                if let ValidatedRecord::Meta {
-                    t,
-                    op,
-                    payload_json,
-                } = rec
-                {
-                    ins.execute(params![key, line_idx as i64, t, op, payload_json])?;
-                }
+    for (line, rec) in recs.iter().enumerate() {
+        let ln = line as i64;
+        match rec {
+            ValidatedRecord::Meta {
+                t,
+                op,
+                payload_json,
+            } => {
+                db.prepare_cached("INSERT INTO metadata VALUES (?1, ?2, ?3, ?4, ?5)")?
+                    .execute(params![key, ln, t, op, payload_json])?;
             }
-        }
-        STREAM_HIST => {
-            let mut ins = db.prepare_cached(
-                "INSERT INTO histogram_records VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            for (line_idx, rec) in records.iter().enumerate() {
-                if let ValidatedRecord::Histogram {
-                    key: metric_key,
+            ValidatedRecord::Histogram {
+                key: mk,
+                step,
+                t,
+                axes_json,
+                payload_json,
+            } => {
+                track(*t, Some(*step));
+                let sql = "INSERT INTO histogram_records VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+                db.prepare_cached(sql)?.execute(params![
+                    key,
+                    ln,
+                    mk,
                     step,
                     t,
                     axes_json,
-                    payload_json,
-                } = rec
-                {
-                    track_stat(*t, Some(*step));
-                    ins.execute(params![
-                        key,
-                        line_idx as i64,
-                        metric_key,
-                        step,
-                        t,
-                        axes_json,
-                        payload_json
-                    ])?;
-                }
+                    payload_json
+                ])?;
             }
-        }
-        STREAM_EPISODES => {
-            let mut ins =
-                db.prepare_cached("INSERT INTO episode_records VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
-            for (line_idx, rec) in records.iter().enumerate() {
-                if let ValidatedRecord::Episode {
+            ValidatedRecord::Episode {
+                step,
+                t,
+                axes_json,
+                payload_json,
+            } => {
+                track(*t, *step);
+                let sql = "INSERT INTO episode_records VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+                db.prepare_cached(sql)?.execute(params![
+                    key,
+                    ln,
                     step,
                     t,
                     axes_json,
-                    payload_json,
-                } = rec
-                {
-                    track_stat(*t, *step);
-                    ins.execute(params![
-                        key,
-                        line_idx as i64,
-                        step,
-                        t,
-                        axes_json,
-                        payload_json
-                    ])?;
-                }
+                    payload_json
+                ])?;
+            }
+            ValidatedRecord::Content {
+                step,
+                t,
+                record,
+                payload_json,
+            } => {
+                track(*t, *step);
+                db.prepare_cached("INSERT INTO content_records VALUES (?1, ?2, ?3, ?4, ?5)")?
+                    .execute(params![key, ln, step, t, payload_json])?;
+                insert_content_summary(db, key, ln, &id.stream, record)?;
             }
         }
-        stream if is_phase3_stream(stream) => {
-            let mut ins =
-                db.prepare_cached("INSERT INTO content_records VALUES (?1, ?2, ?3, ?4, ?5)")?;
-            for (line_idx, rec) in records.iter().enumerate() {
-                let line = line_idx as i64;
-                if let ValidatedRecord::Content {
-                    step,
-                    t,
-                    record,
-                    payload_json,
-                } = rec
-                {
-                    track_stat(*t, *step);
-                    ins.execute(params![key, line, step, t, payload_json])?;
-                    insert_content_summary(db, key, line, stream, record)?;
-                }
-            }
-        }
-        _ => {}
     }
-
-    if has_record_stats {
-        let mut ins_st = db.prepare_cached(
-            "INSERT OR REPLACE INTO segment_record_stats (segment, first_t, last_t, first_step, last_step)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        ins_st.execute(params![key, min_t, max_t, min_step, max_step])?;
+    if has_stats {
+        let sql = "INSERT OR REPLACE INTO segment_record_stats (segment, first_t, last_t, first_step, last_step) VALUES (?1, ?2, ?3, ?4, ?5)";
+        db.prepare_cached(sql)?
+            .execute(params![key, min_t, max_t, min_step, max_step])?;
     }
     Ok(())
 }
@@ -2796,28 +2242,23 @@ fn collect_references(stream: &str, record: &Map<String, Value>) -> Vec<Value> {
             .cloned()
             .into_iter()
             .collect(),
-        STREAM_TABLES => {
-            let mut refs = Vec::new();
-            if let Some(Value::Array(rows)) = record.get("rows") {
-                for row in rows {
-                    if let Some(cells) = row.as_array() {
-                        for cell in cells {
-                            if cell.is_object() {
-                                refs.push(cell.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            refs
-        }
+        STREAM_TABLES => record
+            .get("rows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter(|c| c.is_object())
+            .cloned()
+            .collect(),
         _ => Vec::new(),
     }
 }
 
 fn insert_content_summary(
     db: &Connection,
-    segment: &str,
+    seg: &str,
     line: i64,
     stream: &str,
     record: &Map<String, Value>,
@@ -2825,38 +2266,32 @@ fn insert_content_summary(
     let mut summary = match stream {
         STREAM_COMPLETIONS => {
             let mut s = completion_summary(record, "", 0, 0, false);
-            let mut stats = Vec::new();
-            if let Some(Value::Array(responses)) = record.get("responses") {
-                for resp in responses {
-                    if let Some(obj) = resp.as_object() {
-                        let mut st = Map::new();
-                        for k in ["reward", "rewards", "tokens", "truncated"] {
-                            st.insert(k.into(), obj.get(k).cloned().unwrap_or(Value::Null));
-                        }
-                        stats.push(Value::Object(st));
-                    }
-                }
-            }
+            let resps = record
+                .get("responses")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object);
+            let stats: Vec<Value> = resps.map(|obj| {
+                let f = |k: &str| obj.get(k).cloned().unwrap_or(Value::Null);
+                json!({ "reward": f("reward"), "rewards": f("rewards"), "tokens": f("tokens"), "truncated": f("truncated") })
+            }).collect();
             s.insert("_stats".into(), Value::Array(stats));
             s
         }
         STREAM_ROLLOUTS => {
-            let mut s = Map::new();
-            for (k, v) in record {
-                if k != "tracks" && k != "actions" {
-                    s.insert(k.clone(), v.clone());
-                }
-            }
-            let mut track_names: Vec<String> = record
+            let mut s: Map<String, Value> = record
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "tracks" | "actions"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut tn: Vec<String> = record
                 .get("tracks")
                 .and_then(Value::as_object)
                 .map(|m| m.keys().cloned().collect())
                 .unwrap_or_default();
-            track_names.sort();
-            s.insert(
-                "track_names".into(),
-                Value::Array(track_names.into_iter().map(Value::String).collect()),
-            );
+            tn.sort();
+            s.insert("track_names".into(), json!(tn));
             s
         }
         STREAM_TABLES => {
@@ -2875,52 +2310,25 @@ fn insert_content_summary(
     );
     let json = serde_json::to_string(&Value::Object(summary))
         .map_err(|e| IndexError::Db(e.to_string()))?;
-    let mut stmt = db.prepare_cached("INSERT INTO content_summaries VALUES (?1, ?2, ?3)")?;
-    stmt.execute(params![segment, line, json])?;
+    db.prepare_cached("INSERT INTO content_summaries VALUES (?1, ?2, ?3)")?
+        .execute(params![seg, line, json])?;
     Ok(())
 }
 
-fn run_exists(db: &Connection, org: &str, project: &str, run_id: &str) -> Result<bool, IndexError> {
-    let found: Option<i64> = db
-        .query_row(
-            "SELECT 1 FROM segments WHERE org = ?1 AND project = ?2 AND run = ?3 LIMIT 1",
-            params![org, project, run_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(found.is_some())
+fn run_exists(db: &Connection, s: RunScope<'_>) -> Result<bool, IndexError> {
+    let sql = "SELECT 1 FROM segments WHERE org = ?1 AND project = ?2 AND run = ?3 LIMIT 1";
+    Ok(query_opt(db, sql, params![s.0, s.1, s.2], |r| r.get::<_, i64>(0))?.is_some())
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct MetaOrder {
-    attempt: i64,
-    t: f64,
-    seq: i64,
-    line: i64,
-    rank: i64,
-    writer: String,
-}
+struct MetaOrder(i64, f64, i64, i64, i64, String);
 
 impl MetaOrder {
-    fn new(attempt: i64, t: f64, seq: i64, line: i64, rank: i64, writer: String) -> Self {
-        Self {
-            attempt,
-            t,
-            seq,
-            line,
-            rank,
-            writer,
-        }
-    }
-
-    fn cmp_order(&self, other: &Self) -> Ordering {
-        self.attempt
-            .cmp(&other.attempt)
-            .then_with(|| self.t.total_cmp(&other.t))
-            .then_with(|| self.seq.cmp(&other.seq))
-            .then_with(|| self.line.cmp(&other.line))
-            .then_with(|| self.rank.cmp(&other.rank))
-            .then_with(|| self.writer.cmp(&other.writer))
+    fn cmp_order(&self, o: &Self) -> Ordering {
+        self.0
+            .cmp(&o.0)
+            .then_with(|| self.1.total_cmp(&o.1))
+            .then_with(|| (self.2, self.3, self.4, &self.5).cmp(&(o.2, o.3, o.4, &o.5)))
     }
 }
 
@@ -2949,64 +2357,37 @@ impl RunIdentityState {
         }
     }
 
-    fn apply_start(&mut self, record: &Map<String, Value>, order: &MetaOrder) {
-        // Immutable earliest non-null identity fields: owner, visibility
-        if let Some(Value::String(s)) = record.get("owner") {
-            let replace = self
-                .orders
-                .get("owner")
-                .is_none_or(|prev| order.cmp_order(prev) == Ordering::Less);
-            if replace {
-                self.owner = Some(s.clone());
-                self.orders.insert("owner", order.clone());
+    fn apply_start(&mut self, rec: &Map<String, Value>, ord: &MetaOrder) {
+        let ok = |m: &HashMap<&'static str, MetaOrder>, k: &'static str, w: Ordering| {
+            m.get(k).is_none_or(|prev| ord.cmp_order(prev) == w)
+        };
+        for (k, w, dst) in [
+            ("owner", Ordering::Less, &mut self.owner),
+            ("workload_id", Ordering::Greater, &mut self.workload_id),
+            ("experiment", Ordering::Greater, &mut self.experiment),
+        ] {
+            if let Some(Value::String(s)) = rec.get(k) {
+                if ok(&self.orders, k, w) {
+                    *dst = Some(s.clone());
+                    self.orders.insert(k, ord.clone());
+                }
             }
         }
-        if let Some(Value::String(s)) = record.get("visibility") {
-            let replace = self
-                .orders
-                .get("visibility")
-                .is_none_or(|prev| order.cmp_order(prev) == Ordering::Less);
-            if replace {
+        if let Some(Value::String(s)) = rec.get("visibility") {
+            if ok(&self.orders, "visibility", Ordering::Less) {
                 self.visibility = s.clone();
-                self.orders.insert("visibility", order.clone());
+                self.orders.insert("visibility", ord.clone());
             }
         }
-        // Preserve-if-none latest fields: workload_id, experiment
-        if let Some(Value::String(s)) = record.get("workload_id") {
-            let replace = self
-                .orders
-                .get("workload_id")
-                .is_none_or(|prev| order.cmp_order(prev) == Ordering::Greater);
-            if replace {
-                self.workload_id = Some(s.clone());
-                self.orders.insert("workload_id", order.clone());
-            }
-        }
-        if let Some(Value::String(s)) = record.get("experiment") {
-            let replace = self
-                .orders
-                .get("experiment")
-                .is_none_or(|prev| order.cmp_order(prev) == Ordering::Greater);
-            if replace {
-                self.experiment = Some(s.clone());
-                self.orders.insert("experiment", order.clone());
-            }
-        }
-        // Mutable latest fields: name, group, tags
-        for key in ["name", "group", "tags"] {
-            if let Some(val) = record.get(key) {
-                let replace = self
-                    .orders
-                    .get(key)
-                    .is_none_or(|prev| order.cmp_order(prev) == Ordering::Greater);
-                if replace {
-                    match key {
-                        "name" => self.name = val.clone(),
-                        "group" => self.group = val.clone(),
-                        "tags" => self.tags = val.clone(),
-                        _ => {}
-                    }
-                    self.orders.insert(key, order.clone());
+        for (k, dst) in [
+            ("name", &mut self.name),
+            ("group", &mut self.group),
+            ("tags", &mut self.tags),
+        ] {
+            if let Some(v) = rec.get(k) {
+                if ok(&self.orders, k, Ordering::Greater) {
+                    *dst = v.clone();
+                    self.orders.insert(k, ord.clone());
                 }
             }
         }
@@ -3023,6 +2404,20 @@ struct MetaRow {
     writer: String,
     seq: i64,
 }
+impl MetaRow {
+    fn from_row(r: &Row<'_>, o: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            t: r.get(o)?,
+            line: r.get(o + 1)?,
+            op: r.get(o + 2)?,
+            payload: r.get(o + 3)?,
+            attempt: r.get(o + 4)?,
+            rank: r.get(o + 5)?,
+            writer: r.get(o + 6)?,
+            seq: r.get(o + 7)?,
+        })
+    }
+}
 
 struct RecordStatRow {
     attempt: i64,
@@ -3030,6 +2425,17 @@ struct RecordStatRow {
     last_t: Option<f64>,
     first_step: Option<i64>,
     last_step: Option<i64>,
+}
+impl RecordStatRow {
+    fn from_row(r: &Row<'_>, o: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            attempt: r.get(o)?,
+            first_t: r.get(o + 1)?,
+            last_t: r.get(o + 2)?,
+            first_step: r.get(o + 3)?,
+            last_step: r.get(o + 4)?,
+        })
+    }
 }
 
 struct BuiltRunSummary {
@@ -3041,20 +2447,26 @@ struct BuiltRunSummary {
     writer_stats: HashMap<(i64, i64, String), Map<String, Value>>,
 }
 
+#[derive(Default)]
 struct AttemptEntry {
     attempt: i64,
     first_step: Option<i64>,
     last_step: Option<i64>,
     status: Option<String>,
-    times: Vec<f64>,
+    min_t: Option<f64>,
+    max_t: Option<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
+impl AttemptEntry {
+    fn observe_time(&mut self, t: f64) {
+        update_f64_min(&mut self.min_t, t);
+        update_f64_max(&mut self.max_t, t);
+    }
+}
+
 fn build_run_summary(
-    org: &str,
-    project: &str,
-    run: &str,
-    attempt_numbers: &[i64],
+    s: RunScope<'_>,
+    attempt_nums: &[i64],
     meta: &[MetaRow],
     scalar_stats: &[RecordStatRow],
     keys_count: i64,
@@ -3062,47 +2474,40 @@ fn build_run_summary(
     now: f64,
 ) -> BuiltRunSummary {
     let mut attempts: BTreeMap<i64, AttemptEntry> = BTreeMap::new();
-    for &a in attempt_numbers {
+    for &a in attempt_nums {
         attempts.entry(a).or_insert_with(|| AttemptEntry {
             attempt: a,
-            first_step: None,
-            last_step: None,
-            status: None,
-            times: Vec::new(),
+            ..Default::default()
         });
     }
     for row in scalar_stats {
-        let entry = attempts.entry(row.attempt).or_insert_with(|| AttemptEntry {
+        let e = attempts.entry(row.attempt).or_insert_with(|| AttemptEntry {
             attempt: row.attempt,
-            first_step: None,
-            last_step: None,
-            status: None,
-            times: Vec::new(),
+            ..Default::default()
         });
         if let Some(ft) = row.first_t {
-            entry.times.push(ft);
+            e.observe_time(ft);
         }
         if let Some(lt) = row.last_t {
-            entry.times.push(lt);
+            e.observe_time(lt);
         }
-        entry.first_step = row.first_step;
-        entry.last_step = row.last_step;
+        e.first_step = row.first_step;
+        e.last_step = row.last_step;
     }
 
-    let mut config: Map<String, Value> = Map::new();
-    let mut summary: Map<String, Value> = Map::new();
-    let mut config_order: Option<MetaOrder> = None;
-    let mut identity = RunIdentityState::new(run);
-    let mut writer_stats: HashMap<(i64, i64, String), Map<String, Value>> = HashMap::new();
-
+    let mut config = Map::new();
+    let mut summary = Map::new();
+    let mut cfg_ord: Option<MetaOrder> = None;
+    let mut id = RunIdentityState::new(s.2);
+    let mut wstats = HashMap::new();
     for row in meta {
-        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(&row.payload) else {
+        let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(&row.payload) else {
             continue;
         };
-        if let Some(entry) = attempts.get_mut(&row.attempt) {
-            entry.times.push(row.t);
+        if let Some(e) = attempts.get_mut(&row.attempt) {
+            e.observe_time(row.t);
         }
-        let order = MetaOrder::new(
+        let ord = MetaOrder(
             row.attempt,
             row.t,
             row.seq,
@@ -3111,176 +2516,102 @@ fn build_run_summary(
             row.writer.clone(),
         );
         match row.op.as_str() {
-            "start" => identity.apply_start(&record, &order),
-            "config" => {
-                let replace = config_order
+            "start" => id.apply_start(&rec, &ord),
+            "config"
+                if cfg_ord
                     .as_ref()
-                    .is_none_or(|prev| order.cmp_order(prev) == Ordering::Greater);
-                if replace {
-                    if let Some(Value::Object(cfg)) = record.get("config") {
-                        config = cfg.clone();
-                        config_order = Some(order);
-                    }
+                    .is_none_or(|p| ord.cmp_order(p) == Ordering::Greater) =>
+            {
+                if let Some(Value::Object(c)) = rec.get("config") {
+                    config = c.clone();
+                    cfg_ord = Some(ord);
                 }
             }
             "summary" => {
-                if let Some(Value::Object(sum)) = record.get("summary") {
-                    for (k, v) in sum {
-                        summary.insert(k.clone(), v.clone());
-                    }
+                if let Some(Value::Object(m)) = rec.get("summary") {
+                    summary.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
                 }
             }
             "finish" => {
-                if let Some(st) = record.get("status").and_then(Value::as_str) {
-                    if let Some(entry) = attempts.get_mut(&row.attempt) {
-                        entry.status = Some(st.to_owned());
+                if let Some(st) = rec.get("status").and_then(Value::as_str) {
+                    if let Some(e) = attempts.get_mut(&row.attempt) {
+                        e.status = Some(st.to_owned());
                     }
                 }
-                if let Some(Value::Object(sum)) = record.get("summary") {
-                    for (k, v) in sum {
-                        summary.insert(k.clone(), v.clone());
-                    }
+                if let Some(Value::Object(m)) = rec.get("summary") {
+                    summary.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
                 }
             }
             "stats" => {
-                writer_stats.insert((row.attempt, row.rank, row.writer.clone()), record);
+                wstats.insert((row.attempt, row.rank, row.writer.clone()), rec);
             }
             _ => {}
         }
     }
 
-    let mut all_times: Vec<f64> = Vec::new();
-    let mut last_steps: Vec<i64> = Vec::new();
+    let mut started_at = None;
+    let mut updated_at = None;
+    let mut last_step: Option<i64> = None;
     let mut attempt_list = Vec::with_capacity(attempts.len());
-    for entry in attempts.values() {
-        let started_at = entry.times.iter().copied().min_by(f64::total_cmp);
-        all_times.extend_from_slice(&entry.times);
-        if let Some(ls) = entry.last_step {
-            last_steps.push(ls);
+    for e in attempts.values() {
+        if let Some(t) = e.min_t {
+            update_f64_min(&mut started_at, t);
         }
-        let mut aobj = Map::new();
-        aobj.insert("attempt".into(), Value::Number(Number::from(entry.attempt)));
-        aobj.insert("started_at".into(), opt_f64_value(started_at));
-        aobj.insert(
-            "first_step".into(),
-            entry
-                .first_step
-                .map(|s| Value::Number(Number::from(s)))
-                .unwrap_or(Value::Null),
-        );
-        aobj.insert(
-            "last_step".into(),
-            entry
-                .last_step
-                .map(|s| Value::Number(Number::from(s)))
-                .unwrap_or(Value::Null),
-        );
-        aobj.insert(
-            "status".into(),
-            entry
-                .status
-                .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
-        attempt_list.push(Value::Object(aobj));
+        if let Some(t) = e.max_t {
+            update_f64_max(&mut updated_at, t);
+        }
+        if let Some(ls) = e.last_step {
+            last_step = Some(last_step.map_or(ls, |c| c.max(ls)));
+        }
+        attempt_list.push(json!({
+            "attempt": e.attempt, "started_at": opt_f64_value(e.min_t),
+            "first_step": e.first_step, "last_step": e.last_step, "status": e.status,
+        }));
     }
 
-    let latest_entry = attempts.values().next_back();
-    let status = match latest_entry {
-        Some(entry) => {
-            if let Some(ref term) = entry.status {
-                term.clone()
-            } else {
-                let last_t = entry.times.iter().copied().max_by(f64::total_cmp);
-                if let Some(lt) = last_t {
-                    let delta = now - lt;
-                    if (0.0..=300.0).contains(&delta) {
-                        "running".to_owned()
-                    } else {
-                        "unknown".to_owned()
-                    }
+    let status = attempts.values().next_back().map_or_else(
+        || "unknown".to_owned(),
+        |e| {
+            e.status.clone().unwrap_or_else(|| {
+                if e.max_t
+                    .is_some_and(|lt| (0.0..=300.0).contains(&(now - lt)))
+                {
+                    "running".into()
                 } else {
-                    "unknown".to_owned()
+                    "unknown".into()
                 }
-            }
-        }
-        None => "unknown".to_owned(),
+            })
+        },
+    );
+    let duration_s = started_at.zip(updated_at).map(|(a, b)| round_3(b - a));
+    let latest_metrics: Map<String, Value> = latest_rows
+        .iter()
+        .map(|(m, v)| (m.clone(), f64_value(*v)))
+        .collect();
+    let summary_map = match json!({
+        "run_id": s.2, "org_id": s.0, "project_id": s.1,
+        "name": id.name, "group": id.group, "tags": id.tags,
+        "workload_id": id.workload_id, "owner": id.owner, "visibility": id.visibility, "experiment": id.experiment,
+        "status": status, "attempts": attempts.len(),
+        "started_at": opt_f64_value(started_at), "updated_at": opt_f64_value(updated_at), "duration_s": opt_f64_value(duration_s),
+        "last_step": last_step, "keys_count": keys_count, "summary": summary, "latest_metrics": latest_metrics,
+    }) {
+        Value::Object(m) => m,
+        _ => Map::new(),
     };
-
-    let started_at = all_times.iter().copied().min_by(f64::total_cmp);
-    let updated_at = all_times.iter().copied().max_by(f64::total_cmp);
-    let duration_s = match (started_at, updated_at) {
-        (Some(s), Some(u)) => Some(round_3(u - s)),
-        _ => None,
-    };
-    let last_step = last_steps.into_iter().max();
-
-    let mut latest_metrics = Map::new();
-    for (m, v) in latest_rows {
-        latest_metrics.insert(m.clone(), f64_value(*v));
-    }
-
-    let mut result = Map::new();
-    result.insert("run_id".into(), Value::String(run.to_owned()));
-    result.insert("org_id".into(), Value::String(org.to_owned()));
-    result.insert("project_id".into(), Value::String(project.to_owned()));
-    result.insert("name".into(), identity.name);
-    result.insert("group".into(), identity.group);
-    result.insert("tags".into(), identity.tags);
-    result.insert(
-        "workload_id".into(),
-        identity
-            .workload_id
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    result.insert(
-        "owner".into(),
-        identity.owner.map(Value::String).unwrap_or(Value::Null),
-    );
-    result.insert("visibility".into(), Value::String(identity.visibility));
-    result.insert(
-        "experiment".into(),
-        identity
-            .experiment
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    result.insert("status".into(), Value::String(status.clone()));
-    result.insert(
-        "attempts".into(),
-        Value::Number(Number::from(attempts.len())),
-    );
-    result.insert("started_at".into(), opt_f64_value(started_at));
-    result.insert("updated_at".into(), opt_f64_value(updated_at));
-    result.insert("duration_s".into(), opt_f64_value(duration_s));
-    result.insert(
-        "last_step".into(),
-        last_step
-            .map(|s| Value::Number(Number::from(s)))
-            .unwrap_or(Value::Null),
-    );
-    result.insert("keys_count".into(), Value::Number(Number::from(keys_count)));
-    result.insert("summary".into(), Value::Object(summary));
-    result.insert("latest_metrics".into(), Value::Object(latest_metrics));
-
     BuiltRunSummary {
-        summary_map: result,
+        summary_map,
         status,
         updated_at,
         attempt_list,
         config,
-        writer_stats,
+        writer_stats: wstats,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn query_one_series(
     db: &Connection,
-    org: &str,
-    project: &str,
-    run_id: &str,
+    s: RunScope<'_>,
     key: &str,
     x: &str,
     points: usize,
@@ -3290,103 +2621,67 @@ fn query_one_series(
     let rank: i64 = match rank_opt {
         Some(r) => r,
         None => {
-            // Fast PK lookup on latest_scalars; fall back to scalars only for all-nonfinite metrics.
-            let fast_r: Option<i64> = db
-                .query_row(
-                    "SELECT MIN(rank) FROM latest_scalars
-                     WHERE org = ?1 AND project = ?2 AND run = ?3 AND metric = ?4",
-                    params![org, project, run_id, key],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            match fast_r {
+            let p = params![s.0, s.1, s.2, key];
+            let q1 = "SELECT MIN(rank) FROM latest_scalars WHERE org = ?1 AND project = ?2 AND run = ?3 AND metric = ?4";
+            let q2 = "SELECT MIN(rank) FROM scalars JOIN segments USING(segment) WHERE org = ?1 AND project = ?2 AND run = ?3 AND metric = ?4";
+            match query_opt(db, q1, p, |r| r.get(0))?.flatten() {
                 Some(r) => r,
-                None => db
-                    .query_row(
-                        "SELECT MIN(rank) FROM scalars JOIN segments USING(segment)
-                         WHERE org = ?1 AND project = ?2 AND run = ?3 AND metric = ?4",
-                        params![org, project, run_id, key],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten()
-                    .unwrap_or(0),
+                None => query_opt(db, q2, p, |r| r.get(0))?.flatten().unwrap_or(0),
             }
         }
     };
 
-    // Fetch matching scalar segments in exact overwrite order `(attempt, seq, writer)`.
-    let mut segs: Vec<(String, i64)> = Vec::new();
-    let mut distinct_attempts: BTreeSet<i64> = BTreeSet::new();
-    {
-        let mut stmt = db.prepare_cached(
-            "SELECT segment, attempt FROM segments
-             WHERE org = ?1 AND project = ?2 AND run = ?3 AND stream = 'scalars' AND rank = ?4 AND error IS NULL
-             ORDER BY attempt, seq, writer",
-        )?;
-        let mut rows = stmt.query(params![org, project, run_id, rank])?;
-        while let Some(row) = rows.next()? {
-            let seg: String = row.get(0)?;
-            let attempt: i64 = row.get(1)?;
-            distinct_attempts.insert(attempt);
-            segs.push((seg, attempt));
-        }
-    }
+    let mut segs = Vec::new();
+    let mut distinct_att = BTreeSet::new();
+    let sql = "SELECT segment, attempt FROM segments \
+        WHERE org = ?1 AND project = ?2 AND run = ?3 AND stream = 'scalars' AND rank = ?4 AND error IS NULL \
+        ORDER BY attempt, seq, writer";
+    for_each_row(db, sql, params![s.0, s.1, s.2, rank], |r| {
+        let att: i64 = r.get(1)?;
+        distinct_att.insert(att);
+        segs.push((r.get::<_, String>(0)?, att));
+        Ok(())
+    })?;
 
     let need_axes = x != "step" && x != "time";
-    let (values, boundaries, replayed) = if distinct_attempts.len() == 1 && !need_axes {
-        // Fast path for single-attempt runs on `step` or `time`: stream straight from
-        // `scalar_metric(metric, segment, step)` without SQL TEMP B-TREE or BTreeMap clones.
-        let single_attempt = *distinct_attempts.iter().next().unwrap();
-        let mut flat: Vec<(i64, f64, Option<f64>)> = Vec::new();
-        let mut strictly_monotonic = true;
+    let (values, boundaries, replayed) = if distinct_att.len() == 1 && !need_axes {
+        let single_att = *distinct_att.iter().next().unwrap();
+        let x_is_step = x == "step";
+        let mut vals = Vec::with_capacity(segs.len().saturating_mul(512));
+        let mut mono = true;
         let mut prev_step: Option<i64> = None;
-        let mut stmt = db.prepare_cached(
-            "SELECT step, t, value FROM scalars WHERE metric = ?1 AND segment = ?2",
-        )?;
+        let sql = if x_is_step {
+            "SELECT step, value FROM scalars WHERE segment = ?1 AND metric = ?2"
+        } else {
+            "SELECT step, value, t FROM scalars WHERE segment = ?1 AND metric = ?2"
+        };
+        let mut stmt = db.prepare_cached(sql)?;
         for (seg, _) in &segs {
-            let mut rows = stmt.query(params![key, seg])?;
+            let mut rows = stmt.query(params![seg, key])?;
             while let Some(row) = rows.next()? {
                 let step: i64 = row.get(0)?;
-                let t: f64 = row.get(1)?;
-                let val: Option<f64> = row.get(2)?;
-                if let Some(ps) = prev_step {
-                    if step <= ps {
-                        strictly_monotonic = false;
-                        break;
-                    }
+                if prev_step.is_some_and(|ps| step <= ps) {
+                    mono = false;
+                    break;
                 }
                 prev_step = Some(step);
-                flat.push((step, t, val));
+                let ax = if x_is_step {
+                    AxisValue::Int(step)
+                } else {
+                    AxisValue::Float(row.get(2)?)
+                };
+                vals.push((ax, row.get(1)?));
             }
-            if !strictly_monotonic {
+            if !mono {
                 break;
             }
         }
-        if strictly_monotonic {
-            let vals: Vec<(AxisValue, Option<f64>)> = flat
-                .into_iter()
-                .map(|(step, t, val)| {
-                    let ax = if x == "step" {
-                        AxisValue::Int(step)
-                    } else {
-                        AxisValue::Float(t)
-                    };
-                    (ax, val)
-                })
-                .collect();
-            let mut bounds = Vec::new();
-            if let Some(&(first_ax, _)) = vals.first() {
-                let mut b = Map::new();
-                b.insert(
-                    "attempt".into(),
-                    Value::Number(Number::from(single_attempt)),
-                );
-                b.insert("first_x".into(), first_ax.to_json());
-                bounds.push(Value::Object(b));
-            }
-            (vals, bounds, Vec::new())
+        if mono {
+            let b = vals
+                .first()
+                .map(|&(fx, _)| vec![json!({ "attempt": single_att, "first_x": fx.to_json() })])
+                .unwrap_or_default();
+            (vals, b, Vec::new())
         } else {
             query_one_series_general(db, &segs, key, x, include_replayed)?
         }
@@ -3396,43 +2691,47 @@ fn query_one_series(
 
     let n = values.len();
     let downsampled = n > points;
+    let mut nonfinite = 0usize;
     let buckets: Vec<Value> = if !downsampled {
         values
             .iter()
             .map(|&(ax, val)| {
+                nonfinite += usize::from(val.is_none());
                 let v = opt_f64_value(val);
                 Value::Array(vec![ax.to_json(), v.clone(), v.clone(), v])
             })
             .collect()
     } else {
         let mut out = Vec::with_capacity(points);
+        let mut finite = Vec::with_capacity(n / points + 2);
         for i in 0..points {
             let bucket = &values[i * n / points..(i + 1) * n / points];
-            let finite: Vec<f64> = bucket.iter().filter_map(|&(_, v)| v).collect();
-            let avg = aggregates::mean(&finite);
-            let mn = finite.iter().copied().min_by(f64::total_cmp);
-            let mx = finite.iter().copied().max_by(f64::total_cmp);
-            out.push(Value::Array(vec![
+            finite.clear();
+            let (mut mn, mut mx) = (None, None);
+            for &(_, v) in bucket {
+                match v {
+                    Some(fv) => {
+                        finite.push(fv);
+                        update_f64_min(&mut mn, fv);
+                        update_f64_max(&mut mx, fv);
+                    }
+                    None => nonfinite += 1,
+                }
+            }
+            let row = vec![
                 bucket[0].0.to_json(),
-                opt_f64_value(avg),
+                opt_f64_value(aggregates::mean(&finite)),
                 opt_f64_value(mn),
                 opt_f64_value(mx),
-            ]));
+            ];
+            out.push(Value::Array(row));
         }
         out
     };
-    let nonfinite = values.iter().filter(|&&(_, v)| v.is_none()).count();
-
-    let mut out = Map::new();
-    out.insert("key".into(), Value::String(key.to_owned()));
-    out.insert("rank".into(), Value::Number(Number::from(rank)));
-    out.insert("points".into(), Value::Array(buckets));
-    out.insert("downsampled".into(), Value::Bool(downsampled));
-    out.insert("total".into(), Value::Number(Number::from(n)));
-    out.insert("nonfinite".into(), Value::Number(Number::from(nonfinite)));
-    out.insert("attempts".into(), Value::Array(boundaries));
-    out.insert("replayed".into(), Value::Array(replayed));
-    Ok(Value::Object(out))
+    Ok(json!({
+        "key": key, "rank": rank, "points": buckets, "downsampled": downsampled,
+        "total": n, "nonfinite": nonfinite, "attempts": boundaries, "replayed": replayed,
+    }))
 }
 
 #[allow(clippy::type_complexity)]
@@ -3444,208 +2743,125 @@ fn query_one_series_general(
     include_replayed: bool,
 ) -> Result<(Vec<(AxisValue, Option<f64>)>, Vec<Value>, Vec<Value>), IndexError> {
     #[derive(Clone)]
-    struct ScalarPoint {
+    struct Pt {
         step: i64,
         t: f64,
-        value: Option<f64>,
+        val: Option<f64>,
         axes: Option<String>,
-        attempt: i64,
-        order_key: (usize, i64),
+        att: i64,
+        ord: (usize, i64),
     }
 
     let need_axes = x != "step" && x != "time";
-    let mut per_attempt: BTreeMap<i64, BTreeMap<i64, ScalarPoint>> = BTreeMap::new();
-    if need_axes {
-        let mut stmt = db.prepare_cached(
-            "SELECT step, t, value, axes, line FROM scalars WHERE metric = ?1 AND segment = ?2",
-        )?;
-        for (seg_idx, (seg, attempt)) in segs.iter().enumerate() {
-            let by_step = per_attempt.entry(*attempt).or_default();
-            let mut rows = stmt.query(params![key, seg])?;
-            while let Some(row) = rows.next()? {
-                let step: i64 = row.get(0)?;
-                let t: f64 = row.get(1)?;
-                let value: Option<f64> = row.get(2)?;
-                let axes: Option<String> = Some(row.get(3)?);
-                let line: i64 = row.get(4)?;
-                let order_key = (seg_idx, line);
-                let replace = by_step
-                    .get(&step)
-                    .is_none_or(|prev| order_key >= prev.order_key);
-                if replace {
-                    by_step.insert(
-                        step,
-                        ScalarPoint {
-                            step,
-                            t,
-                            value,
-                            axes,
-                            attempt: *attempt,
-                            order_key,
-                        },
-                    );
-                }
-            }
-        }
+    let mut per_att: BTreeMap<i64, BTreeMap<i64, Pt>> = BTreeMap::new();
+    let sql = if need_axes {
+        "SELECT step, t, value, line, axes FROM scalars WHERE segment = ?1 AND metric = ?2"
     } else {
-        let mut stmt = db.prepare_cached(
-            "SELECT step, t, value, line FROM scalars WHERE metric = ?1 AND segment = ?2",
-        )?;
-        for (seg_idx, (seg, attempt)) in segs.iter().enumerate() {
-            let by_step = per_attempt.entry(*attempt).or_default();
-            let mut rows = stmt.query(params![key, seg])?;
-            while let Some(row) = rows.next()? {
-                let step: i64 = row.get(0)?;
-                let t: f64 = row.get(1)?;
-                let value: Option<f64> = row.get(2)?;
-                let line: i64 = row.get(3)?;
-                let order_key = (seg_idx, line);
-                let replace = by_step
-                    .get(&step)
-                    .is_none_or(|prev| order_key >= prev.order_key);
-                if replace {
-                    by_step.insert(
+        "SELECT step, t, value, line FROM scalars WHERE segment = ?1 AND metric = ?2"
+    };
+    let mut stmt = db.prepare_cached(sql)?;
+    for (seg_idx, (seg, att)) in segs.iter().enumerate() {
+        let by_step = per_att.entry(*att).or_default();
+        let mut rows = stmt.query(params![seg, key])?;
+        while let Some(r) = rows.next()? {
+            let step: i64 = r.get(0)?;
+            let ord = (seg_idx, r.get::<_, i64>(3)?);
+            if by_step.get(&step).is_none_or(|p| ord >= p.ord) {
+                let axes = if need_axes { Some(r.get(4)?) } else { None };
+                by_step.insert(
+                    step,
+                    Pt {
                         step,
-                        ScalarPoint {
-                            step,
-                            t,
-                            value,
-                            axes: None,
-                            attempt: *attempt,
-                            order_key,
-                        },
-                    );
-                }
+                        t: r.get(1)?,
+                        val: r.get(2)?,
+                        axes,
+                        att: *att,
+                        ord,
+                    },
+                );
             }
         }
     }
 
-    let mut display: BTreeMap<i64, ScalarPoint> = BTreeMap::new();
-    for by_step in per_attempt.values() {
+    let mut display: BTreeMap<i64, Pt> = BTreeMap::new();
+    for by_step in per_att.values() {
         for (&step, pt) in by_step {
             display.insert(step, pt.clone());
         }
     }
-
-    let x_value = |pt: &ScalarPoint| -> Option<AxisValue> {
-        if x == "step" {
-            Some(AxisValue::Int(pt.step))
-        } else if x == "time" {
-            Some(AxisValue::Float(pt.t))
-        } else {
-            let axes_str = pt.axes.as_deref()?;
-            let map: Map<String, Value> = serde_json::from_str(axes_str).ok()?;
-            map.get(x).and_then(Value::as_f64).map(AxisValue::Float)
-        }
+    let x_val = |pt: &Pt| match x {
+        "step" => Some(AxisValue::Int(pt.step)),
+        "time" => Some(AxisValue::Float(pt.t)),
+        _ => serde_json::from_str::<Map<String, Value>>(pt.axes.as_deref()?)
+            .ok()?
+            .get(x)
+            .and_then(Value::as_f64)
+            .map(AxisValue::Float),
     };
-
-    let mut values: Vec<(AxisValue, Option<f64>)> = Vec::with_capacity(display.len());
-    for pt in display.values() {
-        if let Some(ax) = x_value(pt) {
-            values.push((ax, pt.value));
-        }
-    }
-
-    let mut boundaries = Vec::new();
+    let values = display
+        .values()
+        .filter_map(|pt| x_val(pt).map(|ax| (ax, pt.val)))
+        .collect();
+    let mut bounds = Vec::new();
     let mut replayed = Vec::new();
-    for (&attempt, by_step) in &per_attempt {
-        let mut first_x: Option<AxisValue> = None;
-        let mut old_points: Vec<Value> = Vec::new();
+    for (&att, by_step) in &per_att {
+        let mut first_x = None;
+        let mut old = Vec::new();
         for pt in by_step.values() {
-            let Some(ax) = x_value(pt) else {
-                continue;
-            };
-            if first_x.is_none() {
-                first_x = Some(ax);
-            }
-            if include_replayed {
-                if let Some(winning) = display.get(&pt.step) {
-                    if winning.attempt > attempt {
-                        old_points.push(Value::Array(vec![ax.to_json(), opt_f64_value(pt.value)]));
-                    }
-                }
+            let Some(ax) = x_val(pt) else { continue };
+            first_x.get_or_insert(ax);
+            if include_replayed && display.get(&pt.step).is_some_and(|w| w.att > att) {
+                old.push(Value::Array(vec![ax.to_json(), opt_f64_value(pt.val)]));
             }
         }
         if let Some(fx) = first_x {
-            let mut b = Map::new();
-            b.insert("attempt".into(), Value::Number(Number::from(attempt)));
-            b.insert("first_x".into(), fx.to_json());
-            boundaries.push(Value::Object(b));
+            bounds.push(json!({ "attempt": att, "first_x": fx.to_json() }));
         }
-        if include_replayed && !old_points.is_empty() {
-            let mut r = Map::new();
-            r.insert("attempt".into(), Value::Number(Number::from(attempt)));
-            r.insert("points".into(), Value::Array(old_points));
-            replayed.push(Value::Object(r));
+        if include_replayed && !old.is_empty() {
+            replayed.push(json!({ "attempt": att, "points": old }));
         }
     }
-    Ok((values, boundaries, replayed))
+    Ok((values, bounds, replayed))
 }
 
-fn later_frontiers(
-    db: &Connection,
-    org: &str,
-    project: &str,
-    run_id: &str,
-) -> Result<HashMap<i64, Option<i64>>, IndexError> {
-    let mut stmt = db.prepare_cached(
-        "SELECT s.attempt, MIN(r.step) frontier FROM (
-             SELECT segment, step FROM episode_records
-             UNION ALL SELECT segment, step FROM content_records
-         ) r JOIN segments s USING(segment)
-         WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 GROUP BY s.attempt
-         ORDER BY s.attempt DESC",
-    )?;
-    let mut rows = stmt.query(params![org, project, run_id])?;
+fn load_episode_rows(db: &Connection, s: RunScope<'_>) -> Result<Vec<EpisodeRow>, IndexError> {
+    let p = params![s.0, s.1, s.2];
     let mut later = HashMap::new();
     let mut frontier: Option<i64> = None;
-    while let Some(row) = rows.next()? {
-        let attempt: i64 = row.get(0)?;
-        let cur: Option<i64> = row.get(1)?;
-        later.insert(attempt, frontier);
+    let f_sql = "SELECT s.attempt, MIN(r.step) FROM (SELECT segment, step FROM episode_records UNION ALL SELECT segment, step FROM content_records) r \
+        JOIN segments s USING(segment) WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 GROUP BY s.attempt ORDER BY s.attempt DESC";
+    for_each_row(db, f_sql, p, |r| {
+        let att: i64 = r.get(0)?;
+        let cur: Option<i64> = r.get(1)?;
+        later.insert(att, frontier);
         if let Some(c) = cur {
-            frontier = Some(match frontier {
-                Some(f) => f.min(c),
-                None => c,
-            });
+            frontier = Some(frontier.map_or(c, |f| f.min(c)));
         }
-    }
-    Ok(later)
-}
-
-fn load_episode_rows(
-    db: &Connection,
-    org: &str,
-    project: &str,
-    run_id: &str,
-) -> Result<Vec<EpisodeRow>, IndexError> {
-    let later = later_frontiers(db, org, project, run_id)?;
-    let mut stmt = db.prepare_cached(
-        "SELECT e.payload, e.step, e.line, s.attempt, s.rank, s.writer, s.seq
-         FROM episode_records e JOIN segments s USING(segment)
-         WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3
-         ORDER BY s.attempt, s.seq, e.line, s.writer, s.rank",
-    )?;
-    let mut rows = stmt.query(params![org, project, run_id])?;
+        Ok(())
+    })?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let payload: String = row.get(0)?;
-        let step: Option<i64> = row.get(1)?;
-        let line: i64 = row.get(2)?;
-        let attempt: i64 = row.get(3)?;
-        let rank: i64 = row.get(4)?;
-        let writer: String = row.get(5)?;
-        let seq: i64 = row.get(6)?;
-        let replayed = match (step, later.get(&attempt).copied().flatten()) {
-            (Some(st), Some(fr)) => st >= fr,
-            _ => false,
-        };
-        if let Some(ep) =
-            EpisodeRow::from_json_row(&payload, attempt, rank, writer, seq, line, replayed)
-        {
+    let e_sql = "SELECT e.payload, e.step, e.line, s.attempt, s.rank, s.writer, s.seq FROM episode_records e \
+        JOIN segments s USING(segment) WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 \
+        ORDER BY s.attempt, s.seq, e.line, s.writer, s.rank";
+    for_each_row(db, e_sql, p, |r| {
+        let payload: String = r.get(0)?;
+        let step: Option<i64> = r.get(1)?;
+        let att: i64 = r.get(3)?;
+        let rep =
+            matches!((step, later.get(&att).copied().flatten()), (Some(st), Some(fr)) if st >= fr);
+        if let Some(ep) = EpisodeRow::from_json_row(
+            &payload,
+            att,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(2)?,
+            rep,
+        ) {
             out.push(ep);
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -3654,22 +2870,15 @@ fn validate_episode_filters(
     actor: Option<&str>,
     env: Option<&str>,
 ) -> Result<(), IndexError> {
-    if let Some(k) = kind {
-        if !matches!(k, "train" | "eval") {
-            return Err(IndexError::Validation("invalid episode kind".into()));
-        }
-    }
-    if let Some(a) = actor {
-        if a.chars().count() > 64 {
-            return Err(IndexError::Validation("invalid actor".into()));
-        }
-    }
-    if let Some(e) = env {
-        if e.chars().count() > 128 {
-            return Err(IndexError::Validation("invalid env".into()));
-        }
-    }
-    Ok(())
+    ensure(
+        kind.is_none_or(|k| matches!(k, "train" | "eval")),
+        "invalid episode kind",
+    )?;
+    ensure(
+        actor.is_none_or(|a| a.chars().count() <= 64),
+        "invalid actor",
+    )?;
+    ensure(env.is_none_or(|e| e.chars().count() <= 128), "invalid env")
 }
 
 struct ParsedRichId {
@@ -3680,58 +2889,37 @@ struct ParsedRichId {
     line: Option<i64>,
 }
 
-/// Validate canonical deterministic rich-record id `a<attempt>-r<rank>-<writer>-<seq>-<line>`.
 pub fn validate_rich_id(value: &str) -> Result<(), IndexError> {
-    let _ = parse_rich_id(value)?;
-    Ok(())
+    parse_rich_id(value).map(|_| ())
 }
 
 fn parse_rich_id(value: &str) -> Result<ParsedRichId, IndexError> {
+    let invalid = || IndexError::Validation("invalid tracking record id".into());
     let parts: Vec<&str> = value.split('-').collect();
     if parts.len() != 5 {
-        return Err(IndexError::Validation("invalid tracking record id".into()));
+        return Err(invalid());
     }
-    let attempt_s = parts[0]
-        .strip_prefix('a')
-        .ok_or_else(|| IndexError::Validation("invalid tracking record id".into()))?;
-    let rank_s = parts[1]
-        .strip_prefix('r')
-        .ok_or_else(|| IndexError::Validation("invalid tracking record id".into()))?;
+    let att_s = parts[0].strip_prefix('a').ok_or_else(invalid)?;
+    let rk_s = parts[1].strip_prefix('r').ok_or_else(invalid)?;
     let writer = parts[2];
     let seq_s = parts[3];
     let line_s = parts[4];
-    if attempt_s.is_empty()
-        || rank_s.is_empty()
-        || seq_s.is_empty()
-        || line_s.is_empty()
-        || !attempt_s.bytes().all(|b| b.is_ascii_digit())
-        || !rank_s.bytes().all(|b| b.is_ascii_digit())
-        || !seq_s.bytes().all(|b| b.is_ascii_digit())
-        || !line_s.bytes().all(|b| b.is_ascii_digit())
+    if [att_s, rk_s, seq_s, line_s]
+        .iter()
+        .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
     {
-        return Err(IndexError::Validation("invalid tracking record id".into()));
+        return Err(invalid());
     }
-    let attempt: u32 = attempt_s
-        .parse()
-        .map_err(|_| IndexError::Validation("invalid tracking record id".into()))?;
-    let rank: u32 = rank_s
-        .parse()
-        .map_err(|_| IndexError::Validation("invalid tracking record id".into()))?;
-    let seq: u32 = seq_s
-        .parse()
-        .map_err(|_| IndexError::Validation("invalid tracking record id".into()))?;
-    let name = SegmentName::new(attempt, rank, writer.to_owned(), seq)?;
-    let line_bi = crate::bigint::BigInt::parse_json_int(line_s)
-        .ok_or_else(|| IndexError::Validation("invalid tracking record id".into()))?;
-    let canonical = format!(
+    let att = att_s.parse().map_err(|_| invalid())?;
+    let rk = rk_s.parse().map_err(|_| invalid())?;
+    let seq = seq_s.parse().map_err(|_| invalid())?;
+    let name = SegmentName::new(att, rk, writer.to_owned(), seq)?;
+    let line_bi = crate::bigint::BigInt::parse_json_int(line_s).ok_or_else(invalid)?;
+    let canon = format!(
         "a{}-r{}-{}-{}-{}",
         name.attempt, name.rank, name.writer, name.seq, line_bi
     );
-    if value != canonical {
-        return Err(IndexError::Validation(
-            "non-canonical tracking record id".into(),
-        ));
-    }
+    ensure(value == canon, "non-canonical tracking record id")?;
     Ok(ParsedRichId {
         attempt: i64::from(name.attempt),
         rank: i64::from(name.rank),
@@ -3741,70 +2929,37 @@ fn parse_rich_id(value: &str) -> Result<ParsedRichId, IndexError> {
     })
 }
 
-fn decode_rich_row(row: &Row<'_>) -> Result<Map<String, Value>, rusqlite::Error> {
-    let payload: String = row.get(0)?;
-    let attempt: i64 = row.get(1)?;
-    let rank: i64 = row.get(2)?;
-    let writer: String = row.get(3)?;
-    let seq: i64 = row.get(4)?;
-    let line: i64 = row.get(5)?;
-    let replayed: i64 = row.get(6)?;
-    let mut map: Map<String, Value> = serde_json::from_str(&payload).unwrap_or_default();
-    map.insert("attempt".into(), Value::Number(Number::from(attempt)));
-    map.insert("rank".into(), Value::Number(Number::from(rank)));
-    map.insert("writer".into(), Value::String(writer.clone()));
-    map.insert("seq".into(), Value::Number(Number::from(seq)));
-    map.insert("line".into(), Value::Number(Number::from(line)));
-    map.insert(
+fn decode_rich_row(r: &Row<'_>) -> Result<Map<String, Value>, rusqlite::Error> {
+    let payload: String = r.get(0)?;
+    let att: i64 = r.get(1)?;
+    let rk: i64 = r.get(2)?;
+    let wr: String = r.get(3)?;
+    let seq: i64 = r.get(4)?;
+    let ln: i64 = r.get(5)?;
+    let rep: i64 = r.get(6)?;
+    let mut m: Map<String, Value> = serde_json::from_str(&payload).unwrap_or_default();
+    m.insert("attempt".into(), Value::Number(Number::from(att)));
+    m.insert("rank".into(), Value::Number(Number::from(rk)));
+    m.insert(
         "id".into(),
-        Value::String(format!("a{attempt}-r{rank}-{writer}-{seq}-{line}")),
+        Value::String(format!("a{att}-r{rk}-{wr}-{seq}-{ln}")),
     );
-    map.insert("replayed".into(), Value::Bool(replayed != 0));
-    Ok(map)
+    m.insert("writer".into(), Value::String(wr));
+    m.insert("seq".into(), Value::Number(Number::from(seq)));
+    m.insert("line".into(), Value::Number(Number::from(ln)));
+    m.insert("replayed".into(), Value::Bool(rep != 0));
+    Ok(m)
 }
 
 fn fetch_rich_detail(
     db: &Connection,
-    org: &str,
-    project: &str,
-    run_id: &str,
+    s: RunScope<'_>,
     stream: &str,
-    parsed: &ParsedRichId,
+    p: &ParsedRichId,
 ) -> Result<Option<Map<String, Value>>, IndexError> {
-    let Some(line) = parsed.line else {
-        // Syntactically valid line > i64::MAX simply names an absent row.
-        return Ok(None);
-    };
-    let sql = format!(
-        "{RICH_CTE} SELECT payload, attempt, rank, writer, seq, line, replayed \
-         FROM records WHERE stream = ?4 AND attempt = ?5 AND rank = ?6 \
-         AND writer = ?7 AND seq = ?8 AND line = ?9 LIMIT 1"
-    );
-    let mut stmt = db.prepare_cached(&sql)?;
-    let row = stmt
-        .query_row(
-            params![
-                org,
-                project,
-                run_id,
-                stream,
-                parsed.attempt,
-                parsed.rank,
-                &parsed.writer,
-                parsed.seq,
-                line
-            ],
-            decode_rich_row,
-        )
-        .optional()?;
-    Ok(row)
-}
-
-fn strip_internal_public_keys(map: &mut Map<String, Value>) {
-    map.remove("writer");
-    map.remove("_stream");
-    map.remove("seq");
-    map.remove("line");
+    let Some(line) = p.line else { return Ok(None) };
+    let qp = params![s.0, s.1, s.2, stream, p.attempt, p.rank, &p.writer, p.seq, line];
+    query_opt(db, rich_detail_sql(), qp, decode_rich_row)
 }
 
 #[cfg(test)]
@@ -3813,6 +2968,13 @@ mod tests {
     use crate::format::encode_segment;
     use crate::store::LocalTrackingStore;
     use serde_json::json;
+
+    impl ReadPool {
+        fn stats(&self) -> (usize, usize) {
+            let guard = self.state.lock().unwrap();
+            (guard.idle.len(), guard.checked_out)
+        }
+    }
 
     #[tokio::test]
     async fn test_scan_pool_and_corrupt_isolation() {
@@ -3835,10 +2997,8 @@ mod tests {
             encode_segment(&[
                 json!({"op": "start", "t": 100.0, "name": "PPO", "owner": "alice", "visibility": "private"}),
                 json!({"op": "config", "t": 101.0, "config": {"lr": 0.01}}),
-            ])
-            .unwrap(),
-        )
-        .unwrap();
+            ]).unwrap(),
+        ).unwrap();
         std::fs::write(
             store_dir.join("org/project/run/scalars").join(&seg0),
             b"not gzip",
@@ -3856,14 +3016,16 @@ mod tests {
         assert_eq!(res.ingested_segments, 3);
         assert_eq!(res.errors, 1);
 
-        let detail = index.run_detail("org", "project", "run").unwrap().unwrap();
+        let detail = index
+            .run_detail(RunScope("org", "project", "run"))
+            .unwrap()
+            .unwrap();
         assert_eq!(detail["name"], "PPO");
         assert_eq!(detail["owner"], "alice");
         assert_eq!(detail["visibility"], "private");
         assert_eq!(detail["errors"].as_array().unwrap().len(), 1);
         assert_eq!(detail["keys"], json!(["loss"]));
 
-        // Read pool reuses connections and closes cleanly.
         if let Some(ref pool) = index.read_pool {
             let (idle, checked) = pool.stats();
             assert_eq!(checked, 0);
