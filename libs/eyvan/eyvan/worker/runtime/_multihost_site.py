@@ -12,7 +12,8 @@ import sys
 import time
 import typing as tp
 
-DEFAULT_HEARTBEAT_TIMEOUT_S, DEFAULT_INITIALIZATION_TIMEOUT_S = 900, 600
+DEFAULT_HEARTBEAT_TIMEOUT_S = 900
+DEFAULT_INITIALIZATION_TIMEOUT_S = 600
 INITIALIZATION_TIMEOUT_ENV = "EYVAN_JAX_INIT_TIMEOUT_S"
 HEARTBEAT_TIMEOUT_ENV = "EYVAN_JAX_HEARTBEAT_TIMEOUT_S"
 FATAL_INITIALIZATION_ENV = "EYVAN_JAX_INIT_FATAL"
@@ -26,7 +27,8 @@ GANG_INITIALIZATION_JOINED_MARKER = "eyvan-gang-init-joined"
 GANG_INITIALIZATION_FAILED_MARKER = "eyvan-gang-init-failed"
 GANG_NEVER_FORMED_REASON = "gang-init-never-formed"
 
-_DEADLINE_FRACTION, _ERROR_DETAIL_LIMIT = 0.95, 240
+_DEADLINE_FRACTION = 0.95
+_ERROR_DETAIL_LIMIT = 240
 _OPTIONAL_INITIALIZE_ARGUMENTS = frozenset(("heartbeat_timeout_seconds", "initialization_timeout"))
 terminate_rank: tp.Callable[[int], tp.NoReturn] = os._exit
 
@@ -74,11 +76,9 @@ class GangInitializationPolicy:
                 raise ValueError(f"gang {name} must be positive")
         if not isinstance(fatal, bool):
             raise ValueError("gang initialization fatality must be a boolean")
-        self.initialization_timeout_s, self.heartbeat_timeout_s, self.fatal = (
-            initialization_timeout_s,
-            heartbeat_timeout_s,
-            fatal,
-        )
+        self.initialization_timeout_s = initialization_timeout_s
+        self.heartbeat_timeout_s = heartbeat_timeout_s
+        self.fatal = fatal
 
     def __repr__(self) -> str:
         return (
@@ -220,11 +220,9 @@ def _supported_arguments(initialize: tp.Callable[..., tp.Any], arguments: tp.Map
 def _initialize_distributed(
     distributed: tp.Any, arguments: tp.Mapping[str, tp.Any], *, deadline_s: int, fatal: bool
 ) -> None:
-    rank, processes, started = (
-        os.getenv("JAX_PROCESS_ID") or "unknown",
-        os.getenv("JAX_PROCESS_COUNT") or "unknown",
-        time.monotonic(),
-    )
+    rank = os.getenv("JAX_PROCESS_ID") or "unknown"
+    processes = os.getenv("JAX_PROCESS_COUNT") or "unknown"
+    started = time.monotonic()
     try:
         distributed.initialize(**_supported_arguments(distributed.initialize, arguments))
     except (KeyboardInterrupt, SystemExit):
@@ -264,7 +262,8 @@ def initialize_from_environment() -> None:
     os.environ.pop("EYVAN_JAX_MULTIHOST", None)
     deadline_s = _timeout(INITIALIZATION_TIMEOUT_ENV, DEFAULT_INITIALIZATION_TIMEOUT_S)
     heartbeat_s = _timeout(HEARTBEAT_TIMEOUT_ENV, DEFAULT_HEARTBEAT_TIMEOUT_S)
-    fatal, detection_method = _fatal_initialization(), os.getenv("EYVAN_JAX_CLUSTER_DETECTION", "explicit")
+    fatal = _fatal_initialization()
+    detection_method = os.getenv("EYVAN_JAX_CLUSTER_DETECTION", "explicit")
     if detection_method == "gcetpu":
         args: dict[str, tp.Any] = {
             "cluster_detection_method": "gcetpu",
@@ -272,15 +271,14 @@ def initialize_from_environment() -> None:
             "heartbeat_timeout_seconds": heartbeat_s,
         }
     elif detection_method == "explicit":
-        coord, proc_count, proc_id = (
-            os.getenv("JAX_COORDINATOR_ADDRESS"),
-            os.getenv("JAX_PROCESS_COUNT"),
-            os.getenv("JAX_PROCESS_ID"),
-        )
+        coord = os.getenv("JAX_COORDINATOR_ADDRESS")
+        proc_count = os.getenv("JAX_PROCESS_COUNT")
+        proc_id = os.getenv("JAX_PROCESS_ID")
         if not coord or proc_count is None or proc_id is None:
             raise RuntimeError("Eyvan multi-host JAX workload is missing distributed process configuration")
         try:
-            num_processes, rank = int(proc_count), int(proc_id)
+            num_processes = int(proc_count)
+            rank = int(proc_id)
         except ValueError as exc:
             raise RuntimeError("Eyvan multi-host JAX process configuration must be integers") from exc
         if num_processes == 1 and rank == 0:

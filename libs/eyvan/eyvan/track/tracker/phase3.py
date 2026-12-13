@@ -37,19 +37,24 @@ from eyvan.track._rich import MAX_BLOB_BYTES
 from eyvan.track._store import TrackingStore, TrackingStoreError
 
 Record = dict[str, tp.Any]
-_OptStr, _OptInt, _OptStore = str | None, int | None, TrackingStore | None
-_Scope, _Conn = tuple[str, ...], sqlite3.Connection
+_OptStr = str | None
+_OptInt = int | None
+_OptStore = TrackingStore | None
+_Scope = tuple[str, ...]
+_Conn = sqlite3.Connection
 _VALID_VIS = frozenset(("private", "shared", "team"))
-_MAX_I64, _MIN_I64, _DROP_KEYS = 2**63 - 1, -(2**63), ("keys", "rate", "invalid", "queue")
-_DIGITS, _ID = re.compile(r"(\d+)"), re.compile(r"a([0-9]+)-r([0-9]+)-([0-9a-f]{12})-([0-9]+)-([0-9]+)")
+_MAX_I64 = 2**63 - 1
+_MIN_I64 = -(2**63)
+_DROP_KEYS = ("keys", "rate", "invalid", "queue")
+_DIGITS = re.compile(r"(\d+)")
+_ID = re.compile(r"a([0-9]+)-r([0-9]+)-([0-9a-f]{12})-([0-9]+)-([0-9]+)")
 _HIST_META = tuple("step attempt n under over nonfinite min max mean std".split())
 _META_COLS = ("attempt", "rank", "writer", "seq", "line")
-_SCOPE_WHERE, _RICH_COLS = (
-    "s.org = ? AND s.project = ? AND s.run = ?",
-    "attempt, rank, writer, seq, line, stream, replayed",
-)
+_SCOPE_WHERE = "s.org = ? AND s.project = ? AND s.run = ?"
+_RICH_COLS = "attempt, rank, writer, seq, line, stream, replayed"
 _ORDER = "t DESC, attempt DESC, seq DESC, line DESC, writer DESC, rank DESC"
-_TOOLS_RE, _WS_RE = re.compile(r"<tools>[\s\S]*?</tools>", re.IGNORECASE), re.compile(r"\s+")
+_TOOLS_RE = re.compile(r"<tools>[\s\S]*?</tools>", re.IGNORECASE)
+_WS_RE = re.compile(r"\s+")
 _USER_PATTERNS = (
     re.compile(r"<\|im_start\|>user[ \t]*\n?([\s\S]*?)(?:<\|im_end\|>|$)"),
     re.compile(r"<\|start_header_id\|>user<\|end_header_id\|>\s*([\s\S]*?)(?:<\|eot_id\|>|$)"),
@@ -160,7 +165,8 @@ def _kind_or_bool(v: object, *, is_bool: bool = False) -> tp.Any:
     return v
 
 
-_OPT_INT, _OPT_STEP = _opt(integer), _opt(partial(integer, minimum=0, maximum=_MAX_I64))
+_OPT_INT = _opt(integer)
+_OPT_STEP = _opt(partial(integer, minimum=0, maximum=_MAX_I64))
 _TYPES: dict[str, tp.Callable[[object], tp.Any]] = {"metric": metric, "finite": finite, "opt_finite": _opt(finite)}
 _TYPES |= {"encoded": encoded, "axes": axes, "kind": _kind_or_bool, "opt_bool": partial(_kind_or_bool, is_bool=True)}
 _TYPES |= {"blob": blob_ref, "opt_blob": _opt(blob_ref), "opt_text": text, "enc_map": _enc_map}
@@ -204,7 +210,8 @@ _MEDIA_SPEC = _schema("key:metric blob:blob caption:t1024")
 
 
 def validate_meta(record: dict[str, object]) -> dict[str, tp.Any] | None:
-    t, op = finite(record.get("t")), record.get("op")
+    t = finite(record.get("t"))
+    op = record.get("op")
     ensure(isinstance(op, str), "metadata operation must be a string")
     if op not in META_OPS:
         return None
@@ -212,7 +219,8 @@ def validate_meta(record: dict[str, object]) -> dict[str, tp.Any] | None:
         ensure(record.get("fmt", FORMAT_VERSION) == FORMAT_VERSION, "unsupported format version")
         ids = ("name", "group", "workload_id", "owner", "experiment")
         ensure(all(record.get(f) is None or isinstance(record[f], str) for f in ids), "invalid identity")
-        vis, tags = record.get("visibility"), record.get("tags")
+        vis = record.get("visibility")
+        tags = record.get("tags")
         ensure(vis is None or (isinstance(vis, str) and vis in _VALID_VIS), "invalid visibility")
         ensure("tags" not in record or (isinstance(tags, list) and all(isinstance(x, str) for x in tags)), "bad tags")
     elif op in {"config", "summary"}:
@@ -252,12 +260,14 @@ def _rollout(rec: Record) -> Record:
     ensure("tracks" in rec, "incomplete tracking record")
     out = _parse(rec, _ROLL_SPEC)
     ensure(out["fps"] is None or out["fps"] > 0, "fps must be positive")
-    ln, tracks = out["length"], rec["tracks"]
+    ln = out["length"]
+    tracks = rec["tracks"]
     ensure(isinstance(tracks, dict) and len(tracks) <= 32, "rollout tracks must be an object <= 32")
     norm_t = {}
     for n, vs in tracks.items():
         norm_t[metric(n)] = [encoded(v) if v is not None else None for v in _check_list(vs, "track len", exact=ln)]
-    ra, rn = rec.get("actions"), rec.get("action_names")
+    ra = rec.get("actions")
+    rn = rec.get("action_names")
     acts = None if ra is None else [_OPT_INT(v) for v in _check_list(ra, "action len mismatch", exact=ln)]
     names = None if rn is None else [text(v, required=True) for v in _check_list(rn, "bad action names", hi=256)]
     return {**out, "tracks": norm_t, "actions": acts, "action_names": names}
@@ -331,7 +341,9 @@ def percentile(values: tp.Sequence[float | int], q: float) -> float | None:
     ordered = sorted(values)
     pos = (len(ordered) - 1) * q
     lo = math.floor(pos)
-    frac, left, right = pos - lo, ordered[lo], ordered[min(lo + 1, len(ordered) - 1)]
+    frac = pos - lo
+    left = ordered[lo]
+    right = ordered[min(lo + 1, len(ordered) - 1)]
     if (sc := max(abs(left), abs(right))) == 0:
         return 0.0
     return _safe_fin(lambda: sc * math.fsum((left / sc * (1 - frac), right / sc * frac)))
@@ -371,7 +383,8 @@ def _lags(rows: tp.Iterable[Record]) -> list[int]:
 def _histogram_grid(columns: list[Record], bins: int) -> tuple[list[float], list[Record]]:
     if not columns:
         return [], []
-    lo, hi = min(r["edges"][0] for r in columns), max(r["edges"][-1] for r in columns)
+    lo = min(r["edges"][0] for r in columns)
+    hi = max(r["edges"][-1] for r in columns)
     lo, hi = (lo - 0.5, hi + 0.5) if lo == hi else (lo, hi)
     grid = [math.fsum((lo * (1 - i / bins), hi * (i / bins))) for i in range(bins + 1)]
     out = []
@@ -390,11 +403,14 @@ def _histogram_grid(columns: list[Record], bins: int) -> tuple[list[float], list
 
 def _curve_buckets(rows: list[Record], *, metric_name: str, x: str, points: int) -> list[Record]:
     ordered = sorted([(v, r) for r in rows if (v := _axis(r, x)) is not None], key=lambda p: (p[0], *_ep_ord(p[1])))
-    n, b, field = len(ordered), min(points, len(ordered)), ("ret" if metric_name == "return" else "length")
+    n = len(ordered)
+    b = min(points, len(ordered))
+    field = "ret" if metric_name == "return" else "length"
     buckets = []
     for i in range(b):
         sel = ordered[i * n // b : (i + 1) * n // b]
-        recs, xs = [r for _, r in sel], [v for v, _ in sel]
+        recs = [r for _, r in sel]
+        xs = [v for v, _ in sel]
         vals = _finite(r[field] for r in recs)
         lo, hi = (min(vals), max(vals)) if vals else (None, None)
         item: Record = {"x": mean(xs), "x_min": min(xs), "x_max": max(xs), "count": len(recs)}
@@ -412,7 +428,8 @@ def _eval_groups(rows: list[Record]) -> list[Record]:
             groups.setdefault((f, r[f]), []).append(r)
     result = []
     for eps in groups.values():
-        first, vals = min(eps, key=_ep_ord), _finite(r["ret"] for r in eps)
+        first = min(eps, key=_ep_ord)
+        vals = _finite(r["ret"] for r in eps)
         lo, hi = (min(vals), max(vals)) if vals else (None, None)
         item = {f: first[f] for f in ("checkpoint", "policy_version", "step")}
         item.update(count=len(eps), mean_return=mean(vals), std_return=population_std(vals), min_return=lo)
@@ -432,11 +449,14 @@ def _breakdown(rows: list[Record], *, kind: str, last: int) -> Record:
         if r["kind"] == kind:
             actors.setdefault(r["actor"], []).append(r)
             envs.setdefault(r["env"], []).append(r)
-    a_res, e_res = [], []
+    a_res = []
+    e_res = []
     for actor in sorted(actors, key=_nat_key):
         ar = actors[actor]
         win = sorted(ar, key=_ep_ord)[-last:]
-        vals, latest, lags = _finite(r["ret"] for r in win), win[-1], _lags(win)
+        vals = _finite(r["ret"] for r in win)
+        latest = win[-1]
+        lags = _lags(win)
         lret = latest["ret"] if isinstance(latest["ret"], int | float) else None
         item: Record = {"actor": actor, "count": len(ar), "window": len(win), "mean_return": mean(vals)}
         item.update(
@@ -506,9 +526,11 @@ def _rpage(
     order: str = _ORDER,
 ) -> tuple[list[Record], int]:
     db, sc = ctx
-    cond, args = f"stream = ? AND {where}", (stream, *params)
+    cond = f"stream = ? AND {where}"
+    args = (stream, *params)
     total = _rselect(db, sc, "COUNT(*)", cond, args).fetchone()[0]
-    col, p = ("summary" if summary else "payload"), (*args, page[0], min(page[1], _MAX_I64))
+    col = "summary" if summary else "payload"
+    p = (*args, page[0], min(page[1], _MAX_I64))
     rows = _rselect(db, sc, f"{col}, {_RICH_COLS}", cond, p, f"ORDER BY {order} LIMIT ? OFFSET ?")
     return [_rdecode(r, summary=summary) for r in rows], total
 
@@ -534,7 +556,8 @@ def detail_fields(db: _Conn, scope: _Scope) -> Record:
     )
     if db.execute(sql, scope).fetchone() is None:
         return {"rollouts": 0, "completion_groups": 0, "table_keys": [], "media_keys": []}
-    counts, keys = {"rollouts": 0, "completions": 0}, {"tables": set(), "media": set()}
+    counts = {"rollouts": 0, "completions": 0}
+    keys = {"tables": set(), "media": set()}
     proj = "stream, CASE WHEN stream IN ('tables', 'media') THEN json_extract(summary, '$.key') END name, COUNT(*)"
     for stream, name, cnt in _rselect(db, scope, proj, "NOT replayed", tail="GROUP BY stream, name"):
         if stream in counts:
@@ -586,7 +609,10 @@ def extract_prompt_preview(prompt: str, *, max_len: int = 240) -> str:
     if cand is None:
         lines = prompt.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         if len(lines) >= 3 and lines[0].strip().lower() in {"system", "developer", "user"}:
-            bounds, in_tools, in_fence, roles = [], False, False, {"system", "developer", "user", "assistant", "tool"}
+            bounds = []
+            in_tools = False
+            in_fence = False
+            roles = {"system", "developer", "user", "assistant", "tool"}
             for idx, line in enumerate(lines):
                 tr = line.strip()
                 if tr.startswith(("```", "~~~")):
@@ -621,15 +647,18 @@ def build_summary_json(stream: str, record: Record) -> str:
     if stream == "completions":
         summary = completion_summary({**record, "id": "", "attempt": 0, "rank": 0, "replayed": False})
         skeys = ("reward", "rewards", "tokens", "truncated")
-        summary["_stats"], refs = [{k: r[k] for k in skeys} for r in record["responses"]], []
+        summary["_stats"] = [{k: r[k] for k in skeys} for r in record["responses"]]
+        refs = []
     elif stream == "rollouts":
         summary = _strip(record, {"tracks", "actions"})
         summary["track_names"] = sorted(record["tracks"])
         refs = [record["video"]] if record["video"] is not None else []
     elif stream == "tables":
-        summary, refs = {"key": record["key"]}, [c for cells in record["rows"] for c in cells if isinstance(c, dict)]
+        summary = {"key": record["key"]}
+        refs = [c for cells in record["rows"] for c in cells if isinstance(c, dict)]
     else:
-        summary, refs = record.copy(), [record["blob"]]
+        summary = record.copy()
+        refs = [record["blob"]]
     summary["_refs"] = refs
     return encode_json(summary)
 
@@ -647,7 +676,8 @@ def populate_summaries(db: _Conn) -> None:
 def annotate_availability(result: tp.Any, store: _OptStore, scope: _Scope) -> tp.Any:
     if store is None:
         return result
-    prefix, keys = "/".join(scope) + "/blobs/", None
+    prefix = "/".join(scope) + "/blobs/"
+    keys = None
 
     def visit(val: tp.Any) -> tp.Any:
         nonlocal keys
@@ -766,7 +796,8 @@ class _RichQueryMixin:
         with self._scoped_db(org, project, run_id) as ctx:
             if ctx is None:
                 return None
-            all_rows, sc = episode_rows(*ctx), ctx[1]
+            all_rows = episode_rows(*ctx)
+            sc = ctx[1]
         rows = [r for r in all_rows if r["kind"] == kind]
         rows = [r for r in rows if (actor is None or r["actor"] == actor) and (env is None or r["env"] == env)]
         vis = [r for r in rows if not r["replayed"] and _axis(r, x) is not None]
@@ -889,7 +920,9 @@ class _RichQueryMixin:
                 row = _rdecode(sel, summary=True)
                 by_step.setdefault(row["step"], []).append(row)
         steps = sorted(by_step)
-        n, b, buckets = len(steps), min(points, len(steps)), []
+        n = len(steps)
+        b = min(points, len(steps))
+        buckets = []
         for i in range(b):
             chosen = steps[i * n // b : (i + 1) * n // b]
             groups = [r for st in chosen for r in by_step[st]]

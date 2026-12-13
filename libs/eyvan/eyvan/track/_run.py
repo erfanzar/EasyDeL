@@ -37,13 +37,24 @@ from eyvan.track._store import (
 )
 
 VALID_VISIBILITIES: tuple[str, ...] = ("private", "shared", "team")
-DEFAULT_LOCAL_STORE, DEFAULT_SPILL_DIR, DEFAULT_ORG = "~/.eyvan/tracking", "~/.eyvan/tracking-spill", "default"
+DEFAULT_LOCAL_STORE = "~/.eyvan/tracking"
+DEFAULT_SPILL_DIR = "~/.eyvan/tracking-spill"
+DEFAULT_ORG = "default"
 
-_KEY, _SLUG_UNSAFE = _rich._KEY, re.compile(r"[^A-Za-z0-9._-]+")
-_PREFIX_UNSAFE, _COLLAPSE_DASH = re.compile(r"[^a-z0-9-]+"), re.compile(r"-{2,}")
-_MAX_NAME, _MAX_TAGS, _MAX_JSON_DEPTH = 256, 64, 32
-_STATS_INTERVAL_S, _HEARTBEAT_INTERVAL_S, _DEFAULT_FINISH_TIMEOUT_S = 60.0, 120.0, 30.0
-_MAX_EXTRA, _MAX_ACTOR, _MAX_ENV, _MAX_CHECKPOINT = 32, 64, 128, 256
+_KEY = _rich._KEY
+_SLUG_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+_PREFIX_UNSAFE = re.compile(r"[^a-z0-9-]+")
+_COLLAPSE_DASH = re.compile(r"-{2,}")
+_MAX_NAME = 256
+_MAX_TAGS = 64
+_MAX_JSON_DEPTH = 32
+_STATS_INTERVAL_S = 60.0
+_HEARTBEAT_INTERVAL_S = 120.0
+_DEFAULT_FINISH_TIMEOUT_S = 30.0
+_MAX_EXTRA = 32
+_MAX_ACTOR = 64
+_MAX_ENV = 128
+_MAX_CHECKPOINT = 256
 _FLOAT_TYPE_SET = frozenset((float,))
 
 _ADJECTIVES = tuple(
@@ -62,7 +73,9 @@ _NOUNS = tuple(
     "tern thistle tiger tundra valley vortex walrus wren zephyr".split()
 )
 
-_OptStr, _OptInt, _OptMap = str | None, int | None, tp.Mapping[str, object] | None
+_OptStr = str | None
+_OptInt = int | None
+_OptMap = tp.Mapping[str, object] | None
 _Spilled = tuple[Path, Path, str, int]
 Clock: tp.TypeAlias = tp.Callable[[], float]
 
@@ -72,11 +85,14 @@ def generate_run_name(*, prefix: _OptStr = None, seed: _OptInt = None) -> str:
     ensure(prefix is None or isinstance(prefix, str), "prefix must be a string or None", TypeError)
     ensure(seed is None or (not isinstance(seed, bool) and isinstance(seed, int)), "seed must be int or None", TypeError)
     if seed is None:
-        a, n = _ADJECTIVES[secrets.randbelow(len(_ADJECTIVES))], _NOUNS[secrets.randbelow(len(_NOUNS))]
+        a = _ADJECTIVES[secrets.randbelow(len(_ADJECTIVES))]
+        n = _NOUNS[secrets.randbelow(len(_NOUNS))]
         num = secrets.randbelow(99) + 1
     else:
         rng = random.Random(seed)
-        a, n, num = rng.choice(_ADJECTIVES), rng.choice(_NOUNS), rng.randint(1, 99)
+        a = rng.choice(_ADJECTIVES)
+        n = rng.choice(_NOUNS)
+        num = rng.randint(1, 99)
     base = f"{a}-{n}-{num}"
     if prefix is None:
         return base
@@ -89,7 +105,8 @@ def generate_run_name(*, prefix: _OptStr = None, seed: _OptInt = None) -> str:
 
 class _UnavailableTrackingStore:
     def __init__(self, root: str, reason: str) -> None:
-        self.root, self._reason = root, reason
+        self.root = root
+        self._reason = reason
 
     def _fail(self, *_a: object, **_kw: object) -> tp.NoReturn:
         raise TrackingStoreError(f"tracking store {self.root!r} is unavailable: {self._reason}")
@@ -137,7 +154,8 @@ class _Upload:
 
     def ensure_bytes(self) -> bytes:
         if self.data is None:
-            self.data, self.raw_records = fmt.encode_segment(self.raw_records or ()), None
+            self.data = fmt.encode_segment(self.raw_records or ())
+            self.raw_records = None
         return self.data
 
 
@@ -200,34 +218,59 @@ def _install_excepthook() -> None:
             _UNCAUGHT = True
             prev(exc_type, exc, tb)
 
-        sys.excepthook, _HOOK_INSTALLED = hook, True
+        sys.excepthook = hook
+        _HOOK_INSTALLED = True
 
 
 class Run:
     """One tracked run as seen by this process (one attempt of one rank)."""
 
     def __init__(self, spec: dict[str, tp.Any]) -> None:
-        self.id, self.name, self.group, self.tags = spec["run_id"], spec["name"], spec["group"], spec["tags"]
-        self.attempt, self.rank, self.workload_id = spec["attempt"], spec["rank"], spec["workload_id"]
-        self.owner, self.visibility, self.experiment = spec["owner"], spec["visibility"], spec["experiment"]
-        self.active, self.episodes_active = spec["active"], spec["episodes_active"]
-        self._store, self._spill_dir, self._limits = spec["store"], spec["spill_dir"], spec["limits"]
-        self._flush_interval_s, self._clock, self._writer = spec["flush_interval_s"], spec["clock"], secrets.token_hex(6)
-        self._lock, self._spill_lock = threading.Lock(), threading.Lock()
+        self.id = spec["run_id"]
+        self.name = spec["name"]
+        self.group = spec["group"]
+        self.tags = spec["tags"]
+        self.attempt = spec["attempt"]
+        self.rank = spec["rank"]
+        self.workload_id = spec["workload_id"]
+        self.owner = spec["owner"]
+        self.visibility = spec["visibility"]
+        self.experiment = spec["experiment"]
+        self.active = spec["active"]
+        self.episodes_active = spec["episodes_active"]
+        self._store = spec["store"]
+        self._spill_dir = spec["spill_dir"]
+        self._limits = spec["limits"]
+        self._flush_interval_s = spec["flush_interval_s"]
+        self._clock = spec["clock"]
+        self._writer = secrets.token_hex(6)
+        self._lock = threading.Lock()
+        self._spill_lock = threading.Lock()
         self._batches: deque[_UploadBatch] = deque()
         self._inflight: list[_UploadBatch] = []
-        self._blob_queue, self._spill_backlog = [], []
+        self._blob_queue = []
+        self._spill_backlog = []
         self._upload_pending = self._pending = self._next_step = self._records = self._spilled = self._seq = 0
         self._rollout_calls = self._completion_groups = self._blob_total = 0
         self._buffers: dict[str, list[dict[str, object]]] = {s: [] for s in fmt.STREAMS}
-        self._keys, self._valid_keys, self._hist_keys = set(), set(), set()
-        self._table_keys, self._media_keys, self._blob_shas = set(), set(), set()
+        self._keys = set()
+        self._valid_keys = set()
+        self._hist_keys = set()
+        self._table_keys = set()
+        self._media_keys = set()
+        self._blob_shas = set()
         self._valid_key_cap = max(self._limits.max_keys, 4096)
-        self._rates, self._config = {}, {}
-        self._rate_second, self._rate_count = -1, 0
+        self._rates = {}
+        self._config = {}
+        self._rate_second = -1
+        self._rate_count = 0
         self._dropped = {"keys": 0, "rate": 0, "invalid": 0, "queue": 0}
-        self._stats_dirty, self._last_stats, self._finished = False, self._clock(), False
-        self._stop, self._wake, self._thread = threading.Event(), threading.Event(), None
+        self._stats_dirty = False
+        self._last_stats = self._clock()
+        self._finished = False
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread = None
         if not (self.active or self.episodes_active):
             return
         if self.active:
@@ -264,7 +307,8 @@ class Run:
     def _validate_axes(self, axes: _OptMap) -> tuple[dict[str, float], int]:
         if axes is None or (type(axes) is dict and not axes):
             return {}, 0
-        vk, isf = self._valid_keys, math.isfinite
+        vk = self._valid_keys
+        isf = math.isfinite
         if type(axes) is dict:
             if len(axes) == 1:
                 ax, raw = next(iter(axes.items()))
@@ -279,7 +323,8 @@ class Run:
                 return axes.copy(), 0
         else:
             ensure(isinstance(axes, tp.Mapping), "axes must be a mapping of axis names to numbers", TypeError)
-        kept, inv = {}, 0
+        kept = {}
+        inv = 0
         for ax, raw in axes.items():
             self._validate_name(ax, "axis name")
             if isf(fv := _rich.number(ax, raw)):
@@ -294,7 +339,8 @@ class Run:
             return
         if step is not None and (type(step) is not int or step < 0):
             _check_step(step)
-        vk, isf = self._valid_keys, math.isfinite
+        vk = self._valid_keys
+        isf = math.isfinite
         if (
             type(values) is dict
             and vk.issuperset(values)
@@ -304,7 +350,8 @@ class Run:
             encoded: dict[str, float | str] = values.copy()
         else:
             ensure(type(values) is dict or isinstance(values, tp.Mapping), "values must be a mapping", TypeError)
-            isnan, encoded = math.isnan, {}
+            isnan = math.isnan
+            encoded = {}
             for key, val in values.items():
                 self._validate_name(key, "metric key")
                 vt = type(val)
@@ -329,7 +376,8 @@ class Run:
             if step >= self._next_step:
                 self._next_step = step + 1
             if (sec := int(now)) != self._rate_second:
-                self._rate_second, self._rate_count = sec, 0
+                self._rate_second = sec
+                self._rate_count = 0
             if self._rate_count >= self._limits.max_records_per_s:
                 self._dropped["rate"] += 1
                 return
@@ -338,7 +386,8 @@ class Run:
             if keys.issuperset(encoded):
                 kept = encoded
             else:
-                kept, max_k = {}, self._limits.max_keys
+                kept = {}
+                max_k = self._limits.max_keys
                 for k, v in encoded.items():
                     if k not in keys:
                         if len(keys) >= max_k:
@@ -359,7 +408,9 @@ class Run:
     def _submit(
         self, stream: str, rname: str, payload: dict[str, object], step: _OptInt, active: bool, **opt: tp.Any
     ) -> tp.Any:
-        media, bfield, aid = opt.get("media"), opt.get("blob_field", "blob"), opt.get("auto_id")
+        media = opt.get("media")
+        bfield = opt.get("blob_field", "blob")
+        aid = opt.get("auto_id")
         if not active or self._finished:
             return None
         lim = opt.get("rate_limit") or self._limits.max_records_per_s
@@ -477,7 +528,8 @@ class Run:
             for k, v in extra.items():
                 extras[self._validate_name(k, "extra field")] = fmt.encode_value(_rich.number(k, v))
         xm, inv = self._validate_axes(axes)
-        oi, lb = _rich.optional_int, _rich.label
+        oi = _rich.optional_int
+        lb = _rich.label
         body: dict[str, object] = {"ret": fmt.encode_value(val), "length": oi(length, "length", minimum=0)}
         body.update(success=success, kind=kind, seed=seed, actor=lb(actor, "actor", _MAX_ACTOR))
         body.update(env=lb(env, "env", _MAX_ENV), checkpoint=lb(checkpoint, "checkpoint", _MAX_CHECKPOINT))
@@ -512,7 +564,8 @@ class Run:
         ensure(kind in fmt.EPISODE_KINDS, f"kind must be one of {', '.join(fmt.EPISODE_KINDS)}")
         _check_step(step)
         body = _rich.rollout_body(steps, tracks, actions, action_names)
-        ep_id, lb = _rich.label(episode_id, "episode_id"), _rich.label
+        ep_id = _rich.label(episode_id, "episode_id")
+        lb = _rich.label
         body.update(actor=lb(actor, "actor", _MAX_ACTOR), env=lb(env, "env", _MAX_ENV), kind=kind)
         body["policy_version"] = _rich.optional_int(policy_version, "policy_version", minimum=0)
         fps_v = None if fps is None else _rich.number("fps", fps)
@@ -561,7 +614,8 @@ class Run:
         self._validate_name(key, "table key")
         _check_step(step)
         names, cells, clipped = _rich.table_body(rows, columns)
-        pl, kg = {"key": key, "columns": names, "rows": cells}, (self._table_keys, key, self._limits.max_media_keys)
+        pl = {"key": key, "columns": names, "rows": cells}
+        kg = (self._table_keys, key, self._limits.max_media_keys)
         self._submit(fmt.STREAM_TABLES, "table", pl, step, self.active, invalid=clipped, key_gate=kg)
 
     def media(
@@ -582,7 +636,8 @@ class Run:
         if (media := self._read_media(data_or_path, content_type, active=self.active)) is None:
             return None
         pl: dict[str, object] = {"key": key, "caption": None if txt is None else txt[0]}
-        kg, inv = (self._media_keys, key, self._limits.max_media_keys), (int(txt[1]) if txt else 0)
+        kg = (self._media_keys, key, self._limits.max_media_keys)
+        inv = int(txt[1]) if txt else 0
         res = self._submit(fmt.STREAM_MEDIA, "media", pl, step, self.active, invalid=inv, key_gate=kg, media=media)
         return res if isinstance(res, dict) else None
 
@@ -682,7 +737,8 @@ class Run:
         return True
 
     def _stats_rec_locked(self) -> dict[str, object]:
-        self._stats_dirty, self._last_stats = False, self._clock()
+        self._stats_dirty = False
+        self._last_stats = self._clock()
         rec = {"op": fmt.META_STATS, "t": self._last_stats, "records": self._records}
         return {**rec, "dropped": dict(self._dropped), "spilled": self._spilled}
 
@@ -699,7 +755,9 @@ class Run:
                 self._buffers[fmt.STREAM_META].append(self._stats_rec_locked())
             pls = [_Upload(k, d, 0, blob=True) for k, d in self._blob_queue]
             pls += [_Upload(self._seg_key_locked(s), None, len(r), raw_records=r) for s, r in self._buffers.items() if r]
-            self._blob_queue, self._buffers, self._pending = [], {s: [] for s in fmt.STREAMS}, 0
+            self._blob_queue = []
+            self._buffers = {s: [] for s in fmt.STREAMS}
+            self._pending = 0
             batch = _UploadBatch(pls)
             self._upload_pending += sum(max(1, p.records) for p in pls)
             self._inflight.append(batch)
@@ -717,7 +775,8 @@ class Run:
     def _flush(self, force_stats: bool, timeout: float | None, *, final: bool = False, status: _OptStr = None) -> bool:
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         batch = self._drain(force_stats=force_stats)
-        batch.final, batch.terminal = final, status
+        batch.final = final
+        batch.terminal = status
         with self._lock:
             closed = self._finished and not final
             if final:
@@ -759,7 +818,8 @@ class Run:
         with batch.retain_lock:
             if batch.done.is_set():
                 return
-            batch.expired, batch.clean = True, False
+            batch.expired = True
+            batch.clean = False
             for p in batch.payloads:
                 self._retain(p)
             if batch.final and not batch.finalized:
@@ -821,7 +881,8 @@ class Run:
 
     def _spill_bytes(self, key: str, data: bytes, records: int) -> bool:
         stem = key.replace("/", "__")
-        payload, marker = self._spill_dir / f"{stem}.seg", self._spill_dir / f"{stem}.json"
+        payload = self._spill_dir / f"{stem}.seg"
+        marker = self._spill_dir / f"{stem}.json"
         try:
             with self._spill_lock:
                 self._spill_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -985,12 +1046,15 @@ def replay_spill(spill_dir: str | os.PathLike[str], *, store_uri: _OptStr = None
     if not root.exists():
         return ReplayResult(replayed=0, failed=0)
     stores: dict[str, TrackingStore] = {}
-    replayed, failed, errors = 0, 0, []
+    replayed = 0
+    failed = 0
+    errors = []
     for marker in sorted(root.rglob("*.json")):
         payload = marker.with_suffix(".seg")
         try:
             meta = json.loads(marker.read_text())
-            key, target = meta["key"], store_uri or meta["store"]
+            key = meta["key"]
+            target = store_uri or meta["store"]
             ensure(isinstance(key, str) and isinstance(target, str), "spill marker missing key or store")
             (stores.get(target) or stores.setdefault(target, store_for_uri(target))).put(key, payload.read_bytes())
         except Exception as exc:
@@ -1004,6 +1068,13 @@ def replay_spill(spill_dir: str | os.PathLike[str], *, store_uri: _OptStr = None
     return ReplayResult(replayed=replayed, failed=failed, errors=tuple(errors))
 
 
-__all__ = tuple(
-    "DEFAULT_LOCAL_STORE DEFAULT_SPILL_DIR ReplayResult Run TrackLimits generate_run_name replay_spill start".split()
+__all__ = (
+    "DEFAULT_LOCAL_STORE",
+    "DEFAULT_SPILL_DIR",
+    "ReplayResult",
+    "Run",
+    "TrackLimits",
+    "generate_run_name",
+    "replay_spill",
+    "start",
 )

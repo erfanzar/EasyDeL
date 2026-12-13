@@ -30,12 +30,12 @@ from eyvan.worker.distributed_environment import (
     plan_gpu_devices,
 )
 from eyvan.worker.runtime import _native_fanout as _nf
+from eyvan.worker.runtime import _runtime_common as _rc
 from eyvan.worker.runtime._multihost_site import DEFAULT_GANG_INITIALIZATION, GangInitializationPolicy
-from eyvan.worker.runtime._runtime_common import MULTIHOST_SITE_PATH, rank_checkpoint_uri
 from eyvan.worker.runtime.native_remote import NativeRemoteExecutor
 from eyvan.worker.runtime.native_slice import JaxClusterDetectionMode
 
-_MULTIHOST_SITE_PATH = MULTIHOST_SITE_PATH
+_MULTIHOST_SITE_PATH = _rc.MULTIHOST_SITE_PATH
 _COORDINATOR_PORT = DEFAULT_NATIVE_COORDINATOR_PORT
 logger = logging.getLogger(__name__)
 
@@ -77,11 +77,7 @@ class NativeGangMember:
             raise ValueError("native gang member worker endpoints must be unique")
         if not isinstance(self.secret, str) or not self.secret.strip():
             raise ValueError("native gang member requires a non-empty worker bearer secret")
-        if self.gpu_devices_per_host is not None and (
-            isinstance(self.gpu_devices_per_host, bool)
-            or not isinstance(self.gpu_devices_per_host, int)
-            or self.gpu_devices_per_host <= 0
-        ):
+        if self.gpu_devices_per_host is not None and not _rc.positive_int(self.gpu_devices_per_host):
             raise ValueError("native gang member GPU device count must be a positive integer or absent")
         if self.gpu_model is not None:
             if (
@@ -114,7 +110,8 @@ class _GangWorkerObservation:
     checkpoint_uri: str | None = None
 
     def as_result(self) -> NativeGangWorkerResult:
-        w, o = self.worker, self.observation
+        w = self.worker
+        o = self.observation
         return {
             "rank": self.rank,
             "cell_id": w.cell_id,
@@ -190,12 +187,10 @@ class NativeGangExecutor(_nf._NativeFanoutBase):
         rank_hosts = tuple(urlparse(ep).hostname or "" for ep in endpoints)
         if all(declared_gpu):
             _refuse_unplaceable_gpu_ranks(endpoints, rank_hosts, layout=gpu_rank_layout)
-        self.members, self.endpoints, self.initialization, self.gpu_rank_layout = (
-            ordered,
-            endpoints,
-            initialization,
-            gpu_rank_layout,
-        )
+        self.members = ordered
+        self.endpoints = endpoints
+        self.initialization = initialization
+        self.gpu_rank_layout = gpu_rank_layout
         self._workers = tuple(
             _GangWorker(
                 m.cell_id,
@@ -240,7 +235,7 @@ class NativeGangExecutor(_nf._NativeFanoutBase):
         coord_host, coord_addr, proc_count, proc_id = (
             self._cell_world(worker, rank)
             if one_world
-            else (self._coordinator_host, self._coordinator_address, len(self._workers), rank)
+            else (getattr(self, "_coordinator_host", ""), self._coordinator_address, len(self._workers), rank)
         )
         extra = {
             "EYVAN_GANG_CELL_ID": worker.cell_id,
@@ -299,7 +294,7 @@ class NativeGangExecutor(_nf._NativeFanoutBase):
                 r,
                 w,
                 _nf._observe_worker(w.executor, remote_id, w.endpoint),
-                None if ckpt_base is None else rank_checkpoint_uri(ckpt_base, r),
+                None if ckpt_base is None else _rc.rank_checkpoint_uri(ckpt_base, r),
             )
             for r, w in enumerate(self._workers)
         ]

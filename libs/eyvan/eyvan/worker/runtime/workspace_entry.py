@@ -62,10 +62,8 @@ def _fetch(uri: str, *, token: str | None) -> bytes:
 def _workspace_mod() -> tp.Any:
     if __package__:
         from eyvan._internal import workspace as mod
-
-        return mod
-    import workspace as mod  # type: ignore[import-not-found,no-redef]
-
+    else:
+        import workspace as mod  # type: ignore[import-not-found,no-redef]
     return mod
 
 
@@ -107,15 +105,10 @@ def _default_workspace_base() -> Path:
 def main(argv: tp.Sequence[str] | None = None) -> int:
     """Materialize the workspace bundle, prepend discovered Python paths, and exec the command."""
     parser = argparse.ArgumentParser(prog="eyvan-workspace-entry")
-    for flag, kw in (
-        ("--workspace-uri", {}),
-        ("--workspace-uri-env", {}),
-        ("--workspace-token-env", {}),
-        ("--workspace-sha256", {"required": True}),
-        ("--workspace-signature", {}),
-        ("command", {"nargs": argparse.REMAINDER}),
-    ):
-        parser.add_argument(flag, **kw)
+    for flag in ("--workspace-uri", "--workspace-uri-env", "--workspace-token-env", "--workspace-signature"):
+        parser.add_argument(flag)
+    parser.add_argument("--workspace-sha256", required=True)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(list(argv) if argv is not None else None)
     command = list(args.command[1:] if args.command and args.command[0] == "--" else args.command)
     if not command:

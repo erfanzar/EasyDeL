@@ -46,7 +46,8 @@ _STAGED_MODULES = {
     "eyvan.worker.runtime.workspace_entry": OCI_WORKSPACE_ENTRY_FILENAME,
 }
 _ACTIVE_CONTAINER_STATES = frozenset(("created", "paused", "restarting", "running", "removing"))
-_CONTAINER_STOP_SETTLE_S, _CONTAINER_STOP_SETTLE_POLL_S = 30.0, 0.5
+_CONTAINER_STOP_SETTLE_S = 30.0
+_CONTAINER_STOP_SETTLE_POLL_S = 0.5
 _HOST_ONLY_BASE_ENVIRONMENT = frozenset("LOGNAME PATH PYTHONHOME SHELL USER VIRTUAL_ENV".split())
 _OCI_CALLABLE_RUNNER_DIR = "oci-callable-runner"
 _DOCKER_PULL_POLICIES = {"always": "always", "if-not-present": "missing", "never": "never"}
@@ -88,12 +89,14 @@ def _container_state(payload: tp.Mapping[str, JsonValue]) -> tuple[_ContainerSta
         return None, "Docker inspection has a non-object container State"
     if "Status" not in raw:
         return None, "Docker inspection State has no Status"
-    name, err, code = raw["Status"], raw.get("Error", ""), raw.get("ExitCode")
+    name = raw["Status"]
+    err = raw.get("Error", "")
+    code = raw.get("ExitCode")
     if not isinstance(name, str) or not name.strip():
         return None, "Docker inspection State has a non-string Status"
     if not isinstance(err, str):
         return None, "Docker inspection State has a non-string Error"
-    if code is not None and (isinstance(code, bool) or not isinstance(code, int)):
+    if code is not None and not _rc.is_strict_int(code):
         return None, "Docker inspection State has a non-integer ExitCode"
     return _ContainerState(name.strip().lower(), "Docker reported a container error" if err.strip() else "", code), ""
 
@@ -140,30 +143,26 @@ class DockerContainerExecutor(SystemdTransientServiceExecutor):
             raise ValueError("native OCI image must be a non-empty NUL-free string")
         if container.pull_policy not in _DOCKER_PULL_POLICIES:
             raise ValueError("native OCI pull_policy must be always, if-not-present, or never")
-        self._image, self._pull_policy, self._privileged = (
-            container.image.strip(),
-            container.pull_policy,
-            container.privileged,
-        )
+        self._image = container.image.strip()
+        self._pull_policy = container.pull_policy
+        self._privileged = container.privileged
         self._working_dir = _absolute_path(
             self._container_workload_directory if container.working_dir is None else container.working_dir, "working_dir"
         )
-        cfg_mounts: list[_ContainerMount] = []
-        for m in container.mounts:
-            src, dst = _absolute_path(m.source, "mount source"), _absolute_path(m.target, "mount target")
-            if "," in src or "," in dst:
-                raise ValueError("native OCI mount paths must not contain commas")
-            cfg_mounts.append(_ContainerMount(src, dst, m.read_only))
+        cfg_mounts = [
+            _ContainerMount(
+                _absolute_path(m.source, "mount source"), _absolute_path(m.target, "mount target"), m.read_only
+            )
+            for m in container.mounts
+        ]
+        if any("," in m.source or "," in m.target for m in cfg_mounts):
+            raise ValueError("native OCI mount paths must not contain commas")
         if len(cfg_mounts) != len({m.target for m in cfg_mounts}):
             raise ValueError("native OCI mounts must not contain duplicate targets")
         self._artifact_mounts = tuple(_absolute_path(dst, "artifact destination") for dst in artifact_mounts)
         if len(self._artifact_mounts) != len(set(self._artifact_mounts)):
             raise ValueError("native OCI artifact mounts must not contain duplicate destinations")
-        if (
-            isinstance(docker_stop_timeout_s, bool)
-            or not isinstance(docker_stop_timeout_s, int)
-            or docker_stop_timeout_s < 0
-        ):
+        if not _rc.is_strict_int(docker_stop_timeout_s) or docker_stop_timeout_s < 0:
             raise ValueError("native OCI docker stop timeout must be a non-negative integer")
         if not isinstance(verify_docker, bool):
             raise ValueError("native OCI Docker verification setting must be a boolean")
@@ -206,10 +205,12 @@ class DockerContainerExecutor(SystemdTransientServiceExecutor):
     def _container_entrypoint(self, entrypoint: str) -> str:
         if (parts := _rc.split_safe_shell_command(entrypoint)) is None or not any(p in _STAGED_MODULES for p in parts):
             return entrypoint
-        rewritten, changed = [], False
+        rewritten = []
+        changed = False
         for i, p in enumerate(parts):
             if p in _STAGED_MODULES and i >= 2 and parts[i - 1] == "-m" and rewritten[-1:] == ["-m"]:
-                rewritten[-1], changed = f"{OCI_CALLABLE_RUNNER_CONTAINER_DIRECTORY}/{_STAGED_MODULES[p]}", True
+                rewritten[-1] = f"{OCI_CALLABLE_RUNNER_CONTAINER_DIRECTORY}/{_STAGED_MODULES[p]}"
+                changed = True
             else:
                 rewritten.append(p)
         return shlex.join(rewritten) if changed else entrypoint
@@ -222,18 +223,11 @@ class DockerContainerExecutor(SystemdTransientServiceExecutor):
 
     def _setup_file_paths(self, remote_id: str) -> tuple[Path, Path, int, int]:
         fn = f"{_rc.record_name(remote_id)}.json"
-        return (
-            self.state_dir / _OCI_CALLABLE_RUNNER_DIR / "setup" / fn,
-            Path(OCI_CALLABLE_RUNNER_CONTAINER_DIRECTORY) / "setup" / fn,
-            0o755,
-            0o644,
-        )
+        host = self.state_dir / _OCI_CALLABLE_RUNNER_DIR / "setup" / fn
+        return host, Path(OCI_CALLABLE_RUNNER_CONTAINER_DIRECTORY) / "setup" / fn, 0o755, 0o644
 
     def _setup_file_host_paths(self, remote_id: str) -> tuple[Path, ...]:
-        return (
-            *super()._setup_file_host_paths(remote_id),
-            self.state_dir / _OCI_CALLABLE_RUNNER_DIR / "setup" / f"{_rc.record_name(remote_id)}.json",
-        )
+        return (*super()._setup_file_host_paths(remote_id), self._setup_file_paths(remote_id)[0])
 
     def _environment_temporary_directories(self) -> tuple[Path, ...]:
         return (*super()._environment_temporary_directories(), self.containers_dir)
@@ -268,19 +262,23 @@ class DockerContainerExecutor(SystemdTransientServiceExecutor):
         return gpu, tpu
 
     def _container_record_reference(self, record: tp.Mapping[str, JsonValue]) -> tuple[str, ...]:
-        refs: list[str] = []
-        if name := _rc.nonempty_str(record, "container_name"):
-            refs.append(name)
-        if (cid := _rc.nonempty_str(record, "container_id")) and _CONTAINER_ID.fullmatch(cid) and cid not in refs:
-            refs.append(cid)
-        if cidfile := _rc.nonempty_str(record, "container_cidfile"):
-            try:
-                val = Path(cidfile).read_text(encoding="utf-8").strip()
-            except OSError:
-                val = ""
-            if _CONTAINER_ID.fullmatch(val) and val not in refs:
-                refs.append(val)
+        refs = [name] if (name := _rc.nonempty_str(record, "container_name")) else []
+        for cand in (
+            _rc.nonempty_str(record, "container_id"),
+            self._read_cidfile(_rc.nonempty_str(record, "container_cidfile")),
+        ):
+            if cand and _CONTAINER_ID.fullmatch(cand) and cand not in refs:
+                refs.append(cand)
         return tuple(refs)
+
+    @staticmethod
+    def _read_cidfile(cidfile: str | None) -> str:
+        if not cidfile:
+            return ""
+        try:
+            return Path(cidfile).read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
 
     def _require_ref(self, record: tp.Mapping[str, JsonValue]) -> str:
         if not (refs := self._container_record_reference(record)):
@@ -311,7 +309,8 @@ class DockerContainerExecutor(SystemdTransientServiceExecutor):
             **environment,
         }
         _rc.with_cross_region_pythonpath(launch_env, OCI_CALLABLE_RUNNER_CONTAINER_DIRECTORY)
-        launch_env["HOME"], launch_env["EYVAN_CONTAINER_RUNTIME"] = self._container_workload_directory, "1"
+        launch_env["HOME"] = self._container_workload_directory
+        launch_env["EYVAN_CONTAINER_RUNTIME"] = "1"
         return launch_env
 
     def _prepare_launch(self, record: tp.Mapping[str, JsonValue], spec: tp.Mapping[str, JsonValue]) -> None:
@@ -342,53 +341,27 @@ class DockerContainerExecutor(SystemdTransientServiceExecutor):
         spec: tp.Mapping[str, JsonValue],
     ) -> tuple[str, ...]:
         del environment
-        container_name = _rc.require_record_field(
-            record, "container_name", "native OCI execution record has no container name"
-        )
+        cname = _rc.require_record_field(record, "container_name", "native OCI execution record has no container name")
         cidfile = _rc.require_record_field(
             record, "container_cidfile", "native OCI execution record has no container cidfile"
         )
         remote_id = _rc.require_record_field(record, "remote_id", "native OCI execution record has no remote ID")
         entrypoint = self._container_entrypoint(self._rewrite_staged_setup_entrypoint(entrypoint, remote_id))
-        gpu_requested, _ = self._validate_accelerators(spec)
-        mount_args = tuple(
-            opt
-            for m in self._automatic_mounts
-            for opt in ("--mount", f"type=bind,src={m.source},dst={m.target}{',readonly' if m.read_only else ''}")
-        )
-        return (
-            *self._systemd_run_prefix(unit_name),
-            *_SYSTEMD_CONTAINER_PROPS,
-            "docker",
-            "run",
-            "--pull",
-            _DOCKER_PULL_POLICIES[self._pull_policy],
-            "--rm",
-            "--name",
-            container_name,
-            "--cidfile",
-            cidfile,
-            "--network",
-            "host",
-            "--workdir",
-            self._working_dir,
-            "--label",
-            "eyvan.managed=true",
-            "--label",
-            f"eyvan.remote-id={remote_id}",
-            "--label",
-            "eyvan.worker.runtime=native-container",
-            *mount_args,
-            "--env-file",
-            str(self._container_env_file_path(remote_id)),
-            *(("--gpus", "all") if gpu_requested else ()),
-            *(("--privileged",) if self._privileged else ()),
-            "--entrypoint",
-            "/bin/sh",
-            self._image,
-            "-c",
-            _escape_systemd_exec_arg(entrypoint),
-        )
+        gpu, _ = self._validate_accelerators(spec)
+        cmd: list[str] = [*self._systemd_run_prefix(unit_name), *_SYSTEMD_CONTAINER_PROPS]
+        cmd += ["docker", "run", "--pull", _DOCKER_PULL_POLICIES[self._pull_policy], "--rm", "--name", cname]
+        cmd += ["--cidfile", cidfile, "--network", "host", "--workdir", self._working_dir]
+        cmd += ["--label", "eyvan.managed=true", "--label", f"eyvan.remote-id={remote_id}"]
+        cmd += ["--label", "eyvan.worker.runtime=native-container"]
+        for m in self._automatic_mounts:
+            cmd += ["--mount", f"type=bind,src={m.source},dst={m.target}{',readonly' if m.read_only else ''}"]
+        cmd += ["--env-file", str(self._container_env_file_path(remote_id))]
+        if gpu:
+            cmd += ["--gpus", "all"]
+        if self._privileged:
+            cmd.append("--privileged")
+        cmd += ["--entrypoint", "/bin/sh", self._image, "-c", _escape_systemd_exec_arg(entrypoint)]
+        return tuple(cmd)
 
     def submit(self, spec: tp.Mapping[str, JsonValue], context: MutationContext) -> str:
         self._validate_accelerators(spec)
@@ -427,37 +400,35 @@ class DockerContainerExecutor(SystemdTransientServiceExecutor):
         outcome, state, _, detail = self._inspect_state(record)
         if outcome == "missing":
             return None
-        if outcome != "present":
-            return ExecutionWorkloadStatus.INDETERMINATE, f"cannot observe native OCI container: {detail}"
-        if state is None:
-            return ExecutionWorkloadStatus.INDETERMINATE, detail
-        stop_requested = self._record_boolean(record, "stop_requested")
-        reclaim_notified = record.get("reclaim_notified") is True
+        if outcome != "present" or state is None:
+            msg = detail if outcome == "present" else f"cannot observe native OCI container: {detail}"
+            return ExecutionWorkloadStatus.INDETERMINATE, msg
+        stop_req = self._record_boolean(record, "stop_requested")
+        reclaim = record.get("reclaim_notified") is True
         if state.name in {"created", "restarting"}:
             return ExecutionWorkloadStatus.PENDING, f"native OCI container is {state.name}"
         if state.name in {"running", "paused"}:
             return ExecutionWorkloadStatus.RUNNING, f"native OCI container is {state.name}"
         if state.name == "removing":
             return ExecutionWorkloadStatus.INDETERMINATE, "native OCI container is being removed"
-        if state.name in {"exited", "dead"}:
-            if state.name == "exited" and state.exit_code is None:
-                return ExecutionWorkloadStatus.INDETERMINATE, "Docker inspection State has no integer ExitCode"
-            if stop_requested:
-                return ExecutionWorkloadStatus.STOPPED, "native OCI container stopped by Eyvan"
-            if state.name == "exited" and state.exit_code == CROSS_REGION_TRANSFER_BANNED_EXIT_CODE:
-                return self._cross_region_banned(record)
-            if reclaim_notified:
-                return ExecutionWorkloadStatus.STOPPED, "native OCI container exited after graceful reclaim notice"
-            if state.name == "exited" and state.exit_code == 0:
-                return ExecutionWorkloadStatus.SUCCEEDED, "native OCI container completed successfully"
-            suffix = f": {state.error}" if state.error else ""
-            if state.name == "dead":
-                return ExecutionWorkloadStatus.FAILED, f"native OCI container is dead{suffix}"
-            return ExecutionWorkloadStatus.FAILED, f"native OCI container exited with status {state.exit_code!r}{suffix}"
-        return (
-            ExecutionWorkloadStatus.INDETERMINATE,
-            f"Docker reported unexpected native OCI container state {state.name}",
-        )
+        if state.name not in {"exited", "dead"}:
+            return (
+                ExecutionWorkloadStatus.INDETERMINATE,
+                f"Docker reported unexpected native OCI container state {state.name}",
+            )
+        if state.name == "exited" and state.exit_code is None:
+            return ExecutionWorkloadStatus.INDETERMINATE, "Docker inspection State has no integer ExitCode"
+        if stop_req:
+            return ExecutionWorkloadStatus.STOPPED, "native OCI container stopped by Eyvan"
+        if state.name == "exited" and state.exit_code == CROSS_REGION_TRANSFER_BANNED_EXIT_CODE:
+            return self._cross_region_banned(record)
+        if reclaim:
+            return ExecutionWorkloadStatus.STOPPED, "native OCI container exited after graceful reclaim notice"
+        if state.name == "exited" and state.exit_code == 0:
+            return ExecutionWorkloadStatus.SUCCEEDED, "native OCI container completed successfully"
+        suffix = f": {state.error}" if state.error else ""
+        detail = f"is dead{suffix}" if state.name == "dead" else f"exited with status {state.exit_code!r}{suffix}"
+        return ExecutionWorkloadStatus.FAILED, f"native OCI container {detail}"
 
     def _force_remove_container(self, mutable: JsonObject, reference: str, *, created_only: bool = False) -> None:
         r = self._run(("docker", "rm", "--force", reference))

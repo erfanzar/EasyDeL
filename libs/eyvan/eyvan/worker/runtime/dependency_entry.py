@@ -24,7 +24,8 @@ DEFAULT_SHARED_CACHE_ROOT = DEFAULT_CACHE_ROOT.parent
 FALLBACK_CACHE_DIR = ".eyvan-runtime-envs"
 COMPLETE_MARKER = ".eyvan-complete"
 MAX_FETCHED_SETUP_BYTES = 1024 * 1024
-_SETUP_FETCH_TIMEOUT_S, _UV_PROBE_TIMEOUT_S = 60.0, 15.0
+_SETUP_FETCH_TIMEOUT_S = 60.0
+_UV_PROBE_TIMEOUT_S = 15.0
 SETUP_PYTHON_ENV = "EYVAN_PYTHON"
 PARENT_PATH_FILE = "_eyvan_parent_environment.pth"
 
@@ -76,7 +77,8 @@ def _fetch_setup_script(url: str) -> str:
 def resolve_setup(document: tp.Mapping[str, tp.Any]) -> SetupStep:
     """Resolve an inline or HTTPS setup step document, verifying optional ``sha256``."""
     args = tuple(str(i) for i in document.get("args") or ())
-    script, url = document.get("script"), document.get("url")
+    script = document.get("script")
+    url = document.get("url")
     if (script is None) == (url is None):
         raise RuntimeError("a setup step needs exactly one of an inline script or a URL")
     if url is not None:
@@ -112,62 +114,49 @@ def _user_cache_root() -> Path | None:
     return Path(home).expanduser() / ".eyvan" / "runtime-envs" if (home := os.environ.get("HOME")) else None
 
 
-def _probe_writable_directory(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    probe = path / ".writable"
-    probe.touch()
-    probe.unlink()
+def _probe_writable(path: Path) -> Path | None:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".writable"
+        probe.touch()
+        probe.unlink()
+        return path
+    except OSError:
+        return None
 
 
 def shared_cache_root(env_root: Path | None = None) -> Path | None:
-    candidates: list[Path] = []
-    if env_root is not None:
-        if env_root.name == "runtime-envs":
-            candidates.append(env_root.parent)
-        candidates.append(env_root / ".shared-cache")
-    candidates.append(DEFAULT_SHARED_CACHE_ROOT)
-    if (user_root := _user_cache_root()) is not None:
-        candidates.append(user_root.parent)
-    for cand in candidates:
-        try:
-            _probe_writable_directory(cand)
-            return cand
-        except OSError:
-            continue
-    return None
+    cands = [
+        *([env_root.parent] if env_root is not None and env_root.name == "runtime-envs" else []),
+        *([env_root / ".shared-cache"] if env_root is not None else []),
+        DEFAULT_SHARED_CACHE_ROOT,
+        *([ur.parent] if (ur := _user_cache_root()) is not None else []),
+    ]
+    return next((p for c in cands if (p := _probe_writable(c)) is not None), None)
 
 
 def uv_cache_dir(env_root: Path | None = None) -> Path | None:
     if configured := os.environ.get("UV_CACHE_DIR"):
         return Path(configured)
-    if (shared := shared_cache_root(env_root)) is None:
-        return None
-    target = shared / "uv-cache"
-    try:
-        _probe_writable_directory(target)
-        return target
-    except OSError:
-        return None
+    return _probe_writable(shared / "uv-cache") if (shared := shared_cache_root(env_root)) is not None else None
 
 
 def cache_root() -> Path:
     if configured := os.environ.get("EYVAN_RUNTIME_ENV_DIR"):
         return Path(configured)
     try:
-        _probe_writable_directory(DEFAULT_CACHE_ROOT)
+        DEFAULT_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+        (probe := DEFAULT_CACHE_ROOT / ".writable").touch()
+        probe.unlink()
         return DEFAULT_CACHE_ROOT
     except OSError as error:
-        if (user_root := _user_cache_root()) is not None:
-            try:
-                _probe_writable_directory(user_root)
-                print(
-                    f"eyvan: {DEFAULT_CACHE_ROOT} is not writable ({error}); "
-                    f"caching this job's packages in {user_root} instead",
-                    file=sys.stderr,
-                )
-                return user_root
-            except OSError:
-                pass
+        if (user_root := _user_cache_root()) is not None and _probe_writable(user_root) is not None:
+            print(
+                f"eyvan: {DEFAULT_CACHE_ROOT} is not writable ({error}); "
+                f"caching this job's packages in {user_root} instead",
+                file=sys.stderr,
+            )
+            return user_root
         print(
             f"eyvan: {DEFAULT_CACHE_ROOT} is not writable ({error}); "
             f"caching this job's packages in ./{FALLBACK_CACHE_DIR} instead, "
@@ -278,7 +267,8 @@ def main(argv: tp.Sequence[str] | None = None) -> int:
         parser.error("at least one --require or a --setup is needed; without one this wrapper does nothing")
     try:
         setup: SetupStep | None = None
-        raw_setup, setup_source = arguments.setup, "--setup"
+        raw_setup = arguments.setup
+        setup_source = "--setup"
         if raw_setup is None and arguments.setup_file is not None:
             setup_source = "--setup-file"
             try:

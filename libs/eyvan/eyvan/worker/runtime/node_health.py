@@ -21,7 +21,8 @@ HOST_FAULT_AUDIT_ENTITY = "host_fault"
 HOST_FAULT_HOST_QUARANTINED = "cell.host_fault_quarantined"
 HOST_FAULT_REPLACEMENT_DECLINED = "cell.host_fault_replacement_declined"
 HOST_FAULT_REASON = "host_fault"
-_DEFAULT_REPLACEMENTS, _DEFAULT_WINDOW_S = 0, 3600.0
+_DEFAULT_REPLACEMENTS = 0
+_DEFAULT_WINDOW_S = 3600.0
 _RANK_REPORT = re.compile(r"(?:^|; )rank (\d+)=[A-Za-z_]+(?:: |(?=; )|$)")
 _MARKER = re.compile(
     r"^code=(?P<code>[a-z0-9_]+) workload=(?P<workload>\S+) generation=(?P<generation>\d+) "
@@ -126,7 +127,8 @@ def match_host_fault(text: str | None) -> HostFault | None:
             best = (found.start(), idx, sig)
     if best is None:
         return None
-    start, end = text.rfind("\n", 0, best[0]) + 1, text.find("\n", best[0])
+    start = text.rfind("\n", 0, best[0]) + 1
+    end = text.find("\n", best[0])
     return HostFault(best[2].code, (text[start:] if end < 0 else text[start:end]).strip()[:EVIDENCE_LIMIT])
 
 
@@ -170,11 +172,9 @@ def parse_host_fault_marker(reason: str | None, detail: str | None) -> HostFault
     if reason != HOST_FAULT_REASON or not detail or (found := _MARKER.match(detail)) is None:
         return None
     try:
-        code, observed_at, evidence = (
-            HostFaultCode(found.group("code")),
-            datetime.fromisoformat(found.group("at")),
-            json.loads(found.group("evidence")),
-        )
+        code = HostFaultCode(found.group("code"))
+        observed_at = datetime.fromisoformat(found.group("at"))
+        evidence = json.loads(found.group("evidence"))
     except ValueError:
         return None
     if not isinstance(evidence, str) or observed_at.tzinfo is None:
@@ -199,12 +199,14 @@ class HostReplacementBudget:
 
     @classmethod
     def from_env(cls) -> HostReplacementBudget:
-        b, w = os.getenv("EYVAN_HOST_REPLACEMENT_BUDGET"), os.getenv("EYVAN_HOST_REPLACEMENT_WINDOW_S")
+        b = os.getenv("EYVAN_HOST_REPLACEMENT_BUDGET")
+        w = os.getenv("EYVAN_HOST_REPLACEMENT_WINDOW_S")
         return cls(_DEFAULT_REPLACEMENTS if b is None else int(b), _DEFAULT_WINDOW_S if w is None else float(w))
 
 
 def host_replacement_budget_from_settings(settings: tp.Any) -> HostReplacementBudget:
-    b, w = getattr(settings, "host_replacement_budget", None), getattr(settings, "host_replacement_window_s", None)
+    b = getattr(settings, "host_replacement_budget", None)
+    w = getattr(settings, "host_replacement_window_s", None)
     return HostReplacementBudget.from_env() if (b is None or w is None) else HostReplacementBudget(int(b), float(w))
 
 

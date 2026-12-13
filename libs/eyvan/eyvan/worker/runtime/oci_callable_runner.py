@@ -16,26 +16,13 @@ else:
     from callable_protocol import GcsObjectTransfer, UriArtifactTransfer, execute_callable
 
 
-class _GcsBlob(tp.Protocol):
-    def download_as_bytes(self) -> bytes: ...
-    def upload_from_string(self, data: bytes, *, content_type: str) -> None: ...
-
-
-class _GcsBucket(tp.Protocol):
-    def blob(self, blob_name: str) -> _GcsBlob: ...
-
-
-class _GcsClient(tp.Protocol):
-    def bucket(self, bucket_name: str) -> _GcsBucket: ...
-
-
 class GoogleCloudStorageTransfer(GcsObjectTransfer):
     """Use the VM's Application Default Credentials without mounting host credentials."""
 
     def __init__(self) -> None:
-        self._client: _GcsClient | None = None
+        self._client: tp.Any = None
 
-    def _storage_client(self) -> _GcsClient:
+    def _storage_client(self) -> tp.Any:
         if self._client is None:
             try:
                 from google.cloud import storage
@@ -43,7 +30,7 @@ class GoogleCloudStorageTransfer(GcsObjectTransfer):
                 raise RuntimeError(
                     "Eyvan OCI GCS callable artifacts require google-cloud-storage in the workload image"
                 ) from exc
-            self._client = tp.cast(_GcsClient, storage.Client())
+            self._client = storage.Client()
         return self._client
 
     def read_object(self, bucket_name: str, object_name: str) -> bytes:
@@ -60,11 +47,8 @@ class GoogleCloudStorageTransfer(GcsObjectTransfer):
 
 def main(argv: tp.Sequence[str] | None = None) -> int:
     """Run a signed callable artifact inside the OCI workload runtime."""
-
     return execute_callable(
-        argv,
-        transfer=UriArtifactTransfer(GoogleCloudStorageTransfer(), os.environ),
-        environment=os.environ,
+        argv, transfer=UriArtifactTransfer(GoogleCloudStorageTransfer(), os.environ), environment=os.environ
     )
 
 

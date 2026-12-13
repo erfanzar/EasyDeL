@@ -43,9 +43,11 @@ _STOP_GRACE_S = 30.0
 
 def _resolve_stop_grace_s(record_path: Path, *, default: float = _STOP_GRACE_S) -> float:
     raw = current.get("stop_grace_s") if (current := _read_record(record_path)) is not None else None
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return default
-    return float(raw) if math.isfinite(float(raw)) and float(raw) > 0 else default
+    return (
+        float(raw)
+        if not isinstance(raw, bool) and isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0
+        else default
+    )
 
 
 def _run(record_path: Path, log_path: Path, owner_path: Path, worker_token: str) -> int:
@@ -61,10 +63,10 @@ def _run(record_path: Path, log_path: Path, owner_path: Path, worker_token: str)
         stop_requested = True
         sigusr1 = getattr(signal, "SIGUSR1", None)
         if sigusr1 is not None and signum == sigusr1:
-            reclaim_signaled, forward_sig = True, sigusr1
+            reclaim_signaled = True
+            forward_sig = sigusr1
         else:
-            if reclaim_signaled:
-                escalated_stop = True
+            escalated_stop = escalated_stop or reclaim_signaled
             forward_sig = signal.SIGTERM
         if child is not None and not command_quiescent:
             try:
@@ -78,17 +80,16 @@ def _run(record_path: Path, log_path: Path, owner_path: Path, worker_token: str)
     for sig in (signal.SIGTERM, signal.SIGINT, *((signal.SIGUSR1,) if hasattr(signal, "SIGUSR1") else ())):
         signal.signal(sig, request_stop)
     try:
-        record: JsonObject | None = None
-
-        def _ready() -> bool:
-            nonlocal record
-            cand = _read_record(record_path)
-            if cand is not None and cand.get("worker_pid") == os.getpid() and cand.get("worker_token") == worker_token:
-                record = cand
-                return True
-            return False
-
-        if not _wait_until(_ready, 10.0) or record is None:
+        if not _wait_until(
+            lambda: (
+                (cand := _read_record(record_path)) is not None
+                and cand.get("worker_pid") == os.getpid()
+                and cand.get("worker_token") == worker_token
+            ),
+            10.0,
+        ):
+            return 2
+        if (record := _read_record(record_path)) is None:
             return 2
         if bool(record.get("stop_requested")):
             stop_requested = True
@@ -105,7 +106,8 @@ def _run(record_path: Path, log_path: Path, owner_path: Path, worker_token: str)
             )
             return 0
 
-        entrypoint, environment = record.get("entrypoint"), record.get("environment") or {}
+        entrypoint = record.get("entrypoint")
+        environment = record.get("environment") or {}
         if not isinstance(entrypoint, str) or not isinstance(environment, dict):
             raise RuntimeError("native-local execution record has an invalid command or environment")
         if entrypoint.startswith("python "):
@@ -148,7 +150,8 @@ def _run(record_path: Path, log_path: Path, owner_path: Path, worker_token: str)
                 def command_owned(current: JsonObject) -> None:
                     if current.get("worker_token") != worker_token or current.get("worker_pid") != os.getpid():
                         raise RuntimeError("native-local worker ownership changed before launch")
-                    current["command_pid"], current["command_start_marker"] = child.pid, marker
+                    current["command_pid"] = child.pid
+                    current["command_start_marker"] = marker
 
                 if (published := _mutate_record(record_path, command_owned)) is None:
                     raise RuntimeError("native-local execution disappeared before command launch")

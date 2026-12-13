@@ -37,21 +37,42 @@ EPISODE_KINDS: frozenset[str] = frozenset(fmt.EPISODE_KINDS)
 FINISH_STATUSES: frozenset[str] = frozenset(fmt.FINISH_STATUSES)
 
 MAX_ROLLOUTS_PER_STEP = MAX_COMPLETION_GROUPS_PER_STEP = 8
-MAX_GROUP_SIZE, MAX_ROLLOUT_STEPS, MAX_TEXT_LEN = _rich.MAX_GROUP_SIZE, _rich.MAX_ROLLOUT_STEPS, _rich.MAX_TEXT
-MAX_OBS_PREVIEW_CHARS, TABLE_MAX_ROWS, TABLE_MAX_COLUMNS = 400, _rich.MAX_ROWS, _rich.MAX_COLUMNS
-MAX_HIST_BINS, MAX_ACTION_NAMES, MAX_ACTION_NAME_LEN = fmt.MAX_HIST_BINS, _rich.MAX_ACTION_NAMES, 64
-MAX_TRACKS, MAX_LABEL_LEN, MAX_NAME_LEN, MAX_TAGS = _rich.MAX_TRACKS, _rich.MAX_LABEL, _run._MAX_NAME, _run._MAX_TAGS
-MAX_TAG_LEN, MAX_KEY_LEN, MAX_EXTRA, MAX_ACTOR_LEN, MAX_ENV_LEN, MAX_CHECKPOINT_LEN = 64, 128, 32, 64, 128, 256
-MAX_INT64, MIN_INT64, HISTOGRAM_MAX_SAMPLES = (1 << 63) - 1, -(1 << 63), 4096
+MAX_GROUP_SIZE = _rich.MAX_GROUP_SIZE
+MAX_ROLLOUT_STEPS = _rich.MAX_ROLLOUT_STEPS
+MAX_TEXT_LEN = _rich.MAX_TEXT
+MAX_OBS_PREVIEW_CHARS = 400
+TABLE_MAX_ROWS = _rich.MAX_ROWS
+TABLE_MAX_COLUMNS = _rich.MAX_COLUMNS
+MAX_HIST_BINS = fmt.MAX_HIST_BINS
+MAX_ACTION_NAMES = _rich.MAX_ACTION_NAMES
+MAX_ACTION_NAME_LEN = 64
+MAX_TRACKS = _rich.MAX_TRACKS
+MAX_LABEL_LEN = _rich.MAX_LABEL
+MAX_NAME_LEN = _run._MAX_NAME
+MAX_TAGS = _run._MAX_TAGS
+MAX_TAG_LEN = 64
+MAX_KEY_LEN = 128
+MAX_EXTRA = 32
+MAX_ACTOR_LEN = 64
+MAX_ENV_LEN = 128
+MAX_CHECKPOINT_LEN = 256
+MAX_INT64 = (1 << 63) - 1
+MIN_INT64 = -(1 << 63)
+HISTOGRAM_MAX_SAMPLES = 4096
 
-_TRACKING_URI_ENV, _WORKLOAD_ID_ENV = fmt.TRACKING_URI_ENV, "EYVAN_WORKLOAD_ID"
-_KEY_RE, _KEY_UNSAFE_RE, _SLASH_RE = _rich._KEY, re.compile(r"[^A-Za-z0-9_./-]+"), re.compile(r"/{2,}")
-_SLUG_RE, _SLUG_UNSAFE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"), re.compile(r"[^A-Za-z0-9._-]+")
+_TRACKING_URI_ENV = fmt.TRACKING_URI_ENV
+_WORKLOAD_ID_ENV = "EYVAN_WORKLOAD_ID"
+_KEY_RE = _rich._KEY
+_KEY_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_./-]+")
+_SLASH_RE = re.compile(r"/{2,}")
+_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_SLUG_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _PRIMITIVES = (bool, int, float, str, bytes, bytearray, list, tuple, dict, set)
 _NON_SEQ = (str, bytes, bytearray, tp.Mapping, complex)
 _FLOAT_TYPE_SET = frozenset((float,))
 
-_INIT_LOCK, _GCP_CONTEXT_LOCK = threading.Lock(), threading.Lock()
+_INIT_LOCK = threading.Lock()
+_GCP_CONTEXT_LOCK = threading.Lock()
 _GCP_CONTEXT_CACHE: dict[int, tp.Any] = {}
 _TOKEN_AXIS_GROUPS = (
     ("max", ("train/tokens_seen", "tokens_seen")),
@@ -62,8 +83,12 @@ _TOKEN_AXIS_GROUPS = (
 )
 _EP_KEYS = tuple("success actor env seed policy_version learner_version checkpoint step axes extra".split())
 
-_Any, _OptStr, _OptInt = tp.Any, str | None, int | None
-_Map, _OptMap, _Seq = tp.Mapping[str, _Any], tp.Mapping[str, _Any] | None, tp.Sequence[_Any]
+_Any = tp.Any
+_OptStr = str | None
+_OptInt = int | None
+_Map = tp.Mapping[str, _Any]
+_OptMap = tp.Mapping[str, _Any] | None
+_Seq = tp.Sequence[_Any]
 ReadArrayFn: tp.TypeAlias = tp.Callable[[_Any], tuple[bool, _Any]]
 _OptArr = ReadArrayFn | None
 
@@ -149,7 +174,8 @@ def _host(v: _Any, ra: _OptArr = None, *, real: bool = False) -> tuple[bool, _An
 def _unwrap(v: _Any, *, no_bool: bool = False) -> tuple[bool, _Any]:
     sz = getattr(v, "size", None)
     size = (fn() if callable(fn := getattr(v, "numel", None)) else None) if callable(sz) else sz
-    ndim, (dts, is_r) = getattr(v, "ndim", None), _dt_info(v)
+    ndim = getattr(v, "ndim", None)
+    (dts, is_r) = _dt_info(v)
     if (ndim is not None and size is not None and ndim != 0 and size != 1) or (
         dts and (not is_r or (no_bool and "bool" in dts))
     ):
@@ -236,10 +262,14 @@ def coerce_sequence(value: _Any, *, read_array: _OptArr = None) -> list[_Any] | 
                 host = a("float32")
         if not isinstance(raw := host.tolist(), list):
             return [raw]
-        flat, stack = [], [raw]
+        flat = []
+        stack = [raw]
         while stack:
             item = stack.pop()
-            stack.extend(reversed(item)) if isinstance(item, list | tuple) else flat.append(item)
+            if isinstance(item, list | tuple):
+                stack.extend(reversed(item))
+            else:
+                flat.append(item)
         return flat
     return list(host) if isinstance(host, list | tuple | collections.abc.Iterable) else None
 
@@ -266,7 +296,8 @@ def _float_matrix(value: _Any, ra: _OptArr = None) -> tuple[list[list[float]], t
     if not raw:
         return [], (0,)
     if isinstance(raw[0], list | tuple):
-        rows, nc = [], None
+        rows = []
+        nc = None
         for row in raw:
             if not isinstance(row, list | tuple) or (nc is not None and len(row) != nc):
                 return None
@@ -346,7 +377,8 @@ def sanitize_key(key: _Any) -> str:
 
 def sanitize_tags(tags: tp.Iterable[_Any] | None, *, default_tags: tp.Iterable[str] = ()) -> tuple[str, ...]:
     """Merge default tags with caller tags, deduplicating within 64-tag / 64-char limits."""
-    seen, out = set(), []
+    seen = set()
+    out = []
     for raw in (*default_tags, *(tags or ())):
         if raw is not None and (tag := str(raw).strip()[:MAX_TAG_LEN].strip()) and tag not in seen:
             seen.add(tag)
@@ -402,7 +434,9 @@ def _clean_action_names(raw: _Seq) -> list[str]:
 def _index_palette(
     labels: tp.Iterable[_OptStr], init: list[str] | None = None, *, overflow: _OptStr = None
 ) -> tuple[list[_OptInt], list[str]]:
-    pal, cap, out = list(init or ()), (MAX_ACTION_NAMES - 1 if overflow is not None else MAX_ACTION_NAMES), []
+    pal = list(init or ())
+    cap = MAX_ACTION_NAMES - 1 if overflow is not None else MAX_ACTION_NAMES
+    out = []
     imap = {n: i for i, n in enumerate(pal)}
     for lbl in labels:
         if lbl is None:
@@ -418,7 +452,10 @@ def _index_palette(
         else:
             if (idx := imap.get(overflow)) is None:
                 idx = min(len(pal), MAX_ACTION_NAMES - 1)
-                pal.append(overflow) if idx == len(pal) else pal.__setitem__(idx, overflow)
+                if idx == len(pal):
+                    pal.append(overflow)
+                else:
+                    pal[idx] = overflow
                 imap[overflow] = idx
             out.append(idx)
     return out, pal
@@ -460,14 +497,16 @@ def histogram_tuple_to_samples(
     bin_counts: _Any, bin_edges: _Any, *, max_samples: int = HISTOGRAM_MAX_SAMPLES, read_array: _OptArr = None
 ) -> list[float]:
     """Convert pre-binned ``(bin_counts, bin_edges)`` to a bounded list of float samples."""
-    c_raw, e_raw = _flat_floats(bin_counts, read_array), _flat_floats(bin_edges, read_array)
+    c_raw = _flat_floats(bin_counts, read_array)
+    e_raw = _flat_floats(bin_edges, read_array)
     if not c_raw or not e_raw or (n_bins := min(len(c_raw), max(len(e_raw) - 1, 0))) == 0:
         return []
     counts = [max(round(c), 0) if math.isfinite(c) else 0 for c in c_raw[:n_bins]]
     if (total := sum(counts)) <= 0:
         return []
     if total > max_samples:
-        scale, nz = max_samples / float(total), [i for i, c in enumerate(counts) if c > 0]
+        scale = max_samples / float(total)
+        nz = [i for i, c in enumerate(counts) if c > 0]
         preserve = len(nz) <= max_samples
         scaled = [max(1, round(c * scale)) if (preserve and c > 0) else round(c * scale) for c in counts]
         if (excess := sum(scaled) - max_samples) > 0:
@@ -558,10 +597,13 @@ def compute_icepop_active_ratios(
     is_ratio: _Any, active_mask: _Any, *, read_array: _OptArr = None
 ) -> tuple[list[float], float, float, float]:
     """Compute IcePop / importance-sampling ratio stats over active action tokens."""
-    m_mat, r_mat = _float_matrix(active_mask, read_array), _float_matrix(is_ratio, read_array)
+    m_mat = _float_matrix(active_mask, read_array)
+    r_mat = _float_matrix(is_ratio, read_array)
     if m_mat is None or r_mat is None:
         return [], 0.0, 0.0, 0.0
-    (mr, ms), (rr, rs), active = m_mat, r_mat, []
+    (mr, ms) = m_mat
+    (rr, rs) = r_mat
+    active = []
     if len(ms) == 2 and rs == ms:
         active = [rr[i][j] for i in range(ms[0]) for j in range(ms[1]) if mr[i][j] > 0.0]
     elif len(ms) == 2 and rs in ((ms[0],), (ms[0], 1), ()):
@@ -587,13 +629,15 @@ def compute_per_episode_kl(
     (pr_all, ps), (rr_all, rs), (mr_all, ms) = tp.cast(_Any, mats)
     if not (ps == rs == ms):
         return []
-    est, out = str(kl_estimator or "k3").lower(), []
+    est = str(kl_estimator or "k3").lower()
+    out = []
     for pr, rr, mr in zip(pr_all, rr_all, mr_all, strict=True):
         vals = []
         for p, r, m in zip(pr, rr, mr, strict=True):
             if m <= 0.0:
                 continue
-            d, c = r - p, max(-80.0, min(80.0, r - p))
+            d = r - p
+            c = max(-80.0, min(80.0, r - p))
             tok = -d if est == "k1" else (0.5 * d * d if est == "k2" else d * d if est == "l2" else math.exp(c) - c - 1)
             if math.isfinite(tok):
                 vals.append(tok)
@@ -609,7 +653,8 @@ def select_rollout_sample_indices(
         return []
     sel: list[int] = []
     if fin := [i for i in eligible_indices if math.isfinite(float(rewards[i]))]:
-        best, worst = max(fin, key=lambda i: (float(rewards[i]), -i)), min(fin, key=lambda i: (float(rewards[i]), i))
+        best = max(fin, key=lambda i: (float(rewards[i]), -i))
+        worst = min(fin, key=lambda i: (float(rewards[i]), i))
         sel.extend((best, worst) if worst != best and cap > 1 else (best,))
     return list(dict.fromkeys([*sel, *eligible_indices]))[:cap]
 
@@ -625,16 +670,19 @@ def align_weighted_reward_components(
     """Return weighted per-component rewards dict when components sum to ``group_totals``."""
     if not reward_names or rewards_pf_slice is None or weights is None:
         return group_totals
-    totals, w_list = _flat_floats(group_totals, read_array), _flat_floats(weights, read_array)
+    totals = _flat_floats(group_totals, read_array)
+    w_list = _flat_floats(weights, read_array)
     pf_mat = _float_matrix(rewards_pf_slice, read_array)
     if totals is None or pf_mat is None or w_list is None:
         return group_totals
-    (pf_rows, pf_sh), nc = pf_mat, len(reward_names)
+    (pf_rows, pf_sh) = pf_mat
+    nc = len(reward_names)
     if len(pf_sh) != 2 or pf_sh[0] != len(totals) or pf_sh[1] < nc or len(w_list) < nc:
         return group_totals
     cols: list[list[float]] = [[] for _ in range(nc)]
     for ri, tot in enumerate(totals):
-        fin, rsum = math.isfinite(tot), 0.0
+        fin = math.isfinite(tot)
+        rsum = 0.0
         for ci in range(nc):
             w = pf_rows[ri][ci] * w_list[ci]
             cell = math.nan if not fin else (0.0 if math.isnan(w) else w)
@@ -699,24 +747,32 @@ class EyvanTracker:
         run: _Any = None,
         read_array: _OptArr = None,
     ) -> None:
-        self._enabled_override, self._uri, self._project, self._name, self._group = enabled, uri, project, name, group
-        self._owner, self._experiment, self._visibility = (
-            owner,
-            experiment,
-            normalize_visibility(visibility, field_name="visibility"),
-        )
-        self._tags, self._default_tags = tuple(tags or ()), tuple(default_tags)
+        self._enabled_override = enabled
+        self._uri = uri
+        self._project = project
+        self._name = name
+        self._group = group
+        self._owner = owner
+        self._experiment = experiment
+        self._visibility = normalize_visibility(visibility, field_name="visibility")
+        self._tags = tuple(tags or ())
+        self._default_tags = tuple(default_tags)
         self._config = dict(config) if isinstance(config, tp.Mapping) else None
-        self._flush_interval_s, self._ranks, self._episode_ranks = (
-            float(flush_interval_s),
-            str(ranks or "zero"),
-            episode_ranks,
-        )
+        self._flush_interval_s = float(flush_interval_s)
+        self._ranks = str(ranks or "zero")
+        self._episode_ranks = episode_ranks
         self._environment = dict(environment) if isinstance(environment, tp.Mapping) else None
-        self._report_progress, self._max_steps = bool(report_progress), max_steps
+        self._report_progress = bool(report_progress)
+        self._max_steps = max_steps
         self._read_array_fn: ReadArrayFn = default_read_array if read_array is None else read_array
-        self._run, self._owns_run, self._init_failed, self._finalizer = run, run is None, False, None
-        self._clean_keys, self.wall_start_t, self.tokens_seen, self.last_eval_summary_metrics = set(), None, 0.0, None
+        self._run = run
+        self._owns_run = run is None
+        self._init_failed = False
+        self._finalizer = None
+        self._clean_keys = set()
+        self.wall_start_t = None
+        self.tokens_seen = 0.0
+        self.last_eval_summary_metrics = None
         self.total_turns = self.total_action_tokens = self.checkpoints_saved = 0
 
     def __enter__(self) -> EyvanTracker:
@@ -861,10 +917,12 @@ class EyvanTracker:
                 msg = f"Failed to initialize Eyvan tracking ({err}); disabling Eyvan tracking for this run."
                 warnings.warn(msg, UserWarning, stacklevel=2)
                 return None
-            self.run, self._owns_run = run, True
+            self.run = run
+            self._owns_run = True
             self._register_finalizer(run)
             if rank_num == 0 and getattr(run, "active", True):
-                rname, rid = getattr(run, "name", kw.get("name")), getattr(run, "id", None)
+                rname = getattr(run, "name", kw.get("name"))
+                rid = getattr(run, "id", None)
                 self._log_active_banner(rname, rid, getattr(run, "store_root", None))
             return run
 
@@ -872,7 +930,8 @@ class EyvanTracker:
         """Idempotently flush, finish, and clear the cached Eyvan tracking run."""
         with _INIT_LOCK:
             self._detach_finalizer()
-            run, self.run = self.run, None
+            run = self.run
+            self.run = None
         if self._owns_run:
             close_run(run, status=status)
         elif run is not None:
@@ -885,14 +944,16 @@ class EyvanTracker:
         """Compute automatic ``wall_s`` and cumulative ``tokens`` axes merged with caller ``axes``."""
         if self.wall_start_t is None:
             self.wall_start_t = time.monotonic()
-        tokens_seen, saw = float(self.tokens_seen), False
+        tokens_seen = float(self.tokens_seen)
+        saw = False
         if mode == "train" and isinstance(metrics, tp.Mapping):
             for op, cands in _TOKEN_AXIS_GROUPS:
                 for key in cands:
                     if (v := metrics.get(key)) is not None and (r := to_scalar(v, read_array=self._read_array))[0]:
                         if math.isfinite(r[1]) and r[1] >= 0.0:
                             tokens_seen = max(tokens_seen, float(r[1])) if op == "max" else tokens_seen + float(r[1])
-                            self.tokens_seen, saw = tokens_seen, True
+                            self.tokens_seen = tokens_seen
+                            saw = True
                             break
                 if saw:
                     break
@@ -921,14 +982,18 @@ class EyvanTracker:
         axes: tp.Mapping[str, float | int] | None = None,
     ) -> None:
         """Log scalars, histograms, summaries/config, and rank-0 progress to Eyvan without raising."""
-        run, should_report = self.ensure_run(), self._should_report_progress(log_as)
+        run = self.ensure_run()
+        should_report = self._should_report_progress(log_as)
         if run is None and not should_report:
             return
         if log_as in ("summary", "config"):
             if run is not None:
                 try:
                     if san := self._sanitize_meta(metrics):
-                        run.summary(**san) if log_as == "summary" else run.config(san)
+                        if log_as == "summary":
+                            run.summary(**san)
+                        else:
+                            run.config(san)
                 except Exception as exc:
                     warnings.warn(f"Failed to log {log_as} metrics to Eyvan: {exc}", stacklevel=2)
             return
@@ -942,12 +1007,16 @@ class EyvanTracker:
             hist_tuples: tp.Any = ()
             hist_arrays: tp.Any = ()
         else:
-            scalars, skey_fn, clean_keys = {}, _sanitize_str_key, self._clean_keys
-            hist_tuples, hist_arrays = [], []
+            scalars = {}
+            skey_fn = _sanitize_str_key
+            clean_keys = self._clean_keys
+            hist_tuples = []
+            hist_arrays = []
             for key, val in metrics.items():
                 if val is None:
                     continue
-                skey, vt = (skey_fn(key) if type(key) is str else sanitize_key(key)), type(val)
+                skey = skey_fn(key) if type(key) is str else sanitize_key(key)
+                vt = type(val)
                 if vt is float:
                     if type(key) is str and skey == key and len(clean_keys) < 4096:
                         clean_keys.add(key)
@@ -971,11 +1040,15 @@ class EyvanTracker:
         if run is not None:
             if scalars:
                 try:
-                    run.log(scalars, step=step_int, axes=clean_axes) if clean_axes else run.log(scalars, step=step_int)
+                    if clean_axes:
+                        run.log(scalars, step=step_int, axes=clean_axes)
+                    else:
+                        run.log(scalars, step=step_int)
                 except Exception as exc:
                     warnings.warn(f"Failed to log scalar metrics to Eyvan: {exc}", stacklevel=2)
             if hist_tuples or hist_arrays:
-                ax_kw, fin = ({"axes": clean_axes} if clean_axes else {}), math.isfinite
+                ax_kw = {"axes": clean_axes} if clean_axes else {}
+                fin = math.isfinite
                 for skey, bc, be in hist_tuples:
                     try:
                         if (cf := _flat_floats(bc, ra)) and (ef := _flat_floats(be, ra)):
@@ -1075,7 +1148,8 @@ class EyvanTracker:
         """Record a bounded table snapshot on the active Eyvan run without raising."""
         if not rows or not columns or (run := self.ensure_run()) is None:
             return False
-        cols, ra = [str(c)[:MAX_KEY_LEN] for c in list(columns)[:TABLE_MAX_COLUMNS]], self._read_array
+        cols = [str(c)[:MAX_KEY_LEN] for c in list(columns)[:TABLE_MAX_COLUMNS]]
+        ra = self._read_array
 
         def _cell(c: _Any) -> _Any:
             if c is None or isinstance(c, bool | int | float | str):
@@ -1164,12 +1238,14 @@ class EyvanTracker:
         """Record one completed RL episode on the active Eyvan run without raising."""
         if (run := self._ready_run(episodes=True)) is None:
             return False
-        ra, lbl = self._read_array, sanitize_text_label
+        ra = self._read_array
+        lbl = sanitize_text_label
         try:
             ok_ret, ret_val = to_scalar(ret, read_array=ra)
             if not ok_ret:
                 return False
-            suc, knd = (None if success is None else bool(success)), (kind if kind in EPISODE_KINDS else "train")
+            suc = None if success is None else bool(success)
+            knd = kind if kind in EPISODE_KINDS else "train"
             sd = coerce_int(seed, minimum=MIN_INT64, maximum=MAX_INT64, read_array=ra)
             kw: dict[str, _Any] = {"success": suc, "kind": knd, "actor": lbl(actor, MAX_ACTOR_LEN)}
             kw |= {"env": lbl(env, MAX_ENV_LEN), "seed": sd, "checkpoint": lbl(checkpoint, MAX_CHECKPOINT_LEN)}
@@ -1201,11 +1277,14 @@ class EyvanTracker:
         count = 0
         for item in episodes:
             if isinstance(item, TrackedEpisode):
-                rew, ln = float(item.reward), (len(item.turns) if item.num_steps is None else int(item.num_steps))
+                rew = float(item.reward)
+                ln = len(item.turns) if item.num_steps is None else int(item.num_steps)
                 ok = bool(math.isfinite(rew) and rew > 0.0) if item.success is None else bool(item.success)
-                ret, kw = item.reward, {**base, "success": ok, "env": item.env or env, "extra": item.extra}
+                ret = item.reward
+                kw = {**base, "success": ok, "env": item.env or env, "extra": item.extra}
             elif isinstance(item, tp.Mapping):
-                ret, ln = item.get("ret", item.get("reward", 0.0)), item.get("length")
+                ret = item.get("ret", item.get("reward", 0.0))
+                ln = item.get("length")
                 kw = {**base, "kind": str(item.get("kind", kind)), **{k: item[k] for k in _EP_KEYS if k in item}}
             else:
                 continue
@@ -1231,7 +1310,8 @@ class EyvanTracker:
         """Record a sampled RL trajectory on the active Eyvan run without raising."""
         if (run := self._ready_run(episodes=True)) is None:
             return False
-        ra, lbl = self._read_array, sanitize_text_label
+        ra = self._read_array
+        lbl = sanitize_text_label
         try:
             r_tracks: dict[str, list[_Any]] = {}
             r_acts: list[_Any] | None = None
@@ -1375,13 +1455,16 @@ class EyvanTracker:
         try:
             cur_step = max(0, int(step))
             pv = cur_step if policy_version is None else max(0, int(policy_version))
-            rew_l, adv_m = _flat_floats(rewards, ra), _float_matrix(advantages, ra)
+            rew_l = _flat_floats(rewards, ra)
+            adv_m = _float_matrix(advantages, ra)
             mask_m = _float_matrix(completion_mask, ra)
             if rew_l is None or adv_m is None or mask_m is None:
                 return
             m_rows, m_sh = mask_m
             if len(m_sh) == 1:
-                m_rows, m_sh = [[m] for m in m_rows[0]], (len(m_rows[0]), 1)
+                row0 = m_rows[0]
+                m_rows = [[m] for m in row0]
+                m_sh = (len(row0), 1)
             clen = _flat_floats(completion_lengths, ra) if completion_lengths is not None else None
             clen = clen if clen is not None and len(clen) == m_sh[0] else [sum(row) for row in m_rows]
             denoms = [max(sum(row), 1.0) for row in m_rows]
@@ -1406,9 +1489,12 @@ class EyvanTracker:
             if rw and has_environment_feedback and len(rw) == nc - 1:
                 rw = [*rw, 1.0]
             wl = (rw if rw and len(rw) == nc else [1.0] * nc) if nc > 0 else None
-            gsz, clist, plist = max(int(generation_factor), 1), list(completions), list(prompts)
+            gsz = max(int(generation_factor), 1)
+            clist = list(completions)
+            plist = list(prompts)
             for gi in range(min(min(len(rew_l), len(clist)) // gsz, max(int(max_groups), 0))):
-                st, en = gi * gsz, (gi + 1) * gsz
+                st = gi * gsz
+                en = (gi + 1) * gsz
                 rp = plist[st] if st < len(plist) else (plist[gi] if gi < len(plist) else "")
                 pf_sl = pf_rows[st:en] if pf_rows and nc else None
                 rew_a = align_weighted_reward_components(rew_l[st:en], pf_sl, rnames, wl)
@@ -1454,14 +1540,17 @@ class EyvanTracker:
             return
         sc = [max(0, len(ep.turns) if ep.num_steps is None else int(ep.num_steps)) for ep in episodes]
         at = [max(0, int(ep.action_tokens)) for ep in episodes]
-        tb, ab = int(self.total_turns), int(self.total_action_tokens)
+        tb = int(self.total_turns)
+        ab = int(self.total_action_tokens)
         if not self.enabled:
             if is_train:
-                self.total_turns, self.total_action_tokens = tb + sum(sc), ab + sum(at)
+                self.total_turns = tb + sum(sc)
+                self.total_action_tokens = ab + sum(at)
             return
         ra = self._read_array
         try:
-            cur_step, kind = max(0, int(step)), ("train" if is_train else "eval")
+            cur_step = max(0, int(step))
+            kind = "train" if is_train else "eval"
             pv = cur_step if policy_version is None else max(0, int(policy_version))
             denv = (env_name or "agent").strip()[:MAX_ENV_LEN]
             mm = _float_matrix(comp_mask, ra) if comp_mask is not None else None
@@ -1473,18 +1562,22 @@ class EyvanTracker:
                 ep_adv = ep_adv[: len(episodes)]
             else:
                 ep_adv = adv_h = [v for row in am[0] for v in row][: len(episodes)]
-            ct, ca = tb, ab
+            ct = tb
+            ca = ab
             for i, ep in enumerate(episodes):
                 if is_train:
-                    ct, ca = ct + sc[i], ca + at[i]
-                rew, eenv = float(ep.reward), (ep.env or denv).strip()[:MAX_ENV_LEN] or denv
+                    ct = ct + sc[i]
+                    ca = ca + at[i]
+                rew = float(ep.reward)
+                eenv = (ep.env or denv).strip()[:MAX_ENV_LEN] or denv
                 ok = bool(math.isfinite(rew) and rew > 0.0) if ep.success is None else bool(ep.success)
                 kw_e = {"success": ok, "kind": kind, "env": eenv, "policy_version": pv, "learner_version": cur_step}
                 kw_e |= {"step": cur_step, "axes": {"env_turns": float(ct), "action_tokens": float(ca)}}
                 kw_e["extra"] = ep.extra
                 self._emit_episode(rew, sc[i], **kw_e)
             if is_train:
-                self.total_turns, self.total_action_tokens = ct, ca
+                self.total_turns = ct
+                self.total_action_tokens = ca
             b_ax = {"env_turns": float(ct), "action_tokens": float(ca)}
             elig = [i for i, ep in enumerate(episodes) if ep.turns]
             for i in select_rollout_sample_indices([float(ep.reward) for ep in episodes], elig, cap=max_rollouts):
@@ -1534,7 +1627,8 @@ class EyvanTracker:
                 self._emit_completions(episodes[gi[0]].prompt_text, resps, **kw_c)
             rd = reward_dist_values if reward_dist_values is not None else [float(ep.reward) for ep in episodes]
             dists: dict[str, _Any] = {"rl/reward_dist": rd, "rl/advantage_dist": adv_h}
-            dists["rl/episode_turns_dist"], dists[length_dist_key] = [float(c) for c in sc], [float(c) for c in at]
+            dists["rl/episode_turns_dist"] = [float(c) for c in sc]
+            dists[length_dist_key] = [float(c) for c in at]
             self._finish_rl_distributions(dists, icepop_active_ratios, extra_distributions, cur_step, b_ax)
         except Exception as exc:
             logger.warning("Eyvan agentic telemetry logging failed (%s): %s", type(exc).__name__, exc)

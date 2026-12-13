@@ -39,30 +39,15 @@ from eyvan.worker.runtime.preemption import CHECKPOINT_RECEIPT_PATH_ENV, RECLAIM
 _LOCAL_LOG_CURSOR = re.compile(r"^b(0|[1-9][0-9]*)$")
 _LOCAL_LOG_PAGE_MAX_BYTES = 8 * 1024 * 1024
 _CROSS_REGION_BAN_LOG_TAIL_BYTES = 64 * 1024
-_STARTUP_GRACE_S, _OWNER_ABSENCE_GRACE_S = 10.0, 1.0
-_LOCAL_SITECUSTOMIZE_SOURCE = (
-    "# Copyright (C) 2026 Erfan Zare Chavoshi\n# This file is part of Eyvan.\n#\n"
-    "# SPDX-License-Identifier: AGPL-3.0-or-later\n\n"
-    '"""Auto-arm Eyvan\'s cross-region GCS guard for native-local Python workloads."""\n\n'
-    "from __future__ import annotations\n\nimport os\nimport sys\n\n"
-    "_policy = (os.environ.get('EYVAN_CROSS_REGION_POLICY') or '').strip().lower()\n"
-    "if _policy in {'warn', 'ban'}:\n"
-    "    try:\n        import eyvan_region_guard\n"
-    "    except Exception as _exc:\n        if _policy == 'ban':\n"
-    "            sys.stderr.write(\n"
-    "                'EYVAN_CROSS_REGION_TRANSFER_BANNED: cross-region guard module unavailable: '\n"
-    "                f'{_exc}\\n'\n            )\n            sys.stderr.flush()\n"
-    "            if (os.environ.get('EYVAN_CROSS_REGION_KILL') or '').strip().lower() in {'1', 'true', 'yes', 'on'}:\n"
-    "                os._exit(95)\n            raise\n"
-    "    else:\n        eyvan_region_guard.arm_cross_region_guard_from_environment()\n"
-)
+_STARTUP_GRACE_S = 10.0
+_OWNER_ABSENCE_GRACE_S = 1.0
 
 
 def _stage_local_region_guard_site(directory: Path) -> Path:
     guard_source = Path(_region_guard.__file__).resolve().read_text(encoding="utf-8")
     for dst, contents in (
         (directory / "eyvan_region_guard.py", guard_source),
-        (directory / "sitecustomize.py", _LOCAL_SITECUSTOMIZE_SOURCE),
+        (directory / "sitecustomize.py", _rc.render_region_guard_sitecustomize(oci=False)),
     ):
         try:
             if dst.is_file() and dst.read_text(encoding="utf-8") == contents:
@@ -164,8 +149,8 @@ def _process_start_marker(pid: int) -> str | None:
     return f"ps:{marker}" if out is not None and (marker := out.strip()) else None
 
 
-def _arguments_carry_token(arguments: tp.Sequence[bytes], expected: bytes) -> bool:
-    return any(expected in argument for argument in arguments)
+def _arguments_carry_token(arguments: tp.Iterable[bytes], token: bytes) -> bool:
+    return bool(token) and any(token in arg for arg in arguments)
 
 
 def _process_has_worker_token(pid: int, worker_token: str) -> bool:
@@ -175,8 +160,7 @@ def _process_has_worker_token(pid: int, worker_token: str) -> bool:
         return _arguments_carry_token(Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"), worker_token.encode())
     except OSError:
         pass
-    out = _ps_output(("-ww", "-o", "command=", "-p", str(pid)))
-    return out is not None and worker_token in out
+    return (out := _ps_output(("-ww", "-o", "command=", "-p", str(pid)))) is not None and worker_token in out
 
 
 def _unreaped_process_is_running(pid: int) -> bool:
@@ -195,11 +179,9 @@ def _unreaped_process_is_running(pid: int) -> bool:
 
 
 def _tracked_worker_process_group(record: tp.Mapping[str, JsonValue]) -> int | None:
-    worker_pid, marker, token = (
-        record.get("worker_pid"),
-        _rc.nonempty_str(record, "worker_start_marker"),
-        _rc.nonempty_str(record, "worker_token"),
-    )
+    worker_pid = record.get("worker_pid")
+    marker = _rc.nonempty_str(record, "worker_start_marker")
+    token = _rc.nonempty_str(record, "worker_token")
     if (
         not isinstance(worker_pid, int)
         or worker_pid <= 0
@@ -215,16 +197,21 @@ def _tracked_worker_process_group(record: tp.Mapping[str, JsonValue]) -> int | N
         return None
 
 
+def _ps_rows(columns: str, count: int, subject: str) -> list[list[str]]:
+    result = subprocess.run(("ps", "-axo", columns), check=False, capture_output=True, text=True, timeout=2.0)
+    if result.returncode != 0:
+        raise RuntimeError(f"native-local {subject} failed")
+    rows = [line.split() for line in result.stdout.splitlines()]
+    if any(len(fields) != count or any(not fields[i].isdigit() for i in range(count - 1)) for fields in rows):
+        raise RuntimeError(f"native-local {subject} was malformed")
+    return rows
+
+
 def _group_has_live_members(process_group: int) -> bool:
-    if (out := _ps_output(("-axo", "pgid=,stat="), timeout=2.0)) is None:
-        raise RuntimeError("native-local process-group inspection failed")
-    for line in out.splitlines():
-        fields = line.split()
-        if len(fields) != 2 or not fields[0].isdigit():
-            raise RuntimeError("native-local process-group inspection was malformed")
-        if int(fields[0]) == process_group and not fields[1].startswith("Z"):
-            return True
-    return False
+    return any(
+        int(f[0]) == process_group and not f[1].startswith("Z")
+        for f in _ps_rows("pgid=,stat=", 2, "process-group inspection")
+    )
 
 
 def _quiesce_process_group(process_group: int, *, grace_s: float = 0.25) -> bool:
@@ -241,34 +228,27 @@ def _quiesce_process_group(process_group: int, *, grace_s: float = 0.25) -> bool
 
 
 def _owned_command_group(record: tp.Mapping[str, JsonValue]) -> int | None:
-    pid, marker, worker_pid = (
-        record.get("command_pid"),
-        _rc.nonempty_str(record, "command_start_marker"),
-        record.get("worker_pid"),
-    )
-    if not isinstance(pid, int) or pid <= 0 or not marker or _process_start_marker(pid) != marker:
+    pid = record.get("command_pid")
+    marker = _rc.nonempty_str(record, "command_start_marker")
+    if not _rc.positive_int(pid) or not marker or _process_start_marker(tp.cast(int, pid)) != marker:
         return None
     try:
-        return pid if os.getpgid(pid) == pid and os.getsid(pid) == worker_pid else None
+        p = tp.cast(int, pid)
+        return p if os.getpgid(p) == p and os.getsid(p) == record.get("worker_pid") else None
     except (PermissionError, ProcessLookupError):
         return None
 
 
 def _owned_session_command_group(record: tp.Mapping[str, JsonValue], session: int) -> int | None:
     group = record.get("command_pid")
-    if not isinstance(group, int) or group <= 0 or record.get("worker_pid") != session:
+    if not _rc.positive_int(group) or record.get("worker_pid") != session:
         return None
-    if (out := _ps_output(("-axo", "pid=,pgid=,stat="), timeout=2.0)) is None:
-        raise RuntimeError("native-local process-group ownership inspection failed")
-    for line in out.splitlines():
-        fields = line.split()
-        if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit():
-            raise RuntimeError("native-local process-group ownership inspection was malformed")
-        if int(fields[1]) != group or fields[2].startswith("Z"):
+    for f in _ps_rows("pid=,pgid=,stat=", 3, "process-group ownership inspection"):
+        if int(f[1]) != group or f[2].startswith("Z"):
             continue
         try:
-            if os.getpgid(int(fields[0])) == group and os.getsid(int(fields[0])) == session:
-                return group
+            if os.getpgid(int(f[0])) == group and os.getsid(int(f[0])) == session:
+                return tp.cast(int, group)
         except ProcessLookupError:
             continue
         return None
@@ -322,9 +302,12 @@ def _signal_tracked_worker(record: tp.Mapping[str, JsonValue], signal_number: in
 def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
     if not data:
         return data
-    end, idx, cont = len(data), len(data) - 1, 0
+    end = len(data)
+    idx = len(data) - 1
+    cont = 0
     while idx >= 0 and cont < 3 and (data[idx] & 0xC0) == 0x80:
-        idx, cont = idx - 1, cont + 1
+        idx = idx - 1
+        cont = cont + 1
     if idx < 0 or data[idx] < 0x80:
         return data
     lead = data[idx]
@@ -335,7 +318,8 @@ def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
 def _mark_record(
     record: JsonObject, status: ExecutionWorkloadStatus, message: str, *, finished: bool = False, **extra: JsonValue
 ) -> None:
-    record["status"], record["message"] = status.value, message
+    record["status"] = status.value
+    record["message"] = message
     if finished:
         record["finished_at"] = _utcnow()
     record.update(extra)
@@ -350,20 +334,10 @@ class LocalProcessExecutor:
             if state_dir is not None
             else _rc.default_runtime_dir("EYVAN_LOCAL_RUNTIME_DIR", "runtime")
         )
-        self.jobs_dir, self.logs_dir = self.state_dir / "jobs", self.state_dir / "logs"
-        self.owners_dir, self.workloads_dir, self.notices_dir = (
-            self.state_dir / "owners",
-            self.state_dir / "workloads",
-            self.state_dir / "notices",
+        self.jobs_dir, self.logs_dir, self.owners_dir, self.workloads_dir, self.notices_dir = dirs = tuple(
+            self.state_dir / d for d in ("jobs", "logs", "owners", "workloads", "notices")
         )
-        for directory in (
-            self.state_dir,
-            self.jobs_dir,
-            self.logs_dir,
-            self.owners_dir,
-            self.workloads_dir,
-            self.notices_dir,
-        ):
+        for directory in (self.state_dir, *dirs):
             create_private_directory(directory)
             directory.chmod(0o700)
         self._lock = RLock()
@@ -384,8 +358,23 @@ class LocalProcessExecutor:
     def _owned_unreaped_worker(
         self, remote_id: str, record: tp.Mapping[str, JsonValue]
     ) -> subprocess.Popen[bytes] | None:
-        proc, worker_pid = self._worker_processes.get(remote_id), record.get("worker_pid")
+        proc = self._worker_processes.get(remote_id)
+        worker_pid = record.get("worker_pid")
         return proc if proc is not None and isinstance(worker_pid, int) and proc.pid == worker_pid else None
+
+    def _workload_fence_path(self, workload_id: str) -> Path:
+        return self.workloads_dir / f"{_rc.record_name(workload_id)}.json"
+
+    def _claim_logical_workload(self, workload_id: str, remote_id: str, context: MutationContext) -> None:
+        _rc.claim_logical_workload_fence(
+            self._workload_fence_path(workload_id),
+            workload_id,
+            remote_id,
+            context,
+            load_fn=_load_json,
+            write_fn=_atomic_write_json,
+            retire_fn=self.retire,
+        )
 
     @staticmethod
     def _validate_fence(remote_id: str, record: tp.Mapping[str, JsonValue], context: MutationContext) -> None:
@@ -412,17 +401,9 @@ class LocalProcessExecutor:
             if (existing := _read_record(record_path)) is not None:
                 self._validate_fence(remote_id, existing, context)
             if workload_id is not None:
-                wl_path = self.workloads_dir / f"{_rc.record_name(workload_id)}.json"
+                wl_path = self._workload_fence_path(workload_id)
                 publication_locks.enter_context(_rc.file_lock(_rc.record_lock_path(wl_path), strict=False))
-                _rc.claim_logical_workload_fence(
-                    wl_path,
-                    workload_id,
-                    remote_id,
-                    context,
-                    load_fn=_load_json,
-                    write_fn=_atomic_write_json,
-                    retire_fn=self.retire,
-                )
+                self._claim_logical_workload(workload_id, remote_id, context)
             with _rc.file_lock(_rc.record_lock_path(record_path), strict=False):
                 if (existing := _load_json(record_path)) is not None:
                     self._validate_fence(remote_id, existing, context)
@@ -443,15 +424,8 @@ class LocalProcessExecutor:
                     receipt_path=str(receipt_path),
                     reclaim_notified=False,
                     **dict.fromkeys(
-                        (
-                            "worker_pid",
-                            "worker_start_marker",
-                            "exit_code",
-                            "command_pid",
-                            "command_start_marker",
-                            "stop_grace_s",
-                            "checkpoint_uri",
-                        )
+                        "worker_pid worker_start_marker exit_code command_pid "
+                        "command_start_marker stop_grace_s checkpoint_uri".split()
                     ),
                 )
                 _atomic_write_json(record_path, record)
@@ -519,16 +493,21 @@ class LocalProcessExecutor:
             if record.get("group_quiescent") is True:
                 self._release_worker_process(remote_id)
                 return record
-
-            def _mark_unquiescent(c: JsonObject) -> None:
-                if c.get("group_quiescent") is not True:
-                    _mark_record(
-                        c,
-                        ExecutionWorkloadStatus.INDETERMINATE,
-                        "native-local terminal record lacks process-group quiescence proof",
-                    )
-
-            return _mutate_record(record_path, _mark_unquiescent) or record
+            return (
+                _mutate_record(
+                    record_path,
+                    lambda c: (
+                        None
+                        if c.get("group_quiescent") is True
+                        else _mark_record(
+                            c,
+                            ExecutionWorkloadStatus.INDETERMINATE,
+                            "native-local terminal record lacks process-group quiescence proof",
+                        )
+                    ),
+                )
+                or record
+            )
         if _owner_active(owner_path):
             return record
         owned_worker = self._owned_unreaped_worker(remote_id, record)
@@ -537,19 +516,25 @@ class LocalProcessExecutor:
             and owned_worker is not None
             and (rc := owned_worker.poll()) is not None
         ):
-
-            def _mark_early_exit(c: JsonObject) -> None:
-                if _persisted_status(remote_id, c) is ExecutionWorkloadStatus.PENDING and c.get("started_at") is None:
-                    _mark_record(
-                        c,
-                        ExecutionWorkloadStatus.FAILED,
-                        f"native-local worker exited before recording readiness (exit code {rc})",
-                        finished=True,
-                        exit_code=rc,
-                        group_quiescent=True,
-                    )
-
-            finalized = _mutate_record(record_path, _mark_early_exit) or record
+            finalized = (
+                _mutate_record(
+                    record_path,
+                    lambda c: (
+                        _mark_record(
+                            c,
+                            ExecutionWorkloadStatus.FAILED,
+                            f"native-local worker exited before recording readiness (exit code {rc})",
+                            finished=True,
+                            exit_code=rc,
+                            group_quiescent=True,
+                        )
+                        if _persisted_status(remote_id, c) is ExecutionWorkloadStatus.PENDING
+                        and c.get("started_at") is None
+                        else None
+                    ),
+                )
+                or record
+            )
             if _persisted_status(remote_id, finalized) in _TERMINAL_STATES:
                 self._worker_processes.pop(remote_id, None)
             return finalized
@@ -564,12 +549,15 @@ class LocalProcessExecutor:
         if owned_worker is not None:
             cmd_pid = record.get("command_pid")
             cmd_group = _owned_command_group(record) or _owned_session_command_group(record, owned_worker.pid)
-            if cmd_pid is None:
-                quiescent = _quiesce_process_group(owned_worker.pid)
-            elif cmd_group is not None:
-                quiescent = _quiesce_process_group(cmd_group)
-            elif isinstance(cmd_pid, int) and cmd_pid > 0:
-                quiescent = not _group_has_live_members(cmd_pid)
+            quiescent = (
+                _quiesce_process_group(owned_worker.pid)
+                if cmd_pid is None
+                else _quiesce_process_group(cmd_group)
+                if cmd_group is not None
+                else (not _group_has_live_members(cmd_pid))
+                if _rc.positive_int(cmd_pid)
+                else False
+            )
             if quiescent:
                 try:
                     owned_worker.wait(timeout=1)
@@ -577,12 +565,12 @@ class LocalProcessExecutor:
                 except subprocess.TimeoutExpired:
                     quiescent = False
 
-        def abandon(current: JsonObject) -> None:
-            if _persisted_status(remote_id, current) in _TERMINAL_STATES:
+        def abandon(c: JsonObject) -> None:
+            if _persisted_status(remote_id, c) in _TERMINAL_STATES:
                 return
-            stopped = bool(current.get("stop_requested"))
+            stopped = bool(c.get("stop_requested"))
             _mark_record(
-                current,
+                c,
                 (ExecutionWorkloadStatus.STOPPED if stopped else ExecutionWorkloadStatus.LOST)
                 if quiescent
                 else ExecutionWorkloadStatus.INDETERMINATE,
@@ -688,18 +676,19 @@ class LocalProcessExecutor:
             time.sleep(poll_s)
         if (current := _read_record(record_path)) is not None and _owner_active(owner_path):
             _signal_tracked_worker(current, signal.SIGKILL)
+
         _mutate_record(
             record_path,
             lambda v: (
-                _mark_record(
+                None
+                if _persisted_status(remote_id, v) in _TERMINAL_STATES
+                else _mark_record(
                     v,
                     ExecutionWorkloadStatus.INDETERMINATE,
                     "native-local retirement timed out; workload ownership is ambiguous",
                     finished=True,
                     stop_requested=True,
                 )
-                if _persisted_status(remote_id, v) not in _TERMINAL_STATES
-                else None
             ),
         )
         raise RuntimeError(f"cannot safely retire native-local execution {remote_id!r} before its timeout")
@@ -734,7 +723,8 @@ class LocalProcessExecutor:
         else:
             offset = int(match.group(1))
         pid = _rc.positive_int(record.get("command_pid"))
-        is_terminal, max_lines = _persisted_status(remote_id, record) in _TERMINAL_STATES, max(1, limit)
+        is_terminal = _persisted_status(remote_id, record) in _TERMINAL_STATES
+        max_lines = max(1, limit)
         try:
             with log_path.open("rb") as stream:
                 size = os.fstat(stream.fileno()).st_size
@@ -772,24 +762,14 @@ class LocalProcessExecutor:
                     bytes_read += len(raw_line)
                     if force_split:
                         stream.seek(offset)
-                    records.append(
-                        LogRecord(
-                            raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace"),
-                            "stdout",
-                            None,
-                            f"b{offset}",
-                            0,
-                            pid,
-                        )
-                    )
+                    msg = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+                    records.append(LogRecord(msg, "stdout", None, f"b{offset}", 0, pid))
                     if force_split:
                         break
         except FileNotFoundError:
-            return (
-                LogPage(unavailable=True, detail=f"local log cursor {after!r} exceeds log size (0 bytes)")
-                if offset > 0
-                else LogPage(records=(), next_cursor="")
-            )
+            if offset > 0:
+                return LogPage(unavailable=True, detail=f"local log file is missing after cursor {after!r}")
+            return LogPage(records=(), next_cursor="")
         except OSError as exc:
             return LogPage(unavailable=True, detail=f"cannot read local log: {exc}")
         return LogPage(records=tuple(records), next_cursor=records[-1].cursor if records else after)

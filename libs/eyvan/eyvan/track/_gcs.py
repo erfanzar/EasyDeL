@@ -65,8 +65,11 @@ class GcsTrackingStore:
         ensure(ok, "tracking GCS URI must be gs://bucket with an optional relative prefix")
         self._bucket = parsed.netloc
         self._prefix = validate_key(unquote(parsed.path).lstrip("/"), allow_empty=True)
-        self._transport, self._token_provider = transport or _urllib_transport, token_provider or self._metadata_token
-        self._token_lock, self._cached_token, self._token_expires_at = threading.Lock(), None, 0.0
+        self._transport = transport or _urllib_transport
+        self._token_provider = token_provider or self._metadata_token
+        self._token_lock = threading.Lock()
+        self._cached_token = None
+        self._token_expires_at = 0.0
 
     @property
     def root(self) -> str:
@@ -93,11 +96,13 @@ class GcsTrackingStore:
             ensure(status == 200, f"tracking GCS metadata token request returned HTTP {status}", TrackingStoreError)
             try:
                 rec = json.loads(body)
-                token, exp = rec["access_token"], float(rec["expires_in"])
+                token = rec["access_token"]
+                exp = float(rec["expires_in"])
                 ensure(isinstance(token, str) and bool(token) and math.isfinite(exp) and exp > 0, "invalid")
             except (KeyError, TypeError, ValueError, UnicodeError):
                 raise TrackingStoreError("tracking GCS metadata service returned an invalid token response") from None
-            self._cached_token, self._token_expires_at = token, now + exp - min(60.0, exp / 10)
+            self._cached_token = token
+            self._token_expires_at = now + exp - min(60.0, exp / 10)
             return token
 
     def _headers(self) -> dict[str, str]:
@@ -135,7 +140,9 @@ class GcsTrackingStore:
         rel = validate_key(prefix, allow_empty=True)
         root_p = f"{self._prefix}/" if self._prefix else ""
         obj_p = root_p + (f"{rel}/" if rel else "")
-        keys, page_token, seen = set(), "", set()
+        keys = set()
+        page_token = ""
+        seen = set()
         while True:
             params = {"prefix": obj_p, **({"pageToken": page_token} if page_token else {})}
             url = f"{_API_ROOT}/storage/v1/b/{quote(self._bucket, safe='')}/o?{urlencode(params)}"

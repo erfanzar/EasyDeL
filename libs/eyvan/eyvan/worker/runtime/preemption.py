@@ -53,15 +53,14 @@ def _optional_float(value: object) -> float | None:
 
 
 def _non_negative_int(value: object, *, default: int = 0) -> int:
-    if isinstance(value, bool):
-        return default
-    if isinstance(value, (int, float)) and math.isfinite(value):
-        return max(int(value), 0)
-    if isinstance(value, str):
-        try:
-            return max(int(value.strip()), 0)
-        except ValueError:
-            pass
+    if not isinstance(value, bool):
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            return max(int(value), 0)
+        if isinstance(value, str):
+            try:
+                return max(int(value.strip()), 0)
+            except ValueError:
+                pass
     return default
 
 
@@ -120,7 +119,7 @@ class PreemptionNotice:
             _optional_str(data.get("requested_by")),
             deadline_at,
             deadline_epoch,
-            _non_negative_int(data.get("grace_seconds"), default=0),
+            _non_negative_int(data.get("grace_seconds")),
             raw_policy if raw_policy in _VALID_POLICIES else "requeue",
             _optional_str(data.get("checkpoint_uri")),
             _optional_str(data.get("workload_id")),
@@ -240,11 +239,12 @@ def acknowledge_checkpoint(
     if step is not None and (isinstance(step, bool) or not isinstance(step, int) or step < 0):
         raise ValueError("checkpoint step must be a non-negative integer")
     env = os.environ if environment is None else environment
+    raw_rp = env.get(CHECKPOINT_RECEIPT_PATH_ENV, "").strip()
     written = (
         _atomic_write_json_0600(
             Path(raw_rp), {"checkpoint_uri": cleaned, "step": step, "recorded_at": datetime.now(UTC).isoformat()}
         )
-        if (raw_rp := env.get(CHECKPOINT_RECEIPT_PATH_ENV, "").strip())
+        if raw_rp
         else None
     )
     if env.get("EYVAN_PROGRESS_URL") and env.get("EYVAN_MANAGED_RESULT_TOKEN"):

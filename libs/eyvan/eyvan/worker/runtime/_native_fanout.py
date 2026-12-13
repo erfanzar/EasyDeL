@@ -125,25 +125,20 @@ def _aggregate_status(workers: tp.Sequence[WorkerObservationLike], *, subject: s
     states = tuple(w.observation.status for w in workers)
     if not states:
         raise RuntimeError(f"{subject} has no workers to observe")
-    for uniform in (
-        ExecutionWorkloadStatus.SUCCEEDED,
-        ExecutionWorkloadStatus.NOT_FOUND,
-        ExecutionWorkloadStatus.STOPPED,
-    ):
+    st = ExecutionWorkloadStatus
+    for uniform in (st.SUCCEEDED, st.NOT_FOUND, st.STOPPED):
         if all(s is uniform for s in states):
             return uniform
-    if any(s is ExecutionWorkloadStatus.FAILED for s in states):
-        return ExecutionWorkloadStatus.FAILED
-    if any(s is ExecutionWorkloadStatus.INDETERMINATE for s in states):
-        return ExecutionWorkloadStatus.INDETERMINATE
-    if any(s in _RUNNING_STATUSES for s in states) and all(
-        s in _RUNNING_STATUSES | {ExecutionWorkloadStatus.SUCCEEDED} for s in states
-    ):
-        return ExecutionWorkloadStatus.RUNNING
-    if any(s in _LOST_STATUSES | {ExecutionWorkloadStatus.STOPPED, ExecutionWorkloadStatus.SUCCEEDED} for s in states):
-        return ExecutionWorkloadStatus.LOST
+    if any(s is st.FAILED for s in states):
+        return st.FAILED
+    if any(s is st.INDETERMINATE for s in states):
+        return st.INDETERMINATE
+    if any(s in _RUNNING_STATUSES for s in states) and all(s in _RUNNING_STATUSES | {st.SUCCEEDED} for s in states):
+        return st.RUNNING
+    if any(s in _LOST_STATUSES | {st.STOPPED, st.SUCCEEDED} for s in states):
+        return st.LOST
     if any(s in _RUNNING_STATUSES for s in states):
-        return ExecutionWorkloadStatus.RUNNING
+        return st.RUNNING
     raise RuntimeError(f"{subject} has no aggregate rule for worker states {states!r}")
 
 
@@ -227,8 +222,7 @@ def _exec_fanout(
 
     def _now() -> float:
         mod = sys.modules.get("eyvan.worker.runtime.native_slice")
-        fn = getattr(mod, "monotonic", None) if mod is not None else None
-        return fn() if callable(fn) else monotonic()
+        return fn() if callable(fn := getattr(mod, "monotonic", None)) else monotonic()
 
     deadline = _now() + timeout_s
 
@@ -279,15 +273,11 @@ def _prepare_ranked_spec(
 ) -> JsonObject:
     payload: JsonObject = copy.deepcopy(dict(spec))
     raw_member_regions = payload.pop("member_regions", None) if member_cell_id is not None else None
-    raw_env = payload.get("environment")
-    if raw_env is not None and not isinstance(raw_env, dict):
+    if (raw_env := payload.get("environment")) is not None and not isinstance(raw_env, dict):
         raise ValueError(f"{label} workload environment must be a mapping")
-    environment: dict[str, str] = {}
-    for k, v in (raw_env or {}).items():
-        if not isinstance(v, str):
-            raise ValueError(f"{label} workload environment must be a string mapping")
-        environment[k] = v
-    cleaned = strip_topology_keep_cross_region(environment)
+    if any(not isinstance(v, str) for v in (raw_env or {}).values()):
+        raise ValueError(f"{label} workload environment must be a string mapping")
+    cleaned = strip_topology_keep_cross_region(tp.cast(dict[str, str], raw_env or {}))
     if (
         member_cell_id is not None
         and isinstance(raw_member_regions, dict)
@@ -302,17 +292,16 @@ def _prepare_ranked_spec(
         cleaned[_RESUME_CHECKPOINT_ENV] = rank_checkpoint_uri(resume_uri, rank)
     py_path = cleaned.get("PYTHONPATH", "")
     cleaned["PYTHONPATH"] = f"{MULTIHOST_SITE_PATH}:{py_path}" if py_path else MULTIHOST_SITE_PATH
-    count_s, rank_s = str(count), str(rank)
+    count_s = str(count)
+    rank_s = str(rank)
     cleaned.update(
-        {
-            "EYVAN_DISTRIBUTED_PROCESS_COUNT": count_s,
-            "EYVAN_DISTRIBUTED_PROCESS_ID": rank_s,
-            "EYVAN_JAX_MULTIHOST": "1",
-            "EYVAN_REPLICA_COUNT": count_s,
-            "EYVAN_REPLICA_INDEX": rank_s,
-            **initialization.environment(),
-            **(extra_env or {}),
-        }
+        EYVAN_DISTRIBUTED_PROCESS_COUNT=count_s,
+        EYVAN_DISTRIBUTED_PROCESS_ID=rank_s,
+        EYVAN_JAX_MULTIHOST="1",
+        EYVAN_REPLICA_COUNT=count_s,
+        EYVAN_REPLICA_INDEX=rank_s,
+        **initialization.environment(),
+        **(extra_env or {}),
     )
     payload["environment"] = tp.cast(JsonObject, cleaned)
     return payload
@@ -390,48 +379,45 @@ def _terminal_failure_reason(
     ]
     deadline_ranks: list[int] = []
     error_ranks: list[int] = []
-    worker_by_rank = dict(targets)
     for rank, worker in targets:
         try:
             detail = worker.process_status(remote_id)
         except (*HTTP_ERRORS, RuntimeError, ValueError):
             continue
+        if detail.get("observed") is not True:
+            continue
         raw_exit = (
-            (detail.get("exec_main_status") or detail.get("exit_code")) if detail.get("observed") is True else None
+            detail["exec_main_status"]
+            if "exec_main_status" in detail and detail["exec_main_status"] is not None
+            else detail.get("exit_code")
         )
-        if detail.get("observed") is True and detail.get("exec_main_status") == 0:
-            raw_exit = 0
         exit_status = raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
         if exit_status == CROSS_REGION_TRANSFER_BANNED_EXIT_CODE:
             banned_ranks.append(rank)
-        elif initialization.fatal:
-            if (outcome := gang_initialization_outcome(exit_status)) == "deadline":
-                deadline_ranks.append(rank)
-            elif outcome == "error":
-                error_ranks.append(rank)
+        elif initialization.fatal and (outcome := gang_initialization_outcome(exit_status)):
+            (deadline_ranks if outcome == "deadline" else error_ranks).append(rank)
     if banned_ranks:
         obs_by_rank = {w.rank: w for w in workers}
+        worker_by_rank = dict(targets)
         unique_banned = sorted(set(banned_ranks))
         marker_detail = next(
             (
-                found
+                f
                 for r in unique_banned
-                if (o := obs_by_rank.get(r)) and (found := extract_cross_region_ban_marker(o.observation.message))
+                if (o := obs_by_rank.get(r)) and (f := extract_cross_region_ban_marker(o.observation.message))
             ),
             None,
         )
-        if marker_detail is None:
-            for r in unique_banned:
-                if (w := worker_by_rank.get(r)) is None:
-                    continue
+        for r in unique_banned:
+            if marker_detail is not None:
+                break
+            if (w := worker_by_rank.get(r)) is not None:
                 try:
-                    if found := extract_cross_region_ban_marker(w.logs(remote_id)):
-                        marker_detail = found
-                        break
+                    marker_detail = extract_cross_region_ban_marker(w.logs(remote_id))
                 except (*HTTP_ERRORS, RuntimeError, ValueError):
-                    continue
+                    pass
         return cross_region_ban_failure_reason(banned_ranks=banned_ranks, marker_detail=marker_detail)
-    if not initialization.fatal or (not deadline_ranks and not error_ranks):
+    if not initialization.fatal or not (deadline_ranks or error_ranks):
         return None
     return gang_formation_failure_reason(
         deadline_s=initialization.initialization_timeout_s, deadline_ranks=deadline_ranks, error_ranks=error_ranks
@@ -606,13 +592,7 @@ class _NativeFanoutBase:
             if advanced := (cursors.get(rank, "") if page.unavailable else (page.next_cursor or cursors.get(rank, ""))):
                 next_cursors[rank] = advanced
         merged = merge_pages(pages)
-        return LogPage(
-            merged.records,
-            join_log_cursor(attempt or 0, next_cursors),
-            merged.unavailable,
-            merged.detail,
-            merged.truncated_ranks,
-        )
+        return replace(merged, next_cursor=join_log_cursor(attempt or 0, next_cursors))
 
     def process_status(self, remote_id: str) -> JsonObject:
         ranks: list[JsonValue] = []

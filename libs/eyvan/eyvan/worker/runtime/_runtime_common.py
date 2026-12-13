@@ -23,7 +23,8 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 import httpx
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
 
 try:
     import httpx2 as _httpx2
@@ -48,7 +49,7 @@ from eyvan.worker.distributed_environment import without_distributed_topology_ov
 from eyvan.worker.runtime.preemption import read_checkpoint_receipt
 
 if tp.TYPE_CHECKING:
-    from eyvan.worker.agent.models import AgentBuild, CellStageAction, CellStageActionResult
+    from eyvan.worker.agent.models import CellStageAction, CellStageActionResult
     from eyvan.worker.runtime.log_records import LogPage
     from eyvan.worker.runtime.stage_executor import AssetStageDriver, AssetStageResult
 
@@ -95,6 +96,38 @@ def split_safe_shell_command(entrypoint: str) -> list[str] | None:
     if any(p in SHELL_CONTROL_TOKENS or STANDALONE_REDIRECT.fullmatch(p) for p in parts):
         return None
     return parts
+
+
+def render_region_guard_sitecustomize(*, oci: bool = False) -> str:
+    """Render a standalone ``sitecustomize.py`` that auto-arms Eyvan's cross-region guard."""
+    doc = "OCI workload Python processes" if oci else "native-local Python workloads"
+    where = " in OCI runtime" if oci else ""
+    return (
+        "# Copyright (C) 2026 Erfan Zare Chavoshi\n# This file is part of Eyvan.\n#\n"
+        f'# SPDX-License-Identifier: AGPL-3.0-or-later\n\n"""Auto-arm Eyvan\'s cross-region GCS guard for {doc}."""\n\n'
+        "from __future__ import annotations\n\nimport os\nimport sys\n\n"
+        "_policy = (os.environ.get('EYVAN_CROSS_REGION_POLICY') or '').strip().lower()\n"
+        "if _policy in {'warn', 'ban'}:\n    try:\n        import eyvan_region_guard\n"
+        "    except Exception as _exc:\n        if _policy == 'ban':\n            sys.stderr.write(\n"
+        f"                'EYVAN_CROSS_REGION_TRANSFER_BANNED: cross-region guard module unavailable{where}: '\n"
+        "                f'{_exc}\\n'\n            )\n            sys.stderr.flush()\n"
+        "            _kill = (os.environ.get('EYVAN_CROSS_REGION_KILL') or '').strip().lower()\n"
+        "            if _kill in {'1', 'true', 'yes', 'on'}:\n"
+        "                os._exit(95)\n            raise\n    else:\n"
+        "        eyvan_region_guard.arm_cross_region_guard_from_environment()\n"
+    )
+
+
+def json_error_handler(status_code: int, code: str) -> tp.Callable[[Request, Exception], tp.Awaitable[JSONResponse]]:
+    async def handler(_request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse(status_code=status_code, content={"detail": str(exc), "code": code})
+
+    return handler
+
+
+def mutation_context(request: tp.Any) -> MutationContext:
+    m = request.mutation
+    return MutationContext(m.idempotency_key, m.generation, m.fencing_token, correlation_id=m.correlation_id)
 
 
 def require_record_field(record: tp.Mapping[str, JsonValue], key: str, detail: str) -> str:
@@ -255,7 +288,8 @@ def file_lock(
     else:
         create_private_directory(path.parent)
         flags = os.O_CREAT | os.O_RDWR
-    fd, locked = os.open(path, flags, 0o600), False
+    fd = os.open(path, flags, 0o600)
+    locked = False
     try:
         if strict:
             meta = os.fstat(fd)
@@ -290,13 +324,16 @@ def atomic_write_text(
     """Atomically write UTF-8 text with fsync, mode tightening, and safe error cleanup."""
     ensure_owned_directory(path.parent, mode=dir_mode, label=dir_label)
     ctx = file_lock(guard_lock, shared=True, flock_fn=flock_fn) if guard_lock is not None else nullcontext()
-    mkstemp, fsync_dir_call = mkstemp_fn or tempfile.mkstemp, fsync_dir_fn or fsync_directory
+    mkstemp = mkstemp_fn or tempfile.mkstemp
+    fsync_dir_call = fsync_dir_fn or fsync_directory
     with ctx:
         fd, temp_name = mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        temp_path, published = Path(temp_name), False
+        temp_path = Path(temp_name)
+        published = False
         try:
             os.fchmod(fd, file_mode)
-            stream, fd = os.fdopen(fd, "w", encoding="utf-8"), -1
+            stream = os.fdopen(fd, "w", encoding="utf-8")
+            fd = -1
             with stream:
                 stream.write(text)
                 stream.flush()
@@ -370,7 +407,8 @@ def validate_record_fence(
     remote_id: str, record: tp.Mapping[str, JsonValue], context: MutationContext, *, label: str
 ) -> None:
     try:
-        generation, token = required_record_int(record, "generation"), required_record_str(record, "fencing_token")
+        generation = required_record_int(record, "generation")
+        token = required_record_str(record, "fencing_token")
     except ValueError as exc:
         raise StaleMutationError(f"{label} execution {remote_id!r} has an invalid persisted generation") from exc
     if generation != context.generation:
@@ -389,7 +427,8 @@ def extract_spec_environment(
         raise ValueError(f"{label} runtime_env must be a mapping")
     if unsupported := sorted(str(k) for k in runtime_env if k != "env_vars"):
         raise ValueError(f"{label} execution does not support runtime_env field {unsupported[0]!r}")
-    legacy, neutral = runtime_env.get("env_vars") or {}, spec.get("environment") or {}
+    legacy = runtime_env.get("env_vars") or {}
+    neutral = spec.get("environment") or {}
     if not isinstance(legacy, tp.Mapping) or not isinstance(neutral, tp.Mapping):
         raise ValueError(f"{label} environment variables must be a mapping")
     result = validate_env_map(
@@ -409,38 +448,29 @@ def validate_submit_spec(
     forbid_newlines: bool = False,
 ) -> tuple[str, str, dict[str, str], JsonObject, str | None]:
     """Validate single-replica submit fields and return ``(remote_id, entrypoint, env, metadata, workload_id)``."""
-    entrypoint = spec.get("entrypoint")
-    if not isinstance(entrypoint, str) or not entrypoint.strip():
+    if not isinstance(entrypoint := spec.get("entrypoint"), str) or not entrypoint.strip():
         raise ValueError(f"{label} workloads require a non-empty entrypoint")
     if not isinstance(gang := spec.get("gang"), dict):
         raise ValueError(f"{label} workloads require a gang resource contract")
-    replicas = gang.get("replicas")
-    if not is_strict_int(replicas):
+    if not is_strict_int(replicas := gang.get("replicas")):
         raise ValueError(f"{label} gang replicas must be an integer")
     if replicas != 1:
         raise ValueError(f"{label} execution supports exactly one replica")
     if not isinstance(gang.get("per_replica"), dict):
         raise ValueError(f"{label} gang per_replica resources must be a mapping")
-    topology = gang.get("required_topology")
-    if topology is not None and not isinstance(topology, dict):
+    if (topology := gang.get("required_topology")) is not None and not isinstance(topology, dict):
         raise ValueError(f"{label} required topology must be a mapping")
     if topology:
         raise ValueError(f"{label} execution does not support topology constraints")
     environment = extract_spec_environment(spec, label=label, strict_names=strict_names, forbid_newlines=forbid_newlines)
-    raw_id = spec.get("submission_id")
-    if raw_id is None:
-        remote_id = context.idempotency_key.strip()
-    elif isinstance(raw_id, str):
-        remote_id = raw_id.strip()
-    else:
+    if (raw_id := spec.get("submission_id")) is not None and not isinstance(raw_id, str):
         raise ValueError(f"{label} submission ID must be a string")
-    if not remote_id:
+    if not (remote_id := (context.idempotency_key if raw_id is None else raw_id).strip()):
         raise ValueError(f"{label} submission ID must be non-empty")
     metadata = {} if (raw_meta := spec.get("metadata")) is None else raw_meta
     if not is_json_object(metadata):
         raise ValueError(f"{label} workload metadata must be a JSON object")
-    wl_id = metadata.get("eyvan_workload_id")
-    if wl_id is not None and (not isinstance(wl_id, str) or not wl_id.strip()):
+    if (wl_id := metadata.get("eyvan_workload_id")) is not None and (not isinstance(wl_id, str) or not wl_id.strip()):
         raise ValueError(f"{label} eyvan_workload_id must be a non-empty string")
     return remote_id, entrypoint, environment, metadata, wl_id
 
@@ -507,11 +537,9 @@ def claim_logical_workload_fence(
     predecessor: tuple[int, str, str] | None = None
     if (current := load_fn(path)) is not None:
         try:
-            gen, cur_rid, tok = (
-                required_record_int(current, "generation"),
-                required_record_str(current, "remote_id"),
-                required_record_str(current, "fencing_token"),
-            )
+            gen = required_record_int(current, "generation")
+            cur_rid = required_record_str(current, "remote_id")
+            tok = required_record_str(current, "fencing_token")
         except ValueError as exc:
             raise StaleMutationError(f"logical workload {workload_id!r} has an invalid persisted fence") from exc
         if gen < 0 or not cur_rid or not tok:
@@ -631,7 +659,7 @@ def verify_bearer_credential(authorization: str | None, secret: str | None, *, d
         raise HTTPException(status_code=401, detail=detail)
 
 
-def agent_build_from_identity() -> AgentBuild:
+def agent_build_from_identity() -> tp.Any:
     from eyvan.worker.agent.models import AgentBuild
 
     return AgentBuild.model_validate(build_identity(), from_attributes=True)
@@ -642,26 +670,18 @@ def dispatch_stage_action(
 ) -> AssetStageResult:
     from eyvan.worker.agent.models import CellStageAction
 
-    if action is CellStageAction.MEASURE:
-        return stager.measure(cell_id, asset, max_bytes=max_bytes)
-    if action is CellStageAction.STAGE:
-        return stager.stage(cell_id, asset, max_bytes=max_bytes)
-    return stager.evict(cell_id, asset)
+    if action is CellStageAction.EVICT:
+        return stager.evict(cell_id, asset)
+    return (stager.measure if action is CellStageAction.MEASURE else stager.stage)(cell_id, asset, max_bytes=max_bytes)
 
 
 def stage_result_to_wire(asset: str, action: CellStageAction, result: AssetStageResult) -> CellStageActionResult:
     from eyvan.worker.agent.models import CellStageAction, CellStageActionResult, CellStageVerdict
-    from eyvan.worker.runtime.stage_executor import AssetStageVerdict
 
-    verdicts = {
-        AssetStageVerdict.OK: CellStageVerdict.OK,
-        AssetStageVerdict.REFUSED: CellStageVerdict.REFUSED,
-        AssetStageVerdict.INCONCLUSIVE: CellStageVerdict.INCONCLUSIVE,
-    }
     return CellStageActionResult(
         asset=asset,
         action=action,
-        verdict=verdicts[result.verdict],
+        verdict=CellStageVerdict(result.verdict.value),
         size_bytes=0 if action is CellStageAction.EVICT else result.size_bytes,
         digest=None if action is CellStageAction.EVICT else result.digest,
         detail=result.detail[:2048],
@@ -680,16 +700,8 @@ def log_page_to_wire(page: LogPage) -> JsonObject:
 
 
 def reclaim_notice_payload(request: tp.Any, *, default_workload_id: str | None = None) -> JsonObject:
-    return {
-        "reason": request.reason,
-        "requested_by": request.requested_by,
-        "deadline_at": request.deadline_at,
-        "deadline_epoch_s": request.deadline_epoch_s,
-        "grace_seconds": request.grace_seconds,
-        "policy": request.policy,
-        "checkpoint_uri": request.checkpoint_uri,
-        "workload_id": request.workload_id or default_workload_id,
-    }
+    fields = ("reason", "requested_by", "deadline_at", "deadline_epoch_s", "grace_seconds", "policy", "checkpoint_uri")
+    return {**{f: getattr(request, f) for f in fields}, "workload_id": request.workload_id or default_workload_id}
 
 
 def build_mtls_httpx_client(
@@ -703,9 +715,9 @@ def build_mtls_httpx_client(
 ) -> httpx.Client:
     if mtls is not None and httpx.URL(base_url).scheme != "https":
         raise ValueError(f"mutual TLS requires an HTTPS {label} endpoint")
-    kwargs: dict[str, tp.Any] = {"base_url": base_url, "timeout": timeout}
-    if headers is not None:
-        kwargs["headers"] = headers
-    if mtls is not None:
-        kwargs["verify"] = client_ssl_context(mtls)
-    return client_cls(**kwargs)
+    return client_cls(
+        base_url=base_url,
+        timeout=timeout,
+        **({"headers": headers} if headers is not None else {}),
+        **({"verify": client_ssl_context(mtls)} if mtls is not None else {}),
+    )

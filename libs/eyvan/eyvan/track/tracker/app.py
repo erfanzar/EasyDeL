@@ -35,16 +35,23 @@ _BLOB_HEADERS = {
     "Cache-Control": "private, max-age=31536000, immutable",
     "Content-Disposition": "inline",
 }
-Record, _Opt = dict[str, tp.Any], str | None
-_Act, _Env = tp.Annotated[_Opt, Query(max_length=64)], tp.Annotated[_Opt, Query(max_length=128)]
-_Rnk, _Off = tp.Annotated[int | None, Query(ge=0, le=9999)], tp.Annotated[int, Query(ge=0)]
-_Stp, _Pos = tp.Annotated[int | None, Query(ge=0)], tp.Annotated[int, Query(ge=1)]
-_L500, _L1k = tp.Annotated[int, Query(ge=1, le=500)], tp.Annotated[int, Query(ge=1, le=1000)]
-_P2k, _P5k = tp.Annotated[int, Query(ge=1, le=2000)], tp.Annotated[int, Query(ge=1, le=5000)]
-_Bins, _Keys = tp.Annotated[int, Query(ge=1, le=256)], tp.Annotated[list[str], Query(min_length=1, max_length=32)]
+Record = dict[str, tp.Any]
+_OptStr = str | None
+_ActorQuery = tp.Annotated[_OptStr, Query(max_length=64)]
+_EnvQuery = tp.Annotated[_OptStr, Query(max_length=128)]
+_RankQuery = tp.Annotated[int | None, Query(ge=0, le=9999)]
+_OffsetQuery = tp.Annotated[int, Query(ge=0)]
+_StepQuery = tp.Annotated[int | None, Query(ge=0)]
+_PositiveInt = tp.Annotated[int, Query(ge=1)]
+_Limit500 = tp.Annotated[int, Query(ge=1, le=500)]
+_Limit1000 = tp.Annotated[int, Query(ge=1, le=1000)]
+_Points2000 = tp.Annotated[int, Query(ge=1, le=2000)]
+_Points5000 = tp.Annotated[int, Query(ge=1, le=5000)]
+_BinsQuery = tp.Annotated[int, Query(ge=1, le=256)]
+_MetricKeys = tp.Annotated[list[str], Query(min_length=1, max_length=32)]
 
 
-def _validate_scope(org_id: str, project_id: str, run_id: _Opt = None) -> None:
+def _validate_scope(org_id: str, project_id: str, run_id: _OptStr = None) -> None:
     try:
         for v in (org_id, project_id) if run_id is None else (org_id, project_id, run_id):
             validate_run_id(v)
@@ -57,21 +64,23 @@ def _run_scope(run_id: str, org_id: str, project_id: str) -> tuple[str, str, str
     return org_id, project_id, run_id
 
 
-def _p500(limit: _L500 = 50, offset: _Off = 0, include_replayed: bool = False) -> tuple[int, int, bool]:
+def _page_500(limit: _Limit500 = 50, offset: _OffsetQuery = 0, include_replayed: bool = False) -> tuple[int, int, bool]:
     return limit, offset, include_replayed
 
 
-def _p1k(limit: _L1k = 100, offset: _Off = 0, include_replayed: bool = False) -> tuple[int, int, bool]:
+def _page_1000(
+    limit: _Limit1000 = 100, offset: _OffsetQuery = 0, include_replayed: bool = False
+) -> tuple[int, int, bool]:
     return limit, offset, include_replayed
 
 
-_Sc = tp.Annotated[tuple[str, str, str], Depends(_run_scope)]
-_Pg500 = tp.Annotated[tuple[int, int, bool], Depends(_p500)]
-_Pg1k = tp.Annotated[tuple[int, int, bool], Depends(_p1k)]
+_RunScope = tp.Annotated[tuple[str, str, str], Depends(_run_scope)]
+_Page500 = tp.Annotated[tuple[int, int, bool], Depends(_page_500)]
+_Page1000 = tp.Annotated[tuple[int, int, bool], Depends(_page_1000)]
 
 
 def create_tracker_app(
-    store: TrackingStore, index: TrackingIndex, *, token: _Opt = None, scan_interval_s: float = 5.0
+    store: TrackingStore, index: TrackingIndex, *, token: _OptStr = None, scan_interval_s: float = 5.0
 ) -> FastAPI:
     """Create the JSON query and raw-media tracker with optional bearer auth."""
     if not math.isfinite(scan_interval_s) or scan_interval_s <= 0:
@@ -111,7 +120,8 @@ def create_tracker_app(
         resp = await call_next(request)
         if resp.status_code != 200 or (m := _RUN_SUBPATH_RE.match(request.url.path)) is None:
             return resp
-        org_id, project_id = request.query_params.get("org_id"), request.query_params.get("project_id")
+        org_id = request.query_params.get("org_id")
+        project_id = request.query_params.get("project_id")
         if org_id and project_id:
             with suppress(ValueError):
                 if (
@@ -127,18 +137,18 @@ def create_tracker_app(
     async def invalid_query(_req: Request, _err: RequestValidationError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": "Invalid tracking request parameters"})
 
-    def auth(authorization: _Opt = Header(default=None)) -> None:
+    def auth(authorization: _OptStr = Header(default=None)) -> None:
         if not token:
             return
         scheme, _, supplied = (authorization or "").partition(" ")
         if scheme.lower() != "bearer" or not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Bearer token required", headers={"WWW-Authenticate": "Bearer"})
 
-    def _q(
-        sc: tuple[str, str, str], fn: tp.Callable[..., Record | None], *args: tp.Any, bad: str = "", **kw: tp.Any
+    def _run_query(
+        scope: tuple[str, str, str], fn: tp.Callable[..., Record | None], *args: tp.Any, bad: str = "", **kw: tp.Any
     ) -> Record:
         try:
-            out = fn(*sc, *args, **kw)
+            out = fn(*scope, *args, **kw)
         except ValueError:
             raise HTTPException(status_code=400, detail=bad or "Invalid tracking request parameters") from None
         if out is None:
@@ -149,82 +159,98 @@ def create_tracker_app(
     def health() -> Record:
         return {"status": "ok", "service": "eyvan-tracker", "store": store.root, **index.scan_state()}
 
-    rt = APIRouter(prefix=_BASE, dependencies=[Depends(auth)])
+    router = APIRouter(prefix=_BASE, dependencies=[Depends(auth)])
 
-    @rt.get("/runs")
-    def runs(org_id: str, project_id: str, status: _Opt = None, limit: _Pos = 200) -> Record:
+    @router.get("/runs")
+    def runs(org_id: str, project_id: str, status: _OptStr = None, limit: _PositiveInt = 200) -> Record:
         _validate_scope(org_id, project_id)
         return {"runs": index.list_runs(org_id, project_id, status, limit)}
 
-    @rt.get("/runs/{run_id}")
-    def run(sc: _Sc) -> Record:
-        return _q(sc, index.run_detail)
+    @router.get("/runs/{run_id}")
+    def run(scope: _RunScope) -> Record:
+        return _run_query(scope, index.run_detail)
 
-    @rt.get("/runs/{run_id}/series")
+    @router.get("/runs/{run_id}/series")
     def series(
-        sc: _Sc, key: _Keys, x: str = "step", points: _P5k = 1000, rank: _Rnk = None, include_replayed: bool = False
+        scope: _RunScope,
+        key: _MetricKeys,
+        x: str = "step",
+        points: _Points5000 = 1000,
+        rank: _RankQuery = None,
+        include_replayed: bool = False,
     ) -> Record:
         bad = "Invalid metric keys, axis or series parameters"
-        return _q(sc, index.series, key, x, points, rank, include_replayed, bad=bad)
+        return _run_query(scope, index.series, key, x, points, rank, include_replayed, bad=bad)
 
-    @rt.get("/runs/{run_id}/histograms")
+    @router.get("/runs/{run_id}/histograms")
     def histograms(
-        sc: _Sc, key: str, x: str = "step", points: _L1k = 200, bins: _Bins = 64, rank: _Rnk = None
+        scope: _RunScope,
+        key: str,
+        x: str = "step",
+        points: _Limit1000 = 200,
+        bins: _BinsQuery = 64,
+        rank: _RankQuery = None,
     ) -> Record:
-        return _q(sc, index.histograms, key, x, points, bins, rank)
+        return _run_query(scope, index.histograms, key, x, points, bins, rank)
 
-    @rt.get("/runs/{run_id}/episodes")
-    def episodes(sc: _Sc, pg: _Pg1k, kind: _Opt = None, actor: _Act = None, env: _Env = None) -> Record:
-        return _q(sc, index.episodes, kind, actor, env, *pg)
+    @router.get("/runs/{run_id}/episodes")
+    def episodes(
+        scope: _RunScope,
+        page: _Page1000,
+        kind: _OptStr = None,
+        actor: _ActorQuery = None,
+        env: _EnvQuery = None,
+    ) -> Record:
+        return _run_query(scope, index.episodes, kind, actor, env, *page)
 
-    @rt.get("/runs/{run_id}/episodes/curve")
+    @router.get("/runs/{run_id}/episodes/curve")
     def ep_curve(
-        sc: _Sc,
+        scope: _RunScope,
         metric: str = "return",
         kind: str = "train",
         x: str = "step",
-        points: _P2k = 200,
-        env: _Env = None,
-        actor: _Act = None,
+        points: _Points2000 = 200,
+        env: _EnvQuery = None,
+        actor: _ActorQuery = None,
     ) -> Record:
-        return _q(sc, index.episode_curve, metric, kind, x, points, env, actor)
+        return _run_query(scope, index.episode_curve, metric, kind, x, points, env, actor)
 
-    @rt.get("/runs/{run_id}/episodes/breakdown")
-    def ep_breakdown(sc: _Sc, kind: str = "train", last: _P5k = 200) -> Record:
-        return _q(sc, index.episode_breakdown, kind, last)
+    @router.get("/runs/{run_id}/episodes/breakdown")
+    def ep_breakdown(scope: _RunScope, kind: str = "train", last: _Points5000 = 200) -> Record:
+        return _run_query(scope, index.episode_breakdown, kind, last)
 
-    @rt.get("/runs/{run_id}/rollouts")
-    def rollouts(sc: _Sc, pg: _Pg500, kind: _Opt = None, actor: _Act = None) -> Record:
-        return _q(sc, index.rollouts, kind, actor, *pg, store=store)
+    @router.get("/runs/{run_id}/rollouts")
+    def rollouts(scope: _RunScope, page: _Page500, kind: _OptStr = None, actor: _ActorQuery = None) -> Record:
+        return _run_query(scope, index.rollouts, kind, actor, *page, store=store)
 
-    @rt.get("/runs/{run_id}/rollouts/{rollout_id}")
-    def rollout_detail(sc: _Sc, rollout_id: str) -> Record:
-        return _q(sc, index.rollout_detail, rollout_id, store=store)
+    @router.get("/runs/{run_id}/rollouts/{rollout_id}")
+    def rollout_detail(scope: _RunScope, rollout_id: str) -> Record:
+        return _run_query(scope, index.rollout_detail, rollout_id, store=store)
 
-    @rt.get("/runs/{run_id}/completions")
-    def completions(sc: _Sc, pg: _Pg500, step: _Stp = None, sort: str = "recent") -> Record:
-        return _q(sc, index.completions, step, pg[0], pg[1], sort, pg[2])
+    @router.get("/runs/{run_id}/completions")
+    def completions(scope: _RunScope, page: _Page500, step: _StepQuery = None, sort: str = "recent") -> Record:
+        return _run_query(scope, index.completions, step, page[0], page[1], sort, page[2])
 
-    @rt.get("/runs/{run_id}/completions/stats")
-    def completion_stats(sc: _Sc, points: _P2k = 200) -> Record:
-        return _q(sc, index.completion_stats, points)
+    @router.get("/runs/{run_id}/completions/stats")
+    def completion_stats(scope: _RunScope, points: _Points2000 = 200) -> Record:
+        return _run_query(scope, index.completion_stats, points)
 
-    @rt.get("/runs/{run_id}/completions/{completion_id}")
-    def completion_detail(sc: _Sc, completion_id: str) -> Record:
-        return _q(sc, index.completion_detail, completion_id)
+    @router.get("/runs/{run_id}/completions/{completion_id}")
+    def completion_detail(scope: _RunScope, completion_id: str) -> Record:
+        return _run_query(scope, index.completion_detail, completion_id)
 
-    @rt.get("/runs/{run_id}/tables")
-    def tables(sc: _Sc, key: _Opt = None, step: _Stp = None) -> Record:
-        return _q(sc, index.tables, key, step, store=store)
+    @router.get("/runs/{run_id}/tables")
+    def tables(scope: _RunScope, key: _OptStr = None, step: _StepQuery = None) -> Record:
+        return _run_query(scope, index.tables, key, step, store=store)
 
-    @rt.get("/runs/{run_id}/media")
-    def media(sc: _Sc, key: _Opt = None, limit: _L1k = 100, offset: _Off = 0) -> Record:
-        return _q(sc, index.media, key, limit, offset, store=store)
+    @router.get("/runs/{run_id}/media")
+    def media(scope: _RunScope, key: _OptStr = None, limit: _Limit1000 = 100, offset: _OffsetQuery = 0) -> Record:
+        return _run_query(scope, index.media, key, limit, offset, store=store)
 
-    @rt.get("/runs/{run_id}/blobs/{sha256}")
-    def blob(sc: _Sc, sha256: str) -> Response:
+    @router.get("/runs/{run_id}/blobs/{sha256}")
+    def blob(scope: _RunScope, sha256: str) -> Response:
         try:
-            verified = index.blob(*sc, sha256, store=store)
+            verified = index.blob(*scope, sha256, store=store)
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid tracking request parameters") from None
         except BlobIntegrityError:
@@ -235,7 +261,7 @@ def create_tracker_app(
             raise HTTPException(status_code=404, detail="blob not available")
         return Response(content=verified[0], media_type=verified[1], headers=_BLOB_HEADERS)
 
-    app.include_router(rt)
+    app.include_router(router)
     return app
 
 

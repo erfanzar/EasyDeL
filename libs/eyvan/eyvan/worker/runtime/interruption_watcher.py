@@ -23,7 +23,9 @@ logger = logging.getLogger(__name__)
 GCP_METADATA_BASE = "http://metadata.google.internal/computeMetadata/v1"
 AWS_METADATA_BASE = "http://169.254.169.254/latest"
 AZURE_METADATA_URL = "http://169.254.169.254/metadata/scheduledevents?api-version=2020-07-01"
-_DEFAULT_POLL_INTERVAL_S, _DEFAULT_METADATA_TIMEOUT_S, _DEFAULT_POST_TIMEOUT_S = 2.0, 2.0, 10.0
+_DEFAULT_POLL_INTERVAL_S = 2.0
+_DEFAULT_METADATA_TIMEOUT_S = 2.0
+_DEFAULT_POST_TIMEOUT_S = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +111,8 @@ def probe_gcp_interruption(
     now: datetime | None = None,
 ) -> DetectedInterruption | None:
     """Probe GCP metadata endpoints for preemption or host maintenance."""
-    current, headers = now or datetime.now(UTC), {"Metadata-Flavor": "Google"}
+    current = now or datetime.now(UTC)
+    headers = {"Metadata-Flavor": "Google"}
     status, body = fetch(f"{base_url}/instance/preempted", headers, timeout_s, "GET")
     if status == 200 and body.strip().upper() == "TRUE":
         return _notice("spot_preemption", now=current, notice_window_s=30, detail="gcp metadata instance/preempted=TRUE")
@@ -142,13 +145,13 @@ def probe_aws_interruption(
             doc = json.loads(body)
         except json.JSONDecodeError:
             doc = {}
-        action = doc.get("action", "terminate") if isinstance(doc, dict) else "terminate"
+        d = doc if isinstance(doc, dict) else {}
         return _notice(
             "spot_preemption",
             now=current,
-            deadline=_parse_iso_utc(doc.get("time") if isinstance(doc, dict) else None),
+            deadline=_parse_iso_utc(d.get("time")),
             notice_window_s=120,
-            detail=f"aws ec2 spot instance-action={action}",
+            detail=f"aws ec2 spot instance-action={d.get('action', 'terminate')}",
         )
     status, body = fetch(f"{base_url}/meta-data/events/recommendations/rebalance", headers, timeout_s, "GET")
     return (
@@ -260,13 +263,13 @@ class CloudInterruptionWatcher:
         fetch: HttpFetchFn = _default_http_fetch,
         on_notice: tp.Callable[[DetectedInterruption], None] | None = None,
     ) -> None:
-        self._control_plane_url, self._workload_id, self._workload_token = control_plane_url, workload_id, workload_token
-        self._poll_interval_s, self._providers, self._fetch, self._on_notice = (
-            max(0.25, poll_interval_s),
-            providers,
-            fetch,
-            on_notice,
-        )
+        self._control_plane_url = control_plane_url
+        self._workload_id = workload_id
+        self._workload_token = workload_token
+        self._poll_interval_s = max(0.25, poll_interval_s)
+        self._providers = providers
+        self._fetch = fetch
+        self._on_notice = on_notice
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_sent_key: tuple[str, int | None] | None = None
@@ -288,7 +291,8 @@ class CloudInterruptionWatcher:
     def poll_once(self) -> DetectedInterruption | None:
         if (notice := probe_cloud_interruption(fetch=self._fetch, providers=self._providers)) is None:
             return None
-        key, prev = (notice.kind, notice.notice_window_s), self._last_sent_key
+        key = (notice.kind, notice.notice_window_s)
+        prev = self._last_sent_key
         if prev is None or key[0] != prev[0] or (key[1] is not None and (prev[1] is None or key[1] < prev[1] - 30)):
             if post_interruption_notice(
                 control_plane_url=self._control_plane_url,

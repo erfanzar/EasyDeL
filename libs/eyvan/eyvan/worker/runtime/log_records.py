@@ -35,8 +35,12 @@ _WIRE_STREAM: dict[object, LogStream] = {
     **_PRIORITY_STREAM,
 }
 
-LOG_ARCHIVE_MANIFEST_KEY, LOG_ARCHIVE_MANIFEST_VERSION, LOG_ARCHIVE_LEGACY_RANK_SCAN_LIMIT = "_eyvan_log_archive", 1, 64
-LOG_CHUNK_HEADER_KEY, LOG_CHUNK_VERSION, INVALID_LOG_RANK = "_eyvan_log_chunk", 1, -1
+LOG_ARCHIVE_MANIFEST_KEY = "_eyvan_log_archive"
+LOG_ARCHIVE_MANIFEST_VERSION = 1
+LOG_ARCHIVE_LEGACY_RANK_SCAN_LIMIT = 64
+LOG_CHUNK_HEADER_KEY = "_eyvan_log_chunk"
+LOG_CHUNK_VERSION = 1
+INVALID_LOG_RANK = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,15 +74,19 @@ class LogPage:
     truncated_ranks: tuple[int, ...] = field(default_factory=tuple)
 
 
-_LOG_CURSOR_PREFIX, _LOG_CURSOR_VERSION = "eyvan-log-v2.", 2
-_LOG_CURSOR_MAX_BYTES, _LOG_CURSOR_MAX_ENTRIES, _LOG_CURSOR_MAX_VALUE_BYTES = 16 * 1024 * 1024, 10_000, 8 * 1024 * 1024
+_LOG_CURSOR_PREFIX = "eyvan-log-v2."
+_LOG_CURSOR_VERSION = 2
+_LOG_CURSOR_MAX_BYTES = 16 * 1024 * 1024
+_LOG_CURSOR_MAX_ENTRIES = 10_000
+_LOG_CURSOR_MAX_VALUE_BYTES = 8 * 1024 * 1024
 _LEGACY_RANK_PREFIX = re.compile(r"^[0-9]+=")
 _CANONICAL_DECIMAL = re.compile(r"^(?:0|[1-9][0-9]*)$")
 _LEGACY_NESTED_LEAF = re.compile(r"^(?:0|[1-9][0-9]*):")
 
 CURSOR_KIND_WORKLOAD_LOG = "workload-log"
 _KNOWN_CURSOR_KINDS = frozenset((CURSOR_KIND_WORKLOAD_LOG,))
-CURSOR_MODE_LIVE, CURSOR_MODE_ARCHIVE = "live", "archive"
+CURSOR_MODE_LIVE = "live"
+CURSOR_MODE_ARCHIVE = "archive"
 _KNOWN_CURSOR_MODES = frozenset((CURSOR_MODE_LIVE, CURSOR_MODE_ARCHIVE))
 LOG_CURSOR_V2_EMISSION_ENV = "EYVAN_LOG_CURSOR_V2_EMISSION_ENABLED"
 _TRUTHY = frozenset(("1", "true", "yes", "on"))
@@ -263,7 +271,8 @@ def _decode_v2_log_cursor(encoded: str) -> CursorOutcome:
         return CursorInvalid(CURSOR_MALFORMED, "log cursor does not contain a JSON document")
     if not isinstance(doc, dict):
         return CursorInvalid(CURSOR_MALFORMED, "log cursor document is not an object")
-    strict, draft = "v" in doc, "version" in doc
+    strict = "v" in doc
+    draft = "version" in doc
     if strict and draft:
         return CursorInvalid(CURSOR_MALFORMED, "log cursor declares two schema versions at once")
     if not (strict or draft):
@@ -284,15 +293,20 @@ def _decode_v2_envelope(doc: dict[str, object], *, bound: bool) -> CursorOutcome
         return CursorInvalid(CURSOR_INVALID_ATTEMPT, "log cursor attempt must be a non-negative integer")
     kind = mode = topology = workload = ""
     if bound:
-        raw_kind, raw_mode = doc["kind"], doc["mode"]
+        raw_kind = doc["kind"]
+        raw_mode = doc["mode"]
         if not isinstance(raw_kind, str) or raw_kind not in _KNOWN_CURSOR_KINDS:
             return CursorInvalid(CURSOR_UNKNOWN_KIND, f"log cursor kind {raw_kind!r} is not a known journal kind")
         if not isinstance(raw_mode, str) or raw_mode not in _KNOWN_CURSOR_MODES:
             return CursorInvalid(CURSOR_UNKNOWN_MODE, f"log cursor mode {raw_mode!r} is not a known read mode")
-        raw_topo, raw_wl = doc.get("topology", ""), doc.get("workload", "")
+        raw_topo = doc.get("topology", "")
+        raw_wl = doc.get("workload", "")
         if not isinstance(raw_topo, str) or not isinstance(raw_wl, str):
             return CursorInvalid(CURSOR_MALFORMED, "log cursor topology and workload must be strings")
-        kind, mode, topology, workload = raw_kind, raw_mode, raw_topo, raw_wl
+        kind = raw_kind
+        mode = raw_mode
+        topology = raw_topo
+        workload = raw_wl
     entries = doc["positions" if bound else "cursors"]
     if not isinstance(entries, list):
         return CursorInvalid(CURSOR_MALFORMED, f"log cursor {'positions' if bound else 'entries'} must be a list")
@@ -306,7 +320,10 @@ def _decode_v2_envelope(doc: dict[str, object], *, bound: bool) -> CursorOutcome
                 return CursorInvalid(CURSOR_INVALID_POSITION, "log cursor position is not an object")
             if (err := _check_keys(entry, _STRICT_POSITION_KEYS, _STRICT_POSITION_REQUIRED)) is not None:
                 return err
-            rank, cursor, cell, local = entry["rank"], entry["cursor"], entry.get("cell", ""), entry.get("local")
+            rank = entry["rank"]
+            cursor = entry["cursor"]
+            cell = entry.get("cell", "")
+            local = entry.get("local")
             if (err := _validate_rank_and_cursor(rank, cursor, seen)) is not None:
                 return err
             if not isinstance(cell, str):
@@ -371,20 +388,18 @@ def _decode_v1_log_cursor(
     if len(positions) > 1:
         if expected is None or expected.ranks is None:
             if require_rank_witness:
-                return CursorInvalid(
-                    CURSOR_RESET_REQUIRED, "a multi-rank legacy log cursor is reversible only against a known rank set"
-                )
+                msg = "a multi-rank legacy log cursor is reversible only against a known rank set"
+                return CursorInvalid(CURSOR_RESET_REQUIRED, msg)
         elif seen != set(expected.ranks):
-            return CursorIncompatible(
-                CURSOR_RESET_REQUIRED, "legacy log cursor rank set does not match this attempt's ranks"
-            )
+            msg = "legacy log cursor rank set does not match this attempt's ranks"
+            return CursorIncompatible(CURSOR_RESET_REQUIRED, msg)
     return CursorResume(tuple(positions), attempt, 1)
 
 
 def _bind(resume: CursorResume, expected: CursorContext | None) -> CursorOutcome:
     if expected is None:
         return resume
-    for actual, exp, code, msg in (
+    checks = (
         (resume.kind, expected.kind, CURSOR_KIND_MISMATCH, f"log cursor was minted for kind {resume.kind!r}"),
         (resume.mode, expected.mode, CURSOR_MODE_MISMATCH, f"log cursor was minted for the {resume.mode!r} read mode"),
         (
@@ -399,14 +414,16 @@ def _bind(resume: CursorResume, expected: CursorContext | None) -> CursorOutcome
             CURSOR_TOPOLOGY_CHANGED,
             "log cursor was minted for a different attempt topology",
         ),
-    ):
+    )
+    for actual, exp, code, msg in checks:
         if actual and exp and actual != exp:
             return CursorIncompatible(code, msg)
     if resume.attempt is not None and expected.attempt is not None and resume.attempt != expected.attempt:
         return CursorIncompatible(CURSOR_ATTEMPT_CHANGED, f"log cursor belongs to attempt {resume.attempt}")
     if expected.ranks is None:
         return resume
-    allowed, present = set(expected.ranks), {p.rank for p in resume.positions}
+    allowed = set(expected.ranks)
+    present = {p.rank for p in resume.positions}
     if not (present <= allowed):
         unknown = ", ".join(str(r) for r in sorted(present - allowed))
         return CursorIncompatible(CURSOR_UNKNOWN_RANK, f"log cursor names rank(s) outside this attempt: {unknown}")
@@ -508,7 +525,8 @@ def join_log_cursor(attempt: int, cursors: tp.Mapping[int, str]) -> str:
     return encode_log_cursor(cursors, context=CursorContext(attempt=attempt))
 
 
-ARCHIVE_OFFSET_PREFIX, ARCHIVE_SOURCE_PREFIX = "eyvan-archive-offset:", "eyvan-archive-source:"
+ARCHIVE_OFFSET_PREFIX = "eyvan-archive-offset:"
+ARCHIVE_SOURCE_PREFIX = "eyvan-archive-source:"
 ARCHIVE_POSITION_UNKNOWN = "archive_position_unknown"
 ARCHIVE_POSITION_AMBIGUOUS = "archive_position_ambiguous"
 ARCHIVE_POSITION_BEYOND_ARCHIVE = "archive_position_beyond_archive"
@@ -555,48 +573,28 @@ def resolve_archive_position(position: str, line_cursors: tp.Sequence[str], *, r
     if position.startswith(ARCHIVE_OFFSET_PREFIX):
         text = position[len(ARCHIVE_OFFSET_PREFIX) :]
         if not _CANONICAL_DECIMAL.match(text):
-            return ArchiveGap(
-                rank,
-                ARCHIVE_POSITION_MALFORMED,
-                f"archive offset {text!r} for rank {rank} is not a decimal integer",
-                position,
-            )
+            msg = f"archive offset {text!r} for rank {rank} is not a decimal integer"
+            return ArchiveGap(rank, ARCHIVE_POSITION_MALFORMED, msg, position)
         try:
             offset = int(text)
         except ValueError:
-            return ArchiveGap(
-                rank,
-                ARCHIVE_POSITION_MALFORMED,
-                f"archive offset for rank {rank} exceeds the decimal conversion limit",
-                position,
-            )
+            msg = f"archive offset for rank {rank} exceeds the decimal conversion limit"
+            return ArchiveGap(rank, ARCHIVE_POSITION_MALFORMED, msg, position)
         if offset > len(line_cursors):
-            return ArchiveGap(
-                rank,
-                ARCHIVE_POSITION_BEYOND_ARCHIVE,
-                (
-                    f"rank {rank}'s archive holds {len(line_cursors)} line(s), "
-                    f"fewer than the {offset} this position claims were already served"
-                ),
-                position,
+            msg = (
+                f"rank {rank}'s archive holds {len(line_cursors)} line(s), "
+                f"fewer than the {offset} this position claims were already served"
             )
+            return ArchiveGap(rank, ARCHIVE_POSITION_BEYOND_ARCHIVE, msg, position)
         return ArchiveOffset(rank, offset)
     source = position.removeprefix(ARCHIVE_SOURCE_PREFIX)
     matches = [idx for idx, cursor in enumerate(line_cursors) if cursor and cursor == source]
     if not matches:
-        return ArchiveGap(
-            rank,
-            ARCHIVE_POSITION_UNKNOWN,
-            f"no archived line for rank {rank} carries the presented source position",
-            source,
-        )
+        msg = f"no archived line for rank {rank} carries the presented source position"
+        return ArchiveGap(rank, ARCHIVE_POSITION_UNKNOWN, msg, source)
     if len(matches) > 1:
-        return ArchiveGap(
-            rank,
-            ARCHIVE_POSITION_AMBIGUOUS,
-            f"rank {rank}'s archive carries the presented source position {len(matches)} times",
-            source,
-        )
+        msg = f"rank {rank}'s archive carries the presented source position {len(matches)} times"
+        return ArchiveGap(rank, ARCHIVE_POSITION_AMBIGUOUS, msg, source)
     return ArchiveOffset(rank, matches[0] + 1)
 
 
@@ -607,17 +605,16 @@ def log_page_from_json(payload: object) -> LogPage:
     if not isinstance(raw_records := payload.get("records"), list):
         return LogPage(unavailable=True, detail="native worker returned a log page without a records list")
     records: list[LogRecord] = []
-    append, record_cls, fromisoformat, utc, wire_get = (
-        records.append,
-        LogRecord,
-        datetime.fromisoformat,
-        UTC,
-        _WIRE_STREAM.get,
-    )
+    append = records.append
+    record_cls = LogRecord
+    fromisoformat = datetime.fromisoformat
+    utc = UTC
+    wire_get = _WIRE_STREAM.get
     for item in raw_records:
         if not isinstance(item, dict) or not isinstance(message := item.get("message"), str):
             return LogPage(unavailable=True, detail="native worker returned a malformed log record")
-        stamp, parsed = item.get("timestamp"), None
+        stamp = item.get("timestamp")
+        parsed = None
         if stamp and isinstance(stamp, str):
             try:
                 cand = fromisoformat(stamp)
@@ -628,8 +625,10 @@ def log_page_from_json(payload: object) -> LogPage:
         raw_stream = item.get("stream")
         if (stream := wire_get(raw_stream)) is None:
             stream = stream_for_priority(raw_stream if isinstance(raw_stream, (str, int)) else None)
-        rank, pid = item.get("rank", 0), item.get("pid")
-        raw_cursor, raw_host = item.get("cursor", ""), item.get("host")
+        rank = item.get("rank", 0)
+        pid = item.get("pid")
+        raw_cursor = item.get("cursor", "")
+        raw_host = item.get("host")
         append(
             record_cls(
                 message,
@@ -724,11 +723,23 @@ _DEFAULT_SCAN_ONCE = json.decoder.JSONDecoder().scan_once
 def parse_journal_json(payload: str, *, rank: int = 0) -> LogPage:
     """Parse ``journalctl --output=json`` lines into structured records."""
     records: list[LogRecord] = []
-    append, record_cls, scan_once = records.append, LogRecord, _DEFAULT_SCAN_ONCE
-    fromtimestamp, utc, priority_get = datetime.fromtimestamp, UTC, _PRIORITY_STREAM.get
-    routine_process, systemd_id, local_host = _ROUTINE_PROCESS_LINES, _SYSTEMD_IDENTIFIER, _local_worker_address()
-    cursor, last_pid_raw, last_pid, last_host_raw, last_host = "", None, None, None, None
-    pos, total, find = 0, len(payload), payload.find
+    append = records.append
+    record_cls = LogRecord
+    scan_once = _DEFAULT_SCAN_ONCE
+    fromtimestamp = datetime.fromtimestamp
+    utc = UTC
+    priority_get = _PRIORITY_STREAM.get
+    routine_process = _ROUTINE_PROCESS_LINES
+    systemd_id = _SYSTEMD_IDENTIFIER
+    local_host = _local_worker_address()
+    cursor = ""
+    last_pid_raw = None
+    last_pid = None
+    last_host_raw = None
+    last_host = None
+    pos = 0
+    total = len(payload)
+    find = payload.find
     while pos < total:
         nl = find("\n", pos)
         if nl == -1:
@@ -789,20 +800,23 @@ def parse_journal_json(payload: str, *, rank: int = 0) -> LogPage:
                 pid = int(raw_pid)
             except (TypeError, ValueError):
                 pid = None
-            last_pid_raw, last_pid = raw_pid, pid
+            last_pid_raw = raw_pid
+            last_pid = pid
         if local_host is not None:
             host = local_host
         elif (raw_host := get("_HOSTNAME")) == last_host_raw:
             host = last_host
         else:
             host = raw_host if type(raw_host) is str else None
-            last_host_raw, last_host = raw_host, host
+            last_host_raw = raw_host
+            last_host = host
         append(record_cls(message, stream, ts, cursor_val, rank, pid, host))
     return LogPage(tuple(records), cursor)
 
 
 _EPOCH = datetime.fromtimestamp(0, tz=UTC)
-_RECORD_RANK, _RECORD_TS = attrgetter("rank"), attrgetter("timestamp")
+_RECORD_RANK = attrgetter("rank")
+_RECORD_TS = attrgetter("timestamp")
 
 
 def _record_sort_key(record: LogRecord) -> tuple[datetime, int]:

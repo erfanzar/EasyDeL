@@ -31,7 +31,8 @@ _STAGE_TIMEOUTS = {
     _m.CellStageAction.STAGE: 1500.0,
     _m.CellStageAction.EVICT: 240.0,
 }
-_EXEC_HTTP_TIMEOUT_MARGIN_S, _EXEC_HTTP_TIMEOUT_MAX_S = 30.0, 660.0
+_EXEC_HTTP_TIMEOUT_MARGIN_S = 30.0
+_EXEC_HTTP_TIMEOUT_MAX_S = 660.0
 _STAGE_VERDICTS = {
     _m.CellStageVerdict.OK: AssetStageVerdict.OK,
     _m.CellStageVerdict.REFUSED: AssetStageVerdict.REFUSED,
@@ -187,12 +188,10 @@ class NativeRemoteExecutor:
         )
 
     def checkpoint(self, remote_id: str, *, hook: str, output_uri: str | None, context: MutationContext) -> str:
-        r = self._ok(
-            "POST",
-            f"/api/v1/workloads/{remote_id}/checkpoint",
-            body=_m.CheckpointRequest(mutation=self._mutation(context), hook=hook, output_uri=output_uri),
-        )
-        return _m.WorkloadReference.model_validate(r.json()).remote_id
+        body = _m.CheckpointRequest(mutation=self._mutation(context), hook=hook, output_uri=output_uri)
+        return _m.WorkloadReference.model_validate(
+            self._ok("POST", f"/api/v1/workloads/{remote_id}/checkpoint", body=body).json()
+        ).remote_id
 
     def notify_reclaim(
         self, remote_id: str, *, notice: tp.Mapping[str, JsonValue], grace_s: int, context: MutationContext

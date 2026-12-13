@@ -128,7 +128,8 @@ class _SliceStageFanout:
             if len(self.answers) == self.hosts
             else f"only {len(self.answers)} of {self.hosts} hosts were asked"
         )
-        detail, summary = f"{prefix}: {self.stopped}", _stage_summary(self.answers)
+        detail = f"{prefix}: {self.stopped}"
+        summary = _stage_summary(self.answers)
         return AssetStageResult(AssetStageVerdict.INCONCLUSIVE, detail=f"{detail}; {summary}" if summary else detail)
 
 
@@ -149,12 +150,10 @@ class NativeSliceStageDriver:
             raise ValueError("native slice staging requires at least one host")
         if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
             raise ValueError("native slice staging generation must be a non-negative integer")
-        self._workers, self._endpoints, self._generation, self._fence = (
-            tuple(workers),
-            tuple(endpoints),
-            generation,
-            fence,
-        )
+        self._workers = tuple(workers)
+        self._endpoints = tuple(endpoints)
+        self._generation = generation
+        self._fence = fence
 
     def measure(self, cell_id: str, asset: str, *, max_bytes: int) -> AssetStageResult:
         return self._reduce_measure(self._fanout("measure", cell_id, asset, max_bytes=max_bytes, mutating=False))
@@ -174,30 +173,22 @@ class NativeSliceStageDriver:
         answers_by_rank: list[_HostStageAnswer | None] = [None] * len(pairs)
         cap_failures: list[tuple[int, str, UnsupportedCapabilityError]] = []
         with ThreadPoolExecutor(max_workers=len(pairs), thread_name_prefix=f"eyvan-{action}") as pool:
-            futures = {
+            futs = {
                 pool.submit(copy_context().run, self._act, w, action, cell_id, asset, max_bytes=max_bytes): (r, ep)
                 for r, (ep, w) in enumerate(pairs)
             }
-            for future in concurrent.futures.as_completed(futures):
-                rank, endpoint = futures[future]
+            for future in concurrent.futures.as_completed(futs):
+                rank, ep = futs[future]
                 try:
                     result = future.result()
                 except UnsupportedCapabilityError as exc:
-                    cap_failures.append(
-                        (
-                            rank,
-                            f"rank {rank} of cell {cell_id!r} ({endpoint}) has no staging executor, "
-                            f"so this cell has none: {exc}",
-                            exc,
-                        )
-                    )
+                    msg = f"rank {rank} of cell {cell_id!r} ({ep}) has no staging executor, so this cell has none: {exc}"
+                    cap_failures.append((rank, msg, exc))
                     continue
                 except (*HTTP_ERRORS, RuntimeError, ValueError) as exc:
-                    result = AssetStageResult(
-                        AssetStageVerdict.INCONCLUSIVE,
-                        detail=f"native worker {endpoint} could not be asked: {type(exc).__name__}: {exc}",
-                    )
-                answers_by_rank[rank] = _HostStageAnswer(rank, endpoint, result)
+                    msg = f"native worker {ep} could not be asked: {type(exc).__name__}: {exc}"
+                    result = AssetStageResult(AssetStageVerdict.INCONCLUSIVE, detail=msg)
+                answers_by_rank[rank] = _HostStageAnswer(rank, ep, result)
         acted = [a for a in answers_by_rank if a is not None]
         if cap_failures:
             rank, reason, cap_exc = min(cap_failures, key=lambda x: x[0])
@@ -287,26 +278,24 @@ class NativeSliceStageDriver:
         agreed_size, size = _sole_value([a.result.size_bytes for a in f.answers])
         if not agreed_size:
             s = _stage_summary(f.answers, lambda r: f"{r.size_bytes} bytes")
-            return AssetStageResult(
-                AssetStageVerdict.REFUSED,
-                detail=f"this cell's hosts hold different numbers of bytes under one asset name, "
-                f"so they are not one asset: {s}",
+            msg = (
+                f"this cell's hosts hold different numbers of bytes under one asset name, so they are not one asset: {s}"
             )
+            return AssetStageResult(AssetStageVerdict.REFUSED, detail=msg)
         digests = [a.result.digest for a in f.answers]
-        render_d: tp.Callable[[AssetStageResult], str] = lambda r: r.digest or "no digest"  # noqa: E731
+
+        def render_digest(result: AssetStageResult) -> str:
+            return result.digest or "no digest"
+
         if any(d is None for d in digests) and any(d is not None for d in digests):
-            s = _stage_summary(f.answers, render_d)
-            return AssetStageResult(
-                AssetStageVerdict.INCONCLUSIVE,
-                detail=f"some of this cell's hosts proved no digest, so its copies cannot be shown to match: {s}",
-            )
+            s = _stage_summary(f.answers, render_digest)
+            msg = f"some of this cell's hosts proved no digest, so its copies cannot be shown to match: {s}"
+            return AssetStageResult(AssetStageVerdict.INCONCLUSIVE, detail=msg)
         agreed_digest, digest = _sole_value(digests)
         if not agreed_digest:
-            s = _stage_summary(f.answers, render_d)
-            return AssetStageResult(
-                AssetStageVerdict.REFUSED,
-                detail=f"this cell's hosts hold different bytes under one asset name, so they are not one asset: {s}",
-            )
+            s = _stage_summary(f.answers, render_digest)
+            msg = f"this cell's hosts hold different bytes under one asset name, so they are not one asset: {s}"
+            return AssetStageResult(AssetStageVerdict.REFUSED, detail=msg)
         _, path = _sole_value([a.result.path for a in f.answers])
         return AssetStageResult(
             AssetStageVerdict.OK,
@@ -372,11 +361,9 @@ class NativeSliceExecutor(_nf._NativeFanoutBase):
             unique_error="native slice execution worker endpoints must be unique",
             ssl_context_fn=client_ssl_context,
         )
-        self.endpoints, self.jax_cluster_detection, self.initialization = (
-            normalized,
-            jax_cluster_detection,
-            initialization,
-        )
+        self.endpoints = normalized
+        self.jax_cluster_detection = jax_cluster_detection
+        self.initialization = initialization
         self._workers = tuple(
             NativeRemoteExecutor(ep, secret=secret, client=c, **({"mtls": mtls} if mtls is not None else {}))
             for ep, c in zip(normalized, clients or (None,) * len(normalized), strict=True)

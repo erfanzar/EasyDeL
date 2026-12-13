@@ -145,7 +145,8 @@ class LocalTrackingStore:
 
     def list(self, prefix: str = "") -> list[str]:
         """List regular files without following symlinks, skipping temporary files."""
-        norm, keys = validate_key(prefix, allow_empty=True), []
+        norm = validate_key(prefix, allow_empty=True)
+        keys = []
 
         def walk(parent: int, rel: str) -> None:
             with os.scandir(parent) as entries:
@@ -248,7 +249,9 @@ def scope_tracking_uri(
     cleaned = uri.strip()
     if not cleaned or ("://" in cleaned and not cleaned.startswith(("gs://", "file://"))):
         return cleaned
-    n_org, n_proj, ukey = _san_scope(org), _san_scope(project), _canon_uri(cleaned)
+    n_org = _san_scope(org)
+    n_proj = _san_scope(project)
+    ukey = _canon_uri(cleaned)
     for raw_root in known_store_roots:
         if isinstance(raw_root, str) and (rkey := _canon_uri(raw_root)):
             if ukey == rkey:

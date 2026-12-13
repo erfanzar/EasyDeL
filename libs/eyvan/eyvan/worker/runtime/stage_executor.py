@@ -119,7 +119,8 @@ class HttpAssetSource:
     """Fetch bounded assets over HTTP with Content-Length enforcement and range resume."""
 
     def __init__(self, *, timeout_s: float = 300.0, client: tp.Any = None) -> None:
-        self._timeout_s, self._client = timeout_s, client
+        self._timeout_s = timeout_s
+        self._client = client
 
     def _transport(self) -> tp.Any:
         if self._client is not None:
@@ -144,8 +145,7 @@ class HttpAssetSource:
             raise AssetTransferError(f"asset {reference.raw!r} could not be reached: {exc}") from exc
         if r.status_code >= 400:
             self._refuse(r.status_code, reference)
-        declared = r.headers.get("content-length")
-        if declared is None or not declared.strip().isdigit():
+        if (declared := r.headers.get("content-length")) is None or not declared.strip().isdigit():
             raise AssetRefusedError(
                 f"asset {reference.raw!r} declares no content length, so the fetch cannot be bounded"
             )
@@ -250,7 +250,8 @@ class LocalAssetStageExecutor:
         )
 
     def _paths(self, cell_id: str, asset: str) -> _AssetPaths:
-        root, key = self.root / _cell_directory(cell_id), _asset_key(asset)
+        root = self.root / _cell_directory(cell_id)
+        key = _asset_key(asset)
         return _AssetPaths(root / "assets" / key, root / "partial" / f"{key}.part", root / "quarantine" / key)
 
     def _reference(self, asset: str) -> AssetReference:
@@ -279,18 +280,13 @@ class LocalAssetStageExecutor:
     def measure(self, cell_id: str, asset: str, *, max_bytes: int) -> AssetStageResult:
         def op(ref: AssetReference, paths: _AssetPaths) -> AssetStageResult:
             if paths.published.is_file():
+                msg = f"already staged on this host; this cell may admit {max_bytes} bytes"
                 return AssetStageResult(
-                    AssetStageVerdict.OK,
-                    paths.published.stat().st_size,
-                    detail=f"already staged on this host; this cell may admit {max_bytes} bytes",
-                    path=str(paths.published),
+                    AssetStageVerdict.OK, paths.published.stat().st_size, detail=msg, path=str(paths.published)
                 )
             declared = self.sources[ref.scheme].size(ref)
-            return AssetStageResult(
-                AssetStageVerdict.OK,
-                declared,
-                detail=f"the source declares {declared} bytes; this cell may admit {max_bytes}",
-            )
+            msg = f"the source declares {declared} bytes; this cell may admit {max_bytes}"
+            return AssetStageResult(AssetStageVerdict.OK, declared, detail=msg)
 
         return self._run_guarded(cell_id, asset, op)
 
@@ -298,10 +294,10 @@ class LocalAssetStageExecutor:
         return self._run_guarded(
             cell_id,
             asset,
-            lambda ref, paths: (
-                self._verify(ref, paths, max_bytes=max_bytes, detail="already staged on this host")
-                if paths.published.is_file()
-                else self._fetch(ref, paths, max_bytes=max_bytes)
+            lambda ref, p: (
+                self._verify(ref, p, max_bytes=max_bytes, detail="already staged on this host")
+                if p.published.is_file()
+                else self._fetch(ref, p, max_bytes=max_bytes)
             ),
         )
 
@@ -329,8 +325,7 @@ class LocalAssetStageExecutor:
         return digest, None
 
     def _verify(self, ref: AssetReference, paths: _AssetPaths, *, max_bytes: int, detail: str) -> AssetStageResult:
-        observed = paths.published.stat().st_size
-        if observed > max_bytes:
+        if (observed := paths.published.stat().st_size) > max_bytes:
             return AssetStageResult(
                 AssetStageVerdict.REFUSED, detail=f"asset holds {observed} bytes; this cell may admit {max_bytes}"
             )
@@ -338,8 +333,7 @@ class LocalAssetStageExecutor:
         return err or AssetStageResult(AssetStageVerdict.OK, observed, digest, detail, str(paths.published))
 
     def _fetch(self, ref: AssetReference, paths: _AssetPaths, *, max_bytes: int) -> AssetStageResult:
-        declared = self.sources[ref.scheme].size(ref)
-        if declared > max_bytes:
+        if (declared := self.sources[ref.scheme].size(ref)) > max_bytes:
             return AssetStageResult(
                 AssetStageVerdict.REFUSED, detail=f"asset needs {declared} bytes; this cell may admit {max_bytes}"
             )
@@ -358,10 +352,8 @@ class LocalAssetStageExecutor:
                 AssetStageVerdict.REFUSED, detail=f"asset exceeded the {max_bytes} byte bound it was admitted under"
             )
         if written != declared:
-            return AssetStageResult(
-                AssetStageVerdict.INCONCLUSIVE,
-                detail=f"transferred {written} of {declared} bytes; the partial copy is resumable",
-            )
+            msg = f"transferred {written} of {declared} bytes; the partial copy is resumable"
+            return AssetStageResult(AssetStageVerdict.INCONCLUSIVE, detail=msg)
         digest, err = self._check_digest(ref, paths.partial, paths)
         if err is not None:
             return err
@@ -397,13 +389,11 @@ class LocalAssetStageExecutor:
             digest,
             paths.quarantined,
         )
-        return AssetStageResult(
-            AssetStageVerdict.REFUSED,
-            detail=(
-                f"asset declared {ref.expected_digest} and observed {digest}; "
-                f"the bytes were quarantined at {paths.quarantined} and not served"
-            ),
+        msg = (
+            f"asset declared {ref.expected_digest} and observed {digest}; "
+            f"the bytes were quarantined at {paths.quarantined} and not served"
         )
+        return AssetStageResult(AssetStageVerdict.REFUSED, detail=msg)
 
 
 __all__ = (

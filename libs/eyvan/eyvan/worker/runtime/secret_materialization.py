@@ -66,11 +66,9 @@ def materialize_secrets(
     resolve = fetch or (lambda u, t: _fetch(u, t, options=opts))
     resolved: dict[str, str] = {}
     for index in range(count):
-        name, url, token = (
-            environment.get(f"EYVAN_SECRET_{index}_NAME", ""),
-            environment.get(f"EYVAN_SECRET_{index}_URL", ""),
-            environment.get(f"EYVAN_SECRET_{index}_TOKEN", ""),
-        )
+        name = environment.get(f"EYVAN_SECRET_{index}_NAME", "")
+        url = environment.get(f"EYVAN_SECRET_{index}_URL", "")
+        token = environment.get(f"EYVAN_SECRET_{index}_TOKEN", "")
         if not (isinstance(name, str) and isinstance(url, str) and isinstance(token, str)):
             raise SecretMaterializationError(f"secret mount {index} has invalid dispatch fields")
         if not name or not url or not token:

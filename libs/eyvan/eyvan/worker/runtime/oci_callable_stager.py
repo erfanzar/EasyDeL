@@ -8,11 +8,11 @@
 from __future__ import annotations
 
 import os
-import tempfile
 from pathlib import Path
 
 from eyvan._internal import plane_tls, workspace
 from eyvan.storage import _region_guard
+from eyvan.worker.runtime import _runtime_common as _rc
 
 OCI_CALLABLE_RUNNER_CONTAINER_DIRECTORY = "/opt/eyvan-native/oci-callable-runner"
 OCI_CALLABLE_RUNNER_FILENAME = "eyvan_oci_callable_worker.py"
@@ -25,63 +25,20 @@ OCI_SITECUSTOMIZE_FILENAME = "sitecustomize.py"
 OCI_DEPENDENCY_ENTRY_FILENAME = "dependency_entry.py"
 OCI_WORKSPACE_ENTRY_FILENAME = "workspace_entry.py"
 
-_OCI_SITECUSTOMIZE_SOURCE = '''# Copyright (C) 2026 Erfan Zare Chavoshi
-# This file is part of Eyvan.
-#
-# SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Auto-arm Eyvan's cross-region GCS guard for OCI workload Python processes."""
-
-from __future__ import annotations
-
-import os
-import sys
-
-_policy = (os.environ.get('EYVAN_CROSS_REGION_POLICY') or '').strip().lower()
-if _policy in {'warn', 'ban'}:
+def _stage_text(contents: str, destination: Path) -> None:
     try:
-        import eyvan_region_guard
-    except Exception as _exc:
-        if _policy == 'ban':
-            sys.stderr.write(
-                'EYVAN_CROSS_REGION_TRANSFER_BANNED: cross-region guard module unavailable in OCI runtime: '
-                f'{_exc}\\n'
-            )
-            sys.stderr.flush()
-            if (os.environ.get('EYVAN_CROSS_REGION_KILL') or '').strip().lower() in {'1', 'true', 'yes', 'on'}:
-                os._exit(95)
-            raise
-    else:
-        eyvan_region_guard.arm_cross_region_guard_from_environment()
-'''
-
-
-def _stage_bytes(contents: bytes, destination: Path) -> None:
-    try:
-        if destination.is_file() and destination.read_bytes() == contents:
+        if destination.is_file() and destination.read_text(encoding="utf-8") == contents:
             destination.chmod(0o644)
             return
     except OSError as exc:
         raise RuntimeError(f"could not inspect OCI callable runtime file {destination}: {exc}") from exc
-    descriptor: int | None = None
-    tmp_path: Path | None = None
     try:
-        descriptor, raw_tmp = tempfile.mkstemp(dir=destination.parent, prefix=f".{destination.name}.")
-        tmp_path = Path(raw_tmp)
-        os.fchmod(descriptor, 0o644)
-        with os.fdopen(descriptor, "wb") as stream:
-            descriptor = None
-            stream.write(contents)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp_path, destination)
+        _rc.atomic_write_text(
+            destination, contents, dir_mode=0o755, file_mode=0o644, fsync_dir=False, durable_cleanup=False
+        )
     except OSError as exc:
         raise RuntimeError(f"could not stage OCI callable runtime file at {destination}: {exc}") from exc
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
 
 
 def stage_oci_callable_runner(directory: str | os.PathLike[str]) -> Path:
@@ -107,11 +64,11 @@ def stage_oci_callable_runner(directory: str | os.PathLike[str]) -> Path:
         (src_dir / OCI_WORKSPACE_ENTRY_FILENAME, OCI_WORKSPACE_ENTRY_FILENAME),
     ):
         try:
-            contents = source.read_bytes()
+            contents = source.read_text(encoding="utf-8")
         except OSError as exc:
             raise RuntimeError(f"could not read OCI callable runtime source {source}: {exc}") from exc
-        _stage_bytes(contents, dest / name)
-    _stage_bytes(_OCI_SITECUSTOMIZE_SOURCE.encode("utf-8"), dest / OCI_SITECUSTOMIZE_FILENAME)
+        _stage_text(contents, dest / name)
+    _stage_text(_rc.render_region_guard_sitecustomize(oci=True), dest / OCI_SITECUSTOMIZE_FILENAME)
     return dest / OCI_CALLABLE_RUNNER_FILENAME
 
 

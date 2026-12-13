@@ -45,7 +45,24 @@ _EXPORTS: dict[str, str] = {
     "create_execution_driver": "registry",
     "create_native_worker_app": "native_worker",
 }
-__all__ = tuple(sorted(_EXPORTS))
+__all__ = (
+    "CallableArtifact",
+    "ConfiguredExecutionResolver",
+    "DockerContainerExecutor",
+    "ExecutionDriverResolver",
+    "ExecutionRuntimeRegistry",
+    "LocalProcessExecutor",
+    "NativeGangExecutor",
+    "NativeGangMember",
+    "NativeRemoteExecutor",
+    "NativeSliceExecutor",
+    "SystemdTransientServiceExecutor",
+    "available_execution_drivers",
+    "create_execution_driver",
+    "create_native_worker_app",
+    "dump_callable",
+    "load_callable",
+)
 
 
 def __getattr__(name: str) -> tp.Any:

@@ -21,9 +21,18 @@ import typing as tp
 import zlib
 from dataclasses import dataclass
 
-FORMAT_VERSION, TRACKING_URI_ENV, BLOB_DIR, MAX_HIST_BINS = 1, "EYVAN_TRACKING_URI", "blobs", 512
-STREAM_META, STREAM_SCALARS, STREAM_HIST, STREAM_EPISODES = "meta", "scalars", "hist", "episodes"
-STREAM_ROLLOUTS, STREAM_COMPLETIONS, STREAM_TABLES, STREAM_MEDIA = "rollouts", "completions", "tables", "media"
+FORMAT_VERSION = 1
+TRACKING_URI_ENV = "EYVAN_TRACKING_URI"
+BLOB_DIR = "blobs"
+MAX_HIST_BINS = 512
+STREAM_META = "meta"
+STREAM_SCALARS = "scalars"
+STREAM_HIST = "hist"
+STREAM_EPISODES = "episodes"
+STREAM_ROLLOUTS = "rollouts"
+STREAM_COMPLETIONS = "completions"
+STREAM_TABLES = "tables"
+STREAM_MEDIA = "media"
 STREAMS: tuple[str, ...] = tuple("meta scalars hist episodes rollouts completions tables media".split())
 MEDIA_TYPES: dict[str, str] = dict(
     p.split(":")
@@ -33,15 +42,24 @@ MEDIA_TYPES: dict[str, str] = dict(
     ).split()
 )
 EPISODE_KINDS: tuple[str, ...] = ("train", "eval")
-META_START, META_CONFIG, META_SUMMARY, META_STATS, META_FINISH = "start", "config", "summary", "stats", "finish"
+META_START = "start"
+META_CONFIG = "config"
+META_SUMMARY = "summary"
+META_STATS = "stats"
+META_FINISH = "finish"
 META_OPS: tuple[str, ...] = (META_START, META_CONFIG, META_SUMMARY, META_STATS, META_FINISH)
 FINISH_STATUSES: tuple[str, ...] = ("finished", "failed", "aborted")
 SEGMENT_SUFFIX = ".ndjson.gz"
 MAX_COMPRESSED_SEGMENT_BYTES = MAX_SEGMENT_BYTES = MAX_SEGMENT_LINE_BYTES = 256 * 1024 * 1024
-MAX_SEGMENT_RECORDS, MAX_ATTEMPT, MAX_RANK, MAX_SEQ = 1_000_000, 9999, 9999, 99_999_999
+MAX_SEGMENT_RECORDS = 1_000_000
+MAX_ATTEMPT = 9999
+MAX_RANK = 9999
+MAX_SEQ = 99_999_999
 
-_SHA256, _RUN_ID = re.compile(r"[0-9a-f]{64}"), re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-_STREAM, _WRITER = re.compile(r"[a-z][a-z0-9_]{0,31}"), re.compile(r"[0-9a-f]{12}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_STREAM = re.compile(r"[a-z][a-z0-9_]{0,31}")
+_WRITER = re.compile(r"[0-9a-f]{12}")
 _SEGMENT = re.compile(r"a(\d{4})-r(\d{4})-([0-9a-f]{12})-(\d{8})" + re.escape(SEGMENT_SUFFIX))
 _RUN_ID_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 _NONFINITE_ENCODED = {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}
@@ -56,7 +74,8 @@ except Exception:
     _C_ENCODER = None
 _PY_ENCODE = json.JSONEncoder(separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode
 _DECODER = json.JSONDecoder()
-_JSON_DECODE, _RAW_DECODE = _DECODER.decode, _DECODER.raw_decode
+_JSON_DECODE = _DECODER.decode
+_RAW_DECODE = _DECODER.raw_decode
 
 
 def ensure(cond: bool, msg: str, err: type[Exception] = ValueError) -> None:
@@ -163,7 +182,9 @@ def encode_segment(records: tp.Iterable[tp.Mapping[str, object]]) -> bytes:
 def decode_segment(data: bytes) -> list[dict[str, object]]:
     """Parse bounded gzip NDJSON; corrupt or oversized segments raise ``ValueError``."""
     ensure(len(data) <= MAX_COMPRESSED_SEGMENT_BYTES, "tracking segment exceeds the compressed byte limit")
-    max_bytes, max_line, max_records = MAX_SEGMENT_BYTES, MAX_SEGMENT_LINE_BYTES, MAX_SEGMENT_RECORDS
+    max_bytes = MAX_SEGMENT_BYTES
+    max_line = MAX_SEGMENT_LINE_BYTES
+    max_records = MAX_SEGMENT_RECORDS
     chunks = bytearray()
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as handle:
@@ -186,7 +207,8 @@ def decode_segment(data: bytes) -> list[dict[str, object]]:
         raise ValueError("corrupt tracking segment") from None
     # Split strictly on LF so Unicode separators (\u0085, \u2028, \u2029) stay inside JSON strings.
     records: list[dict[str, object]] = []
-    decode, raw_decode = _JSON_DECODE, _RAW_DECODE
+    decode = _JSON_DECODE
+    raw_decode = _RAW_DECODE
     for idx, line in enumerate(text_all.split("\n"), 1):
         if not line or not line.strip():
             continue

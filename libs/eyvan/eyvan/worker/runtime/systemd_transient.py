@@ -41,24 +41,19 @@ from eyvan.worker.runtime.secret_materialization import (
 
 _MULTIHOST_SITE_PATH = _rc.MULTIHOST_SITE_PATH
 _checkpoint_rank = _rc.checkpoint_rank
-_ensure_private_directory = _rc.ensure_owned_directory
 _fsync_directory = _rc.fsync_directory
 _optional_int = _rc.optional_int
 _rank_checkpoint_uri = _rc.rank_checkpoint_uri
 _rank_profile_uri = _rc.rank_profile_uri
-_record_lock_path = _rc.record_lock_path
-_with_cross_region_pythonpath = _rc.with_cross_region_pythonpath
 
 _RECOVERABLE_CGROUP_INDETERMINATE = "cannot observe systemd workload cgroup before completion"
 _UNRECOVERABLE_INDETERMINATE_FIELD = "indeterminate_unrecoverable"
 _DEFINITIVE_ACTIVE_STATES = frozenset(("failed", "inactive"))
 _EXITED_EXEC_MAIN_CODES = frozenset(("1", "exited"))
-_FAILURE_JOURNAL_LINES, _FAILURE_EXCERPT_LIMIT, _INLINE_SETUP_LIMIT_BYTES, _RETIRE_KEY_INCARNATION_WINDOW = (
-    40,
-    240,
-    1024,
-    8,
-)
+_FAILURE_JOURNAL_LINES = 40
+_FAILURE_EXCERPT_LIMIT = 240
+_INLINE_SETUP_LIMIT_BYTES = 1024
+_RETIRE_KEY_INCARNATION_WINDOW = 8
 _FAILURE_EXCEPTION_LINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Interrupt|Exit|Timeout):")
 _FAILURE_EXCEPTION_ANYWHERE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):")
 _SYSTEMD_LIFECYCLE_LINE = re.compile(
@@ -101,7 +96,8 @@ CgroupPidsReader = tp.Callable[[str], tuple[int, ...] | None]
 
 class SystemdLogsUnavailableError(RuntimeError):
     def __init__(self, unit_name: str, stderr: str) -> None:
-        self.unit_name, self.stderr = unit_name, redact_secret_material(stderr)
+        self.unit_name = unit_name
+        self.stderr = redact_secret_material(stderr)
         super().__init__(f"cannot read systemd journal for unit {unit_name!r}: {self.stderr or 'journalctl failed'}")
 
 
@@ -209,17 +205,10 @@ def _extract_stageable_setup_payload(entrypoint: str) -> tuple[list[str], int, i
     while i < len(parts) and (tok := parts[i]) != "--":
         if tok == "--require":
             i += 2
-        elif tok == "--setup" and i + 1 < len(parts):
-            end, payload = i + 2, parts[i + 1]
+        elif (tok == "--setup" and i + 1 < len(parts)) or tok.startswith("--setup="):
+            end, payload = (i + 2, parts[i + 1]) if tok == "--setup" else (i + 1, tok.removeprefix("--setup="))
             return (
                 (parts, i, end, payload)
-                if ("%" in payload or len(payload.encode()) > _INLINE_SETUP_LIMIT_BYTES)
-                else None
-            )
-        elif tok.startswith("--setup="):
-            payload = tok.removeprefix("--setup=")
-            return (
-                (parts, i, i + 1, payload)
                 if ("%" in payload or len(payload.encode()) > _INLINE_SETUP_LIMIT_BYTES)
                 else None
             )
@@ -297,7 +286,8 @@ def _incarnation(record: tp.Mapping[str, JsonValue]) -> int:
 
 
 def _sweep_atomic_temporary_directory(directory: Path, *, pattern: re.Pattern[str]) -> None:
-    fd, removed = _rc.open_directory_no_follow(directory), False
+    fd = _rc.open_directory_no_follow(directory)
+    removed = False
     try:
         meta = os.fstat(fd)
         if meta.st_uid != os.geteuid() or stat.S_IMODE(meta.st_mode) & 0o077:
@@ -351,8 +341,11 @@ def _environment(spec: tp.Mapping[str, JsonValue]) -> dict[str, str]:
 
 def _systemd_journal_runner(command: tuple[str, ...], *, limit: int, timeout_s: float) -> SystemdCommandResult:
     """Read up to ``limit`` journal lines with bounded 8 MiB pipe capture."""
-    max_bytes, output, errors = 8 * 1024 * 1024, bytearray(), bytearray()
-    deadline, process = time.monotonic() + timeout_s, None
+    max_bytes = 8 * 1024 * 1024
+    output = bytearray()
+    errors = bytearray()
+    deadline = time.monotonic() + timeout_s
+    process = None
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert process.stdout is not None and process.stderr is not None
@@ -372,7 +365,8 @@ def _systemd_journal_runner(command: tuple[str, ...], *, limit: int, timeout_s: 
                     else:
                         output.extend(chunk)
                         while (nl := output.find(b"\n", scanned)) >= 0:
-                            scanned, lines = nl + 1, lines + 1
+                            scanned = nl + 1
+                            lines = lines + 1
                             if lines >= max(1, limit):
                                 if scanned > max_bytes:
                                     return SystemdCommandResult(127, stderr="journalctl page exceeds byte limit")
@@ -434,15 +428,13 @@ class SystemdTransientServiceExecutor:
             if state_dir is not None
             else _rc.default_runtime_dir("EYVAN_SYSTEMD_RUNTIME_DIR", "systemd-runtime")
         )
-        self.jobs_dir, self.workloads_dir = self.state_dir / "jobs", self.state_dir / "workloads"
-        self.env_dir, self.setup_dir, self.notices_dir = (
-            self.state_dir / "env",
-            self.state_dir / "setup",
-            self.state_dir / "notices",
+        self.jobs_dir, self.workloads_dir, self.env_dir, self.setup_dir, self.notices_dir = (
+            self.state_dir / d for d in ("jobs", "workloads", "env", "setup", "notices")
         )
         for directory in (self.state_dir, self.jobs_dir, self.workloads_dir, self.env_dir):
-            _ensure_private_directory(directory)
-        self._command_timeout_s, self._custom_command_runner = command_timeout_s, command_runner is not None
+            _rc.ensure_owned_directory(directory)
+        self._command_timeout_s = command_timeout_s
+        self._custom_command_runner = command_runner is not None
         self._command_runner = command_runner or self._default_runner
         self._boot_id_reader = boot_id_reader or self._default_boot_id
         self._cgroup_pids_reader = cgroup_pids_reader or _cgroup_pids
@@ -453,7 +445,8 @@ class SystemdTransientServiceExecutor:
             else (lambda g: None if (p := cgroup_pids_reader(g)) is None else bool(p))
         )
         self._use_exit_type_cgroup = use_exit_type_cgroup
-        self._workload_user, self._workload_group = workload_user, workload_group
+        self._workload_user = workload_user
+        self._workload_group = workload_group
         self._workload_directory = str(workload_directory) if workload_directory is not None else None
         self._base_environment = dict(base_environment or {})
         if not _defer_startup_recovery:
@@ -479,7 +472,7 @@ class SystemdTransientServiceExecutor:
 
     @contextmanager
     def _locked_record(self, record_path: Path) -> tp.Iterator[JsonObject | None]:
-        with self._lock(_record_lock_path(record_path)):
+        with self._lock(_rc.record_lock_path(record_path)):
             yield _load_json(record_path)
 
     def _record_path(self, remote_id: str) -> Path:
@@ -584,7 +577,7 @@ class SystemdTransientServiceExecutor:
         for record_path in sorted(self.jobs_dir.glob("*.json")):
             if record_path.is_symlink():
                 raise RuntimeError("could not safely recover a systemd execution record")
-            with self._lock(_record_lock_path(record_path)):
+            with self._lock(_rc.record_lock_path(record_path)):
                 try:
                     record = _load_json(record_path)
                 except Exception:
@@ -609,7 +602,8 @@ class SystemdTransientServiceExecutor:
         self._unlink_paths(
             self._environment_file_paths(remote_id), "could not remove owner-only workload environment file"
         )
-        record["environment_collected"], record["updated_at"] = True, _rc.utcnow()
+        record["environment_collected"] = True
+        record["updated_at"] = _rc.utcnow()
 
     @staticmethod
     def _resolved_launch_environment(environment: tp.Mapping[str, str]) -> dict[str, str]:
@@ -648,49 +642,49 @@ class SystemdTransientServiceExecutor:
     def _status_from_properties(
         self, record: tp.Mapping[str, JsonValue], properties: tp.Mapping[str, str]
     ) -> tuple[ExecutionWorkloadStatus, str]:
-        active, substate = properties.get("ActiveState", "").lower(), properties.get("SubState", "").lower()
-        result, main_status = properties.get("Result", "").lower(), properties.get("ExecMainStatus", "")
-        stop_requested = self._record_boolean(record, "stop_requested")
-        reclaim_notified = record.get("reclaim_notified") is True
+        st = ExecutionWorkloadStatus
+        active = properties.get("ActiveState", "").lower()
+        sub = properties.get("SubState", "").lower()
+        result = properties.get("Result", "").lower()
+        main_st = properties.get("ExecMainStatus", "")
+        stop_req = self._record_boolean(record, "stop_requested")
+        reclaim = record.get("reclaim_notified") is True
 
         if active == "activating":
-            return ExecutionWorkloadStatus.PENDING, "systemd service is starting"
+            return st.PENDING, "systemd service is starting"
         if active in {"active", "reloading"}:
-            if substate != "exited":
-                return ExecutionWorkloadStatus.RUNNING, "systemd service is running"
+            if sub != "exited":
+                return st.RUNNING, "systemd service is running"
             if not self._record_boolean(record, "exit_type_cgroup") and (cg := properties.get("ControlGroup", "")):
                 try:
                     has_procs = self._cgroup_processes_reader(cg)
                 except Exception:
                     has_procs = None
                 if has_procs is True:
-                    return ExecutionWorkloadStatus.RUNNING, "systemd service still has workload cgroup processes"
+                    return st.RUNNING, "systemd service still has workload cgroup processes"
                 if has_procs is not False:
-                    return ExecutionWorkloadStatus.INDETERMINATE, _RECOVERABLE_CGROUP_INDETERMINATE
-            if reclaim_notified:
-                return ExecutionWorkloadStatus.STOPPED, "systemd service exited after graceful reclaim notice"
-            return ExecutionWorkloadStatus.SUCCEEDED, "systemd service completed successfully"
+                    return st.INDETERMINATE, _RECOVERABLE_CGROUP_INDETERMINATE
+            if reclaim:
+                return st.STOPPED, "systemd service exited after graceful reclaim notice"
+            return st.SUCCEEDED, "systemd service completed successfully"
         if active == "deactivating":
-            return ExecutionWorkloadStatus.RUNNING, "systemd service is stopping"
-        if active in {"inactive", "failed"}:
-            if stop_requested:
-                return ExecutionWorkloadStatus.STOPPED, "systemd service stopped by Eyvan"
-            if main_status.strip() == str(CROSS_REGION_TRANSFER_BANNED_EXIT_CODE):
-                return self._cross_region_banned(record)
-            if reclaim_notified:
-                return ExecutionWorkloadStatus.STOPPED, "systemd service exited after graceful reclaim notice"
-            if active == "inactive":
-                msg = (
-                    "systemd service became inactive before Eyvan observed completion"
-                    if result in {"", "success"} and main_status in {"", "0"}
-                    else f"systemd service exited with result {result or 'unknown'}"
-                )
-                return self._failed(record, msg)
+            return st.RUNNING, "systemd service is stopping"
+        if active not in {"inactive", "failed"}:
+            return st.INDETERMINATE, f"systemd service reported unexpected ActiveState={active or 'missing'}"
+        if stop_req:
+            return st.STOPPED, "systemd service stopped by Eyvan"
+        if main_st.strip() == str(CROSS_REGION_TRANSFER_BANNED_EXIT_CODE):
+            return self._cross_region_banned(record)
+        if reclaim:
+            return st.STOPPED, "systemd service exited after graceful reclaim notice"
+        if active == "failed":
             return self._failed(record, f"systemd service failed with result {result or 'unknown'}")
-        return (
-            ExecutionWorkloadStatus.INDETERMINATE,
-            f"systemd service reported unexpected ActiveState={active or 'missing'}",
+        msg = (
+            "systemd service became inactive before Eyvan observed completion"
+            if result in {"", "success"} and main_st in {"", "0"}
+            else f"systemd service exited with result {result or 'unknown'}"
         )
+        return self._failed(record, msg)
 
     def _cross_region_banned(self, record: tp.Mapping[str, JsonValue]) -> tuple[ExecutionWorkloadStatus, str]:
         if _record_secret_bearing(record):
@@ -737,7 +731,8 @@ class SystemdTransientServiceExecutor:
     @staticmethod
     def _set_status(record: JsonObject, status: ExecutionWorkloadStatus, message: str) -> None:
         previous = _known_status(record)
-        record["status"], record["message"] = status.value, message
+        record["status"] = status.value
+        record["message"] = message
         if status is not ExecutionWorkloadStatus.INDETERMINATE:
             record.pop(_UNRECOVERABLE_INDETERMINATE_FIELD, None)
         now = _rc.utcnow()
@@ -826,7 +821,7 @@ class SystemdTransientServiceExecutor:
     def _prepare_launch(self, record: tp.Mapping[str, JsonValue], spec: tp.Mapping[str, JsonValue]) -> None:
         remote_id = _rc.require_record_field(record, "remote_id", "systemd execution record has no remote ID")
         launch_env = self._resolved_launch_environment({**self._base_environment, **_environment(spec)})
-        _with_cross_region_pythonpath(launch_env, _MULTIHOST_SITE_PATH)
+        _rc.with_cross_region_pythonpath(launch_env, _MULTIHOST_SITE_PATH)
         notice_path, receipt_path, _ = self._notice_file_paths(remote_id)
         launch_env.setdefault(RECLAIM_NOTICE_PATH_ENV, str(notice_path))
         launch_env.setdefault(CHECKPOINT_RECEIPT_PATH_ENV, str(receipt_path))
@@ -869,17 +864,13 @@ class SystemdTransientServiceExecutor:
     def _runtime_status(self, record: JsonObject) -> tuple[ExecutionWorkloadStatus, str] | None:
         return None
 
-    def _stop_runtime(self, record: tp.Mapping[str, JsonValue]) -> None:
-        return None
-
-    def _after_systemd_stop(self, record: tp.Mapping[str, JsonValue]) -> None:
-        return None
-
-    def _retire_terminal_runtime(self, record: tp.Mapping[str, JsonValue]) -> None:
-        return None
-
     def _runtime_logs(self, record: tp.Mapping[str, JsonValue]) -> str | None:
         return None
+
+    def _noop_hook(self, record: tp.Mapping[str, JsonValue]) -> None:
+        return None
+
+    _stop_runtime = _after_systemd_stop = _retire_terminal_runtime = _noop_hook
 
     def _complete_retirement(self, record_path: Path, record: JsonObject) -> None:
         record["retire_cleanup_pending"] = True
@@ -929,13 +920,13 @@ class SystemdTransientServiceExecutor:
         secret_bearing = bool(secret_environment_keys(environment))
         durable_env = {k: v for k, v in environment.items() if not k.startswith("EYVAN_SECRET_")}
         record_path = self._record_path(remote_id)
-        with self._lock(_record_lock_path(record_path)):
+        with self._lock(_rc.record_lock_path(record_path)):
             if self._check_existing_replay(record_path, remote_id, context)[1]:
                 return remote_id
         with ExitStack() as locks:
             if workload_id is not None:
                 wl_path = self._workload_fence_path(workload_id)
-                locks.enter_context(self._lock(_record_lock_path(wl_path)))
+                locks.enter_context(self._lock(_rc.record_lock_path(wl_path)))
                 _rc.claim_logical_workload_fence(
                     wl_path,
                     workload_id,
@@ -946,7 +937,7 @@ class SystemdTransientServiceExecutor:
                     retire_fn=self.retire,
                 )
             locks.enter_context(self._lock(record_path.with_suffix(".retire-stop.lock")))
-            locks.enter_context(self._lock(_record_lock_path(record_path)))
+            locks.enter_context(self._lock(_rc.record_lock_path(record_path)))
             existing, is_replay = self._check_existing_replay(record_path, remote_id, context)
             if is_replay:
                 return remote_id
@@ -1015,14 +1006,15 @@ class SystemdTransientServiceExecutor:
             _atomic_write_json(record_path, record)
             return remote_id
 
+    def _write_indeterminate(self, record_path: Path, record: JsonObject, msg: str, *, recoverable: bool = True) -> None:
+        self._mark_indeterminate(record, msg, recoverable=recoverable)
+        _atomic_write_json(record_path, record)
+
     def _record_invalid(
         self, record_path: Path, record: JsonObject, exc: Exception, *, secret_suppress: bool = False
     ) -> str:
-        msg = (
-            _OUTPUT_SUPPRESSED
-            if (secret_suppress and _record_secret_bearing(record))
-            else f"invalid durable record: {exc}"
-        )
+        raw = f"invalid durable record: {exc}"
+        msg = _safe_detail(record, raw) if secret_suppress else raw
         self._set_status(record, ExecutionWorkloadStatus.INDETERMINATE, msg)
         _atomic_write_json(record_path, record)
         return msg
@@ -1042,68 +1034,58 @@ class SystemdTransientServiceExecutor:
 
     def status(self, remote_id: str) -> ExecutionWorkloadObservation:
         """Return durable status, failing closed when runtime ownership is lost."""
+        st = ExecutionWorkloadStatus
         record_path = self._record_path(remote_id)
         with self._locked_record(record_path) as record:
             if record is None:
-                return ExecutionWorkloadObservation(
-                    remote_id, ExecutionWorkloadStatus.NOT_FOUND, "systemd execution is absent"
-                )
+                return ExecutionWorkloadObservation(remote_id, st.NOT_FOUND, "systemd execution is absent")
             record["secret_bearing"] = _record_secret_bearing(record)
             try:
                 durable = _durable_observation(remote_id, record)
             except _InvalidDurableRecord as exc:
                 msg = self._record_invalid(record_path, record, exc, secret_suppress=True)
-                return ExecutionWorkloadObservation(remote_id, ExecutionWorkloadStatus.INDETERMINATE, msg)
+                return ExecutionWorkloadObservation(remote_id, st.INDETERMINATE, msg)
             if durable.status in _rc.TERMINAL_STATES:
                 self._secure_terminal_collection(record_path, record)
                 return durable
-            if durable.status is ExecutionWorkloadStatus.INDETERMINATE and not _is_recoverable_indeterminate(record):
+            if durable.status is st.INDETERMINATE and not _is_recoverable_indeterminate(record):
                 try:
                     self._recover_latched_indeterminate_environment(record_path, record)
                 except Exception:
                     _atomic_write_json(record_path, record)
                 return durable
             if self._boot_changed(record):
-                self._set_status(
-                    record, ExecutionWorkloadStatus.LOST, "host boot ID changed; transient systemd service was lost"
-                )
+                self._set_status(record, st.LOST, "host boot ID changed; transient systemd service was lost")
                 self._secure_terminal_collection(record_path, record, runtime_absent=True)
                 return _durable_observation(remote_id, record)
-
             runtime_absent = environment_consumed = False
             try:
                 if (runtime_obs := self._runtime_status(record)) is not None:
                     environment_consumed = self._apply_observed_status(remote_id, record, *runtime_obs)
-                    self._secure_terminal_collection(record_path, record, environment_consumed=environment_consumed)
-                    return _durable_observation(remote_id, record)
-                if (unit_name := _rc.nonempty_str(record, "unit_name")) is None:
-                    self._mark_indeterminate(record, "systemd execution record has no unit name", recoverable=False)
-                    _atomic_write_json(record_path, record)
-                    return _durable_observation(remote_id, record)
-                outcome, props, detail = self._show_unit(unit_name)
-                if outcome == "missing":
-                    self._mark_indeterminate(
-                        record, "systemd service disappeared before a terminal state was recorded", recoverable=False
+                elif (unit_name := _rc.nonempty_str(record, "unit_name")) is None:
+                    self._write_indeterminate(
+                        record_path, record, "systemd execution record has no unit name", recoverable=False
                     )
-                    runtime_absent = True
-                elif outcome == "unavailable" or props is None:
-                    msg = (
-                        _OUTPUT_SUPPRESSED
-                        if _record_secret_bearing(record)
-                        else f"cannot observe systemd service: {redact_secret_material(detail)}"
-                    )
-                    self._mark_indeterminate(record, msg)
+                    return _durable_observation(remote_id, record)
                 else:
-                    environment_consumed = self._apply_observed_status(
-                        remote_id, record, *self._status_from_properties(record, props)
-                    )
+                    outcome, props, detail = self._show_unit(unit_name)
+                    if outcome == "missing":
+                        self._mark_indeterminate(
+                            record, "systemd service disappeared before a terminal state was recorded", recoverable=False
+                        )
+                        runtime_absent = True
+                    elif outcome == "unavailable" or props is None:
+                        self._mark_indeterminate(
+                            record, _safe_detail(record, f"cannot observe systemd service: {detail}")
+                        )
+                    else:
+                        environment_consumed = self._apply_observed_status(
+                            remote_id, record, *self._status_from_properties(record, props)
+                        )
             except _InvalidDurableRecord as exc:
                 self._mark_indeterminate(
-                    record,
-                    _OUTPUT_SUPPRESSED if _record_secret_bearing(record) else f"invalid durable record: {exc}",
-                    recoverable=False,
+                    record, _safe_detail(record, f"invalid durable record: {exc}"), recoverable=False
                 )
-            _atomic_write_json(record_path, record)
             self._secure_terminal_collection(
                 record_path, record, runtime_absent=runtime_absent, environment_consumed=environment_consumed
             )
@@ -1127,8 +1109,7 @@ class SystemdTransientServiceExecutor:
             detail = _safe_detail(record, str(exc))
             with self._locked_record(record_path) as current:
                 if current is not None and _known_status(current) not in _rc.FINAL_STATES:
-                    self._mark_indeterminate(current, f"{label}: {detail}")
-                    _atomic_write_json(record_path, current)
+                    self._write_indeterminate(record_path, current, f"{label}: {detail}")
             raise RuntimeError(f"{label} for {remote_id!r}: {detail}") from None
 
     def _stop_locked(self, remote_id: str, context: MutationContext) -> None:
@@ -1146,8 +1127,9 @@ class SystemdTransientServiceExecutor:
                 self._secure_terminal_collection(record_path, record)
                 return
             if (unit_name := _rc.nonempty_str(record, "unit_name")) is None:
-                self._mark_indeterminate(record, "systemd execution record has no unit name", recoverable=False)
-                _atomic_write_json(record_path, record)
+                self._write_indeterminate(
+                    record_path, record, "systemd execution record has no unit name", recoverable=False
+                )
                 raise RuntimeError(f"cannot safely stop ambiguous systemd execution {remote_id!r}")
             record.update(stop_requested=True, message="systemd stop requested by Eyvan", updated_at=_rc.utcnow())
             _atomic_write_json(record_path, record)
@@ -1163,24 +1145,21 @@ class SystemdTransientServiceExecutor:
             lambda: self._after_systemd_stop(record),
             "failed to finish native runtime stop",
         )
+        st = ExecutionWorkloadStatus
         with self._locked_record(record_path) as current:
-            if current is not None and _known_status(current) is ExecutionWorkloadStatus.INDETERMINATE:
+            if current is not None and _known_status(current) is st.INDETERMINATE:
                 current.pop(_UNRECOVERABLE_INDETERMINATE_FIELD, None)
                 _atomic_write_json(record_path, current)
-
         observed = self.status(remote_id)
         runtime_gone = self._show_unit(unit_name)[0] == "missing"
-        if result.returncode == 0 and runtime_gone and observed.status is ExecutionWorkloadStatus.INDETERMINATE:
+        if result.returncode == 0 and runtime_gone and observed.status is st.INDETERMINATE:
             with self._locked_record(record_path) as current:
                 if current is not None:
                     self._validate_fence(remote_id, current, context)
-                    if _known_status(current) is ExecutionWorkloadStatus.INDETERMINATE:
-                        self._set_status(
-                            current, ExecutionWorkloadStatus.STOPPED, "systemd stop completed before collection"
-                        )
-                        _atomic_write_json(record_path, current)
+                    if _known_status(current) is st.INDETERMINATE:
+                        self._set_status(current, st.STOPPED, "systemd stop completed before collection")
                         self._secure_terminal_collection(record_path, current, runtime_absent=True)
-        if observed.status is ExecutionWorkloadStatus.INDETERMINATE and not runtime_gone:
+        if observed.status is st.INDETERMINATE and not runtime_gone:
             raise RuntimeError(f"cannot safely verify that systemd execution {remote_id!r} stopped")
         if result.returncode != 0 and observed.status not in _rc.TERMINAL_STATES and not runtime_gone:
             detail = _safe_detail(record, result.stderr.strip() or "unknown systemd error")
@@ -1227,7 +1206,8 @@ class SystemdTransientServiceExecutor:
             if record is None:
                 return
             self._validate_fence(remote_id, record, context)
-            incarnation, retire_keys = _incarnation(record), record.get("retire_keys", {})
+            incarnation = _incarnation(record)
+            retire_keys = record.get("retire_keys", {})
             if not isinstance(retire_keys, dict):
                 raise RuntimeError("invalid systemd execution retirement keys")
             if context.idempotency_key in retire_keys and retire_keys[context.idempotency_key] != incarnation:
@@ -1235,7 +1215,6 @@ class SystemdTransientServiceExecutor:
             retire_keys[context.idempotency_key] = incarnation
             record["retire_keys"] = retire_keys
             _atomic_write_json(record_path, record)
-
         timeout_s, poll_s = _rc.retire_poll_params()
         deadline = time.monotonic() + timeout_s
         while True:
@@ -1267,14 +1246,14 @@ class SystemdTransientServiceExecutor:
             if time.monotonic() >= deadline:
                 break
             time.sleep(poll_s)
-
         with self._locked_record(record_path) as record:
             if record is not None:
                 if _incarnation(record) != incarnation:
                     return
                 if _known_status(record) not in _rc.FINAL_STATES:
-                    self._mark_indeterminate(record, "systemd retirement timed out; workload ownership is ambiguous")
-                    _atomic_write_json(record_path, record)
+                    self._write_indeterminate(
+                        record_path, record, "systemd retirement timed out; workload ownership is ambiguous"
+                    )
         raise RuntimeError(f"cannot safely retire systemd execution {remote_id!r} before its timeout")
 
     @staticmethod
@@ -1329,16 +1308,9 @@ class SystemdTransientServiceExecutor:
         if (source := self._read_locked_record(remote_id)) is None:
             raise RuntimeError(f"systemd execution {remote_id!r} is absent")
         unit_name = source.get("unit_name") if isinstance(source.get("unit_name"), str) else None
+        base: JsonObject = {"remote_id": remote_id, "unit_name": unit_name}
         if _record_secret_bearing(source):
-            return {
-                "remote_id": remote_id,
-                "unit_name": unit_name,
-                "command": [],
-                "exit_code": None,
-                "stdout": "",
-                "stderr": "",
-                "output_suppressed": True,
-            }
+            return {**base, "command": [], "exit_code": None, "stdout": "", "stderr": "", "output_suppressed": True}
         env = _rc.strip_topology_keep_cross_region(self._inherited_environment(source))
         env["EYVAN_SOURCE_JOB_ID"] = remote_id
         if cg := _rc.nonempty_str(source, "control_group"):
@@ -1354,14 +1326,13 @@ class SystemdTransientServiceExecutor:
             "--",
             *(_escape_systemd_exec_arg(part) for part in arguments),
         )
-        result = self._run(cmd)
+        r = self._run(cmd)
         return {
-            "remote_id": remote_id,
-            "unit_name": unit_name,
+            **base,
             "command": tp.cast(list[JsonValue], arguments),
-            "exit_code": result.returncode,
-            "stdout": redact_secret_material(result.stdout),
-            "stderr": redact_secret_material(result.stderr),
+            "exit_code": r.returncode,
+            "stdout": redact_secret_material(r.stdout),
+            "stderr": redact_secret_material(r.stderr),
         }
 
     def log_page(self, remote_id: str, *, after: str = "", limit: int = 200) -> LogPage:
@@ -1369,7 +1340,7 @@ class SystemdTransientServiceExecutor:
         if unit_name is None:
             return LogPage(unavailable=True, detail=detail)
         bounded = max(1, limit)
-        args: tuple[str, ...] = (
+        args = (
             "journalctl",
             "--no-pager",
             "--output=json",
@@ -1389,21 +1360,12 @@ class SystemdTransientServiceExecutor:
 
     def process_status(self, remote_id: str) -> JsonObject:
         _, unit_name, detail, suppressed = self._inspect_unit_record(remote_id)
+        base: JsonObject = {"remote_id": remote_id, "observed": False}
         if unit_name is None:
-            return {
-                "remote_id": remote_id,
-                "observed": False,
-                "detail": detail,
-                **({"output_suppressed": True} if suppressed else {}),
-            }
+            return {**base, "detail": detail, **({"output_suppressed": True} if suppressed else {})}
         outcome, props, show_detail = self._show_unit(unit_name)
         if outcome != "present" or props is None:
-            return {
-                "remote_id": remote_id,
-                "unit_name": unit_name,
-                "observed": False,
-                "detail": show_detail or f"systemd unit is {outcome}",
-            }
+            return {**base, "unit_name": unit_name, "detail": show_detail or f"systemd unit is {outcome}"}
         cg = props.get("ControlGroup", "")
         pids = self._cgroup_pids_reader(cg) if cg else None
         return {

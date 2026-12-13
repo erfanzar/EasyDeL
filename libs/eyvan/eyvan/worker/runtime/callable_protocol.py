@@ -69,13 +69,15 @@ class ReplicaContext:
 
     @classmethod
     def _read_pair(cls, environment: tp.Mapping[str, str], index_name: str, count_name: str) -> ReplicaContext | None:
-        raw_index, raw_count = environment.get(index_name), environment.get(count_name)
+        raw_index = environment.get(index_name)
+        raw_count = environment.get(count_name)
         if raw_index is None and raw_count is None:
             return None
         if raw_index is None or raw_count is None:
             raise RuntimeError(f"Eyvan callable requires both {index_name} and {count_name}")
         try:
-            index, count = int(raw_index), int(raw_count)
+            index = int(raw_index)
+            count = int(raw_count)
         except ValueError as exc:
             raise RuntimeError("Eyvan callable has invalid replica metadata") from exc
         if count < 1 or index < 0 or index >= count:
@@ -248,7 +250,8 @@ class UriArtifactTransfer:
     """Shared local, HTTP, and GCS URI transfer behavior for callable workers."""
 
     def __init__(self, gcs: GcsObjectTransfer, environment: tp.Mapping[str, str]) -> None:
-        self._gcs, self._environment = gcs, environment
+        self._gcs = gcs
+        self._environment = environment
 
     def read(self, uri: str, *, token: str | None = None) -> bytes:
         if uri.startswith("gs://"):
@@ -288,17 +291,9 @@ class UriArtifactTransfer:
             raise
 
     def _validate_http(self, uri: str, subject: str) -> None:
-        if uri.startswith("http://") and self._environment.get("EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP", "").lower() not in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
+        allow = self._environment.get("EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP", "").lower() in {"1", "true", "yes", "on"}
+        if uri.startswith("http://") and not allow:
             raise ValueError(f"HTTP {subject} require EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP=1")
-
-
-async def _resolve_awaitable(awaitable: tp.Awaitable[object]) -> object:
-    return await awaitable
 
 
 def _call_arguments(environment: tp.Mapping[str, str]) -> tuple[list[JsonValue], dict[str, JsonValue]]:
@@ -311,20 +306,16 @@ def _call_arguments(environment: tp.Mapping[str, str]) -> tuple[list[JsonValue],
     return tp.cast(list[JsonValue], raw_args), tp.cast(dict[str, JsonValue], raw_kwargs)
 
 
-def _workspace_helpers():
+def _workspace_mod() -> tp.Any:
     if __package__:
-        from eyvan._internal.workspace import discover_workspace_python_paths, extract_workspace, prepend_pythonpath
+        from eyvan._internal import workspace as mod
     else:  # staged OCI layout: siblings on sys.path, no package
-        from workspace import (  # type: ignore[import-not-found,no-redef]
-            discover_workspace_python_paths,
-            extract_workspace,
-            prepend_pythonpath,
-        )
-    return extract_workspace, discover_workspace_python_paths, prepend_pythonpath
+        import workspace as mod  # type: ignore[import-not-found,no-redef]
+    return mod
 
 
-def _workspace_extractor():
-    return _workspace_helpers()[0]
+def _workspace_extractor() -> tp.Any:
+    return _workspace_mod().extract_workspace
 
 
 def _materialize_workspace(
@@ -342,14 +333,14 @@ def _materialize_workspace(
         base = _WORKSPACE_BASE_ANCHOR
     _ensure_private_dir(base)
     destination = Path(tempfile.mkdtemp(dir=base, prefix=f"{sha256[:12]}-"))
-    _, discover_workspace_python_paths, prepend_pythonpath = _workspace_helpers()
+    ws = _workspace_mod()
     try:
         _workspace_extractor()(payload, destination)
         (destination / ".eyvan-extraction-complete").write_text(sha256, encoding="utf-8")
     except BaseException:
         shutil.rmtree(destination, ignore_errors=True)
         raise
-    python_paths = discover_workspace_python_paths(destination)
+    python_paths = ws.discover_workspace_python_paths(destination)
     ws_entries = [str(p) for p in python_paths]
     os.chdir(destination)
     stale = set(_ACTIVE_WORKSPACE_PYTHON_PATHS)
@@ -358,7 +349,7 @@ def _materialize_workspace(
     if existing_pp and stale:
         cleaned = [e for e in existing_pp.split(os.pathsep) if e and e not in stale]
         existing_pp = os.pathsep.join(cleaned) if cleaned else None
-    os.environ["PYTHONPATH"] = prepend_pythonpath(python_paths, existing_pp)
+    os.environ["PYTHONPATH"] = ws.prepend_pythonpath(python_paths, existing_pp)
     _ACTIVE_WORKSPACE_PYTHON_PATHS = tuple(ws_entries)
     return destination
 
@@ -445,33 +436,36 @@ def execute_callable(
         g = parser.add_mutually_exclusive_group(required=req)
         for flag in flags:
             g.add_argument(flag)
-    for flag, kw in (
-        ("--uri-token-env", {}),
-        ("--sha256", {"required": True}),
-        ("--python", {"required": True}),
-        ("--format-version", {"type": int, "default": FORMAT_VERSION}),
-        ("--signature", {}),
-        ("--result-token-env", {}),
-        ("--workspace-token-env", {}),
-        ("--workspace-sha256", {}),
-        ("--workspace-signature", {}),
+    for flag in (
+        "--uri-token-env",
+        "--signature",
+        "--result-token-env",
+        "--workspace-token-env",
+        "--workspace-sha256",
+        "--workspace-signature",
     ):
-        parser.add_argument(flag, **kw)
+        parser.add_argument(flag)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--python", required=True)
+    parser.add_argument("--format-version", type=int, default=FORMAT_VERSION)
     args = parser.parse_args(None if argv is None else list(argv))
 
     _arm_cross_region_guard_if_configured(environment)
     signing_key = key.encode() if (key := environment.get("EYVAN_CALLABLE_SIGNING_KEY")) else None
-    artifact_uri = args.uri or environment.get(args.uri_env or "", "")
-    if not artifact_uri:
+
+    def tok(name: str | None) -> str | None:
+        return environment.get(name or "") or None
+
+    if not (artifact_uri := args.uri or environment.get(args.uri_env or "", "")):
         raise ValueError("callable artifact URI environment variable is empty")
     cache_root = _cache_root(environment)
-    if workspace_uri := (args.workspace_uri or environment.get(args.workspace_uri_env or "") or None):
+    if workspace_uri := (args.workspace_uri or tok(args.workspace_uri_env)):
         if not args.workspace_sha256:
             raise ValueError("--workspace-sha256 is required when a workspace bundle is attached")
         ws_bytes = _read_cached(
             transfer,
             uri=workspace_uri,
-            token=environment.get(args.workspace_token_env or "") or None,
+            token=tok(args.workspace_token_env),
             expected_sha256=args.workspace_sha256,
             cache_root=cache_root,
         )
@@ -483,11 +477,7 @@ def execute_callable(
             environment=environment,
         )
     art_bytes = _read_cached(
-        transfer,
-        uri=artifact_uri,
-        token=environment.get(args.uri_token_env or "") or None,
-        expected_sha256=args.sha256,
-        cache_root=cache_root,
+        transfer, uri=artifact_uri, token=tok(args.uri_token_env), expected_sha256=args.sha256, cache_root=cache_root
     )
     fn = load_callable(
         CallableArtifact(art_bytes, args.sha256, args.python, args.format_version, args.signature),
@@ -496,15 +486,15 @@ def execute_callable(
     call_args, call_kwargs = _call_arguments(environment)
     result = fn(*call_args, **call_kwargs)
     if inspect.isawaitable(result):
-        result = asyncio.run(_resolve_awaitable(tp.cast(tp.Awaitable[object], result)))
-    if (result_uri := args.result_uri or environment.get(args.result_uri_env or "") or None) and (
-        ReplicaContext.from_environment(environment).owns_result
-    ):
-        transfer.write(
-            result_uri,
-            dump_result(result, signing_key=signing_key),
-            token=environment.get(args.result_token_env or "") or None,
-        )
+
+        async def _aw() -> object:
+            return await tp.cast(tp.Awaitable[object], result)
+
+        result = asyncio.run(_aw())
+    if (result_uri := args.result_uri or tok(args.result_uri_env)) and ReplicaContext.from_environment(
+        environment
+    ).owns_result:
+        transfer.write(result_uri, dump_result(result, signing_key=signing_key), token=tok(args.result_token_env))
     elif result is not None:
         print(json.dumps(result, default=repr))
     return 0

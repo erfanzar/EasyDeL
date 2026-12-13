@@ -76,7 +76,8 @@ def render_native_runtime_setup(runtime: NativeRuntimeConfig) -> str | None:
         *(f"export {k}={shlex.quote(v)}" for k, v in sorted(runtime.env.items())),
     ]
     for a in runtime.artifacts:
-        src, dst = shlex.quote(a.source), shlex.quote(a.destination)
+        src = shlex.quote(a.source)
+        dst = shlex.quote(a.destination)
         parent = dst if a.recursive else shlex.quote(str(PurePosixPath(a.destination).parent))
         flag = "--recursive " if a.recursive else ""
         lines.extend((f"install -d -m 0755 {parent}", f"gcloud storage cp {flag}{src} {dst}"))
@@ -126,22 +127,8 @@ def _install_command(
     wheelhouse_sha256: str | None = None,
     wheelhouse_generation: str | None = None,
 ) -> str:
-    wh_lines: tuple[str, ...] = ()
+    lines: list[str] = []
     pip_flags = "--no-cache-dir --upgrade"
-    if wheelhouse is not None:
-        expected_wh = _sha256(wheelhouse_sha256, "wheelhouse", required=True)
-        assert expected_wh is not None
-        wh_path = "/var/lib/eyvan/bootstrap/wheelhouse.zip"
-        wh_lines = (
-            f"gcloud storage cp {shlex.quote(_gcs_source(wheelhouse, wheelhouse_generation, 'wheelhouse'))} {wh_path}",
-            *_verify_sha256(wh_path, expected_wh, "wheelhouse"),
-            "rm -rf /var/lib/eyvan/bootstrap/wheels",
-            "mkdir -p /var/lib/eyvan/bootstrap/wheels",
-            f"{python} -m zipfile -e {wh_path} /var/lib/eyvan/bootstrap/wheels",
-        )
-        pip_flags = "--no-cache-dir --no-index --find-links /var/lib/eyvan/bootstrap/wheels --upgrade"
-    elif wheelhouse_sha256 is not None or wheelhouse_generation is not None:
-        raise ValueError("native worker wheelhouse digest/generation requires a wheelhouse URI")
     if package.startswith("gs://"):
         segments = package.split("#", 1)[0].rstrip("/").split("/")
         wheel_name = segments[-1]
@@ -151,29 +138,40 @@ def _install_command(
         expected_pkg = _sha256(package_sha256 or inferred, "package", required=True)
         assert expected_pkg is not None
         wheel_path = f"/var/lib/eyvan/bootstrap/{wheel_name}"
-        q_wheel = shlex.quote(wheel_path)
-        return "\n".join(
+        target = shlex.quote(wheel_path)
+        lines.extend(
             (
                 "mkdir -p /var/lib/eyvan/bootstrap",
-                f"gcloud storage cp {shlex.quote(_gcs_source(package, package_generation, 'package'))} {q_wheel}",
+                f"gcloud storage cp {shlex.quote(_gcs_source(package, package_generation, 'package'))} {target}",
                 *_verify_sha256(wheel_path, expected_pkg, "package"),
-                *wh_lines,
-                f"{python} -m pip install {pip_flags} --force-reinstall --no-deps {q_wheel}",
-                f"{python} -m pip install {pip_flags} {q_wheel}",
             )
         )
-    if package_sha256 is not None or package_generation is not None:
-        raise ValueError("native worker package digest/generation requires a gs:// wheel URI")
-    q = shlex.quote(package)
-    if package.endswith(".whl"):
-        return "\n".join(
+        is_wheel = True
+    else:
+        if package_sha256 is not None or package_generation is not None:
+            raise ValueError("native worker package digest/generation requires a gs:// wheel URI")
+        target = shlex.quote(package)
+        is_wheel = package.endswith(".whl")
+    if wheelhouse is not None:
+        expected_wh = _sha256(wheelhouse_sha256, "wheelhouse", required=True)
+        assert expected_wh is not None
+        wh_path = "/var/lib/eyvan/bootstrap/wheelhouse.zip"
+        wh_src = shlex.quote(_gcs_source(wheelhouse, wheelhouse_generation, "wheelhouse"))
+        lines.extend(
             (
-                *wh_lines,
-                f"{python} -m pip install {pip_flags} --force-reinstall --no-deps {q}",
-                f"{python} -m pip install {pip_flags} {q}",
+                f"gcloud storage cp {wh_src} {wh_path}",
+                *_verify_sha256(wh_path, expected_wh, "wheelhouse"),
+                "rm -rf /var/lib/eyvan/bootstrap/wheels && mkdir -p /var/lib/eyvan/bootstrap/wheels",
+                f"{python} -m zipfile -e {wh_path} /var/lib/eyvan/bootstrap/wheels",
             )
         )
-    return "\n".join((*wh_lines, f"{python} -m pip install {pip_flags} {q}"))
+        pip_flags = "--no-cache-dir --no-index --find-links /var/lib/eyvan/bootstrap/wheels --upgrade"
+    elif wheelhouse_sha256 is not None or wheelhouse_generation is not None:
+        raise ValueError("native worker wheelhouse digest/generation requires a wheelhouse URI")
+    if is_wheel:
+        lines.append(f"{python} -m pip install {pip_flags} --force-reinstall --no-deps {target}")
+    lines.append(f"{python} -m pip install {pip_flags} {target}")
+    return "\n".join(lines)
 
 
 def derive_native_worker_token(
@@ -182,10 +180,8 @@ def derive_native_worker_token(
     """Derive a VM-scoped worker credential without exposing the agent secret."""
     if shared_secret is None:
         return None
-    shared_secret, management_uid = (
-        _required(shared_secret, "shared secret"),
-        _required(management_uid, "management UID"),
-    )
+    shared_secret = _required(shared_secret, "shared secret")
+    management_uid = _required(management_uid, "management UID")
     if isinstance(provider_generation, bool) or not isinstance(provider_generation, int) or provider_generation < 1:
         raise ValueError("native worker provider generation must be a positive integer")
     return hmac.new(
@@ -214,7 +210,8 @@ def build_native_worker_startup_script(
     runtime_python: str | None = None,
 ) -> str:
     """Render an idempotent systemd bootstrap script for one native worker."""
-    package, state_dir = _required(package, "package"), _required(state_dir, "state directory")
+    package = _required(package, "package")
+    state_dir = _required(state_dir, "state directory")
     if (worker_secret_resource is None) == (worker_secret_file is None):
         raise ValueError("native worker requires exactly one secret resource or secret file")
     if worker_secret_resource is not None:
@@ -241,13 +238,14 @@ def build_native_worker_startup_script(
     runtime_env_map = _runtime_environment(runtime_env)
     container_payload = _container_runtime_payload(runtime_container, container_artifact_mounts)
     supported_python = shlex.quote("import sys; raise SystemExit(not ((3, 11) <= sys.version_info[:2] < (3, 14)))")
-    venv_dir, python_home, runtime_dir = "/opt/eyvan-native/venv", "/opt/eyvan-native/python", "/run/eyvan-native"
-    venv_python, secret_path = f"{venv_dir}/bin/python", f"{runtime_dir}/worker-secret"
-    workload_user, workload_dir, multihost_dir = (
-        "eyvan-workload",
-        "/var/lib/eyvan/workload",
-        "/opt/eyvan-native/multihost",
-    )
+    venv_dir = "/opt/eyvan-native/venv"
+    python_home = "/opt/eyvan-native/python"
+    runtime_dir = "/run/eyvan-native"
+    venv_python = f"{venv_dir}/bin/python"
+    secret_path = f"{runtime_dir}/worker-secret"
+    workload_user = "eyvan-workload"
+    workload_dir = "/var/lib/eyvan/workload"
+    multihost_dir = "/opt/eyvan-native/multihost"
     systemd_runtime_env = "/etc/eyvan-native/systemd-runtime.env"
 
     command_parts = [
@@ -318,11 +316,9 @@ WantedBy=multi-user.target"""
     blocks: list[str] = [
         """#!/bin/bash
 set -euo pipefail
+eyvan_die() { echo "$1" >&2; exit 1; }
 eyvan_apt_get() {
-  if ! command -v apt-get >/dev/null 2>&1; then
-    echo 'Eyvan bootstrap requires apt-get for this operation' >&2
-    return 127
-  fi
+  command -v apt-get >/dev/null 2>&1 || { echo 'Eyvan bootstrap requires apt-get for this operation' >&2; return 127; }
   command apt-get -o DPkg::Lock::Timeout=300 "$@"
 }"""
     ]
@@ -335,29 +331,18 @@ eyvan_apt_get() {
         or worker_tls_secret_resource is not None
     )
     gcloud_check = (
-        "if ! command -v gcloud >/dev/null 2>&1; then\n"
-        "  echo 'Eyvan native worker requires gcloud in the VM image' >&2\n"
-        "  exit 1\n"
-        "fi\n"
+        "command -v gcloud >/dev/null 2>&1 || eyvan_die 'Eyvan native worker requires gcloud in the VM image'\n"
         if needs_gcloud
         else ""
     )
     blocks.append(f"""
 export DEBIAN_FRONTEND=noninteractive
 mkdir -p /var/lib/eyvan/bootstrap
-{gcloud_check}if ! command -v systemd-run >/dev/null 2>&1 || ! command -v systemctl >/dev/null 2>&1; then
-  echo 'Eyvan native worker requires systemd-run and systemctl in the VM image' >&2
-  exit 1
-fi
-if ! command -v runuser >/dev/null 2>&1; then
-  echo 'Eyvan native worker requires runuser in the VM image' >&2
-  exit 1
-fi
+{gcloud_check}command -v systemd-run >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 \\
+  || eyvan_die 'Eyvan native worker requires systemd-run and systemctl in the VM image'
+command -v runuser >/dev/null 2>&1 || eyvan_die 'Eyvan native worker requires runuser in the VM image'
 systemd_version=$(systemctl --version | awk 'NR == 1 {{ print $2 }}')
-systemd_exit_type_cgroup=0
-if [ "${{systemd_version}}" -ge 250 ] 2>/dev/null; then
-  systemd_exit_type_cgroup=1
-fi
+systemd_exit_type_cgroup=0; [ "${{systemd_version}}" -ge 250 ] 2>/dev/null && systemd_exit_type_cgroup=1
 install -d -m 0755 /etc/eyvan-native
 printf 'EYVAN_SYSTEMD_EXIT_TYPE_CGROUP=%s\\n' "${{systemd_exit_type_cgroup}}" > {systemd_runtime_env}
 chmod 0644 {systemd_runtime_env}""")
@@ -370,15 +355,9 @@ chmod 0644 {systemd_runtime_env}""")
         ver = pinned.group(0) if pinned else runtime_python
         ver_check = f"import sys; raise SystemExit(0 if '.'.join(map(str, sys.version_info[:2])) == '{ver}' else 1)"
         blocks.append(f"""# Eyvan fleet declares Python {runtime_python} for its workers.
-if ! {venv_python} -c "{ver_check}" >/dev/null 2>&1 \\
-   || readlink -f {venv_python} | grep -qE "^/(root|home)/"; then
-  if ! command -v uv >/dev/null 2>&1; then
-    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
-  fi
-  if ! command -v uv >/dev/null 2>&1; then
-    echo 'Eyvan needs uv to build a Python {runtime_python} worker environment' >&2
-    exit 1
-  fi
+if ! {venv_python} -c "{ver_check}" >/dev/null 2>&1 || readlink -f {venv_python} | grep -qE "^/(root|home)/"; then
+  command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+  command -v uv >/dev/null 2>&1 || eyvan_die 'Eyvan needs uv to build a Python {runtime_python} worker environment'
   install -d -m 0755 {python_home}
   rm -rf {venv_dir}
   env UV_PYTHON_INSTALL_DIR={python_home} uv venv --seed --python {shlex.quote(runtime_python)} {venv_dir}
@@ -392,9 +371,7 @@ fi""")
         wheelhouse_sha256=wheelhouse_sha256,
         wheelhouse_generation=wheelhouse_generation,
     )
-    blocks.append(f"""if ! {venv_python} -c {supported_python} >/dev/null 2>&1; then
-  rm -rf {venv_dir}
-fi
+    blocks.append(f"""{venv_python} -c {supported_python} >/dev/null 2>&1 || rm -rf {venv_dir}
 if ! {venv_python} -m pip --version >/dev/null 2>&1; then
   rm -rf {venv_dir}
   eyvan_python=python3
@@ -410,26 +387,20 @@ if ! {venv_python} -m pip --version >/dev/null 2>&1; then
         break
       fi
      done
-     if [ "${{eyvan_python}}" != python3 ]; then break; fi
+     [ "${{eyvan_python}}" != python3 ] && break
     done
   fi
-  if ! "${{eyvan_python}}" -c {supported_python} >/dev/null 2>&1; then
-    echo 'Eyvan requires Python 3.11 through 3.13; set runtime.python to a supported version' >&2
-    exit 1
-  fi
+  "${{eyvan_python}}" -c {supported_python} >/dev/null 2>&1 \\
+    || eyvan_die 'Eyvan requires Python 3.11 through 3.13; set runtime.python to a supported version'
   if ! "${{eyvan_python}}" -m ensurepip --version >/dev/null 2>&1; then
-    if ! command -v apt-get >/dev/null 2>&1; then
-      echo 'Eyvan native worker requires Python venv support and apt-get is unavailable' >&2
-      exit 1
-    fi
+    command -v apt-get >/dev/null 2>&1 \\
+      || eyvan_die 'Eyvan native worker requires Python venv support and apt-get is unavailable'
     if ! eyvan_apt_get update || ! eyvan_apt_get install -y --no-install-recommends python3-venv; then
       echo 'Eyvan native worker could not install python3-venv from apt' >&2
     fi
   fi
-  if ! "${{eyvan_python}}" -m ensurepip --version >/dev/null 2>&1; then
-    echo 'Eyvan native worker could not install Python venv support' >&2
-    exit 1
-  fi
+  "${{eyvan_python}}" -m ensurepip --version >/dev/null 2>&1 \\
+    || eyvan_die 'Eyvan native worker could not install Python venv support'
   "${{eyvan_python}}" -m venv --system-site-packages {venv_dir}
 fi
 {install_cmd}
@@ -447,53 +418,28 @@ from eyvan_multihost import initialize_worker_runtime
 initialize_worker_runtime()
 EYVAN_MULTIHOST_SITECUSTOMIZE
 chmod 0644 {multihost_dir}/sitecustomize.py
-if ! getent group {workload_user} >/dev/null 2>&1; then
-  groupadd --system {workload_user}
-fi
-if ! id -u {workload_user} >/dev/null 2>&1; then
-  useradd --system --gid {workload_user} --home-dir {workload_dir} \\
-    --create-home --shell /usr/sbin/nologin {workload_user}
-fi
-if ! runuser -u {workload_user} -- {venv_python} -c 'import sys' >/dev/null 2>&1; then
-  echo 'Eyvan native worker virtual environment is not executable by the workload user; ' \\
-       'install its interpreter under a shared path such as /opt/eyvan-native/python' >&2
-  exit 1
-fi
-install -d -o {workload_user} -g {workload_user} -m 0750 {workload_dir} {workload_dir}/.cache {DEPENDENCY_CACHE_ROOT}
-for device in {_ACCELERATOR_DEVICE_GLOB}; do
+getent group {workload_user} >/dev/null 2>&1 || groupadd --system {workload_user}
+id -u {workload_user} >/dev/null 2>&1 || useradd --system --gid {workload_user} \\
+  --home-dir {workload_dir} --create-home --shell /usr/sbin/nologin {workload_user}
+runuser -u {workload_user} -- {venv_python} -c 'import sys' >/dev/null 2>&1 || eyvan_die \\
+  'Eyvan native worker virtual environment is not executable by the workload user; ' \\
+  'install its interpreter under a shared path such as /opt/eyvan-native/python'
+install -d -o {workload_user} -g {workload_user} -m 0750 {workload_dir} {workload_dir}/.cache {DEPENDENCY_CACHE_ROOT}""")
+    blocks.append(f"""for device in {_ACCELERATOR_DEVICE_GLOB}; do
   [ -c "${{device}}" ] || continue
   device_group=$(stat -c '%G' "${{device}}")
   if [ "${{device_group}}" != root ] && getent group "${{device_group}}" >/dev/null 2>&1; then
     usermod -a -G "${{device_group}}" {workload_user}
   fi
-done
-needs_device_acl=0
-for device in {_ACCELERATOR_DEVICE_GLOB}; do
-  [ -c "${{device}}" ] || continue
   if ! runuser -u {workload_user} -- test -r "${{device}}" -a -w "${{device}}"; then
-    needs_device_acl=1
-    break
-  fi
-done
-if [ "${{needs_device_acl}}" -eq 1 ]; then
-  if ! command -v setfacl >/dev/null 2>&1; then
-    if ! command -v apt-get >/dev/null 2>&1; then
-      echo 'Eyvan native worker requires setfacl to grant workload access to accelerator devices' >&2
-      exit 1
+    if ! command -v setfacl >/dev/null 2>&1; then
+      command -v apt-get >/dev/null 2>&1 \\
+        || eyvan_die 'Eyvan native worker requires setfacl to grant workload access to accelerator devices'
+      eyvan_apt_get update && eyvan_apt_get install -y --no-install-recommends acl
     fi
-    eyvan_apt_get update
-    eyvan_apt_get install -y --no-install-recommends acl
-  fi
-  for device in {_ACCELERATOR_DEVICE_GLOB}; do
-    [ -c "${{device}}" ] || continue
     setfacl -m u:{workload_user}:rw "${{device}}"
-  done
-fi
-for device in {_ACCELERATOR_DEVICE_GLOB}; do
-  [ -c "${{device}}" ] || continue
-  if ! runuser -u {workload_user} -- test -r "${{device}}" -a -w "${{device}}"; then
-    echo "Eyvan workload user cannot access accelerator device ${{device}}" >&2
-    exit 1
+    runuser -u {workload_user} -- test -r "${{device}}" -a -w "${{device}}" \\
+      || eyvan_die "Eyvan workload user cannot access accelerator device ${{device}}"
   fi
 done
 install -d -m 0700 {shlex.quote(state_dir)}""")

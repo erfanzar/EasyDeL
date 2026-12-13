@@ -17,45 +17,41 @@ from eyvan._internal.trace_context import outgoing_trace_headers
 from eyvan.capacity.drivers.base import CapacityProviderFailureCode
 from eyvan.identity.mtls import MutualTlsFiles
 from eyvan.worker.agent import models as _m
+from eyvan.worker.agent.models import AgentBuild as AgentBuild
 from eyvan.worker.runtime._runtime_common import HTTP_STATUS_ERRORS, HTTP_TRANSPORT_ERRORS, build_mtls_httpx_client
 
 _M = tp.TypeVar("_M", bound=BaseModel)
 _STAGE_TIMEOUTS = {_m.CellStageAction.MEASURE: 60.0, _m.CellStageAction.STAGE: 1800.0, _m.CellStageAction.EVICT: 300.0}
-_EXEC_HTTP_TIMEOUT_MARGIN_S, _EXEC_HTTP_TIMEOUT_MAX_S = 30.0, 660.0
+_EXEC_HTTP_TIMEOUT_MARGIN_S = 30.0
+_EXEC_HTTP_TIMEOUT_MAX_S = 660.0
 
 
 def _wire(request: tp.Any) -> JsonObject:
     return request.model_dump(mode="json", exclude_none=True)
 
 
-class CellAgentBusyError(RuntimeError):
-    pass
+class CellAgentBusyError(RuntimeError): ...
 
 
-class CellAgentStaleMutationError(RuntimeError):
-    pass
+class CellAgentStaleMutationError(RuntimeError): ...
 
 
-class CellAgentUnsupportedCapabilityError(RuntimeError):
-    pass
+class CellAgentUnsupportedCapabilityError(RuntimeError): ...
+
+
+class CellAgentInvalidConfigurationError(RuntimeError): ...
+
+
+class CellAgentStagingUnsupportedError(RuntimeError): ...
+
+
+class CellAgentUnavailableError(RuntimeError): ...
 
 
 class CellAgentCapacityProviderError(RuntimeError):
     def __init__(self, detail: str, *, code: CapacityProviderFailureCode) -> None:
         self.code = code
         super().__init__(detail)
-
-
-class CellAgentInvalidConfigurationError(RuntimeError):
-    pass
-
-
-class CellAgentStagingUnsupportedError(RuntimeError):
-    pass
-
-
-class CellAgentUnavailableError(RuntimeError):
-    pass
 
 
 def _json_or_empty(response: httpx.Response) -> dict[str, tp.Any]:
@@ -174,8 +170,7 @@ class CellAgentClient:
         return None if r is None else model.model_validate(r.json())
 
     def _json_object(self, method: str, url: str, *, label: str, **kw: tp.Any) -> JsonObject:
-        payload = self._send(method, url, **kw).json()
-        if not is_json_object(payload):
+        if not is_json_object(payload := self._send(method, url, **kw).json()):
             raise ValueError(f"cell agent {label} must be a JSON object")
         return payload
 
@@ -195,8 +190,7 @@ class CellAgentClient:
         return payload
 
     def inventory(self) -> list[dict[str, object]]:
-        payload = self._send("GET", "/api/v1/cells").json()
-        if not isinstance(payload, list):
+        if not isinstance(payload := self._send("GET", "/api/v1/cells").json(), list):
             raise ValueError("cell agent inventory must be a JSON array")
         return payload
 
@@ -209,12 +203,11 @@ class CellAgentClient:
     def ensure_cell_ingress_ports(self, cell_id: str, ports: tp.Sequence[int]) -> _m.CellIngressPortsResponse | None:
         if not (unique := tuple(sorted({int(p) for p in ports}))):
             return None
-        body = _m.CellIngressPortsRequest(ports=unique)
         return self._opt_model(
             "POST",
             self._cell(cell_id, "/ingress-ports"),
             _m.CellIngressPortsResponse,
-            body,
+            _m.CellIngressPortsRequest(ports=unique),
             allow_unsupported=True,
             timeout=60.0,
         )
@@ -226,8 +219,9 @@ class CellAgentClient:
         return self._model("POST", self._cell(cell_id, "/workloads"), _m.WorkloadObservation, request, timeout=1800)
 
     def submit_gang(self, coordinator_cell_id: str, request: _m.GangWorkloadRequest) -> _m.WorkloadObservation:
-        url = self._cell(coordinator_cell_id, "/workload-gangs")
-        return self._model("POST", url, _m.WorkloadObservation, request, timeout=1800)
+        return self._model(
+            "POST", self._cell(coordinator_cell_id, "/workload-gangs"), _m.WorkloadObservation, request, timeout=1800
+        )
 
     def workload(self, cell_id: str, remote_id: str) -> _m.WorkloadObservation:
         return self._model("GET", self._wl(cell_id, remote_id), _m.WorkloadObservation)
@@ -241,8 +235,9 @@ class CellAgentClient:
     def stop_gang(
         self, coordinator_cell_id: str, workload_id: str, remote_id: str, request: _m.GangWorkloadMutationRequest
     ) -> _m.WorkloadObservation:
-        url = self._gang(coordinator_cell_id, workload_id, remote_id, "/stop")
-        return self._model("POST", url, _m.WorkloadObservation, request)
+        return self._model(
+            "POST", self._gang(coordinator_cell_id, workload_id, remote_id, "/stop"), _m.WorkloadObservation, request
+        )
 
     def retire(self, cell_id: str, remote_id: str, request: _m.WorkloadMutationRequest) -> _m.WorkloadObservation:
         return self._model("POST", self._wl(cell_id, remote_id, "/retire"), _m.WorkloadObservation, request, timeout=600)
@@ -250,8 +245,13 @@ class CellAgentClient:
     def retire_gang(
         self, coordinator_cell_id: str, workload_id: str, remote_id: str, request: _m.GangWorkloadMutationRequest
     ) -> _m.WorkloadObservation:
-        url = self._gang(coordinator_cell_id, workload_id, remote_id, "/retire")
-        return self._model("POST", url, _m.WorkloadObservation, request, timeout=600)
+        return self._model(
+            "POST",
+            self._gang(coordinator_cell_id, workload_id, remote_id, "/retire"),
+            _m.WorkloadObservation,
+            request,
+            timeout=600,
+        )
 
     def checkpoint(self, cell_id: str, remote_id: str, request: _m.CheckpointRequest) -> _m.WorkloadObservation:
         return self._model("POST", self._wl(cell_id, remote_id, "/checkpoint"), _m.WorkloadObservation, request)
@@ -259,14 +259,24 @@ class CellAgentClient:
     def reclaim_notice(
         self, cell_id: str, remote_id: str, request: _m.ReclaimNoticeRequest
     ) -> _m.WorkloadObservation | None:
-        url = self._wl(cell_id, remote_id, "/reclaim-notice")
-        return self._opt_model("POST", url, _m.WorkloadObservation, request, allow_unsupported=True)
+        return self._opt_model(
+            "POST",
+            self._wl(cell_id, remote_id, "/reclaim-notice"),
+            _m.WorkloadObservation,
+            request,
+            allow_unsupported=True,
+        )
 
     def reclaim_notice_gang(
         self, coordinator_cell_id: str, workload_id: str, remote_id: str, request: _m.GangReclaimNoticeRequest
     ) -> _m.WorkloadObservation | None:
-        url = self._gang(coordinator_cell_id, workload_id, remote_id, "/reclaim-notice")
-        return self._opt_model("POST", url, _m.WorkloadObservation, request, allow_unsupported=True)
+        return self._opt_model(
+            "POST",
+            self._gang(coordinator_cell_id, workload_id, remote_id, "/reclaim-notice"),
+            _m.WorkloadObservation,
+            request,
+            allow_unsupported=True,
+        )
 
     def logs(self, cell_id: str, remote_id: str) -> str:
         return self._send("GET", self._wl(cell_id, remote_id, "/logs")).text

@@ -19,9 +19,16 @@ from pathlib import Path
 from eyvan.track import _format as fmt
 from eyvan.track._format import ensure
 
-MAX_ROLLOUT_STEPS, MAX_TRACKS, MAX_ACTION_NAMES = 10_000, 32, 256
-MAX_TEXT, MAX_CELL_TEXT, MAX_COLUMNS, MAX_ROWS = 32_768, 4096, 64, 1000
-MAX_GROUP_SIZE, MAX_CAPTION, MAX_LABEL = 64, 1024, 128
+MAX_ROLLOUT_STEPS = 10_000
+MAX_TRACKS = 32
+MAX_ACTION_NAMES = 256
+MAX_TEXT = 32_768
+MAX_CELL_TEXT = 4096
+MAX_COLUMNS = 64
+MAX_ROWS = 1000
+MAX_GROUP_SIZE = 64
+MAX_CAPTION = 1024
+MAX_LABEL = 128
 MAX_BLOB_BYTES = 64 * 1024 * 1024
 _ZERO_STD = 1e-8
 _KEY = re.compile(r"[A-Za-z0-9_./-]{1,128}")
@@ -101,7 +108,8 @@ def _flatten_floats(values: object) -> list[float]:
         values = tolist()
     if isinstance(values, int | float) and not isinstance(values, bool):
         return [float(values)]
-    out, stack = [], [values]
+    out = []
+    stack = [values]
     while stack:
         item = stack.pop()
         if isinstance(item, list | tuple):
@@ -126,10 +134,8 @@ def histogram_body(
     ensure((values is None) != (counts is None), "pass either values or counts (with edges), not both")
     if counts is not None:
         ensure(edges is not None, "counts require edges")
-        el, cl = (
-            [number("edges", e) for e in tp.cast(tp.Sequence[object], edges)],
-            [optional_int(c, "counts", minimum=0) for c in counts],
-        )
+        el = [number("edges", e) for e in tp.cast(tp.Sequence[object], edges)]
+        cl = [optional_int(c, "counts", minimum=0) for c in counts]
         ensure(
             1 <= len(cl) <= fmt.MAX_HIST_BINS and len(el) == len(cl) + 1,
             f"need 1-{fmt.MAX_HIST_BINS} counts and len+1 edges",
@@ -148,17 +154,23 @@ def histogram_body(
         lo, hi = (number("range", b) for b in vrange)
         ensure(math.isfinite(lo) and math.isfinite(hi) and lo < hi, "range must be two finite numbers with low < high")
     elif not fin:
-        lo, hi = 0.0, 1.0
+        lo = 0.0
+        hi = 1.0
     else:
-        lo, hi = min(fin), max(fin)
+        lo = min(fin)
+        hi = max(fin)
         if lo == hi:
             pad = max(0.5, math.ulp(lo) * bins)
-            lo, hi = (lo - pad if math.isfinite(lo - pad) else lo), (hi + pad if math.isfinite(hi + pad) else hi)
+            lo = lo - pad if math.isfinite(lo - pad) else lo
+            hi = hi + pad if math.isfinite(hi + pad) else hi
     w = hi - lo
     raw = [lo + w * (i / bins) if math.isfinite(w) else lo * (1 - i / bins) + hi * (i / bins) for i in range(bins + 1)]
-    raw[0], raw[-1] = lo, hi
+    raw[0] = lo
+    raw[-1] = hi
     el = list(dict.fromkeys(raw))
-    cnt, under, over = [0] * (len(el) - 1), 0, 0
+    cnt = [0] * (len(el) - 1)
+    under = 0
+    over = 0
     for v in fin:
         if v < lo:
             under += 1
@@ -167,7 +179,8 @@ def histogram_body(
         else:
             cnt[min(len(cnt) - 1, bisect.bisect_right(el, v) - 1)] += 1
     if fin:
-        f_lo, f_hi = min(fin), max(fin)
+        f_lo = min(fin)
+        f_hi = max(fin)
         sc, m, s = scaled_mean_std(fin)
         st = (f_lo, f_hi, max(-1.0, min(1.0, m)) * sc, min(1.0, s) * sc) if sc else (f_lo, f_hi, 0.0, 0.0)
     else:
@@ -226,10 +239,15 @@ def group_advantages(totals: list[float]) -> list[float]:
 
 def completions_body(prompt: object, responses: object, **kw: object) -> tuple[dict[str, object], int]:
     """Return the completion-group fields and how many texts had to be clipped."""
-    rewards, advantages, answer = kw.get("rewards"), kw.get("advantages"), kw.get("answer")
-    tokens, kl, truncated = kw.get("tokens"), kw.get("kl"), kw.get("truncated")
+    rewards = kw.get("rewards")
+    advantages = kw.get("advantages")
+    answer = kw.get("answer")
+    tokens = kw.get("tokens")
+    kl = kw.get("kl")
+    truncated = kw.get("truncated")
     prompt_text, cut = clip_text(prompt, "prompt", MAX_TEXT)
-    clipped, texts = int(cut), []
+    clipped = int(cut)
+    texts = []
     for i, resp in enumerate(sequence(responses, "responses")):
         t, cut = clip_text(resp, f"responses[{i}]", MAX_TEXT)
         texts.append(t)
@@ -264,7 +282,8 @@ def completions_body(prompt: object, responses: object, **kw: object) -> tuple[d
     if answer is not None:
         ans, cut = clip_text(answer, "answer", MAX_TEXT)
         clipped += cut
-    ev, resps = fmt.encode_value, []
+    ev = fmt.encode_value
+    resps = []
     for i in range(size):
         rmap = {n: ev(col[i]) for n, col in comps.items()}
         r: dict[str, object] = {"text": texts[i], "rewards": rmap, "reward": ev(totals[i]), "advantage": ev(adv[i])}
@@ -313,7 +332,9 @@ def table_body(rows: object, columns: object) -> tuple[list[str], list[list[obje
     )
     ok_c = 1 <= len(names) <= MAX_COLUMNS and len(set(names)) == len(names)
     ensure(ok_c, f"a table needs 1-{MAX_COLUMNS} unique columns")
-    cols, clipped, out = tp.cast(list[str], names), 0, []
+    cols = tp.cast(list[str], names)
+    clipped = 0
+    out = []
     for row in rlist:
         raw = [row.get(n) for n in cols] if isinstance(row, tp.Mapping) else sequence(row, "table row")
         ensure(len(raw) == len(cols), "every table row must have one value per column")

@@ -55,12 +55,7 @@ def _detect_advertise_host(environ: tp.Mapping[str, str]) -> str:
 
 
 def _cp_request(
-    url: str,
-    *,
-    method: str,
-    workload_token: str,
-    timeout_s: float,
-    payload: bytes | None = None,
+    url: str, *, method: str, workload_token: str, timeout_s: float, payload: bytes | None = None
 ) -> tuple[int, bytes]:
     headers = {
         "X-Eyvan-Workload-Token": workload_token,
@@ -126,23 +121,19 @@ def _probe_local_health(port: int, health_path: str, api_key: str | None) -> boo
 
 
 def _wait_and_register_endpoint(
-    *,
     stop_event: threading.Event,
-    control_plane_url: str,
-    workload_id: str,
-    workload_token: str,
-    advertise_host: str,
+    cp_url: str,
+    wid: str,
+    token: str,
+    host: str,
     port: int,
     health_path: str,
     api_key: str | None,
 ) -> None:
-    endpoint_url = f"http://{advertise_host}:{port}"
+    endpoint_url = f"http://{host}:{port}"
     while not stop_event.is_set():
         if _probe_local_health(port, health_path, api_key) and register_replica_endpoint(
-            control_plane_url=control_plane_url,
-            workload_id=workload_id,
-            workload_token=workload_token,
-            endpoint_url=endpoint_url,
+            control_plane_url=cp_url, workload_id=wid, workload_token=token, endpoint_url=endpoint_url
         ):
             logger.info("registered inference replica endpoint %s", endpoint_url)
             return
@@ -176,8 +167,10 @@ def _materialize_private_files(files: tp.Mapping[str, tp.Any]) -> Path:
 def main(environ: tp.Mapping[str, str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     env = dict(os.environ if environ is None else environ)
-    workload_id, workload_token = env.get("EYVAN_WORKLOAD_ID", "").strip(), env.get("EYVAN_WORKLOAD_TOKEN", "").strip()
-    rank, inline_b64 = int(env.get("EYVAN_RANK", "0") or "0"), env.pop("EYVAN_INFERENCE_RUNTIME_CONFIG_B64", "").strip()
+    workload_id = env.get("EYVAN_WORKLOAD_ID", "").strip()
+    workload_token = env.get("EYVAN_WORKLOAD_TOKEN", "").strip()
+    rank = int(env.get("EYVAN_RANK", "0") or "0")
+    inline_b64 = env.pop("EYVAN_INFERENCE_RUNTIME_CONFIG_B64", "").strip()
     try:
         cp_url: str | None = _derive_control_plane_base_url(env)
     except RuntimeError:
@@ -206,7 +199,8 @@ def main(environ: tp.Mapping[str, str] | None = None) -> int:
         logger.error("runtime-config did not include a valid command argv list")
         return 2
 
-    port, health_path = int(runtime_cfg.get("port", 8000)), str(runtime_cfg.get("health_path", "/health"))
+    port = int(runtime_cfg.get("port", 8000))
+    health_path = str(runtime_cfg.get("health_path", "/health"))
     api_key = raw_key if isinstance(raw_key := runtime_cfg.get("api_key"), str) and raw_key else None
     raw_files = runtime_cfg.get("files")
     config_dir = _materialize_private_files(raw_files) if isinstance(raw_files, dict) and raw_files else None
@@ -246,15 +240,15 @@ def main(environ: tp.Mapping[str, str] | None = None) -> int:
         if rank == 0 and cp_url and workload_id and workload_token:
             reg_thread = threading.Thread(
                 target=_wait_and_register_endpoint,
-                kwargs=dict(
-                    stop_event=stop_event,
-                    control_plane_url=cp_url,
-                    workload_id=workload_id,
-                    workload_token=workload_token,
-                    advertise_host=_detect_advertise_host(child_env),
-                    port=port,
-                    health_path=health_path,
-                    api_key=api_key,
+                args=(
+                    stop_event,
+                    cp_url,
+                    workload_id,
+                    workload_token,
+                    _detect_advertise_host(child_env),
+                    port,
+                    health_path,
+                    api_key,
                 ),
                 daemon=True,
             )

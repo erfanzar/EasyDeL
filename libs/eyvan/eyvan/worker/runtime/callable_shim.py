@@ -48,12 +48,9 @@ _MAX_WORKSPACE_BYTES = 512 * 1024 * 1024
 
 
 def _ssl_context(env: tp.Mapping[str, str]) -> ssl.SSLContext | None:
-    cafile, raw_b64, cadata = (
-        env.get("EYVAN_CONTROL_PLANE_CA_FILE") or None,
-        env.get("EYVAN_CONTROL_PLANE_CA_B64") or "",
-        None,
-    )
-    if raw_b64:
+    cafile = env.get("EYVAN_CONTROL_PLANE_CA_FILE") or None
+    cadata = None
+    if raw_b64 := env.get("EYVAN_CONTROL_PLANE_CA_B64"):
         try:
             cadata = base64.b64decode(raw_b64, validate=True).decode("ascii")
         except (binascii.Error, UnicodeDecodeError, ValueError):
@@ -222,7 +219,9 @@ class _BoundedWorkspaceStream:
     """Cap gzip expansion before tarfile can allocate extension metadata."""
 
     def __init__(self, stream: gzip.GzipFile, limit: int) -> None:
-        self.stream, self.limit, self.consumed = stream, limit, 0
+        self.stream = stream
+        self.limit = limit
+        self.consumed = 0
 
     def read(self, size: int = -1) -> bytes:
         remaining = self.limit - self.consumed
@@ -253,7 +252,9 @@ def _extract_workspace(
     )
     if stream_limit < 0:
         raise ValueError("workspace decompressed stream limit must not be negative")
-    members, total, entries = 0, 0, set[Path]()
+    members = 0
+    total = 0
+    entries = set[Path]()
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     with gzip.GzipFile(fileobj=io.BytesIO(payload), mode="rb") as gz:
         bounded = _BoundedWorkspaceStream(gz, stream_limit)
@@ -276,7 +277,8 @@ def _extract_workspace(
                 target = (root / info.name).resolve()
                 if target != root and root not in target.parents:
                     raise ValueError(f"workspace archive member {info.name!r} escapes workspace")
-                missing, current = [], target
+                missing = []
+                current = target
                 while current != root:
                     if current not in entries:
                         missing.append(current)
@@ -309,12 +311,14 @@ def _extract_workspace(
 
 def _owns_result(env: tp.Mapping[str, str]) -> bool:
     def _pair(idx_key: str, cnt_key: str) -> tuple[int, int] | None:
-        ri, rc = env.get(idx_key), env.get(cnt_key)
+        ri = env.get(idx_key)
+        rc = env.get(cnt_key)
         if ri is None and rc is None:
             return None
         if ri is None or rc is None:
             raise RuntimeError(f"Eyvan callable requires both {idx_key} and {cnt_key}")
-        idx, cnt = int(ri), int(rc)
+        idx = int(ri)
+        cnt = int(rc)
         if cnt < 1 or idx < 0 or idx >= cnt:
             raise RuntimeError("Eyvan callable has invalid replica metadata")
         return idx, cnt
@@ -338,18 +342,18 @@ def run_callable_shim(argv: tp.Sequence[str] | None = None, *, environment: tp.M
         g = parser.add_mutually_exclusive_group(required=req)
         for flag in flags:
             g.add_argument(flag)
-    for flag, kw in (
-        ("--uri-token-env", {}),
-        ("--sha256", {"required": True}),
-        ("--python", {"required": True}),
-        ("--format-version", {"type": int, "default": FORMAT_VERSION}),
-        ("--signature", {}),
-        ("--result-token-env", {}),
-        ("--workspace-token-env", {}),
-        ("--workspace-sha256", {}),
-        ("--workspace-signature", {}),
+    for flag in (
+        "--uri-token-env",
+        "--signature",
+        "--result-token-env",
+        "--workspace-token-env",
+        "--workspace-sha256",
+        "--workspace-signature",
     ):
-        parser.add_argument(flag, **kw)
+        parser.add_argument(flag)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--python", required=True)
+    parser.add_argument("--format-version", type=int, default=FORMAT_VERSION)
     args = parser.parse_args(None if argv is None else list(argv))
 
     if args.format_version != FORMAT_VERSION:
@@ -359,14 +363,17 @@ def run_callable_shim(argv: tp.Sequence[str] | None = None, *, environment: tp.M
         raise ValueError(f"callable requires Python {args.python}; current runtime is {current_python}")
 
     signing_key = raw_key.encode("utf-8") if (raw_key := env.get("EYVAN_CALLABLE_SIGNING_KEY")) else None
-    artifact_uri = args.uri or env.get(args.uri_env or "", "")
-    if not artifact_uri:
+
+    def tok(name: str | None) -> str | None:
+        return env.get(name or "") or None
+
+    if not (artifact_uri := args.uri or env.get(args.uri_env or "", "")):
         raise ValueError("callable artifact URI is empty")
-    result_uri = args.result_uri or env.get(args.result_uri_env or "") or None
-    if workspace_uri := args.workspace_uri or env.get(args.workspace_uri_env or "") or None:
+    result_uri = args.result_uri or tok(args.result_uri_env)
+    if workspace_uri := args.workspace_uri or tok(args.workspace_uri_env):
         if not args.workspace_sha256:
             raise ValueError("--workspace-sha256 is required when a workspace bundle is attached")
-        ws_bytes = _read_uri(workspace_uri, env, token=env.get(args.workspace_token_env or "") or None)
+        ws_bytes = _read_uri(workspace_uri, env, token=tok(args.workspace_token_env))
         _verify_integrity(
             ws_bytes,
             sha256=args.workspace_sha256,
@@ -388,7 +395,7 @@ def run_callable_shim(argv: tp.Sequence[str] | None = None, *, environment: tp.M
         existing_pp = os.environ.get("PYTHONPATH", "")
         os.environ["PYTHONPATH"] = os.pathsep.join([*py_paths, *([existing_pp] if existing_pp else [])])
 
-    payload = _read_uri(artifact_uri, env, token=env.get(args.uri_token_env or "") or None)
+    payload = _read_uri(artifact_uri, env, token=tok(args.uri_token_env))
     _verify_integrity(
         payload, sha256=args.sha256, signature=args.signature, signing_key=signing_key, label="callable artifact"
     )
@@ -397,19 +404,17 @@ def run_callable_shim(argv: tp.Sequence[str] | None = None, *, environment: tp.M
 
     if not callable(fn := cloudpickle.loads(payload)):
         raise ValueError("callable artifact did not deserialize to a callable")
-    call_args, call_kwargs = (
-        json.loads(env.get("EYVAN_CALL_ARGS_JSON", "[]")),
-        json.loads(env.get("EYVAN_CALL_KWARGS_JSON", "{}")),
-    )
+    call_args = json.loads(env.get("EYVAN_CALL_ARGS_JSON", "[]"))
+    call_kwargs = json.loads(env.get("EYVAN_CALL_KWARGS_JSON", "{}"))
     if not isinstance(call_args, list) or not isinstance(call_kwargs, dict):
         raise ValueError("EYVAN_CALL_ARGS_JSON must be a list and EYVAN_CALL_KWARGS_JSON must be an object")
     result = fn(*call_args, **call_kwargs)
     if inspect.isawaitable(result):
 
-        async def _await(awaitable: tp.Awaitable[object]) -> object:
-            return await awaitable
+        async def _aw() -> object:
+            return await result
 
-        result = asyncio.run(_await(result))
+        result = asyncio.run(_aw())
 
     if result_uri and _owns_result(env):
         res_bytes = cloudpickle.dumps(result)
@@ -420,12 +425,7 @@ def run_callable_shim(argv: tp.Sequence[str] | None = None, *, environment: tp.M
             "signature": hmac.new(signing_key, res_bytes, hashlib.sha256).hexdigest() if signing_key else None,
         }
         encoded = json.dumps(header, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-        _write_uri(
-            result_uri,
-            _RESULT_MAGIC + encoded + b"\n" + res_bytes,
-            env,
-            token=env.get(args.result_token_env or "") or None,
-        )
+        _write_uri(result_uri, _RESULT_MAGIC + encoded + b"\n" + res_bytes, env, token=tok(args.result_token_env))
     elif result is not None:
         print(json.dumps(result, default=repr))
     return 0

@@ -15,12 +15,12 @@ import typing as tp
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import PlainTextResponse
 
 from eyvan._internal.json_types import JsonObject, is_json_object
 from eyvan._internal.observability import trace_span
 from eyvan._internal.trace_context import remote_trace_parent
-from eyvan.capacity.drivers.base import ExecutionDriver, ExecutionWorkloadReport, MutationContext, StaleMutationError
+from eyvan.capacity.drivers.base import ExecutionDriver, ExecutionWorkloadReport, StaleMutationError
 from eyvan.records import NativeContainerConfig, NativeRuntimeConfig
 from eyvan.worker.agent import models as _m
 from eyvan.worker.runtime import _runtime_common as _rc
@@ -30,12 +30,8 @@ from eyvan.worker.runtime.stage_executor import AssetStageDriver, LocalAssetStag
 from eyvan.worker.runtime.systemd_transient import SystemdLogsUnavailableError, SystemdTransientServiceExecutor
 
 logger = logging.getLogger(__name__)
-
-
-def _context(
-    request: _m.WorkloadRequest | _m.WorkloadMutationRequest | _m.CheckpointRequest | _m.ReclaimNoticeRequest,
-) -> MutationContext:
-    return MutationContext(**request.mutation.model_dump())
+_context = _rc.mutation_context
+_DEFAULT_PATH = "/opt/eyvan-native/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
 def _read_json_file(path: Path, label: str) -> object:
@@ -54,30 +50,6 @@ def _runtime_environment(value: object) -> dict[str, str]:
         return NativeRuntimeConfig(env=dict(value)).env
     except Exception as exc:
         raise ValueError(f"native worker runtime environment is invalid: {exc}") from exc
-
-
-def _base_environment(runtime_env: tp.Mapping[str, str]) -> dict[str, str]:
-    workload_dir = os.getenv("EYVAN_NATIVE_WORKLOAD_DIRECTORY", _rc.DEFAULT_WORKLOAD_DIRECTORY)
-    workload_user = os.getenv("EYVAN_NATIVE_WORKLOAD_USER", "eyvan-workload")
-    return {
-        "TPU_LOG_DIR": os.getenv("TPU_LOG_DIR", f"{workload_dir}/tpu_logs"),
-        **runtime_env,
-        "HOME": workload_dir,
-        "LOGNAME": workload_user,
-        "PATH": os.getenv(
-            "PATH", "/opt/eyvan-native/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        ),
-        "USER": workload_user,
-        "VIRTUAL_ENV": os.getenv("VIRTUAL_ENV", "/opt/eyvan-native/venv"),
-        "XDG_CACHE_HOME": os.getenv("XDG_CACHE_HOME", f"{workload_dir}/.cache"),
-    }
-
-
-def _error_handler(status_code: int, code: str):
-    async def handler(_request: Request, exc: Exception) -> JSONResponse:
-        return JSONResponse(status_code=status_code, content={"detail": str(exc), "code": code})
-
-    return handler
 
 
 def create_native_worker_app(
@@ -108,64 +80,72 @@ def create_native_worker_app(
         raise ValueError("native worker correlation setting must be a boolean")
     if not isinstance(systemd_exit_type_cgroup, bool):
         raise ValueError("systemd ExitType cgroup setting must be a boolean")
-    runtime_env = _runtime_environment(runtime_env)
-    container_artifact_mounts = _rc.validate_container_artifact_mounts(list(container_artifact_mounts))
+    env_map = _runtime_environment(runtime_env)
+    mounts = _rc.validate_container_artifact_mounts(list(container_artifact_mounts))
     if runtime_container is not None and not isinstance(runtime_container, NativeContainerConfig):
         raise ValueError("native worker container runtime must be a NativeContainerConfig")
-    if runtime_env and not systemd_transient:
+    if env_map and not systemd_transient:
         raise ValueError("native worker runtime environment requires systemd_transient")
     if runtime_container is not None and not systemd_transient:
         raise ValueError("native worker container runtime requires systemd_transient")
-    if runtime_container is None and container_artifact_mounts:
+    if runtime_container is None and mounts:
         raise ValueError("native worker container artifact mounts require a container runtime")
 
-    workload_dir = os.getenv("EYVAN_NATIVE_WORKLOAD_DIRECTORY", _rc.DEFAULT_WORKLOAD_DIRECTORY)
+    wdir = os.getenv("EYVAN_NATIVE_WORKLOAD_DIRECTORY", _rc.DEFAULT_WORKLOAD_DIRECTORY)
     if executor is None:
-        base_env = _base_environment(runtime_env)
-        if runtime_container is not None:
-            from eyvan.worker.runtime.container import DockerContainerExecutor
-
-            executor = DockerContainerExecutor(
-                state_dir=state_dir,
-                container=runtime_container,
-                artifact_mounts=container_artifact_mounts,
-                use_exit_type_cgroup=systemd_exit_type_cgroup,
-                workload_directory=workload_dir,
-                base_environment=base_env,
-            )
-        elif systemd_transient:
-            executor = SystemdTransientServiceExecutor(
-                state_dir=state_dir,
-                use_exit_type_cgroup=systemd_exit_type_cgroup,
-                workload_user=os.getenv("EYVAN_NATIVE_WORKLOAD_USER", "eyvan-workload"),
-                workload_group=os.getenv("EYVAN_NATIVE_WORKLOAD_GROUP", "eyvan-workload"),
-                workload_directory=workload_dir,
-                base_environment=base_env,
-            )
-        else:
+        if not systemd_transient:
             executor = LocalProcessExecutor(state_dir=state_dir)
+        else:
+            wuser = os.getenv("EYVAN_NATIVE_WORKLOAD_USER", "eyvan-workload")
+            base_env = {
+                "TPU_LOG_DIR": os.getenv("TPU_LOG_DIR", f"{wdir}/tpu_logs"),
+                **env_map,
+                "HOME": wdir,
+                "LOGNAME": wuser,
+                "PATH": os.getenv("PATH", _DEFAULT_PATH),
+                "USER": wuser,
+                "VIRTUAL_ENV": os.getenv("VIRTUAL_ENV", "/opt/eyvan-native/venv"),
+                "XDG_CACHE_HOME": os.getenv("XDG_CACHE_HOME", f"{wdir}/.cache"),
+            }
+            if runtime_container is not None:
+                from eyvan.worker.runtime.container import DockerContainerExecutor
 
+                executor = DockerContainerExecutor(
+                    state_dir=state_dir,
+                    container=runtime_container,
+                    artifact_mounts=mounts,
+                    use_exit_type_cgroup=systemd_exit_type_cgroup,
+                    workload_directory=wdir,
+                    base_environment=base_env,
+                )
+            else:
+                executor = SystemdTransientServiceExecutor(
+                    state_dir=state_dir,
+                    use_exit_type_cgroup=systemd_exit_type_cgroup,
+                    workload_user=wuser,
+                    workload_group=os.getenv("EYVAN_NATIVE_WORKLOAD_GROUP", "eyvan-workload"),
+                    workload_directory=wdir,
+                    base_environment=base_env,
+                )
     if stager is None:
-        candidate = LocalAssetStageExecutor.from_environment(Path(workload_dir) / "stages")
-        stager = candidate if candidate.allowed_prefixes else None
+        cand = LocalAssetStageExecutor.from_environment(Path(wdir) / "stages")
+        stager = cand if cand.allowed_prefixes else None
+
     app = FastAPI(title="Eyvan Native Worker", version="1.0.0", docs_url=None, redoc_url=None)
-    app.state.executor, app.state.stager = executor, stager
+    app.state.executor = executor
+    app.state.stager = stager
 
     def authenticate_credentials(authorization: str | None = Header(default=None)) -> None:
         _rc.verify_bearer_credential(authorization, secret, detail="invalid native worker credential")
 
-    async def authenticate(
-        request: Request, _authenticated: None = Depends(authenticate_credentials)
-    ) -> tp.AsyncIterator[None]:
+    async def authenticate(request: Request, _auth: None = Depends(authenticate_credentials)) -> tp.AsyncIterator[None]:
         if not correlation_enabled:
             yield
             return
+        span_attrs = {"http.request.method": request.method, "http.route": request.scope["route"].path}
         with (
             remote_trace_parent(request.headers.get("traceparent"), enabled=True),
-            trace_span(
-                "eyvan.native_worker_request",
-                **{"http.request.method": request.method, "http.route": request.scope["route"].path},
-            ),
+            trace_span("eyvan.native_worker_request", **span_attrs),
         ):
             yield
 
@@ -175,86 +155,79 @@ def create_native_worker_app(
         (SystemdLogsUnavailableError, 503, "logs_unavailable"),
         (ValueError, 400, "invalid_configuration"),
     ):
-        app.add_exception_handler(exc_type, _error_handler(status_code, code))
+        app.add_exception_handler(exc_type, _rc.json_error_handler(status_code, code))
 
     health_resp = _m.NativeWorkerHealth(status="ok", runtime="native-worker")
+    w = "/api/v1/workloads/{remote_id}"
     app.add_api_route("/healthz", lambda: health_resp, methods=["GET"])
     app.add_api_route("/api/v1/health", lambda: health_resp, methods=["GET"], dependencies=auth)
     app.add_api_route("/api/v1/build", _rc.agent_build_from_identity, methods=["GET"], dependencies=auth)
+    app.add_api_route(w, lambda remote_id: executor.status(remote_id), methods=["GET"], dependencies=auth)
+    app.add_api_route(
+        f"{w}/logs",
+        lambda remote_id: executor.logs(remote_id),
+        methods=["GET"],
+        dependencies=auth,
+        response_class=PlainTextResponse,
+    )
 
     @app.post("/api/v1/cells/{cell_id}/stage-actions", dependencies=auth)
     def stage_asset(cell_id: str, body: _m.NativeStageActionRequest) -> _m.CellStageActionResult:
         if stager is None:
             raise HTTPException(
                 status_code=501,
-                detail=(
-                    "this native worker declares no managed staging sources; "
-                    "set EYVAN_CELL_STAGE_SOURCES on the worker host to the prefixes this fleet may fetch"
-                ),
+                detail="this native worker declares no managed staging sources; "
+                "set EYVAN_CELL_STAGE_SOURCES on the worker host to the prefixes this fleet may fetch",
             )
-        return _rc.stage_result_to_wire(
-            body.asset,
-            body.action,
-            _rc.dispatch_stage_action(stager, cell_id, body.action, body.asset, max_bytes=body.max_bytes),
-        )
+        res = _rc.dispatch_stage_action(stager, cell_id, body.action, body.asset, max_bytes=body.max_bytes)
+        return _rc.stage_result_to_wire(body.asset, body.action, res)
 
     @app.post("/api/v1/workloads", dependencies=auth)
     def submit(body: _m.WorkloadRequest) -> _m.WorkloadReference:
-        metadata = body.spec.get("metadata")
-        wid = metadata.get("eyvan_workload_id") if isinstance(metadata, dict) else None
+        wid = meta.get("eyvan_workload_id") if isinstance(meta := body.spec.get("metadata"), dict) else None
         if not isinstance(wid, str) or not wid.strip():
             raise HTTPException(status_code=422, detail="native worker workload metadata requires eyvan_workload_id")
         return _m.WorkloadReference(remote_id=executor.submit(body.spec, _context(body)))
 
-    @app.get("/api/v1/workloads/{remote_id}", dependencies=auth)
-    def status(remote_id: str) -> ExecutionWorkloadReport:
+    def _mutate(action: str, remote_id: str, body: _m.WorkloadMutationRequest) -> ExecutionWorkloadReport:
+        getattr(executor, action)(remote_id, _context(body))
         return executor.status(remote_id)
 
-    @app.post("/api/v1/workloads/{remote_id}/stop", dependencies=auth)
+    @app.post(f"{w}/stop", dependencies=auth)
     def stop(remote_id: str, body: _m.WorkloadMutationRequest) -> ExecutionWorkloadReport:
-        executor.stop(remote_id, _context(body))
-        return executor.status(remote_id)
+        return _mutate("stop", remote_id, body)
 
-    @app.post("/api/v1/workloads/{remote_id}/retire", dependencies=auth)
+    @app.post(f"{w}/retire", dependencies=auth)
     def retire(remote_id: str, body: _m.WorkloadMutationRequest) -> ExecutionWorkloadReport:
-        executor.retire(remote_id, _context(body))
-        return executor.status(remote_id)
+        return _mutate("retire", remote_id, body)
 
-    @app.post("/api/v1/workloads/{remote_id}/checkpoint", dependencies=auth)
+    @app.post(f"{w}/checkpoint", dependencies=auth)
     def checkpoint(remote_id: str, body: _m.CheckpointRequest) -> _m.WorkloadReference:
-        return _m.WorkloadReference(
-            remote_id=executor.checkpoint(remote_id, hook=body.hook, output_uri=body.output_uri, context=_context(body))
-        )
+        rid = executor.checkpoint(remote_id, hook=body.hook, output_uri=body.output_uri, context=_context(body))
+        return _m.WorkloadReference(remote_id=rid)
 
-    @app.post("/api/v1/workloads/{remote_id}/reclaim-notice", dependencies=auth)
+    @app.post(f"{w}/reclaim-notice", dependencies=auth)
     def reclaim_notice(remote_id: str, body: _m.ReclaimNoticeRequest) -> ExecutionWorkloadReport:
         if not callable(notifier := getattr(executor, "notify_reclaim", None)):
-            raise HTTPException(
-                status_code=501,
-                detail=f"execution backend {type(executor).__name__} does not support graceful reclaim notices",
-            )
+            msg = f"execution backend {type(executor).__name__} does not support graceful reclaim notices"
+            raise HTTPException(status_code=501, detail=msg)
         notifier(remote_id, notice=_rc.reclaim_notice_payload(body), grace_s=body.grace_seconds, context=_context(body))
         return executor.status(remote_id)
 
-    @app.get("/api/v1/workloads/{remote_id}/checkpoint-uri", dependencies=auth, response_model=None)
+    @app.get(f"{w}/checkpoint-uri", dependencies=auth, response_model=None)
     def checkpoint_uri(remote_id: str) -> JsonObject:
         reader = getattr(executor, "read_checkpoint_uri", None)
         uri = reader(remote_id) if callable(reader) else None
         return {"remote_id": remote_id, "checkpoint_uri": uri.strip() if isinstance(uri, str) and uri.strip() else None}
 
-    @app.get("/api/v1/workloads/{remote_id}/logs", response_class=PlainTextResponse, dependencies=auth)
-    def logs(remote_id: str) -> str:
-        return executor.logs(remote_id)
-
-    @app.get("/api/v1/workloads/{remote_id}/log-page", dependencies=auth, response_model=None)
+    @app.get(f"{w}/log-page", dependencies=auth, response_model=None)
     def log_page(remote_id: str, after: str = "", limit: int = 200) -> JsonObject:
         if (page_fn := getattr(executor, "log_page", None)) is None:
-            raise HTTPException(
-                status_code=501, detail=f"execution backend {type(executor).__name__} does not expose structured logs"
-            )
+            msg = f"execution backend {type(executor).__name__} does not expose structured logs"
+            raise HTTPException(status_code=501, detail=msg)
         return _rc.log_page_to_wire(page_fn(remote_id, after=after, limit=limit))
 
-    @app.get("/api/v1/workloads/{remote_id}/process-status", dependencies=auth, response_model=None)
+    @app.get(f"{w}/process-status", dependencies=auth, response_model=None)
     def process_status(remote_id: str) -> JsonObject:
         if not isinstance(executor, IntrospectableExecutionDriver):
             raise HTTPException(
@@ -262,7 +235,7 @@ def create_native_worker_app(
             )
         return executor.process_status(remote_id)
 
-    @app.post("/api/v1/workloads/{remote_id}/exec", dependencies=auth, response_model=None)
+    @app.post(f"{w}/exec", dependencies=auth, response_model=None)
     def exec_in_workload(remote_id: str, body: _m.ExecRequest) -> JsonObject:
         if not isinstance(executor, ExecCapableExecutionDriver):
             raise HTTPException(status_code=501, detail="this native execution backend cannot exec beside a workload")
@@ -302,15 +275,15 @@ def main(argv: tp.Sequence[str] | None = None) -> int:
         files = MutualTlsFiles(args.mtls_trust_bundle, args.mtls_certificate, args.mtls_private_key)
         server_ssl_context(mode, files)
         ssl_options = server_ssl_options(mode, files)
-        systemd_exit_type_cgroup = _rc.env_bool("EYVAN_SYSTEMD_EXIT_TYPE_CGROUP", default=False)
-        correlation_enabled = _rc.env_bool("EYVAN_CORRELATION_ENABLED", default=False)
+        exit_type_cgroup = _rc.env_bool("EYVAN_SYSTEMD_EXIT_TYPE_CGROUP", default=False)
+        correlation = _rc.env_bool("EYVAN_CORRELATION_ENABLED", default=False)
         runtime_env = (
             _runtime_environment(_read_json_file(args.runtime_env_file, "runtime environment"))
             if args.runtime_env_file is not None
-            else {}
+            else None
         )
         runtime_container: NativeContainerConfig | None = None
-        container_artifact_mounts: tuple[str, ...] = ()
+        artifact_mounts: tuple[str, ...] = ()
         if args.container_runtime_file is not None:
             raw = _read_json_file(args.container_runtime_file, "container runtime")
             if not is_json_object(raw) or set(raw) != {"artifact_mounts", "container"}:
@@ -319,7 +292,7 @@ def main(argv: tp.Sequence[str] | None = None) -> int:
                 runtime_container = NativeContainerConfig.model_validate(raw["container"])
             except Exception as exc:
                 raise ValueError(f"native worker container runtime is invalid: {exc}") from exc
-            container_artifact_mounts = _rc.validate_container_artifact_mounts(raw["artifact_mounts"])
+            artifact_mounts = _rc.validate_container_artifact_mounts(raw["artifact_mounts"])
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 
@@ -349,11 +322,11 @@ def main(argv: tp.Sequence[str] | None = None) -> int:
             state_dir=args.state_dir,
             secret=secret,
             systemd_transient=args.systemd_transient,
-            systemd_exit_type_cgroup=systemd_exit_type_cgroup,
-            runtime_env=runtime_env if args.runtime_env_file is not None else None,
+            systemd_exit_type_cgroup=exit_type_cgroup,
+            runtime_env=runtime_env,
             runtime_container=runtime_container,
-            container_artifact_mounts=container_artifact_mounts,
-            **({"correlation_enabled": True} if correlation_enabled else {}),
+            container_artifact_mounts=artifact_mounts,
+            **({"correlation_enabled": True} if correlation else {}),
         ),
         host=args.host,
         port=args.port,

@@ -46,7 +46,9 @@ class InJobContext:
 def in_job_context(environment: tp.Mapping[str, str] | None = None) -> InJobContext | None:
     """Return this process's Eyvan context, or ``None`` outside a capable job."""
     env = os.environ if environment is None else environment
-    url, token, wid = env.get(CHILDREN_URL_ENV, ""), env.get(WORKLOAD_TOKEN_ENV, ""), env.get("EYVAN_WORKLOAD_ID", "")
+    url = env.get(CHILDREN_URL_ENV, "")
+    token = env.get(WORKLOAD_TOKEN_ENV, "")
+    wid = env.get("EYVAN_WORKLOAD_ID", "")
     if not url or not token or not wid:
         return None
     try:

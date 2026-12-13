@@ -166,19 +166,15 @@ class GpuDevicePlan:
         }
         if layout is GpuRankLayout.RANK_PROCESS:
             env.update(
-                {
-                    "RANK": str(a.rank),
-                    "LOCAL_RANK": str(a.local_rank),
-                    "LOCAL_WORLD_SIZE": str(a.local_rank_count),
-                    "WORLD_SIZE": str(self.rank_count),
-                    "GROUP_RANK": str(a.host_index),
-                    "NODE_RANK": str(a.host_index),
-                }
+                RANK=str(a.rank),
+                LOCAL_RANK=str(a.local_rank),
+                LOCAL_WORLD_SIZE=str(a.local_rank_count),
+                WORLD_SIZE=str(self.rank_count),
+                GROUP_RANK=str(a.host_index),
+                NODE_RANK=str(a.host_index),
             )
         else:
-            env.update(
-                {"LOCAL_WORLD_SIZE": str(a.device_count), "NODE_RANK": str(a.rank), "WORLD_SIZE": str(self.device_count)}
-            )
+            env.update(LOCAL_WORLD_SIZE=str(a.device_count), NODE_RANK=str(a.rank), WORLD_SIZE=str(self.device_count))
         if gpu_model is not None:
             env["EYVAN_GPU_MODEL"] = gpu_model
         return env

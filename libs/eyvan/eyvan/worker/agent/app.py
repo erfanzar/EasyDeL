@@ -25,23 +25,15 @@ from eyvan.capacity.drivers.base import (
     UnsupportedCapabilityError,
 )
 from eyvan.config import EyvanSettings
-from eyvan.worker.agent.models import (
-    AgentBuild,
-    CapacityProviderFailure,
-    ExecRequest,
-    MutationConflictCode,
-)
+from eyvan.worker.agent.models import CapacityProviderFailure, ExecRequest, MutationConflictCode
 from eyvan.worker.agent.service import CellAgentService
-from eyvan.worker.runtime._runtime_common import agent_build_from_identity, verify_bearer_credential
+from eyvan.worker.runtime._runtime_common import (
+    agent_build_from_identity,
+    json_error_handler,
+    verify_bearer_credential,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def _json_error_handler(status_code: int, code: str) -> tp.Callable[[Request, Exception], tp.Awaitable[JSONResponse]]:
-    async def handler(_request: Request, exc: Exception) -> JSONResponse:
-        return JSONResponse(status_code=status_code, content={"detail": str(exc), "code": code})
-
-    return handler
 
 
 def create_agent_app(
@@ -93,7 +85,7 @@ def create_agent_app(
         (UnsupportedCapabilityError, 501, "unsupported_capability"),
         (ValueError, 400, "invalid_configuration"),
     ):
-        app.add_exception_handler(exc_type, _json_error_handler(status_code, code))
+        app.add_exception_handler(exc_type, json_error_handler(status_code, code))
 
     @app.exception_handler(CapacityProviderError)
     async def capacity_provider_error_handler(_request: Request, exc: CapacityProviderError) -> JSONResponse:
@@ -102,20 +94,18 @@ def create_agent_app(
             content=CapacityProviderFailure(detail=exc.diagnostic, code=exc.code).model_dump(mode="json"),
         )
 
-    @app.get("/healthz")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
-
-    @app.get("/api/v1/build", dependencies=auth)
-    def build() -> AgentBuild:
-        return agent_build_from_identity()
+    app.add_api_route("/healthz", lambda: {"status": "ok"}, methods=["GET"])
+    app.add_api_route("/api/v1/build", agent_build_from_identity, methods=["GET"], dependencies=auth)
 
     @app.post("/api/v1/cells/{cell_id}/workloads/{remote_id}/exec", dependencies=auth, response_model=None)
     def exec_in_workload(cell_id: str, remote_id: str, body: ExecRequest) -> JsonObject:
-        kwargs: dict[str, tp.Any] = {"timeout_s": body.timeout_s}
-        if body.runtime_rank is not None:
-            kwargs["runtime_rank"] = body.runtime_rank
-        return service.exec_in_workload(cell_id, remote_id, body.command, **kwargs)
+        return service.exec_in_workload(
+            cell_id,
+            remote_id,
+            body.command,
+            timeout_s=body.timeout_s,
+            **({"runtime_rank": body.runtime_rank} if body.runtime_rank is not None else {}),
+        )
 
     def _bind(name: str) -> tp.Callable[..., tp.Any]:
         target = getattr(CellAgentService, name)

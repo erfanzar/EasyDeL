@@ -56,18 +56,20 @@ def test_track_store_and_format_remain_stdlib_only() -> None:
     fmt_roots = _imported_roots(_EYVAN_PKG / "track" / "_format.py")
     assert fmt_roots <= _STDLIB_MODULES, f"track/_format.py imported non-stdlib: {sorted(fmt_roots - _STDLIB_MODULES)}"
 
-    store_path = _EYVAN_PKG / "track" / "_store.py"
-    tree = ast.parse(store_path.read_text(encoding="utf-8"), filename=str(store_path))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".", 1)[0]
-                assert root in _STDLIB_MODULES, f"track/_store.py imported non-stdlib: {alias.name}"
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            root = node.module.split(".", 1)[0]
-            assert root in _STDLIB_MODULES or node.module == "eyvan.track._gcs", (
-                f"track/_store.py imported disallowed module: {node.module}"
-            )
+    allowed_track_internal = {"eyvan.track._format", "eyvan.track._gcs", "eyvan.track._store"}
+    for rel in ("_store.py", "_gcs.py"):
+        mod_path = _EYVAN_PKG / "track" / rel
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    assert root in _STDLIB_MODULES, f"track/{rel} imported non-stdlib: {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                root = node.module.split(".", 1)[0]
+                assert root in _STDLIB_MODULES or node.module in allowed_track_internal, (
+                    f"track/{rel} imported disallowed module: {node.module}"
+                )
 
 
 def test_callable_protocol_keeps_standalone_import_boundary() -> None:
@@ -80,7 +82,12 @@ def test_callable_protocol_keeps_standalone_import_boundary() -> None:
                 assert not alias.name.startswith("eyvan")
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and node.module.startswith("eyvan"):
             leaf = node.module.rsplit(".", 1)[-1]
-            assert leaf in allowed_eyvan_leaves, f"unexpected eyvan import in callable_protocol.py: {node.module}"
+            if leaf in allowed_eyvan_leaves:
+                continue
+            names = {alias.name for alias in node.names}
+            assert names and names <= allowed_eyvan_leaves, (
+                f"unexpected eyvan import in callable_protocol.py: from {node.module} import {sorted(names)}"
+            )
 
 
 def test_log_records_merge_pages_orders_timestamps_ties_and_none_fallback() -> None:

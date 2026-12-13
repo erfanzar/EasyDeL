@@ -30,7 +30,10 @@ from eyvan.track.tracker import phase3
 _DROP_KEYS = ("keys", "rate", "invalid", "queue")
 _PRESERVE_IF_NONE = frozenset(("workload_id", "owner", "visibility", "experiment"))
 _IMMUTABLE_FIRST = frozenset(("owner", "visibility"))
-_MAX_LATEST, _MAX_I64, _SCAN_BATCH_SEGMENTS, _SCAN_BATCH_SCALARS = 256, 2**63 - 1, 256, 250_000
+_MAX_LATEST = 256
+_MAX_I64 = 2**63 - 1
+_SCAN_BATCH_SEGMENTS = 256
+_SCAN_BATCH_SCALARS = 250_000
 _BULK_ROWS = 512 if sqlite3.sqlite_version_info >= (3, 32, 0) else 128
 _FLOAT_TYPE_SET = frozenset((float,))
 _RECORD_STATS_TABLES = ("scalar_records", "histogram_records", "episode_records", "content_records")
@@ -130,9 +133,13 @@ def _drain_pool(pool: deque[sqlite3.Connection], lock: threading.Lock) -> None:
 def _bulk_insert(db: sqlite3.Connection, prefix: str, cols: int, rows: list[tuple[tp.Any, ...]]) -> None:
     if not rows:
         return
-    ph, n, i, flat = "(" + ",".join("?" * cols) + ")", len(rows), 0, itertools.chain.from_iterable
+    ph = "(" + ",".join("?" * cols) + ")"
+    n = len(rows)
+    i = 0
+    flat = itertools.chain.from_iterable
     if n >= _BULK_ROWS:
-        sql, limit = prefix + ",".join((ph,) * _BULK_ROWS), n - _BULK_ROWS
+        sql = prefix + ",".join((ph,) * _BULK_ROWS)
+        limit = n - _BULK_ROWS
         while i <= limit:
             db.execute(sql, list(flat(rows[i : i + _BULK_ROWS])))
             i += _BULK_ROWS
@@ -179,7 +186,8 @@ class _IngestBatch:
             self.summaries.extend((key, i, phase3.build_summary_json(stream, r)) for i, r in enumerate(parsed))
         self.segments.append(seg_row)
         if parsed:
-            ts, st = [r["t"] for r in parsed], [r["step"] for r in parsed if r["step"] is not None]
+            ts = [r["t"] for r in parsed]
+            st = [r["step"] for r in parsed if r["step"] is not None]
             self.stats.append((key, min(ts), max(ts), min(st) if st else None, max(st) if st else None, None))
 
     def _parse_scalars(
@@ -189,18 +197,22 @@ class _IngestBatch:
         sr_rows: list[tuple[tp.Any, ...]] = []
         by_metric: dict[str, list[tuple[tp.Any, ...]]] = {}
         seg_axes: set[str] = set()
-        isf, fm, ftypes = math.isfinite, phase3._METRIC_RE.fullmatch, _FLOAT_TYPE_SET
+        isf = math.isfinite
+        fm = phase3._METRIC_RE.fullmatch
+        ftypes = _FLOAT_TYPE_SET
         ft = lt = fs = ls = prev_step = None
         monotonic = True
 
         for line, raw in enumerate(raw_records):
-            tr, sr = raw.get("t"), raw.get("step")
+            tr = raw.get("t")
+            sr = raw.get("step")
             t = tr if (type(tr) is float and isf(tr)) else phase3.finite(tr)
             step = sr if (type(sr) is int and 0 <= sr <= _MAX_I64) else phase3.integer(sr, minimum=0, maximum=_MAX_I64)
             if prev_step is not None and step < prev_step:
                 monotonic = False
             prev_step = step
-            values, axes_raw = raw.get("v"), raw.get("x")
+            values = raw.get("v")
+            axes_raw = raw.get("x")
             ensure(type(values) is dict, "scalar values and axes must be objects")
             if axes_raw is None or (type(axes_raw) is dict and not axes_raw):
                 axes_json = "{}"
@@ -220,8 +232,10 @@ class _IngestBatch:
                 ft = lt = t
                 fs = ls = step
             else:
-                ft, lt = (t if t < ft else ft), (t if t > lt else lt)
-                fs, ls = (step if step < fs else fs), (step if step > ls else ls)
+                ft = t if t < ft else ft
+                lt = t if t > lt else lt
+                fs = step if step < fs else fs
+                ls = step if step > ls else ls
             sr_rows.append((key, line, step, t, axes_json))
             if not vm.issuperset(values):
                 for mk in values:
@@ -247,8 +261,13 @@ class _IngestBatch:
         self.scalar_records.extend(sr_rows)
         if ft is not None:
             self.stats.append((key, ft, lt, fs, ls, encode_json(sorted(seg_axes))))
-        att, seq, writer, rank = name.attempt, name.seq, name.writer, name.rank
-        ext, rm_add, latest = self.scalars.extend, self.run_metrics.add, self.latest
+        att = name.attempt
+        seq = name.seq
+        writer = name.writer
+        rank = name.rank
+        ext = self.scalars.extend
+        rm_add = self.run_metrics.add
+        latest = self.latest
         for mk in sorted(by_metric):
             mrows = by_metric[mk]
             ext(mrows)
@@ -258,7 +277,8 @@ class _IngestBatch:
             else:
                 best = max((r for r in mrows if r[5] is not None), key=lambda r: (r[3], r[1]), default=None)
             if best is not None:
-                lk, cand = (org, project, run, mk, rank), (best[3], att, seq, best[1], writer, best[5])
+                lk = (org, project, run, mk, rank)
+                cand = (best[3], att, seq, best[1], writer, best[5])
                 if (cur := latest.get(lk)) is None or cand[:5] >= cur[:5]:
                     latest[lk] = cand
 
@@ -318,10 +338,15 @@ class TrackingIndex(phase3._RichQueryMixin):
         ensure(not isinstance(m, bool) and isinstance(m, int) and m >= 1, "max_read_connections must be positive int")
         self._is_memory = str(db_path) == ":memory:"
         self.db_path = Path(db_path) if self._is_memory else Path(db_path).expanduser().resolve()
-        self._lock, self._scan_lock, self._read_pool_lock = threading.RLock(), threading.Lock(), threading.Lock()
+        self._lock = threading.RLock()
+        self._scan_lock = threading.Lock()
+        self._read_pool_lock = threading.Lock()
         self._memory_conn: sqlite3.Connection | None = None
-        self._max_read_connections, self._read_pool_generation, self._closed = m, 0, False
-        self._read_pool_semaphore, self._read_pool = threading.BoundedSemaphore(m), deque()
+        self._max_read_connections = m
+        self._read_pool_generation = 0
+        self._closed = False
+        self._read_pool_semaphore = threading.BoundedSemaphore(m)
+        self._read_pool = deque()
         self._finalizer = weakref.finalize(self, _drain_pool, self._read_pool, self._read_pool_lock)
         self._init_schema()
         with self._connection() as db:
@@ -454,11 +479,14 @@ class TrackingIndex(phase3._RichQueryMixin):
                 yield self._memory_conn
             return
         self._read_pool_semaphore.acquire()
-        conn, gen, healthy = None, 0, True
+        conn = None
+        gen = 0
+        healthy = True
         try:
             with self._read_pool_lock:
                 ensure(not self._closed, "Cannot operate on a closed database.", sqlite3.ProgrammingError)
-                gen, conn = self._read_pool_generation, (self._read_pool.pop() if self._read_pool else None)
+                gen = self._read_pool_generation
+                conn = self._read_pool.pop() if self._read_pool else None
             conn = conn or self._open_conn(readonly=True)
             try:
                 conn.execute("BEGIN")
@@ -506,7 +534,9 @@ class TrackingIndex(phase3._RichQueryMixin):
 
     def scan(self, store: TrackingStore) -> ScanResult:
         """Ingest unseen segment keys in batched transactions, isolating corrupt segments."""
-        ingested, errors, vm = 0, 0, set()
+        ingested = 0
+        errors = 0
+        vm = set()
         with self._scan_lock:
             with self._read_connection() as db:
                 seen = {r[0] for r in db.execute("SELECT segment FROM segments")}
@@ -522,7 +552,8 @@ class TrackingIndex(phase3._RichQueryMixin):
                 try:
                     batch.add_segment(key, ident, decode_segment(data), vm)
                 except (ValueError, TypeError, OverflowError, RecursionError, zlib.error):
-                    nm, err = name, "corrupt or invalid tracking segment"
+                    nm = name
+                    err = "corrupt or invalid tracking segment"
                     batch.segments.append((key, org, project, run, stream, nm.attempt, nm.rank, nm.writer, nm.seq, err))
                     errors += 1
                 seen.add(key)
@@ -575,9 +606,11 @@ class TrackingIndex(phase3._RichQueryMixin):
             val = rec[k]
             if k in _IMMUTABLE_FIRST:
                 if val is not None and (k not in omap or order < omap[k]):
-                    ident[k], omap[k] = val, order
+                    ident[k] = val
+                    omap[k] = order
             elif (val is not None or k not in _PRESERVE_IF_NONE) and order > omap.get(k, ()):
-                ident[k], omap[k] = val, order
+                ident[k] = val
+                omap[k] = order
 
     def run_access_metadata(self, org: str, project: str, run_id: str) -> dict[str, str | None] | None:
         with self._scoped_db(org, project, run_id) as ctx:
@@ -677,18 +710,24 @@ class TrackingIndex(phase3._RichQueryMixin):
         times: dict[int, list[float]] = {a: [] for a in attempts}
         for a, ft, lt, fs, ls in sstats:
             times[a].extend((ft, lt))
-            attempts[a]["first_step"], attempts[a]["last_step"] = fs, ls
-        config, summary, c_ord, id_ord = {}, {}, (), {}
+            attempts[a]["first_step"] = fs
+            attempts[a]["last_step"] = ls
+        config = {}
+        summary = {}
+        c_ord = ()
+        id_ord = {}
         ident: dict[str, tp.Any] = {"name": run, "group": None, "tags": [], "workload_id": None}
         ident.update(owner=None, visibility="team", experiment=None)
         wstats: dict[tuple[int, int, str], dict[str, tp.Any]] = {}
         for tv, ln, op, payload, a, rk, wr, sq in meta:
-            rec, ord_k = json.loads(payload), (a, tv, sq, ln, rk, wr)
+            rec = json.loads(payload)
+            ord_k = (a, tv, sq, ln, rk, wr)
             times[a].append(tv)
             if op == "start":
                 TrackingIndex._apply_start(ident, id_ord, rec, ord_k)
             elif op == "config" and ord_k > c_ord:
-                config, c_ord = rec["config"], ord_k
+                config = rec["config"]
+                c_ord = ord_k
             elif op == "summary":
                 summary.update(rec["summary"])
             elif op == "finish":
@@ -716,7 +755,8 @@ class TrackingIndex(phase3._RichQueryMixin):
 
     def run_detail(self, org: str, project: str, run_id: str) -> dict[str, tp.Any] | None:
         """Return one run's metadata, keys, axes, rich counts, and ingestion errors."""
-        scope, now = self._scope(org, project, run_id), time.time()
+        scope = self._scope(org, project, run_id)
+        now = time.time()
         with self._read_connection() as db:
             cur = db.cursor()
             cur.row_factory = None
@@ -811,7 +851,8 @@ class TrackingIndex(phase3._RichQueryMixin):
             "AND stream='scalars' AND rank=? AND error IS NULL ORDER BY attempt, seq, writer"
         )
         segs = cur.execute(q_seg, (*scope, rank)).fetchall()
-        atts, is_step = {att for _, att in segs}, (x == "step")
+        atts = {att for _, att in segs}
+        is_step = x == "step"
         ax_expr, extra = (
             ("step", None) if is_step else (("t", None) if x == "time" else ("json_extract(axes, ?)", f'$."{x}"'))
         )
@@ -821,7 +862,10 @@ class TrackingIndex(phase3._RichQueryMixin):
         replayed: list[dict[str, tp.Any]] = []
 
         if len(atts) == 1:
-            single_att, mono, prev, fast = next(iter(atts)), True, None, []
+            single_att = next(iter(atts))
+            mono = True
+            prev = None
+            fast = []
             sql = "SELECT step, value FROM scalars WHERE segment = ? AND metric = ?" if is_step else base_sql
             for seg, _ in segs:
                 params = (seg, key) if extra is None else (extra, seg, key)
@@ -843,7 +887,8 @@ class TrackingIndex(phase3._RichQueryMixin):
                 if not mono:
                     break
             if mono:
-                values, boundaries = fast, ([{"attempt": single_att, "first_x": fast[0][0]}] if fast else [])
+                values = fast
+                boundaries = [{"attempt": single_att, "first_x": fast[0][0]}] if fast else []
             else:
                 atts = set()
 
@@ -862,11 +907,14 @@ class TrackingIndex(phase3._RichQueryMixin):
                 if include_replayed and (old := [[ax, val] for st, ax, val in av if disp[st][2] > att]):
                     replayed.append({"attempt": att, "points": old})
 
-        n, down = len(values), len(values) > points
+        n = len(values)
+        down = len(values) > points
         if not down:
             buckets = [[ax, val, val, val] for ax, val in values]
         else:
-            isf, mean_fn, buckets = math.isfinite, phase3.mean, []
+            isf = math.isfinite
+            mean_fn = phase3.mean
+            buckets = []
             for i in range(points):
                 b = values[i * n // points : (i + 1) * n // points]
                 if fin := [v for _, v in b if v is not None]:

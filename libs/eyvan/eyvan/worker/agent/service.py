@@ -91,24 +91,17 @@ def _extract_workload_id(spec: tp.Mapping[str, JsonValue]) -> str:
 
 
 def _rollback_or_reraise(
-    exc: BaseException,
-    retire_fn: tp.Callable[[], None] | None,
-    remote_id: str | None,
-    *,
-    label: str,
-    stale: bool,
+    exc: BaseException, retire_fn: tp.Callable[[], None] | None, remote_id: str | None, *, label: str, stale: bool
 ) -> tp.NoReturn:
     if retire_fn is not None and remote_id is not None:
         try:
             retire_fn()
         except BaseException as cleanup_exc:
             if stale:
-                raise StaleMutationError(
-                    f"{exc}; {label} {remote_id!r} could not be retired after lease loss"
-                ) from cleanup_exc
-            raise RuntimeError(
-                f"{exc}; {label} {remote_id!r} could not be retired after {type(exc).__name__}"
-            ) from cleanup_exc
+                msg = f"{exc}; {label} {remote_id!r} could not be retired after lease loss"
+                raise StaleMutationError(msg) from cleanup_exc
+            msg = f"{exc}; {label} {remote_id!r} could not be retired after {type(exc).__name__}"
+            raise RuntimeError(msg) from cleanup_exc
     if stale:
         raise StaleMutationError(str(exc)) from exc
     raise exc
@@ -130,9 +123,7 @@ class GangExecutionDriver(tp.Protocol):
     def close(self) -> None: ...
 
 
-def _context(request: MutationRequest) -> MutationContext:
-    m = request.mutation
-    return MutationContext(m.idempotency_key, m.generation, m.fencing_token, correlation_id=m.correlation_id)
+_context = _rc.mutation_context
 
 
 def _workload_observation(report: ExecutionWorkloadReport) -> _m.WorkloadObservation:
@@ -146,12 +137,11 @@ def _retire_observation(report: ExecutionWorkloadReport) -> _m.WorkloadObservati
     if not isinstance(report, ExecutionWorkloadObservation):
         workers = tp.cast("list[dict[str, tp.Any]]", report.get("workers", []))
         if any(w["status"] not in _rc.QUIESCENT_RETIRE_STATUSES for w in workers):
-            return obs.model_copy(
-                update={
-                    "status": ExecutionWorkloadStatus.INDETERMINATE,
-                    "message": f"retirement not confirmed for every rank; {obs.message}",
-                }
-            )
+            upd = {
+                "status": ExecutionWorkloadStatus.INDETERMINATE,
+                "message": f"retirement not confirmed for every rank; {obs.message}",
+            }
+            return obs.model_copy(update=upd)
     if obs.status is ExecutionWorkloadStatus.NOT_FOUND:
         return obs.model_copy(
             update={"status": ExecutionWorkloadStatus.STOPPED, "message": "retired; execution record absent"}
@@ -160,12 +150,9 @@ def _retire_observation(report: ExecutionWorkloadReport) -> _m.WorkloadObservati
 
 
 def _reclaim_obs(remote_id: str, checkpoint_uri: str | None, *, gang: bool = False) -> _m.WorkloadObservation:
-    kind = "graceful gang reclaim" if gang else "graceful reclaim"
+    msg = "graceful gang reclaim notice delivered" if gang else "graceful reclaim notice delivered"
     return _m.WorkloadObservation(
-        remote_id=remote_id,
-        status=ExecutionWorkloadStatus.CHECKPOINTING,
-        message=f"{kind} notice delivered",
-        checkpoint_uri=checkpoint_uri,
+        remote_id=remote_id, status=ExecutionWorkloadStatus.CHECKPOINTING, message=msg, checkpoint_uri=checkpoint_uri
     )
 
 
@@ -219,7 +206,9 @@ class CellAgentService:
                     settings.mutual_tls_trust_bundle, settings.mutual_tls_certificate, settings.mutual_tls_private_key
                 )
             executors = ConfiguredExecutionResolver(capacity.capabilities().executor, **kwargs)
-        self.capacity, self.execution_backend, self.executors = capacity, execution_backend, executors
+        self.capacity = capacity
+        self.execution_backend = execution_backend
+        self.executors = executors
         self._remote_retire = remote_retire or self._retire_on_source_agent
         if stager is None and self.execution_backend in _HOST_LOCAL_EXECUTION_BACKENDS:
             candidate = LocalAssetStageExecutor.from_environment(Path(settings.agent_state_dir).expanduser() / "stages")
@@ -317,8 +306,43 @@ class CellAgentService:
         if callable(close_fn := getattr(self.executors, "close", None)):
             close_fn()
 
+    def _run_fenced_submit(
+        self,
+        cell_id: str,
+        spec: tp.Mapping[str, JsonValue],
+        submission_cm: tp.ContextManager[tp.Iterable[JsonObject]],
+        retire_pred: tp.Callable[[JsonObject], None],
+        clear_preds: tp.Callable[[], None],
+        launch: tp.Callable[[], tuple[str, tp.Callable[[bool], None]]],
+        *,
+        label: str,
+        cleanup: tp.Callable[[], None] | None = None,
+    ) -> _m.WorkloadObservation:
+        launched_id: str | None = None
+        rollback: tp.Callable[[bool], None] | None = None
+        try:
+            with submission_cm as predecessors:
+                for predecessor in predecessors:
+                    retire_pred(predecessor)
+                    self.state.require_lease()
+                clear_preds()
+                self.state.require_lease()
+                launched_id, rollback = launch()
+                self.state.require_lease()
+        except BaseException as exc:
+            stale = isinstance(exc, StaleFenceError)
+            retire_fn = (lambda: rollback(stale)) if rollback is not None and launched_id is not None else None
+            _rollback_or_reraise(exc, retire_fn, launched_id, label=label, stale=stale)
+        finally:
+            if cleanup is not None:
+                cleanup()
+        self._ensure_exposed_ports_best_effort(cell_id, spec)
+        assert launched_id is not None
+        return _m.WorkloadObservation(remote_id=launched_id, status=ExecutionWorkloadStatus.SUBMITTED)
+
     def submit(self, cell_id: str, request: _m.WorkloadRequest) -> _m.WorkloadObservation:
-        workload_id, context = _extract_workload_id(request.spec), _context(request)
+        workload_id = _extract_workload_id(request.spec)
+        context = _context(request)
         expected = request.spec.get("submission_id")
         if expected is None:
             remote_id = context.idempotency_key
@@ -326,31 +350,21 @@ class CellAgentService:
             remote_id = expected.strip()
         else:
             raise InvalidWorkloadRequestError("workload submission_id must be a non-empty string")
-        submitted_executor: ExecutionDriver | None = None
-        launched_remote_id: str | None = None
-        try:
-            with self.state.workload_submission(
-                workload_id, cell_id, remote_id, context.generation, context.fencing_token
-            ) as predecessors:
-                for predecessor in predecessors:
-                    self._retire_predecessor(workload_id, cell_id, context, predecessor)
-                    self.state.require_lease()
-                self.state.clear_workload_predecessors(workload_id, context.generation, context.fencing_token)
-                self.state.require_lease()
-                submitted_executor = self._executor(cell_id)
-                remote_id = launched_remote_id = submitted_executor.submit(request.spec, context)
-                self.state.require_lease()
-        except BaseException as exc:
-            retire_fn = (
-                (lambda: submitted_executor.retire(launched_remote_id, rollback_context(context)))
-                if submitted_executor is not None and launched_remote_id is not None
-                else None
-            )
-            _rollback_or_reraise(
-                exc, retire_fn, launched_remote_id, label="launched execution", stale=isinstance(exc, StaleFenceError)
-            )
-        self._ensure_exposed_ports_best_effort(cell_id, request.spec)
-        return _m.WorkloadObservation(remote_id=remote_id, status=ExecutionWorkloadStatus.SUBMITTED)
+
+        def _launch() -> tuple[str, tp.Callable[[bool], None]]:
+            ex = self._executor(cell_id)
+            rid = ex.submit(request.spec, context)
+            return rid, lambda _stale: ex.retire(rid, rollback_context(context))
+
+        return self._run_fenced_submit(
+            cell_id,
+            request.spec,
+            self.state.workload_submission(workload_id, cell_id, remote_id, context.generation, context.fencing_token),
+            lambda p: self._retire_predecessor(workload_id, cell_id, context, p),
+            lambda: self.state.clear_workload_predecessors(workload_id, context.generation, context.fencing_token),
+            _launch,
+            label="launched execution",
+        )
 
     @staticmethod
     def _gang_member_key(member: _m.GangWorkloadMember, *, include_idempotency_key: bool) -> GangMemberKey:
@@ -502,57 +516,43 @@ class CellAgentService:
         workload_id = _extract_workload_id(request.spec)
         if not isinstance(sub_id := request.spec.get("submission_id"), str) or not sub_id.strip():
             raise InvalidWorkloadRequestError("native workload gang requires a non-empty submission_id")
-        expected_remote_id, member_payload = sub_id.strip(), tuple(model_json(m) for m in members)
+        expected_remote_id = sub_id.strip()
+        member_payload = tuple(model_json(m) for m in members)
+        generation = members[0].mutation.generation
+        corr_id = members[0].mutation.correlation_id
         submitted_executor: GangExecutionDriver | None = None
-        launched_remote_id: str | None = None
-        launch_cells: tuple[NativeGangCell, ...] = ()
-        try:
-            with self.state.gang_workload_submission(
+
+        def _launch() -> tuple[str, tp.Callable[[bool], None]]:
+            nonlocal submitted_executor
+            launch_cells = self._gang_cells(members)
+            ex = submitted_executor = self._gang_resolver()(launch_cells)
+            rid = ex.submit(request.spec)
+            if rid != expected_remote_id:
+                prefix = f"native workload gang returned unexpected remote ID {rid!r}; expected {expected_remote_id!r}"
+                try:
+                    ex.retire(rid)
+                except BaseException as cleanup_exc:
+                    raise RuntimeError(f"{prefix}; the launched gang could not be retired") from cleanup_exc
+                raise RuntimeError(f"{prefix}; the launched gang was retired")
+            return rid, lambda stale: ex.retire(rid) if stale else self._rollback_gang(launch_cells, rid)
+
+        return self._run_fenced_submit(
+            coordinator_cell_id,
+            request.spec,
+            self.state.gang_workload_submission(
                 workload_id,
                 remote_id=expected_remote_id,
                 coordinator_cell_id=coordinator_cell_id,
                 members=member_payload,
-            ) as predecessors:
-                generation, corr_id = members[0].mutation.generation, members[0].mutation.correlation_id
-                for predecessor in predecessors:
-                    self._retire_gang_predecessor(
-                        workload_id, coordinator_cell_id, generation, predecessor, correlation_id=corr_id
-                    )
-                    self.state.require_lease()
-                self.state.clear_gang_workload_predecessors(workload_id, members=member_payload)
-                self.state.require_lease()
-                launch_cells = self._gang_cells(members)
-                submitted_executor = self._gang_resolver()(launch_cells)
-                remote_id = launched_remote_id = submitted_executor.submit(request.spec)
-                if remote_id != expected_remote_id:
-                    launched_remote_id = None
-                    prefix = (
-                        f"native workload gang returned unexpected remote ID {remote_id!r}; "
-                        f"expected {expected_remote_id!r}"
-                    )
-                    try:
-                        submitted_executor.retire(remote_id)
-                    except BaseException as cleanup_exc:
-                        raise RuntimeError(f"{prefix}; the launched gang could not be retired") from cleanup_exc
-                    raise RuntimeError(f"{prefix}; the launched gang was retired")
-                self.state.require_lease()
-        except BaseException as exc:
-            stale = isinstance(exc, StaleFenceError)
-            retire_fn = (
-                (
-                    (lambda: submitted_executor.retire(launched_remote_id))
-                    if stale
-                    else (lambda: self._rollback_gang(launch_cells, launched_remote_id))
-                )
-                if submitted_executor is not None and launched_remote_id is not None
-                else None
-            )
-            _rollback_or_reraise(exc, retire_fn, launched_remote_id, label="launched gang execution", stale=stale)
-        finally:
-            if submitted_executor is not None:
-                submitted_executor.close()
-        self._ensure_exposed_ports_best_effort(coordinator_cell_id, request.spec)
-        return _m.WorkloadObservation(remote_id=expected_remote_id, status=ExecutionWorkloadStatus.SUBMITTED)
+            ),
+            lambda p: self._retire_gang_predecessor(
+                workload_id, coordinator_cell_id, generation, p, correlation_id=corr_id
+            ),
+            lambda: self.state.clear_gang_workload_predecessors(workload_id, members=member_payload),
+            _launch,
+            label="launched gang execution",
+            cleanup=lambda: submitted_executor.close() if submitted_executor is not None else None,
+        )
 
     def gang_workload(self, coordinator_cell_id: str, workload_id: str, remote_id: str) -> _m.WorkloadObservation:
         members = self._stored_gang_members(coordinator_cell_id, workload_id, remote_id)
@@ -611,17 +611,12 @@ class CellAgentService:
                 if callable(getattr(self.executors, "resolve", None)):
                     for m in members:
                         if callable(cell_notifier := getattr(self._executor(m.cell_id), "notify_reclaim", None)):
-                            cell_notifier(
-                                remote_id,
-                                notice=notice_payload,
-                                grace_s=request.grace_seconds,
-                                context=_context(_m.WorkloadMutationRequest(mutation=m.mutation)),
-                            )
+                            ctx = _context(_m.WorkloadMutationRequest(mutation=m.mutation))
+                            cell_notifier(remote_id, notice=notice_payload, grace_s=request.grace_seconds, context=ctx)
                             delivered = True
                 if not delivered:
-                    raise UnsupportedCapabilityError(
-                        f"execution backend {self.execution_backend!r} does not support graceful gang reclaim notices"
-                    )
+                    msg = f"execution backend {self.execution_backend!r} does not support graceful gang reclaim notices"
+                    raise UnsupportedCapabilityError(msg)
         return _reclaim_obs(remote_id, request.checkpoint_uri, gang=True)
 
     def gang_logs(self, coordinator_cell_id: str, workload_id: str, remote_id: str) -> str:
@@ -630,24 +625,21 @@ class CellAgentService:
 
     def stage_asset(self, cell_id: str, request: _m.CellStageActionRequest) -> _m.CellStageActionResult:
         if self.stager is None and self.execution_backend not in _REMOTE_STAGING_EXECUTION_BACKENDS:
-            raise UnsupportedCapabilityError(
-                f"execution backend {self.execution_backend!r} does not stage assets on this agent's host"
-            )
+            msg = f"execution backend {self.execution_backend!r} does not stage assets on this agent's host"
+            raise UnsupportedCapabilityError(msg)
         obs = self.capacity.observe(cell_id)
+        gen = request.mutation.generation
         if obs.state is CapacityStatus.ABSENT:
             raise StaleMutationError(f"cell {cell_id!r} does not exist on this agent")
-        if obs.generation != request.mutation.generation:
+        if obs.generation != gen:
             raise StaleMutationError(
-                f"staging generation {request.mutation.generation} does not own "
-                f"cell {cell_id!r} generation {obs.generation}"
+                f"staging generation {gen} does not own cell {cell_id!r} generation {obs.generation}"
             )
         stager = self.stager if self.stager is not None else self._remote_stager(cell_id, obs)
         result = _rc.dispatch_stage_action(stager, cell_id, request.action, request.asset, max_bytes=request.max_bytes)
         if request.action is not _m.CellStageAction.MEASURE and result.verdict is AssetStageVerdict.OK:
-            if (cur := self._staging_fence(cell_id)) != request.mutation.generation:
-                raise StaleMutationError(
-                    f"staging generation {request.mutation.generation} no longer owns cell {cell_id!r} generation {cur}"
-                )
+            if (cur := self._staging_fence(cell_id)) != gen:
+                raise StaleMutationError(f"staging generation {gen} no longer owns cell {cell_id!r} generation {cur}")
         return _rc.stage_result_to_wire(request.asset, request.action, result)
 
     def _remote_stager(self, cell_id: str, observation: CellObservation) -> CellStageDriver:
@@ -680,13 +672,14 @@ class CellAgentService:
     def _retire_predecessor(
         self, workload_id: str, target_cell_id: str, context: MutationContext, predecessor: JsonObject
     ) -> None:
-        cell_id, remote_id = predecessor.get("cell_id"), predecessor.get("remote_id")
-        generation, fencing_token = predecessor.get("generation"), predecessor.get("fencing_token")
+        cell_id = predecessor.get("cell_id")
+        remote_id = predecessor.get("remote_id")
+        generation = predecessor.get("generation")
+        fencing_token = predecessor.get("fencing_token")
         if not (
             isinstance(cell_id, str)
             and isinstance(remote_id, str)
-            and isinstance(generation, int)
-            and not isinstance(generation, bool)
+            and _rc.is_strict_int(generation)
             and isinstance(fencing_token, str)
         ):
             raise StaleMutationError(f"workload {workload_id!r} has an invalid predecessor fence")
@@ -697,18 +690,13 @@ class CellAgentService:
             correlation_id=context.correlation_id,
         )
         if cell_id != target_cell_id:
-            self._remote_retire(
-                cell_id,
-                remote_id,
-                _m.WorkloadMutationRequest(
-                    mutation=_m.MutationModel(
-                        idempotency_key=pred_ctx.idempotency_key,
-                        generation=pred_ctx.generation,
-                        fencing_token=pred_ctx.fencing_token,
-                        correlation_id=pred_ctx.correlation_id,
-                    )
-                ),
+            mut = _m.MutationModel(
+                idempotency_key=pred_ctx.idempotency_key,
+                generation=pred_ctx.generation,
+                fencing_token=pred_ctx.fencing_token,
+                correlation_id=pred_ctx.correlation_id,
             )
+            self._remote_retire(cell_id, remote_id, _m.WorkloadMutationRequest(mutation=mut))
             return
         executor = self._executor(cell_id)
         executor.retire(remote_id, pred_ctx)

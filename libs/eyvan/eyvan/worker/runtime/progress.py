@@ -50,7 +50,8 @@ def report_progress(
         if not math.isfinite(value):
             raise ValueError(f"progress metric {name!r} must be a finite number")
     environ = os.environ if environment is None else environment
-    url, token = environ.get(PROGRESS_URL_ENV, ""), environ.get(PROGRESS_TOKEN_ENV, "")
+    url = environ.get(PROGRESS_URL_ENV, "")
+    token = environ.get(PROGRESS_TOKEN_ENV, "")
     if not url or not token:
         return False
     payload = json.dumps(

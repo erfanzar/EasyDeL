@@ -99,20 +99,15 @@ class NativeGangCell:
 
 
 def _worker_endpoints(value: JsonValue, *, field_name: str, require_trimmed: bool, allow_empty: bool) -> tuple[str, ...]:
-    if not isinstance(value, (list, tuple)) or isinstance(value, (str, bytes)):
-        raise ValueError(f"{field_name} has invalid worker endpoints")
-    endpoints: list[str] = []
-    for ep in value:
-        if not isinstance(ep, str) or not ep.strip() or (require_trimmed and ep != ep.strip()):
-            raise ValueError(f"{field_name} has invalid worker endpoints")
-        endpoints.append(ep.strip())
-    if not endpoints:
-        if allow_empty:
-            return ()
-        raise ValueError(f"{field_name} has invalid worker endpoints")
-    if len(endpoints) != len(set(endpoints)):
-        raise ValueError(f"{field_name} has invalid worker endpoints")
-    return tuple(endpoints)
+    bad = ValueError(f"{field_name} has invalid worker endpoints")
+    if not isinstance(value, (list, tuple)):
+        raise bad
+    if any(not isinstance(ep, str) or not ep.strip() or (require_trimmed and ep != ep.strip()) for ep in value):
+        raise bad
+    endpoints = tuple(tp.cast(str, ep).strip() for ep in value)
+    if (not endpoints and not allow_empty) or len(endpoints) != len(set(endpoints)):
+        raise bad
+    return endpoints
 
 
 def _native_local_factory(
@@ -238,8 +233,11 @@ class ExecutionDriverResolver:
                 f"unknown execution backend {backend!r}; available backends: {', '.join(self.registry.names())}"
             )
         self.state_dir = Path(state_dir).expanduser() if state_dir is not None else None
-        self.native_worker_port, self.native_worker_token, self.mtls = native_worker_port, native_worker_token, mtls
-        self.gang_initialization, self.gpu_rank_layout = gang_initialization, gpu_rank_layout
+        self.native_worker_port = native_worker_port
+        self.native_worker_token = native_worker_token
+        self.mtls = mtls
+        self.gang_initialization = gang_initialization
+        self.gpu_rank_layout = gpu_rank_layout
         self._drivers: dict[tuple[str, ...], ExecutionDriver] = {}
         self._lock = RLock()
 
@@ -259,7 +257,8 @@ class ExecutionDriverResolver:
 
     def close(self) -> None:
         with self._lock:
-            drivers, self._drivers = list(self._drivers.values()), {}
+            drivers = list(self._drivers.values())
+            self._drivers = {}
         for d in drivers:
             self._close_driver(d)
 
@@ -281,7 +280,8 @@ class ExecutionDriverResolver:
                 endpoint = format_http_ip_endpoint(head_ip, self.native_worker_port)
             except ValueError as exc:
                 raise ValueError("eyvan-native execution observation has an invalid head IP address") from exc
-        token, native_endpoints = None, ()
+        token = None
+        native_endpoints = ()
         if self.backend == "eyvan-native":
             token = self._native_worker_token(observation)
             if (raw_eps := observation.metadata.get("native_worker_endpoints")) is not None:
@@ -398,9 +398,7 @@ class ExecutionDriverResolver:
             )
             return {}
         hosts = [urlparse(ep).hostname or "" for c in cells for ep in cell_endpoints[c.cell_id]]
-        devices_per_rank = [
-            tp.cast(int, accels[c.cell_id].gpu_devices_per_host) for c in cells for _ in cell_endpoints[c.cell_id]
-        ]
+        devs = [tp.cast(int, accels[c.cell_id].gpu_devices_per_host) for c in cells for _ in cell_endpoints[c.cell_id]]
         if not all(hosts):
             logger.warning(
                 "native gang is not GPU-coordinated: %d of its %d worker endpoints do not name a host, "
@@ -416,11 +414,11 @@ class ExecutionDriverResolver:
                     "and the %r GPU rank layout would give two ranks on one host the same devices",
                     len(hosts),
                     len(set(hosts)),
-                    GpuRankLayout.HOST_LAUNCHER.value,
+                    layout.value,
                 )
                 return {}
             return accels
-        if (reason := gpu_rank_placement_error(devices_per_rank, hosts)) is not None:
+        if (reason := gpu_rank_placement_error(devs, hosts)) is not None:
             logger.warning("native gang is not GPU-coordinated: %s", reason)
             return {}
         return accels
