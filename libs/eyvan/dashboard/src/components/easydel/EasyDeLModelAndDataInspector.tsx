@@ -3,622 +3,203 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Boxes, Database, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Plus } from "lucide-react";
 
 import type { EasyDeLCatalogResponse, EasyDeLRuntimeSpec } from "../../types";
-import { catalogEntryId, catalogEntrySummary, getAtPath } from "./yamlSync";
+import * as F from "./inspectorFields";
+import { catalogEntryId, catalogEntrySummary } from "./yamlSync";
 
 export interface EasyDeLModelAndDataInspectorProps {
   focusSection: "model" | "data";
   config: Record<string, unknown>;
   runtime: EasyDeLRuntimeSpec;
   catalog: EasyDeLCatalogResponse;
-  onSetPath: (path: Array<string | number>, value: unknown) => void;
-  onDeletePath: (path: Array<string | number>) => void;
+  onSetPath: (path: F.Path, value: unknown) => void;
+  onDeletePath: (path: F.Path) => void;
   readOnly?: boolean;
 }
 
-const AUX_ROLES = [
-  { key: "reference_model", label: "Reference Model", hint: "Frozen reference policy for DPO / GRPO / PPO" },
-  { key: "reward_model", label: "Reward Model", hint: "Neural reward model for RL rollouts" },
-  { key: "teacher_model", label: "Teacher Model", hint: "Teacher for Distillation / GKD / On-Policy Distillation" },
-  { key: "target_model", label: "Target Model", hint: "Target model for Speculative Decoding" },
-] as const;
-
+const AUX_ROLES = F.rows(`reference_model|Reference Model|Frozen reference policy for DPO / GRPO / PPO
+reward_model|Reward Model|Neural reward model for RL rollouts
+teacher_model|Teacher Model|Teacher for Distillation / GKD / On-Policy Distillation
+target_model|Target Model|Target model for Speculative Decoding`);
 const AXIS_NAMES = ["pp", "dp", "fsdp", "ep", "tp", "sp"] as const;
+const SCHEMA_SECTIONS = ["model", "loader", "sharding", "quantization"] as const;
 
-function asObj(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-}
+const PRIMARY_FIELDS = F.fields(`
+  t | model.name_or_path | Model name_or_path (HF ID or gs:// checkpoint) ~ Model name_or_path | Qwen/Qwen3-8B or gs://bucket/checkpoint | wide
+  s | model.task         | Task ~ Model task | causal-language-model | | causal-language-model;sequence-classification;image-text-to-text;speech-sequence-to-sequence;auto-bind
+  t | model.tokenizer    | Tokenizer (optional override) ~ Tokenizer override | Defaults to model.name_or_path | trim del
+  s | loader.dtype       | Compute dtype | bf16 | | bf16;fp16;fp32
+  s | loader.param_dtype | Param dtype   | bf16 | | bf16;fp32;fp16
+  s | base_config.values.attn_mechanism         | Attention mechanism    | auto             | | auto;flash_attn2;ring;ragged_page_attention_v3;sdpa;vanilla
+  s | base_config.values.gradient_checkpointing | Gradient checkpointing | nothing_saveable | | nothing_saveable;dots_saveable;checkpoint_dots;none
+`);
+const QUANT_FIELDS = F.fields(`
+  s | quantization.model.quant_type    | Model weight quantization                 | | del:quantization.model    | =Disabled (full precision);nf4=NF4 (4-bit);affine=Affine (4/8-bit);mxfp4=MXFP4;mxfp8=MXFP8;nvfp8=NVFP8
+  s | quantization.kv_cache.quant_type | KV Cache quantization ~ KV cache quantization | | del:quantization.kv_cache | =Disabled;turboquant=TurboQuant;fp8=FP8;int8=INT8
+  b | quantization.training.enabled    | Enable QAT / Quantized Training rules     | | wide del:quantization.training | Applies SpectraX quantization rules before state creation.
+`);
+const DATA_FLAGS = F.fields(`
+  b | mixture.pack_tokens        | Sequence packing (pack_tokens) | | | Packs short examples tightly to maximize TPU/GPU utilization.
+  b | mixture.use_sharded_source | Sharded streaming source       | | | Stream large Parquet datasets with row-group shuffling.
+`);
+const ENV_TABLE = `
+  t | trainer.environment         | Environment preset ~ RL environment | math_verify, python_tir, swe_repo… | trim del
+  s | trainer.environment_backend | Environment backend | | del | =Default / auto;local;kiri;docker;auto
+  c | trainer.prime_hub_envs      | PrimeHub environments (comma-separated, optional) ~ PrimeHub environments | primeintellect/math-python | wide
+`;
+const INFORM_TPL = `
+  s | type          | Type ~ Dataset {n} type                                                  | huggingface | | huggingface;parquet;json;csv
+  t | split         | Split ~ Dataset {n} split                                                | | def:train
+  t | data_files    | data_files (HF repo ID or gs:// / local path) ~ Dataset {n} data_files   | trl-lib/Capybara or gs://bucket/train/*.parquet | wide
+  t | content_field | content_field ~ Dataset {n} content_field                                | messages, text, or prompt | wide
+`;
 
-function strVal(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : value === null || value === undefined ? fallback : String(value);
-}
-
-export function EasyDeLModelAndDataInspector({
-  focusSection,
-  config,
-  runtime,
-  catalog,
-  onSetPath,
-  onDeletePath,
-  readOnly = false,
-}: EasyDeLModelAndDataInspectorProps) {
-  const [showAllModelParams, setShowAllModelParams] = useState(false);
-  const [paramSearch, setParamSearch] = useState("");
+export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspectorProps) {
+  const { focusSection, config, runtime, catalog, onSetPath, onDeletePath, readOnly = false } = props;
+  const bind = F.pathBinding(config, onSetPath, onDeletePath);
 
   if (focusSection === "model") {
-    const model = asObj(config.model);
-    const loader = asObj(config.loader);
-    const sharding = asObj(config.sharding);
-    const baseValues = asObj(getAtPath(config, ["base_config", "values"]));
-    const quant = asObj(config.quantization);
-    const quantModel = asObj(quant.model);
-    const quantKv = asObj(quant.kv_cache);
-    const quantTrain = asObj(quant.training);
-    const axisDims = Array.isArray(sharding.axis_dims)
-      ? (sharding.axis_dims as number[]).slice(0, 6)
+    const [model, rawDims] = [F.asObj(config.model), F.asObj(config.sharding).axis_dims];
+    const dims = Array.isArray(rawDims)
+      ? [...(rawDims as number[]).slice(0, 6), 1, 1, 1, 1, 1, 1].slice(0, 6)
       : [1, 1, -1, 1, 1, 1];
-    while (axisDims.length < 6) axisDims.push(1);
-
-    const schemaSections = catalog.elarge_schema?.sections ?? {};
-    const searchableModelFields = [
-      ...Object.entries(schemaSections.model?.fields ?? {}).map(([name, meta]) => ({ section: "model", name, meta })),
-      ...Object.entries(schemaSections.loader?.fields ?? {}).map(([name, meta]) => ({ section: "loader", name, meta })),
-      ...Object.entries(schemaSections.sharding?.fields ?? {}).map(([name, meta]) => ({
-        section: "sharding",
-        name,
-        meta,
+    const secs = catalog.elarge_schema?.sections ?? {};
+    const allItems: F.ParamRowItem[] = SCHEMA_SECTIONS.flatMap((sec) =>
+      Object.entries(secs[sec]?.fields ?? {}).map(([k, m]) => ({
+        key: `${sec}.${k}`,
+        path: [sec, k],
+        label: `${sec}.${k}`,
+        type: m?.type,
+        defaultVal: m?.default,
       })),
-      ...Object.entries(schemaSections.quantization?.fields ?? {}).map(([name, meta]) => ({
-        section: "quantization",
-        name,
-        meta,
-      })),
-    ].filter(
-      (item) =>
-        !paramSearch.trim() ||
-        item.name.toLowerCase().includes(paramSearch.toLowerCase()) ||
-        item.section.includes(paramSearch.toLowerCase()),
     );
+    const setAxis = (idx: number, raw: string) => {
+      const [next, n] = [[...dims], Number.parseInt(raw, 10)];
+      next[idx] = Number.isFinite(n) ? n : 1;
+      onSetPath(["sharding", "axis_dims"], next);
+    };
+    const auxRow = ([key, label, hint]: string[]) => {
+      const on = Boolean(F.asObj(config[key]).name_or_path);
+      const task = key === "reward_model" ? "sequence-classification" : "causal-language-model";
+      const toggle = () =>
+        on
+          ? onDeletePath([key])
+          : onSetPath([key], { name_or_path: F.strVal(model.name_or_path, "Qwen/Qwen3-8B"), task });
+      const spec = F.fields(`t | ${key}.name_or_path | ${label} name_or_path | | wide`);
+      return (
+        <div key={key} className="wf-aux-row">
+          <div className="wf-section-head-row">
+            <div>
+              <strong>{label}</strong>
+              <small className="field-hint"> · {hint}</small>
+            </div>
+            {!readOnly && <F.Btn v="mini" onClick={toggle} label={on ? "Remove" : "+ Attach"} />}
+          </div>
+          {on && <F.FieldGrid specs={spec} bind={bind} readOnly={readOnly} />}
+        </div>
+      );
+    };
+    const axisCell = (axis: string, idx: number) => {
+      const onCh = (e: F.Ch) => setAxis(idx, e.target.value);
+      return (
+        <label key={axis} className="wf-axis-cell">
+          <span>{axis}</span>
+          <input
+            aria-label={`Sharding axis ${axis}`}
+            type="number"
+            min={-1}
+            disabled={readOnly}
+            value={dims[idx]}
+            onChange={onCh}
+          />
+        </label>
+      );
+    };
+    const drawerTitle = (n: number) => `All Model / Loader / Sharding Parameters (${n})`;
+    const drawerPh = "Search model, loader, sharding, quantization fields…";
 
     return (
       <div className="wf-inspector-stack">
-        <div className="wf-inspector-header">
-          <span className="wf-inspector-icon wf-icon-model">
-            <Boxes size={15} aria-hidden="true" />
-          </span>
-          <div>
-            <h3>Model, Sharding &amp; Quantization</h3>
-            <p>Primary checkpoint, precision triple, 6-axis mesh, auxiliary roles, and PTQ/QAT settings.</p>
-          </div>
-        </div>
-
-        <div className="wf-section-card">
-          <div className="wf-section-title">Primary Model &amp; Precision</div>
-          <div className="form-grid form-grid-two">
-            <label className="field field-wide">
-              <span>Model name_or_path (HF ID or gs:// checkpoint)</span>
-              <input
-                aria-label="Model name_or_path"
-                disabled={readOnly}
-                value={strVal(model.name_or_path)}
-                onChange={(e) => onSetPath(["model", "name_or_path"], e.target.value)}
-                placeholder="Qwen/Qwen3-8B or gs://bucket/checkpoint"
-              />
-            </label>
-            <label className="field">
-              <span>Task</span>
-              <select
-                aria-label="Model task"
-                disabled={readOnly}
-                value={strVal(model.task, "causal-language-model")}
-                onChange={(e) => onSetPath(["model", "task"], e.target.value)}
-              >
-                <option value="causal-language-model">causal-language-model</option>
-                <option value="sequence-classification">sequence-classification</option>
-                <option value="image-text-to-text">image-text-to-text</option>
-                <option value="speech-sequence-to-sequence">speech-sequence-to-sequence</option>
-                <option value="auto-bind">auto-bind</option>
-              </select>
-            </label>
-            <label className="field">
-              <span>Tokenizer (optional override)</span>
-              <input
-                aria-label="Tokenizer override"
-                disabled={readOnly}
-                value={strVal(model.tokenizer)}
-                onChange={(e) =>
-                  e.target.value.trim()
-                    ? onSetPath(["model", "tokenizer"], e.target.value.trim())
-                    : onDeletePath(["model", "tokenizer"])
-                }
-                placeholder="Defaults to model.name_or_path"
-              />
-            </label>
-            <label className="field">
-              <span>Compute dtype</span>
-              <select
-                aria-label="Compute dtype"
-                disabled={readOnly}
-                value={strVal(loader.dtype, "bf16")}
-                onChange={(e) => onSetPath(["loader", "dtype"], e.target.value)}
-              >
-                <option value="bf16">bf16</option>
-                <option value="fp16">fp16</option>
-                <option value="fp32">fp32</option>
-              </select>
-            </label>
-            <label className="field">
-              <span>Param dtype</span>
-              <select
-                aria-label="Param dtype"
-                disabled={readOnly}
-                value={strVal(loader.param_dtype, "bf16")}
-                onChange={(e) => onSetPath(["loader", "param_dtype"], e.target.value)}
-              >
-                <option value="bf16">bf16</option>
-                <option value="fp32">fp32</option>
-                <option value="fp16">fp16</option>
-              </select>
-            </label>
-            <label className="field">
-              <span>Attention mechanism</span>
-              <select
-                aria-label="Attention mechanism"
-                disabled={readOnly}
-                value={strVal(baseValues.attn_mechanism, "auto")}
-                onChange={(e) => onSetPath(["base_config", "values", "attn_mechanism"], e.target.value)}
-              >
-                <option value="auto">auto</option>
-                <option value="flash_attn2">flash_attn2</option>
-                <option value="ring">ring</option>
-                <option value="ragged_page_attention_v3">ragged_page_attention_v3</option>
-                <option value="sdpa">sdpa</option>
-                <option value="vanilla">vanilla</option>
-              </select>
-            </label>
-            <label className="field">
-              <span>Gradient checkpointing</span>
-              <select
-                aria-label="Gradient checkpointing"
-                disabled={readOnly}
-                value={strVal(baseValues.gradient_checkpointing, "nothing_saveable")}
-                onChange={(e) => onSetPath(["base_config", "values", "gradient_checkpointing"], e.target.value)}
-              >
-                <option value="nothing_saveable">nothing_saveable</option>
-                <option value="dots_saveable">dots_saveable</option>
-                <option value="checkpoint_dots">checkpoint_dots</option>
-                <option value="none">none</option>
-              </select>
-            </label>
-          </div>
-        </div>
-
-        <div className="wf-section-card">
-          <div className="wf-section-title">6-Axis Sharding Mesh (pp · dp · fsdp · ep · tp · sp)</div>
-          <small className="field-hint">Use -1 on one axis to fill all remaining visible chips.</small>
-          <div className="wf-axis-grid">
-            {AXIS_NAMES.map((axis, idx) => (
-              <label key={axis} className="wf-axis-cell">
-                <span>{axis}</span>
-                <input
-                  aria-label={`Sharding axis ${axis}`}
-                  type="number"
-                  min={-1}
-                  disabled={readOnly}
-                  value={axisDims[idx]}
-                  onChange={(e) => {
-                    const next = [...axisDims];
-                    const parsed = Number.parseInt(e.target.value, 10);
-                    next[idx] = Number.isFinite(parsed) ? parsed : 1;
-                    onSetPath(["sharding", "axis_dims"], next);
-                  }}
-                />
-              </label>
-            ))}
-          </div>
-        </div>
-
-        <div className="wf-section-card">
-          <div className="wf-section-title">Auxiliary Model Roles</div>
-          <div className="wf-aux-list">
-            {AUX_ROLES.map((role) => {
-              const roleBlock = asObj(config[role.key]);
-              const enabled = Boolean(roleBlock.name_or_path);
-              return (
-                <div key={role.key} className="wf-aux-row">
-                  <div className="wf-section-head-row">
-                    <div>
-                      <strong>{role.label}</strong>
-                      <small className="field-hint"> · {role.hint}</small>
-                    </div>
-                    {!readOnly && (
-                      <button
-                        type="button"
-                        className="button button-secondary wf-mini-btn"
-                        onClick={() => {
-                          if (enabled) {
-                            onDeletePath([role.key]);
-                          } else {
-                            onSetPath([role.key], {
-                              name_or_path: strVal(model.name_or_path, "Qwen/Qwen3-8B"),
-                              task: role.key === "reward_model" ? "sequence-classification" : "causal-language-model",
-                            });
-                          }
-                        }}
-                      >
-                        {enabled ? "Remove" : "+ Attach"}
-                      </button>
-                    )}
-                  </div>
-                  {enabled && (
-                    <div className="form-grid form-grid-two">
-                      <label className="field field-wide">
-                        <span>{role.label} name_or_path</span>
-                        <input
-                          aria-label={`${role.label} name_or_path`}
-                          disabled={readOnly}
-                          value={strVal(roleBlock.name_or_path)}
-                          onChange={(e) => onSetPath([role.key, "name_or_path"], e.target.value)}
-                        />
-                      </label>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="wf-section-card">
-          <div className="wf-section-title">Quantization (PTQ / TurboQuant KV / QAT)</div>
-          <div className="form-grid form-grid-two">
-            <label className="field">
-              <span>Model weight quantization</span>
-              <select
-                aria-label="Model weight quantization"
-                disabled={readOnly}
-                value={strVal(quantModel.quant_type, "")}
-                onChange={(e) =>
-                  e.target.value
-                    ? onSetPath(["quantization", "model", "quant_type"], e.target.value)
-                    : onDeletePath(["quantization", "model"])
-                }
-              >
-                <option value="">Disabled (full precision)</option>
-                <option value="nf4">NF4 (4-bit)</option>
-                <option value="affine">Affine (4/8-bit)</option>
-                <option value="mxfp4">MXFP4</option>
-                <option value="mxfp8">MXFP8</option>
-                <option value="nvfp8">NVFP8</option>
-              </select>
-            </label>
-            <label className="field">
-              <span>KV Cache quantization</span>
-              <select
-                aria-label="KV cache quantization"
-                disabled={readOnly}
-                value={strVal(quantKv.quant_type, "")}
-                onChange={(e) =>
-                  e.target.value
-                    ? onSetPath(["quantization", "kv_cache", "quant_type"], e.target.value)
-                    : onDeletePath(["quantization", "kv_cache"])
-                }
-              >
-                <option value="">Disabled</option>
-                <option value="turboquant">TurboQuant</option>
-                <option value="fp8">FP8</option>
-                <option value="int8">INT8</option>
-              </select>
-            </label>
-            <label className="checkbox-field field-wide">
-              <input
-                type="checkbox"
-                disabled={readOnly}
-                checked={Boolean(quantTrain.enabled)}
-                onChange={(e) =>
-                  e.target.checked
-                    ? onSetPath(["quantization", "training", "enabled"], true)
-                    : onDeletePath(["quantization", "training"])
-                }
-              />
-              <span>
-                <strong>Enable QAT / Quantized Training rules</strong>
-                <small>Applies SpectraX quantization rules before state creation.</small>
-              </span>
-            </label>
-          </div>
-        </div>
-
-        {searchableModelFields.length > 0 && (
-          <div className="wf-section-card">
-            <button
-              type="button"
-              className="wf-drawer-toggle"
-              aria-expanded={showAllModelParams}
-              onClick={() => setShowAllModelParams((v) => !v)}
-            >
-              <SlidersHorizontal size={13} aria-hidden="true" />
-              All Model / Loader / Sharding Parameters ({searchableModelFields.length})
-            </button>
-            {showAllModelParams && (
-              <div className="wf-drawer-body">
-                <input
-                  type="search"
-                  className="wf-drawer-search"
-                  placeholder="Search model, loader, sharding, quantization fields…"
-                  value={paramSearch}
-                  onChange={(e) => setParamSearch(e.target.value)}
-                />
-                <div className="wf-param-list">
-                  {searchableModelFields.slice(0, 40).map((item) => {
-                    const current = getAtPath(config, [item.section, item.name]);
-                    return (
-                      <div key={`${item.section}.${item.name}`} className="wf-param-row">
-                        <div>
-                          <code>
-                            {item.section}.{item.name}
-                          </code>
-                          {item.meta?.type && <small className="wf-param-type">{item.meta.type}</small>}
-                        </div>
-                        <input
-                          disabled={readOnly}
-                          value={
-                            current === undefined ? "" : typeof current === "string" ? current : JSON.stringify(current)
-                          }
-                          placeholder={item.meta?.default !== undefined ? String(item.meta.default) : "unset"}
-                          onChange={(e) => {
-                            const raw = e.target.value.trim();
-                            if (!raw) {
-                              onDeletePath([item.section, item.name]);
-                              return;
-                            }
-                            if (raw === "true") onSetPath([item.section, item.name], true);
-                            else if (raw === "false") onSetPath([item.section, item.name], false);
-                            else if (/^-?\d+(\.\d+)?$/.test(raw)) onSetPath([item.section, item.name], Number(raw));
-                            else onSetPath([item.section, item.name], raw);
-                          }}
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
+        <F.Header kind="model" />
+        <F.Card title="Primary Model & Precision" specs={PRIMARY_FIELDS} bind={bind} readOnly={readOnly} />
+        <F.Card
+          title="6-Axis Sharding Mesh (pp · dp · fsdp · ep · tp · sp)"
+          hint="Use -1 on one axis to fill all remaining visible chips."
+        >
+          <div className="wf-axis-grid">{AXIS_NAMES.map(axisCell)}</div>
+        </F.Card>
+        <F.Card title="Auxiliary Model Roles">
+          <div className="wf-aux-list">{AUX_ROLES.map(auxRow)}</div>
+        </F.Card>
+        <F.Card title="Quantization (PTQ / TurboQuant KV / QAT)" specs={QUANT_FIELDS} bind={bind} readOnly={readOnly} />
+        {allItems.length > 0 && (
+          <F.ParamDrawer
+            title={drawerTitle}
+            ph={drawerPh}
+            items={allItems}
+            limit={40}
+            bind={bind}
+            readOnly={readOnly}
+          />
         )}
       </div>
     );
   }
 
   // focusSection === "data"
-  const mixture = asObj(config.mixture);
-  const informs = Array.isArray(mixture.informs) ? (mixture.informs as Array<Record<string, unknown>>) : [];
-  const trainer = asObj(config.trainer);
-  const registeredEnvs = (catalog.environments?.registered ?? [])
-    .map((e) => ({ id: catalogEntryId(e), summary: catalogEntrySummary(e) }))
-    .filter((e) => Boolean(e.id));
+  const rawInf = F.asObj(config.mixture).informs;
+  const informs = Array.isArray(rawInf) ? (rawInf as Array<Record<string, unknown>>) : [];
+  const envs = (catalog.environments?.registered ?? []).flatMap((e) => {
+    const id = catalogEntryId(e);
+    return id ? [{ id, label: catalogEntrySummary(e) }] : [];
+  });
   const boundHooks = runtime.python_hooks.filter(
-    (h) => h.enabled && (h.target === "reward_func" || h.target === "env_factory" || h.target === "data_transform"),
+    (h) => h.enabled && ["reward_func", "env_factory", "data_transform"].includes(h.target),
   );
-
-  const updateInform = (idx: number, key: string, value: string) => {
-    const next = informs.map((item, i) => (i === idx ? { ...item, [key]: value } : item));
-    onSetPath(["mixture", "informs"], next);
-  };
-
-  const addInform = () => {
-    onSetPath(
-      ["mixture", "informs"],
-      [...informs, { type: "huggingface", data_files: "", split: "train", content_field: "messages" }],
+  const setInforms = (next: Array<Record<string, unknown>>) => onSetPath(["mixture", "informs"], next);
+  const envFields = F.fields(ENV_TABLE, { "trainer.environment": { list: ["wf-env-presets", envs] } });
+  const addInform = () =>
+    setInforms([...informs, { type: "huggingface", data_files: "", split: "train", content_field: "messages" }]);
+  const informRow = (inform: Record<string, unknown>, idx: number) => {
+    const n = idx + 1;
+    const infBind = F.objBinding(inform, (p) => setInforms(informs.map((it, i) => (i === idx ? { ...it, ...p } : it))));
+    const rm = () => setInforms(informs.filter((_, i) => i !== idx));
+    return (
+      <div key={idx} className="wf-inline-composer">
+        <div className="wf-section-head-row">
+          <strong>Source #{n}</strong>
+          {!readOnly && <F.RemoveBtn label={`Remove dataset source ${n}`} onClick={rm} />}
+        </div>
+        <F.FieldGrid readOnly={readOnly} bind={infBind} specs={F.fields(INFORM_TPL.replaceAll("{n}", String(n)))} />
+      </div>
     );
   };
-
-  const removeInform = (idx: number) => {
-    onSetPath(
-      ["mixture", "informs"],
-      informs.filter((_, i) => i !== idx),
-    );
-  };
+  const addBtn = !readOnly && <F.Btn icon={Plus} size={12} v="mini" onClick={addInform} label="Add dataset" />;
+  const hookChips = boundHooks.map((h) => [h.id, `${h.target}: ${h.label}`] as const);
 
   return (
     <div className="wf-inspector-stack">
-      <div className="wf-inspector-header">
-        <span className="wf-inspector-icon wf-icon-hook">
-          <Database size={15} aria-hidden="true" />
-        </span>
-        <div>
-          <h3>Data Mixture &amp; RL Environments</h3>
-          <p>EasyData dataset sources, sequence packing, and Online RL / AgentFlow environments.</p>
-        </div>
-      </div>
-
-      <div className="wf-section-card">
-        <div className="wf-section-head-row">
-          <div className="wf-section-title">Dataset Sources ({informs.length})</div>
-          {!readOnly && (
-            <button type="button" className="button button-secondary wf-mini-btn" onClick={addInform}>
-              <Plus size={12} aria-hidden="true" />
-              Add dataset
-            </button>
-          )}
-        </div>
-
+      <F.Header kind="data" />
+      <F.Card title={`Dataset Sources (${informs.length})`} action={addBtn}>
         {informs.length === 0 ? (
           <p className="field-hint">
             No dataset sources configured yet. Add a Hugging Face, Parquet, JSON, or CSV source.
           </p>
         ) : (
-          <div className="wf-item-list">
-            {informs.map((inform, idx) => (
-              <div key={idx} className="wf-inline-composer">
-                <div className="wf-section-head-row">
-                  <strong>Source #{idx + 1}</strong>
-                  {!readOnly && (
-                    <button
-                      type="button"
-                      className="icon-button icon-button-small"
-                      aria-label={`Remove dataset source ${idx + 1}`}
-                      onClick={() => removeInform(idx)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  )}
-                </div>
-                <div className="form-grid form-grid-two">
-                  <label className="field">
-                    <span>Type</span>
-                    <select
-                      aria-label={`Dataset ${idx + 1} type`}
-                      disabled={readOnly}
-                      value={strVal(inform.type, "huggingface")}
-                      onChange={(e) => updateInform(idx, "type", e.target.value)}
-                    >
-                      <option value="huggingface">huggingface</option>
-                      <option value="parquet">parquet</option>
-                      <option value="json">json</option>
-                      <option value="csv">csv</option>
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span>Split</span>
-                    <input
-                      aria-label={`Dataset ${idx + 1} split`}
-                      disabled={readOnly}
-                      value={strVal(inform.split, "train")}
-                      onChange={(e) => updateInform(idx, "split", e.target.value)}
-                    />
-                  </label>
-                  <label className="field field-wide">
-                    <span>data_files (HF repo ID or gs:// / local path)</span>
-                    <input
-                      aria-label={`Dataset ${idx + 1} data_files`}
-                      disabled={readOnly}
-                      value={strVal(inform.data_files)}
-                      onChange={(e) => updateInform(idx, "data_files", e.target.value)}
-                      placeholder="trl-lib/Capybara or gs://bucket/train/*.parquet"
-                    />
-                  </label>
-                  <label className="field field-wide">
-                    <span>content_field</span>
-                    <input
-                      aria-label={`Dataset ${idx + 1} content_field`}
-                      disabled={readOnly}
-                      value={strVal(inform.content_field)}
-                      onChange={(e) => updateInform(idx, "content_field", e.target.value)}
-                      placeholder="messages, text, or prompt"
-                    />
-                  </label>
-                </div>
-              </div>
-            ))}
-          </div>
+          <div className="wf-item-list">{informs.map(informRow)}</div>
         )}
-
-        <div className="form-grid form-grid-two">
-          <label className="checkbox-field">
-            <input
-              type="checkbox"
-              disabled={readOnly}
-              checked={Boolean(mixture.pack_tokens)}
-              onChange={(e) => onSetPath(["mixture", "pack_tokens"], e.target.checked)}
-            />
-            <span>
-              <strong>Sequence packing (pack_tokens)</strong>
-              <small>Packs short examples tightly to maximize TPU/GPU utilization.</small>
-            </span>
-          </label>
-          <label className="checkbox-field">
-            <input
-              type="checkbox"
-              disabled={readOnly}
-              checked={Boolean(mixture.use_sharded_source)}
-              onChange={(e) => onSetPath(["mixture", "use_sharded_source"], e.target.checked)}
-            />
-            <span>
-              <strong>Sharded streaming source</strong>
-              <small>Stream large Parquet datasets with row-group shuffling.</small>
-            </span>
-          </label>
-        </div>
-      </div>
-
-      <div className="wf-section-card">
-        <div className="wf-section-title">RL &amp; AgentFlow Environment</div>
-        <div className="form-grid form-grid-two">
-          <label className="field">
-            <span>Environment preset</span>
-            <input
-              aria-label="RL environment"
-              list="wf-env-presets"
-              disabled={readOnly}
-              value={strVal(trainer.environment)}
-              onChange={(e) =>
-                e.target.value.trim()
-                  ? onSetPath(["trainer", "environment"], e.target.value.trim())
-                  : onDeletePath(["trainer", "environment"])
-              }
-              placeholder="math_verify, python_tir, swe_repo…"
-            />
-            <datalist id="wf-env-presets">
-              {registeredEnvs.map((env) => (
-                <option key={env.id} value={env.id} label={env.summary} />
-              ))}
-            </datalist>
-          </label>
-          <label className="field">
-            <span>Environment backend</span>
-            <select
-              aria-label="Environment backend"
-              disabled={readOnly}
-              value={strVal(trainer.environment_backend, "")}
-              onChange={(e) =>
-                e.target.value
-                  ? onSetPath(["trainer", "environment_backend"], e.target.value)
-                  : onDeletePath(["trainer", "environment_backend"])
-              }
-            >
-              <option value="">Default / auto</option>
-              <option value="local">local</option>
-              <option value="kiri">kiri</option>
-              <option value="docker">docker</option>
-              <option value="auto">auto</option>
-            </select>
-          </label>
-          <label className="field field-wide">
-            <span>PrimeHub environments (comma-separated, optional)</span>
-            <input
-              aria-label="PrimeHub environments"
-              disabled={readOnly}
-              value={Array.isArray(trainer.prime_hub_envs) ? (trainer.prime_hub_envs as string[]).join(", ") : ""}
-              onChange={(e) => {
-                const items = e.target.value
-                  .split(",")
-                  .map((s) => s.trim())
-                  .filter(Boolean);
-                if (items.length > 0) onSetPath(["trainer", "prime_hub_envs"], items);
-                else onDeletePath(["trainer", "prime_hub_envs"]);
-              }}
-              placeholder="primeintellect/math-python"
-            />
-          </label>
-        </div>
-
-        {boundHooks.length > 0 && (
+        <F.FieldGrid specs={DATA_FLAGS} bind={bind} readOnly={readOnly} />
+      </F.Card>
+      <F.Card title="RL & AgentFlow Environment" specs={envFields} bind={bind} readOnly={readOnly}>
+        {hookChips.length > 0 && (
           <div className="wf-bound-hooks-note">
             <strong>Python hooks wired here:</strong>
-            <div className="wf-chip-row">
-              {boundHooks.map((h) => (
-                <span key={h.id} className="wf-pill wf-pill-hook">
-                  {h.target}: {h.label}
-                </span>
-              ))}
-            </div>
+            <F.ChipList pillClass="wf-pill-hook" readOnly items={hookChips} />
           </div>
         )}
-      </div>
+      </F.Card>
     </div>
   );
 }
