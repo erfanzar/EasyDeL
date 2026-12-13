@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { observeThemeMode } from "../lib/useThemeMode";
+import { mountResponsiveCanvas } from "../lib/useThemeMode";
 import type { RunHistogramsResponse } from "../types";
 
 const PAD = { left: 48, right: 12, top: 12, bottom: 38 };
@@ -41,24 +41,17 @@ export function Heatmap({ data }: { data: RunHistogramsResponse }) {
     const last = columns[columns.length - 1].x;
     return columns.map((c) => fraction(c.x, first, last));
   }, [columns]);
+  const maxCount = useMemo(() => {
+    let max = 0;
+    for (const col of columns) for (const count of col.counts) if (count > max) max = count;
+    return max;
+  }, [columns]);
   const safeHovered = hovered !== null && hovered >= 0 && hovered < columns.length ? hovered : null;
 
   useEffect(() => {
     const element = canvas.current;
     if (!element || !columns.length || data.edges.length < 2) return;
-    const draw = () => {
-      const width = Math.max(220, element.parentElement?.clientWidth ?? 0);
-      const ratio = globalThis.devicePixelRatio || 1;
-      element.width = Math.round(width * ratio);
-      element.height = Math.round(HEIGHT * ratio);
-      element.style.width = `${width}px`;
-      element.style.height = `${HEIGHT}px`;
-      const ctx = element.getContext("2d");
-      if (!ctx) return;
-      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-      ctx.clearRect(0, 0, width, HEIGHT);
-      const style = getComputedStyle(element);
-      const token = (name: string) => style.getPropertyValue(name).trim();
+    return mountResponsiveCanvas(element, HEIGHT, (ctx, width, token) => {
       const first = columns[0].x;
       const last = columns[columns.length - 1].x;
       const lo = data.edges[0];
@@ -67,8 +60,6 @@ export function Heatmap({ data }: { data: RunHistogramsResponse }) {
       const plotHeight = HEIGHT - PAD.top - PAD.bottom;
       const sx = (pos: number) => PAD.left + pos * plotWidth;
       const sy = (y: number) => PAD.top + (1 - fraction(y, lo, hi)) * plotHeight;
-      let max = 0;
-      for (const col of columns) for (const count of col.counts) if (count > max) max = count;
 
       ctx.fillStyle = token("--accent");
       columns.forEach((column, i) => {
@@ -76,8 +67,8 @@ export function Heatmap({ data }: { data: RunHistogramsResponse }) {
         const right = i === columns.length - 1 ? 1 : (positions[i] + positions[i + 1]) / 2;
         const w = Math.max(0.5, sx(right) - sx(left));
         column.counts.forEach((count, j) => {
-          if (count <= 0 || max <= 0 || j + 1 >= data.edges.length) return;
-          ctx.globalAlpha = Math.pow(count / max, 0.6);
+          if (count <= 0 || maxCount <= 0 || j + 1 >= data.edges.length) return;
+          ctx.globalAlpha = Math.pow(count / maxCount, 0.6);
           ctx.fillRect(sx(left), sy(data.edges[j + 1]), w, Math.max(0.5, sy(data.edges[j]) - sy(data.edges[j + 1])));
         });
       });
@@ -111,18 +102,8 @@ export function Heatmap({ data }: { data: RunHistogramsResponse }) {
         }
       }
       ctx.fillText(data.x, PAD.left + plotWidth / 2, HEIGHT - 4);
-    };
-    draw();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(draw);
-    if (element.parentElement) observer?.observe(element.parentElement);
-    const disconnectTheme = observeThemeMode(draw);
-    globalThis.addEventListener("resize", draw);
-    return () => {
-      observer?.disconnect();
-      disconnectTheme();
-      globalThis.removeEventListener("resize", draw);
-    };
-  }, [data, columns, positions, safeHovered]);
+    });
+  }, [data, columns, positions, maxCount, safeHovered]);
 
   const active = safeHovered === null ? null : columns[safeHovered];
   return (
@@ -138,11 +119,15 @@ export function Heatmap({ data }: { data: RunHistogramsResponse }) {
           const bounds = e.currentTarget.getBoundingClientRect();
           const plotWidth = Math.max(1, (bounds.width || e.currentTarget.clientWidth || 220) - PAD.left - PAD.right);
           const p = Math.max(0, Math.min(1, (e.clientX - bounds.left - PAD.left) / plotWidth));
-          let closest = 0;
-          for (let i = 1; i < positions.length; i++) {
-            if (Math.abs(positions[i] - p) < Math.abs(positions[closest] - p)) closest = i;
+          let loIdx = 0;
+          let hiIdx = positions.length - 1;
+          while (loIdx < hiIdx) {
+            const mid = (loIdx + hiIdx) >> 1;
+            if (positions[mid] < p) loIdx = mid + 1;
+            else hiIdx = mid;
           }
-          setHovered(closest);
+          const prev = loIdx > 0 ? loIdx - 1 : 0;
+          setHovered(Math.abs(positions[prev] - p) <= Math.abs(positions[loIdx] - p) ? prev : loIdx);
         }}
         onMouseLeave={() => setHovered(null)}
         onKeyDown={(e) => {

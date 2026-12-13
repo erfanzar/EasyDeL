@@ -6,7 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type BlobLoader, useRunBlob } from "../components/BlobMedia";
 import { TrackingState } from "../components/TrackingState";
-import { observeThemeMode } from "../lib/useThemeMode";
+import { mountResponsiveCanvas } from "../lib/useThemeMode";
 import type * as T from "../types";
 import * as U from "../components/ui";
 
@@ -48,23 +48,11 @@ function RolloutTracks({
   useEffect(() => {
     const el = canvas.current;
     if (!el) return;
-    const draw = () => {
-      const width = Math.max(220, el.parentElement?.clientWidth ?? 0),
-        height = Math.max(1, names.length) * ROW + 22,
-        ratio = globalThis.devicePixelRatio || 1;
-      el.width = Math.round(width * ratio);
-      el.height = Math.round(height * ratio);
-      el.style.width = `${width}px`;
-      el.style.height = `${height}px`;
-      const ctx = el.getContext("2d");
-      if (!ctx) return;
-      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-      ctx.clearRect(0, 0, width, height);
-      const style = getComputedStyle(el),
-        tok = (n: string) => style.getPropertyValue(n).trim();
-      const plotW = Math.max(1, width - LEFT - RIGHT),
-        safeLen = Math.max(1, rollout.length),
-        sx = (s: number) => LEFT + (s / Math.max(1, rollout.length - 1)) * plotW;
+    const height = Math.max(1, names.length) * ROW + 22;
+    return mountResponsiveCanvas(el, height, (ctx, width, tok) => {
+      const plotW = Math.max(1, width - LEFT - RIGHT);
+      const safeLen = Math.max(1, rollout.length);
+      const sx = (s: number) => LEFT + (s / Math.max(1, rollout.length - 1)) * plotW;
       const line = (x1: number, y1: number, x2: number, y2: number, color: string) => {
         ctx.strokeStyle = color;
         ctx.beginPath();
@@ -88,12 +76,12 @@ function RolloutTracks({
           });
           return;
         }
-        const vals = rollout.tracks[name] ?? [],
-          fin = vals.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+        const vals = rollout.tracks[name] ?? [];
+        const fin = vals.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
         if (!fin.length) return;
-        const lo = name === "reward" ? Math.min(0, ...fin) : Math.min(...fin),
-          hi = name === "reward" ? Math.max(0, ...fin) : Math.max(...fin),
-          scale = Math.max(Math.abs(lo), Math.abs(hi)) || 1;
+        const lo = name === "reward" ? Math.min(0, ...fin) : Math.min(...fin);
+        const hi = name === "reward" ? Math.max(0, ...fin) : Math.max(...fin);
+        const scale = Math.max(Math.abs(lo), Math.abs(hi)) || 1;
         const sy = (v: number) =>
           top + 5 + (lo === hi ? 0.5 : (hi / scale - v / scale) / (hi / scale - lo / scale)) * (ROW - 10);
         ctx.strokeStyle = tok(name === "entropy" ? "--violet" : "--accent");
@@ -120,17 +108,7 @@ function RolloutTracks({
       ctx.fillStyle = tok("--text-soft");
       ctx.fillText("0", LEFT, height - 4);
       ctx.fillText(String(maxStep), width - RIGHT - 28, height - 4);
-    };
-    draw();
-    const obs = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(draw);
-    if (el.parentElement) obs?.observe(el.parentElement);
-    const offTheme = observeThemeMode(draw);
-    globalThis.addEventListener("resize", draw);
-    return () => {
-      obs?.disconnect();
-      offTheme();
-      globalThis.removeEventListener("resize", draw);
-    };
+    });
   }, [rollout, position, names, maxStep]);
 
   return (
