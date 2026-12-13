@@ -641,6 +641,42 @@ def test_save_load_preserves_pgle_self_kl_bypass_fields(tmp_path):
     assert GRPOConfig.from_dict(grpo_args.to_dict()).ref_bypass_loop_core is True
 
 
+def test_save_load_preserves_grpo_loop_rltt_aux_weight(tmp_path):
+    """``GRPOConfig.loop_rltt_aux_weight`` validates bounds, rejects invalid combos, and roundtrips cleanly."""
+    from easydel.infra.mixins.looping import capture_loop_aux_states, get_capture_loop_aux_states
+    from easydel.trainers.group_relative_policy_optimization.grpo_config import GRPOConfig
+
+    assert GRPOConfig().loop_rltt_aux_weight == 0.0
+    grpo_args = GRPOConfig(
+        loop_rltt_aux_weight=0.25,
+        loss_type="dapo",
+        importance_sampling_level="sequence",
+        save_directory=str(tmp_path / "grpo_rltt"),
+    )
+    grpo_path = tmp_path / "grpo_rltt_args.json"
+    grpo_args.save_arguments(grpo_path)
+    loaded = TrainingArguments.load_arguments(grpo_path)
+    assert isinstance(loaded, GRPOConfig)
+    assert loaded.loop_rltt_aux_weight == pytest.approx(0.25)
+    assert loaded.to_dict() == grpo_args.to_dict()
+    assert GRPOConfig.from_dict(grpo_args.to_dict()).loop_rltt_aux_weight == pytest.approx(0.25)
+
+    for bad in (-0.1, 1.0, 1.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="loop_rltt_aux_weight"):
+            GRPOConfig(loop_rltt_aux_weight=bad)
+
+    with pytest.raises(ValueError, match="prefix_shared_forward"):
+        GRPOConfig(loop_rltt_aux_weight=0.2, prefix_shared_forward=True)
+
+    assert get_capture_loop_aux_states() is None
+    with capture_loop_aux_states(True):
+        assert get_capture_loop_aux_states() is True
+        with capture_loop_aux_states(False):
+            assert get_capture_loop_aux_states() is False
+        assert get_capture_loop_aux_states() is True
+    assert get_capture_loop_aux_states() is None
+
+
 def test_unused_logwatcher_import_is_available():
     """LogWatcher is importable so future tests can extend watcher coverage."""
     assert LogWatcher is not None

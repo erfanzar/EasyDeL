@@ -36,6 +36,7 @@ from easydel.infra.utils import ArrayParam
 logger = get_logger(__name__)
 
 _BYPASS_LOOP_CORE: ContextVar[bool] = ContextVar("easydel_bypass_loop_core", default=False)
+_CAPTURE_LOOP_AUX_STATES: ContextVar[bool | None] = ContextVar("easydel_capture_loop_aux_states", default=None)
 
 _LOOP_RESIDUAL_PROJ_SUFFIXES: tuple[tuple[str, ...], ...] = (
     ("self_attn", "o_proj", "weight"),
@@ -69,6 +70,29 @@ def bypass_loop_core(enabled: bool = True) -> tp.Iterator[None]:
         yield
     finally:
         _BYPASS_LOOP_CORE.reset(token)
+
+
+def get_capture_loop_aux_states() -> bool | None:
+    """Return the active :func:`capture_loop_aux_states` override (``None`` defers to config)."""
+    return _CAPTURE_LOOP_AUX_STATES.get()
+
+
+@contextmanager
+def capture_loop_aux_states(enabled: bool | None = True) -> tp.Iterator[None]:
+    """Override whether looped backbones compute intermediate-pass coda hidden states.
+
+    Used by RLTT trajectory-weighted GRPO/GSPO (``loop_rltt_aux_weight > 0``) to
+    request intermediate-pass hidden states on policy scoring passes while suppressing
+    unnecessary auxiliary coda passes during reference-policy scoring or standard RL.
+    Passing ``None`` restores the default config-driven behavior
+    (``config.loop_aux_step_loss_weight > 0``).
+    """
+    value = None if enabled is None else bool(enabled)
+    token = _CAPTURE_LOOP_AUX_STATES.set(value)
+    try:
+        yield
+    finally:
+        _CAPTURE_LOOP_AUX_STATES.reset(token)
 
 
 def _zero_init_core_residual_projections(core_layers: nn.ModuleList) -> None:
@@ -131,6 +155,7 @@ def materialize_missing_loop_state(
     zero_init_residual = bool(getattr(text_config, "loop_zero_init_residual_proj", True))
     src_start = int(text_config.resolved_loop_source_start_layer) if is_expanded else 0
     init_biases = text_config.resolved_loop_gate_init_biases
+    reentry_init_bias = float(getattr(text_config, "loop_reentry_init_bias", 0.0))
     str_key_to_val: dict[tuple[str, ...], tp.Any] = {tuple(str(p) for p in k): v for k, v in state.items()}
 
     added = 0
@@ -202,6 +227,12 @@ def materialize_missing_loop_state(
             if len(str_parts) >= 2 and str_parts[-2:] == ("proj", "bias"):
                 bias_val = float(init_biases[gate_idx])
                 state[key] = np.full(leaf.shape, bias_val, dtype=np.float32)
+            else:
+                state[key] = np.zeros(leaf.shape, dtype=np.float32)
+            added += 1
+        elif "loop_reentry_gates" in str_parts:
+            if len(str_parts) >= 2 and str_parts[-2:] == ("proj", "bias"):
+                state[key] = np.full(leaf.shape, reentry_init_bias, dtype=np.float32)
             else:
                 state[key] = np.zeros(leaf.shape, dtype=np.float32)
             added += 1
@@ -294,6 +325,26 @@ class LoopTransformerMixin:
                     for it in range(self.config.num_loop_iterations)
                 ]
             )
+            reentry_mode = str(getattr(self.config, "loop_reentry_mode", "none") or "none")
+            if reentry_mode == "gated" and int(self.config.num_loop_iterations) > 1:
+                reentry_bias = float(getattr(self.config, "loop_reentry_init_bias", 0.0))
+                self.loop_reentry_gates = nn.ModuleList(
+                    [
+                        LoopGate(
+                            config=self.config,
+                            init_bias=reentry_bias,
+                            dtype=self.dtype,
+                            param_dtype=self.param_dtype,
+                            precision=self.precision,
+                            pass_index=100 + it,
+                            norm_cls=norm_cls,
+                            rngs=rngs,
+                        )
+                        for it in range(int(self.config.num_loop_iterations) - 1)
+                    ]
+                )
+            else:
+                self.loop_reentry_gates = None
             if self.config.loop_use_iteration_embedding:
                 self.loop_iter_embeddings = ArrayParam.bound(
                     shape=(self.config.num_loop_iterations, self.config.hidden_size),
@@ -320,6 +371,7 @@ class LoopTransformerMixin:
                 self.loop_core_layers = None
         else:
             self.loop_gates = None
+            self.loop_reentry_gates = None
             self.loop_iter_embeddings = None
             self.loop_core_layers = None
 
@@ -358,12 +410,8 @@ class LoopTransformerMixin:
         output_hidden_states: bool = False,
         output_attentions: bool = False,
         output_router_logits: bool = False,
-    ) -> tuple[
-        Float[Array, "batch seq_len hidden_dim"],
-        tuple[Float[Array, "batch seq_len hidden_dim"], ...] | None,
-        tuple[tp.Any, ...] | None,
-        tuple[tp.Any, ...] | None,
-    ]:
+        return_loop_aux_states: bool = False,
+    ) -> tuple[tp.Any, ...]:
         """Execute Prelude + ``K``-pass gated Loop Core + Coda over ``layers``.
 
         Args:
@@ -406,6 +454,17 @@ class LoopTransformerMixin:
         num_loops = int(cfg.num_loop_iterations)
         use_hybrid_kv = getattr(cfg, "loop_kv_cache_mode", "separate") == "hybrid_sliding_window"
         iter_embeddings = getattr(self, "loop_iter_embeddings", None)
+        reentry_gates = getattr(self, "loop_reentry_gates", None)
+        capture_aux_override = _CAPTURE_LOOP_AUX_STATES.get()
+        want_loop_aux = bool(
+            return_loop_aux_states
+            and num_loops > 1
+            and (
+                capture_aux_override
+                if capture_aux_override is not None
+                else float(getattr(cfg, "loop_aux_step_loss_weight", 0.0) or 0.0) > 0.0
+            )
+        )
 
         if is_expanded:
             core_layers_attr = getattr(self, "loop_core_layers", None)
@@ -461,8 +520,10 @@ class LoopTransformerMixin:
 
             if stop_grad_prelude:
                 hidden_states = jax.lax.stop_gradient(hidden_states)
+            x0_prelude = hidden_states
 
             # 2. Scanned Loop Core: shared layers or dedicated expanded core x num_loops
+            aux_pass_inputs: list[Array] = []
             if not bypass_core:
                 n_core_full = sum(1 for phys_idx in core_phys_indices if cfg.is_full_attention_layer(phys_idx))
                 all_core_full = n_core_full == len(core_list)
@@ -493,6 +554,13 @@ class LoopTransformerMixin:
 
                 for loop_it in range(num_loops):
                     x_prev = hidden_states
+                    if loop_it > 0 and reentry_gates is not None:
+                        hidden_states = reentry_gates[loop_it - 1](x0_prelude, x_prev)
+                        hidden_states = apply_logical_sharding(
+                            hidden_states,
+                            dynamic_axes=common_types.HiddenStateSharding,
+                            partition_manager=cfg.runtime_sharding_resolver,
+                        )
                     if iter_embeddings is not None:
                         hidden_states = hidden_states + iter_embeddings.value[loop_it].astype(hidden_states.dtype)
                     if use_hybrid_kv and n_core_full > 0 and loop_it == 0:
@@ -554,15 +622,33 @@ class LoopTransformerMixin:
                         dynamic_axes=common_types.HiddenStateSharding,
                         partition_manager=cfg.runtime_sharding_resolver,
                     )
+                    if want_loop_aux and loop_it < num_loops - 1:
+                        aux_pass_inputs.append(hidden_states)
 
             # 3. Scanned Coda: layers [coda_start, num_hidden_layers)
-            if coda_start < len(layers):
-                hidden_states = nn.ModuleList(list(layers[coda_start:])).scan(
+            coda_list = nn.ModuleList(list(layers[coda_start:])) if coda_start < len(layers) else None
+            if coda_list is not None:
+                hidden_states = coda_list.scan(
                     _plain_scan_step,
                     hidden_states,
                     trace=False,
                     **scan_kwargs,
                 )
+            loop_aux_states: tuple[Array, ...] | None = None
+            if aux_pass_inputs:
+                aux_coda_outs = []
+                for aux_h in aux_pass_inputs:
+                    if coda_list is not None:
+                        aux_h = coda_list.scan(
+                            _plain_scan_step,
+                            aux_h,
+                            trace=False,
+                            **scan_kwargs,
+                        )
+                    aux_coda_outs.append(aux_h)
+                loop_aux_states = tuple(aux_coda_outs)
+            if return_loop_aux_states:
+                return hidden_states, all_hidden_states, all_attentions, all_router_logits, loop_aux_states
             return hidden_states, all_hidden_states, all_attentions, all_router_logits
 
         pass1_kv_streams: dict[int, tuple] = {}
@@ -612,17 +698,26 @@ class LoopTransformerMixin:
 
         if stop_grad_prelude:
             hidden_states = jax.lax.stop_gradient(hidden_states)
+        x0_prelude = hidden_states
 
         # 2. Loop Core: shared layers or dedicated expanded core x num_loops with Gated Progressive Updates
         # Never inject stochastic-rounding dither into KV-cached autoregressive inference/rollouts
         # (e.g. eSurge rollouts sharing a live policy module during online RL).
+        has_active_cache = cv is not None and any(v is not None for v in cv)
+        aux_pass_inputs_ns: list[Array] = []
         if bypass_core:
             cache_slot += num_loops * len(core_list)
         else:
-            has_active_cache = cv is not None and any(v is not None for v in cv)
             gate_det = True if has_active_cache else None
             for loop_it in range(num_loops):
                 x_prev = hidden_states
+                if loop_it > 0 and reentry_gates is not None:
+                    hidden_states = reentry_gates[loop_it - 1](x0_prelude, x_prev, deterministic=gate_det)
+                    hidden_states = apply_logical_sharding(
+                        hidden_states,
+                        dynamic_axes=common_types.HiddenStateSharding,
+                        partition_manager=cfg.runtime_sharding_resolver,
+                    )
                 if iter_embeddings is not None:
                     hidden_states = hidden_states + iter_embeddings.value[loop_it].astype(hidden_states.dtype)
                 for core_block, phys_idx in zip(core_list, core_phys_indices, strict=True):
@@ -648,12 +743,25 @@ class LoopTransformerMixin:
                     dynamic_axes=common_types.HiddenStateSharding,
                     partition_manager=cfg.runtime_sharding_resolver,
                 )
+                if want_loop_aux and not has_active_cache and loop_it < num_loops - 1:
+                    aux_pass_inputs_ns.append(hidden_states)
 
         # 3. Coda: layers [coda_start, num_hidden_layers)
         for phys_idx in range(coda_start, len(layers)):
             hidden_states, cv, _ = _run_block(layers[phys_idx], cache_slot, hidden_states, cv)
             cache_slot += 1
 
+        loop_aux_states_ns: tuple[Array, ...] | None = None
+        if aux_pass_inputs_ns:
+            aux_coda_outs_ns = []
+            for aux_h in aux_pass_inputs_ns:
+                for phys_idx in range(coda_start, len(layers)):
+                    aux_h = step_fn(layers[phys_idx], aux_h, None, None, False).hidden_states
+                aux_coda_outs_ns.append(aux_h)
+            loop_aux_states_ns = tuple(aux_coda_outs_ns)
+
+        if return_loop_aux_states:
+            return hidden_states, all_hidden_states, all_attentions, all_router_logits, loop_aux_states_ns
         return hidden_states, all_hidden_states, all_attentions, all_router_logits
 
 
@@ -845,10 +953,16 @@ def compute_loop_gate_stats(
         denom = jnp.maximum(jnp.sum(vm), 1.0)
         eps = 1e-8
 
+        reentry_gates = getattr(tm, "loop_reentry_gates", None)
         for loop_it in range(num_loops):
             x_prev = hidden_states
+            h_core_in = (
+                reentry_gates[loop_it - 1](x0_prelude, x_prev, deterministic=True)
+                if (loop_it > 0 and reentry_gates is not None)
+                else x_prev
+            )
             h_cand = _run_loop_core(
-                x_prev,
+                h_core_in,
                 loop_it=loop_it,
                 capture_pass1_kv=use_hybrid_kv and loop_it == 0,
                 use_shared_kv=use_hybrid_kv and loop_it > 0,
@@ -978,7 +1092,9 @@ def compute_loop_gate_stats(
 __all__ = (
     "LoopTransformerMixin",
     "bypass_loop_core",
+    "capture_loop_aux_states",
     "compute_loop_gate_stats",
+    "get_capture_loop_aux_states",
     "is_loop_core_bypassed",
     "materialize_missing_loop_state",
 )

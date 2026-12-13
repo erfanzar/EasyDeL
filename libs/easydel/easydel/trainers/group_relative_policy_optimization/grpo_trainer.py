@@ -2416,6 +2416,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             self.arguments.startup_behavior_k3_max,
             self.arguments.startup_behavior_tail_fraction_max,
             bool(getattr(self.arguments, "prefix_shared_forward", False)),
+            float(getattr(self.arguments, "loop_rltt_aux_weight", 0.0) or 0.0),
         )
 
     def configure_functions(self) -> TrainerConfigureFunctionOutput:
