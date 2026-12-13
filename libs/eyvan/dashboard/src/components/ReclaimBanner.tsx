@@ -14,12 +14,13 @@ const URGENT_THRESHOLD_SECONDS = 60;
 
 export function formatReclaimCountdown(remainingMs: number): string {
   if (!Number.isFinite(remainingMs) || remainingMs <= 0) return "0s";
-  const totalSeconds = Math.ceil(remainingMs / 1000);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m ${String(seconds).padStart(2, "0")}s`;
-  if (minutes > 0) return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+  const totalSeconds = Math.ceil(remainingMs / 1000),
+    hours = Math.floor(totalSeconds / 3600),
+    minutes = Math.floor((totalSeconds % 3600) / 60),
+    seconds = totalSeconds % 60;
+  const p = (n: number) => String(n).padStart(2, "0");
+  if (hours > 0) return `${hours}h ${p(minutes)}m ${p(seconds)}s`;
+  if (minutes > 0) return `${minutes}m ${p(seconds)}s`;
   return `${seconds}s`;
 }
 
@@ -43,9 +44,9 @@ function useDeadlineState(deadlineAt: string) {
   }, [deadlineMs]);
 
   if (deadlineMs === null) return null;
-  const remainingMs = Math.max(0, deadlineMs - now);
-  const remainingSec = remainingMs / 1000;
-  const expired = remainingMs <= 0;
+  const remainingMs = Math.max(0, deadlineMs - now),
+    remainingSec = remainingMs / 1000,
+    expired = remainingMs <= 0;
   return {
     remainingSec,
     expired,
@@ -53,6 +54,9 @@ function useDeadlineState(deadlineAt: string) {
     countdown: formatReclaimCountdown(remainingMs),
   };
 }
+
+const policyCls = (base: string, policy?: ReclaimPolicy | null) =>
+  `${base}${policy === "stop" ? " reclaim-policy-stop" : " reclaim-policy-requeue"}`;
 
 export interface ReclaimBannerProps {
   deadlineAt: string;
@@ -76,8 +80,8 @@ export function ReclaimBanner({
   const { remainingSec, expired, urgent, countdown } = state;
   const totalWindowSec = Math.max(graceSeconds > 0 ? graceSeconds : DEFAULT_RECLAIM_GRACE_SECONDS, remainingSec, 1);
   const remainingPct = expired ? 0 : Math.max(0, Math.min(100, Math.round((remainingSec / totalWindowSec) * 100)));
-  const policyText = reclaimPolicyLabel(policy);
-  const isVictim = role === "victim";
+  const policyText = reclaimPolicyLabel(policy),
+    isVictim = role === "victim";
   const headline =
     role === "waiting"
       ? expired
@@ -111,9 +115,7 @@ export function ReclaimBanner({
           </div>
         </div>
         {policyText && (
-          <span
-            className={`reclaim-policy-chip${policy === "stop" ? " reclaim-policy-stop" : " reclaim-policy-requeue"}`}
-          >
+          <span className={policyCls("reclaim-policy-chip", policy)}>
             {policy === "stop" ? <Square size={11} aria-hidden="true" /> : <RotateCcw size={11} aria-hidden="true" />}
             {policyText}
           </span>
@@ -188,13 +190,7 @@ export function ReclaimBadge({
         <Clock size={11} aria-hidden="true" />
         <span>{label}</span>
       </span>
-      {showPolicy && policyText && (
-        <span
-          className={`reclaim-policy-inline${policy === "stop" ? " reclaim-policy-stop" : " reclaim-policy-requeue"}`}
-        >
-          {policyText}
-        </span>
-      )}
+      {showPolicy && policyText && <span className={policyCls("reclaim-policy-inline", policy)}>{policyText}</span>}
     </span>
   );
 }

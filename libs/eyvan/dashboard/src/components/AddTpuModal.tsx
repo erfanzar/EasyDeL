@@ -4,12 +4,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { Copy, LoaderCircle } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, type FormEvent } from "react";
 
 import { useCopyFeedback } from "../lib/clipboard";
 import { errorMessage } from "../lib/errorDiagnostics";
 import type { AttachmentInput, AttachmentJob, AttachmentPlan, DiscoveredTpus } from "../types";
-import { Field, FormError, ModalShell } from "./ui";
+import * as U from "./ui";
 
 export interface AttachmentClient {
   planAttachment: (input: AttachmentInput, signal?: AbortSignal) => Promise<AttachmentPlan>;
@@ -33,17 +33,19 @@ const EMPTY_FIELDS = { target: "", fleet: "", advanced: false, project: "", zone
 export function AddTpuModal({ open, client, onClose, onConnected, initial = null }: AddTpuModalProps) {
   const connectedRef = useRef(onConnected);
   connectedRef.current = onConnected;
-  const [f, setF] = useState(EMPTY_FIELDS);
-  const [plan, setPlan] = useState<AttachmentPlan | null>(null);
-  const [job, setJob] = useState<AttachmentJob | null>(null);
-  const [recent, setRecent] = useState<AttachmentJob[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
+  const [f, patchF, setF] = U.usePatch(EMPTY_FIELDS);
+  const [st, patch] = U.usePatch({
+    plan: null as AttachmentPlan | null,
+    job: null as AttachmentJob | null,
+    recent: [] as AttachmentJob[],
+    busy: false,
+    error: null as string | null,
+    warning: null as string | null,
+  });
   const { copiedKey, copy, reset: resetCopy } = useCopyFeedback(1800);
   const progressLogRef = useRef<HTMLPreElement | null>(null);
 
-  const running = job?.status === "running";
+  const running = st.job?.status === "running";
   const input: AttachmentInput = {
     target: f.target.trim(),
     kind: f.advanced ? "tpu" : "ssh",
@@ -55,9 +57,7 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
   useEffect(() => {
     if (!open) {
       setF(EMPTY_FIELDS);
-      setPlan(null);
-      setError(null);
-      setJob(null);
+      patch({ plan: null, error: null, job: null });
       resetCopy();
       return;
     }
@@ -69,60 +69,60 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       zone: initial.zone ?? "",
       fleet: initial.fleet ?? "",
     });
-    setPlan(null);
-    setError(null);
     const ctrl = new AbortController();
-    setBusy(true);
+    patch({ plan: null, error: null, busy: true });
     client
       .planAttachment(initial, ctrl.signal)
-      .then((next) => !ctrl.signal.aborted && setPlan(next))
-      .catch((err: unknown) => !ctrl.signal.aborted && setError(errorMessage(err, ATTACH_FALLBACK)))
-      .finally(() => !ctrl.signal.aborted && setBusy(false));
+      .then((plan) => !ctrl.signal.aborted && patch({ plan }))
+      .catch((err: unknown) => !ctrl.signal.aborted && patch({ error: errorMessage(err, ATTACH_FALLBACK) }))
+      .finally(() => !ctrl.signal.aborted && patch({ busy: false }));
     return () => {
       ctrl.abort();
-      setBusy(false);
+      patch({ busy: false });
     };
-  }, [client, initial, open, resetCopy]);
+  }, [client, initial, open, patch, resetCopy, setF]);
 
   useEffect(() => {
     if (!open) return;
     const ctrl = new AbortController();
     client
       .listAttachments(ctrl.signal)
-      .then((jobs) => {
+      .then((recent) => {
         if (ctrl.signal.aborted) return;
-        setRecent(jobs);
-        if (!initial) setJob((cur) => cur ?? jobs.find((c) => c.status === "running") ?? null);
+        patch((p) => ({
+          recent,
+          ...(!initial ? { job: p.job ?? recent.find((c) => c.status === "running") ?? null } : {}),
+        }));
       })
-      .catch((err: unknown) => !ctrl.signal.aborted && setError(errorMessage(err, ATTACH_FALLBACK)));
+      .catch((err: unknown) => !ctrl.signal.aborted && patch({ error: errorMessage(err, ATTACH_FALLBACK) }));
     return () => ctrl.abort();
-  }, [client, initial, open]);
+  }, [client, initial, open, patch]);
 
   useEffect(() => {
     if (progressLogRef.current) progressLogRef.current.scrollTop = progressLogRef.current.scrollHeight;
-  }, [job?.progress.length]);
+  }, [st.job?.progress.length]);
 
   useEffect(() => {
-    if (!job || job.status !== "running") return;
+    if (!st.job || st.job.status !== "running") return;
+    const jobId = st.job.id;
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const next = await client.getAttachment(job.id, ctrl.signal);
+        const next = await client.getAttachment(jobId, ctrl.signal);
         if (ctrl.signal.aborted) return;
-        setJob(next);
-        setConnectionWarning(null);
+        patch({ job: next, warning: null });
         if (next.status === "succeeded") {
           void connectedRef
             .current()
-            .catch(() => setConnectionWarning("Connected. Refresh fleet inventory to see the new cell."));
+            .catch(() => patch({ warning: "Connected. Refresh fleet inventory to see the new cell." }));
         }
         if (next.status !== "running") return;
       } catch {
         if (ctrl.signal.aborted) return;
-        setConnectionWarning(
-          "Waiting for the local plane to reconnect. The attachment keeps running if the plane restarts.",
-        );
+        patch({
+          warning: "Waiting for the local plane to reconnect. The attachment keeps running if the plane restarts.",
+        });
       }
       if (!ctrl.signal.aborted) timer = globalThis.setTimeout(() => void poll(), 1500);
     };
@@ -131,62 +131,58 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       ctrl.abort();
       globalThis.clearTimeout(timer);
     };
-  }, [client, job?.id, job?.status]);
+  }, [client, patch, st.job?.id, st.job?.status]);
 
   const setField = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => {
-    setF((cur) => ({ ...cur, [k]: v }));
-    setPlan(null);
-    setError(null);
+    patchF({ [k]: v });
+    patch({ plan: null, error: null });
   };
 
   const preview = async (e: FormEvent) => {
     e.preventDefault();
-    setBusy(true);
-    setError(null);
-    setPlan(null);
+    patch({ busy: true, error: null, plan: null });
     try {
-      setPlan(await client.planAttachment(input));
+      patch({ plan: await client.planAttachment(input) });
     } catch (err) {
-      setError(errorMessage(err, ATTACH_FALLBACK));
+      patch({ error: errorMessage(err, ATTACH_FALLBACK) });
     } finally {
-      setBusy(false);
+      patch({ busy: false });
     }
   };
 
   const connect = async () => {
-    setBusy(true);
-    setError(null);
+    patch({ busy: true, error: null });
     try {
       const next = await client.startAttachment(input);
-      setJob(next);
+      patch({ job: next });
       if (next.status === "succeeded") await connectedRef.current();
     } catch (err) {
       try {
         const jobs = await client.listAttachments();
-        setRecent(jobs);
         const recovered = jobs.find((c) => c.target === input.target && c.status === "running");
-        if (recovered) setJob(recovered);
-        else setError(`${errorMessage(err, ATTACH_FALLBACK)} Check recent attachments before trying again.`);
+        patch(
+          recovered
+            ? { recent: jobs, job: recovered }
+            : {
+                recent: jobs,
+                error: `${errorMessage(err, ATTACH_FALLBACK)} Check recent attachments before trying again.`,
+              },
+        );
       } catch {
-        setError(`${errorMessage(err, ATTACH_FALLBACK)} Reopen Add TPU after the plane reconnects to recover the job.`);
+        patch({
+          error: `${errorMessage(err, ATTACH_FALLBACK)} Reopen Add TPU after the plane reconnects to recover the job.`,
+        });
       }
     } finally {
-      setBusy(false);
+      patch({ busy: false });
     }
   };
 
+  const { plan, job, busy, error, recent, warning } = st;
   const snippet = job?.result ? `init(fleet=${JSON.stringify(job.result.fleet)})` : "";
-  const previewFacts = plan
-    ? [
-        ["Shape", plan.summary.shape ?? "Unknown"],
-        ["Hosts", String(plan.summary.hosts)],
-        ["Capacity class", plan.summary.capacity_class ?? "Unknown"],
-        ["Endpoint mode", plan.summary.endpoint_mode ?? "Unknown"],
-      ]
-    : [];
 
   return (
-    <ModalShell
+    <U.ModalShell
       open={open}
       onClose={onClose}
       busy={busy}
@@ -198,38 +194,21 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       onSubmit={(e) => void preview(e)}
       footer={
         <>
-          <button className="button button-secondary" type="button" onClick={onClose} disabled={busy}>
-            Close
-          </button>
+          {U.btn("Close", onClose, { dis: busy })}
           {!job && (
             <>
               <button className="button button-secondary" type="submit" disabled={busy || !f.target.trim()}>
                 {busy && <LoaderCircle className="spin" size={14} />}Preview
               </button>
-              <button
-                className="button button-primary"
-                type="button"
-                onClick={() => void connect()}
-                disabled={busy || !f.target.trim()}
-              >
-                Connect
-              </button>
+              {U.pb("Connect", () => void connect(), { dis: busy || !f.target.trim() })}
             </>
           )}
-          {job && !running && (
-            <button
-              className="button button-secondary"
-              type="button"
-              onClick={() => {
-                setJob(null);
-                setPlan(null);
-                setError(null);
-                resetCopy();
-              }}
-            >
-              Attach another
-            </button>
-          )}
+          {job &&
+            !running &&
+            U.btn("Attach another", () => {
+              patch({ job: null, plan: null, error: null });
+              resetCopy();
+            })}
         </>
       }
     >
@@ -237,11 +216,11 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
         Requires a local loopback development plane and fleet-admin access. Connect may install workers, open tunnels
         and restart the local plane/agent.
       </p>
-      <FormError error={error} />
+      <U.FormError error={error} />
       {!job && (
         <>
           <div className="form-grid form-grid-two">
-            <Field label={f.advanced ? "TPU name" : "SSH host or IP"} className="field field-wide">
+            <U.Field label={f.advanced ? "TPU name" : "SSH host or IP"} className="field field-wide">
               <input
                 value={f.target}
                 placeholder={f.advanced ? "existing-tpu-vm" : "user@203.0.113.20 or 203.0.113.20"}
@@ -251,15 +230,15 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
                 autoComplete="off"
                 spellCheck={false}
               />
-            </Field>
-            <Field label="Fleet name (optional)" className="field field-wide">
+            </U.Field>
+            <U.Field label="Fleet name (optional)" className="field field-wide">
               <input
                 value={f.fleet}
                 onChange={(e) => setField("fleet", e.target.value)}
                 disabled={busy}
                 placeholder="Chosen automatically when empty"
               />
-            </Field>
+            </U.Field>
           </div>
           <label className="attachment-advanced">
             <input
@@ -272,17 +251,17 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
           </label>
           {f.advanced && (
             <div className="form-grid form-grid-two">
-              <Field label="GCP project">
+              <U.Field label="GCP project">
                 <input value={f.project} onChange={(e) => setField("project", e.target.value)} disabled={busy} />
-              </Field>
-              <Field label="Zone">
+              </U.Field>
+              <U.Field label="Zone">
                 <input
                   value={f.zone}
                   placeholder="us-east5-a"
                   onChange={(e) => setField("zone", e.target.value)}
                   disabled={busy}
                 />
-              </Field>
+              </U.Field>
             </div>
           )}
         </>
@@ -290,14 +269,12 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       {plan && !job && (
         <section className="attachment-preview" aria-label="Attachment preview">
           <h3>{plan.fleet}</h3>
-          <dl className="attachment-facts">
-            {previewFacts.map(([label, value]) => (
-              <div key={label}>
-                <dt>{label}</dt>
-                <dd>{value}</dd>
-              </div>
-            ))}
-          </dl>
+          {U.kvGrid("attachment-facts", [
+            ["Shape", plan.summary.shape ?? "Unknown"],
+            ["Hosts", String(plan.summary.hosts)],
+            ["Capacity class", plan.summary.capacity_class ?? "Unknown"],
+            ["Endpoint mode", plan.summary.endpoint_mode ?? "Unknown"],
+          ])}
           <ol className="attachment-steps">
             {plan.actions.map((action, i) => (
               <li key={`${i}-${action.step}`}>
@@ -328,25 +305,20 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
           >
             {job.progress.join("\n") || "Waiting for the attachment runner…"}
           </pre>
-          <FormError error={job.error} />
+          <U.FormError error={job.error} />
           {job.status === "succeeded" && job.result && (
             <div className="attachment-success">
               <p>{job.result.ready ? "Fleet is ready." : "Fleet registered; readiness is not yet confirmed."}</p>
               <div className="attachment-snippet">
                 <code>{snippet}</code>
-                <button
-                  className="button button-secondary"
-                  type="button"
-                  aria-label="Copy init snippet"
-                  onClick={() =>
+                {U.btn(
+                  copiedKey ? "Copied" : "Copy",
+                  () =>
                     void copy(snippet).then(
-                      (ok) => !ok && setError("Could not copy. Select the snippet to copy it manually."),
-                    )
-                  }
-                >
-                  <Copy size={14} />
-                  {copiedKey ? "Copied" : "Copy"}
-                </button>
+                      (ok) => !ok && patch({ error: "Could not copy. Select the snippet to copy it manually." }),
+                    ),
+                  { icon: Copy, size: 14, aria: "Copy init snippet" },
+                )}
               </div>
               {job.result.limitations.map((l, i) => (
                 <p key={i}>{l}</p>
@@ -355,7 +327,7 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
           )}
         </section>
       )}
-      {connectionWarning && <p role="status">{connectionWarning}</p>}
+      {warning && <p role="status">{warning}</p>}
       {running && (
         <p className="muted">
           You can close this dialog. The job continues on the plane&apos;s machine and can be reopened here.
@@ -364,11 +336,7 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       {!job && recent.length > 0 && (
         <section aria-label="Recent attachments">
           <h3>Recent attachments</h3>
-          {recent.map((c) => (
-            <button className="button button-ghost" type="button" key={c.id} onClick={() => setJob(c)}>
-              {c.target} · {c.status}
-            </button>
-          ))}
+          {recent.map((c) => U.btn(`${c.target} · ${c.status}`, () => patch({ job: c }), { v: "g", key: c.id }))}
         </section>
       )}
       {!job && !plan && !error && (
@@ -378,6 +346,6 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
             : "Preview is optional: it lists what Connect will change without changing anything."}
         </p>
       )}
-    </ModalShell>
+    </U.ModalShell>
   );
 }

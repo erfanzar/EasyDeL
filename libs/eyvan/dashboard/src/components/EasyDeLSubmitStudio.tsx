@@ -18,8 +18,7 @@ import type {
   WorkflowVisibility,
   WorkloadDetail,
 } from "../types";
-import type { EasyDeLSubmitBridge, EditingWorkflowContext } from "./SubmitWorkloadModal";
-import { Field, FormError } from "./ui";
+import type { EasyDeLSubmitBridge, EditingWorkflowContext } from "./SubmitWorkloadModalCore";
 import {
   BUILTIN_EASYDEL_CATALOG,
   EasyDeLWorkflowEditor,
@@ -30,6 +29,7 @@ import {
   templateForMode,
   type EasyDeLWorkflowDraft,
 } from "./easydel";
+import * as U from "./ui";
 
 const draftFromRevision = (
   mode: EasyDeLWorkflowMode,
@@ -99,19 +99,21 @@ export function EasyDeLSubmitStudio({
   onSubmit,
   onWorkflowSaved,
 }: EasyDeLSubmitStudioProps) {
-  const [catalog, setCatalog] = useState<EasyDeLCatalogResponse | null>(null);
-  const [savedWorkflows, setSavedWorkflows] = useState<WorkflowRecord[]>([]);
   const [draft, setDraft] = useState<EasyDeLWorkflowDraft>(() =>
     createInitialDraft(editingWorkflow, singleOffer, initialMode),
   );
-  const [validationValid, setValidationValid] = useState(true);
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewData, setPreviewData] = useState<EasyDeLRenderResponse | null>(null);
-  const [previewTab, setPreviewTab] = useState<"yaml" | "python" | "command">("yaml");
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [savePanelOpen, setSavePanelOpen] = useState(false);
-  const [saveAndLaunchMode, setSaveAndLaunchMode] = useState(false);
-  const [meta, setMeta] = useState(() => ({
+  const [st, patch] = U.usePatch({
+    catalog: null as EasyDeLCatalogResponse | null,
+    savedWorkflows: [] as WorkflowRecord[],
+    valid: true,
+    previewOpen: false,
+    previewData: null as EasyDeLRenderResponse | null,
+    previewTab: "yaml" as "yaml" | "python" | "command",
+    previewLoading: false,
+    savePanelOpen: false,
+    saveAndLaunch: false,
+  });
+  const [meta, patchMeta] = U.usePatch(() => ({
     name: editingWorkflow?.workflow.name ?? "",
     description: editingWorkflow?.workflow.description ?? "",
     tags: (editingWorkflow?.workflow.tags ?? []).join(", "),
@@ -133,16 +135,16 @@ export function EasyDeLSubmitStudio({
     const ctrl = new AbortController();
     easydelBridge
       .getCatalog(ctrl.signal)
-      .then((r) => !ctrl.signal.aborted && setCatalog(r))
+      .then((catalog) => !ctrl.signal.aborted && patch({ catalog }))
       .catch(() => {});
     easydelBridge
       .listWorkflows(ctrl.signal)
-      .then((r) => !ctrl.signal.aborted && setSavedWorkflows(r.items))
+      .then((r) => !ctrl.signal.aborted && patch({ savedWorkflows: r.items }))
       .catch(() => {});
     return () => ctrl.abort();
-  }, [easydelBridge]);
+  }, [easydelBridge, patch]);
 
-  const handleValidationChange = useCallback((state: { valid: boolean }) => setValidationValid(state.valid), []);
+  const handleValidationChange = useCallback((s: { valid: boolean }) => patch({ valid: s.valid }), [patch]);
 
   const renderDraft = async (resolveRefs: boolean): Promise<EasyDeLRenderResponse> =>
     easydelBridge
@@ -172,7 +174,7 @@ export function EasyDeLSubmitStudio({
     setError(null);
     if (value.startsWith("mode:")) {
       const mode = value.slice(5) as EasyDeLWorkflowMode;
-      const tpl = templateForMode(mode, catalog);
+      const tpl = templateForMode(mode, st.catalog);
       return setDraft((prev) => ({ ...prev, mode, elargeConfig: tpl, elargeYaml: `${serializeYaml(tpl)}\n` }));
     }
     if (value.startsWith("wf:") && easydelBridge) {
@@ -187,16 +189,14 @@ export function EasyDeLSubmitStudio({
 
   const previewFiles = async () => {
     setError(null);
-    setPreviewOpen(true);
-    setPreviewLoading(true);
+    patch({ previewOpen: true, previewLoading: true });
     try {
-      const rendered = await renderDraft(false);
-      setPreviewData(rendered);
-      setPreviewTab(rendered.launcher_python ? "python" : "yaml");
+      const previewData = await renderDraft(false);
+      patch({ previewData, previewTab: previewData.launcher_python ? "python" : "yaml" });
     } catch (err) {
       setError(errorMessage(err, "Unable to render workflow files."));
     } finally {
-      setPreviewLoading(false);
+      patch({ previewLoading: false });
     }
   };
 
@@ -208,7 +208,7 @@ export function EasyDeLSubmitStudio({
     if (hw.checkpointable && (!hw.checkpoint_hook?.trim() || !hw.checkpoint_output_uri?.trim())) {
       return setError("Spot checkpointing requires both a checkpoint hook and a durable checkpoint output URI.");
     }
-    if (!validationValid) return setError("Fix the highlighted EasyDeL validation errors before launching.");
+    if (!st.valid) return setError("Fix the highlighted EasyDeL validation errors before launching.");
     setSubmitting(true);
     try {
       const rendered = await renderDraft(true);
@@ -254,7 +254,7 @@ export function EasyDeLSubmitStudio({
     if (!easydelBridge) return setError("Workflows API is not connected in this view.");
     const trimmedName = meta.name.trim();
     if (!trimmedName) return setError("Give this workflow a name before saving.");
-    if (!validationValid) return setError("Fix the highlighted EasyDeL validation errors before saving.");
+    if (!st.valid) return setError("Fix the highlighted EasyDeL validation errors before saving.");
     if (launchAfter && (!draft.hardware.fleet || !draft.hardware.shape)) {
       return setError("Select hardware (Fleet / Shape) in the Hardware & Telemetry node before launching.");
     }
@@ -316,6 +316,39 @@ export function EasyDeLSubmitStudio({
     }
   };
 
+  const previewTabs: Array<readonly ["yaml" | "python" | "command", React.ReactNode]> = [
+    ["yaml", "easydel-workflow.yaml"],
+    ...(st.previewData?.launcher_python
+      ? [
+          [
+            "python",
+            <>
+              <Code2 size={12} aria-hidden="true" />
+              run_easydel_workflow.py
+            </>,
+          ] as const,
+        ]
+      : []),
+    ["command", "Launch Command & Setup"],
+  ];
+
+  const metaInput = (
+    key: Exclude<keyof typeof meta, "visibility">,
+    label: string,
+    aria: string,
+    placeholder: string,
+    cls?: string,
+  ) => (
+    <U.Field label={label} className={cls}>
+      <input
+        aria-label={aria}
+        value={meta[key]}
+        onChange={(e) => patchMeta({ [key]: e.target.value })}
+        placeholder={placeholder}
+      />
+    </U.Field>
+  );
+
   return (
     <div className="wf-modal-studio-wrap">
       <div className="wf-modal-template-picker" style={{ padding: "6px 18px 0" }}>
@@ -330,15 +363,15 @@ export function EasyDeLSubmitStudio({
         >
           <option value="">Load workflow / template…</option>
           <optgroup label="Curated EasyDeL Templates">
-            {Object.values(catalog?.modes ?? BUILTIN_EASYDEL_CATALOG.modes).map((m) => (
+            {Object.values(st.catalog?.modes ?? BUILTIN_EASYDEL_CATALOG.modes).map((m) => (
               <option key={m.id} value={`mode:${m.id}`}>
                 Template: {m.label}
               </option>
             ))}
           </optgroup>
-          {savedWorkflows.length > 0 && (
+          {st.savedWorkflows.length > 0 && (
             <optgroup label="Saved Project Workflows">
-              {savedWorkflows.map((wf) => (
+              {st.savedWorkflows.map((wf) => (
                 <option key={wf.id} value={`wf:${wf.id}`}>
                   {wf.name} (v{wf.latest_version} · {wf.mode})
                 </option>
@@ -348,169 +381,116 @@ export function EasyDeLSubmitStudio({
         </select>
       </div>
       <div className="modal-body wf-modal-body">
-        <FormError error={error} />
+        <U.FormError error={error} />
         <EasyDeLWorkflowEditor
           draft={draft}
           onChangeDraft={setDraft}
-          catalog={catalog}
+          catalog={st.catalog}
           shapes={shapes}
           loadTrainerSchema={easydelBridge?.getTrainerSchema}
           validateWorkflow={easydelBridge?.validate}
-          previewLauncherPython={previewData?.launcher_python}
+          previewLauncherPython={st.previewData?.launcher_python}
           onValidationChange={handleValidationChange}
         />
 
-        {previewOpen && (
+        {st.previewOpen && (
           <div className="wf-preview-panel" data-testid="wf-generated-preview">
             <div className="wf-section-head-row">
-              <div className="segmented" role="group" aria-label="Generated artifact preview">
-                <button
-                  type="button"
-                  className={previewTab === "yaml" ? "segment-active" : ""}
-                  onClick={() => setPreviewTab("yaml")}
-                >
-                  easydel-workflow.yaml
-                </button>
-                {previewData?.launcher_python && (
-                  <button
-                    type="button"
-                    className={previewTab === "python" ? "segment-active" : ""}
-                    onClick={() => setPreviewTab("python")}
-                  >
-                    <Code2 size={12} aria-hidden="true" />
-                    run_easydel_workflow.py
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className={previewTab === "command" ? "segment-active" : ""}
-                  onClick={() => setPreviewTab("command")}
-                >
-                  Launch Command &amp; Setup
-                </button>
-              </div>
-              <button
-                type="button"
-                className="icon-button icon-button-small"
-                aria-label="Close preview"
-                onClick={() => setPreviewOpen(false)}
-              >
-                <X size={14} />
-              </button>
+              {U.segmented(
+                "Generated artifact preview",
+                st.previewTab,
+                (previewTab) => patch({ previewTab }),
+                previewTabs,
+              )}
+              {U.btn(null, () => patch({ previewOpen: false }), {
+                v: "i",
+                cls: "icon-button-small",
+                icon: X,
+                size: 14,
+                aria: "Close preview",
+              })}
             </div>
-            {previewLoading ? (
+            {st.previewLoading ? (
               <div className="wf-muted-row">
                 <LoaderCircle size={14} className="spin" /> Rendering workflow files…
               </div>
             ) : (
               <pre className="wf-code-preview">
-                {previewTab === "yaml"
-                  ? (previewData?.yaml ?? draft.elargeYaml)
-                  : previewTab === "python"
-                    ? (previewData?.launcher_python ?? "")
-                    : `${previewData?.command ?? ""}\n\n# Setup summary:\n${JSON.stringify(previewData?.setup_summary ?? {}, null, 2)}`}
+                {st.previewTab === "yaml"
+                  ? (st.previewData?.yaml ?? draft.elargeYaml)
+                  : st.previewTab === "python"
+                    ? (st.previewData?.launcher_python ?? "")
+                    : `${st.previewData?.command ?? ""}\n\n# Setup summary:\n${JSON.stringify(st.previewData?.setup_summary ?? {}, null, 2)}`}
               </pre>
             )}
           </div>
         )}
 
-        {savePanelOpen && (
+        {st.savePanelOpen && (
           <div className="wf-save-panel" data-testid="wf-save-popover">
             <div className="wf-section-head-row">
               <strong>
                 {editingWorkflow
                   ? `Save revision v${editingWorkflow.workflow.latest_version + 1}`
-                  : saveAndLaunchMode
+                  : st.saveAndLaunch
                     ? "Save workflow & launch"
                     : "Save workflow to library"}
               </strong>
-              <button
-                type="button"
-                className="icon-button icon-button-small"
-                aria-label="Close save form"
-                onClick={() => setSavePanelOpen(false)}
-              >
-                <X size={14} />
-              </button>
+              {U.btn(null, () => patch({ savePanelOpen: false }), {
+                v: "i",
+                cls: "icon-button-small",
+                icon: X,
+                size: 14,
+                aria: "Close save form",
+              })}
             </div>
             <div className="form-grid form-grid-two">
-              <Field label="Workflow name">
-                <input
-                  aria-label="Workflow name"
-                  value={meta.name}
-                  onChange={(e) => setMeta((m) => ({ ...m, name: e.target.value }))}
-                  placeholder="qwen3-8b-muon-gspo"
-                />
-              </Field>
-              <Field label="Visibility">
+              {metaInput("name", "Workflow name", "Workflow name", "qwen3-8b-muon-gspo")}
+              <U.Field label="Visibility">
                 <select
                   aria-label="Workflow visibility"
                   value={meta.visibility}
-                  onChange={(e) => setMeta((m) => ({ ...m, visibility: e.target.value as WorkflowVisibility }))}
+                  onChange={(e) => patchMeta({ visibility: e.target.value as WorkflowVisibility })}
                 >
                   <option value="private">Private (only me &amp; admins)</option>
                   <option value="shared">Shared (specific teammates)</option>
                   <option value="team">Team (project members)</option>
                 </select>
-              </Field>
-              <Field label="Description" className="field field-wide">
-                <input
-                  aria-label="Workflow description"
-                  value={meta.description}
-                  onChange={(e) => setMeta((m) => ({ ...m, description: e.target.value }))}
-                  placeholder="Custom Muon optimizer experiment on Qwen3-8B"
-                />
-              </Field>
-              <Field label="Tags (comma-separated)">
-                <input
-                  aria-label="Workflow tags"
-                  value={meta.tags}
-                  onChange={(e) => setMeta((m) => ({ ...m, tags: e.target.value }))}
-                  placeholder="muon, gspo, qwen3"
-                />
-              </Field>
-              <Field label="Change note">
-                <input
-                  aria-label="Revision change note"
-                  value={meta.changeNote}
-                  onChange={(e) => setMeta((m) => ({ ...m, changeNote: e.target.value }))}
-                  placeholder="Initial config or what changed"
-                />
-              </Field>
-              {meta.visibility === "shared" && (
-                <Field label="Shared with (comma-separated usernames / subjects)" className="field field-wide">
-                  <input
-                    aria-label="Workflow shared with"
-                    value={meta.sharedWith}
-                    onChange={(e) => setMeta((m) => ({ ...m, sharedWith: e.target.value }))}
-                    placeholder="alice, bob"
-                  />
-                </Field>
+              </U.Field>
+              {metaInput(
+                "description",
+                "Description",
+                "Workflow description",
+                "Custom Muon optimizer experiment on Qwen3-8B",
+                "field field-wide",
               )}
+              {metaInput("tags", "Tags (comma-separated)", "Workflow tags", "muon, gspo, qwen3")}
+              {metaInput("changeNote", "Change note", "Revision change note", "Initial config or what changed")}
+              {meta.visibility === "shared" &&
+                metaInput(
+                  "sharedWith",
+                  "Shared with (comma-separated usernames / subjects)",
+                  "Workflow shared with",
+                  "alice, bob",
+                  "field field-wide",
+                )}
             </div>
             <div className="wf-inline-actions">
-              <button
-                type="button"
-                className="button button-secondary"
-                disabled={submitting}
-                onClick={() => setSavePanelOpen(false)}
-              >
-                Cancel
-              </button>
+              {U.btn("Cancel", () => patch({ savePanelOpen: false }), { dis: submitting })}
               <button
                 type="button"
                 className="button button-primary"
                 disabled={submitting || !meta.name.trim()}
-                onClick={() => void saveCommit(saveAndLaunchMode)}
+                onClick={() => void saveCommit(st.saveAndLaunch)}
               >
                 {submitting ? (
                   <LoaderCircle size={14} className="spin" />
-                ) : saveAndLaunchMode ? (
+                ) : st.saveAndLaunch ? (
                   <Rocket size={14} />
                 ) : (
                   <Save size={14} />
                 )}
-                {saveAndLaunchMode ? "Confirm Save & Launch" : "Confirm Save"}
+                {st.saveAndLaunch ? "Confirm Save & Launch" : "Confirm Save"}
               </button>
             </div>
           </div>
@@ -519,52 +499,27 @@ export function EasyDeLSubmitStudio({
 
       <div className="modal-footer wf-modal-footer">
         <div className="wf-modal-footer-left">
-          <button
-            type="button"
-            className="button button-secondary"
-            disabled={submitting}
-            onClick={() => void previewFiles()}
-          >
-            <Eye size={14} aria-hidden="true" />
-            Preview Generated Files
-          </button>
+          {U.btn("Preview Generated Files", () => void previewFiles(), { icon: Eye, size: 14, dis: submitting })}
         </div>
         <div className="wf-modal-footer-right">
-          <button className="button button-secondary" type="button" onClick={onClose} disabled={submitting}>
-            Cancel
-          </button>
-          {easydelBridge && (
-            <button
-              className="button button-secondary"
-              type="button"
-              disabled={submitting || !validationValid}
-              onClick={() => {
-                setSaveAndLaunchMode(false);
-                setSavePanelOpen(true);
-              }}
-            >
-              <Save size={14} aria-hidden="true" />
-              Save Workflow
-            </button>
-          )}
-          <button
-            className="button button-secondary"
-            type="button"
-            disabled={submitting || !validationValid || !hasOffers}
-            onClick={() => void launchOnce()}
-          >
-            <Play size={14} aria-hidden="true" />
-            Launch Once
-          </button>
+          {U.btn("Cancel", onClose, { dis: submitting })}
+          {easydelBridge &&
+            U.btn("Save Workflow", () => patch({ saveAndLaunch: false, savePanelOpen: true }), {
+              icon: Save,
+              size: 14,
+              dis: submitting || !st.valid,
+            })}
+          {U.btn("Launch Once", () => void launchOnce(), {
+            icon: Play,
+            size: 14,
+            dis: submitting || !st.valid || !hasOffers,
+          })}
           {easydelBridge && (
             <button
               className="button button-primary"
               type="button"
-              disabled={submitting || !validationValid}
-              onClick={() => {
-                setSaveAndLaunchMode(true);
-                setSavePanelOpen(true);
-              }}
+              disabled={submitting || !st.valid}
+              onClick={() => patch({ saveAndLaunch: true, savePanelOpen: true })}
             >
               {submitting ? <LoaderCircle className="spin" size={14} /> : <Rocket size={14} aria-hidden="true" />}
               Save &amp; Launch
