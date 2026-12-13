@@ -3,14 +3,12 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-export interface AttachmentInput {
-  target: string;
-  kind: "ssh" | "tpu";
-  fleet: string | null;
-  project: string | null;
-  zone: string | null;
-}
+import type { CapacityClass } from "./common";
 
+export type AttachmentInput = { target: string; kind: "ssh" | "tpu" } & Record<
+  "fleet" | "project" | "zone",
+  string | null
+>;
 export interface AttachmentPlan {
   dry_run: true;
   fleet: string;
@@ -21,7 +19,6 @@ export interface AttachmentPlan {
   limitations: string[];
   summary: { shape: string | null; hosts: number; capacity_class: string | null; endpoint_mode: string | null };
 }
-
 export interface AttachmentJob {
   id: string;
   target: string;
@@ -32,23 +29,17 @@ export interface AttachmentJob {
   started_at: string;
   finished_at: string | null;
 }
-
-export interface DiscoveredTpu {
-  fleet: string;
-  project: string;
-  zone: string;
-  name: string;
-  node_id: string;
-  accelerator_type: string;
-  capacity_class: string;
-  state: string;
+export interface DiscoveredTpu
+  extends Record<
+    "fleet" | "project" | "zone" | "name" | "node_id" | "accelerator_type" | "capacity_class" | "state",
+    string
+  > {
   hosts: number;
   connected: boolean;
   cell_state?: "ready" | "connecting" | "failing" | "waiting" | null;
   last_error?: string | null;
   next_attempt_at?: string | null;
 }
-
 export interface DiscoveredTpus {
   discovered_at: number | null;
   account?: string | null;
@@ -57,119 +48,59 @@ export interface DiscoveredTpus {
   skipped: Record<string, string>;
 }
 
-export interface Cell {
-  id: string;
-  name: string;
-  backend: string;
-  providerAccount?: string;
-  region: string;
-  zone: string;
+export interface Cell
+  extends Record<"id" | "name" | "backend" | "region" | "zone" | "topology" | "lastHeartbeat", string>,
+    Partial<
+      Record<"providerAccount" | "state" | "acceleratorType" | "unavailableReason" | "unavailableDetail", string>
+    > {
   status: "healthy" | "starting" | "degraded" | "maintenance";
-  state?: string;
-  capacityClass?: "reserved" | "on_demand" | "spot";
-  acceleratorType?: string;
+  capacityClass?: CapacityClass;
   observedHosts?: number;
-  unavailableReason?: string;
-  unavailableDetail?: string;
   utilization: number;
   activeWorkloads: number;
   activeProjects?: string[];
   occupancyScope?: "fleet" | "project";
   queuedWorkloads?: number;
   availability?: { cooldownUntil?: string; consecutiveFailures: number; interruptions: number };
-  topology: string;
   resources: Array<{ name: string; used: number; total: number }>;
-  lastHeartbeat: string;
 }
-
-export interface CapacityLease {
-  id: string;
+export interface CapacityLease extends Record<"id" | "owner" | "cell" | "resource" | "amount" | "expiresAt", string> {
   workloadId?: string;
-  owner: string;
-  cell: string;
-  resource: string;
-  amount: string;
-  class?: "reserved" | "on_demand" | "spot";
+  class?: CapacityClass;
   state: "active" | "activating" | "revoking" | "expired";
-  expiresAt: string;
   spendPerHour: number;
   resourceTotals?: Record<string, number>;
 }
-
-export interface AvailableShape {
-  fleet: string;
-  pool: string;
-  shape: string;
-  capacityClass: "spot" | "on_demand" | "reserved";
-  region: string;
+export type AvailableShape = Record<"fleet" | "pool" | "shape" | "region", string> & {
+  capacityClass: CapacityClass;
   zone?: string;
-}
-
-export interface PoolWarmth {
+};
+export interface PoolWarmth extends Record<"floor" | "warm_cells" | "warm_idle_cells" | "hourly_cost", number> {
   pool_id: string;
-  floor: number;
   window_active: boolean;
-  warm_cells: number;
-  warm_idle_cells: number;
   provisioning_cells?: number;
-  hourly_cost: number;
 }
-
-export interface CapacityPoolSummary {
+export interface CapacityPoolSummary
+  extends Record<"acceleratorType" | "zone" | "region", string | null>,
+    Partial<Record<"provider" | "providerProject" | "providerAccount", string | null>> {
   id: string;
   fleetName: string;
-  acceleratorType: string | null;
   capacityClass: string;
-  zone: string | null;
-  region: string | null;
   maxCells: number;
   minCells: number;
   enabled: boolean;
-  provider?: string | null;
-  providerProject?: string | null;
-  providerAccount?: string | null;
 }
-
-export interface WarmthReport {
-  observed_at: string;
-  pools: PoolWarmth[];
-}
-
-export interface PoolLaunchLatency {
+export type WarmthReport = { observed_at: string; pools: PoolWarmth[] };
+export type LaunchLatencyReport = { observed_at: string; pools: PoolLaunchLatency[] };
+export interface PoolLaunchLatency extends Record<"p95_seconds" | "median_seconds" | "slowest_seconds", number | null> {
   pool_id: string;
   accelerator_type?: string | null;
-  p95_seconds: number | null;
-  median_seconds: number | null;
-  slowest_seconds: number | null;
   samples: number;
   cells_in_cooldown: number;
 }
 
-export interface LaunchLatencyReport {
-  observed_at: string;
-  pools: PoolLaunchLatency[];
-}
-
 export type TpuQuotaState = "known" | "usage_unknown" | "unlimited";
 export type TpuQuotaStatus = "ok" | "unavailable" | "unconfigured";
-
-export interface TpuQuotaEntry {
-  zone: string;
-  region: string;
-  generation: string;
-  accelerator_type: string;
-  capacity_class: "reserved" | "on_demand" | "spot";
-  metric: string;
-  chips_per_slice: number;
-  limit_chips: number | null;
-  in_use_chips: number | null;
-  free_chips: number | null;
-  free_slices: number | null;
-  state: TpuQuotaState;
-  usage_observed_at: string | null;
-  usage_age_s: number | null;
-}
-
 export type TpuQuotaFailureCode =
   | "permission_denied"
   | "auth_required"
@@ -179,16 +110,20 @@ export type TpuQuotaFailureCode =
   | "gcloud_missing"
   | "quota_read_failed";
 
-export interface TpuQuotaFailure {
-  capacity_class: "reserved" | "on_demand" | "spot";
+export interface TpuQuotaEntry
+  extends Record<"zone" | "region" | "generation" | "accelerator_type" | "metric", string>,
+    Record<"limit_chips" | "in_use_chips" | "free_chips" | "free_slices" | "usage_age_s", number | null> {
+  capacity_class: CapacityClass;
+  chips_per_slice: number;
+  state: TpuQuotaState;
+  usage_observed_at: string | null;
+}
+export interface TpuQuotaFailure
+  extends Partial<Record<"summary" | "permission" | "account" | "remediation", string | null>> {
+  capacity_class: CapacityClass;
   reason: string;
   code?: TpuQuotaFailureCode | string | null;
-  summary?: string | null;
-  permission?: string | null;
-  account?: string | null;
-  remediation?: string | null;
 }
-
 export interface FleetInitScriptDocument {
   fleet: string;
   script: string;
@@ -199,7 +134,6 @@ export interface FleetInitScriptDocument {
   pools: string[];
   max_bytes: number;
 }
-
 export interface TpuQuotaSnapshot {
   observed_at: string;
   provider: string;

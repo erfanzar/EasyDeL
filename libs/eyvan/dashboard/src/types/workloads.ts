@@ -28,8 +28,11 @@ export interface ResourceRequest {
   slices?: number;
   topology?: string;
 }
-
-export interface WorkloadSummary {
+export interface WorkloadSummary
+  extends Partial<Record<"progress" | "budgetSpent" | "budgetLimit" | "attempt" | "checkpointGraceSeconds", number>>,
+    Partial<Record<"preemptionCount" | "capacityLossCount", number>>,
+    Partial<Record<"cell" | "startedAt" | "queueReason" | "phase" | "failureReason", string>>,
+    Partial<Record<"reclaimDeadlineAt" | "reclaimRequestedBy" | "serviceEndpoint", string | null>> {
   id: string;
   name: string;
   org: string;
@@ -38,26 +41,10 @@ export interface WorkloadSummary {
   status: WorkloadStatus;
   priority: PriorityBand;
   resources: ResourceRequest;
-  cell?: string;
   submittedAt: string;
-  startedAt?: string;
-  progress?: number;
-  budgetSpent?: number;
-  budgetLimit?: number;
-  queueReason?: string;
-  phase?: string;
-  attempt?: number;
-  preemptionCount?: number;
-  capacityLossCount?: number;
-  failureReason?: string;
-  reclaimDeadlineAt?: string | null;
-  reclaimRequestedBy?: string | null;
   reclaimPolicy?: ReclaimPolicy | null;
-  checkpointGraceSeconds?: number;
-  serviceEndpoint?: string | null;
   labels?: Record<string, string>;
 }
-
 export interface TimelineEvent {
   id: string;
   timestamp: string;
@@ -66,7 +53,6 @@ export interface TimelineEvent {
   severity: Severity;
   actor?: string;
 }
-
 export interface LogEntry {
   id: string;
   repeat?: number;
@@ -76,21 +62,16 @@ export interface LogEntry {
   stream?: "stdout" | "stderr" | "unknown";
   message: string;
 }
-
-export interface WorkloadSpend {
+export interface WorkloadSpend extends Record<"settled" | "reserved" | "leases", number> {
   workloadId: string;
   state: string;
   acceleratorHours: Record<string, number>;
-  settled: number;
   priced: boolean;
-  reserved: number;
-  leases: number;
   shape?: string;
   capacityClass?: string;
   onDemandHourly?: number;
   onDemandSource: string;
 }
-
 export interface WorkloadDetail extends WorkloadSummary {
   command: string;
   checkpointUri?: string;
@@ -101,47 +82,37 @@ export interface WorkloadDetail extends WorkloadSummary {
   labels: Record<string, string>;
 }
 
-export interface OverviewData {
-  queued: number;
-  running: number;
-  fleetUtilization: number;
-  monthlySpend: number;
-  monthlyBudget: number;
+export interface OverviewData
+  extends Record<"queued" | "running" | "fleetUtilization" | "monthlySpend" | "monthlyBudget", number> {
   successRate?: number;
   queueTrend: Array<{ label: string; submitted: number; admitted: number }>;
   priorityQueue: Array<{ priority: PriorityBand; count: number; oldestMinutes: number }>;
   fleetBreakdown: Array<{ resource: string; used: number; total: number; pending: number }>;
-  alerts: Array<{ id: string; severity: Severity; title: string; detail: string; timestamp: string }>;
+  alerts: Array<Omit<TimelineEvent, "actor">>;
 }
-
-export interface SubmitWorkloadInput {
+export interface SubmitWorkloadInput
+  extends Partial<
+      Record<"maxRetries" | "maxFailureRetries" | "maxPreemptionRetries" | "checkpointGraceSeconds", number>
+    >,
+    Partial<Record<"zone" | "name" | "checkpointHook" | "checkpointUri", string>> {
   fleet: string;
   shape: string;
   pods: number;
-  zone?: string;
-  name?: string;
   priority: PriorityBand;
   command: string;
   estimatedDurationSeconds: number;
   checkpointable: boolean;
-  checkpointHook?: string;
-  checkpointUri?: string;
   environment: Record<string, string>;
   labels: Record<string, string>;
   secretMounts?: Record<string, string>;
   setup?: Record<string, unknown>;
   dependencies?: string[];
-  maxRetries?: number;
-  maxFailureRetries?: number;
-  maxPreemptionRetries?: number;
-  checkpointGraceSeconds?: number;
   reclaimPolicy?: ReclaimPolicy;
   namedAssets?: string[];
   tpuChips?: Record<string, unknown> | null;
   crossRegionTransferPolicy?: string | null;
   workspace?: Record<string, unknown> | null;
 }
-
 export interface DashboardData {
   health: ControlPlaneHealth;
   overview: OverviewData;
@@ -154,24 +125,16 @@ export interface DashboardData {
   access: { fleetInventory: boolean; fleetAudit: boolean };
 }
 
-export interface CellRejection {
-  cell_id: string;
-  reason: string;
-}
-
-export interface WorkloadExplanation {
+export type CellRejection = { cell_id: string; reason: string };
+export interface WorkloadExplanation
+  extends Record<"placement_cell_id" | "code" | "message" | "scheduling_reason", string | null> {
   workload_id: string;
   state: string;
   placeable: boolean;
-  placement_cell_id: string | null;
-  code: string | null;
-  message: string | null;
   cells: CellRejection[];
   considered_cell_count: number;
   provisioning_cell_ids: string[];
-  scheduling_reason: string | null;
 }
-
 export interface WorkloadProcessStatus {
   remote_id?: string | null;
   control_group?: string | null;
