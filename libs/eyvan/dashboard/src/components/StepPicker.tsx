@@ -7,34 +7,19 @@ import { ChevronDown, ChevronLeft, ChevronRight, Search, X } from "lucide-react"
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 export interface StepMeta {
-  /** Optional tooltip shown on hover for this step chip (e.g. mean reward / tokens). */
   title?: string;
-  /** Optional semantic dot tone ("ok" | "warn" | "bad"). */
   tone?: "ok" | "warn" | "bad";
 }
 
 export interface StepPickerProps {
-  /** Sorted list of available logged steps (ascending or descending; normalized internally). */
   steps: number[];
-  /** Currently selected step as string (`""` = emptyLabel, e.g. All steps / Latest). */
   value: string;
-  /** Called with `""` or a step string like `"368"`. */
   onChange: (next: string) => void;
-  /** Accessible label for the combobox input (e.g. `"Completion step"`, `"Table step"`). */
   ariaLabel: string;
-  /** Label for the `""` unselected state (e.g. `"All"` or `"Latest"`). */
   emptyLabel?: string;
-  /** Optional per-step metadata for popover chips (reward dot + tooltip). */
   stepMeta?: ReadonlyMap<number, StepMeta>;
 }
 
-/**
- * Compact step scrubber + searchable popover grid that replaces tall native
- * `<select>` menus when a run has dozens or hundreds of logged steps.
- *
- * Keeps a `role="combobox"` input with `aria-label={ariaLabel}` so both manual
- * type-to-jump and keyboard/DOM interactions work seamlessly.
- */
 export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "All", stepMeta }: StepPickerProps) {
   const sortedAsc = useMemo(() => [...new Set(steps)].sort((a, b) => a - b), [steps]);
   const sortedDesc = useMemo(() => [...sortedAsc].reverse(), [sortedAsc]);
@@ -49,20 +34,18 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
   const currentNum = value === "" ? null : Number(value);
   const currentIdx = currentNum !== null && Number.isFinite(currentNum) ? sortedAsc.indexOf(currentNum) : -1;
 
-  // Close popover on outside click or Escape.
   useEffect(() => {
     if (!open) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
-        setOpen(false);
-        setQuery("");
-      }
+    searchRef.current?.focus();
+    const close = () => {
+      setOpen(false);
+      setQuery("");
     };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-        setQuery("");
-      }
+    const onPointerDown = (e: PointerEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -72,15 +55,9 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
     };
   }, [open]);
 
-  // Focus filter box when popover opens.
-  useEffect(() => {
-    if (open) searchRef.current?.focus();
-  }, [open]);
-
   const filteredDesc = useMemo(() => {
     const q = query.trim();
-    if (!q) return sortedDesc;
-    return sortedDesc.filter((s) => String(s).includes(q));
+    return q ? sortedDesc.filter((s) => String(s).includes(q)) : sortedDesc;
   }, [query, sortedDesc]);
 
   const selectStep = (next: string) => {
@@ -91,23 +68,10 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
     if (next !== value) onChange(next);
   };
 
-  const stepPrev = () => {
+  const stepBy = (delta: -1 | 1) => {
     if (!sortedAsc.length) return;
-    if (currentIdx === -1) {
-      // From "All" / "Latest", step back into the most recent logged step.
-      selectStep(String(sortedAsc[sortedAsc.length - 1]));
-    } else if (currentIdx > 0) {
-      selectStep(String(sortedAsc[currentIdx - 1]));
-    }
-  };
-
-  const stepNext = () => {
-    if (!sortedAsc.length) return;
-    if (currentIdx === -1) {
-      selectStep(String(sortedAsc[0]));
-    } else if (currentIdx < sortedAsc.length - 1) {
-      selectStep(String(sortedAsc[currentIdx + 1]));
-    }
+    const nextIdx = currentIdx === -1 ? (delta < 0 ? sortedAsc.length - 1 : 0) : currentIdx + delta;
+    if (nextIdx >= 0 && nextIdx < sortedAsc.length) selectStep(String(sortedAsc[nextIdx]));
   };
 
   const commitTyped = (raw: string) => {
@@ -119,11 +83,7 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
     }
     const parsed = Number(trimmed);
     if (!Number.isFinite(parsed)) return;
-    if (!sortedAsc.length) {
-      onChange(String(Math.round(parsed)));
-      return;
-    }
-    // Snap to exact step if present, otherwise nearest logged step.
+    if (!sortedAsc.length) return onChange(String(Math.round(parsed)));
     let nearest = sortedAsc[0];
     let bestDist = Math.abs(nearest - parsed);
     for (const candidate of sortedAsc) {
@@ -136,16 +96,18 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
     onChange(String(nearest));
   };
 
-  const displayValue = draft !== null ? draft : scrubIndex !== null ? String(sortedAsc[scrubIndex] ?? value) : value;
-  const sliderIndex =
-    scrubIndex !== null ? scrubIndex : currentIdx >= 0 ? currentIdx : Math.max(0, sortedAsc.length - 1);
+  const commitScrub = () => {
+    if (scrubIndex !== null && sortedAsc[scrubIndex] !== undefined) selectStep(String(sortedAsc[scrubIndex]));
+  };
+
+  const displayValue = draft ?? (scrubIndex !== null ? String(sortedAsc[scrubIndex] ?? value) : value);
+  const sliderIndex = scrubIndex ?? (currentIdx >= 0 ? currentIdx : Math.max(0, sortedAsc.length - 1));
   const canStepPrev = sortedAsc.length > 0 && (currentIdx === -1 || currentIdx > 0);
   const canStepNext = sortedAsc.length > 0 && (currentIdx === -1 || currentIdx < sortedAsc.length - 1);
 
   return (
     <div className="step-picker" ref={rootRef}>
       <span className="step-picker-label">Step</span>
-
       <button
         type="button"
         className={`step-picker-mode${value === "" ? " step-picker-mode-active" : ""}`}
@@ -167,7 +129,7 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
               ? `Step ${sortedAsc[currentIdx === -1 ? sortedAsc.length - 1 : currentIdx - 1]}`
               : "At earliest step"
           }
-          onClick={stepPrev}
+          onClick={() => stepBy(-1)}
         >
           <ChevronLeft size={13} aria-hidden="true" />
         </button>
@@ -184,11 +146,9 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
             className="step-picker-input monospace"
             placeholder={emptyLabel}
             value={displayValue}
-            onFocus={(event) => {
-              event.currentTarget.select();
-            }}
-            onChange={(event) => {
-              const raw = event.target.value;
+            onFocus={(e) => e.currentTarget.select()}
+            onChange={(e) => {
+              const raw = e.target.value;
               setDraft(raw);
               const trimmed = raw.trim();
               if (trimmed === "") {
@@ -199,20 +159,18 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
                 setDraft(null);
               }
             }}
-            onBlur={() => {
-              if (draft !== null) commitTyped(draft);
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
+            onBlur={() => draft !== null && commitTyped(draft)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
                 commitTyped(draft ?? value);
                 setOpen(false);
-              } else if (event.key === "ArrowDown" && !open) {
-                event.preventDefault();
-                stepPrev();
-              } else if (event.key === "ArrowUp" && !open) {
-                event.preventDefault();
-                stepNext();
+              } else if (e.key === "ArrowDown" && !open) {
+                e.preventDefault();
+                stepBy(-1);
+              } else if (e.key === "ArrowUp" && !open) {
+                e.preventDefault();
+                stepBy(1);
               }
             }}
           />
@@ -237,7 +195,7 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
           disabled={!canStepNext}
           aria-label="Next logged step"
           title={canStepNext ? `Step ${sortedAsc[currentIdx === -1 ? 0 : currentIdx + 1]}` : "At latest step"}
-          onClick={stepNext}
+          onClick={() => stepBy(1)}
         >
           <ChevronRight size={13} aria-hidden="true" />
         </button>
@@ -257,25 +215,10 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
             max={sortedAsc.length - 1}
             step={1}
             value={sliderIndex}
-            onChange={(event) => {
-              const idx = Number(event.target.value);
-              setScrubIndex(idx);
-            }}
-            onPointerUp={() => {
-              if (scrubIndex !== null && sortedAsc[scrubIndex] !== undefined) {
-                selectStep(String(sortedAsc[scrubIndex]));
-              }
-            }}
-            onKeyUp={() => {
-              if (scrubIndex !== null && sortedAsc[scrubIndex] !== undefined) {
-                selectStep(String(sortedAsc[scrubIndex]));
-              }
-            }}
-            onBlur={() => {
-              if (scrubIndex !== null && sortedAsc[scrubIndex] !== undefined) {
-                selectStep(String(sortedAsc[scrubIndex]));
-              }
-            }}
+            onChange={(e) => setScrubIndex(Number(e.target.value))}
+            onPointerUp={commitScrub}
+            onKeyUp={commitScrub}
+            onBlur={commitScrub}
           />
           <span className="step-picker-bound monospace">{sortedAsc[sortedAsc.length - 1]}</span>
         </div>
@@ -291,10 +234,10 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
                 type="search"
                 placeholder="Jump to step…"
                 value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && filteredDesc.length > 0) {
-                    event.preventDefault();
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && filteredDesc.length > 0) {
+                    e.preventDefault();
                     selectStep(String(filteredDesc[0]));
                   }
                 }}
@@ -311,29 +254,20 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
               )}
             </label>
             <div className="step-picker-quick-row">
-              <button
-                type="button"
-                className={`step-picker-quick${value === "" ? " step-picker-quick-active" : ""}`}
-                onClick={() => selectStep("")}
-              >
-                {emptyLabel}
-              </button>
-              <button
-                type="button"
-                className={`step-picker-quick${value === String(sortedDesc[0]) ? " step-picker-quick-active" : ""}`}
-                onClick={() => selectStep(String(sortedDesc[0]))}
-              >
-                Latest ({sortedDesc[0]})
-              </button>
-              {sortedAsc.length > 1 && (
+              {[
+                { val: "", label: emptyLabel },
+                { val: String(sortedDesc[0]), label: `Latest (${sortedDesc[0]})` },
+                ...(sortedAsc.length > 1 ? [{ val: String(sortedAsc[0]), label: `First (${sortedAsc[0]})` }] : []),
+              ].map((q) => (
                 <button
+                  key={q.label}
                   type="button"
-                  className={`step-picker-quick${value === String(sortedAsc[0]) ? " step-picker-quick-active" : ""}`}
-                  onClick={() => selectStep(String(sortedAsc[0]))}
+                  className={`step-picker-quick${value === q.val ? " step-picker-quick-active" : ""}`}
+                  onClick={() => selectStep(q.val)}
                 >
-                  First ({sortedAsc[0]})
+                  {q.label}
                 </button>
-              )}
+              ))}
               <span className="step-picker-count">{sortedAsc.length} steps</span>
             </div>
           </div>

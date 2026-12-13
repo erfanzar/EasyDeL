@@ -4,16 +4,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { Check, Copy } from "lucide-react";
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { copyTextToClipboard } from "../lib/clipboard";
-
-/*
- * A deliberately tiny Markdown subset for assistant replies and parsed
- * completions: paragraphs, headings, blockquotes, horizontal rules, bullet and
- * numbered lists, pipe tables, `inline code`, **bold** and fenced code blocks.
- * Everything is emitted as React text nodes -- model output is never trusted as HTML.
- */
 
 export type MarkdownBlock =
   | { kind: "paragraph"; lines: string[] }
@@ -33,127 +26,103 @@ const HR = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
 const TABLE_SEP = /^\s*\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?\s*$/;
 const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/;
 
-function splitTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((cell) => cell.trim());
-}
+const splitTableRow = (line: string) =>
+  line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
 
-const isTableStart = (lines: string[], index: number) =>
-  index + 1 < lines.length && lines[index].includes("|") && TABLE_SEP.test(lines[index + 1]);
+const isTableStart = (lines: string[], i: number) =>
+  i + 1 < lines.length && lines[i].includes("|") && TABLE_SEP.test(lines[i + 1]);
 
-const startsBlock = (lines: string[], index: number) => {
-  const line = lines[index];
-  return (
-    FENCE.test(line) ||
-    HEADING.test(line) ||
-    BULLET.test(line) ||
-    ORDERED.test(line) ||
-    BLOCKQUOTE.test(line) ||
-    HR.test(line) ||
-    isTableStart(lines, index)
-  );
-};
+const startsBlock = (lines: string[], i: number) =>
+  [FENCE, HEADING, BULLET, ORDERED, BLOCKQUOTE, HR].some((re) => re.test(lines[i])) || isTableStart(lines, i);
 
 export function parseMarkdown(text: string): MarkdownBlock[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: MarkdownBlock[] = [];
-  let index = 0;
-  while (index < lines.length) {
-    const line = lines[index];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
     const fence = FENCE.exec(line);
     if (fence) {
       const body: string[] = [];
-      index += 1;
-      while (index < lines.length && lines[index].trim() !== fence[1]) {
-        body.push(lines[index]);
-        index += 1;
-      }
-      // Skip the closing fence; an unterminated block runs to the end of the reply.
-      index += 1;
+      i += 1;
+      while (i < lines.length && lines[i].trim() !== fence[1]) body.push(lines[i++]);
+      i += 1;
       blocks.push({ kind: "code", language: fence[2], code: body.join("\n") });
-      continue;
-    }
-    if (!line.trim()) {
-      index += 1;
-      continue;
-    }
-    if (HR.test(line)) {
+    } else if (!line.trim()) {
+      i += 1;
+    } else if (HR.test(line)) {
       blocks.push({ kind: "hr" });
-      index += 1;
-      continue;
-    }
-    const heading = HEADING.exec(line);
-    if (heading) {
-      blocks.push({ kind: "heading", level: heading[1].length, text: heading[2].trim() });
-      index += 1;
-      continue;
-    }
-    if (isTableStart(lines, index)) {
-      const headers = splitTableRow(lines[index]);
-      index += 2;
+      i += 1;
+    } else if (HEADING.test(line)) {
+      const m = HEADING.exec(line)!;
+      blocks.push({ kind: "heading", level: m[1].length, text: m[2].trim() });
+      i += 1;
+    } else if (isTableStart(lines, i)) {
+      const headers = splitTableRow(lines[i]);
+      i += 2;
       const rows: string[][] = [];
-      while (index < lines.length && lines[index].trim() && lines[index].includes("|")) {
-        rows.push(splitTableRow(lines[index]));
-        index += 1;
-      }
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) rows.push(splitTableRow(lines[i++]));
       blocks.push({ kind: "table", headers, rows });
-      continue;
-    }
-    if (BLOCKQUOTE.test(line)) {
+    } else if (BLOCKQUOTE.test(line)) {
       const quoted: string[] = [];
-      while (index < lines.length) {
-        const match = BLOCKQUOTE.exec(lines[index]);
-        if (!match) break;
-        quoted.push(match[1]);
-        index += 1;
+      while (i < lines.length) {
+        const m = BLOCKQUOTE.exec(lines[i]);
+        if (!m) break;
+        quoted.push(m[1]);
+        i += 1;
       }
       blocks.push({ kind: "blockquote", lines: quoted });
-      continue;
-    }
-    if (BULLET.test(line) || ORDERED.test(line)) {
+    } else if (BULLET.test(line) || ORDERED.test(line)) {
       const ordered = !BULLET.test(line);
-      const pattern = ordered ? ORDERED : BULLET;
+      const pat = ordered ? ORDERED : BULLET;
       const items: string[] = [];
-      while (index < lines.length) {
-        const item = pattern.exec(lines[index]);
+      while (i < lines.length) {
+        const item = pat.exec(lines[i]);
         if (item) {
           items.push(item[1]);
-          index += 1;
-          continue;
+          i += 1;
+        } else if (items.length && /^\s{2,}\S/.test(lines[i]) && !startsBlock(lines, i)) {
+          items[items.length - 1] += ` ${lines[i++].trim()}`;
+        } else {
+          break;
         }
-        // An indented line continues the item above it.
-        if (items.length && /^\s{2,}\S/.test(lines[index]) && !startsBlock(lines, index)) {
-          items[items.length - 1] += ` ${lines[index].trim()}`;
-          index += 1;
-          continue;
-        }
-        break;
       }
       blocks.push({ kind: "list", ordered, items });
-      continue;
+    } else {
+      const paragraph: string[] = [];
+      while (i < lines.length && lines[i].trim() && !startsBlock(lines, i)) paragraph.push(lines[i++]);
+      blocks.push({ kind: "paragraph", lines: paragraph });
     }
-    const paragraph: string[] = [];
-    while (index < lines.length && lines[index].trim() && !startsBlock(lines, index)) {
-      paragraph.push(lines[index]);
-      index += 1;
-    }
-    blocks.push({ kind: "paragraph", lines: paragraph });
   }
   return blocks;
 }
 
-/** `code` and **bold** spans; every other character stays literal text. */
 export function renderInline(text: string): ReactNode[] {
-  // A split on a single capture group puts the matches at the odd indices.
-  return text.split(INLINE).map((part, index) => {
-    if (index % 2 === 0) return <Fragment key={index}>{part}</Fragment>;
-    return part.startsWith("`") ? (
-      <code key={index}>{part.slice(1, -1)}</code>
-    ) : (
-      <strong key={index}>{part.slice(2, -2)}</strong>
+  return text
+    .split(INLINE)
+    .map((part, i) =>
+      i % 2 === 0 ? (
+        <Fragment key={i}>{part}</Fragment>
+      ) : part.startsWith("`") ? (
+        <code key={i}>{part.slice(1, -1)}</code>
+      ) : (
+        <strong key={i}>{part.slice(2, -2)}</strong>
+      ),
     );
-  });
 }
+
+const renderLines = (lines: string[]) =>
+  lines.map((line, i) => (
+    <Fragment key={i}>
+      {i > 0 && <br />}
+      {renderInline(line)}
+    </Fragment>
+  ));
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
@@ -194,9 +163,10 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
 }
 
 export function AssistantMarkdown({ text }: { text: string }) {
+  const blocks = useMemo(() => parseMarkdown(text), [text]);
   return (
     <div className="md">
-      {parseMarkdown(text).map((block, index) => {
+      {blocks.map((block, index) => {
         switch (block.kind) {
           case "code":
             return <CodeBlock key={index} language={block.language} code={block.code} />;
@@ -211,12 +181,7 @@ export function AssistantMarkdown({ text }: { text: string }) {
           case "blockquote":
             return (
               <blockquote key={index} className="md-quote">
-                {block.lines.map((line, lineIndex) => (
-                  <Fragment key={lineIndex}>
-                    {lineIndex > 0 && <br />}
-                    {renderInline(line)}
-                  </Fragment>
-                ))}
+                {renderLines(block.lines)}
               </blockquote>
             );
           case "table":
@@ -225,8 +190,8 @@ export function AssistantMarkdown({ text }: { text: string }) {
                 <table className="md-table">
                   <thead>
                     <tr>
-                      {block.headers.map((header, hi) => (
-                        <th key={hi}>{renderInline(header)}</th>
+                      {block.headers.map((h, hi) => (
+                        <th key={hi}>{renderInline(h)}</th>
                       ))}
                     </tr>
                   </thead>
@@ -243,20 +208,11 @@ export function AssistantMarkdown({ text }: { text: string }) {
               </div>
             );
           case "list": {
-            const items = block.items.map((item, itemIndex) => <li key={itemIndex}>{renderInline(item)}</li>);
+            const items = block.items.map((item, idx) => <li key={idx}>{renderInline(item)}</li>);
             return block.ordered ? <ol key={index}>{items}</ol> : <ul key={index}>{items}</ul>;
           }
           default:
-            return (
-              <p key={index}>
-                {block.lines.map((line, lineIndex) => (
-                  <Fragment key={lineIndex}>
-                    {lineIndex > 0 && <br />}
-                    {renderInline(line)}
-                  </Fragment>
-                ))}
-              </p>
-            );
+            return <p key={index}>{renderLines(block.lines)}</p>;
         }
       })}
     </div>

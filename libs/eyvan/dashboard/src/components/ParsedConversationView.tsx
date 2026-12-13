@@ -17,6 +17,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { useState } from "react";
+
 import { copyTextToClipboard } from "../lib/clipboard";
 import {
   cleanHeadline,
@@ -38,7 +39,6 @@ const FORMAT_LABELS: Record<ParsedPrompt["format"], string> = {
   role_transcript: "Chat transcript",
   plain: "Plain text",
 };
-
 const ROLE_LABELS: Record<ChatRole, string> = {
   system: "System",
   developer: "Developer",
@@ -48,6 +48,9 @@ const ROLE_LABELS: Record<ChatRole, string> = {
   function: "Function",
 };
 
+const Chevron = ({ open }: { open: boolean }) =>
+  open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />;
+
 function CopyChip({ text, label = "Copy" }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -56,8 +59,8 @@ function CopyChip({ text, label = "Copy" }: { text: string; label?: string }) {
       className="parsed-copy-btn"
       aria-label={copied ? "Copied" : label}
       title={label}
-      onClick={(event) => {
-        event.stopPropagation();
+      onClick={(e) => {
+        e.stopPropagation();
         void copyTextToClipboard(text).then((ok) => {
           if (!ok) return;
           setCopied(true);
@@ -74,17 +77,16 @@ function CopyChip({ text, label = "Copy" }: { text: string; label?: string }) {
 function ThinkingBlock({ text, truncated, defaultOpen }: { text: string; truncated?: boolean; defaultOpen: boolean }) {
   const [localOpen, setLocalOpen] = useState<boolean | null>(null);
   const open = localOpen ?? defaultOpen;
-  const wordCount = text.trim() ? text.trim().split(/\s+/).length : 0;
+  const words = text.trim() ? text.trim().split(/\s+/).length : 0;
   const preview = cleanHeadline(text, 120);
-
   return (
     <div className={`parsed-block parsed-thinking${truncated ? " parsed-thinking-truncated" : ""}`}>
       <button type="button" className="parsed-block-toggle" aria-expanded={open} onClick={() => setLocalOpen(!open)}>
-        {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+        <Chevron open={open} />
         <Brain size={13} aria-hidden="true" className="parsed-icon-muted" />
         <span className="parsed-block-title">Thinking</span>
         <span className="parsed-block-meta">
-          {wordCount.toLocaleString()} {wordCount === 1 ? "word" : "words"} · {text.length.toLocaleString()} chars
+          {words.toLocaleString()} {words === 1 ? "word" : "words"} · {text.length.toLocaleString()} chars
         </span>
         {truncated && <span className="truncated-badge">truncated</span>}
         {!open && preview && <span className="parsed-block-preview">{preview}</span>}
@@ -102,7 +104,6 @@ function ToolCallBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_ca
   const inlineParams = block.params.filter((p) => !p.value.includes("\n") && p.value.length <= 72);
   const codeParams = block.params.filter((p) => p.value.includes("\n") || p.value.length > 72);
   const [expandedLong, setExpandedLong] = useState<Record<string, boolean>>({});
-
   return (
     <div className="parsed-block parsed-tool-call">
       <div className="parsed-tool-head">
@@ -117,38 +118,38 @@ function ToolCallBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_ca
       </div>
       {inlineParams.length > 0 && (
         <div className="parsed-tool-kv-row">
-          {inlineParams.map((param, idx) => (
-            <span key={`${param.key}-${idx}`} className="parsed-tool-kv-chip">
-              <span className="parsed-tool-kv-key">{param.key}</span>
-              <code className="parsed-tool-kv-val">{param.value}</code>
+          {inlineParams.map((p, i) => (
+            <span key={`${p.key}-${i}`} className="parsed-tool-kv-chip">
+              <span className="parsed-tool-kv-key">{p.key}</span>
+              <code className="parsed-tool-kv-val">{p.value}</code>
             </span>
           ))}
         </div>
       )}
-      {codeParams.map((param, idx) => {
-        const lines = param.value.split("\n");
-        const isLong = lines.length > 18 || param.value.length > 1400;
-        const expanded = Boolean(expandedLong[`${param.key}-${idx}`]);
-        const shown = isLong && !expanded ? lines.slice(0, 14).join("\n") : param.value;
+      {codeParams.map((p, i) => {
+        const lines = p.value.split("\n");
+        const isLong = lines.length > 18 || p.value.length > 1400;
+        const key = `${p.key}-${i}`;
+        const expanded = Boolean(expandedLong[key]);
         return (
-          <div key={`${param.key}-${idx}`} className="parsed-tool-param-block">
+          <div key={key} className="parsed-tool-param-block">
             <div className="parsed-tool-param-bar">
-              <span className="parsed-tool-kv-key">{param.key}</span>
+              <span className="parsed-tool-kv-key">{p.key}</span>
               <div className="parsed-tool-param-actions">
                 {isLong && (
                   <button
                     type="button"
                     className="parsed-inline-link"
-                    onClick={() => setExpandedLong((prev) => ({ ...prev, [`${param.key}-${idx}`]: !expanded }))}
+                    onClick={() => setExpandedLong((prev) => ({ ...prev, [key]: !expanded }))}
                   >
                     {expanded ? "Collapse" : `Show all ${lines.length} lines`}
                   </button>
                 )}
-                <CopyChip text={param.value} label="Copy" />
+                <CopyChip text={p.value} label="Copy" />
               </div>
             </div>
             <pre className="parsed-code-pre">
-              <code>{shown}</code>
+              <code>{isLong && !expanded ? lines.slice(0, 14).join("\n") : p.value}</code>
             </pre>
           </div>
         );
@@ -163,19 +164,14 @@ function ToolCallBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_ca
 }
 
 function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_response" }> }) {
-  const fullDisplay =
+  const full =
     block.stdout !== undefined || block.stderr !== undefined
-      ? [block.stdout !== undefined ? block.stdout : "", block.stderr ? `--- stderr ---\n${block.stderr}` : ""]
-          .filter(Boolean)
-          .join("\n")
+      ? [block.stdout ?? "", block.stderr ? `--- stderr ---\n${block.stderr}` : ""].filter(Boolean).join("\n")
       : block.body;
-  const lineCount = fullDisplay ? fullDisplay.split("\n").length : 0;
-  const isLong = lineCount > 10 || fullDisplay.length > 800;
+  const lines = full ? full.split("\n") : [];
+  const isLong = lines.length > 10 || full.length > 800;
   const [expanded, setExpanded] = useState(!isLong);
-
-  const previewText =
-    isLong && !expanded ? fullDisplay.split("\n").slice(0, 6).join("\n") + (lineCount > 6 ? "\n…" : "") : fullDisplay;
-
+  const preview = isLong && !expanded ? lines.slice(0, 6).join("\n") + (lines.length > 6 ? "\n…" : "") : full;
   return (
     <div className="parsed-block parsed-tool-response">
       <div className="parsed-tool-head">
@@ -185,19 +181,19 @@ function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "too
           aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
         >
-          {expanded ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+          <Chevron open={expanded} />
           <Terminal size={12} aria-hidden="true" className="parsed-icon-muted" />
           <span className="parsed-block-title">{block.toolName ? `${block.toolName} output` : "Tool output"}</span>
-          {block.exitCode !== null && block.exitCode !== undefined && (
+          {block.exitCode != null && (
             <span className={`parsed-exit-badge${block.exitCode === 0 ? " parsed-exit-ok" : " parsed-exit-err"}`}>
               exit {block.exitCode}
             </span>
           )}
           <span className="parsed-block-meta">
-            {lineCount.toLocaleString()} {lineCount === 1 ? "line" : "lines"}
+            {lines.length.toLocaleString()} {lines.length === 1 ? "line" : "lines"}
           </span>
         </button>
-        {fullDisplay && <CopyChip text={fullDisplay} label="Copy" />}
+        {full && <CopyChip text={full} label="Copy" />}
       </div>
       {expanded ? (
         <div className="parsed-tool-resp-body">
@@ -221,9 +217,9 @@ function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "too
           )}
         </div>
       ) : (
-        previewText && (
+        preview && (
           <pre className="parsed-code-pre parsed-obs-preview">
-            <code>{previewText}</code>
+            <code>{preview}</code>
           </pre>
         )
       )}
@@ -232,44 +228,38 @@ function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "too
 }
 
 export function ParsedBlocksList({ blocks, showThinking }: { blocks: ParsedBlock[]; showThinking: boolean }) {
-  if (!blocks.length) {
-    return <p className="parsed-empty-note">(empty)</p>;
-  }
+  if (!blocks.length) return <p className="parsed-empty-note">(empty)</p>;
   return (
     <div className="parsed-blocks-stack">
-      {blocks.map((block, index) => {
-        switch (block.kind) {
-          case "thinking":
-            return (
-              <ThinkingBlock
-                key={`think-${index}-${showThinking ? "1" : "0"}`}
-                text={block.text}
-                truncated={block.truncated}
-                defaultOpen={showThinking}
-              />
-            );
-          case "tool_call":
-            return <ToolCallBlock key={`call-${index}`} block={block} />;
-          case "tool_response":
-            return <ToolResponseBlock key={`resp-${index}`} block={block} />;
-          case "sentinel":
-            return (
-              <div
-                key={`sent-${index}`}
-                className={`parsed-sentinel${block.tone === "error" ? " parsed-sentinel-error" : ""}`}
-                role={block.tone === "error" ? "status" : undefined}
-              >
-                {block.tone === "error" && <AlertTriangle size={13} aria-hidden="true" />}
-                <span>{block.label}</span>
-              </div>
-            );
-          case "text":
-            return (
-              <div key={`text-${index}`} className="parsed-prose">
-                <AssistantMarkdown text={block.text} />
-              </div>
-            );
+      {blocks.map((block, i) => {
+        if (block.kind === "thinking")
+          return (
+            <ThinkingBlock
+              key={`think-${i}-${showThinking ? 1 : 0}`}
+              text={block.text}
+              truncated={block.truncated}
+              defaultOpen={showThinking}
+            />
+          );
+        if (block.kind === "tool_call") return <ToolCallBlock key={`call-${i}`} block={block} />;
+        if (block.kind === "tool_response") return <ToolResponseBlock key={`resp-${i}`} block={block} />;
+        if (block.kind === "sentinel") {
+          return (
+            <div
+              key={`sent-${i}`}
+              className={`parsed-sentinel${block.tone === "error" ? " parsed-sentinel-error" : ""}`}
+              role={block.tone === "error" ? "status" : undefined}
+            >
+              {block.tone === "error" && <AlertTriangle size={13} aria-hidden="true" />}
+              <span>{block.label}</span>
+            </div>
+          );
         }
+        return (
+          <div key={`text-${i}`} className="parsed-prose">
+            <AssistantMarkdown text={block.text} />
+          </div>
+        );
       })}
     </div>
   );
@@ -285,35 +275,30 @@ function TurnCard({
   defaultOpen: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const toolNames = turn.actionBlocks
+  const tools = turn.actionBlocks
     .filter((b): b is Extract<ParsedBlock, { kind: "tool_call" }> => b.kind === "tool_call")
     .map((b) => b.name);
-  const hasFinalProse = turn.actionBlocks.some((b) => b.kind === "text" && b.text.trim().length > 0);
-  const rewardNum = turn.reward !== null ? Number(turn.reward) : Number.NaN;
-  const rewardTone =
-    Number.isFinite(rewardNum) && rewardNum > 0
-      ? "parsed-reward-pos"
-      : Number.isFinite(rewardNum) && rewardNum < 0
-        ? "parsed-reward-neg"
-        : "";
-
+  const hasProse = turn.actionBlocks.some((b) => b.kind === "text" && b.text.trim().length > 0);
+  const r = turn.reward !== null ? Number(turn.reward) : NaN;
+  const tone =
+    Number.isFinite(r) && r > 0 ? "parsed-reward-pos" : Number.isFinite(r) && r < 0 ? "parsed-reward-neg" : "";
   return (
     <div className="parsed-turn-card">
       <button type="button" className="parsed-turn-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <span className="parsed-turn-head-left">
-          {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+          <Chevron open={open} />
           <strong className="parsed-turn-label">Turn {turn.turnIndex}</strong>
-          {turn.reward !== null && <span className={`parsed-turn-reward ${rewardTone}`}>r={turn.reward}</span>}
-          {toolNames.length > 0 && (
+          {turn.reward !== null && <span className={`parsed-turn-reward ${tone}`}>r={turn.reward}</span>}
+          {tools.length > 0 && (
             <span className="parsed-turn-tools">
-              {toolNames.map((name, i) => (
-                <code key={`${name}-${i}`} className="parsed-mini-tool-chip">
-                  {name}
+              {tools.map((n, i) => (
+                <code key={`${n}-${i}`} className="parsed-mini-tool-chip">
+                  {n}
                 </code>
               ))}
             </span>
           )}
-          {hasFinalProse && <span className="parsed-final-chip">response</span>}
+          {hasProse && <span className="parsed-final-chip">response</span>}
         </span>
       </button>
       {open && (
@@ -341,9 +326,7 @@ export function ParsedResponseView({
   mode: "parsed" | "raw";
   showThinking: boolean;
 }) {
-  if (mode === "raw") {
-    return <pre className="response-expanded parsed-raw-pre">{rawText}</pre>;
-  }
+  if (mode === "raw") return <pre className="response-expanded parsed-raw-pre">{rawText}</pre>;
   if (parsed.format === "agent_turns" && parsed.turns.length > 0) {
     return (
       <div className="parsed-turns-list">
@@ -365,25 +348,24 @@ function ToolSchemaList({ tools }: { tools: ParsedToolDef[] }) {
   return (
     <div className="parsed-tools-catalog">
       {tools.map((tool) => {
-        const propsObj =
+        const props =
           tool.parameters &&
           typeof tool.parameters.properties === "object" &&
-          tool.parameters.properties !== null &&
+          tool.parameters.properties &&
           !Array.isArray(tool.parameters.properties)
-            ? (tool.parameters.properties as Record<string, unknown>)
-            : null;
-        const requiredSet = new Set(tool.required ?? []);
-        const paramKeys = propsObj ? Object.keys(propsObj) : [];
+            ? Object.keys(tool.parameters.properties as Record<string, unknown>)
+            : [];
+        const req = new Set(tool.required ?? []);
         return (
           <div key={tool.name} className="parsed-tool-def-card">
             <div className="parsed-tool-def-head">
               <code className="parsed-tool-name">{tool.name}</code>
-              {paramKeys.length > 0 && (
+              {props.length > 0 && (
                 <span className="parsed-tool-def-params">
-                  {paramKeys.map((param) => (
-                    <span key={param} className="parsed-tool-param-pill">
-                      {param}
-                      {requiredSet.has(param) ? "*" : ""}
+                  {props.map((p) => (
+                    <span key={p} className="parsed-tool-param-pill">
+                      {p}
+                      {req.has(p) ? "*" : ""}
                     </span>
                   ))}
                 </span>
@@ -402,7 +384,7 @@ function ContextMessagesDrawer({ messages }: { messages: ParsedMessage[] }) {
   return (
     <div className="parsed-context-drawer">
       <button type="button" className="parsed-block-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+        <Chevron open={open} />
         <Layers size={12} aria-hidden="true" className="parsed-icon-muted" />
         <span className="parsed-block-title">
           Prior conversation ({messages.length} {messages.length === 1 ? "message" : "messages"})
@@ -447,12 +429,10 @@ export function ParsedPromptView({
   isLongPrompt: boolean;
 }) {
   const [systemOpen, setSystemOpen] = useState(false);
-  const hasSystemOrTools = Boolean(parsed.systemPrompt || parsed.tools.length > 0);
   const problemLines = parsed.problemText ? parsed.problemText.split("\n").length : 0;
-  const shouldClampParsedProblem =
+  const clampParsed =
     !promptExpanded &&
     (parsed.format === "plain" ? isLongPrompt : parsed.problemText.length > 1800 || problemLines > 28);
-
   return (
     <div className="completion-prompt parsed-prompt-card">
       <div className="completion-prompt-head">
@@ -470,24 +450,23 @@ export function ParsedPromptView({
         </div>
         <div className="completion-prompt-actions">
           <div className="segmented parsed-mode-switch" role="group" aria-label="Prompt view mode">
-            <button
-              type="button"
-              className={mode === "parsed" ? "segment-active" : undefined}
-              aria-pressed={mode === "parsed"}
-              onClick={() => onModeChange("parsed")}
-            >
-              <FileText size={11} aria-hidden="true" />
-              Parsed
-            </button>
-            <button
-              type="button"
-              className={mode === "raw" ? "segment-active" : undefined}
-              aria-pressed={mode === "raw"}
-              onClick={() => onModeChange("raw")}
-            >
-              <Code2 size={11} aria-hidden="true" />
-              Raw
-            </button>
+            {(
+              [
+                ["parsed", "Parsed", FileText],
+                ["raw", "Raw", Code2],
+              ] as const
+            ).map(([m, label, Icon]) => (
+              <button
+                key={m}
+                type="button"
+                className={mode === m ? "segment-active" : undefined}
+                aria-pressed={mode === m}
+                onClick={() => onModeChange(m)}
+              >
+                <Icon size={11} aria-hidden="true" />
+                {label}
+              </button>
+            ))}
           </div>
           {isLongPrompt && (
             <button
@@ -512,7 +491,7 @@ export function ParsedPromptView({
         </pre>
       ) : (
         <div className="parsed-prompt-body">
-          {hasSystemOrTools && (
+          {(parsed.systemPrompt || parsed.tools.length > 0) && (
             <div className="parsed-system-drawer">
               <button
                 type="button"
@@ -520,11 +499,7 @@ export function ParsedPromptView({
                 aria-expanded={systemOpen || promptExpanded}
                 onClick={() => setSystemOpen((v) => !v)}
               >
-                {systemOpen || promptExpanded ? (
-                  <ChevronDown size={13} aria-hidden="true" />
-                ) : (
-                  <ChevronRight size={13} aria-hidden="true" />
-                )}
+                <Chevron open={systemOpen || promptExpanded} />
                 <span className="parsed-block-title">System &amp; Tools</span>
                 <span className="parsed-block-meta">
                   {parsed.systemPrompt ? `${parsed.systemPrompt.length.toLocaleString()} chars` : "no instructions"}
@@ -548,20 +523,14 @@ export function ParsedPromptView({
               )}
             </div>
           )}
-
           {parsed.contextMessages.length > 0 && <ContextMessagesDrawer messages={parsed.contextMessages} />}
-
           <div className="parsed-problem-section">
             {parsed.format !== "plain" && (
               <div className="parsed-problem-header">
                 <span className="parsed-role-badge parsed-role-badge-user">Problem · User</span>
               </div>
             )}
-            <div
-              className={
-                shouldClampParsedProblem ? "parsed-problem-content parsed-problem-clamped" : "parsed-problem-content"
-              }
-            >
+            <div className={clampParsed ? "parsed-problem-content parsed-problem-clamped" : "parsed-problem-content"}>
               <AssistantMarkdown text={parsed.problemText || rawPrompt} />
             </div>
           </div>

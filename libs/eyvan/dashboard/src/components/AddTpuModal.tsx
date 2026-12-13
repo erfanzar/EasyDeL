@@ -10,13 +10,13 @@ import { copyTextToClipboard } from "../lib/clipboard";
 import { errorMessage } from "../lib/errorDiagnostics";
 import { useModalAccessibility } from "../lib/useModalAccessibility";
 import type { AttachmentInput, AttachmentJob, AttachmentPlan, DiscoveredTpus } from "../types";
+import { Field } from "./ui";
 
 export interface AttachmentClient {
   planAttachment: (input: AttachmentInput, signal?: AbortSignal) => Promise<AttachmentPlan>;
   startAttachment: (input: AttachmentInput) => Promise<AttachmentJob>;
   getAttachment: (id: string, signal?: AbortSignal) => Promise<AttachmentJob>;
   listAttachments: (signal?: AbortSignal) => Promise<AttachmentJob[]>;
-  /** Every TPU the plane owner's GCP account can see; absent on clients that predate discovery. */
   listDiscoveredTpus?: (signal?: AbortSignal) => Promise<DiscoveredTpus>;
 }
 
@@ -25,15 +25,14 @@ interface AddTpuModalProps {
   client: AttachmentClient;
   onClose: () => void;
   onConnected: () => Promise<void>;
-  /** Pre-fills the form, for example from a discovered TPU's Connect button. */
   initial?: AttachmentInput | null;
 }
 
 const ATTACH_FALLBACK = "Unable to attach this machine.";
 
-/** Attach existing hardware through the local plane, not from the browser. */
 export function AddTpuModal({ open, client, onClose, onConnected, initial = null }: AddTpuModalProps) {
   const connectedRef = useRef(onConnected);
+  connectedRef.current = onConnected;
   const [target, setTarget] = useState("");
   const [fleet, setFleet] = useState("");
   const [advanced, setAdvanced] = useState(false);
@@ -59,15 +58,7 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
   };
 
   useEffect(() => {
-    connectedRef.current = onConnected;
-  }, [onConnected]);
-
-  useEffect(() => {
     if (!open) {
-      // The dialog stays mounted while closed. Clearing on close (not on the
-      // next open) means a plain "Add TPU" never renders even one frame of the
-      // last discovered TPU's fields. A still-running job is recovered from
-      // listAttachments when the dialog opens again.
       setTarget("");
       setAdvanced(false);
       setProject("");
@@ -87,22 +78,13 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
     setFleet(initial.fleet ?? "");
     setPlan(null);
     setError(null);
-    // Opened from a discovered TPU, every field is already known: load the
-    // read-only preview at once instead of leaving Connect disabled behind a
-    // Preview click nobody can tell is required.
     const controller = new AbortController();
     setBusy(true);
     client
       .planAttachment(initial, controller.signal)
-      .then((next) => {
-        if (!controller.signal.aborted) setPlan(next);
-      })
-      .catch((failure: unknown) => {
-        if (!controller.signal.aborted) setError(errorMessage(failure, ATTACH_FALLBACK));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setBusy(false);
-      });
+      .then((next) => !controller.signal.aborted && setPlan(next))
+      .catch((failure: unknown) => !controller.signal.aborted && setError(errorMessage(failure, ATTACH_FALLBACK)))
+      .finally(() => !controller.signal.aborted && setBusy(false));
     return () => {
       controller.abort();
       setBusy(false);
@@ -117,26 +99,22 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       .then((jobs) => {
         if (controller.signal.aborted) return;
         setRecent(jobs);
-        if (!initial) {
-          setJob((current) => current ?? jobs.find((candidate) => candidate.status === "running") ?? null);
-        }
+        if (!initial) setJob((current) => current ?? jobs.find((c) => c.status === "running") ?? null);
       })
-      .catch((failure: unknown) => {
-        if (!controller.signal.aborted) setError(errorMessage(failure, ATTACH_FALLBACK));
-      });
+      .catch((failure: unknown) => !controller.signal.aborted && setError(errorMessage(failure, ATTACH_FALLBACK)));
     return () => controller.abort();
   }, [client, initial, open]);
 
   useEffect(() => {
-    const el = progressLogRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (progressLogRef.current) progressLogRef.current.scrollTop = progressLogRef.current.scrollHeight;
   }, [job?.progress.length]);
 
-  useEffect(() => {
-    return () => {
+  useEffect(
+    () => () => {
       if (copyTimerRef.current) globalThis.clearTimeout(copyTimerRef.current);
-    };
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!job || job.status !== "running") return;
@@ -176,6 +154,7 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
     setPlan(null);
     setError(null);
   };
+
   const preview = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
@@ -189,6 +168,7 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       setBusy(false);
     }
   };
+
   const connect = async () => {
     setBusy(true);
     setError(null);
@@ -197,12 +177,10 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       setJob(next);
       if (next.status === "succeeded") await connectedRef.current();
     } catch (failure) {
-      // A restart may lose only the POST response, not the detached job. Do
-      // not retry a mutation blindly: recover the newest matching job instead.
       try {
         const jobs = await client.listAttachments();
         setRecent(jobs);
-        const recovered = jobs.find((candidate) => candidate.target === input.target && candidate.status === "running");
+        const recovered = jobs.find((c) => c.target === input.target && c.status === "running");
         if (recovered) setJob(recovered);
         else setError(`${errorMessage(failure, ATTACH_FALLBACK)} Check recent attachments before trying again.`);
       } catch {
@@ -214,7 +192,16 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       setBusy(false);
     }
   };
+
   const snippet = job?.result ? `init(fleet=${JSON.stringify(job.result.fleet)})` : "";
+  const previewFacts = plan
+    ? [
+        ["Shape", plan.summary.shape ?? "Unknown"],
+        ["Hosts", String(plan.summary.hosts)],
+        ["Capacity class", plan.summary.capacity_class ?? "Unknown"],
+        ["Endpoint mode", plan.summary.endpoint_mode ?? "Unknown"],
+      ]
+    : [];
 
   return (
     <div className="modal-layer" role="presentation">
@@ -255,60 +242,48 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
             {!job && (
               <>
                 <div className="form-grid form-grid-two">
-                  <label className="field field-wide">
-                    <span>{advanced ? "TPU name" : "SSH host or IP"}</span>
+                  <Field label={advanced ? "TPU name" : "SSH host or IP"} className="field field-wide">
                     <input
                       value={target}
                       placeholder={advanced ? "existing-tpu-vm" : "user@203.0.113.20 or 203.0.113.20"}
-                      onChange={(event) => edit(() => setTarget(event.target.value))}
+                      onChange={(e) => edit(() => setTarget(e.target.value))}
                       required
                       disabled={busy}
                       autoComplete="off"
                       spellCheck={false}
                     />
-                  </label>
-                  <label className="field field-wide">
-                    <span>Fleet name (optional)</span>
+                  </Field>
+                  <Field label="Fleet name (optional)" className="field field-wide">
                     <input
                       value={fleet}
-                      onChange={(event) => edit(() => setFleet(event.target.value))}
+                      onChange={(e) => edit(() => setFleet(e.target.value))}
                       disabled={busy}
                       placeholder="Chosen automatically when empty"
                     />
-                  </label>
+                  </Field>
                 </div>
                 <label className="attachment-advanced">
                   <input
                     type="checkbox"
                     checked={advanced}
                     disabled={busy}
-                    onChange={(event) =>
-                      edit(() => {
-                        setAdvanced(event.target.checked);
-                      })
-                    }
+                    onChange={(e) => edit(() => setAdvanced(e.target.checked))}
                   />
                   Advanced: TPU name + project + zone
                 </label>
                 {advanced && (
                   <div className="form-grid form-grid-two">
-                    <label className="field">
-                      <span>GCP project</span>
-                      <input
-                        value={project}
-                        onChange={(event) => edit(() => setProject(event.target.value))}
-                        disabled={busy}
-                      />
-                    </label>
-                    <label className="field">
-                      <span>Zone</span>
+                    <Field label="GCP project">
+                      <input value={project} onChange={(e) => edit(() => setProject(e.target.value))} disabled={busy} />
+                    </Field>
+                    <Field label="Zone">
                       <input
                         value={zone}
                         placeholder="us-east5-a"
-                        onChange={(event) => edit(() => setZone(event.target.value))}
+                        onChange={(e) => edit(() => setZone(e.target.value))}
                         disabled={busy}
                       />
-                    </label>
+                    </Field>
                   </div>
                 )}
               </>
@@ -317,22 +292,12 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
               <section className="attachment-preview" aria-label="Attachment preview">
                 <h3>{plan.fleet}</h3>
                 <dl className="attachment-facts">
-                  <div>
-                    <dt>Shape</dt>
-                    <dd>{plan.summary.shape ?? "Unknown"}</dd>
-                  </div>
-                  <div>
-                    <dt>Hosts</dt>
-                    <dd>{plan.summary.hosts}</dd>
-                  </div>
-                  <div>
-                    <dt>Capacity class</dt>
-                    <dd>{plan.summary.capacity_class ?? "Unknown"}</dd>
-                  </div>
-                  <div>
-                    <dt>Endpoint mode</dt>
-                    <dd>{plan.summary.endpoint_mode ?? "Unknown"}</dd>
-                  </div>
+                  {previewFacts.map(([label, value]) => (
+                    <div key={label}>
+                      <dt>{label}</dt>
+                      <dd>{value}</dd>
+                    </div>
+                  ))}
                 </dl>
                 <ol className="attachment-steps">
                   {plan.actions.map((action, index) => (

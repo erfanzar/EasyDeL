@@ -4,10 +4,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { FileCode2, LoaderCircle, Plus, Rocket, ShieldCheck, Trash2, Upload, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 
-import { parseYamlDocument, serializeYaml } from "./easydel/yamlSync";
-import { ErrorCard } from "./ErrorCard";
 import type {
   AvailableShape,
   EasyDeLRuntimeSpec,
@@ -16,6 +14,9 @@ import type {
   InferenceDeploymentUpdateRequest,
   InferenceEngineKind,
 } from "../types";
+import { ErrorCard } from "./ErrorCard";
+import { parseYamlDocument, serializeYaml } from "./easydel/yamlSync";
+import { Field } from "./ui";
 
 export interface InferenceDeploymentDraftPrefill {
   slug?: string;
@@ -48,10 +49,7 @@ interface EnvFlagRow {
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const CC_ENV_PRESETS: ReadonlyArray<{ label: string; entries: ReadonlyArray<readonly [string, string]> }> = [
-  {
-    label: "+ JAX CC Dir",
-    entries: [["JAX_COMPILATION_CACHE_DIR", "gs://your-bucket/jax-cc"]],
-  },
+  { label: "+ JAX CC Dir", entries: [["JAX_COMPILATION_CACHE_DIR", "gs://your-bucket/jax-cc"]] },
   {
     label: "+ JAX Persistent CC",
     entries: [
@@ -69,14 +67,8 @@ const CC_ENV_PRESETS: ReadonlyArray<{ label: string; entries: ReadonlyArray<read
       ["EJKERNEL_PERSISTENT_CACHE_DIR", "/mnt/cc/ejkernel"],
     ],
   },
-  {
-    label: "+ XLA_FLAGS",
-    entries: [["XLA_FLAGS", ""]],
-  },
-  {
-    label: "+ LIBTPU_INIT_ARGS",
-    entries: [["LIBTPU_INIT_ARGS", ""]],
-  },
+  { label: "+ XLA_FLAGS", entries: [["XLA_FLAGS", ""]] },
+  { label: "+ LIBTPU_INIT_ARGS", entries: [["LIBTPU_INIT_ARGS", ""]] },
   {
     label: "+ HF Cache",
     entries: [
@@ -86,27 +78,13 @@ const CC_ENV_PRESETS: ReadonlyArray<{ label: string; entries: ReadonlyArray<read
   },
 ];
 
-function extractModelFromElarge(doc: Record<string, unknown>): string | null {
-  const root =
-    (doc.config && typeof doc.config === "object" && !Array.isArray(doc.config)
-      ? (doc.config as Record<string, unknown>)
-      : null) ??
-    (doc.elarge_model && typeof doc.elarge_model === "object" && !Array.isArray(doc.elarge_model)
-      ? (doc.elarge_model as Record<string, unknown>)
-      : null) ??
-    (doc.elm && typeof doc.elm === "object" && !Array.isArray(doc.elm) ? (doc.elm as Record<string, unknown>) : null) ??
-    doc;
-  const modelBlock =
-    root.model && typeof root.model === "object" && !Array.isArray(root.model)
-      ? (root.model as Record<string, unknown>)
-      : null;
-  const raw = modelBlock?.name_or_path;
-  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
-}
+const objOrNull = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 
-function envRecordToRows(record: Record<string, string> | undefined, nextId: () => number): EnvFlagRow[] {
-  if (!record) return [];
-  return Object.entries(record).map(([key, value]) => ({ id: nextId(), key, value }));
+function extractModelFromElarge(doc: Record<string, unknown>): string | null {
+  const root = objOrNull(doc.config) ?? objOrNull(doc.elarge_model) ?? objOrNull(doc.elm) ?? doc;
+  const raw = objOrNull(root.model)?.name_or_path;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 export interface InferenceDeploymentDrawerProps {
@@ -119,33 +97,145 @@ export interface InferenceDeploymentDrawerProps {
   onUpdate?: (deploymentId: string, patch: InferenceDeploymentUpdateRequest) => Promise<void>;
 }
 
-function slugify(raw: string): string {
-  return raw
+const slugify = (raw: string) =>
+  raw
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 60);
-}
-
-function parseCsv(raw: string): string[] {
-  return raw
+const parseCsv = (raw: string) =>
+  raw
     .split(",")
-    .map((item) => item.trim())
+    .map((i) => i.trim())
     .filter(Boolean);
+const parseOptNum = (raw: string, int: boolean) => {
+  const t = raw.trim();
+  if (!t) return undefined;
+  const n = int ? Number.parseInt(t, 10) : Number.parseFloat(t);
+  return Number.isFinite(n) ? n : undefined;
+};
+
+interface FormState {
+  name: string;
+  slug: string;
+  slugEdited: boolean;
+  description: string;
+  engine: InferenceEngineKind;
+  model: string;
+  servedModelName: string;
+  aliasesCsv: string;
+  port: string;
+  maxModelLen: string;
+  maxNumSeqs: string;
+  hbmUtilization: string;
+  compilationCacheUri: string;
+  reasoningParser: string;
+  toolParser: string;
+  commandOverride: string;
+  elargeYamlText: string;
+  shape: string;
+  fleet: string;
+  zonesCsv: string;
+  capacityClass: "spot" | "on_demand";
+  spotStrict: boolean;
+  raceWidth: string;
+  autoscaleEnabled: boolean;
+  minReplicas: string;
+  targetReplicas: string;
+  maxReplicas: string;
+  hotStandby: string;
+  softOverlapPct: string;
+  maxSoftOverlapS: string;
+  drainTimeoutS: string;
+  queueThreshold: string;
+  kvScaleUp: string;
+  idleScaleZeroS: string;
+  customApiKey: string;
 }
 
-function parseOptionalInt(raw: string): number | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const parsed = Number.parseInt(trimmed, 10);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-function parseOptionalFloat(raw: string): number | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const parsed = Number.parseFloat(trimmed);
-  return Number.isFinite(parsed) ? parsed : undefined;
+function buildFormState(
+  editing: InferenceDeploymentRecord | null,
+  prefill: InferenceDeploymentDraftPrefill | null,
+  shapes: AvailableShape[],
+): FormState {
+  if (editing) {
+    const { engine_spec: e, capacity_policy: c, drain_policy: d, autoscale_policy: a } = editing;
+    return {
+      name: editing.name,
+      slug: editing.slug,
+      slugEdited: true,
+      description: editing.description,
+      engine: e.engine,
+      model: e.model,
+      servedModelName: e.served_model_name ?? "",
+      aliasesCsv: e.model_aliases.join(", "),
+      port: String(e.port),
+      maxModelLen: e.max_model_len ? String(e.max_model_len) : "",
+      maxNumSeqs: e.max_num_seqs ? String(e.max_num_seqs) : "",
+      hbmUtilization: e.hbm_utilization ? String(e.hbm_utilization) : "",
+      compilationCacheUri: e.compilation_cache_uri ?? "",
+      reasoningParser: e.reasoning_parser ?? "",
+      toolParser: e.tool_parser ?? "",
+      commandOverride: e.command_override ?? "",
+      elargeYamlText: e.elarge_config ? serializeYaml(e.elarge_config) : "",
+      shape: c.shape,
+      fleet: c.fleet ?? "",
+      zonesCsv: c.zones.join(", "),
+      capacityClass: c.capacity_class === "on_demand" ? "on_demand" : "spot",
+      spotStrict: c.spot_strict,
+      raceWidth: String(c.multi_zone_race_width),
+      autoscaleEnabled: a.enabled,
+      minReplicas: String(a.min_replicas),
+      targetReplicas: String(editing.desired_replicas),
+      maxReplicas: String(a.max_replicas),
+      hotStandby: String(d.hot_standby_replicas),
+      softOverlapPct: String(Math.round(d.soft_overlap_fraction * 100)),
+      maxSoftOverlapS: String(d.max_soft_overlap_s),
+      drainTimeoutS: String(d.drain_timeout_s),
+      queueThreshold: String(a.scale_up_queue_threshold),
+      kvScaleUp: String(a.scale_up_kv_utilization),
+      idleScaleZeroS: String(a.idle_scale_to_zero_s),
+      customApiKey: "",
+    };
+  }
+  const baseName = prefill?.name ?? "";
+  return {
+    name: baseName,
+    slug: prefill?.slug ?? slugify(baseName),
+    slugEdited: Boolean(prefill?.slug),
+    description: prefill?.description ?? "",
+    engine: prefill?.engine ?? "esurge",
+    model: prefill?.model ?? "",
+    servedModelName: prefill?.servedModelName ?? "",
+    aliasesCsv: "",
+    port: "8001",
+    maxModelLen: prefill?.maxModelLen ? String(prefill.maxModelLen) : "131072",
+    maxNumSeqs: prefill?.maxNumSeqs ? String(prefill.maxNumSeqs) : "16",
+    hbmUtilization: prefill?.hbmUtilization ? String(prefill.hbmUtilization) : "0.92",
+    compilationCacheUri: "",
+    reasoningParser: prefill?.reasoningParser ?? "",
+    toolParser: prefill?.toolParser ?? "",
+    commandOverride: "",
+    elargeYamlText: prefill?.elargeConfig ? serializeYaml(prefill.elargeConfig) : "",
+    shape: prefill?.shape ?? shapes[0]?.shape ?? "v6e-8",
+    fleet: prefill?.fleet ?? "",
+    zonesCsv: "us-central2-b, us-east5-b, europe-west4-a",
+    capacityClass: "spot",
+    spotStrict: true,
+    raceWidth: "3",
+    autoscaleEnabled: true,
+    minReplicas: "1",
+    targetReplicas: "2",
+    maxReplicas: "8",
+    hotStandby: "0",
+    softOverlapPct: "50",
+    maxSoftOverlapS: "180",
+    drainTimeoutS: "120",
+    queueThreshold: "4",
+    kvScaleUp: "0.80",
+    idleScaleZeroS: "900",
+    customApiKey: "",
+  };
 }
 
 export function InferenceDeploymentDrawer({
@@ -158,338 +248,176 @@ export function InferenceDeploymentDrawer({
   onUpdate,
 }: InferenceDeploymentDrawerProps) {
   const isEdit = editing !== null;
-
-  const [name, setName] = useState("");
-  const [slug, setSlug] = useState("");
-  const [slugEdited, setSlugEdited] = useState(false);
-  const [description, setDescription] = useState("");
-  const [engine, setEngine] = useState<InferenceEngineKind>("esurge");
-  const [model, setModel] = useState("");
-  const [servedModelName, setServedModelName] = useState("");
-  const [aliasesCsv, setAliasesCsv] = useState("");
-  const [port, setPort] = useState("8001");
-  const [maxModelLen, setMaxModelLen] = useState("131072");
-  const [maxNumSeqs, setMaxNumSeqs] = useState("16");
-  const [hbmUtilization, setHbmUtilization] = useState("0.92");
-  const [compilationCacheUri, setCompilationCacheUri] = useState("");
-  const [reasoningParser, setReasoningParser] = useState("");
-  const [toolParser, setToolParser] = useState("");
-  const [commandOverride, setCommandOverride] = useState("");
-  const [elargeYamlText, setElargeYamlText] = useState("");
+  const [f, setF] = useState<FormState>(() => buildFormState(editing, prefill, shapes));
   const [envRows, setEnvRows] = useState<EnvFlagRow[]>([]);
-  const nextRowIdRef = useRef(1);
-  const yamlFileInputRef = useRef<HTMLInputElement | null>(null);
-  const allocRowId = () => {
-    const id = nextRowIdRef.current;
-    nextRowIdRef.current += 1;
-    return id;
-  };
-
-  const [shape, setShape] = useState("v6e-8");
-  const [fleet, setFleet] = useState("");
-  const [zonesCsv, setZonesCsv] = useState("us-central2-b, us-east5-b, europe-west4-a");
-  const [capacityClass, setCapacityClass] = useState<"spot" | "on_demand">("spot");
-  const [spotStrict, setSpotStrict] = useState(true);
-  const [raceWidth, setRaceWidth] = useState("3");
-
-  const [autoscaleEnabled, setAutoscaleEnabled] = useState(true);
-  const [minReplicas, setMinReplicas] = useState("1");
-  const [targetReplicas, setTargetReplicas] = useState("4");
-  const [maxReplicas, setMaxReplicas] = useState("8");
-  const [hotStandby, setHotStandby] = useState("0");
-  const [softOverlapPct, setSoftOverlapPct] = useState("50");
-  const [maxSoftOverlapS, setMaxSoftOverlapS] = useState("180");
-  const [drainTimeoutS, setDrainTimeoutS] = useState("120");
-  const [queueThreshold, setQueueThreshold] = useState("4");
-  const [kvScaleUp, setKvScaleUp] = useState("0.80");
-  const [idleScaleZeroS, setIdleScaleZeroS] = useState("900");
-  const [customApiKey, setCustomApiKey] = useState("");
-
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const nextRowIdRef = useRef(1);
+  const yamlFileInputRef = useRef<HTMLInputElement | null>(null);
+  const allocRowId = () => nextRowIdRef.current++;
 
   useEffect(() => {
     if (!open) return;
     setError(null);
-    if (editing) {
-      setName(editing.name);
-      setSlug(editing.slug);
-      setSlugEdited(true);
-      setDescription(editing.description);
-      setEngine(editing.engine_spec.engine);
-      setModel(editing.engine_spec.model);
-      setServedModelName(editing.engine_spec.served_model_name ?? "");
-      setAliasesCsv(editing.engine_spec.model_aliases.join(", "));
-      setPort(String(editing.engine_spec.port));
-      setMaxModelLen(editing.engine_spec.max_model_len ? String(editing.engine_spec.max_model_len) : "");
-      setMaxNumSeqs(editing.engine_spec.max_num_seqs ? String(editing.engine_spec.max_num_seqs) : "");
-      setHbmUtilization(editing.engine_spec.hbm_utilization ? String(editing.engine_spec.hbm_utilization) : "");
-      setCompilationCacheUri(editing.engine_spec.compilation_cache_uri ?? "");
-      setReasoningParser(editing.engine_spec.reasoning_parser ?? "");
-      setToolParser(editing.engine_spec.tool_parser ?? "");
-      setCommandOverride(editing.engine_spec.command_override ?? "");
-      setElargeYamlText(editing.engine_spec.elarge_config ? serializeYaml(editing.engine_spec.elarge_config) : "");
-      setEnvRows(envRecordToRows(editing.engine_spec.environment, allocRowId));
-      setShape(editing.capacity_policy.shape);
-      setFleet(editing.capacity_policy.fleet ?? "");
-      setZonesCsv(editing.capacity_policy.zones.join(", "));
-      setCapacityClass(editing.capacity_policy.capacity_class === "on_demand" ? "on_demand" : "spot");
-      setSpotStrict(editing.capacity_policy.spot_strict);
-      setRaceWidth(String(editing.capacity_policy.multi_zone_race_width));
-      setAutoscaleEnabled(editing.autoscale_policy.enabled);
-      setMinReplicas(String(editing.autoscale_policy.min_replicas));
-      setTargetReplicas(String(editing.desired_replicas));
-      setMaxReplicas(String(editing.autoscale_policy.max_replicas));
-      setHotStandby(String(editing.drain_policy.hot_standby_replicas));
-      setSoftOverlapPct(String(Math.round(editing.drain_policy.soft_overlap_fraction * 100)));
-      setMaxSoftOverlapS(String(editing.drain_policy.max_soft_overlap_s));
-      setDrainTimeoutS(String(editing.drain_policy.drain_timeout_s));
-      setQueueThreshold(String(editing.autoscale_policy.scale_up_queue_threshold));
-      setKvScaleUp(String(editing.autoscale_policy.scale_up_kv_utilization));
-      setIdleScaleZeroS(String(editing.autoscale_policy.idle_scale_to_zero_s));
-      setCustomApiKey("");
-      return;
-    }
-
-    const baseName = prefill?.name ?? "";
-    setName(baseName);
-    setSlug(prefill?.slug ?? slugify(baseName));
-    setSlugEdited(Boolean(prefill?.slug));
-    setDescription(prefill?.description ?? "");
-    setEngine(prefill?.engine ?? "esurge");
-    setModel(prefill?.model ?? "");
-    setServedModelName(prefill?.servedModelName ?? "");
-    setAliasesCsv("");
-    setPort("8001");
-    setMaxModelLen(prefill?.maxModelLen ? String(prefill.maxModelLen) : "131072");
-    setMaxNumSeqs(prefill?.maxNumSeqs ? String(prefill.maxNumSeqs) : "16");
-    setHbmUtilization(prefill?.hbmUtilization ? String(prefill.hbmUtilization) : "0.92");
-    setCompilationCacheUri("");
-    setReasoningParser(prefill?.reasoningParser ?? "");
-    setToolParser(prefill?.toolParser ?? "");
-    setCommandOverride("");
-    setElargeYamlText(prefill?.elargeConfig ? serializeYaml(prefill.elargeConfig) : "");
-    setEnvRows(envRecordToRows(prefill?.environment, allocRowId));
-    setShape(prefill?.shape ?? shapes[0]?.shape ?? "v6e-8");
-    setFleet(prefill?.fleet ?? "");
-    setZonesCsv("us-central2-b, us-east5-b, europe-west4-a");
-    setCapacityClass("spot");
-    setSpotStrict(true);
-    setRaceWidth("3");
-    setAutoscaleEnabled(true);
-    setMinReplicas("1");
-    setTargetReplicas("2");
-    setMaxReplicas("8");
-    setHotStandby("0");
-    setSoftOverlapPct("50");
-    setMaxSoftOverlapS("180");
-    setDrainTimeoutS("120");
-    setQueueThreshold("4");
-    setKvScaleUp("0.80");
-    setIdleScaleZeroS("900");
-    setCustomApiKey("");
+    setF(buildFormState(editing, prefill, shapes));
+    const rec = editing ? editing.engine_spec.environment : prefill?.environment;
+    setEnvRows(rec ? Object.entries(rec).map(([key, value]) => ({ id: allocRowId(), key, value })) : []);
   }, [editing, open, prefill, shapes]);
 
   if (!open) return null;
 
-  const uniqueShapes = Array.from(new Set([shape, "v6e-8", "v5p-8", "v5e-8", ...shapes.map((s) => s.shape)])).filter(
+  const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setF((cur) => ({ ...cur, [key]: value }));
+  const uniqueShapes = Array.from(new Set([f.shape, "v6e-8", "v5p-8", "v5e-8", ...shapes.map((s) => s.shape)])).filter(
     Boolean,
   );
-
-  const parsedElarge = engine === "esurge" && elargeYamlText.trim() ? parseYamlDocument(elargeYamlText) : null;
+  const parsedElarge = f.engine === "esurge" && f.elargeYamlText.trim() ? parseYamlDocument(f.elargeYamlText) : null;
   const elargeYamlError = parsedElarge?.error ? `Line ${parsedElarge.error.line}: ${parsedElarge.error.message}` : null;
 
   const handleGenerateStarterElarge = () => {
     const starter: Record<string, unknown> = {
       config: {
-        model: {
-          name_or_path: model.trim() || "Qwen/Qwen3-8B",
-        },
-        loader: {
-          dtype: "bfloat16",
-          param_dtype: "bfloat16",
-        },
-        sharding: {
-          axis_dims: [1, 1, 1, 1, -1, 1],
-          axis_names: ["pp", "dp", "fsdp", "ep", "tp", "sp"],
-        },
+        model: { name_or_path: f.model.trim() || "Qwen/Qwen3-8B" },
+        loader: { dtype: "bfloat16", param_dtype: "bfloat16" },
+        sharding: { axis_dims: [1, 1, 1, 1, -1, 1], axis_names: ["pp", "dp", "fsdp", "ep", "tp", "sp"] },
         esurge: {
           runtime: {
-            max_model_len: parseOptionalInt(maxModelLen) ?? 131072,
-            max_num_seqs: parseOptionalInt(maxNumSeqs) ?? 16,
-            ...(servedModelName.trim() ? { esurge_name: servedModelName.trim() } : {}),
+            max_model_len: parseOptNum(f.maxModelLen, true) ?? 131072,
+            max_num_seqs: parseOptNum(f.maxNumSeqs, true) ?? 16,
+            ...(f.servedModelName.trim() ? { esurge_name: f.servedModelName.trim() } : {}),
           },
-          cache: {
-            hbm_utilization: parseOptionalFloat(hbmUtilization) ?? 0.92,
-            enable_prefix_caching: true,
-          },
-          ...(reasoningParser.trim() || toolParser.trim()
+          cache: { hbm_utilization: parseOptNum(f.hbmUtilization, false) ?? 0.92, enable_prefix_caching: true },
+          ...(f.reasoningParser.trim() || f.toolParser.trim()
             ? {
                 parsing: {
-                  ...(reasoningParser.trim() ? { reasoning_parser: reasoningParser.trim() } : {}),
-                  ...(toolParser.trim() ? { tool_parser: toolParser.trim() } : {}),
+                  ...(f.reasoningParser.trim() ? { reasoning_parser: f.reasoningParser.trim() } : {}),
+                  ...(f.toolParser.trim() ? { tool_parser: f.toolParser.trim() } : {}),
                 },
               }
             : {}),
         },
       },
-      actions: [
-        {
-          serve: {
-            host: "0.0.0.0",
-            port: Number.parseInt(port, 10) || 8001,
-          },
-        },
-      ],
+      actions: [{ serve: { host: "0.0.0.0", port: Number.parseInt(f.port, 10) || 8001 } }],
     };
-    setElargeYamlText(serializeYaml(starter));
+    set("elargeYamlText", serializeYaml(starter));
   };
 
-  const handleUploadElargeYaml = async (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadElargeYaml = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
     const text = await file.text();
-    setElargeYamlText(text);
+    set("elargeYamlText", text);
     const parsed = parseYamlDocument(text);
-    if (parsed.value) {
-      const inferred = extractModelFromElarge(parsed.value);
-      if (inferred && !model.trim()) {
-        setModel(inferred);
-      }
-    }
+    const inferred = parsed.value ? extractModelFromElarge(parsed.value) : null;
+    if (inferred && !f.model.trim()) set("model", inferred);
   };
 
   const handleApplyEnvPreset = (entries: ReadonlyArray<readonly [string, string]>) => {
     setEnvRows((prev) => {
-      const existingKeys = new Set(prev.map((row) => row.key.trim()).filter(Boolean));
-      const additions: EnvFlagRow[] = [];
-      for (const [key, value] of entries) {
-        if (!existingKeys.has(key)) {
-          additions.push({ id: allocRowId(), key, value });
-        }
-      }
-      return additions.length > 0 ? [...prev, ...additions] : prev;
+      const existing = new Set(prev.map((r) => r.key.trim()).filter(Boolean));
+      const added = entries.filter(([k]) => !existing.has(k)).map(([key, value]) => ({ id: allocRowId(), key, value }));
+      return added.length ? [...prev, ...added] : prev;
     });
   };
 
-  const handleSubmit = async (event: React.FormEvent) => {
+  const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setError(null);
     let elargeConfig: Record<string, unknown> | undefined;
-    if (engine === "esurge" && elargeYamlText.trim()) {
-      const parsed = parseYamlDocument(elargeYamlText);
+    if (f.engine === "esurge" && f.elargeYamlText.trim()) {
+      const parsed = parseYamlDocument(f.elargeYamlText);
       if (parsed.error || !parsed.value) {
-        setError(
+        return setError(
           `Invalid eLarge YAML${parsed.error ? ` (line ${parsed.error.line}): ${parsed.error.message}` : ": must be a mapping"}.`,
         );
-        return;
       }
       elargeConfig = parsed.value;
     }
-
-    const inferredModel = elargeConfig ? extractModelFromElarge(elargeConfig) : null;
-    const cleanModel = model.trim() || inferredModel || "";
-    const cleanName = name.trim();
-    const cleanSlug = slug.trim().toLowerCase();
+    const cleanModel = f.model.trim() || (elargeConfig ? extractModelFromElarge(elargeConfig) : null) || "";
+    const cleanName = f.name.trim();
+    const cleanSlug = f.slug.trim().toLowerCase();
     if (
       !cleanName ||
       (!cleanModel && !prefill?.workflowId && !editing?.engine_spec.workflow_id) ||
       (!isEdit && !cleanSlug)
     ) {
-      setError("Name, slug, and model ID (or an eLarge config with model.name_or_path) are required.");
-      return;
+      return setError("Name, slug, and model ID (or an eLarge config with model.name_or_path) are required.");
     }
-
     const environment: Record<string, string> = {};
     for (const row of envRows) {
-      const cleanKey = row.key.trim();
-      if (!cleanKey && !row.value.trim()) continue;
-      if (!ENV_KEY_PATTERN.test(cleanKey)) {
-        setError(`Invalid OS environment variable name "${cleanKey}". Use letters, digits, and underscores only.`);
-        return;
+      const k = row.key.trim();
+      if (!k && !row.value.trim()) continue;
+      if (!ENV_KEY_PATTERN.test(k)) {
+        return setError(`Invalid OS environment variable name "${k}". Use letters, digits, and underscores only.`);
       }
-      environment[cleanKey] = row.value;
+      environment[k] = row.value;
     }
-
-    const minRep = Number.parseInt(minReplicas, 10) || 0;
-    const targetRep = Number.parseInt(targetReplicas, 10) || 0;
-    const maxRep = Math.max(1, Number.parseInt(maxReplicas, 10) || 1);
+    const minRep = Number.parseInt(f.minReplicas, 10) || 0;
+    const targetRep = Number.parseInt(f.targetReplicas, 10) || 0;
+    const maxRep = Math.max(1, Number.parseInt(f.maxReplicas, 10) || 1);
     if (minRep > maxRep || targetRep < minRep || targetRep > maxRep) {
-      setError("Ensure 0 <= min replicas <= target replicas <= max replicas.");
-      return;
+      return setError("Ensure 0 <= min replicas <= target replicas <= max replicas.");
     }
 
     const preservedSecrets = prefill?.secretMounts ?? editing?.engine_spec.secret_mounts;
-    const preservedRuntime =
-      engine === "esurge" ? (prefill?.easydelRuntime ?? editing?.engine_spec.easydel_runtime ?? undefined) : undefined;
-    const engineSpec: InferenceDeploymentCreateRequest["engine_spec"] = {
-      engine,
-      model: cleanModel,
-      served_model_name: servedModelName.trim() || undefined,
-      model_aliases: parseCsv(aliasesCsv),
-      port: Number.parseInt(port, 10) || 8001,
-      max_model_len: parseOptionalInt(maxModelLen),
-      max_num_seqs: parseOptionalInt(maxNumSeqs),
-      hbm_utilization: parseOptionalFloat(hbmUtilization),
-      compilation_cache_uri: compilationCacheUri.trim() || undefined,
-      reasoning_parser: reasoningParser.trim() || undefined,
-      tool_parser: toolParser.trim() || undefined,
-      command_override: commandOverride.trim() || undefined,
-      workflow_id: prefill?.workflowId ?? editing?.engine_spec.workflow_id ?? undefined,
-      workflow_version: prefill?.workflowVersion ?? editing?.engine_spec.workflow_version ?? undefined,
-      elarge_config: elargeConfig ?? null,
-      easydel_runtime: preservedRuntime ?? null,
-      environment,
-      ...(preservedSecrets && Object.keys(preservedSecrets).length > 0 ? { secret_mounts: preservedSecrets } : {}),
-    };
-    const capacityPolicy: InferenceDeploymentCreateRequest["capacity_policy"] = {
-      fleet: fleet.trim() || undefined,
-      shape: shape.trim() || "v6e-8",
-      zones: parseCsv(zonesCsv),
-      capacity_class: capacityClass,
-      spot_strict: spotStrict,
-      multi_zone_race_width: Math.max(1, Number.parseInt(raceWidth, 10) || 3),
-    };
-    const drainPolicy = {
-      soft_overlap_fraction: Math.min(0.9, Math.max(0, (Number.parseFloat(softOverlapPct) || 50) / 100)),
-      max_soft_overlap_s: Math.max(0, Number.parseInt(maxSoftOverlapS, 10) || 180),
-      drain_timeout_s: Math.max(5, Number.parseInt(drainTimeoutS, 10) || 120),
-      hot_standby_replicas: Math.max(0, Number.parseInt(hotStandby, 10) || 0),
-    };
-    const autoscalePolicy = {
-      enabled: autoscaleEnabled,
-      min_replicas: minRep,
-      target_replicas: targetRep,
-      max_replicas: maxRep,
-      scale_up_queue_threshold: Math.max(1, Number.parseInt(queueThreshold, 10) || 4),
-      scale_up_kv_utilization: Math.min(0.99, Math.max(0.1, Number.parseFloat(kvScaleUp) || 0.8)),
-      idle_scale_to_zero_s: Math.max(30, Number.parseInt(idleScaleZeroS, 10) || 900),
+    const common = {
+      name: cleanName,
+      description: f.description.trim(),
+      engine_spec: {
+        engine: f.engine,
+        model: cleanModel,
+        served_model_name: f.servedModelName.trim() || undefined,
+        model_aliases: parseCsv(f.aliasesCsv),
+        port: Number.parseInt(f.port, 10) || 8001,
+        max_model_len: parseOptNum(f.maxModelLen, true),
+        max_num_seqs: parseOptNum(f.maxNumSeqs, true),
+        hbm_utilization: parseOptNum(f.hbmUtilization, false),
+        compilation_cache_uri: f.compilationCacheUri.trim() || undefined,
+        reasoning_parser: f.reasoningParser.trim() || undefined,
+        tool_parser: f.toolParser.trim() || undefined,
+        command_override: f.commandOverride.trim() || undefined,
+        workflow_id: prefill?.workflowId ?? editing?.engine_spec.workflow_id ?? undefined,
+        workflow_version: prefill?.workflowVersion ?? editing?.engine_spec.workflow_version ?? undefined,
+        elarge_config: elargeConfig ?? null,
+        easydel_runtime:
+          f.engine === "esurge" ? (prefill?.easydelRuntime ?? editing?.engine_spec.easydel_runtime ?? null) : null,
+        environment,
+        ...(preservedSecrets && Object.keys(preservedSecrets).length > 0 ? { secret_mounts: preservedSecrets } : {}),
+      },
+      capacity_policy: {
+        fleet: f.fleet.trim() || undefined,
+        shape: f.shape.trim() || "v6e-8",
+        zones: parseCsv(f.zonesCsv),
+        capacity_class: f.capacityClass,
+        spot_strict: f.spotStrict,
+        multi_zone_race_width: Math.max(1, Number.parseInt(f.raceWidth, 10) || 3),
+      },
+      drain_policy: {
+        soft_overlap_fraction: Math.min(0.9, Math.max(0, (Number.parseFloat(f.softOverlapPct) || 50) / 100)),
+        max_soft_overlap_s: Math.max(0, Number.parseInt(f.maxSoftOverlapS, 10) || 180),
+        drain_timeout_s: Math.max(5, Number.parseInt(f.drainTimeoutS, 10) || 120),
+        hot_standby_replicas: Math.max(0, Number.parseInt(f.hotStandby, 10) || 0),
+      },
+      autoscale_policy: {
+        enabled: f.autoscaleEnabled,
+        min_replicas: minRep,
+        target_replicas: targetRep,
+        max_replicas: maxRep,
+        scale_up_queue_threshold: Math.max(1, Number.parseInt(f.queueThreshold, 10) || 4),
+        scale_up_kv_utilization: Math.min(0.99, Math.max(0.1, Number.parseFloat(f.kvScaleUp) || 0.8)),
+        idle_scale_to_zero_s: Math.max(30, Number.parseInt(f.idleScaleZeroS, 10) || 900),
+      },
     };
 
     setBusy(true);
     try {
-      if (isEdit && editing && onUpdate) {
-        await onUpdate(editing.id, {
-          name: cleanName,
-          description: description.trim(),
-          engine_spec: engineSpec,
-          capacity_policy: capacityPolicy,
-          drain_policy: drainPolicy,
-          autoscale_policy: autoscalePolicy,
-        });
-      } else {
+      if (isEdit && editing && onUpdate) await onUpdate(editing.id, common);
+      else
         await onCreate({
           slug: cleanSlug,
-          name: cleanName,
-          description: description.trim(),
-          engine_spec: engineSpec,
-          capacity_policy: capacityPolicy,
-          drain_policy: drainPolicy,
-          autoscale_policy: autoscalePolicy,
-          ...(customApiKey.trim() ? { api_key: customApiKey.trim() } : {}),
+          ...common,
+          ...(f.customApiKey.trim() ? { api_key: f.customApiKey.trim() } : {}),
         });
-      }
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to save managed inference deployment");
@@ -497,6 +425,33 @@ export function InferenceDeploymentDrawer({
       setBusy(false);
     }
   };
+
+  const textField = (
+    key: keyof FormState,
+    label: string,
+    opts?: {
+      placeholder?: string;
+      type?: string;
+      min?: number;
+      max?: number;
+      step?: string;
+      className?: string;
+      required?: boolean;
+    },
+  ) => (
+    <Field label={label} className={opts?.className ?? "field"}>
+      <input
+        type={opts?.type ?? "text"}
+        min={opts?.min}
+        max={opts?.max}
+        step={opts?.step}
+        required={opts?.required}
+        placeholder={opts?.placeholder}
+        value={String(f[key])}
+        onChange={(e) => set(key, e.target.value as never)}
+      />
+    </Field>
+  );
 
   return (
     <div className="modal-layer" role="presentation">
@@ -532,150 +487,71 @@ export function InferenceDeploymentDrawer({
           <fieldset className="inf-fieldset">
             <legend>Model &amp; Engine</legend>
             <div className="inf-grid-2">
-              <label className="field">
-                <span>Deployment Name</span>
+              <Field label="Deployment Name">
                 <input
                   type="text"
                   required
-                  value={name}
+                  value={f.name}
                   placeholder="Qwen3.8 27B Spot Fleet"
                   onChange={(e) => {
-                    setName(e.target.value);
-                    if (!isEdit && !slugEdited) setSlug(slugify(e.target.value));
+                    const v = e.target.value;
+                    setF((cur) => ({ ...cur, name: v, slug: !isEdit && !cur.slugEdited ? slugify(v) : cur.slug }));
                   }}
                 />
-              </label>
+              </Field>
               <label className="field">
                 <span>Slug (Endpoint Path)</span>
                 <input
                   type="text"
                   required
                   disabled={isEdit}
-                  value={slug}
+                  value={f.slug}
                   placeholder="qwen3-27b-spot"
-                  onChange={(e) => {
-                    setSlug(e.target.value);
-                    setSlugEdited(true);
-                  }}
+                  onChange={(e) => setF((cur) => ({ ...cur, slug: e.target.value, slugEdited: true }))}
                 />
-                <small className="muted mono">/inference/{slug || "slug"}/v1 &amp; /inference/v1</small>
+                <small className="muted mono">/inference/{f.slug || "slug"}/v1 &amp; /inference/v1</small>
               </label>
             </div>
-
             <div className="inf-grid-3">
-              <label className="field">
-                <span>Engine</span>
-                <select value={engine} onChange={(e) => setEngine(e.target.value as InferenceEngineKind)}>
+              <Field label="Engine">
+                <select value={f.engine} onChange={(e) => set("engine", e.target.value as InferenceEngineKind)}>
                   <option value="esurge">EasyDeL eSurge (TPU/GPU)</option>
                   <option value="vllm">vLLM</option>
                   <option value="sglang">SGLang</option>
                   <option value="custom">Custom HTTP Server</option>
                 </select>
-              </label>
-              <label className="field inf-span-2">
-                <span>Model ID / Checkpoint Path</span>
-                <input
-                  type="text"
-                  required={!(engine === "esurge" && elargeYamlText.trim().length > 0)}
-                  value={model}
-                  placeholder="huihui-ai/Huihui-Qwen3.8-27B-abliterated (or set inside eLarge YAML)"
-                  onChange={(e) => setModel(e.target.value)}
-                />
-              </label>
+              </Field>
+              {textField("model", "Model ID / Checkpoint Path", {
+                className: "field inf-span-2",
+                required: !(f.engine === "esurge" && f.elargeYamlText.trim().length > 0),
+                placeholder: "huihui-ai/Huihui-Qwen3.8-27B-abliterated (or set inside eLarge YAML)",
+              })}
             </div>
-
             <div className="inf-grid-3">
-              <label className="field">
-                <span>Served Model Name</span>
-                <input
-                  type="text"
-                  value={servedModelName}
-                  placeholder="Defaults to model ID"
-                  onChange={(e) => setServedModelName(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Model Aliases (CSV)</span>
-                <input
-                  type="text"
-                  value={aliasesCsv}
-                  placeholder="qwen3-27b, fast"
-                  onChange={(e) => setAliasesCsv(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Replica Port</span>
-                <input type="number" min={1024} max={65535} value={port} onChange={(e) => setPort(e.target.value)} />
-              </label>
+              {textField("servedModelName", "Served Model Name", { placeholder: "Defaults to model ID" })}
+              {textField("aliasesCsv", "Model Aliases (CSV)", { placeholder: "qwen3-27b, fast" })}
+              {textField("port", "Replica Port", { type: "number", min: 1024, max: 65535 })}
             </div>
-
             <div className="inf-grid-3">
-              <label className="field">
-                <span>Max Context Length</span>
-                <input type="number" value={maxModelLen} onChange={(e) => setMaxModelLen(e.target.value)} />
-              </label>
-              <label className="field">
-                <span>Max Concurrent Seqs</span>
-                <input type="number" value={maxNumSeqs} onChange={(e) => setMaxNumSeqs(e.target.value)} />
-              </label>
-              <label className="field">
-                <span>HBM Utilization</span>
-                <input
-                  type="number"
-                  step="0.01"
-                  min={0.1}
-                  max={0.98}
-                  value={hbmUtilization}
-                  onChange={(e) => setHbmUtilization(e.target.value)}
-                />
-              </label>
+              {textField("maxModelLen", "Max Context Length", { type: "number" })}
+              {textField("maxNumSeqs", "Max Concurrent Seqs", { type: "number" })}
+              {textField("hbmUtilization", "HBM Utilization", { type: "number", step: "0.01", min: 0.1, max: 0.98 })}
             </div>
-
             <div className="inf-grid-3">
-              <label className="field">
-                <span>Compilation Cache URI (GCS)</span>
-                <input
-                  type="text"
-                  value={compilationCacheUri}
-                  placeholder="gs://bucket/jax_cc/model"
-                  onChange={(e) => setCompilationCacheUri(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Reasoning Parser</span>
-                <input
-                  type="text"
-                  value={reasoningParser}
-                  placeholder="qwen3"
-                  onChange={(e) => setReasoningParser(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Tool Call Parser</span>
-                <input
-                  type="text"
-                  value={toolParser}
-                  placeholder="qwen3_coder"
-                  onChange={(e) => setToolParser(e.target.value)}
-                />
-              </label>
+              {textField("compilationCacheUri", "Compilation Cache URI (GCS)", {
+                placeholder: "gs://bucket/jax_cc/model",
+              })}
+              {textField("reasoningParser", "Reasoning Parser", { placeholder: "qwen3" })}
+              {textField("toolParser", "Tool Call Parser", { placeholder: "qwen3_coder" })}
             </div>
-
-            {engine === "custom" && (
-              <label className="field">
-                <span>Custom Command Override</span>
-                <input
-                  type="text"
-                  required
-                  value={commandOverride}
-                  placeholder="python -m my_server --port 8001"
-                  onChange={(e) => setCommandOverride(e.target.value)}
-                />
-              </label>
-            )}
+            {f.engine === "custom" &&
+              textField("commandOverride", "Custom Command Override", {
+                required: true,
+                placeholder: "python -m my_server --port 8001",
+              })}
           </fieldset>
 
-          {engine === "esurge" && (
+          {f.engine === "esurge" && (
             <fieldset className="inf-fieldset">
               <legend>EasyDeL eLarge YAML Config (optional — full sharding, quantization &amp; eSurge control)</legend>
               <div className="inf-section-toolbar">
@@ -712,9 +588,9 @@ export function InferenceDeploymentDrawer({
                 className="inf-yaml-editor"
                 aria-label="EasyDeL eLarge YAML Config"
                 spellCheck={false}
-                value={elargeYamlText}
+                value={f.elargeYamlText}
                 placeholder={`config:\n  model:\n    name_or_path: huihui-ai/Huihui-Qwen3.8-27B-abliterated\n  sharding:\n    axis_dims: [1, 1, 1, 1, -1, 1]\n  esurge:\n    runtime:\n      max_model_len: 262144\n      max_num_seqs: 8\n    cache:\n      hbm_utilization: 0.92\nactions:\n  - serve:\n      host: 0.0.0.0\n      port: 8001`}
-                onChange={(e) => setElargeYamlText(e.target.value)}
+                onChange={(e) => set("elargeYamlText", e.target.value)}
               />
               {elargeYamlError && <div className="inf-yaml-error">{elargeYamlError}</div>}
             </fieldset>
@@ -731,7 +607,7 @@ export function InferenceDeploymentDrawer({
               <button
                 type="button"
                 className="button button-secondary button-small"
-                onClick={() => setEnvRows((prev) => [...prev, { id: allocRowId(), key: "", value: "" }])}
+                onClick={() => setEnvRows((p) => [...p, { id: allocRowId(), key: "", value: "" }])}
               >
                 <Plus size={12} aria-hidden="true" /> Add OS Flag
               </button>
@@ -759,9 +635,7 @@ export function InferenceDeploymentDrawer({
                       placeholder="JAX_COMPILATION_CACHE_DIR"
                       value={row.key}
                       onChange={(e) =>
-                        setEnvRows((prev) =>
-                          prev.map((item) => (item.id === row.id ? { ...item, key: e.target.value } : item)),
-                        )
+                        setEnvRows((p) => p.map((i) => (i.id === row.id ? { ...i, key: e.target.value } : i)))
                       }
                     />
                     <input
@@ -771,16 +645,14 @@ export function InferenceDeploymentDrawer({
                       placeholder="gs://bucket/jax-cc/model"
                       value={row.value}
                       onChange={(e) =>
-                        setEnvRows((prev) =>
-                          prev.map((item) => (item.id === row.id ? { ...item, value: e.target.value } : item)),
-                        )
+                        setEnvRows((p) => p.map((i) => (i.id === row.id ? { ...i, value: e.target.value } : i)))
                       }
                     />
                     <button
                       type="button"
                       className="icon-button"
                       aria-label={`Remove ${row.key || "OS flag"}`}
-                      onClick={() => setEnvRows((prev) => prev.filter((item) => item.id !== row.id))}
+                      onClick={() => setEnvRows((p) => p.filter((i) => i.id !== row.id))}
                     >
                       <Trash2 size={13} aria-hidden="true" />
                     </button>
@@ -793,104 +665,40 @@ export function InferenceDeploymentDrawer({
           <fieldset className="inf-fieldset">
             <legend>Spot Capacity, Multi-Zone Racing &amp; Preemption Drain</legend>
             <div className="inf-grid-3">
-              <label className="field">
-                <span>Accelerator Shape</span>
-                <input list="eyvan-inf-shapes" value={shape} onChange={(e) => setShape(e.target.value)} />
+              <Field label="Accelerator Shape">
+                <input list="eyvan-inf-shapes" value={f.shape} onChange={(e) => set("shape", e.target.value)} />
                 <datalist id="eyvan-inf-shapes">
                   {uniqueShapes.map((item) => (
                     <option key={item} value={item} />
                   ))}
                 </datalist>
-              </label>
-              <label className="field">
-                <span>Capacity Class</span>
+              </Field>
+              <Field label="Capacity Class">
                 <select
-                  value={capacityClass}
-                  onChange={(e) => setCapacityClass(e.target.value === "on_demand" ? "on_demand" : "spot")}
+                  value={f.capacityClass}
+                  onChange={(e) => set("capacityClass", e.target.value === "on_demand" ? "on_demand" : "spot")}
                 >
                   <option value="spot">Spot (Preemptible)</option>
                   <option value="on_demand">On-Demand</option>
                 </select>
-              </label>
-              <label className="field">
-                <span>Multi-Zone Race Width</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={16}
-                  value={raceWidth}
-                  onChange={(e) => setRaceWidth(e.target.value)}
-                />
-              </label>
+              </Field>
+              {textField("raceWidth", "Multi-Zone Race Width", { type: "number", min: 1, max: 16 })}
             </div>
-
             <div className="inf-grid-2">
-              <label className="field">
-                <span>Candidate Zones (priority CSV)</span>
-                <input
-                  type="text"
-                  value={zonesCsv}
-                  placeholder="us-central2-b, us-east5-b, europe-west4-a"
-                  onChange={(e) => setZonesCsv(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Optional Fleet Name Filter</span>
-                <input
-                  type="text"
-                  value={fleet}
-                  placeholder="Any matching fleet"
-                  onChange={(e) => setFleet(e.target.value)}
-                />
-              </label>
+              {textField("zonesCsv", "Candidate Zones (priority CSV)", {
+                placeholder: "us-central2-b, us-east5-b, europe-west4-a",
+              })}
+              {textField("fleet", "Optional Fleet Name Filter", { placeholder: "Any matching fleet" })}
             </div>
-
             <label className="inf-checkbox">
-              <input type="checkbox" checked={spotStrict} onChange={(e) => setSpotStrict(e.target.checked)} />
+              <input type="checkbox" checked={f.spotStrict} onChange={(e) => set("spotStrict", e.target.checked)} />
               <span>Strict Spot-only (never fall back to on-demand capacity)</span>
             </label>
-
             <div className="inf-grid-4">
-              <label className="field">
-                <span>Hot Standby Replicas</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={16}
-                  value={hotStandby}
-                  onChange={(e) => setHotStandby(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Soft Overlap (%)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={90}
-                  value={softOverlapPct}
-                  onChange={(e) => setSoftOverlapPct(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Max Overlap (s)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={3600}
-                  value={maxSoftOverlapS}
-                  onChange={(e) => setMaxSoftOverlapS(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Drain Timeout (s)</span>
-                <input
-                  type="number"
-                  min={5}
-                  max={3600}
-                  value={drainTimeoutS}
-                  onChange={(e) => setDrainTimeoutS(e.target.value)}
-                />
-              </label>
+              {textField("hotStandby", "Hot Standby Replicas", { type: "number", min: 0, max: 16 })}
+              {textField("softOverlapPct", "Soft Overlap (%)", { type: "number", min: 0, max: 90 })}
+              {textField("maxSoftOverlapS", "Max Overlap (s)", { type: "number", min: 0, max: 3600 })}
+              {textField("drainTimeoutS", "Drain Timeout (s)", { type: "number", min: 5, max: 3600 })}
             </div>
           </fieldset>
 
@@ -899,75 +707,20 @@ export function InferenceDeploymentDrawer({
             <label className="inf-checkbox">
               <input
                 type="checkbox"
-                checked={autoscaleEnabled}
-                onChange={(e) => setAutoscaleEnabled(e.target.checked)}
+                checked={f.autoscaleEnabled}
+                onChange={(e) => set("autoscaleEnabled", e.target.checked)}
               />
               <span>Enable automatic scaling on queue depth, in-flight load, KV pressure, and idle time</span>
             </label>
-
             <div className="inf-grid-3">
-              <label className="field">
-                <span>Min Replicas (0 = scale to zero)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={256}
-                  value={minReplicas}
-                  onChange={(e) => setMinReplicas(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Target Replicas</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={256}
-                  value={targetReplicas}
-                  onChange={(e) => setTargetReplicas(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Max Replicas</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={256}
-                  value={maxReplicas}
-                  onChange={(e) => setMaxReplicas(e.target.value)}
-                />
-              </label>
+              {textField("minReplicas", "Min Replicas (0 = scale to zero)", { type: "number", min: 0, max: 256 })}
+              {textField("targetReplicas", "Target Replicas", { type: "number", min: 0, max: 256 })}
+              {textField("maxReplicas", "Max Replicas", { type: "number", min: 1, max: 256 })}
             </div>
-
             <div className="inf-grid-3">
-              <label className="field">
-                <span>Scale-Up Queue Threshold</span>
-                <input
-                  type="number"
-                  min={1}
-                  value={queueThreshold}
-                  onChange={(e) => setQueueThreshold(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Scale-Up KV Utilization</span>
-                <input
-                  type="number"
-                  step="0.05"
-                  min={0.1}
-                  max={0.99}
-                  value={kvScaleUp}
-                  onChange={(e) => setKvScaleUp(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Idle Scale-to-Zero (s)</span>
-                <input
-                  type="number"
-                  min={30}
-                  value={idleScaleZeroS}
-                  onChange={(e) => setIdleScaleZeroS(e.target.value)}
-                />
-              </label>
+              {textField("queueThreshold", "Scale-Up Queue Threshold", { type: "number", min: 1 })}
+              {textField("kvScaleUp", "Scale-Up KV Utilization", { type: "number", step: "0.05", min: 0.1, max: 0.99 })}
+              {textField("idleScaleZeroS", "Idle Scale-to-Zero (s)", { type: "number", min: 30 })}
             </div>
           </fieldset>
 
@@ -978,9 +731,9 @@ export function InferenceDeploymentDrawer({
                 <span>Custom API Key (optional — leave blank to auto-generate a high-entropy key)</span>
                 <input
                   type="password"
-                  value={customApiKey}
+                  value={f.customApiKey}
                   placeholder="eyv_inf_... (auto-generated and sealed at rest)"
-                  onChange={(e) => setCustomApiKey(e.target.value)}
+                  onChange={(e) => set("customApiKey", e.target.value)}
                 />
                 <small className="muted">
                   <ShieldCheck size={12} aria-hidden="true" /> Sealed with AES-256-GCM at rest and shared automatically

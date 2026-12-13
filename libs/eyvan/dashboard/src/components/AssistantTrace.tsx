@@ -9,29 +9,15 @@ import { useState } from "react";
 import { AssistantMarkdown } from "./AssistantMarkdown";
 import { argumentSummary, traceLabel, type AssistantAnswer, type ToolStatus, type TraceEntry } from "./assistantStream";
 
-/*
- * One assistant turn as it happens: which step it is on, each tool it runs and
- * whether that tool answered, thinking and narration between rounds, then the
- * answer as it arrives. Once the turn ends the trace folds into one line above
- * the answer, so a finished conversation reads as answers rather than logs.
- */
-
 const STATUS_WORD: Record<ToolStatus, string> = {
   running: "running",
   ok: "succeeded",
   failed: "failed",
   interrupted: "interrupted",
 };
+const STATUS_MARK: Record<Exclude<ToolStatus, "running">, string> = { ok: "✓", failed: "✗", interrupted: "–" };
 
-const STATUS_MARK: Record<Exclude<ToolStatus, "running">, string> = {
-  ok: "✓",
-  failed: "✗",
-  interrupted: "–",
-};
-
-type ToolEntry = Extract<TraceEntry, { kind: "tool" }>;
-
-function ToolRow({ entry }: { entry: ToolEntry }) {
+function ToolRow({ entry }: { entry: Extract<TraceEntry, { kind: "tool" }> }) {
   const [open, setOpen] = useState(false);
   const args = argumentSummary(entry.arguments);
   return (
@@ -42,7 +28,7 @@ function ToolRow({ entry }: { entry: ToolEntry }) {
         aria-expanded={open}
         aria-label={`Tool ${entry.name}: ${STATUS_WORD[entry.status]}`}
         title={args || entry.name}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => setOpen((v) => !v)}
       >
         <ChevronRight className="dock-tool-chevron" size={11} aria-hidden="true" />
         <Wrench size={11} aria-hidden="true" />
@@ -65,12 +51,10 @@ function ToolRow({ entry }: { entry: ToolEntry }) {
 }
 
 function ThinkingBlock({ text }: { text: string }) {
-  // Always starts collapsed, live or not: reasoning is there for whoever wants
-  // it, not something every reader has to scroll past.
   const [open, setOpen] = useState(false);
   return (
     <li className="dock-thinking">
-      <button type="button" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+      <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <ChevronRight className="dock-tool-chevron" size={11} aria-hidden="true" />
         <Brain size={11} aria-hidden="true" />
         Thinking
@@ -83,15 +67,17 @@ function ThinkingBlock({ text }: { text: string }) {
 function TraceList({ answer }: { answer: AssistantAnswer }) {
   return (
     <ul className="dock-trace" aria-label="Assistant steps">
-      {answer.trace.map((entry, index) => {
-        if (entry.kind === "tool") return <ToolRow key={`tool-${entry.id}-${index}`} entry={entry} />;
-        if (entry.kind === "thinking") return <ThinkingBlock key={`thinking-${index}`} text={entry.text} />;
-        return (
-          <li key={`narration-${index}`} className="dock-narration">
+      {answer.trace.map((entry, i) =>
+        entry.kind === "tool" ? (
+          <ToolRow key={`tool-${entry.id}-${i}`} entry={entry} />
+        ) : entry.kind === "thinking" ? (
+          <ThinkingBlock key={`thinking-${i}`} text={entry.text} />
+        ) : (
+          <li key={`narration-${i}`} className="dock-narration">
             <AssistantMarkdown text={entry.text} />
           </li>
-        );
-      })}
+        ),
+      )}
     </ul>
   );
 }
@@ -99,7 +85,6 @@ function TraceList({ answer }: { answer: AssistantAnswer }) {
 export function AnswerView({ answer }: { answer: AssistantAnswer }) {
   const [expanded, setExpanded] = useState(false);
   const streaming = answer.status === "streaming";
-  const hasTrace = answer.trace.length > 0;
   const content = answer.content || (answer.status === "done" ? "(no answer)" : "");
   return (
     <div
@@ -113,7 +98,7 @@ export function AnswerView({ answer }: { answer: AssistantAnswer }) {
           <span>{answer.step ? `Step ${answer.step}/${answer.maxSteps ?? "?"}` : "Working…"}</span>
         </div>
       )}
-      {hasTrace &&
+      {answer.trace.length > 0 &&
         (streaming ? (
           <TraceList answer={answer} />
         ) : (
@@ -122,7 +107,7 @@ export function AnswerView({ answer }: { answer: AssistantAnswer }) {
               className="dock-trace-toggle"
               type="button"
               aria-expanded={expanded}
-              onClick={() => setExpanded((value) => !value)}
+              onClick={() => setExpanded((v) => !v)}
             >
               <ChevronRight className="dock-tool-chevron" size={11} aria-hidden="true" />
               {traceLabel(answer)}

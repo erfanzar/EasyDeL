@@ -5,6 +5,7 @@
 
 import { ChevronDown, ChevronRight, MessageSquare, Send, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
+
 import { ApiError } from "../api/client";
 import { formatDateTime } from "../lib/format";
 import type { CollaborationNote, CollaborationNoteInput } from "../types";
@@ -37,8 +38,8 @@ export function TeamNotesPanel({
   refreshRevision = 0,
 }: TeamNotesPanelProps) {
   const targetKey = `${targetType}:${targetId}`;
-  const activeTargetKeyRef = useRef(targetKey);
-  activeTargetKeyRef.current = targetKey;
+  const activeKeyRef = useRef(targetKey);
+  activeKeyRef.current = targetKey;
 
   const [open, setOpen] = useState(defaultOpen);
   const [notesState, setNotesState] = useState<{ targetKey: string; items: CollaborationNote[] } | null>(null);
@@ -66,38 +67,30 @@ export function TeamNotesPanel({
     setUnsupported(false);
     setLoadError(null);
     loadNotes(targetType, targetId, controller.signal)
-      .then((items) => {
-        if (!controller.signal.aborted) setNotesState({ targetKey, items });
-      })
+      .then((items) => !controller.signal.aborted && setNotesState({ targetKey, items }))
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && (error.status === 404 || error.status === 405 || error.status === 501)) {
           setUnsupported(true);
-          setNotesState({ targetKey, items: [] });
         } else {
           setLoadError(error instanceof Error ? error.message : "Unable to load notes");
-          setNotesState({ targetKey, items: [] });
         }
+        setNotesState({ targetKey, items: [] });
       });
     return () => controller.abort();
   }, [loadNotes, targetType, targetId, targetKey, refreshRevision]);
 
   const notes = notesState?.targetKey === targetKey ? notesState.items : null;
-
   if (unsupported) return null;
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!onCreateNote) return;
     const trimmed = body.trim();
-    if (!trimmed) {
-      setFormError("Write a note before posting.");
-      return;
-    }
+    if (!trimmed) return setFormError("Write a note before posting.");
     const parsedStep = stepRef.trim() ? Number.parseInt(stepRef.trim(), 10) : null;
     if (stepRef.trim() && (parsedStep === null || !Number.isFinite(parsedStep) || parsedStep < 0)) {
-      setFormError("Step reference must be a non-negative integer.");
-      return;
+      return setFormError("Step reference must be a non-negative integer.");
     }
     const submittedKey = targetKey;
     setSubmitting(true);
@@ -110,7 +103,7 @@ export function TeamNotesPanel({
         metric_ref: metricRef.trim() || null,
         step_ref: parsedStep,
       });
-      if (activeTargetKeyRef.current !== submittedKey) return;
+      if (activeKeyRef.current !== submittedKey) return;
       setNotesState((prev) => ({
         targetKey: submittedKey,
         items: [created, ...(prev?.targetKey === submittedKey ? prev.items : [])],
@@ -119,11 +112,11 @@ export function TeamNotesPanel({
       setMetricRef("");
       setStepRef("");
     } catch (error) {
-      if (activeTargetKeyRef.current === submittedKey) {
+      if (activeKeyRef.current === submittedKey) {
         setFormError(error instanceof Error ? error.message : "Unable to post note");
       }
     } finally {
-      if (activeTargetKeyRef.current === submittedKey) setSubmitting(false);
+      if (activeKeyRef.current === submittedKey) setSubmitting(false);
     }
   };
 
@@ -134,18 +127,18 @@ export function TeamNotesPanel({
     setFormError(null);
     try {
       await onDeleteNote(noteId);
-      if (activeTargetKeyRef.current !== submittedKey) return;
+      if (activeKeyRef.current !== submittedKey) return;
       setNotesState((prev) =>
         prev?.targetKey === submittedKey
           ? { targetKey: submittedKey, items: prev.items.filter((item) => item.id !== noteId) }
           : prev,
       );
     } catch (error) {
-      if (activeTargetKeyRef.current === submittedKey) {
+      if (activeKeyRef.current === submittedKey) {
         setFormError(error instanceof Error ? error.message : "Unable to delete note");
       }
     } finally {
-      if (activeTargetKeyRef.current === submittedKey) setDeletingId(null);
+      if (activeKeyRef.current === submittedKey) setDeletingId(null);
     }
   };
 
@@ -160,7 +153,7 @@ export function TeamNotesPanel({
             type="button"
             className="metric-group-toggle collab-notes-toggle"
             aria-expanded={open}
-            onClick={() => setOpen((value) => !value)}
+            onClick={() => setOpen((v) => !v)}
           >
             {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
             <MessageSquare size={14} aria-hidden="true" />
@@ -195,7 +188,7 @@ export function TeamNotesPanel({
           )}
 
           {onCreateNote && (
-            <form className="collab-note-form" onSubmit={(event) => void handleSubmit(event)}>
+            <form className="collab-note-form" onSubmit={(e) => void handleSubmit(e)}>
               <label className="field">
                 <span className="sr-only">Add team note</span>
                 <textarea
@@ -203,7 +196,7 @@ export function TeamNotesPanel({
                   placeholder="Log an observation, hypothesis, or breakdown…"
                   value={body}
                   disabled={submitting}
-                  onChange={(event) => setBody(event.target.value)}
+                  onChange={(e) => setBody(e.target.value)}
                 />
               </label>
               <div className="collab-note-form-footer">
@@ -216,7 +209,7 @@ export function TeamNotesPanel({
                       placeholder="e.g. val/loss"
                       value={metricRef}
                       disabled={submitting}
-                      onChange={(event) => setMetricRef(event.target.value)}
+                      onChange={(e) => setMetricRef(e.target.value)}
                     />
                   </label>
                   {availableMetrics.length > 0 && (
@@ -234,7 +227,7 @@ export function TeamNotesPanel({
                       placeholder="optional"
                       value={stepRef}
                       disabled={submitting}
-                      onChange={(event) => setStepRef(event.target.value)}
+                      onChange={(e) => setStepRef(e.target.value)}
                     />
                   </label>
                 </div>

@@ -3,14 +3,14 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { AlertCircle, AlertTriangle, RefreshCw, SquareTerminal, X } from "lucide-react";
+import { AlertTriangle, RefreshCw, SquareTerminal, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
 import type { FleetInitScriptDocument } from "../types";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { FormError } from "./ui";
 
-/** The two calls this editor makes; the real `EyvanApiClient` satisfies it. */
 export interface FleetInitScriptClient {
   getFleetInitScript: (fleet: string, signal?: AbortSignal) => Promise<FleetInitScriptDocument>;
   setFleetInitScript: (fleet: string, script: string, signal?: AbortSignal) => Promise<FleetInitScriptDocument>;
@@ -23,17 +23,7 @@ interface FleetInitScriptProps {
 }
 
 const encoder = new TextEncoder();
-/** The limit is in UTF-8 bytes on the server, so count bytes, not characters. */
-const byteLength = (text: string) => encoder.encode(text).length;
 
-/**
- * A fleet's bash init script, edited by a fleet administrator.
- *
- * Every answer carries a ticket. Only the newest request -- a load, a reload or
- * a save -- may write what the editor shows, so a slow read that started before
- * a save cannot put the old script back over the one the plane just stored,
- * and a read for a fleet the operator has already left cannot land on the next.
- */
 export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps) {
   const editorId = useId();
   const counterId = useId();
@@ -62,12 +52,11 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
         setDocument(next);
         setDraft(next.script);
       })
-      .catch((error: unknown) => {
-        if (ticket === sequence.current) setLoadError(errorMessage(error, "Could not read this fleet's init script"));
-      })
-      .finally(() => {
-        if (ticket === sequence.current) setLoading(false);
-      });
+      .catch(
+        (error: unknown) =>
+          ticket === sequence.current && setLoadError(errorMessage(error, "Could not read this fleet's init script")),
+      )
+      .finally(() => ticket === sequence.current && setLoading(false));
   }, [client, fleet]);
 
   useEffect(() => {
@@ -79,7 +68,6 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
     load();
     return () => {
       loadController.current?.abort();
-      // Invalidate every request still in flight for this fleet.
       sequence.current += 1;
     };
   }, [load]);
@@ -105,22 +93,18 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
             : `Saved. New hosts of ${fleet} run this script; existing cells are replaced as they become idle.`,
         );
       })
-      .catch((error: unknown) => {
-        // The dialog stays open holding the plane's own words.
-        if (ticket === sequence.current) setSaveError(errorMessage(error, "Could not save the init script"));
-      })
-      .finally(() => {
-        if (ticket === sequence.current) setSaving(false);
-      });
+      .catch(
+        (error: unknown) =>
+          ticket === sequence.current && setSaveError(errorMessage(error, "Could not save the init script")),
+      )
+      .finally(() => ticket === sequence.current && setSaving(false));
   };
 
-  const bytes = byteLength(draft);
+  const bytes = encoder.encode(draft).length;
   const maxBytes = document?.max_bytes ?? 0;
   const overLimit = document !== null && bytes > maxBytes;
   const editable = document !== null && document.supported && !saving;
   const changed = document !== null && draft !== document.script;
-  const canSave = editable && changed && !overLimit;
-  const canRemove = document !== null && document.script !== "" && !saving;
 
   return (
     <section className="panel data-panel fleet-init-script" aria-label={`Init script for ${fleet}`}>
@@ -147,12 +131,7 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
           cell running a job is never drained for this) and new cells run the new script. Re-applying the fleet YAML (
           <code>eyvan up</code>) keeps this script.
         </p>
-        {loadError && (
-          <div className="form-error" role="alert">
-            <AlertCircle size={16} aria-hidden="true" />
-            {loadError}
-          </div>
-        )}
+        <FormError error={loadError} />
         {document && !document.supported && (
           <div className="fleet-init-warning" role="alert">
             <AlertTriangle size={16} aria-hidden="true" />
@@ -188,8 +167,8 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
                 id={editorId}
                 className="fleet-init-editor"
                 value={draft}
-                onChange={(event) => {
-                  setDraft(event.target.value);
+                onChange={(e) => {
+                  setDraft(e.target.value);
                   setNotice(null);
                 }}
                 disabled={!editable}
@@ -233,7 +212,7 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
         <button
           className="button button-secondary"
           type="button"
-          disabled={!canRemove}
+          disabled={!(document !== null && document.script !== "" && !saving)}
           onClick={() => {
             setSaveError(null);
             setConfirm("remove");
@@ -244,10 +223,9 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
         <button
           className="button button-primary"
           type="button"
-          disabled={!canSave}
+          disabled={!(editable && changed && !overLimit)}
           onClick={() => {
             setSaveError(null);
-            // Saving an emptied editor is a removal, and is confirmed as one.
             setConfirm(draft.trim() === "" ? "remove" : "save");
           }}
         >

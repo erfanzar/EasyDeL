@@ -6,9 +6,7 @@
 import type { EasyDeLRuntimeSpec } from "./workflows";
 
 export type InferenceEngineKind = "esurge" | "vllm" | "sglang" | "custom";
-
 export type InferenceDeploymentState = "active" | "paused" | "scaled_to_zero" | "deleting" | "deleted";
-
 export type InferenceReplicaState =
   | "provisioning"
   | "warming"
@@ -17,11 +15,8 @@ export type InferenceReplicaState =
   | "draining"
   | "replacing"
   | "terminated";
-
 export type InterruptionKind = "spot_preemption" | "scheduled_maintenance" | "host_unhealthy" | "operator_drain";
-
 export type InterruptionSource = "worker_metadata" | "provider_poll" | "operator";
-
 export type InferenceDecisionKind =
   | "scale_out"
   | "scale_in"
@@ -221,17 +216,23 @@ export interface InferenceDeploymentListItem {
   can_manage: boolean;
 }
 
-export interface InferenceDeploymentCreateRequest {
+export interface InferenceDeploymentUpdateRequest {
+  name?: string;
+  description?: string;
+  engine_spec?: Partial<InferenceEngineSpec> & { engine: InferenceEngineKind; model?: string };
+  capacity_policy?: Partial<InferenceCapacityPolicy> & { shape: string };
+  drain_policy?: Partial<InferenceDrainPolicy>;
+  autoscale_policy?: Partial<InferenceAutoscalePolicy>;
+  router_policy?: Partial<InferenceRouterPolicy>;
+}
+
+export interface InferenceDeploymentCreateRequest extends InferenceDeploymentUpdateRequest {
   org_id?: string;
   project_id?: string;
   slug: string;
   name: string;
-  description?: string;
   engine_spec: Partial<InferenceEngineSpec> & { engine: InferenceEngineKind; model?: string };
   capacity_policy: Partial<InferenceCapacityPolicy> & { shape: string };
-  drain_policy?: Partial<InferenceDrainPolicy>;
-  autoscale_policy?: Partial<InferenceAutoscalePolicy>;
-  router_policy?: Partial<InferenceRouterPolicy>;
   api_key?: string;
   idempotency_key?: string;
 }
@@ -257,25 +258,10 @@ export interface InferenceTelemetryPoint {
   mean_tpot_ms?: number | null;
 }
 
-export interface InferenceDeploymentDetailResponse {
-  deployment: InferenceDeploymentRecord;
-  summary: InferenceFleetAggregate;
+export interface InferenceDeploymentDetailResponse extends InferenceDeploymentListItem {
   replicas: InferenceReplicaRecord[];
   decisions: InferenceDecisionRecord[];
   telemetry_history?: InferenceTelemetryPoint[];
-  unified_endpoint_path: string;
-  deployment_endpoint_path: string;
-  can_manage: boolean;
-}
-
-export interface InferenceDeploymentUpdateRequest {
-  name?: string;
-  description?: string;
-  engine_spec?: Partial<InferenceEngineSpec> & { engine: InferenceEngineKind; model?: string };
-  capacity_policy?: Partial<InferenceCapacityPolicy> & { shape: string };
-  drain_policy?: Partial<InferenceDrainPolicy>;
-  autoscale_policy?: Partial<InferenceAutoscalePolicy>;
-  router_policy?: Partial<InferenceRouterPolicy>;
 }
 
 export interface InferenceDeploymentScaleRequest {

@@ -26,16 +26,11 @@ export const SUBGROUP_THRESHOLD = 12;
 
 const TERMINAL_RUN_STATUSES = new Set(["finished", "failed", "crashed", "cancelled", "killed", "aborted"]);
 
-/** True when a run has reached a terminal lifecycle state and will not emit new points. */
-export function isTerminalRunStatus(status: string | null | undefined): boolean {
-  if (!status) return false;
-  return TERMINAL_RUN_STATUSES.has(status.toLowerCase());
-}
+export const isTerminalRunStatus = (status: string | null | undefined): boolean =>
+  Boolean(status && TERMINAL_RUN_STATUSES.has(status.toLowerCase()));
 
-/** Numeric-aware comparator so layer 2 sorts before layer 10. */
-export function naturalCompare(a: string, b: string): number {
-  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
-}
+export const naturalCompare = (a: string, b: string): number =>
+  a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
 
 interface GroupRule {
   id: string;
@@ -60,78 +55,47 @@ const KNOWN_GROUPS: Record<string, GroupRule> = {
   parameters: { id: "parameters", label: "Weights & Parameters", priority: 950, noisy: true },
 };
 
-function formatCustomGroupLabel(prefix: string): string {
-  if (!prefix || prefix === "metrics") return "Metrics";
-  return prefix
-    .split(/[_-]+/)
-    .filter(Boolean)
-    .map((part) => part[0].toUpperCase() + part.slice(1))
-    .join(" ");
-}
+const METRIC_PREFIX_RULES: Array<[readonly string[], GroupRule]> = [
+  [["train/rl/", "rl/"], KNOWN_GROUPS.rl],
+  [["train/agent_flow/", "agent_flow/"], KNOWN_GROUPS.agent_flow],
+  [["train/clip_ratio/", "clip_ratio/"], KNOWN_GROUPS.clip_ratio],
+  [["grad_norm/", "grad_norms/", "train/grad_norm/", "eval/grad_norm/"], KNOWN_GROUPS.grad_norm],
+  [
+    ["weight_distribution/", "parameters/", "weights/", "params/", "train/weight_distribution/", "train/parameters/"],
+    KNOWN_GROUPS.parameters,
+  ],
+  [["performance/", "train/performance/", "eval/performance/"], KNOWN_GROUPS.performance],
+  [["esurge/", "train/esurge/"], KNOWN_GROUPS.esurge],
+  [["train/"], KNOWN_GROUPS.train],
+  [["eval/", "validation/"], KNOWN_GROUPS.eval],
+  [["reward/", "rewards/"], KNOWN_GROUPS.reward],
+  [["loss/"], KNOWN_GROUPS.loss],
+  [["policy/"], KNOWN_GROUPS.policy],
+  [["groups/"], KNOWN_GROUPS.groups],
+];
 
-/** Classify a scalar metric key into its semantic group. */
+const formatCustomGroupLabel = (prefix: string) =>
+  !prefix || prefix === "metrics"
+    ? "Metrics"
+    : prefix
+        .split(/[_-]+/)
+        .filter(Boolean)
+        .map((part) => part[0].toUpperCase() + part.slice(1))
+        .join(" ");
+
 export function classifyMetricKey(key: string): GroupRule {
   const lower = key.toLowerCase();
-
-  // High-signal RL & AgentFlow namespaces (both top-level and under train/)
-  if (lower.startsWith("train/rl/") || lower.startsWith("rl/")) return KNOWN_GROUPS.rl;
-  if (lower.startsWith("train/agent_flow/") || lower.startsWith("agent_flow/")) return KNOWN_GROUPS.agent_flow;
-  if (lower.startsWith("train/clip_ratio/") || lower.startsWith("clip_ratio/")) return KNOWN_GROUPS.clip_ratio;
-
-  // Massive / noisy namespaces (both top-level and nested under train/ or eval/)
-  if (
-    lower.startsWith("grad_norm/") ||
-    lower.startsWith("grad_norms/") ||
-    lower.startsWith("train/grad_norm/") ||
-    lower.startsWith("eval/grad_norm/")
-  ) {
-    return KNOWN_GROUPS.grad_norm;
+  for (const [prefixes, rule] of METRIC_PREFIX_RULES) {
+    if (prefixes.some((p) => lower.startsWith(p))) return rule;
   }
-  if (
-    lower.startsWith("weight_distribution/") ||
-    lower.startsWith("parameters/") ||
-    lower.startsWith("weights/") ||
-    lower.startsWith("params/") ||
-    lower.startsWith("train/weight_distribution/") ||
-    lower.startsWith("train/parameters/")
-  ) {
-    return KNOWN_GROUPS.parameters;
-  }
-  if (
-    lower.startsWith("performance/") ||
-    lower.startsWith("train/performance/") ||
-    lower.startsWith("eval/performance/")
-  ) {
-    return KNOWN_GROUPS.performance;
-  }
-
-  // Serving / inference
-  if (lower.startsWith("esurge/") || lower.startsWith("train/esurge/")) return KNOWN_GROUPS.esurge;
-
-  // Core train / eval / reward / loss / policy / groups
-  if (lower.startsWith("train/")) return KNOWN_GROUPS.train;
-  if (lower.startsWith("eval/") || lower.startsWith("validation/")) return KNOWN_GROUPS.eval;
-  if (lower.startsWith("reward/") || lower.startsWith("rewards/")) return KNOWN_GROUPS.reward;
-  if (lower.startsWith("loss/")) return KNOWN_GROUPS.loss;
-  if (lower.startsWith("policy/")) return KNOWN_GROUPS.policy;
-  if (lower.startsWith("groups/")) return KNOWN_GROUPS.groups;
-
-  // Generic top-level prefix
   const slash = key.indexOf("/");
   if (slash > 0) {
     const prefix = key.slice(0, slash);
-    const id = prefix.toLowerCase();
-    return {
-      id,
-      label: formatCustomGroupLabel(prefix),
-      priority: 100,
-      noisy: false,
-    };
+    return { id: prefix.toLowerCase(), label: formatCustomGroupLabel(prefix), priority: 100, noisy: false };
   }
   return { id: "metrics", label: "Metrics", priority: 90, noisy: false };
 }
 
-/** Classify a histogram key so RL distributions always surface ahead of per-layer parameter histograms. */
 export function classifyHistogramKey(key: string): GroupRule {
   const lower = key.toLowerCase();
   if (
@@ -139,40 +103,23 @@ export function classifyHistogramKey(key: string): GroupRule {
     lower.startsWith("train/rl/") ||
     lower === "advantages" ||
     lower.endsWith("/advantages") ||
-    lower.includes("reward_dist") ||
-    lower.includes("advantage_dist") ||
-    lower.includes("icepop_ratio") ||
-    lower.includes("episode_turns") ||
-    lower.includes("completion_length")
+    /reward_dist|advantage_dist|icepop_ratio|episode_turns|completion_length/.test(lower)
   ) {
     return { id: "rl", label: "RL Distributions", priority: 10, noisy: false };
   }
   if (lower.startsWith("agent_flow/") || lower.startsWith("train/agent_flow/")) {
     return { id: "agent_flow", label: "AgentFlow Distributions", priority: 20, noisy: false };
   }
-  if (lower.startsWith("policy/")) {
-    return { id: "policy", label: "Policy", priority: 30, noisy: false };
-  }
-  if (
-    lower.startsWith("parameters/") ||
-    lower.startsWith("weight_distribution/") ||
-    lower.startsWith("weights/") ||
-    lower.startsWith("params/")
-  ) {
-    return KNOWN_GROUPS.parameters;
-  }
-  if (lower.startsWith("grad_norm/") || lower.startsWith("grad_norms/")) {
-    return KNOWN_GROUPS.grad_norm;
-  }
+  if (lower.startsWith("policy/")) return { id: "policy", label: "Policy", priority: 30, noisy: false };
+  if (/^(parameters|weight_distribution|weights|params)\//.test(lower)) return KNOWN_GROUPS.parameters;
+  if (/^grad_norms?\//.test(lower)) return KNOWN_GROUPS.grad_norm;
   return classifyMetricKey(key);
 }
 
 const LAYER_INDEX_RE = /(?:^|[./_-])(?:layers?|blocks?|h)[./](\d+)(?:[./]|$)/i;
 
-/** Build sub-groups for large metric groups (layer buckets for transformer params/grads, or sub-namespace). */
 function buildSubgroups(groupId: string, keys: string[]): MetricSubgroup[] {
   if (keys.length <= SUBGROUP_THRESHOLD) return [];
-
   const layerMatches = new Map<number, string[]>();
   const nonLayerKeys: string[] = [];
 
@@ -188,31 +135,22 @@ function buildSubgroups(groupId: string, keys: string[]): MetricSubgroup[] {
     }
   }
 
-  // If keys map cleanly to transformer layers/blocks, bucket them into crisp ranges.
   if (layerMatches.size >= 2) {
     const indices = [...layerMatches.keys()].sort((a, b) => a - b);
     const maxLayer = indices[indices.length - 1];
     const bucketSize = maxLayer >= 16 ? 8 : maxLayer >= 8 ? 4 : 1;
     const buckets = new Map<number, { start: number; end: number; keys: string[] }>();
-
     for (const idx of indices) {
       const bucketIdx = Math.floor(idx / bucketSize);
       const start = bucketIdx * bucketSize;
-      const end = Math.min(maxLayer, start + bucketSize - 1);
       const existing = buckets.get(bucketIdx);
       const layerKeys = layerMatches.get(idx)!;
       if (existing) existing.keys.push(...layerKeys);
-      else buckets.set(bucketIdx, { start, end, keys: [...layerKeys] });
+      else buckets.set(bucketIdx, { start, end: Math.min(maxLayer, start + bucketSize - 1), keys: [...layerKeys] });
     }
-
-    const result: MetricSubgroup[] = [];
-    if (nonLayerKeys.length) {
-      result.push({
-        id: "non-layer",
-        label: "Embeddings & Head",
-        keys: nonLayerKeys,
-      });
-    }
+    const result: MetricSubgroup[] = nonLayerKeys.length
+      ? [{ id: "non-layer", label: "Embeddings & Head", keys: nonLayerKeys }]
+      : [];
     for (const [bucketIdx, bucket] of [...buckets.entries()].sort((a, b) => a[0] - b[0])) {
       result.push({
         id: `layers-${bucketIdx}`,
@@ -223,7 +161,6 @@ function buildSubgroups(groupId: string, keys: string[]): MetricSubgroup[] {
     return result.length >= 2 ? result : [];
   }
 
-  // Otherwise group by secondary namespace segment after the primary prefix.
   const segments = new Map<string, string[]>();
   for (const key of keys) {
     const parts = key.split("/");
@@ -238,45 +175,29 @@ function buildSubgroups(groupId: string, keys: string[]): MetricSubgroup[] {
     if (list) list.push(key);
     else segments.set(sub, [key]);
   }
-
   if (segments.size < 2 || segments.size > 16) return [];
   return [...segments.entries()]
     .sort(([a], [b]) => naturalCompare(a, b))
-    .map(([sub, subKeys]) => ({
-      id: sub.toLowerCase(),
-      label: formatCustomGroupLabel(sub),
-      keys: subKeys,
-    }));
+    .map(([sub, subKeys]) => ({ id: sub.toLowerCase(), label: formatCustomGroupLabel(sub), keys: subKeys }));
 }
 
 function assembleGroups(keys: readonly string[], classify: (key: string) => GroupRule): MetricGroup[] {
   const map = new Map<string, { rule: GroupRule; keys: string[] }>();
   const seen = new Set<string>();
-
   for (const key of keys) {
     if (seen.has(key)) continue;
     seen.add(key);
     const rule = classify(key);
     const existing = map.get(rule.id);
-    if (existing) {
-      existing.keys.push(key);
-    } else {
-      map.set(rule.id, { rule, keys: [key] });
-    }
+    if (existing) existing.keys.push(key);
+    else map.set(rule.id, { rule, keys: [key] });
   }
-
   return [...map.values()]
-    .sort((a, b) => {
-      if (a.rule.priority !== b.rule.priority) return a.rule.priority - b.rule.priority;
-      return naturalCompare(a.rule.label, b.rule.label);
-    })
+    .sort((a, b) => a.rule.priority - b.rule.priority || naturalCompare(a.rule.label, b.rule.label))
     .map(({ rule, keys: groupKeys }) => {
       const sortedKeys = [...groupKeys].sort(naturalCompare);
       return {
-        id: rule.id,
-        label: rule.label,
-        priority: rule.priority,
-        noisy: rule.noisy,
+        ...rule,
         defaultExpanded: !rule.noisy && sortedKeys.length <= DEFAULT_EXPANDED_MAX_KEYS,
         keys: sortedKeys,
         subgroups: buildSubgroups(rule.id, sortedKeys),
@@ -284,63 +205,45 @@ function assembleGroups(keys: readonly string[], classify: (key: string) => Grou
     });
 }
 
-/** Group and priority-order scalar metric keys for the Charts tab. */
-export function groupMetricKeys(keys: readonly string[]): MetricGroup[] {
-  return assembleGroups(keys, classifyMetricKey);
-}
+export const groupMetricKeys = (keys: readonly string[]): MetricGroup[] => assembleGroups(keys, classifyMetricKey);
+export const groupHistogramKeys = (keys: readonly string[]): MetricGroup[] =>
+  assembleGroups(keys, classifyHistogramKey);
 
-/** Group and priority-order histogram keys for the Histograms tab. */
-export function groupHistogramKeys(keys: readonly string[]): MetricGroup[] {
-  return assembleGroups(keys, classifyHistogramKey);
-}
-
-/**
- * Filter grouped metrics by a free-text search query (matches group label, group id, or key path).
- * Space-separated terms are AND-matched so queries like "layer 0 q_proj" narrow precisely.
- * When keys within a group match all query terms directly (e.g. "icepop"), prefer those exact
- * key matches instead of pulling in unrelated siblings that only matched the group's display title.
- */
 export function filterMetricGroups(groups: readonly MetricGroup[], rawQuery: string): MetricGroup[] {
   const terms = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (!terms.length) return [...groups];
-
   const matched: MetricGroup[] = [];
   for (const group of groups) {
-    const directKeyMatches = group.keys.filter((key) => {
-      const lowerKey = key.toLowerCase();
-      return terms.every((term) => lowerKey.includes(term));
+    const direct = group.keys.filter((k) => {
+      const l = k.toLowerCase();
+      return terms.every((t) => l.includes(t));
     });
-    const groupHaystack = `${group.label} ${group.id}`.toLowerCase();
-    const matchingKeys = directKeyMatches.length
-      ? directKeyMatches
-      : group.keys.filter((key) => {
-          const combined = `${groupHaystack} ${key.toLowerCase()}`;
-          return terms.every((term) => combined.includes(term));
+    const hay = `${group.label} ${group.id}`.toLowerCase();
+    const matchingKeys = direct.length
+      ? direct
+      : group.keys.filter((k) => {
+          const combined = `${hay} ${k.toLowerCase()}`;
+          return terms.every((t) => combined.includes(t));
         });
-    if (!matchingKeys.length) continue;
-    matched.push({
-      ...group,
-      keys: matchingKeys,
-      subgroups: buildSubgroups(group.id, matchingKeys),
-    });
+    if (matchingKeys.length) {
+      matched.push({ ...group, keys: matchingKeys, subgroups: buildSubgroups(group.id, matchingKeys) });
+    }
   }
   return matched;
 }
 
-/** Format a numeric metric value cleanly for chart headers, axes, and hover readouts. */
 export function formatChartValue(value: number | null | undefined, compact = false): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  if (value == null || !Number.isFinite(value)) return "—";
   if (value === 0) return "0";
   const abs = Math.abs(value);
   if (abs < 1e-3 || abs >= 1e6) return value.toExponential(compact ? 1 : 2);
-  if (abs >= 1000) return value.toLocaleString(undefined, { maximumFractionDigits: compact ? 0 : 2 });
-  if (abs >= 1) return value.toLocaleString(undefined, { maximumFractionDigits: compact ? 2 : 4 });
-  return value.toLocaleString(undefined, { maximumFractionDigits: compact ? 3 : 5 });
+  const digits = abs >= 1000 ? (compact ? 0 : 2) : abs >= 1 ? (compact ? 2 : 4) : compact ? 3 : 5;
+  return value.toLocaleString(undefined, { maximumFractionDigits: digits });
 }
 
-/** Split a metric key into muted namespace prefix and bold leaf label for scanability. */
 export function splitMetricKey(key: string): { prefix: string; leaf: string } {
   const lastSlash = key.lastIndexOf("/");
-  if (lastSlash <= 0) return { prefix: "", leaf: key };
-  return { prefix: key.slice(0, lastSlash + 1), leaf: key.slice(lastSlash + 1) };
+  return lastSlash <= 0
+    ? { prefix: "", leaf: key }
+    : { prefix: key.slice(0, lastSlash + 1), leaf: key.slice(lastSlash + 1) };
 }
