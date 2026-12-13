@@ -75,17 +75,19 @@ class LocalCapacityDriver(FencedCapacityDriverBase):
         self, cell_id: str, desired: tp.Mapping[str, JsonValue], context: MutationContext
     ) -> CellObservation:
         accelerator_type, capacity_class, region, zone = self._validate_desired(desired)
-        project, agent_endpoint = (
-            self._optional_string(desired, "project"),
-            self._optional_string(desired, "agent_endpoint"),
-        )
+        project = self._optional_string(desired, "project")
+        agent_endpoint = self._optional_string(desired, "agent_endpoint")
 
         def mutate(record: FleetCellRecord) -> None:
             if not self._accept_mutation(record, context):
                 return
-            record.project, record.zone = project, zone
-            record.accelerator_type, record.capacity_class = accelerator_type, capacity_class
-            record.desired_state, record.state, record.execution_endpoint = "up", CapacityStatus.HEALTHY, "local"
+            record.project = project
+            record.zone = zone
+            record.accelerator_type = accelerator_type
+            record.capacity_class = capacity_class
+            record.desired_state = "up"
+            record.state = CapacityStatus.HEALTHY
+            record.execution_endpoint = "local"
             record.provider_generation = max(record.provider_generation, 1)
             record.metadata.update({"capacity_backend": self.provider_name, "region": region})
             if agent_endpoint is None:
@@ -100,7 +102,9 @@ class LocalCapacityDriver(FencedCapacityDriverBase):
         def mutate(record: FleetCellRecord) -> None:
             if not self._accept_mutation(record, context):
                 return
-            record.desired_state, record.state, record.execution_endpoint = "up", CapacityStatus.HEALTHY, "local"
+            record.desired_state = "up"
+            record.state = CapacityStatus.HEALTHY
+            record.execution_endpoint = "local"
             self._stamp(record, context)
 
         record = self._fenced_mutate(cell_id, mutate, context)

@@ -104,7 +104,9 @@ class DiscoverySnapshot:
             raise ValueError("TPU discovery index has no TPU list")
         if not isinstance(ts := doc.get("discovered_at"), (int, float)):
             raise ValueError("TPU discovery index has no timestamp")
-        skipped, projects, account = doc.get("skipped"), doc.get("projects"), doc.get("account")
+        skipped = doc.get("skipped")
+        projects = doc.get("projects")
+        account = doc.get("account")
         return cls(
             discovered_at=float(ts),
             tpus=tuple(DiscoveredTpu(**i) for i in raw if isinstance(i, dict)),
@@ -228,8 +230,11 @@ class PeriodicDiscovery:
         if not interval_s > 0:
             raise ValueError("interval_s must be positive")
         self.index = index if index is not None else DiscoveryIndex()
-        self.interval_s, self.on_error, self.passes = interval_s, on_error, 0
-        self._stop, self._thread = threading.Event(), None
+        self.interval_s = interval_s
+        self.on_error = on_error
+        self.passes = 0
+        self._stop = threading.Event()
+        self._thread = None
 
     def start(self) -> None:
         if self._thread is None:

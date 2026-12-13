@@ -181,7 +181,8 @@ def _flavor_resource_totals(value: JsonValue) -> dict[tuple[str, str], float] | 
         if not (fname := str(flavor.get("name", "") or "")):
             return None
         for res in _json_objects(flavor.get("resources")):
-            rname, amt = str(res.get("name", "") or ""), parse_quantity(res.get("total"))
+            rname = str(res.get("name", "") or "")
+            amt = parse_quantity(res.get("total"))
             if not rname or amt is None:
                 return None
             totals[(fname, rname)] = amt
@@ -204,7 +205,8 @@ def read_cluster_queue_capacity(observation: ApiObservation, name: str) -> Clust
             if not (fname := str(flavor.get("name", "") or "")):
                 continue
             for res in _json_objects(flavor.get("resources")):
-                rname, nom = str(res.get("name", "") or ""), parse_quantity(res.get("nominalQuota"))
+                rname = str(res.get("name", "") or "")
+                nom = parse_quantity(res.get("nominalQuota"))
                 if not rname or nom is None or (reserved := reservation.get((fname, rname))) is None:
                     continue
                 borrowing = parse_quantity(res.get("borrowingLimit"))
@@ -246,7 +248,9 @@ def read_node_allocatable(observation: ApiObservation) -> NodeAllocatable:
     if not isinstance(items := payload.get("items"), list):
         return NodeAllocatable(ClusterCapacityState.UNKNOWN, "node list payload had no items list")
     meta = payload.get("metadata") if is_json_object(payload.get("metadata")) else {}
-    complete, totals, counted = not bool(meta.get("continue")), {}, 0
+    complete = not bool(meta.get("continue"))
+    totals = {}
+    counted = 0
     for item in items:
         if not is_json_object(item):
             complete = False
@@ -347,13 +351,19 @@ def capacity_fit(
             idx.setdefault((e.group, e.flavor, e.resource), e)
     if missing := sorted(set(wanted) - {r for rs in groups.values() for r in rs}):
         return CapacityFit(ClusterCapacityState.UNKNOWN, reason=f"the ClusterQueue declares no quota for {missing[0]!r}")
-    admits, limiting, exact = None, "", True
+    admits = None
+    limiting = ""
+    exact = True
     for group, resources in sorted(groups.items()):
         sres = sorted(resources)
         cands = [flavor] if flavor and flavor in flavors_by_group[group] else sorted(flavors_by_group[group])
-        best, best_res, fitting = -1, "", 0
+        best = -1
+        best_res = ""
+        fitting = 0
         for cand in cands:
-            cnt, cres, cexact = None, "", True
+            cnt = None
+            cres = ""
+            cexact = True
             for res in sres:
                 if (e := idx.get((group, cand, res))) is None:
                     cnt = None
@@ -361,14 +371,16 @@ def capacity_fit(
                 cexact = cexact and e.exact
                 fits = math.floor(e.free / wanted[res] + 1e-9)
                 if cnt is None or fits < cnt:
-                    cnt, cres = fits, res
+                    cnt = fits
+                    cres = res
             if cnt is None:
                 continue
             exact = exact and cexact
             if cnt > 0:
                 fitting += 1
             if cnt > best:
-                best, best_res = cnt, cres
+                best = cnt
+                best_res = cres
         exact = exact and fitting <= 1
         if best < 0:
             return CapacityFit(
@@ -376,7 +388,8 @@ def capacity_fit(
                 reason=f"no ResourceFlavor covers every requested resource in group {group}",
             )
         if admits is None or best < admits:
-            admits, limiting = best, best_res
+            admits = best
+            limiting = best_res
     if admits is None:
         return CapacityFit(ClusterCapacityState.UNKNOWN, reason="the request names no positive resource")
     return CapacityFit(ClusterCapacityState.OBSERVED, admits=admits, exact=exact, limiting_resource=limiting)

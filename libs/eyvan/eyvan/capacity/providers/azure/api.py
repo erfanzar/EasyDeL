@@ -110,11 +110,14 @@ def parse_nic_private_ip(payload: JsonObject | None) -> str | None:
 
 def failure_for(status_code: int, payload: JsonObject | str) -> CapacityProviderError:
     if isinstance(payload, str):
-        code, msg = "", payload[:200]
+        code = ""
+        msg = payload[:200]
     elif is_json_object(err := payload.get("error")):
-        code, msg = str(err.get("code") or ""), str(err.get("message") or "")[:200]
+        code = str(err.get("code") or "")
+        msg = str(err.get("message") or "")[:200]
     else:
-        code, msg = "", str(payload)[:200]
+        code = ""
+        msg = str(payload)[:200]
     return classify_http_error(
         "Azure",
         code=code,

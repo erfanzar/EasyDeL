@@ -379,7 +379,8 @@ class GcloudTpuProvider(GcloudProviderBase):
             state = GcpQueuedResourceState(sv.upper())
         except ValueError as exc:
             raise GcloudError(f"queued resource {name!r} reported unsupported state {sv!r}") from exc
-        node_ids, accel = [], None
+        node_ids = []
+        accel = None
         for spec in _node_specs(raw):
             if isinstance(nid := spec.get("nodeId"), str) and nid:
                 node_ids.append(nid)
@@ -590,7 +591,9 @@ class GcloudTpuProvider(GcloudProviderBase):
             state = GcpTpuNodeState(sv.upper())
         except ValueError as exc:
             raise GcloudError(f"TPU cell {record.name!r} contains a node with unsupported state {sv!r}") from exc
-        h_raw, maint, syms = node.get("health"), node.get("upcomingMaintenance"), node.get("symptoms")
+        h_raw = node.get("health")
+        maint = node.get("upcomingMaintenance")
+        syms = node.get("symptoms")
         return TpuNodeObservation(
             node_id=node_id,
             state=state,
@@ -623,12 +626,14 @@ class GcloudTpuProvider(GcloudProviderBase):
                 start_raw = m.get("windowStartTime")
                 mtype = str(m.get("type") or "").strip().upper()
                 if status in {"PENDING", "ONGOING"} or (isinstance(start_raw, str) and bool(start_raw.strip())):
-                    deadline_at, window_s = None, None
+                    deadline_at = None
+                    window_s = None
                     if isinstance(start_raw, str) and (raw_ts := start_raw.strip()):
                         try:
                             parsed = datetime.fromisoformat(raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts)
                             parsed = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-                            deadline_at, window_s = parsed.isoformat(), max(0, round((parsed - now).total_seconds()))
+                            deadline_at = parsed.isoformat()
+                            window_s = max(0, round((parsed - now).total_seconds()))
                         except ValueError:
                             pass
                     return notice(
@@ -685,7 +690,8 @@ class GcloudTpuProvider(GcloudProviderBase):
         except ValueError as exc:
             raise GcloudError(f"cell {record.name!r} has an invalid native worker endpoint mode") from exc
         spec = self._spec(record)
-        uid, qr_id = spec.labels["eyvan-uid"], record.qr_id or record.next_qr_id()
+        uid = spec.labels["eyvan-uid"]
+        qr_id = record.qr_id or record.next_qr_id()
         if (qr := self.describe_qr(qr_id, project=spec.project, zone=spec.zone)) is not None:
             self._validate_qr(qr, spec, recorded_qr_id=record.qr_id)
         else:
@@ -790,7 +796,8 @@ class GcloudTpuProvider(GcloudProviderBase):
     def _validate_node(
         node: JsonObject, record: FleetCellRecord, management_uid: str, *, owned_qr_node: bool = False
     ) -> None:
-        owned, expected_cell = False, record.name.replace("_", "-").lower()
+        owned = False
+        expected_cell = record.name.replace("_", "-").lower()
         for marks in (node.get("labels"), node.get("metadata")):
             if marks is None:
                 continue

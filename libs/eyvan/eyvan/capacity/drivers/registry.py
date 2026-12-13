@@ -303,7 +303,8 @@ def discover_provider_plugins(
     if allowlist is None:
         return ProviderPluginDiscovery()
     tokens = {n.strip() for n in (allowlist.split(",") if isinstance(allowlist, str) else allowlist) if n.strip()}
-    trusted, trust_all = frozenset(tokens - {"*"}), "*" in tokens
+    trusted = frozenset(tokens - {"*"})
+    trust_all = "*" in tokens
     if not trusted and not trust_all:
         return ProviderPluginDiscovery()
     advertised = _advertised_entry_points() if entry_points is None else tuple(entry_points)

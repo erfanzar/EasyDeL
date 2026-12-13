@@ -104,7 +104,8 @@ def _delta_ratio(
     if curr_num is None or curr_den is None:
         return None
     if prev_num is not None and prev_den is not None:
-        dn, dd = curr_num - prev_num, curr_den - prev_den
+        dn = curr_num - prev_num
+        dd = curr_den - prev_den
         if dn >= 0.0 and dd > 0.0:
             return dn / dd
     return curr_num / curr_den if curr_den > 0.0 and curr_num >= 0.0 else None
@@ -129,8 +130,11 @@ def _parse_esurge_json(
     running = _nonneg_int(payload.get("active_requests"), 0)
     waiting = active_tokens = agg_running = 0
     tps = _finite_float(payload.get("average_tokens_per_second"))
-    hit_rates, ttfts_ms, kv_ratios = [], [], []
-    agg_tps, has_engine_metrics = 0.0, False
+    hit_rates = []
+    ttfts_ms = []
+    kv_ratios = []
+    agg_tps = 0.0
+    has_engine_metrics = False
 
     if isinstance(engine_metrics := payload.get("engine_metrics"), dict):
         for entry in engine_metrics.values():
@@ -148,7 +152,8 @@ def _parse_esurge_json(
                     ttfts_ms.append(ttft_s * 1000.0)
                 if (out_tps := _first_finite(agg, "output_tps", "decode_tps")) is not None and out_tps >= 0.0:
                     agg_tps += out_tps
-            used, total = _finite_float(entry.get("cache_pages_used")), _finite_float(entry.get("cache_pages_total"))
+            used = _finite_float(entry.get("cache_pages_used"))
+            total = _finite_float(entry.get("cache_pages_total"))
             if used is not None and total is not None and total > 0.0:
                 kv_ratios.append(min(1.0, max(0.0, used / total)))
             elif (clamped_kv := _clamp_ratio(_finite_float(entry.get("kv_cache_utilization")))) is not None:
@@ -198,7 +203,8 @@ def _parse_prometheus_metrics(
     active_tokens = _nonneg_int(
         _first_metric(metrics, "esurge_scheduled_tokens", "esurge_batch_size", "sglang:num_used_tokens")
     )
-    pages_used, pages_total = metrics.get("esurge_cache_pages_used"), metrics.get("esurge_cache_pages_total")
+    pages_used = metrics.get("esurge_cache_pages_used")
+    pages_total = metrics.get("esurge_cache_pages_total")
     kv_util = (
         min(1.0, max(0.0, pages_used / pages_total))
         if pages_used is not None and pages_total is not None and pages_total > 0.0

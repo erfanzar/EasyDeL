@@ -133,7 +133,8 @@ class ResourceVector:
     def __sub__(self, other: ResourceVector) -> ResourceVector:
         if not isinstance(other, ResourceVector):
             return NotImplemented
-        smap, omap = self._map, other._map
+        smap = self._map
+        omap = other._map
         diffs: dict[str, Decimal] = {}
         negative: list[str] = []
         for k, v in self._items:
@@ -175,7 +176,8 @@ class ResourceVector:
         """Return the largest resource share relative to ``denominator``."""
         if not self._items:
             return _ZERO
-        dmap, best = denominator._map, _ZERO
+        dmap = denominator._map
+        best = _ZERO
         for name, qty in self._items:
             if qty == _ZERO:
                 continue
@@ -190,7 +192,8 @@ class ResourceVector:
         """Return the scalar product with per-resource ``prices``."""
         if not self._items or not prices._items:
             return _ZERO
-        pmap, acc = prices._map, _ZERO
+        pmap = prices._map
+        acc = _ZERO
         for name, qty in self._items:
             if (price := pmap.get(name)) is not None:
                 acc += qty * price

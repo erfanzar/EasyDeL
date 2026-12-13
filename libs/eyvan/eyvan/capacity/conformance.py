@@ -117,9 +117,11 @@ def _provider_generation(obs: CellObservation) -> int | None:
 def _assert_rejected(
     harness: ProviderConformanceHarness, *, bad_ctx: MutationContext, include_drain: bool, accept_msg: str, label: str
 ) -> None:
-    driver, desired = harness.new_driver(), harness.desired_capacity("cell-a")
+    driver = harness.new_driver()
+    desired = harness.desired_capacity("cell-a")
     driver.apply_capacity("cell-a", desired, context("apply", generation=5))
-    before, incarnations = driver.observe("cell-a"), harness.provider_incarnations(driver, "cell-a")
+    before = driver.observe("cell-a")
+    incarnations = harness.provider_incarnations(driver, "cell-a")
     calls: list[tuple[str, tp.Callable[[], object]]] = [
         ("apply_capacity", lambda: driver.apply_capacity("cell-a", desired, bad_ctx)),
         ("reconcile", lambda: driver.reconcile("cell-a", bad_ctx)),
@@ -133,7 +135,8 @@ def _assert_rejected(
             pass
         else:
             raise ConformanceViolation(f"{action} {accept_msg}")
-        after, tag = driver.observe("cell-a"), label.format(action=action)
+        after = driver.observe("cell-a")
+        tag = label.format(action=action)
         _require(before.generation == after.generation, f"{tag} changed durable generation")
         _require(before.state == after.state, f"{tag} changed cell state from {before.state} to {after.state}")
         _require(_provider_generation(before) == _provider_generation(after), f"{tag} changed provider generation")
@@ -200,8 +203,11 @@ def check_apply_publishes_a_fenced_incarnation(harness: ProviderConformanceHarne
 def check_apply_is_idempotent_under_replay(harness: ProviderConformanceHarness) -> None:
     """Replaying one mutation must not create a second incarnation."""
 
-    driver, desired, ctx = harness.new_driver(), harness.desired_capacity("cell-a"), context("apply", generation=3)
-    first, second = driver.apply_capacity("cell-a", desired, ctx), driver.apply_capacity("cell-a", desired, ctx)
+    driver = harness.new_driver()
+    desired = harness.desired_capacity("cell-a")
+    ctx = context("apply", generation=3)
+    first = driver.apply_capacity("cell-a", desired, ctx)
+    second = driver.apply_capacity("cell-a", desired, ctx)
     inc = harness.provider_incarnations(driver, "cell-a")
     _require(inc == 1, f"replaying one mutation left {inc} provider incarnations")
     _require(_provider_generation(first) == _provider_generation(second), "replay bumped the provider generation")
@@ -317,7 +323,8 @@ def check_release_frees_the_substrate(harness: ProviderConformanceHarness) -> No
 def check_release_is_idempotent(harness: ProviderConformanceHarness) -> None:
     """Replaying a release succeeds instead of holding the command forever."""
 
-    driver, rel = harness.new_driver(), context("release", generation=2)
+    driver = harness.new_driver()
+    rel = context("release", generation=2)
     driver.apply_capacity("cell-a", harness.desired_capacity("cell-a"), context("apply"))
     driver.release("cell-a", rel)
     _require(driver.release("cell-a", rel).state is CapacityStatus.RELEASED, "replayed release did not report RELEASED")

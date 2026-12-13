@@ -466,7 +466,8 @@ def normalize_content_addressed_gcs_uri(
         return None
     if not isinstance(value, str) or value != value.strip() or not value or "\x00" in value:
         raise error_cls(f"{label} must be a non-empty trimmed gs:// URI")
-    parsed, root_parsed = urlsplit(value), urlsplit(artifact_root_uri)
+    parsed = urlsplit(value)
+    root_parsed = urlsplit(artifact_root_uri)
     if parsed.scheme != "gs" or not parsed.netloc or parsed.query or parsed.fragment:
         raise error_cls(f"{label} must be a concrete gs://bucket/object URI")
     if root_parsed.scheme != "gs" or parsed.netloc != root_parsed.netloc:
@@ -547,7 +548,8 @@ def hash_regular_file(
         raise make_error(f"{label} {path} must not be empty")
     if meta.st_size > max_bytes:
         raise make_error(f"{label} {path} exceeds the {max_bytes}-byte staging limit")
-    digest, total = hashlib.sha256(), 0
+    digest = hashlib.sha256()
+    total = 0
     try:
         with path.open("rb") as handle:
             while chunk := handle.read(1024 * 1024):

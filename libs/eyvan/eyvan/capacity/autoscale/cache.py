@@ -324,11 +324,9 @@ class AutoscaleConfigCache:
 
     def __init__(self, root: Path | str | None = None):
         self.root = Path(root or DEFAULT_AUTOSCALE_CACHE_ROOT).expanduser()
-        self.configs_dir, self.defaults_path, self.index_path = (
-            self.root / "configs",
-            self.root / "defaults.yaml",
-            self.root / "index.json",
-        )
+        self.configs_dir = self.root / "configs"
+        self.defaults_path = self.root / "defaults.yaml"
+        self.index_path = self.root / "index.json"
         self._generated = GeneratedAutoscaleCache(self.root)
         self._queue_admission_denials = QueueAdmissionDenialCache(self.root)
         self.store = self._generated.store
@@ -401,7 +399,8 @@ def _merge_retained_pools(
     }
     current_limits: dict[str, int] = {}
     for pool in doc_pools.values():
-        group, limit = pool.get("quota_group"), pool.get("quota_limit")
+        group = pool.get("quota_group")
+        limit = pool.get("quota_limit")
         if isinstance(group, str) and isinstance(limit, int) and not isinstance(limit, bool):
             current_limits[group] = min(current_limits.get(group, limit), limit)
     retained = {

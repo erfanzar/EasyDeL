@@ -191,7 +191,8 @@ class UserRules:
 
     def cap_refusal(self, in_use: QuotaUnits, requested: QuotaUnits) -> str | None:
         for name, cap in self.caps.items():
-            used, extra = getattr(in_use, name), getattr(requested, name)
+            used = getattr(in_use, name)
+            extra = getattr(requested, name)
             if cap is not None and extra > 0 and used + extra > cap:
                 unit = name.upper()
                 return f"{unit} quota: you have {used} of {cap} {unit} units in use or queued; this job asks for {extra}"
@@ -306,7 +307,8 @@ def plan_reclaim(
     if needed_tpu_units <= 0:
         return ReclaimPlan(False, "ask for a positive number of TPU units")
     usage = usage_by_subject(jobs)
-    own_usage, guarantee = usage.get(requester, 0), guarantees.get(requester)
+    own_usage = usage.get(requester, 0)
+    guarantee = guarantees.get(requester)
     if guarantee is None or guarantee <= 0:
         return ReclaimPlan(
             False,
@@ -346,7 +348,9 @@ def plan_reclaim(
             continue
         by_subject.setdefault(job.subject, []).append(job)
 
-    remaining, victims, freed = dict(borrowed), [], 0
+    remaining = dict(borrowed)
+    victims = []
+    freed = 0
     for subject in sorted(borrowed, key=lambda s: (-borrowed[s], s)):
         for job in sorted(
             by_subject.get(subject, ()),

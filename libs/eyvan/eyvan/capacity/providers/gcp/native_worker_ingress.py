@@ -351,11 +351,14 @@ def release_managed_ingress_rule(*, project: str, rule_name: str, runner: Gcloud
 
 def _parse_managed_rule(raw: JsonObject) -> ManagedIngressRule | None:
     marker = f"{_INGRESS_DESCRIPTION_PREFIX}:"
-    desc, name, net_val = raw.get("description"), raw.get("name"), raw.get("network")
+    desc = raw.get("description")
+    name = raw.get("name")
+    net_val = raw.get("network")
     if not (isinstance(desc, str) and desc.startswith(marker) and raw.get("direction") == "INGRESS"):
         return None
     tag = desc[len(marker) :]
-    allowed, sources = raw.get("allowed"), raw.get("sourceRanges")
+    allowed = raw.get("allowed")
+    sources = raw.get("sourceRanges")
     if (
         _NETWORK_NAME_RE.fullmatch(tag) is None
         or not isinstance(name, str)
@@ -374,7 +377,8 @@ def _parse_managed_rule(raw: JsonObject) -> ManagedIngressRule | None:
     ):
         return None
     try:
-        port, network = int(str(ports[0])), FirewallNetworkReference.from_gcloud_value(net_val)
+        port = int(str(ports[0]))
+        network = FirewallNetworkReference.from_gcloud_value(net_val)
     except (ValueError, FirewallRuleConflictError):
         return None
     return ManagedIngressRule(name, network, tag, port, sources[0]) if 1 <= port <= 65535 else None

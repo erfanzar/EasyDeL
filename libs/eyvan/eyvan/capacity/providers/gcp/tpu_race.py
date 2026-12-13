@@ -133,7 +133,9 @@ class TpuQueueRest(BearerTokenMixin):
         kwargs: dict[str, tp.Any] = {"timeout": self.timeout_s, "trust_env": False}
         if self.transport is not None:
             kwargs["transport"] = self.transport
-        token, reminted, failure = self._refresh_token(None), False, "no answer"
+        token = self._refresh_token(None)
+        reminted = False
+        failure = "no answer"
         for attempt in range(4):
             try:
                 with httpx.Client(**kwargs) as client:
@@ -145,7 +147,8 @@ class TpuQueueRest(BearerTokenMixin):
                 self.sleep(2.0 * (attempt + 1))
                 continue
             if resp.status_code == 401 and not reminted:
-                token, reminted = self._refresh_token(token), True
+                token = self._refresh_token(token)
+                reminted = True
                 continue
             try:
                 raw_doc = resp.json() if resp.content else {}
@@ -165,7 +168,8 @@ class TpuQueueRest(BearerTokenMixin):
         return f"{API}/projects/{project}/locations/{zone}"
 
     def _paginate(self, url: str) -> tuple[int, list[JsonObject]]:
-        pages, page = [], None
+        pages = []
+        page = None
         while True:
             status, doc = self._call(
                 "GET", url, params={"pageSize": _PAGE_SIZE, **({"pageToken": page} if page else {})}
@@ -284,7 +288,8 @@ class ZoneResult:
 
     def document(self) -> JsonObject:
         doc = asdict(self)
-        doc["outcome"], doc["states"] = self.outcome.value, [[s, st] for s, st in self.states]
+        doc["outcome"] = self.outcome.value
+        doc["states"] = [[s, st] for s, st in self.states]
         return tp.cast(JsonObject, doc)
 
 
@@ -323,10 +328,17 @@ class _Cleaner:
         clock: tp.Callable[[], float],
         on_event: tp.Callable[[str, str], None] = lambda z, m: None,
     ):
-        self.api, self.project, self.timing, self.clock, self.on_event = api, project, timing, clock, on_event
+        self.api = api
+        self.project = project
+        self.timing = timing
+        self.clock = clock
+        self.on_event = on_event
 
     def delete(self, zone: str, name: str) -> str:
-        deadline, last, last_state, first = self.clock() + self.timing.cleanup_timeout_s, "", None, True
+        deadline = self.clock() + self.timing.cleanup_timeout_s
+        last = ""
+        last_state = None
+        first = True
 
         def timeout_msg() -> str:
             return f"delete_timeout ({last or 'still present'})"
@@ -389,7 +401,8 @@ class _Cleaner:
             time.sleep(self.timing.poll_s)
 
     def sweep(self, zones: tp.Iterable[str], run_id: str, *, keep: tp.Collection[str] = ()) -> SweepResult:
-        prefix, result = f"{NAME_PREFIX}{run_id}-", SweepResult()
+        prefix = f"{NAME_PREFIX}{run_id}-"
+        result = SweepResult()
         for zone in sorted(set(zones)):
             for label, lister, deleter in (
                 ("queued resources", self.api.list_requests, self.delete),
@@ -497,14 +510,23 @@ class TpuRace:
                 raise ValueError(f"{z!r} is not a zone such as us-east5-b")
         if run_id is not None and not _RUN_ID.match(run_id):
             raise ValueError("run_id must be 8 lowercase hex characters")
-        self.api, self.project, self.accelerator_type = api, project, accelerator_type
+        self.api = api
+        self.project = project
+        self.accelerator_type = accelerator_type
         self.requested_zones = tuple(dict.fromkeys(zones))
-        self.spot, self.keep_first, self.enable_external_ips = spot, keep_first, enable_external_ips
+        self.spot = spot
+        self.keep_first = keep_first
+        self.enable_external_ips = enable_external_ips
         self.runtime_version = runtime_version or default_runtime_version(accelerator_type)
-        self.timing, self.on_event, self.receipt, self.clock = timing, on_event, receipt, clock
+        self.timing = timing
+        self.on_event = on_event
+        self.receipt = receipt
+        self.clock = clock
         self.run_id = run_id or secrets.token_hex(4)
         self.report = RaceReport(self.run_id, project, accelerator_type, spot, keep_first, account, time.time())
-        self.stop, self._lock, self._receipt_lock = threading.Event(), threading.Lock(), threading.Lock()
+        self.stop = threading.Event()
+        self._lock = threading.Lock()
+        self._receipt_lock = threading.Lock()
         self._cleaner = _Cleaner(api, project, timing, clock, on_event=on_event)
 
     def candidate_zones(self) -> list[str]:
@@ -534,10 +556,13 @@ class TpuRace:
             return True
 
     def _race_zone(self, index: int, result: ZoneResult) -> None:
-        created, started = False, self.clock()
+        created = False
+        started = self.clock()
 
         def fail(outcome: RaceOutcome, doc: JsonObject, fallback: str, event_prefix: str) -> None:
-            result.outcome, result.error, result.error_code = outcome, error_text(doc) or fallback, error_code(doc)
+            result.outcome = outcome
+            result.error = error_text(doc) or fallback
+            result.error_code = error_code(doc)
             self.on_event(result.zone, f"{event_prefix}: {result.error}")
 
         try:
@@ -557,7 +582,8 @@ class TpuRace:
             started = self.clock()
             status, doc = self.api.create(self.project, result.zone, result.name, body)
             if status == 409:
-                created, doc = True, {"done": True}
+                created = True
+                doc = {"done": True}
             elif status >= 300:
                 return fail(RaceOutcome.REJECTED, doc, f"http {status}", "rejected")
             created = True
@@ -592,7 +618,8 @@ class TpuRace:
                     result.states.append((round(self.clock() - started, 1), state))
                     self.on_event(result.zone, state.lower())
                 if state == "ACTIVE":
-                    result.outcome, result.granted_after_s = RaceOutcome.GRANTED, round(self.clock() - started, 1)
+                    result.outcome = RaceOutcome.GRANTED
+                    result.granted_after_s = round(self.clock() - started, 1)
                     if self._claim(result):
                         self.on_event(result.zone, f"granted after {result.granted_after_s}s; kept")
                         self.stop.set()
@@ -612,7 +639,8 @@ class TpuRace:
                     result.outcome = RaceOutcome.CANCELLED
                     return
         except Exception as exc:
-            result.outcome, result.error = RaceOutcome.ERROR, f"{type(exc).__name__}: {exc}"[:500]
+            result.outcome = RaceOutcome.ERROR
+            result.error = f"{type(exc).__name__}: {exc}"[:500]
         finally:
             if result.kept:
                 result.cleanup = "kept"

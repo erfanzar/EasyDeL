@@ -223,7 +223,8 @@ def _preferred_candidate(
     pool_cooling: Counter[str],
     pool_consecutive_failures: Counter[str],
 ) -> CapacityPoolRecord:
-    width, wid = workload.spec.worker_count, workload.id
+    width = workload.spec.worker_count
+    wid = workload.id
     return min(
         enumerate(candidates),
         key=lambda item: (
@@ -287,14 +288,17 @@ def candidate_zone_report(
     candidates = [p for pid in candidate_ids if (p := pools_by_id.get(pid)) is not None and p.enabled]
     if len(candidate_ids) < 2 or len(candidates) < 2:
         return ()
-    cache, stats = _PoolTemplateCache(), _SupplyStats()
+    cache = _PoolTemplateCache()
+    stats = _SupplyStats()
     leased = {ls.cell_id for ls in leases if ls.state in ACTIVE_LEASE_STATES}
     for cell in cells:
         pool = pools_by_id.get(cell.pool_id or "")
         if pool is not None and pool.enabled and cache.cell_provides_supply(cell, pool, now):
             stats.record(cell, pool.id, now, leased)
     pref = stats.preferred(candidates, workload)
-    w, wid, pos = workload.spec.worker_count, workload.id, {pid: i for i, pid in enumerate(candidate_ids)}
+    w = workload.spec.worker_count
+    wid = workload.id
+    pos = {pid: i for i, pid in enumerate(candidate_ids)}
     ordered = sorted(
         candidates,
         key=lambda p: (
@@ -444,7 +448,9 @@ class CapacitySimulation:
         policies: tuple[PolicyRecord, ...] = (),
     ) -> CapacitySimulation:
         """Build real supply and shape-exact virtual candidates for pending work."""
-        pools_by_id, cache, stats = {p.id: p for p in pools}, _PoolTemplateCache(policies), _SupplyStats()
+        pools_by_id = {p.id: p for p in pools}
+        cache = _PoolTemplateCache(policies)
+        stats = _SupplyStats()
         scheduler_cells: list[CellRecord] = []
         pool_by_cell_id: dict[str, str] = {}
         virtual_widths: dict[str, int] = {}
@@ -655,7 +661,8 @@ class CapacitySimulation:
         shared_widths_by_pool: tp.Mapping[str, set[int]] | None = None,
         owned_widths_by_pool_owner: tp.Mapping[tuple[str, str], set[int]] | None = None,
     ) -> int:
-        need, wid = workload.spec.worker_count, workload.id
+        need = workload.spec.worker_count
+        wid = workload.id
         entries: list[tuple[int, int, str, int]] = []
         if shared_widths_by_pool is not None and owned_widths_by_pool_owner is not None:
             for p in candidate_pools:
@@ -932,9 +939,11 @@ class CapacityPlanner:
         if pool.enabled and pool.shrink_stabilization_s > 0 and target < matching_units:
             since = pool.demand_below_supply_since
             if since is None or (self._now - since).total_seconds() < pool.shrink_stabilization_s:
-                target, shrink_held = matching_units, True
+                target = matching_units
+                shrink_held = True
                 if since is None:
-                    shrink_update, shrink_changed = self._now, True
+                    shrink_update = self._now
+                    shrink_changed = True
         elif pool.demand_below_supply_since is not None:
             shrink_changed = True
 
@@ -942,7 +951,8 @@ class CapacityPlanner:
         if pool.upscaling_speed < 1.0 and matching:
             rate_limit = floor_limit = max(1, min(pool.launch_batch, math.ceil(len(matching) * pool.upscaling_speed)))
         else:
-            rate_limit, floor_limit = max(pool.launch_batch, len(demand.virtual_worker_counts)), pool.launch_batch
+            rate_limit = max(pool.launch_batch, len(demand.virtual_worker_counts))
+            floor_limit = pool.launch_batch
         requested: list[int] = []
         for w in demand.virtual_worker_counts:
             if len(requested) >= rate_limit or w > avail:
@@ -956,9 +966,12 @@ class CapacityPlanner:
 
         backoff = self._acquisition_backoffs.get(pool.id)
         if backoff is not None and backoff.active(self._now):
-            withheld, requested, exact_count = tuple(requested), [], 0
+            withheld = tuple(requested)
+            requested = []
+            exact_count = 0
         else:
-            backoff, withheld = None, ()
+            backoff = None
+            withheld = ()
         return PoolScaleIntent(
             pool,
             live,
@@ -1012,7 +1025,8 @@ class CapacityPlanner:
                 acc = accepted[pid]
                 acc.append(w)
                 remaining -= cost
-                nxt, total = len(acc), len(intent.requested_worker_counts)
+                nxt = len(acc)
+                total = len(intent.requested_worker_counts)
                 if nxt < total:
                     assert intent.pool.quota_units_per_cell is not None
                     nw = intent.requested_worker_counts[nxt]
@@ -1089,7 +1103,8 @@ class CapacityPlanner:
                 spare -= cell.worker_count
                 candidates.append((cell.worker_count, cell.id, peer.pool.id, upw))
         candidates.sort()
-        freed, taken = 0, Counter[str]()
+        freed = 0
+        taken = Counter[str]()
         for w, _, pid, upw in candidates:
             if freed >= quota_shortage:
                 break

@@ -120,7 +120,8 @@ def headless_service_manifest(
 
 def worker_endpoints(cell_id: str, namespace: str, worker_count: int, *, port: int = 8100) -> tuple[str, ...]:
     _validate_worker_count(worker_count)
-    job_name, svc_name = indexed_job_name(cell_id), object_name("eyvan", cell_id)
+    job_name = indexed_job_name(cell_id)
+    svc_name = object_name("eyvan", cell_id)
     return tuple(
         f"http://{_indexed_pod_hostname(job_name, i)}.{svc_name}.{namespace}.svc:{port}" for i in range(worker_count)
     )
@@ -144,7 +145,8 @@ def job_manifest(
 ) -> JsonObject:
     _validate_worker_count(worker_count)
     image = require_immutable_worker_image(image)
-    name, svc_name = indexed_job_name(cell_id), object_name("eyvan", cell_id)
+    name = indexed_job_name(cell_id)
+    svc_name = object_name("eyvan", cell_id)
     _indexed_pod_hostname(name, worker_count - 1)
     labels = {
         API_CLIENT_LABEL: "true",

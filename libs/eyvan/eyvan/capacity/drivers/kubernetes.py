@@ -122,7 +122,8 @@ def _is_hex_fingerprint(value: object) -> tp.TypeGuard[str]:
 def _fence_fields(payload: JsonObject) -> tuple[JsonObject, JsonObject, JsonObject] | None:
     if not is_json_object(meta := payload.get("metadata")):
         return None
-    labels, annotations = meta.get("labels"), meta.get("annotations")
+    labels = meta.get("labels")
+    annotations = meta.get("annotations")
     return (meta, labels, annotations) if is_json_object(labels) and is_json_object(annotations) else None
 
 
@@ -147,7 +148,9 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
     ):
         super().__init__(state)
         self.api = api or KubernetesApi()
-        self.namespace, self.image, self.shared_secret = namespace, image, shared_secret
+        self.namespace = namespace
+        self.image = image
+        self.shared_secret = shared_secret
         self.cluster_capacity_detail = (
             os.getenv(CLUSTER_CAPACITY_DETAIL_ENV, "").strip().lower() not in _FALSE
             if cluster_capacity_detail is None
@@ -210,7 +213,8 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
             )
         state, detail = capacity_state(status)
         if record.desired_state != "up" and state in _DRAIN_STATES:
-            state, detail = CapacityStatus.DRAINING, f"cell is draining; {detail}"
+            state = CapacityStatus.DRAINING
+            detail = f"cell is draining; {detail}"
         if state is CapacityStatus.WAITING:
             detail = self._explained_waiting_detail(status, detail)
         return self._observation(record, state, detail, worker_count=status.parallelism, ready=status.ready)
@@ -250,7 +254,8 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
                 if entry[0] > now:
                     return entry[1]
                 cache.pop(key, None)
-        value, now = loader(), time.monotonic()
+        value = loader()
+        now = time.monotonic()
         with self._capacity_lock:
             for stale in [k for k, (exp, _) in cache.items() if exp <= now]:
                 cache.pop(stale, None)
@@ -481,7 +486,8 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
     def _resource_identity(cls, payload: object, desired: JsonObject, kind: str) -> tuple[JsonObject, str, str]:
         if not is_json_object(payload):
             raise cls._conflict(kind, "GET returned a non-object payload")
-        exp_meta, meta = desired.get("metadata"), payload.get("metadata")
+        exp_meta = desired.get("metadata")
+        meta = payload.get("metadata")
         if not is_json_object(exp_meta) or not is_json_object(meta):
             raise cls._conflict(kind, "GET omitted object metadata")
         if payload.get("apiVersion") != desired.get("apiVersion") or payload.get("kind") != desired.get("kind"):
@@ -489,14 +495,16 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
         for field in ("name", "namespace"):
             if not isinstance(exp := exp_meta.get(field), str) or not exp or meta.get(field) != exp:
                 raise cls._conflict(kind, f"GET returned the wrong metadata.{field}")
-        uid, rv = meta.get("uid"), meta.get("resourceVersion")
+        uid = meta.get("uid")
+        rv = meta.get("resourceVersion")
         if not isinstance(uid, str) or not uid or not isinstance(rv, str) or not rv:
             raise cls._conflict(kind, "GET omitted uid/resourceVersion fencing metadata")
         return meta, uid, rv
 
     @classmethod
     def _metadata_matches(cls, observed: JsonObject, desired: JsonObject) -> bool:
-        exp_meta, act_meta = desired.get("metadata"), observed.get("metadata")
+        exp_meta = desired.get("metadata")
+        act_meta = observed.get("metadata")
         return (
             is_json_object(exp_meta)
             and is_json_object(act_meta)
@@ -509,7 +517,8 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
 
     @classmethod
     def _service_matches(cls, observed: JsonObject, desired: JsonObject) -> bool:
-        exp_spec, act_spec = desired.get("spec"), observed.get("spec")
+        exp_spec = desired.get("spec")
+        act_spec = observed.get("spec")
         return (
             cls._metadata_matches(observed, desired)
             and is_json_object(exp_spec)
@@ -540,7 +549,8 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
 
     @classmethod
     def _job_matches(cls, observed: JsonObject, desired: JsonObject) -> bool:
-        exp_spec, act_spec = desired.get("spec"), observed.get("spec")
+        exp_spec = desired.get("spec")
+        act_spec = observed.get("spec")
         if not cls._metadata_matches(observed, desired) or not is_json_object(exp_spec) or not is_json_object(act_spec):
             return False
         queue = fields[1].get(QUEUE_NAME_LABEL) if (fields := _fence_fields(desired)) else None
@@ -548,15 +558,18 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
             exp_spec = {**exp_spec, "suspend": False}
         if not cls._expected_subset(act_spec, exp_spec):
             return False
-        exp_tpl, act_tpl = exp_spec.get("template"), act_spec.get("template")
+        exp_tpl = exp_spec.get("template")
+        act_tpl = act_spec.get("template")
         if not is_json_object(exp_tpl) or not is_json_object(act_tpl):
             return False
-        exp_pod, act_pod = exp_tpl.get("spec"), act_tpl.get("spec")
+        exp_pod = exp_tpl.get("spec")
+        act_pod = act_tpl.get("spec")
         if not is_json_object(exp_pod) or not is_json_object(act_pod):
             return False
         if any(f not in exp_pod and act_pod.get(f) not in empty for group, empty in _POD_DISALLOWED for f in group):
             return False
-        exp_cs, act_cs = exp_pod.get("containers"), act_pod.get("containers")
+        exp_cs = exp_pod.get("containers")
+        act_cs = act_pod.get("containers")
         return (
             isinstance(exp_cs, list)
             and isinstance(act_cs, list)
@@ -599,10 +612,12 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
             )
         labels: JsonObject = {CELL_LABEL: cell_label_value(cell_id), GENERATION_LABEL: str(provider_generation)}
         if kind == "Job":
-            api_version, name = "batch/v1", indexed_job_name(cell_id)
+            api_version = "batch/v1"
+            name = indexed_job_name(cell_id)
             labels[API_CLIENT_LABEL] = "true"
         elif kind == "Secret":
-            api_version, name = "v1", object_name("eyvan-token", cell_id)
+            api_version = "v1"
+            name = object_name("eyvan-token", cell_id)
         else:
             raise ValueError(f"unsupported Kubernetes release kind {kind!r}")
         return tp.cast(
@@ -630,7 +645,8 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
 
     @classmethod
     def _has_cell_ownership(cls, observed: JsonObject, desired: JsonObject) -> bool:
-        act, exp = _fence_fields(observed), _fence_fields(desired)
+        act = _fence_fields(observed)
+        exp = _fence_fields(desired)
         return (
             act is not None
             and exp is not None
@@ -644,11 +660,14 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
     def _is_older_fenced(
         cls, observed: JsonObject, desired: JsonObject, *, allow_same_fence: bool = False
     ) -> tuple[bool, bool]:
-        act, exp = _fence_fields(observed), _fence_fields(desired)
+        act = _fence_fields(observed)
+        exp = _fence_fields(desired)
         if act is None or exp is None:
             return False, False
-        act_gen, exp_gen = act[1].get(GENERATION_LABEL), exp[1].get(GENERATION_LABEL)
-        act_fp, exp_fp = act[2].get(FENCE_ANNOTATION), exp[2].get(FENCE_ANNOTATION)
+        act_gen = act[1].get(GENERATION_LABEL)
+        exp_gen = exp[1].get(GENERATION_LABEL)
+        act_fp = act[2].get(FENCE_ANNOTATION)
+        exp_fp = exp[2].get(FENCE_ANNOTATION)
         if act_gen is None and act_fp is None:
             return True, False
         if not (
@@ -744,8 +763,10 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
                 if not self._accept_mutation(record, context):
                     captured_gen = record.provider_generation
                     return
-                record.accelerator_type, record.capacity_class = accelerator_type, capacity_class
-                record.desired_state, record.state = "up", CapacityStatus.PROVISIONING
+                record.accelerator_type = accelerator_type
+                record.capacity_class = capacity_class
+                record.desired_state = "up"
+                record.state = CapacityStatus.PROVISIONING
                 record.provider_generation += 1
                 record.metadata.update(
                     {
@@ -768,18 +789,21 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
                 provider_generation=gen,
                 desired_state="up",
             )
-            ns, queue_name = self.namespace, self._opt_str(options, "queue_name")
+            ns = self.namespace
+            queue_name = self._opt_str(options, "queue_name")
             revalidate("before ClusterQueue validation")
             self._require_safe_queue(queue_name, ns)
             revalidate("after ClusterQueue validation")
             fp = fence_fingerprint(context.fencing_token)
             service = headless_service_manifest(cell_id, ns, provider_generation=gen, fence=fp)
-            secret, secret_name = None, None
+            secret = None
+            secret_name = None
             if (token := self._worker_token(record, gen)) is not None:
                 secret = secret_manifest(cell_id, ns, token=token)
                 fields = _fence_fields(secret)
                 assert fields is not None
-                fields[1][GENERATION_LABEL], fields[2][FENCE_ANNOTATION] = str(gen), fp
+                fields[1][GENERATION_LABEL] = str(gen)
+                fields[2][FENCE_ANNOTATION] = fp
                 secret_name = str(fields[0]["name"])
             job = job_manifest(
                 cell_id=cell_id,
@@ -901,7 +925,9 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
         )
         if cleanup is None:
             return None
-        ns, prov_gen, fp = cleanup.get("namespace"), cleanup.get("provider_generation"), cleanup.get("fence_fingerprint")
+        ns = cleanup.get("namespace")
+        prov_gen = cleanup.get("provider_generation")
+        fp = cleanup.get("fence_fingerprint")
         if (
             ns != self.namespace
             or isinstance(prov_gen, bool)
@@ -981,7 +1007,8 @@ class KubernetesCapacityDriver(FencedCapacityDriverBase):
 
             if self._mutate_locked(cell_id, validate_owner, context) is None:
                 raise StaleMutationError(f"cell {cell_id!r} disappeared before Kubernetes release preflight")
-            prov_gen, res_fp = int(captured["provider_generation"]), fence_fingerprint(str(captured["fencing_token"]))
+            prov_gen = int(captured["provider_generation"])
+            res_fp = fence_fingerprint(str(captured["fencing_token"]))
             revalidate = self._owner_revalidator(
                 cell_id,
                 generation=int(captured["generation"]),

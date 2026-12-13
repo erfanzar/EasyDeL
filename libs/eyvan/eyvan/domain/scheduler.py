@@ -103,7 +103,8 @@ class _LeaseAccounting:
         used = self._usage_by_cell.get(cell.cell_id)
         if used is None:
             return cell.capacity
-        cmap, umap = cell.capacity._map, used._map
+        cmap = cell.capacity._map
+        umap = used._map
         rem = {
             k: (d if (d := cap - umap[k]) > _ZERO else _ZERO) if k in umap else cap for k, cap in cell.capacity._items
         }
@@ -136,7 +137,9 @@ class _HierarchicalDRFQueue:
 
         for w in workloads:
             tenant, project, principal = w.identity.scopes
-            self._parent[tenant], self._parent[project], self._parent[principal] = None, tenant, project
+            self._parent[tenant] = None
+            self._parent[project] = tenant
+            self._parent[principal] = project
             self._active_children.setdefault(None, set()).add(tenant)
             self._active_children.setdefault(tenant, set()).add(project)
             self._active_children.setdefault(project, set()).add(principal)
@@ -214,7 +217,8 @@ class _PreemptionCandidate:
 
 
 def _fractional_waste(cell: CapacityCell, remaining_before: ResourceVector, requested: ResourceVector) -> Decimal:
-    rb_map, req_map = remaining_before._map, requested._map
+    rb_map = remaining_before._map
+    req_map = requested._map
     waste = _ZERO
     for name, cap in cell.capacity._items:
         if cap > _ZERO:
@@ -240,8 +244,11 @@ class Scheduler:
         budgets: tp.Iterable[Budget] = (),
     ) -> SchedulingResult:
         """Schedule a snapshot of pending workloads."""
-        pending, cell_list, active_leases = list(workloads), list(cells), list(leases)
-        quota_list, budget_list = list(quotas), list(budgets)
+        pending = list(workloads)
+        cell_list = list(cells)
+        active_leases = list(leases)
+        quota_list = list(quotas)
+        budget_list = list(budgets)
         self._require_unique((c.cell_id for c in cell_list), "cell_id")
         self._require_unique((_scope_key(q.scope) for q in quota_list), "quota scope")
         self._require_unique((_scope_key(b.scope) for b in budget_list), "budget scope")
@@ -383,8 +390,10 @@ class Scheduler:
             ).within_limits(budget.accelerator_hour_limits):
                 hours_ok = False
 
-        pref_ranks, pref_default = workload._pref_cell_ranks, len(workload.preferred_cells)
-        pref_labels, cap_ranks = workload.preferred_labels, workload._cap_class_ranks
+        pref_ranks = workload._pref_cell_ranks
+        pref_default = len(workload.preferred_cells)
+        pref_labels = workload.preferred_labels
+        cap_ranks = workload._cap_class_ranks
         best_placement: tuple[PlacementScore, CapacityCell, Decimal, Decimal, ResourceVector, tuple[int, ...]] | None = (
             None
         )
@@ -472,11 +481,14 @@ class Scheduler:
 
         if not budget_allowed_cells:
             if dynamic_failures and all(f.code is InfeasibilityCode.UNPRICED_CELL for f in dynamic_failures):
-                code, message = InfeasibilityCode.UNPRICED_CELL, _ALL_UNPRICED_MSG
+                code = InfeasibilityCode.UNPRICED_CELL
+                message = _ALL_UNPRICED_MSG
             else:
-                code, message = InfeasibilityCode.BUDGET_EXCEEDED, "every feasible cell exceeds an ancestor budget"
+                code = InfeasibilityCode.BUDGET_EXCEEDED
+                message = "every feasible cell exceeds an ancestor budget"
         elif quota_failure is not None:
-            code, message = InfeasibilityCode.QUOTA_EXCEEDED, quota_failure.message
+            code = InfeasibilityCode.QUOTA_EXCEEDED
+            message = quota_failure.message
         elif unsafe_preemption:
             code = InfeasibilityCode.PREEMPTION_UNSAFE
             message = "capacity exists only behind lower-priority leases that cannot be safely preempted"
@@ -567,7 +579,8 @@ class Scheduler:
         if not ordered_cells:
             return Infeasibility(workload.workload_id, InfeasibilityCode.NO_CELLS, "no capacity cells are registered")
 
-        per_worker, need = workload.total_resources, workload.worker_count
+        per_worker = workload.total_resources
+        need = workload.worker_count
         duration_hours = Decimal(workload.estimated_duration_seconds) / _SECONDS_PER_HOUR
         quota_failure = self._quota_infeasibility(workload, per_worker.scale(need), accounting, quotas)
         scaled_cache: dict[int, tuple[ResourceVector, ResourceVector]] = {}
@@ -628,17 +641,20 @@ class Scheduler:
         ):
             affordable: dict[tuple[int, int], tuple[Decimal, tuple[int, ...]]] = {(0, 0): (_ZERO, ())}
             for index, candidate in enumerate(ordered):
-                w, cand_cost = candidate[0].worker_count, candidate[2]
+                w = candidate[0].worker_count
+                cand_cost = candidate[2]
                 for (total, count), (cost, members) in tuple(affordable.items()):
                     if (combined := total + w) <= need:
-                        key, price = (combined, count + 1), cost + cand_cost
+                        key = (combined, count + 1)
+                        price = cost + cand_cost
                         if key not in affordable or price < affordable[key][0]:
                             affordable[key] = (price, (*members, index))
             for _count, cost, members in sorted(
                 (count, cost, members) for (total, count), (cost, members) in affordable.items() if total == need
             ):
                 if self._budget_allows(workload.identity, cost, total_resource_hours, accounting, budgets):
-                    selected, total_reserved_cost = [ordered[i] for i in members], cost
+                    selected = [ordered[i] for i in members]
+                    total_reserved_cost = cost
                     break
             else:
                 return Infeasibility(
@@ -766,7 +782,8 @@ class Scheduler:
         *,
         require_worker_count_equality: bool = True,
     ) -> CellInfeasibility | None:
-        cid, C = cell.cell_id, InfeasibilityCode
+        cid = cell.cell_id
+        C = InfeasibilityCode
         if not cell.enabled:
             return CellInfeasibility(cid, C.HARD_CONSTRAINT, "cell is disabled")
         if workload.tpu_chip_count is not None and (not cell.chip_sharing or cell.chips_per_host is None):
@@ -1003,7 +1020,10 @@ class Scheduler:
                 and self._quota_infeasibility(workload, requested, accounting, quotas, victims) is None
             )
 
-        reclaimed, selected, chosen_ids, selected_here = _EMPTY, [], set(), 0
+        reclaimed = _EMPTY
+        selected = []
+        chosen_ids = set()
+        selected_here = 0
         satisfied = False
         for lease in eligible:
             if lease.lease_id in chosen_ids:

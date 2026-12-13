@@ -83,17 +83,18 @@ class GcsRestObject:
 
         try:
             with httpx.Client(timeout=REQUEST_TIMEOUT_S, trust_env=False) as client:
-                response = client.request(
-                    method, url, params=params, headers=self._headers(extra=extra_headers), content=content
-                )
+
+                def _send(*, refresh: bool = False) -> tp.Any:
+                    headers = self._headers(refresh=refresh, extra=extra_headers)
+                    if method == "GET":
+                        return client.get(url, params=params, headers=headers)
+                    if method == "POST":
+                        return client.post(url, params=params, headers=headers, content=content)
+                    return client.request(method, url, params=params, headers=headers, content=content)
+
+                response = _send()
                 if response.status_code in _AUTH_FAILURES:
-                    response = client.request(
-                        method,
-                        url,
-                        params=params,
-                        headers=self._headers(refresh=True, extra=extra_headers),
-                        content=content,
-                    )
+                    response = _send(refresh=True)
                 return response
         except httpx.HTTPError as exc:
             raise GcsRestError(f"could not {action} {self.uri}: {exc}") from exc

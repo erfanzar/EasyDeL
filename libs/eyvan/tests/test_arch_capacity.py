@@ -79,7 +79,7 @@ from eyvan.domain import (
     WorkloadIdentity,
     WorkloadSpec,
 )
-from eyvan.domain._fast_scheduler import FastScheduler
+from eyvan.domain._fast_scheduler import FastScheduler, is_eyvancore_available
 from eyvan.domain.inference_router import (
     PrefixLocalityIndex,
     ReplicaRoutingCandidate,
@@ -330,7 +330,8 @@ def test_elastic_warm_supply_indexed_matches_unindexed_fallback() -> None:
 
     owned_a: Counter[tuple[str, int, str]] = Counter({("p1", 2, "w-elastic"): 1, ("p2", 1, "other"): 2})
     shared_a: Counter[tuple[str, int]] = Counter({("p1", 4): 1, ("p2", 2): 1, ("p2", 1): 2})
-    owned_b, shared_b = Counter(owned_a), Counter(shared_a)
+    owned_b = Counter(owned_a)
+    shared_b = Counter(shared_a)
 
     packed_indexed = CapacitySimulation._consume_elastic_warm_supply(
         w,
@@ -398,7 +399,12 @@ def test_resource_vector_exact_ibm_decimal_context_semantics() -> None:
     assert ResourceVector(cpu=1).dominant_share(ResourceVector(gpu=4)).is_infinite()
 
 
-def test_scheduler_fast_path_parity_and_cost_subclass_hook() -> None:
+def _scheduler_fixture() -> tuple[
+    tuple[WorkloadSpec, WorkloadSpec],
+    list[CapacityCell],
+    tuple[CapacityLease, ...],
+    tuple[Budget, ...],
+]:
     ident = WorkloadIdentity("t1", "p1", "u1")
     cells = [
         CapacityCell(
@@ -443,10 +449,17 @@ def test_scheduler_fast_path_parity_and_cost_subclass_hook() -> None:
             CheckpointPolicy(CheckpointMode.ON_PREEMPTION, grace_period_seconds=30),
         ),
     )
+    return (w_ord, w_elastic), cells, existing, budgets
 
-    py_res = Scheduler().schedule((w_ord, w_elastic), cells, leases=existing, budgets=budgets)
-    native_res = FastScheduler(use_native=True).schedule((w_ord, w_elastic), cells, leases=existing, budgets=budgets)
-    assert py_res == native_res
+
+def test_scheduler_fast_path_parity_and_cost_subclass_hook() -> None:
+    workloads, cells, existing, budgets = _scheduler_fixture()
+    w_ord = workloads[0]
+
+    py_res = Scheduler().schedule(workloads, cells, leases=existing, budgets=budgets)
+    fallback_res = FastScheduler(use_native=False).schedule(workloads, cells, leases=existing, budgets=budgets)
+    assert py_res == fallback_res
+    assert {p.lease.workload_id for p in py_res.placements} == {"w-ord", "w-el"}
 
     class _CustomCostScheduler(Scheduler):
         called = 0
@@ -461,6 +474,14 @@ def test_scheduler_fast_path_parity_and_cost_subclass_hook() -> None:
     custom = _CustomCostScheduler().schedule((w_ord,), cells[:2], budgets=budgets)
     assert _CustomCostScheduler.called >= 1
     assert custom.placements[0].lease.reserved_cost == Decimal("7.5")
+
+
+@pytest.mark.skipif(not is_eyvancore_available(), reason="eyvancore native extension not installed")
+def test_scheduler_native_eyvancore_parity() -> None:
+    workloads, cells, existing, budgets = _scheduler_fixture()
+    py_res = Scheduler().schedule(workloads, cells, leases=existing, budgets=budgets)
+    native_res = FastScheduler(use_native=True).schedule(workloads, cells, leases=existing, budgets=budgets)
+    assert py_res == native_res
 
 
 def test_prefix_locality_index_ttl_lru_invalidation_and_ranking() -> None:

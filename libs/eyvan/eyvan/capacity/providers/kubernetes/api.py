@@ -88,8 +88,11 @@ def read_token(path: str = DEFAULT_TOKEN_PATH) -> str:
 def interpret_job(payload: JsonObject | None) -> JobStatus:
     if payload is None:
         return JobStatus(exists=False)
-    meta, spec, status = _dict_field(payload, "metadata"), _dict_field(payload, "spec"), _dict_field(payload, "status")
-    labels, anns = _dict_field(meta, "labels"), _dict_field(meta, "annotations")
+    meta = _dict_field(payload, "metadata")
+    spec = _dict_field(payload, "spec")
+    status = _dict_field(payload, "status")
+    labels = _dict_field(meta, "labels")
+    anns = _dict_field(meta, "annotations")
     containers = _dict_field(_dict_field(spec, "template"), "spec").get("containers")
     reqs: tuple[tuple[str, str], ...] = ()
     if isinstance(containers, list) and containers and is_json_object(containers[0]):
@@ -180,7 +183,8 @@ class KubernetesApi:
         ca_path: str = DEFAULT_CA_PATH,
         client: httpx.Client | None = None,
     ):
-        self.base_url, self.token_path = base_url.rstrip("/"), token_path
+        self.base_url = base_url.rstrip("/")
+        self.token_path = token_path
         self._client = client or httpx.Client(verify=ca_path if Path(ca_path).exists() else True, timeout=30.0)
 
     def request(

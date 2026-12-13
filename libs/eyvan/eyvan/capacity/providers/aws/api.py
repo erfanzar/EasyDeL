@@ -200,7 +200,8 @@ class HttpEc2Api:
     def create_tags(self, instance_ids: tp.Sequence[str], tags: tp.Mapping[str, str]) -> None:
         params = {f"ResourceId.{i}": v for i, v in enumerate(instance_ids, 1)}
         for i, (k, v) in enumerate(sorted(tags.items()), 1):
-            params[f"Tag.{i}.Key"], params[f"Tag.{i}.Value"] = k, v
+            params[f"Tag.{i}.Key"] = k
+            params[f"Tag.{i}.Value"] = v
         self._call("CreateTags", params)
 
     def describe_spot_instance_requests(self, instance_ids: tp.Sequence[str]) -> dict[str, str]:

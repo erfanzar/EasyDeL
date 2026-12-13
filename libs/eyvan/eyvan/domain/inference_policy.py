@@ -152,7 +152,8 @@ def plan_replica_lifecycle_actions(
         0, (max_replicas + max(0, policy.max_surge_replicas)) - sum(r.state in _BUDGETED_STATES for r in replicas)
     )
     actions: list[ReplicaLifecycleAction] = []
-    S, A = ReplicaLifecycleState, InterruptionActionKind
+    S = ReplicaLifecycleState
+    A = InterruptionActionKind
 
     def _claim_surge(allow: bool) -> bool:
         nonlocal surge_budget

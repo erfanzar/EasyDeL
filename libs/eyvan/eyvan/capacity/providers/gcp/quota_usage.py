@@ -89,7 +89,10 @@ class GcpTpuQuotaUsageDiscovery:
             if token_runner is not None
             else ((lambda a: _token_runner(a, account=account)) if account else _token_runner)
         )
-        self._client, self._clock, self._lookback, self._concurrency = client, clock, lookback, concurrency
+        self._client = client
+        self._clock = clock
+        self._lookback = lookback
+        self._concurrency = concurrency
 
     def discover(self, *, project: str, metrics: Iterable[str]) -> tuple[TpuQuotaUsage, ...]:
         norm_proj = project.strip()
@@ -103,7 +106,8 @@ class GcpTpuQuotaUsageDiscovery:
             raise ValueError("clock must return a timezone-aware datetime")
         now = now.astimezone(UTC)
         token = self._access_token()
-        client, owns = self._client or httpx.Client(timeout=30.0), self._client is None
+        client = self._client or httpx.Client(timeout=30.0)
+        owns = self._client is None
         try:
             records: dict[tuple[str, str], TpuQuotaUsage] = {}
             start = now - self._lookback
@@ -180,7 +184,8 @@ def _parse_usage_page(document: JsonObject, *, project: str, metric: str) -> tup
     for s in raw_series:
         if not isinstance(s, dict):
             continue
-        rm, rr = s.get("metric"), s.get("resource")
+        rm = s.get("metric")
+        rr = s.get("resource")
         if (
             not isinstance(rm, dict)
             or not isinstance(rr, dict)
@@ -188,7 +193,8 @@ def _parse_usage_page(document: JsonObject, *, project: str, metric: str) -> tup
             or rr.get("type") != _CONSUMER_QUOTA_RESOURCE
         ):
             continue
-        ml, rl = rm.get("labels"), rr.get("labels")
+        ml = rm.get("labels")
+        rl = rr.get("labels")
         if (
             not isinstance(ml, dict)
             or ml.get("quota_metric") != metric
@@ -210,18 +216,21 @@ def _parse_usage_page(document: JsonObject, *, project: str, metric: str) -> tup
                 or not isinstance(vo := pt.get("value"), dict)
             ):
                 continue
-            rts, rint = iv.get("endTime"), vo.get("int64Value")
+            rts = iv.get("endTime")
+            rint = vo.get("int64Value")
             if not isinstance(rts, str) or not rts or not isinstance(rint, str) or not rint:
                 continue
             try:
-                val, ts = int(rint), fromiso(rts)
+                val = int(rint)
+                ts = fromiso(rts)
             except ValueError:
                 continue
             if val < 0 or ts.tzinfo is None:
                 continue
             ts = ts if ts.tzinfo is UTC else ts.astimezone(UTC)
             if best_ts is None or ts > best_ts:
-                best_val, best_ts = val, ts
+                best_val = val
+                best_ts = ts
         if best_val is not None and best_ts is not None:
             records.append(TpuQuotaUsage(metric, loc, best_val, best_ts))
     return tuple(records)

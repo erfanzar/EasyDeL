@@ -106,7 +106,8 @@ def normalize_native_worker_binary_uri(value: str | None, *, artifact_root_uri: 
 def binary_destinations_for(
     *, artifact_root_uri: str, binary_sha256: str, binary_filename: str
 ) -> GcpRuntimeBinaryDestinations:
-    digest, filename = validate_binary_sha256(binary_sha256), validate_native_worker_binary_filename(binary_filename)
+    digest = validate_binary_sha256(binary_sha256)
+    filename = validate_native_worker_binary_filename(binary_filename)
     parsed = urlsplit(artifact_root_uri)
     if parsed.scheme != "gs" or not parsed.netloc:
         raise NativeWorkerBinaryError("artifact_root_uri must be a valid gs:// URI")
@@ -200,10 +201,14 @@ def build_static_binary_worker_startup_script(
             raise NativeWorkerBinaryError(f"invalid runtime environment value for {k!r}")
         validated_env[k] = v
 
-    bin_path, staged = "/usr/local/bin/eyvan-native-worker", "/var/lib/eyvan/bootstrap/eyvan-native-worker"
-    shim_path, env_path = "/opt/eyvan-native/callable_shim.py", "/etc/eyvan-native/workload-runtime.json"
-    sys_env, sec_path = "/etc/eyvan-native/systemd-runtime.env", "/run/eyvan-native/worker-secret"
-    wuser, wdir = "eyvan-workload", "/var/lib/eyvan/workload"
+    bin_path = "/usr/local/bin/eyvan-native-worker"
+    staged = "/var/lib/eyvan/bootstrap/eyvan-native-worker"
+    shim_path = "/opt/eyvan-native/callable_shim.py"
+    env_path = "/etc/eyvan-native/workload-runtime.json"
+    sys_env = "/etc/eyvan-native/systemd-runtime.env"
+    sec_path = "/run/eyvan-native/worker-secret"
+    wuser = "eyvan-workload"
+    wdir = "/var/lib/eyvan/workload"
     shim_b64 = base64.b64encode(_callable_shim_bytes()).decode("ascii")
     env_lines: tuple[str, ...] = ()
     if validated_env:

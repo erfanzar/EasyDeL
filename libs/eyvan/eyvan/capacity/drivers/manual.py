@@ -111,8 +111,12 @@ class ManualCapacityDriver(FencedCapacityDriverBase):
         def mutate(record: FleetCellRecord) -> None:
             if not self._accept_mutation(record, context):
                 return
-            record.zone, record.accelerator_type, record.capacity_class = zone, accelerator_type, capacity_class
-            record.desired_state, record.state, record.execution_endpoint = "up", CapacityStatus.HEALTHY, hosts[0]
+            record.zone = zone
+            record.accelerator_type = accelerator_type
+            record.capacity_class = capacity_class
+            record.desired_state = "up"
+            record.state = CapacityStatus.HEALTHY
+            record.execution_endpoint = hosts[0]
             record.provider_generation = max(record.provider_generation, 1)
             record.metadata.update(
                 {
@@ -134,7 +138,8 @@ class ManualCapacityDriver(FencedCapacityDriverBase):
         def mutate(record: FleetCellRecord) -> None:
             if not self._accept_mutation(record, context):
                 return
-            record.desired_state, record.state = "up", CapacityStatus.HEALTHY
+            record.desired_state = "up"
+            record.state = CapacityStatus.HEALTHY
             self._stamp(record, context)
 
         record = self._fenced_mutate(cell_id, mutate, context)

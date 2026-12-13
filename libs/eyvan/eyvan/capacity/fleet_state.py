@@ -574,7 +574,8 @@ class FleetStateStore:
         )
         if for_gang and current.get("kind") == "gang":
             if isinstance(prior_m := current.get("members"), list):
-                p_rid, p_coord = current.get("remote_id"), current.get("coordinator_cell_id")
+                p_rid = current.get("remote_id")
+                p_coord = current.get("coordinator_cell_id")
                 if not isinstance(p_rid, str) or not isinstance(p_coord, str):
                     raise FleetStateSchemaError("gang workload predecessor identity is malformed")
                 preds.append(
@@ -586,7 +587,9 @@ class FleetStateStore:
                     }
                 )
         elif current.get("remote_id") and current.get("cell_id"):
-            p_tok, p_rid, p_cid = current.get("fencing_token"), current.get("remote_id"), current.get("cell_id")
+            p_tok = current.get("fencing_token")
+            p_rid = current.get("remote_id")
+            p_cid = current.get("cell_id")
             if not all(isinstance(i, str) for i in (p_tok, p_rid, p_cid)):
                 raise FleetStateSchemaError(
                     "single workload predecessor identity is malformed"
@@ -738,7 +741,8 @@ class FleetStateStore:
         self, workload_id: str, *, members: tp.Sequence[tp.Mapping[str, JsonValue]]
     ) -> None:
         norm = self._canonical_gang_members(members)
-        gen, serialized = norm[0].mutation.generation, [model_json(m) for m in norm]
+        gen = norm[0].mutation.generation
+        serialized = [model_json(m) for m in norm]
 
         def update(document: JsonObject) -> None:
             cur = _object_field(document, "workload_fences").get(workload_id)
@@ -754,7 +758,8 @@ class FleetStateStore:
         self.backend.update(update)
 
     def acquire_lease(self, *, ttl: float | None = None) -> bool:
-        owner, now = self._holder(), time.time()
+        owner = self._holder()
+        now = time.time()
 
         def update(document: JsonObject) -> bool:
             current = document.get("lease")

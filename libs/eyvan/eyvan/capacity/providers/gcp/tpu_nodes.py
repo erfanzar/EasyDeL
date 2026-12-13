@@ -45,7 +45,8 @@ _FLEET_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 class TpuApiError(RuntimeError):
     def __init__(self, message: str, *, retryable: bool, status: int | None = None) -> None:
         super().__init__(message)
-        self.retryable, self.status = retryable, status
+        self.retryable = retryable
+        self.status = status
 
 
 class TpuNodeParseError(ValueError):
@@ -135,7 +136,8 @@ def parse_tpu_node(document: object, *, project: str) -> TpuNode:
     parts = res.split("/")
     if len(parts) != 6 or parts[0] != "projects" or parts[2] != "locations" or parts[4] != "nodes":
         raise TpuNodeParseError(f"unexpected TPU node resource name {res!r}")
-    zone, name = parts[3], parts[5]
+    zone = parts[3]
+    name = parts[5]
     if not isinstance(nid := document.get("id"), str) or not nid.strip():
         raise TpuNodeParseError(f"TPU node {name!r} has no id")
     if not isinstance(accel := document.get("acceleratorType"), str) or not accel.strip():
@@ -157,7 +159,9 @@ def parse_tpu_node(document: object, *, project: str) -> TpuNode:
                 )
             )
     net_cfg = document.get("networkConfig") if is_json_object(document.get("networkConfig")) else {}
-    raw_tags, raw_labels, sa = document.get("tags"), document.get("labels"), document.get("serviceAccount")
+    raw_tags = document.get("tags")
+    raw_labels = document.get("labels")
+    sa = document.get("serviceAccount")
     return TpuNode(
         project=project,
         zone=zone,

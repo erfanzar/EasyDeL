@@ -162,7 +162,8 @@ def _quota_balance(
     if not finite:
         return _QuotaBalance(None, None, None)
     min_lim = min(lim.quota_tpus for lim in finite if lim.quota_tpus is not None)
-    avail, obs = [], []
+    avail = []
+    obs = []
     for lim in finite:
         if (usage := usage_map.get((lim.metric, lim.location))) is None:
             return _QuotaBalance(min_lim, None, None)

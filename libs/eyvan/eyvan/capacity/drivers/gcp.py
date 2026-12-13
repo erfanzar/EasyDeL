@@ -607,7 +607,9 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
             self._assert_same_owner(cur, context, f"cell {record.name!r} changed ownership before capacity recreation")
             cur.provider_generation += 1
             cur.qr_id = self._resource_id(cur.name, cur.provider_generation)
-            cur.state, cur.head_ip, cur.execution_endpoint = CapacityStatus.RECREATING, None, None
+            cur.state = CapacityStatus.RECREATING
+            cur.head_ip = None
+            cur.execution_endpoint = None
             cur.metadata.pop("native_worker_endpoints", None)
             cur.metadata.pop("observed_tpu_vms", None)
             cur.metadata["recreate_intent"] = {
@@ -667,11 +669,9 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
     ) -> CellObservation:
         normalized = self._normalize_desired(desired)
         doc = normalized.document
-        project, zone, accelerator_type = (
-            _req_str(doc, "project"),
-            _req_str(doc, "zone"),
-            _req_str(doc, "accelerator_type"),
-        )
+        project = _req_str(doc, "project")
+        zone = _req_str(doc, "zone")
+        accelerator_type = _req_str(doc, "accelerator_type")
         if not isinstance(raw_class := doc.get("capacity_class", "spot"), str):
             raise ValueError("capacity field 'capacity_class' must be a string")
         capacity_class = raw_class.replace("_", "-")
@@ -701,8 +701,10 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
                     raise ValueError(
                         f"cell {cell_id!r} is already managed by {kind!r} capacity; delete it before changing"
                     )
-                record.project, record.zone = project, zone
-                record.accelerator_type, record.capacity_class = accelerator_type, capacity_class
+                record.project = project
+                record.zone = zone
+                record.accelerator_type = accelerator_type
+                record.capacity_class = capacity_class
                 record.runtime_version = _opt_str(doc, "runtime_version")
                 record.execution_endpoint = _opt_str(doc, "execution_endpoint")
                 if (agent_ep := _opt_str(doc, "agent_endpoint")) is not None:
@@ -990,7 +992,8 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
                 self._check_provider_operation(record)
                 if not accepted:
                     return
-                record.desired_state, record.state = "down", CapacityStatus.DRAINING
+                record.desired_state = "down"
+                record.state = CapacityStatus.DRAINING
                 self._stamp(record, context)
 
             try:
@@ -1011,7 +1014,8 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
         return result
 
     def _release_claimed(self, cell_id: str, context: MutationContext) -> CellObservation:
-        released_project, released_uid = None, None
+        released_project = None
+        released_uid = None
         with self._provider_op_scope(cell_id) as claim_taken:
             record = self._claim_for_release(cell_id, context, claim_taken)
             if isinstance(record, CellObservation):
@@ -1020,7 +1024,8 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
                 self._delete_owned_capacity(record)
                 self._release_auxiliary_resources(record)
                 if isinstance(record.project, str) and (uid := _management_uid(record)):
-                    released_project, released_uid = record.project, uid
+                    released_project = record.project
+                    released_uid = uid
             result = self._tombstone_after_release(
                 cell_id,
                 context,
@@ -1048,7 +1053,8 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
                     and record.generation == context.generation
                     and record.fencing_token == context.fencing_token
                 ):
-                    record.desired_state, record.state = "down", CapacityStatus.DELETING
+                    record.desired_state = "down"
+                    record.state = CapacityStatus.DELETING
                     self._stamp(record, context)
                 owned["record"] = record
 
@@ -1123,7 +1129,8 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
             doc, _ = self.state.backend.read()
         except (CapacityProviderError, OSError, ValueError):
             return
-        tombstones, cells = doc.get("cell_tombstones"), doc.get("cells")
+        tombstones = doc.get("cell_tombstones")
+        cells = doc.get("cells")
         if not isinstance(tombstones, dict) or not isinstance(cells, dict):
             return
 
@@ -1206,7 +1213,8 @@ class GcpComputeCapacityDriver(GcpTpuCapacityDriver):
         return desired.compute_config
 
     def _normalize_desired(self, desired: tp.Mapping[str, JsonValue]) -> NormalizedCapacityRequest:
-        runtime, doc = _native_runtime(desired.get("runtime")), dict(desired)
+        runtime = _native_runtime(desired.get("runtime"))
+        doc = dict(desired)
         if runtime.vm_image is not None:
             nested = [n for n in ("provider_config", "provider_options") if doc.get(n) is not None]
             if len(nested) > 1:
@@ -1230,7 +1238,8 @@ class GcpComputeCapacityDriver(GcpTpuCapacityDriver):
         accel = config["gpu_type"] or desired.get("accelerator_type") or config["tpu_type"]
         if accel is not None and not isinstance(accel, str):
             raise ValueError("capacity field 'accelerator_type' must be a string when set")
-        doc["capacity_class"], doc["accelerator_type"] = capacity_class, accel or config["machine_type"]
+        doc["capacity_class"] = capacity_class
+        doc["accelerator_type"] = accel or config["machine_type"]
         self._validate_normalized_document(doc, runtime)
         return NormalizedCapacityRequest(document=doc, runtime=runtime, compute_config=config)
 
@@ -1317,7 +1326,8 @@ class GcpCapacityDriver:
             elif req_kind == "tpu":
                 selected = "tpu"
             else:
-                options, accel = nested_options(desired), (_opt_str(desired, "accelerator_type") or "").lower()
+                options = nested_options(desired)
+                accel = (_opt_str(desired, "accelerator_type") or "").lower()
                 selected = (
                     "compute"
                     if accel in {"cpu", "gpu"}

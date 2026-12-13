@@ -142,7 +142,8 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
         ):
             if self._required_string(desired, field) != expected:
                 raise ValueError(f"gcp-attach capacity requires {field} {expected!r}")
-        project, zone = self._required_string(desired, "project"), self._required_string(desired, "zone")
+        project = self._required_string(desired, "project")
+        zone = self._required_string(desired, "zone")
         for field, val in (("project", project), ("zone", zone)):
             if not all(c.isascii() and (c.isalnum() or c in "-:") for c in val):
                 raise ValueError(f"gcp-attach capacity field {field!r} is not a valid GCP identifier")
@@ -154,10 +155,8 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
             raise ValueError("gcp-attach capacity_class must be spot, on-demand, or reserved")
         options = self._nested_options(desired)
         name = validate_node_name(self._required_string(options, OPTION_NODE_NAME))
-        node_id, mode = (
-            self._required_string(options, OPTION_NODE_ID),
-            self._required_string(options, OPTION_ENDPOINT_MODE),
-        )
+        node_id = self._required_string(options, OPTION_NODE_ID)
+        mode = self._required_string(options, OPTION_ENDPOINT_MODE)
         if mode not in ENDPOINT_MODES:
             raise ValueError(f"gcp-attach endpoint_mode must be one of {', '.join(ENDPOINT_MODES)}")
         for field_name, val in (
@@ -273,22 +272,23 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
                     mismatch_msg="attached TPU accelerator type or capacity class no longer matches its claim",
                 )
             ) is not None:
-                state, (failure_code, detail) = CapacityStatus.NEEDS_RECREATE, mismatch
+                state = CapacityStatus.NEEDS_RECREATE
+                failure_code, detail = mismatch
             else:
                 assert node is not None
                 if node.state == "PREEMPTED" or (node.state == "DELETING" and node.spot):
-                    state, failure_code, detail = (
-                        CapacityStatus.NEEDS_RECREATE,
-                        CapacityProviderFailureCode.PREEMPTED,
-                        "attached TPU was reclaimed by the provider",
-                    )
+                    state = CapacityStatus.NEEDS_RECREATE
+                    failure_code = CapacityProviderFailureCode.PREEMPTED
+                    detail = "attached TPU was reclaimed by the provider"
                 elif node.state in _TERMINAL:
-                    state, detail = CapacityStatus.NEEDS_RECREATE, f"attached TPU is {node.state}"
+                    state = CapacityStatus.NEEDS_RECREATE
+                    detail = f"attached TPU is {node.state}"
                 elif node.state in _PROVISIONING:
                     state = CapacityStatus.PROVISIONING
                 elif node.state == "READY":
                     if node.health not in (None, "HEALTHY"):
-                        state, detail = CapacityStatus.UNAVAILABLE, "attached TPU is not healthy"
+                        state = CapacityStatus.UNAVAILABLE
+                        detail = "attached TPU is not healthy"
                     else:
                         addresses = node.endpoint_ips(str(record.metadata[OPTION_ENDPOINT_MODE]))
                         state = CapacityStatus.HEALTHY if addresses else CapacityStatus.PROVISIONING
@@ -297,7 +297,8 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
                             if problem is not None:
                                 state, failure_code, detail = problem
                 else:
-                    state, detail = CapacityStatus.UNAVAILABLE, "attached TPU state is unknown"
+                    state = CapacityStatus.UNAVAILABLE
+                    detail = "attached TPU state is unknown"
         metadata["native_worker_endpoints"] = list(endpoints)
         return CellObservation(
             cell_id=record.name,
@@ -318,7 +319,8 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
         if record.metadata.get(OPTION_ENDPOINT_MODE) != "tunnel":
             port = self._worker_port(record)
             return tuple(format_http_ip_endpoint(a, port) for a in addresses), None
-        ports, entry = record.metadata.get(OPTION_TUNNEL_PORTS), record.metadata.get(OPTION_SSH_ENTRY)
+        ports = record.metadata.get(OPTION_TUNNEL_PORTS)
+        entry = record.metadata.get(OPTION_SSH_ENTRY)
         if not isinstance(ports, list) or not isinstance(entry, str) or len(ports) != len(addresses):
             return (), (
                 CapacityStatus.UNAVAILABLE,
@@ -464,8 +466,12 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
                     raise ValueError("gcp-attach cannot retarget an existing cell; release its claim first")
                 if not self._accept_mutation(record, context):
                     return
-                record.project, record.zone, record.accelerator_type = project, zone, accelerator
-                record.capacity_class, record.provider_generation, record.desired_state = capacity_class, 1, "up"
+                record.project = project
+                record.zone = zone
+                record.accelerator_type = accelerator
+                record.capacity_class = capacity_class
+                record.provider_generation = 1
+                record.desired_state = "up"
                 record.metadata.update(
                     {
                         "provider": self.provider_name,

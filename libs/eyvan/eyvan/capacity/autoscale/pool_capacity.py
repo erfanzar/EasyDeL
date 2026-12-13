@@ -256,11 +256,13 @@ def _reserve_launches(
         flavors = sorted({e.flavor for e in entries})
         candidates = [flavor] if flavor and flavor in flavors else flavors
         group_queue = replace(queue, headroom=entries)
-        best, selected = -1, ""
+        best = -1
+        selected = ""
         for candidate in candidates:
             fit = capacity_fit(group_queue, wanted, flavor=candidate)
             if fit.admits is not None and fit.admits > best:
-                best, selected = fit.admits, candidate
+                best = fit.admits
+                selected = candidate
         for resource, amount in wanted.items():
             reserved[(selected, resource)] = reserved.get((selected, resource), 0.0) + amount * cells
 

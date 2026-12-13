@@ -73,7 +73,8 @@ def assert_owns_record(record: FleetCellRecord, cell_id: str, context: MutationC
 def stamp_mutation(record: FleetCellRecord, context: MutationContext) -> None:
     """Advance record fence metadata and keep a bounded idempotency window."""
 
-    record.generation, record.fencing_token = context.generation, context.fencing_token
+    record.generation = context.generation
+    record.fencing_token = context.fencing_token
     record.idempotency_keys = [*record.idempotency_keys, context.idempotency_key][-64:]
 
 
@@ -257,7 +258,8 @@ class FencedCapacityDriverBase:
                     return
                 if before_drain is not None:
                     before_drain(record)
-                record.desired_state, record.state = "down", CapacityStatus.DRAINING
+                record.desired_state = "down"
+                record.state = CapacityStatus.DRAINING
                 self._stamp(record, context)
 
             try:
@@ -471,7 +473,9 @@ class TaggedInstanceCapacityDriver(FencedCapacityDriverBase):
 
     def _observation(self, record: FleetCellRecord, instance: tp.Any) -> CellObservation:
         metadata = self._base_metadata(record, resource_prefix=self._resource_prefix)
-        state, endpoint, failure_code = record.state, None, None
+        state = record.state
+        endpoint = None
+        failure_code = None
         if record.desired_state == "up":
             endpoint = record.execution_endpoint
             if instance is not None:
@@ -480,7 +484,8 @@ class TaggedInstanceCapacityDriver(FencedCapacityDriverBase):
                 if new_state is not None:
                     state = new_state
             elif record.state is not CapacityStatus.ABSENT:
-                state, endpoint = CapacityStatus.WAITING, None
+                state = CapacityStatus.WAITING
+                endpoint = None
         return CellObservation(
             cell_id=record.name,
             state=state,
@@ -500,7 +505,8 @@ class TaggedInstanceCapacityDriver(FencedCapacityDriverBase):
         def claim(record: FleetCellRecord) -> None:
             if not self._accept_mutation(record, context):
                 return
-            record.desired_state, record.zone = "up", str(document.get("zone") or "") or None
+            record.desired_state = "up"
+            record.zone = str(document.get("zone") or "") or None
             record.accelerator_type = str(desired.get("accelerator_type") or "cpu")
             record.capacity_class = str(document["capacity_class"]).replace("_", "-")
             record.metadata["capacity_backend"] = self.provider_name
@@ -539,7 +545,8 @@ class TaggedInstanceCapacityDriver(FencedCapacityDriverBase):
             else:
                 cur.metadata[self._instance_meta_key] = self._instance_id(instance)
                 if new_state is CapacityStatus.HEALTHY:
-                    cur.state, cur.execution_endpoint = CapacityStatus.HEALTHY, endpoint
+                    cur.state = CapacityStatus.HEALTHY
+                    cur.execution_endpoint = endpoint
             self._stamp(cur, context)
 
         updated = self._fenced_mutate(cell_id, mutate, context)

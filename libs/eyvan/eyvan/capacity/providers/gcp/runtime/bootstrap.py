@@ -56,7 +56,8 @@ class GcpRuntimeBootstrapStep(StrEnum):
 
 class GcpRuntimeBootstrapError(RuntimeError):
     def __init__(self, step: GcpRuntimeBootstrapStep, detail: str):
-        self.step, self.detail = step, detail
+        self.step = step
+        self.detail = detail
         super().__init__(f"GCP native runtime {step.value.replace('_', ' ')} failed: {detail}")
 
 
@@ -125,9 +126,12 @@ class GcpRuntimeBootstrap:
         for name, val in (("max_wheel_bytes", max_wheel_bytes), ("max_binary_bytes", max_binary_bytes)):
             if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
                 raise ValueError(f"{name} must be a positive integer")
-        self._wheel_builder, self._binary_provider, self._runner = wheel_builder, binary_provider, runner
+        self._wheel_builder = wheel_builder
+        self._binary_provider = binary_provider
+        self._runner = runner
         self.command_timeout_s = float(command_timeout_s)
-        self.max_wheel_bytes, self.max_binary_bytes = max_wheel_bytes, max_binary_bytes
+        self.max_wheel_bytes = max_wheel_bytes
+        self.max_binary_bytes = max_binary_bytes
 
     def preflight(self, profile: GcpNativeRuntimeProfile) -> GcpRuntimePreflight:
         root_uri, bucket_uri = self._artifact_root(profile)
@@ -174,7 +178,9 @@ class GcpRuntimeBootstrap:
         self, profile: GcpNativeRuntimeProfile, *, location: str = DEFAULT_ARTIFACT_BUCKET_LOCATION
     ) -> str:
         _, bucket_uri = self._artifact_root(profile)
-        step, err_cls, project = GcpRuntimeBootstrapStep.STORAGE_ENSURE, GcpRuntimeBucketEnsureError, profile.project_id
+        step = GcpRuntimeBootstrapStep.STORAGE_ENSURE
+        err_cls = GcpRuntimeBucketEnsureError
+        project = profile.project_id
         desc = ("gcloud", "storage", "buckets", "describe", bucket_uri, f"--project={project}", "--format=value(name)")
         existing = self._invoke(step, desc, err_cls, f"could not inspect artifact bucket {bucket_uri}")
         if existing.returncode == 0:

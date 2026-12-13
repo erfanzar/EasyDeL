@@ -38,7 +38,12 @@ _CLEANUP_KEY = "onprem_ssh_cleanup"
 MAX_HOSTS = 512
 _MARKER_FIELDS = ("cell_id", "management_uid", "provider_generation", "fence")
 _SAFE_VALUE = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:@/+")
-_EXIT_OK, _EXIT_CLAIMED_ELSEWHERE, _EXIT_NO_MARKER, _EXIT_HOST_IO, _EXIT_BUSY, _EXIT_LIFECYCLE = 0, 3, 4, 5, 7, 8
+_EXIT_OK = 0
+_EXIT_CLAIMED_ELSEWHERE = 3
+_EXIT_NO_MARKER = 4
+_EXIT_HOST_IO = 5
+_EXIT_BUSY = 7
+_EXIT_LIFECYCLE = 8
 
 MARKER_SCRIPT = r"""
 set -u
@@ -463,7 +468,8 @@ class OnPremSshCapacityDriver(FencedCapacityDriverBase):
                 "cell has no durable on-premises claim to verify",
                 publish_endpoints=False,
             )
-        uid, fence = self._record_string(record, "management_uid", ""), marker_fingerprint(record.fencing_token)
+        uid = self._record_string(record, "management_uid", "")
+        fence = marker_fingerprint(record.fencing_token)
         claim = self._claim_args(record, fence=fence, default_uid="unknown")
         leaked: list[str] = []
         for host in hosts:
@@ -577,11 +583,10 @@ class OnPremSshCapacityDriver(FencedCapacityDriverBase):
                     return
                 self._retain_predecessor_claim(record)
                 record.zone = tp.cast(str | None, validated["zone"])
-                record.accelerator_type, record.capacity_class = (
-                    str(validated["accelerator_type"]),
-                    str(validated["capacity_class"]),
-                )
-                record.desired_state, record.state = "up", CapacityStatus.REQUESTING
+                record.accelerator_type = str(validated["accelerator_type"])
+                record.capacity_class = str(validated["capacity_class"])
+                record.desired_state = "up"
+                record.state = CapacityStatus.REQUESTING
                 record.provider_generation += 1
                 record.metadata.update(
                     {
@@ -679,12 +684,10 @@ class OnPremSshCapacityDriver(FencedCapacityDriverBase):
         if not isinstance(preds, list) or not all(is_json_object(i) for i in preds):
             raise self._configuration(f"cell {cell_id!r} has malformed predecessor release identities")
         for doc in (cleanup, *[tp.cast(JsonObject, p) for p in preds]):
-            state_dir, uid, fence, prov_gen = (
-                doc.get("state_dir"),
-                doc.get("management_uid"),
-                doc.get("fence"),
-                doc.get("provider_generation"),
-            )
+            state_dir = doc.get("state_dir")
+            uid = doc.get("management_uid")
+            fence = doc.get("fence")
+            prov_gen = doc.get("provider_generation")
             if (
                 not isinstance(state_dir, str)
                 or not isinstance(uid, str)

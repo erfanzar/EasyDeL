@@ -79,7 +79,9 @@ class LocalAgentConfigurationError(GcpRuntimeError): ...
 
 class LocalAgentStartupError(GcpRuntimeError):
     def __init__(self, endpoint: ControlPlaneEndpoint, log_path: Path, reason: str) -> None:
-        self.endpoint, self.log_path, self.reason = endpoint, log_path, reason
+        self.endpoint = endpoint
+        self.log_path = log_path
+        self.reason = reason
         super().__init__(f"Eyvan could not start its local GCP cell agent at {endpoint.url}: {reason}. See {log_path}.")
 
 
@@ -561,7 +563,8 @@ class GcpNativeRuntimeSupervisor:
                 f"{exc}. Restart the locally supervised Eyvan control plane, then retry the native GCP command"
             ) from exc
         try:
-            serving, caller = serving_source_digest(configured), build_identity().source_digest
+            serving = serving_source_digest(configured)
+            caller = build_identity().source_digest
             if serving is not None and caller is not None and serving != caller:
                 warnings.warn(
                     f"this Eyvan ({caller[:12]}) differs from the local runtime it is using ({serving[:12]}); "

@@ -220,14 +220,17 @@ def normalize_compute_config(desired: tp.Mapping[str, ProviderOptionValue]) -> C
         return validate_trimmed_str(opts.get(k), k, prefix="Compute", optional=True)
 
     machine_type = tp.cast(str, validate_trimmed_str(opts.get("machine_type"), "machine_type", prefix="Compute"))
-    gpu_type, tpu_type = opt_s("gpu_type"), opt_s("tpu_type")
+    gpu_type = opt_s("gpu_type")
+    tpu_type = opt_s("tpu_type")
     counts: dict[str, int] = {}
     for k in ("gpu_count", "tpu_count"):
         if isinstance(v := opts.get(k, 0), bool) or not isinstance(v, int) or v < 0:
             raise ValueError(f"Compute option {k!r} must be a non-negative integer")
         counts[k] = v
     _validate_accelerator_pair(gpu_type, counts["gpu_count"], tpu_type, counts["tpu_count"])
-    image, image_family, image_project = opt_s("image"), opt_s("image_family"), opt_s("image_project")
+    image = opt_s("image")
+    image_family = opt_s("image_family")
+    image_project = opt_s("image_project")
     if image and image_family:
         raise ValueError("Compute options image and image_family are mutually exclusive")
     if image and image_project:
@@ -238,7 +241,8 @@ def normalize_compute_config(desired: tp.Mapping[str, ProviderOptionValue]) -> C
         )
     elif image_family and image_project is None:
         raise ValueError("image_family requires image_project")
-    disk_gb, min_disk = opts.get("boot_disk_size_gb", 100), 40 if gpu_type or tpu_type else 10
+    disk_gb = opts.get("boot_disk_size_gb", 100)
+    min_disk = 40 if gpu_type or tpu_type else 10
     if isinstance(disk_gb, bool) or not isinstance(disk_gb, int) or disk_gb < min_disk:
         raise ValueError(f"Compute option 'boot_disk_size_gb' must be an integer of at least {min_disk}")
     if not isinstance(internal_ip_only := opts.get("internal_ip_only", False), bool):
@@ -629,7 +633,8 @@ class GcloudComputeProvider(_ComputeGcloudBase):
             status = GcpComputeInstanceStatus(st.upper())
         except ValueError as exc:
             raise GcloudError(f"Compute instance reported unsupported status {st!r}") from exc
-        mt, nm = raw.get("machineType"), raw.get("name")
+        mt = raw.get("machineType")
+        nm = raw.get("name")
         return ComputeInstance(
             name=(nm if isinstance(nm, str) and nm else "?").rsplit("/", 1)[-1],
             status=status,
@@ -815,7 +820,8 @@ class GcloudComputeProvider(_ComputeGcloudBase):
                 )
             return ProviderObservation(CapacityStatus.WAITING, f"Compute instance created ({self.create(spec).status})")
         self._validate_instance(instance, spec)
-        head_ip, st = self._head_ip(instance, endpoint_mode=endpoint_mode), instance.status
+        head_ip = self._head_ip(instance, endpoint_mode=endpoint_mode)
+        st = instance.status
         if st is GcpComputeInstanceStatus.RUNNING:
             if not head_ip:
                 return ProviderObservation(

@@ -62,7 +62,8 @@ class GcpNativeRuntimeProfileError(ValueError):
 def _normalize_profile_uris(
     project_id: str, artifact_root_uri: str, wheel_uri: str | None, binary_uri: str | None
 ) -> tuple[str, str, str | None, str | None]:
-    proj, root = _validate_project_id(project_id), _normalize_artifact_root_uri(artifact_root_uri)
+    proj = _validate_project_id(project_id)
+    root = _normalize_artifact_root_uri(artifact_root_uri)
     wheel = _normalize_native_worker_wheel_uri(wheel_uri, artifact_root_uri=root)
     try:
         binary = normalize_native_worker_binary_uri(binary_uri, artifact_root_uri=root)

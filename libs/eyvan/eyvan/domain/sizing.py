@@ -24,12 +24,20 @@ OPTIMIZER_STATE_FACTORS: Mapping[str, float] = MappingProxyType(
 TRAINERS = frozenset({"pretrain", "sft", "dpo", "orpo", "grpo", "inference"})
 REFERENCE_TRAINERS = frozenset({"dpo", "grpo"})
 PREFERENCE_TRAINERS = frozenset({"dpo", "orpo"})
-ACTIVATION_FACTOR, CHECKPOINTED_ACTIVATION_FACTOR, INFERENCE_ACTIVATION_FACTOR = 16, 2, 1
+ACTIVATION_FACTOR = 16
+CHECKPOINTED_ACTIVATION_FACTOR = 2
+INFERENCE_ACTIVATION_FACTOR = 1
 PREFERENCE_ACTIVATION_MULTIPLIER = 2
-LORA_ADAPTED_PROJECTIONS, LORA_MATRICES_PER_PROJECTION = 7, 2
-KV_CACHE_TENSORS, GATED_MLP_PROJECTIONS, LAYER_NORMS = 2, 3, 2
-DEFAULT_HIDDEN_SIZE, DEFAULT_NUM_LAYERS, DEFAULT_VOCAB_SIZE = 4096, 32, 32000
-DEFAULT_HEADROOM, MAX_REPORTED_FITS = 0.85, 5
+LORA_ADAPTED_PROJECTIONS = 7
+LORA_MATRICES_PER_PROJECTION = 2
+KV_CACHE_TENSORS = 2
+GATED_MLP_PROJECTIONS = 3
+LAYER_NORMS = 2
+DEFAULT_HIDDEN_SIZE = 4096
+DEFAULT_NUM_LAYERS = 32
+DEFAULT_VOCAB_SIZE = 32000
+DEFAULT_HEADROOM = 0.85
+MAX_REPORTED_FITS = 5
 
 TPU_HBM_GIB: Mapping[str, float] = MappingProxyType(
     {"v4": 32.0, "v5e": 16.0, "v5litepod": 16.0, "v5p": 95.0, "v6e": 32.0, "tpu7x": 192.0}
@@ -154,7 +162,8 @@ def model_shape_from_config(config: Mapping[str, Any]) -> ModelShape:
             "shared_expert_intermediate_size", config.get("shared_expert_intermediate_size", 0), minimum=0
         )
         shared = GATED_MLP_PROJECTIONS * hidden * shared_inter + (hidden if shared_inter else 0)
-        expert_mlp, router = GATED_MLP_PROJECTIONS * hidden * intermediate, hidden * experts
+        expert_mlp = GATED_MLP_PROJECTIONS * hidden * intermediate
+        router = hidden * experts
         parameters = common + dense_mlp + sparse_layers * (expert_mlp * experts + router + shared)
         active = common + dense_mlp + sparse_layers * (expert_mlp * active_experts + router + shared)
     return ModelShape(parameters, hidden, layers, vocab, kv_heads, head_dim, active)
@@ -221,7 +230,9 @@ class MemoryEstimate:
 
 def estimate_memory(request: SizingRequest) -> MemoryEstimate:
     """Estimate resident state, activations and KV cache using named constants."""
-    shape, dtype_bytes, training = request.shape, DTYPE_BYTES[request.dtype], request.trainer != "inference"
+    shape = request.shape
+    dtype_bytes = DTYPE_BYTES[request.dtype]
+    training = request.trainer != "inference"
     notes = [
         "Analytic estimate only: kernel workspaces, padding, communication and allocator peaks are excluded.",
         "Fully sharded model state and perfectly data-parallel activations/KV cache are assumed.",
@@ -244,7 +255,8 @@ def estimate_memory(request: SizingRequest) -> MemoryEstimate:
             "LoRA approximates Q/K/V/O plus gate/up/down as seven square-H projections per layer, capped at base count."
         )
     trainable = (adapter_params if request.lora_rank is not None else shape.parameters) if training else 0
-    parameters_bytes, gradients_bytes = (shape.parameters + adapter_params) * dtype_bytes, trainable * dtype_bytes
+    parameters_bytes = (shape.parameters + adapter_params) * dtype_bytes
+    gradients_bytes = trainable * dtype_bytes
     optimizer_bytes = 0
     if training and request.optimizer != "none":
         state_bytes = math.ceil(trainable * FP32_BYTES * OPTIMIZER_STATE_FACTORS[request.optimizer])
@@ -323,7 +335,8 @@ def fitting_slices(
         units = TPU_SUFFIX_UNITS_PER_CHIP[parsed.generation]
         if parsed.size % units:
             continue
-        chips, hbm = parsed.size // units, TPU_HBM_GIB[parsed.generation]
+        chips = parsed.size // units
+        hbm = TPU_HBM_GIB[parsed.generation]
         per_chip = estimate.total_bytes / chips
         util = per_chip / (hbm * GIB)
         results.append(SliceFit(accel, chips, hbm, per_chip, util <= headroom, util))

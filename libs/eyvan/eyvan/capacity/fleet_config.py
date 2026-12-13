@@ -107,7 +107,8 @@ def _normalize_resource_fields(value: JsonObject, *, pool_name: str) -> JsonObje
                     raise ValueError(
                         f"pool {pool_name!r} {fname} has conflicting resource keys {sources[key]!r} and {raw_key!r}"
                     )
-                out[key], sources[key] = amount, raw_key
+                out[key] = amount
+                sources[key] = raw_key
             normalized[fname] = out
     return normalized
 
@@ -438,7 +439,8 @@ class TpuNodeType(NodeTypeBase):
 
     @model_validator(mode="after")
     def validate_tpu_resources(self) -> TpuNodeType:
-        shape, alloc = shape_for(self.accelerator_type), self.allocatable or self.resources
+        shape = shape_for(self.accelerator_type)
+        alloc = self.allocatable or self.resources
         if shape is None and any(
             v <= 0 for v in (self.resources.cpu, self.resources.memory_gib, alloc.cpu, alloc.memory_gib)
         ):

@@ -73,7 +73,8 @@ class CapacityBelief:
 
     @property
     def uncertainty(self) -> float:
-        alpha, beta = self.success_evidence, self.failure_evidence
+        alpha = self.success_evidence
+        beta = self.failure_evidence
         total = alpha + beta
         return math.sqrt(alpha / total) * math.sqrt(beta / total) / math.sqrt(total + 1)
 

@@ -69,10 +69,13 @@ def parse_host_identity(text: str) -> HostTpuIdentity | None:
         elif ":" in line:
             k, v = line.split(":", 1)
             values[k.strip().upper()] = v.strip().strip("'\"")
-    name, zone, project = values.get("NODE_ID"), values.get("ZONE"), values.get("project")
+    name = values.get("NODE_ID")
+    zone = values.get("ZONE")
+    project = values.get("project")
     if not (name and zone and project):
         return None
-    worker, preempt = values.get("WORKER_ID", ""), values.get("preemptible", "").upper()
+    worker = values.get("WORKER_ID", "")
+    preempt = values.get("preemptible", "").upper()
     return HostTpuIdentity(
         project=project,
         zone=zone,

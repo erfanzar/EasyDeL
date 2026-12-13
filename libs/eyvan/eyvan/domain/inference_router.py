@@ -110,7 +110,9 @@ class PrefixLocalityIndex:
         return len(self._nodes)
 
     def _evict_if_needed(self) -> None:
-        nodes, replica_keys, max_entries = self._nodes, self._replica_keys, self.max_entries
+        nodes = self._nodes
+        replica_keys = self._replica_keys
+        max_entries = self.max_entries
         while len(nodes) > max_entries:
             oldest_key, oldest_replicas = nodes.popitem(last=False)
             for rid in oldest_replicas:
@@ -124,7 +126,8 @@ class PrefixLocalityIndex:
         if not chunk_hashes or not replica_id:
             return
         nodes = self._nodes
-        nodes_get, move_to_end = nodes.get, nodes.move_to_end
+        nodes_get = nodes.get
+        move_to_end = nodes.move_to_end
         rep_add = self._replica_keys.setdefault(replica_id, set()).add
         for key in chunk_hashes:
             if (replicas := nodes_get(key)) is None:
@@ -155,7 +158,9 @@ class PrefixLocalityIndex:
             return {rid: 0.0 for rid in eligible_replicas}
 
         cutoff = now - self.ttl_s
-        nodes_get, move_to_end, replica_keys = nodes.get, nodes.move_to_end, self._replica_keys
+        nodes_get = nodes.get
+        move_to_end = nodes.move_to_end
+        replica_keys = self._replica_keys
         matched: dict[str, int] = {}
         for idx, key in enumerate(chunk_hashes):
             replicas = first_replicas if idx == 0 else nodes_get(key)
@@ -194,7 +199,8 @@ class PrefixLocalityIndex:
         """Remove every prefix entry held by ``replica_id`` (called on drain/restart)."""
         if not (keys := self._replica_keys.pop(replica_id, None)):
             return 0
-        nodes, removed = self._nodes, 0
+        nodes = self._nodes
+        removed = 0
         for key in keys:
             replicas = nodes.get(key)
             if replicas is not None and replicas.pop(replica_id, None) is not None:
@@ -274,8 +280,14 @@ def rank_replicas(
     else:
         ttft_ref = 100.0
 
-    w_hit, w_load, w_kv, w_ttft = w.weight_prefix_hit, w.weight_load, w.weight_kv_pressure, w.weight_ttft
-    kv_soft, warn_pen, idle_bonus, isfinite = w.kv_soft_limit, w.preemption_warn_penalty, w.idle_bonus, _ISFINITE
+    w_hit = w.weight_prefix_hit
+    w_load = w.weight_load
+    w_kv = w.weight_kv_pressure
+    w_ttft = w.weight_ttft
+    kv_soft = w.kv_soft_limit
+    warn_pen = w.preemption_warn_penalty
+    idle_bonus = w.idle_bonus
+    isfinite = _ISFINITE
     scored: list[tuple[float, RankedReplica]] = []
     seen_scores: set[float] = set()
     has_ties = False
@@ -319,7 +331,9 @@ def rank_replicas(
         scored.sort(key=lambda item: -item[0])
         return [item[1] for item in scored]
 
-    blake2b, from_bytes, seed_prefix = _BLAKE2B, _FROM_BYTES, f"{tie_break_seed}:"
+    blake2b = _BLAKE2B
+    from_bytes = _FROM_BYTES
+    seed_prefix = f"{tie_break_seed}:"
     counts: dict[float, int] = {}
     for r_score, _ in scored:
         counts[r_score] = counts.get(r_score, 0) + 1
