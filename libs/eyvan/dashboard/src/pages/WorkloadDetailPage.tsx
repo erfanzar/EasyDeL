@@ -18,7 +18,7 @@ import {
 import { formatAcceleratorRequest, formatDateTime, formatMoney, formatSpend, percent } from "../lib/format";
 import { errorMessageOf, usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 
 type DetailTab = "overview" | "timeline" | "logs";
 type ActionKind = "cancel" | "checkpoint" | "retry" | "kick";

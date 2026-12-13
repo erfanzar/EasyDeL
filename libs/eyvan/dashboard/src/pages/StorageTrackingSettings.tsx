@@ -12,7 +12,7 @@ import { ErrorCard } from "../components/ErrorCard";
 import { formatDateTime } from "../lib/format";
 import { errorMessageOf, useAsyncAction, usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 
 export interface StorageSettingsClient {
   getStorageStatus?: (signal?: AbortSignal) => Promise<T.StorageStatus | null>;
@@ -109,7 +109,7 @@ export function StorageTrackingSettings({
 }) {
   const [revision, setRevision] = useState(0);
   const [copiedId, copy] = S.useCopied(onNotify, 1800);
-  const [check, patchCheckState] = S.usePatch({ uri: "", region: "", strict: false });
+  const [check, patchCheckState] = S.useForm({ uri: "", region: "", strict: false });
   const [checkResult, setCheckResult] = useState<T.StorageRegionCheckResult | null>(null);
   const checkAction = useAsyncAction();
   const [artifactsOpen, setArtifactsOpen] = useState(false);

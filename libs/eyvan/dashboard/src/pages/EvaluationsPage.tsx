@@ -12,7 +12,7 @@ import { LoadingState } from "../components/PageState";
 import { formatDateTime, formatDurationSeconds, formatSpend } from "../lib/format";
 import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 import { extractServeSummary, loadServeBundle, ServeSpecPills } from "./InferencePage";
 
 export interface EvaluationsPageProps {
@@ -246,7 +246,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     canSubmit = false,
     refreshRevision = 0,
   } = p;
-  const [src, patchSrc, setSrc] = S.usePatch({
+  const [src, patchSrc, setSrc] = S.useForm({
     mode: (initUrl ? "endpoint" : "workflow") as "workflow" | "endpoint",
     wfId: initWfId ?? "",
     openai: initUrl ?? "",
@@ -255,8 +255,8 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     secret: "",
   });
   const [selected, setSelected] = useState(["aime25", "lcb_v6", "gpqa_diamond"]);
-  const [ui, , setU] = S.usePatch({ cat: "all", search: "", custom: "" });
-  const [cfg, patchCfg, setC] = S.usePatch({
+  const [ui, , setU] = S.useForm({ cat: "all", search: "", custom: "" });
+  const [cfg, patchCfg, setC] = S.useForm({
     maxTokens: 262_144 as number | null,
     effort: "",
     k: "",
@@ -267,8 +267,8 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     agent: "claude-code",
     claudeMax: "",
   });
-  const [hw, patchHw, setH] = S.usePatch({ offer: "", pods: 1, zone: "" });
-  const [meta, , setM] = S.usePatch({
+  const [hw, patchHw, setH] = S.useForm({ offer: "", pods: 1, zone: "" });
+  const [meta, , setM] = S.useForm({
     name: "",
     experimentId: "",
     group: "",
@@ -704,7 +704,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                   badge: <span className="eval-cat-count">{catCounts[id] ?? 0}</span>,
                 })),
               )}
-              {S.searchBox(ui.search, setU("search"), "Filter benchmarks…", "Search benchmarks")}
+              {S.searchBox(ui.search, setU("search"), "Search benchmarks", "Filter benchmarks…")}
             </div>
             <div className="eval-bench-grid" aria-label="Selectable benchmark catalog">
               {filtered.map((b) => {
@@ -790,7 +790,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                     <span className="wf-pill wf-pill-flow">Auto-enabled for Docker benchmarks</span>
                   </div>
                   <div className="form-grid form-grid-two">
-                    {S.sel("Harbor agent", cfg.agent, setC("agent"), HARBOR_AGENTS, { aria: "Harbor agent" })}
+                    {S.fieldSel("Harbor agent", cfg.agent, setC("agent"), HARBOR_AGENTS, { aria: "Harbor agent" })}
                     {S.inp("claude_max_output_tokens", cfg.claudeMax, setC("claudeMax"), {
                       type: "number",
                       aria: "Claude max output tokens",
@@ -811,7 +811,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
           "Hardware defaults inherit from your Inference workflow; every eval streams live to eyvan-tracker.",
           <>
             <div className="form-grid form-grid-two">
-              {S.sel(
+              {S.fieldSel(
                 "Fleet / Hardware shape *",
                 hw.offer,
                 (offer) => patchHw({ offer, zone: "" }),
@@ -831,7 +831,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                   min: 1,
                   max: 256,
                 })}
-                {S.sel("Zone", hw.zone, setH("zone"), availableZones, {
+                {S.fieldSel("Zone", hw.zone, setH("zone"), availableZones, {
                   aria: "Evaluation zone",
                   empty: "Any available zone",
                 })}
@@ -840,7 +840,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                 aria: "Evaluation run name",
                 ph: "Auto-generated from model & benchmarks",
               })}
-              {S.sel(
+              {S.fieldSel(
                 "Link Experiment (optional)",
                 meta.experimentId,
                 setM("experimentId"),

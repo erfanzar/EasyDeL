@@ -15,7 +15,7 @@ import { diagnoseError } from "../lib/errorDiagnostics";
 import { formatDateTime, formatMoney, formatRelativeTime, percent, summarizeShapes } from "../lib/format";
 import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 
 const ACTIVE_LEASE_STATES = new Set(["active", "activating", "revoking"]);
 const STATUS_OPTIONS = "all:All states|healthy:Healthy|starting:Starting|degraded:Degraded|maintenance:Maintenance"
@@ -85,15 +85,15 @@ const poolDefPanel = (
 
 export function FleetPage(p: FleetPageProps) {
   const { cells, leases, refreshRevision = 0, attachmentClient, initScriptClient } = p;
-  const [ui, patchUi, setU] = S.usePatch({
+  const [ui, patchUi, setU] = S.useForm({
     attach: false as T.AttachmentInput | null | false,
     initScriptFleet: null as string | null,
     tab: "cells" as "cells" | "leases",
     stopping: null as string | null,
     confirm: null as null | { kind: "stop"; fleet: string } | { kind: "drain" | "delete"; cell: T.Cell },
   });
-  const [filters, , setF] = S.usePatch({ region: "all", q: "", status: "all", lq: "", active: false });
-  const [notices, patchNotice] = S.usePatch<{ refreshed?: boolean; drained?: string; deleted?: string }>({});
+  const [filters, , setF] = S.useForm({ region: "all", q: "", status: "all", lq: "", active: false });
+  const [notices, patchNotice] = S.useForm<{ refreshed?: boolean; drained?: string; deleted?: string }>({});
   const refreshRevRef = useRef(refreshRevision);
   refreshRevRef.current = refreshRevision;
   const [refreshAct, dialogAct, stopAct] = [useAsyncAction(), useAsyncAction(), useAsyncAction()];
@@ -748,7 +748,7 @@ export function FleetPage(p: FleetPageProps) {
               <p>Backend inventory, topology, and committed resources</p>
             </div>
             <div className="filter-group">
-              {cells.length > 2 && S.searchBox(filters.q, setF("q"), "Filter cell, zone, or project…", "Filter cells")}
+              {cells.length > 2 && S.searchBox(filters.q, setF("q"), "Filter cells", "Filter cell, zone, or project…")}
               {S.srSel("Filter by status", filters.status, setF("status"), STATUS_OPTIONS, {
                 aria: "Filter by status",
               })}
@@ -791,7 +791,7 @@ export function FleetPage(p: FleetPageProps) {
           {effectiveLeases.length > 0 && (
             <FilterBar>
               <div className="filter-group">
-                {S.searchBox(filters.lq, setF("lq"), "Filter lease, workload, project, or cell…", "Filter leases")}
+                {S.searchBox(filters.lq, setF("lq"), "Filter leases", "Filter lease, workload, project, or cell…")}
                 {S.check(`Active only (${activeLeases.length})`, filters.active, setF("active"), {
                   cls: "replayed-toggle",
                 })}

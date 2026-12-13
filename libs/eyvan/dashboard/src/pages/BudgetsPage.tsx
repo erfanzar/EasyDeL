@@ -11,7 +11,7 @@ import { crossRegionPolicyLabel, normalizeCrossRegionTransferPolicy } from "../l
 import { formatDateTime, formatMoney, percent } from "../lib/format";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 
 interface BudgetsPageProps {
   budgets: T.Budget[];
@@ -226,7 +226,7 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
     kind === "check" ? (
       <span key={k}>{S.check(label, Boolean(f[k]), (v) => set(k, v), { disabled: busy })}</span>
     ) : kind === "select" ? (
-      <span key={k}>{S.sel(label, String(f[k]), (v) => set(k, v), extra as OptList, { disabled: busy })}</span>
+      <span key={k}>{S.fieldSel(label, String(f[k]), (v) => set(k, v), extra as OptList, { disabled: busy })}</span>
     ) : (
       S.inp(label, String(f[k]), (v) => set(k, v), {
         type: kind,

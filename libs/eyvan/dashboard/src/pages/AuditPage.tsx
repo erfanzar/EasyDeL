@@ -10,7 +10,7 @@ import { FilterBar, Panel } from "../components/ui";
 import { formatDateTime, titleCase } from "../lib/format";
 import type { Section } from "../routing";
 import type { AuditEvent } from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 
 const PAGE_SIZE = 100;
 const TIME_FMT = new Intl.DateTimeFormat("en-US", {
@@ -58,7 +58,7 @@ export function AuditPage({
   onOpenWorkload?: (id: string) => void;
   onNavigate?: (s: Section) => void;
 }) {
-  const [f, patch] = S.usePatch({ search: "", category: "all", severity: "all", limit: PAGE_SIZE });
+  const [f, patch] = S.useForm({ search: "", category: "all", severity: "all", limit: PAGE_SIZE });
   const [expanded, setExpanded] = useState<string | null>(events[0]?.id ?? null);
   const [copiedKey, copy] = S.useCopied(onAction, 1600);
 
@@ -151,8 +151,8 @@ export function AuditPage({
             {S.searchBox(
               f.search,
               (search) => patch({ search, limit: PAGE_SIZE }),
-              "Search action, actor, target, detail, or request ID",
               "Search audit events",
+              "Search action, actor, target, detail, or request ID",
             )}
             {S.srSel(
               "Filter audit category",

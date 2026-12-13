@@ -9,7 +9,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { ErrorCard } from "../components/ErrorCard";
 import { AssistantProvidersSettings, type AssistantSettingsClient } from "./AssistantProvidersSettings";
 import { GovernanceSettingsCard, type GovernanceSettingsClient } from "./GovernanceSettingsCard";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 import { StorageTrackingSettings, type StorageSettingsClient } from "./StorageTrackingSettings";
 import { UsersPage, type TeamClient } from "./UsersPage";
 

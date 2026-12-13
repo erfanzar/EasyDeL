@@ -18,7 +18,7 @@ import { WorkflowRerunDrawer } from "../components/WorkflowRerunDrawer";
 import { formatDateTime } from "../lib/format";
 import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 import { WorkflowVisibilityPill } from "./WorkflowsPage";
 
 export interface AttachEvalsTarget {
@@ -176,7 +176,7 @@ export function ServeSpecPills({
 
 export function InferencePage(p: InferencePageProps) {
   const { canSubmit = false, refreshRevision = 0 } = p;
-  const [st, patchSt, setStKey] = S.usePatch({
+  const [st, patchSt, setStKey] = S.useForm({
     search: "",
     busyId: null as string | null,
     drawer: null as { prefill: InferenceDeploymentDraftPrefill | null } | null,
@@ -306,7 +306,7 @@ export function InferencePage(p: InferencePageProps) {
       ["Throughput", `${m.tok.toFixed(1)} tok/s`, "live aggregate across ready replicas", "accent"],
       [
         "Prefix Cache Hit",
-        S.fmtPct(hit),
+        S.pct(hit),
         "prefix-aware router + engine cache",
         hit != null && hit >= 0.5 ? "positive" : "neutral",
         ttft != null ? `TTFT ${Math.round(ttft)} ms` : undefined,
@@ -350,7 +350,7 @@ export function InferencePage(p: InferencePageProps) {
         `${sum.total_tokens_per_second.toFixed(1)} tok/s`,
         `TTFT ${sum.mean_ttft_ms != null ? `${Math.round(sum.mean_ttft_ms)} ms` : "—"}`,
       ],
-      ["Cache", S.fmtPct(sum.mean_prefix_hit_rate, "% hit"), `KV ${S.fmtPct(sum.mean_kv_utilization)}`],
+      ["Cache", S.pct(sum.mean_prefix_hit_rate, "% hit"), `KV ${S.pct(sum.mean_kv_utilization)}`],
       ["In-Flight", `${sum.total_running_requests} / ${sum.total_waiting_requests}`, "running / queued"],
       ["Endpoint", item.deployment_endpoint_path, `rev ${dep.revision}`, "inf-fleet-metric-route"],
     ];
@@ -586,7 +586,7 @@ export function InferencePage(p: InferencePageProps) {
         subtitle="Reusable eLarge serving templates with sharding, context length, and parsers"
         actions={
           workflows.length > 0 &&
-          S.searchBox(st.search, setStKey("search"), "Search model, name, parser…", "Search inference workflows")
+          S.searchBox(st.search, setStKey("search"), "Search inference workflows", "Search model, name, parser…")
         }
       >
         {serveRes.loading && workflows.length === 0 ? (

@@ -9,7 +9,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 import type { AuthScope } from "../auth/oidc";
 import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 
 export interface GovernanceSettingsClient {
   listWebhooks?: (scope?: AuthScope, signal?: AbortSignal) => Promise<T.WebhookSubscription[]>;
@@ -85,9 +85,9 @@ export function GovernanceSettingsCard({
   onNotify?: (message: string) => void;
 }) {
   const [revision, setRevision] = useState(0);
-  const [hookForm, patchHook] = S.usePatch({ url: "", secret: "", entities: "", actions: "" });
-  const [projForm, patchProj] = S.usePatch({ id: "", display: "", owner: "" });
-  const [grantForm, patchGrant] = S.usePatch({
+  const [hookForm, patchHook] = S.useForm({ url: "", secret: "", entities: "", actions: "" });
+  const [projForm, patchProj] = S.useForm({ id: "", display: "", owner: "" });
+  const [grantForm, patchGrant] = S.useForm({
     subject: "",
     role: "project_operator",
     project: defaultProject,
@@ -369,7 +369,7 @@ export function GovernanceSettingsCard({
                     patchGrant,
                     grantAction.busy,
                   )}
-                  {S.sel("Role", grantForm.role, (role) => patchGrant({ role }), ROLE_CHOICES, {
+                  {S.fieldSel("Role", grantForm.role, (role) => patchGrant({ role }), ROLE_CHOICES, {
                     aria: "Grant role",
                     disabled: grantAction.busy,
                   })}

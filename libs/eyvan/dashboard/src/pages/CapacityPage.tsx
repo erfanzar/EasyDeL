@@ -13,7 +13,7 @@ import { groupQuotaFailures } from "../lib/errorDiagnostics";
 import { formatAgeSeconds, formatDateTime } from "../lib/format";
 import { usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 
 export interface QuotaLoadOptions {
   refresh?: boolean;
@@ -186,8 +186,8 @@ function useScopedResource<L, R>(
 
 export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNotify }: CapacityPageProps) {
   const [qs, setQs] = useState<QState>(() => initQ(loadQuota));
-  const [ui, patchUi, setUi] = S.usePatch({ customOpen: false, customInput: "", showAllHistory: false });
-  const [f, patchF, setFK, setF] = S.usePatch(INIT_F);
+  const [ui, patchUi, setUi] = S.useForm({ customOpen: false, customInput: "", showAllHistory: false });
+  const [f, patchF, setFK, setF] = S.useForm(INIT_F);
 
   const scoped = qs.loader === loadQuota ? qs : initQ(loadQuota);
   const busy = scoped.pending !== null;
@@ -487,7 +487,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
           <S.RegionPanel ariaLabel="Free capacity by zone">
             <FilterBar className="table-toolbar quota-toolbar">
               <div className="filter-group">
-                {S.searchBox(f.q, setFK("q"), "Zone or region", "Filter by zone or region")}
+                {S.searchBox(f.q, setFK("q"), "Filter by zone or region", "Zone or region")}
                 {S.srSel("Filter by purchase class", f.cls, setFK("cls"), CLASS_OPTS)}
                 {S.srSel("Filter by generation", effGen, (gen) => patchF({ gen, fit: "any" }), [
                   ["all", "All generations"],

@@ -18,7 +18,7 @@ import {
   titleCase,
 } from "../lib/format";
 import type { WorkloadStatus, WorkloadSummary } from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 
 const PRIORITY_RANK: Record<string, number> = { production: 0, interactive: 1, batch: 2 };
 const STATUS_ORDER: WorkloadStatus[] = [
@@ -108,7 +108,7 @@ export function WorkloadsPage({
   onSubmit: () => void;
   canSubmit: boolean;
 }) {
-  const [f, patch] = S.usePatch({ search: "", status: "all", priority: "all" });
+  const [f, patch] = S.useForm({ search: "", status: "all", priority: "all" });
   const sort = useTableSort<string>("submitted", "desc");
 
   const { counts, hasAnyBudget, chips } = useMemo(() => {
@@ -245,8 +245,8 @@ export function WorkloadsPage({
             {S.searchBox(
               f.search,
               (search) => patch({ search }),
-              "Search name, ID, cell, accelerator, user, or reason",
               "Search workloads",
+              "Search name, ID, cell, accelerator, user, or reason",
             )}
             {S.srSel("Filter by priority", f.priority, (priority) => patch({ priority }), PRIORITY_OPTS)}
             {(f.search || f.status !== "all" || f.priority !== "all") &&

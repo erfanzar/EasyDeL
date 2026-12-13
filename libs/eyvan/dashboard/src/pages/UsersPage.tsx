@@ -12,7 +12,7 @@ import type { DataColumn } from "../components/ui";
 import { percent } from "../lib/format";
 import { errorMessageOf, useAsyncAction, usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 import { ConnectAgentPanel } from "./ConnectAgentPanel";
 
 type BorrowSetting = "" | "allow" | "deny";
@@ -242,7 +242,7 @@ function RulesEditor(p: {
         style: { alignSelf: "end", paddingBottom: "8px" },
       })}
       {RULE_NUM_FIELDS.slice(0, 2).map(numField)}
-      {S.sel(
+      {S.fieldSel(
         "Can borrow idle capacity",
         form.canBorrow,
         (v) => patch("canBorrow", v as BorrowSetting),
@@ -277,8 +277,8 @@ export function UsersPage({
   defaultProject: string;
   onNotify?: (message: string) => void;
 }) {
-  const [inv, patchInv, setInv] = S.usePatch({ email: "", subject: "", tier: "user" as T.TeamTier, role: "" });
-  const [ui, patchUi, setUi] = S.usePatch({
+  const [inv, patchInv, setInv] = S.useForm({ email: "", subject: "", tier: "user" as T.TeamTier, role: "" });
+  const [ui, patchUi, setUi] = S.useForm({
     createdInvite: null as { url: string; token: string; subject: string } | null,
     editingRules: null as string | null,
     confirmAdmin: null as string | null,
@@ -588,14 +588,14 @@ export function UsersPage({
           <form className="form-grid form-grid-two panel-form" onSubmit={(e) => void submitInvite(e)}>
             {S.inp("Email", inv.email, setInv("email"), { type: "email", required: true })}
             {S.inp("User name (optional)", inv.subject, setInv("subject"), { ph: "From the email when empty" })}
-            {S.sel("Tier", inv.tier, (v) => setInv("tier")(v as T.TeamTier), TIERS, {
+            {S.fieldSel("Tier", inv.tier, (v) => setInv("tier")(v as T.TeamTier), TIERS, {
               aria: "Tier",
               disabled: Boolean(inv.role),
               hint: "Admin manages the plane; Trusted runs jobs freely and can borrow idle TPUs; User stays within own quota and runs @eyvan.execute once an admin sets a TPU max.",
             })}
             <details className="field">
               <summary>Advanced: custom role</summary>
-              {S.sel("Role", inv.role, setInv("role"), ROLES, { aria: "Role", empty: "Use the tier" })}
+              {S.fieldSel("Role", inv.role, setInv("role"), ROLES, { aria: "Role", empty: "Use the tier" })}
             </details>
             <div className="field">
               <span>&nbsp;</span>

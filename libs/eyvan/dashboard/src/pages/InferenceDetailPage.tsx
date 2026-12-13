@@ -17,7 +17,7 @@ import { ModalShell, Panel } from "../components/ui";
 import { formatDateTime } from "../lib/format";
 import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "./ConnectAgentPanel";
+import * as S from "../components/ui";
 import { DEPLOY_TONE, fmtCtx, unwrapElarge } from "./InferencePage";
 
 export interface InferenceDetailPageProps {
@@ -195,7 +195,7 @@ function TelemetrySparkCard({ spec, points }: { spec: SparkSpec; points: T.Infer
 }
 
 export function InferenceDetailPage(p: InferenceDetailPageProps) {
-  const [st, patchSt, setSt] = S.usePatch({
+  const [st, patchSt, setSt] = S.useForm({
     tab: "replicas" as "replicas" | "decisions" | "config",
     showTerminated: false,
     busyKey: null as string | null,
@@ -312,7 +312,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
     ],
     [
       "Prefix Cache Hit",
-      S.fmtPct(sm.mean_prefix_hit_rate),
+      S.pct(sm.mean_prefix_hit_rate),
       "prefix-aware router + engine hit",
       sm.mean_prefix_hit_rate != null && sm.mean_prefix_hit_rate >= 0.5 ? "positive" : "neutral",
       sm.mean_ttft_ms != null ? `TTFT ${Math.round(sm.mean_ttft_ms)} ms` : undefined,
@@ -320,8 +320,8 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
     ],
     [
       "Mean KV Cache",
-      S.fmtPct(sm.mean_kv_utilization),
-      `soft knee ${S.fmtPct(rp.kv_soft_limit)}`,
+      S.pct(sm.mean_kv_utilization),
+      `soft knee ${S.pct(rp.kv_soft_limit)}`,
       sm.mean_kv_utilization != null && sm.mean_kv_utilization >= rp.kv_soft_limit ? "warning" : "neutral",
     ],
   ]);
@@ -352,7 +352,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
     [
       "Context & Concurrency",
       `${fmtCtx(ep.max_model_len)} ctx · ${ep.max_num_seqs ?? "auto"} seqs`,
-      `batch ${ep.max_num_batched_tokens ?? "auto"} tok · HBM ${S.fmtPct(ep.hbm_utilization)} · prefix ${ep.enable_prefix_caching ? "on" : "off"}`,
+      `batch ${ep.max_num_batched_tokens ?? "auto"} tok · HBM ${S.pct(ep.hbm_utilization)} · prefix ${ep.enable_prefix_caching ? "on" : "off"}`,
     ],
     [
       "Sharding & Kernels",
@@ -402,8 +402,8 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
           {tm.running_requests} / {tm.waiting_requests}
         </td>
         <td className="monospace tabular">
-          <div>{S.fmtPct(tm.engine_cache_hit_rate)} hit</div>
-          <small className="muted">KV {S.fmtPct(tm.kv_cache_utilization)}</small>
+          <div>{S.pct(tm.engine_cache_hit_rate)} hit</div>
+          <small className="muted">KV {S.pct(tm.kv_cache_utilization)}</small>
         </td>
         <td className="monospace tabular">{tm.tokens_per_second != null ? tm.tokens_per_second.toFixed(1) : "—"}</td>
         <td>
