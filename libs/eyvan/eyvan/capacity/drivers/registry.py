@@ -134,6 +134,10 @@ def _builtin_factory(name: str, *, state: FleetStateStore, settings: EyvanSettin
         from eyvan.capacity.drivers.local import LocalCapacityDriver
 
         return LocalCapacityDriver(state)
+    if name == "colab":
+        from eyvan.capacity.drivers.colab import ColabCapacityDriver
+
+        return ColabCapacityDriver(state)
     if name == "manual":
         from eyvan.capacity.drivers.manual import ManualCapacityDriver
 
@@ -404,6 +408,7 @@ class CapacityBackendRegistry:
 DEFAULT_CAPACITY_BACKENDS = CapacityBackendRegistry()
 for _name in (
     "local",
+    "colab",
     "manual",
     "gcp",
     "gcp-tpu",

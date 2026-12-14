@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from eyvan._internal.json_types import JsonObject, JsonValue, is_json_object, model_json
 from eyvan.capacity.drivers.base import canonical_execution_backend, capacity_backend_agent_family
 from eyvan.capacity.hardware_catalog import shape_for, validate_accelerator_write_boundary
+from eyvan.capacity.providers.colab.types import normalize_colab_accelerator
 from eyvan.capacity.providers.gcp.queued_resources import bootstrap_egress_choices
 from eyvan.records import (
     AvailabilityPolicy,
@@ -205,6 +206,14 @@ def _normalize_pool_entry(name: str, value: JsonValue, *, legacy: bool) -> JsonV
         pool["kind"] = kind
     if kind in {"gpu", "tpu"}:
         pool["accelerator_type"] = accelerator_type
+    raw_backend = pool.get("capacity_backend")
+    if (
+        isinstance(raw_backend, str)
+        and raw_backend.strip().lower().replace("_", "-") == "colab"
+        and kind in {"cpu", "gpu"}
+        and "machine_type" not in pool
+    ):
+        pool["machine_type"] = "colab"
     return pool
 
 
@@ -537,6 +546,16 @@ class EyvanFleetConfig(FleetConfigModel):
                 allocatable=nt.allocatable or nt.resources,
                 boundary=f"fleet node type {name!r}",
             )
+            if backend == "colab":
+                if executor != "colab-cli":
+                    raise ValueError(
+                        f"node type {name!r} capacity_backend 'colab' requires executor 'colab-cli', got {executor!r}"
+                    )
+                normalize_colab_accelerator(nt.cell_accelerator_type)
+            elif executor == "colab-cli":
+                raise ValueError(
+                    f"node type {name!r} executor 'colab-cli' requires capacity_backend 'colab', got {backend!r}"
+                )
             native_tpu = backend in {"gcp-tpu", "tpu"} or (backend == "gcp" and nt.default_capacity_backend == "gcp-tpu")
             compute_cap = backend in {"gcp-compute", "compute"} or (
                 backend == "gcp" and nt.default_capacity_backend == "gcp-compute"
@@ -638,7 +657,9 @@ class EyvanFleetConfig(FleetConfigModel):
             cap_class = CapacityClass.SPOT
         executor = canonical_execution_backend(nt.executor or self.executor)
         max_gang = (
-            1 if executor in {"native-local", "eyvan-native"} and nt.max_gang_replicas is None else nt.max_gang_replicas
+            1
+            if executor in {"native-local", "eyvan-native", "colab-cli"} and nt.max_gang_replicas is None
+            else nt.max_gang_replicas
         )
         options = nt.compiled_provider_options
         if runtime.vm_image is not None:
