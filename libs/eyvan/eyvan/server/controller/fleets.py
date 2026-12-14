@@ -8,114 +8,67 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import typing as tp
-import uuid
+from dataclasses import dataclass
 from datetime import datetime
 
-from eyvan._internal.build_identity import build_identity
+from eyvan import records as rec
+from eyvan._internal import build_identity as _build_identity_mod
 from eyvan._internal.json_types import JsonObject
-from eyvan.capacity import (
-    CapacityStatus,
-)
-from eyvan.capacity.acquisition_backoff import (
-    PoolAcquisitionBackoff,
-    acquisition_backoff_reason,
-    is_acquisition_backoff_reason,
-    workload_acquisition_backoff,
-)
+from eyvan.capacity import CapacityStatus
+from eyvan.capacity import acquisition_backoff as _ab
+from eyvan.capacity import planning as _cp
 from eyvan.capacity.audit import CapacityLifecycleEvent, CapacityReplacementReason
 from eyvan.capacity.autoscale.pool_capacity import ClusterCapacityPass
-from eyvan.capacity.planning import (
-    CapacityPlanner,
-    CapacitySimulation,
-    PoolScalePlan,
-    cell_matches_pool,
-    cell_provides_pool_supply,
-    cell_requires_replacement,
-    next_pool_cell_index,
-    pool_cell_id,
-)
-from eyvan.domain import (
-    InfeasibilityCode,
-    PlacementMode,
-    SchedulingResult,
-)
-from eyvan.records import (
-    AuditEvent,
-    CapacityPoolRecord,
-    CellRecord,
-    CellState,
-    Principal,
-    WorkloadDefinition,
-    WorkloadRecord,
-    WorkloadState,
-    utcnow,
-)
-from eyvan.server.controller._support import (
-    CapacityApplySuperseded,
-    _replacement_reason,
-    logger,
-)
+from eyvan.domain import InfeasibilityCode, PlacementMode, SchedulingResult
+from eyvan.records import CellState, WorkloadState, utcnow
+from eyvan.server.controller import _support as _sup
+from eyvan.server.controller.workload_commands import _call_if_attr, _format_build_skew
 from eyvan.server.persistence.base import RepositorySession
-from eyvan.server.service.errors import ConflictError, NotFoundError
-from eyvan.server.service.state import ACTIVE_LEASE_STATES, TERMINAL_WORKLOAD_STATES
+from eyvan.server.service.errors import ConflictError
+from eyvan.server.service.state import ACTIVE_LEASE_STATES
 
-_NON_DELETED_CELL_STATES: tp.Final[frozenset[CellState]] = frozenset(
-    state for state in CellState if state is not CellState.DELETED
-)
-_NON_TERMINAL_WORKLOAD_STATES: tp.Final[frozenset[WorkloadState]] = frozenset(
-    state for state in WorkloadState if state not in TERMINAL_WORKLOAD_STATES
-)
+logger = _sup.logger
 
-#: States in which a workload has capacity requested for it and no lease yet.
-#: The same pair ``server/invariants.py`` means by "not yet running", and the
-#: window in which a reservation on a freshly requested cell is the only thing
-#: stopping another workload from taking it.
-_WAITING_FOR_CAPACITY = frozenset({WorkloadState.PENDING, WorkloadState.ADMITTED})
-
-#: Audit actions for a capacity pool whose acquisitions keep failing.
+_CS = CellState
+_WS = WorkloadState
+_Pool: tp.TypeAlias = rec.CapacityPoolRecord
+_Cell: tp.TypeAlias = rec.CellRecord
+_WL: tp.TypeAlias = rec.WorkloadRecord
+_Principal: tp.TypeAlias = rec.Principal
+_Tx: tp.TypeAlias = RepositorySession
+_WAITING_FOR_CAPACITY = frozenset({_WS.PENDING, _WS.ADMITTED})
 ACQUISITION_BACKOFF_ACTION = "capacity_pool.acquisition_backoff"
 ACQUISITION_BACKOFF_CLEARED_ACTION = "capacity_pool.acquisition_backoff_cleared"
-#: How far back a newly elected leader looks for the last announcement.
 _BACKOFF_EVENT_SCAN_LIMIT = 50
 
 
-def _still_demanded(cell: CellRecord, pending_specs: tp.Sequence[WorkloadDefinition]) -> bool:
-    """Return whether any pending workload could still lease this cell.
+@dataclass(frozen=True, slots=True)
+class _PoolSyncCtx:
+    cells: list[_Cell]
+    cell_ids: set[str]
+    leased: set[str]
+    wl_by_id: dict[str, _WL]
+    elastic_max: int
+    atomic_sizes: set[int]
+    now: datetime
 
-    Conservative on purpose -- draining less is always safe. An atomic
-    workload demands its exact worker count; an elastic one can pack any
-    cell up to its request. Pool pinning is ignored here so a cell another
-    fleet's workload might want is left alone.
-    """
 
-    for spec in pending_specs:
-        if spec.placement is PlacementMode.ELASTIC:
-            if spec.worker_count >= cell.worker_count:
-                return True
-        elif spec.worker_count == cell.worker_count:
-            return True
-    return False
+def _live_cells_by_endpoint(cells: tp.Sequence[_Cell]) -> dict[str, list[_Cell]]:
+    endpoints: dict[str, list[_Cell]] = {}
+    for cell in cells:
+        if cell.endpoint and cell.state is not _CS.DELETED:
+            endpoints.setdefault(cell.endpoint, []).append(cell)
+    return endpoints
 
 
 class _ControllerFleets:
-    """Operator-driven fleet, pool, and cell administration.
-
-    A concern of :class:`~eyvan.server.controller.EyvanController`; not
-    instantiated on its own.
-    """
+    """Operator-driven fleet, pool, and cell administration."""
 
     async def reconcile_if_leader(self) -> SchedulingResult | None:
-        """Run a manual reconciliation only on the elected scheduler replica.
-
-        Leadership is re-checked *before every phase*, not once at the top. A
-        full cycle spans many provider round trips, so a replica can lose the
-        advisory lock partway through; continuing would let two leaders mint
-        autoscaler cell ids from the same ``len(managed) + 1`` sequence and
-        collide. Losing leadership mid-cycle is a normal outcome, so it returns
-        ``None`` rather than raising.
-        """
+        """Run a manual reconciliation only while holding scheduler leadership."""
 
         if not await self.leader.acquire():
             return None
@@ -130,73 +83,39 @@ class _ControllerFleets:
                 if not await self.leader.acquire():
                     return None
                 await phase()
-            if not await self.leader.acquire():
-                return None
-            return await self.reconcile_once()
+            return await self.reconcile_once() if await self.leader.acquire() else None
 
     async def disable_fleet(
-        self,
-        principal: Principal,
-        fleet_name: str,
-        *,
-        idempotency_key: str,
-    ) -> tuple[list[CapacityPoolRecord], bool]:
-        """Persist fleet shutdown before any newly admitted capacity operation can start."""
-
+        self, principal: _Principal, fleet_name: str, *, idempotency_key: str
+    ) -> tuple[list[_Pool], bool]:
         async with self._fleet_capacity_gate(fleet_name).closing():
             return await self.service.disable_fleet(principal, fleet_name, idempotency_key=idempotency_key)
 
     async def apply_fleet(
-        self,
-        principal: Principal,
-        fleet_name: str,
-        pools: tp.Sequence[CapacityPoolRecord],
-        *,
-        idempotency_key: str,
-    ) -> tuple[list[CapacityPoolRecord], bool]:
-        """Apply one fleet after closing its capacity-operation admission gate."""
-
+        self, principal: _Principal, fleet_name: str, pools: tp.Sequence[_Pool], *, idempotency_key: str
+    ) -> tuple[list[_Pool], bool]:
         async with self._fleet_capacity_gate(fleet_name).closing():
             return await self.service.apply_fleet(principal, fleet_name, pools, idempotency_key=idempotency_key)
 
     async def set_fleet_init_script(
-        self,
-        principal: Principal,
-        fleet_name: str,
-        script: str,
-        *,
-        idempotency_key: str,
+        self, principal: _Principal, fleet_name: str, script: str, *, idempotency_key: str
     ) -> tuple[JsonObject, bool]:
-        """Change a fleet's init script after closing its capacity-operation admission gate."""
-
         async with self._fleet_capacity_gate(fleet_name).closing():
             return await self.service.set_fleet_init_script(
                 principal, fleet_name, script, idempotency_key=idempotency_key
             )
 
     async def upsert_capacity_pool(
-        self,
-        principal: Principal,
-        pool: CapacityPoolRecord,
-        *,
-        idempotency_key: str,
-    ) -> tuple[CapacityPoolRecord, bool]:
-        """Update one pool after closing its fleet's capacity-operation admission gate."""
-
+        self, principal: _Principal, pool: _Pool, *, idempotency_key: str
+    ) -> tuple[_Pool, bool]:
         async with self._fleet_capacity_gate(pool.fleet_name).closing():
             return await self.service.upsert_capacity_pool(principal, pool, idempotency_key=idempotency_key)
 
     async def disable_capacity_pool(
-        self,
-        principal: Principal,
-        pool_id: str,
-        *,
-        idempotency_key: str,
-    ) -> tuple[CapacityPoolRecord, bool]:
-        """Disable one pool after closing its fleet's capacity-operation admission gate."""
-
-        async with self.repository.transaction() as transaction:
-            pool = await transaction.get_capacity_pool(pool_id)
+        self, principal: _Principal, pool_id: str, *, idempotency_key: str
+    ) -> tuple[_Pool, bool]:
+        async with self._read_session() as tx:
+            pool = await tx.get_capacity_pool(pool_id)
         if pool is None:
             return await self.service.disable_capacity_pool(principal, pool_id, idempotency_key=idempotency_key)
         async with self._fleet_capacity_gate(pool.fleet_name).closing():
@@ -204,19 +123,16 @@ class _ControllerFleets:
 
     async def drain_cell(
         self,
-        principal: Principal,
+        principal: _Principal,
         cell_id: str,
         *,
         idempotency_key: str,
-        expected_workload: WorkloadRecord | None = None,
+        expected_workload: _WL | None = None,
         expected_cell_generation: int | None = None,
         expected_pool_generation: int | None = None,
         require_empty: bool = False,
-    ) -> tuple[CellRecord, bool]:
-        """Persist a cell drain while serializing that cell's future capacity work."""
-
-        cell = await self.service.get_cell(principal, cell_id)
-        async with self._capacity_operation(cell):
+    ) -> tuple[_Cell, bool]:
+        async with self._capacity_operation(await self.service.get_cell(principal, cell_id)):
             return await self.service.drain_cell(
                 principal,
                 cell_id,
@@ -229,1102 +145,740 @@ class _ControllerFleets:
 
     async def delete_cell(
         self,
-        principal: Principal,
+        principal: _Principal,
         cell_id: str,
         *,
         idempotency_key: str,
         force: bool = False,
         expected_cell_generation: int | None = None,
         expected_pool_generation: int | None = None,
-    ) -> tuple[CellRecord, bool]:
-        """Persist a cell release while serializing that cell's future capacity work."""
+    ) -> tuple[_Cell, bool]:
+        # Force-delete fences in-flight RPCs without stalling on the per-cell lock.
+        gate = (
+            contextlib.nullcontext()
+            if force
+            else self._capacity_operation(await self.service.get_cell(principal, cell_id))
+        )
+        async with gate:
+            result = await self.service.delete_cell(
+                principal,
+                cell_id,
+                idempotency_key=idempotency_key,
+                force=force,
+                expected_cell_generation=expected_cell_generation,
+                expected_pool_generation=expected_pool_generation,
+            )
+        self._forget_cell_ephemeral_hints(cell_id)
+        return result
 
-        if force:
-            # Force-delete fences any in-flight capacity release/apply by
-            # bumping cell.generation, marking state=DELETED, and discarding
-            # pending/processing outbox commands. Bypassing _capacity_operation
-            # avoids stalling on the per-cell lock held by a wedged agent call.
-            return await self.service.delete_cell(
-                principal,
-                cell_id,
-                idempotency_key=idempotency_key,
-                force=True,
-                expected_cell_generation=expected_cell_generation,
-                expected_pool_generation=expected_pool_generation,
-            )
-        cell = await self.service.get_cell(principal, cell_id)
-        async with self._capacity_operation(cell):
-            return await self.service.delete_cell(
-                principal,
-                cell_id,
-                idempotency_key=idempotency_key,
-                force=False,
-                expected_cell_generation=expected_cell_generation,
-                expected_pool_generation=expected_pool_generation,
-            )
+    async def _try_drain_cell(self, cell_id: str, *, idempotency_key: str, **kw: tp.Any) -> tuple[_Cell, bool] | None:
+        try:
+            return await self.drain_cell(self._principal, cell_id, idempotency_key=idempotency_key, **kw)
+        except ConflictError:
+            return None
 
     async def recycle_stale_build_cells_once(self) -> int:
-        """Drain every schedulable cell whose agent runs a different build.
+        """Drain idle READY cells whose agent or workers run a different build digest."""
 
-        The dispatch guard catches these one submission at a time, which left
-        the recycling to whoever submitted next -- and an idle stale cell
-        billed until someone did, because a cell the current build cannot use
-        is still a cell the pool counts and pays for. This sweep is the same
-        check without the submission: each stale cell is drained, the
-        autoscaler deletes it once its leases are gone, and the replacement is
-        provisioned from the wheel the plane stages now.
+        if not (head := _build_identity_mod.build_identity().source_digest):
+            return 0
+        leased_ids = {lease.cell_id for lease in await self._cached_active_leases()}
+        all_cells = await self._cached_non_deleted_cells()
+        breaker = self._stale_build_breaker
+        breaker.retain_scopes({breaker.scope_for(c) for c in all_cells if c.state is not _CS.DELETED})
+        cells = [
+            c
+            for c in all_cells
+            if c.state is _CS.READY and c.id not in leased_ids and not self._agent_backoff.backing_off(c)
+        ]
+        if not cells:
+            return 0
 
-        Returns the number of cells drained, so the phase's effect is visible
-        without reading the audit trail -- and so a fleet that recycles on
-        every pass is noticeable as a number, not as churn.
-        """
+        build_cache: dict[int, asyncio.Future[tuple[bool, str | None]]] = {}
+        loop = asyncio.get_running_loop()
+        gate = asyncio.Semaphore(
+            max(32, self.settings.cell_reconcile_concurrency * 4, self.settings.outbox_dispatch_concurrency)
+        )
 
-        from eyvan._internal.build_identity import build_identity
-
-        head_digest = build_identity().source_digest
-        if not head_digest:
-            return 0  # a source tree with no identity cannot judge anyone
-        async with self._read_session() as transaction:
-            # A cell hosting an active lease is mid-flight, not stale inventory:
-            # draining it strands the workload between a dead agent and a lease
-            # nothing will requeue, because the dispatch guard only judges
-            # builds at dispatch time. The sweep catches the cell on a later
-            # pass, once the lease releases.
-            leased_ids = {lease.cell_id for lease in await transaction.list_leases(states=ACTIVE_LEASE_STATES)}
-            all_cells = await transaction.list_cells(states=_NON_DELETED_CELL_STATES)
-            cells = [cell for cell in all_cells if cell.state is CellState.READY and cell.id not in leased_ids]
-        active_scopes = {
-            self._stale_build_breaker.scope_for(cell) for cell in all_cells if cell.state is not CellState.DELETED
-        }
-        self._stale_build_breaker.retain_scopes(active_scopes)
-        # Observation found a backing-off agent unreachable and will say when it
-        # answers again; asking it here too only repeats the refusal and the log
-        # line, every interval.
-        cells = [cell for cell in cells if not self._agent_backoff.backing_off(cell)]
-        gate = asyncio.Semaphore(max(1, self.settings.cell_reconcile_concurrency))
-
-        async def read(cell: CellRecord) -> list[tuple[CellRecord, str]] | None:
-            # Each cell on its own, with an unreadable agent skipped rather than
-            # raised: the dispatch guard must refuse what it cannot prove, but a
-            # sweep that aborted on one unreachable endpoint would hold the
-            # *other* stale cells billing for a full interval. Unreadable is a
-            # third state, not a mismatch, and the next pass asks again.
-            #
-            # Concurrently, bounded like observation: asked one at a time, this
-            # phase cost the sum of every agent and worker round trip (8.5 s live)
-            # and every phase after it -- scheduling and observation included --
-            # waited.
-            async with gate:
+        async def _agent_build(agent: tp.Any) -> tuple[bool, str | None]:
+            if (fut := build_cache.get(id(agent))) is None:
+                fut = build_cache[id(agent)] = loop.create_future()
                 try:
-                    return await self._stale_build_report((cell,), head_digest)
+                    async with gate:
+                        ok, build = await self._run_blocking(_call_if_attr, agent, "build")
+                    fut.set_result((ok, build.source_digest if ok and build is not None else None))
                 except Exception as exc:
-                    logger.info("cell %s build could not be read; left for the next pass: %s", cell.id, exc)
-                    return None
+                    fut.set_exception(exc)
+            return await fut
 
-        reports = await asyncio.gather(*(read(cell) for cell in cells))
+        async def _read(cell: _Cell) -> str | None:
+            try:
+                agent = self._agent_factory(cell)
+                has_build, reported = await _agent_build(agent)
+                if not has_build:
+                    return ""
+                async with gate:
+                    _, workers = await self._run_blocking(_call_if_attr, agent, "worker_builds", cell.id)
+                return _format_build_skew(reported, workers, head)
+            except Exception as exc:
+                logger.info("cell %s build could not be read; left for the next pass: %s", cell.id, exc)
+                return None
+
+        reports = await asyncio.gather(*(_read(c) for c in cells))
         now = utcnow()
         healthy_scopes: set[str] = set()
         stale_scopes: set[str] = set()
-        for cell, stale in zip(cells, reports, strict=True):
-            scope = self._stale_build_breaker.scope_for(cell)
-            if stale is None:
-                stale_scopes.add(scope)  # unreadable: do not clear suppression
-            elif stale:
-                stale_scopes.add(scope)
-            else:
-                healthy_scopes.add(scope)
-        self._stale_build_breaker.record_healthy_scopes(healthy_scopes - stale_scopes)
+        for c, skew in zip(cells, reports, strict=True):
+            (healthy_scopes if skew == "" else stale_scopes).add(breaker.scope_for(c))
+        breaker.record_healthy_scopes(healthy_scopes - stale_scopes)
 
         drained = 0
-        for cell, stale in zip(cells, reports, strict=True):
-            if not stale:
+        for c, skew in zip(cells, reports, strict=True):
+            if not skew:
                 continue
-            _cell, description = stale[0]
-            signature = (head_digest, description)
-            allowed, retry_after_s, should_warn = self._stale_build_breaker.should_drain(
-                cell,
-                signature=signature,
-                now=now,
-            )
+            sig = (head, skew)
+            allowed, retry_s, warn = breaker.should_drain(c, signature=sig, now=now)
             if not allowed:
-                if should_warn:
-                    logger.warning(
+                if warn:
+                    msg = (
                         "pausing automatic stale-build recycling for %s: replacement cell %s still runs %s "
                         "while this plane stages %s; restart the cell agent or run 'eyvan runtime deploy --yes' "
-                        "to align builds (next check in %.0fs)",
-                        self._stale_build_breaker.scope_for(cell),
-                        cell.id,
-                        description,
-                        head_digest[:12],
-                        retry_after_s,
+                        "to align builds (next check in %.0fs)"
                     )
+                    logger.warning(msg, breaker.scope_for(c), c.id, skew, head[:12], retry_s)
                 continue
-            try:
-                await self.drain_cell(
-                    self._principal,
-                    cell.id,
-                    idempotency_key=f"stale-build:{cell.id}:g{cell.generation}",
-                )
-            except ConflictError:
-                continue  # already draining or deleting; the cause is leaving either way
-            self._stale_build_breaker.record_drained(cell, signature=signature, now=now)
+            if await self._try_drain_cell(c.id, idempotency_key=f"stale-build:{c.id}:g{c.generation}") is None:
+                continue
+            breaker.record_drained(c, signature=sig, now=now)
             drained += 1
-            logger.info(
-                "cell %s runs %s but this plane stages %s; drained for replacement",
-                cell.id,
-                description,
-                head_digest[:12],
-            )
+            logger.info("cell %s runs %s but this plane stages %s; drained for replacement", c.id, skew, head[:12])
         return drained
 
     async def _autoscale_upsert_cell(
         self,
-        pool: CapacityPoolRecord,
+        pool: _Pool,
         cell_id: str,
         worker_count: int,
         *,
         autoscale_request_workload_id: str | None = None,
         idempotency_key: str,
-    ) -> tuple[CellRecord | None, bool]:
-        """Upsert one planned cell only while its pool template remains current."""
-
+    ) -> tuple[_Cell | None, bool]:
         async with self._fleet_capacity_gate(pool.fleet_name).mutation():
-            async with self.repository.transaction() as transaction:
-                current_pool = await transaction.get_capacity_pool(pool.id)
-            if current_pool is None or not current_pool.enabled or current_pool.generation != pool.generation:
+            async with self.repository.transaction() as tx:
+                cur_pool = await tx.get_capacity_pool(pool.id)
+            if cur_pool is None or not cur_pool.enabled or cur_pool.generation != pool.generation:
                 return None, False
-            return await self.service.upsert_cell(
-                self._principal,
-                current_pool.make_cell(
-                    cell_id,
-                    worker_count=worker_count,
-                    autoscale_request_workload_id=autoscale_request_workload_id,
-                ),
-                idempotency_key=idempotency_key,
+            cell = cur_pool.make_cell(
+                cell_id, worker_count=worker_count, autoscale_request_workload_id=autoscale_request_workload_id
             )
+            return await self.service.upsert_cell(self._principal, cell, idempotency_key=idempotency_key)
 
-    async def _autoscale_requeue_unprovisioned_cell(
-        self,
-        pool: CapacityPoolRecord,
-        cell: CellRecord,
-    ) -> tuple[CellRecord | None, bool]:
-        """Restore a current-template registering cell whose apply command was superseded."""
-
+    async def _autoscale_requeue_unprovisioned_cell(self, pool: _Pool, cell: _Cell) -> tuple[_Cell | None, bool]:
         async with self._fleet_capacity_gate(pool.fleet_name).mutation():
-            async with self.repository.transaction() as transaction:
-                current_pool = await transaction.get_capacity_pool(pool.id)
-                current_cell = await transaction.get_cell(cell.id)
+            async with self.repository.transaction() as tx:
+                cur_pool = await tx.get_capacity_pool(pool.id)
+                cur_cell = await tx.get_cell(cell.id)
             if (
-                current_pool is None
-                or not current_pool.enabled
-                or current_pool.generation != pool.generation
-                or current_cell is None
-                or current_cell.generation != cell.generation
-                or not cell_matches_pool(current_cell, current_pool)
-                or current_cell.state is not CellState.REGISTERING
-                or current_cell.provider_phase is not None
+                cur_pool is None
+                or not cur_pool.enabled
+                or cur_pool.generation != pool.generation
+                or cur_cell is None
+                or cur_cell.generation != cell.generation
+                or not _cp.cell_matches_pool(cur_cell, cur_pool)
+                or cur_cell.state is not _CS.REGISTERING
+                or cur_cell.provider_phase is not None
             ):
                 return None, False
             return await self.service.requeue_unprovisioned_cell(
-                self._principal,
-                current_cell.id,
-                expected_generation=current_cell.generation,
+                self._principal, cur_cell.id, expected_generation=cur_cell.generation
             )
 
     async def reconcile_once(self) -> SchedulingResult:
         """Schedule one durable snapshot and commit its plans."""
 
+        preloaded = None
+        if self._cycle_cache is not None and (rev := self._repo_revision()) is not None:
+            wls = await self._cached_non_terminal_workloads()
+            cells = await self._cached_non_deleted_cells()
+            leases = await self._cached_active_leases()
+            if self._repo_revision() == rev:
+                preloaded = (wls, cells, leases)
         started = time.perf_counter()
-        result = await self.service.schedule_once(self._principal)
+        result = await (
+            self.service.schedule_once(self._principal, preloaded=preloaded)
+            if preloaded is not None
+            else self.service.schedule_once(self._principal)
+        )
         if self.metrics is not None:
             self.metrics.scheduler_duration.observe(time.perf_counter() - started)
+            dec = self.metrics.scheduler_decisions
             for _ in result.placements:
-                self.metrics.scheduler_decisions.labels(outcome="placed", reason="ready_capacity").inc()
+                dec.labels(outcome="placed", reason="ready_capacity").inc()
             for _ in result.preemptions:
-                self.metrics.scheduler_decisions.labels(outcome="preempt", reason="priority").inc()
+                dec.labels(outcome="preempt", reason="priority").inc()
             for failure in result.infeasibilities:
-                self.metrics.scheduler_decisions.labels(outcome="pending", reason=failure.code.value).inc()
-        for decision in result.placements:
-            if not await self.leader.acquire():
-                return result
-            await self._commit_placement(decision)
-        for plan in result.preemptions:
-            if not await self.leader.acquire():
-                return result
-            await self._commit_preemption(plan)
-        if result.infeasibilities:
-            if not await self.leader.acquire():
-                return result
+                dec.labels(outcome="pending", reason=failure.code.value).inc()
+        for items, commit in (
+            (result.placements, self._commit_placement),
+            (result.preemptions, self._commit_preemption),
+        ):
+            for item in items:
+                if not await self.leader.acquire():
+                    return result
+                await commit(item)
+        if result.infeasibilities and await self.leader.acquire():
             await self._record_infeasibilities(result)
         return result
 
-    async def _release_inactive_autoscale_request_ownership(
-        self,
-        cells: list[CellRecord],
-    ) -> list[CellRecord]:
-        """Return source-attributed capacity to shared supply after its owner stops waiting.
+    async def _load_scheduling_snapshot(self, tx: _Tx) -> dict[str, tp.Any]:
+        leases = await tx.list_leases(states=ACTIVE_LEASE_STATES)
+        by_id = {w.id: w for w in await tx.list_workloads(states=_sup._NON_TERMINAL_WORKLOAD_STATES)}
+        await _sup.load_missing_records(by_id, (lease.workload_id for lease in leases), tx.get_workload)
+        has_plane = bool(self.service.plane_id)
+        return {
+            "pools": await tx.list_capacity_pools(),
+            "leases": leases,
+            "workloads": list(by_id.values()),
+            "cells": await tx.list_cells(),
+            "budgets": await tx.list_budgets(),
+            "quotas": await tx.list_quotas(),
+            "policies": await tx.list_policies(),
+            "grants": await tx.list_budget_grants() if has_plane else [],
+            "quota_grants": await tx.list_quota_grants() if has_plane else [],
+        }
 
-        A fresh autoscaled cell is reserved only while the workload that caused
-        it to be requested is still waiting for capacity. Lease creation clears
-        the reservation atomically. This recovery path handles cancellation,
-        terminal failure, and deleted legacy workloads before a lease exists.
-        On federated planes it also releases waiting owners that the current
-        budget or quota bounds demonstrably refuse; unknown capacity does not
-        justify releasing a reservation.
+    def _simulate_schedule(
+        self, snap: dict[str, tp.Any], cells: tp.Sequence[_Cell], now: datetime
+    ) -> tuple[_cp.CapacitySimulation, SchedulingResult]:
+        sim = _cp.CapacitySimulation.build(
+            tuple(snap["pools"]),
+            tuple(cells),
+            tuple(snap["workloads"]),
+            tuple(snap["leases"]),
+            now,
+            policies=tuple(snap["policies"]),
+        )
+        assert self.service.scheduler is not None
+        res = self.service.scheduler.schedule(
+            snap["workloads"],
+            sim.cells,
+            leases=snap["leases"],
+            budgets=snap["budgets"],
+            quotas=snap["quotas"],
+            policies=snap["policies"],
+            grants=snap["grants"],
+            quota_grants=snap["quota_grants"],
+            plane_id=self.service.plane_id,
+        )
+        return sim, res
 
-        Waiting is ``PENDING`` *or* ``ADMITTED``, matching what
-        ``server/invariants.py`` already means by "not yet running". Both are
-        states in which a workload has capacity requested for it and no lease,
-        so releasing an admitted one would hand its slice to somebody else while
-        it is still queued for it. Every path today admits and leases in one
-        transaction, so this changes nothing that currently happens -- it is the
-        precondition for requesting several zones at once, where waiting with
-        capacity already granted is the normal case rather than a race window.
-        """
+    async def _release_inactive_autoscale_request_ownership(self, cells: list[_Cell]) -> list[_Cell]:
+        """Clear autoscale cell reservations whose owning workload is no longer waiting or admissible."""
 
-        candidates = tuple(cell for cell in cells if cell.autoscale_request_workload_id is not None)
-        if not candidates:
+        if not (candidates := tuple(c for c in cells if c.autoscale_request_workload_id is not None)):
             return cells
-
-        released_by_id: dict[str, CellRecord] = {}
-        async with self.repository.transaction() as transaction:
-            refused_owners: set[str] = set()
-            leased_ids: set[str] = set()
+        released_by_id: dict[str, _Cell] = {}
+        async with self.repository.transaction() as tx:
+            refused_owners = set()
+            leased_ids = set()
             if self.service.plane_id and self.service.scheduler is not None:
-                grants = await transaction.list_budget_grants()
-                quota_grants = await transaction.list_quota_grants()
+                grants = await tx.list_budget_grants()
+                quota_grants = await tx.list_quota_grants()
                 if grants or quota_grants:
-                    # Waiting does not license capacity that current federation
-                    # bounds refuse. Rejudge against current records in this
-                    # transaction before returning its reservation to shared supply.
-                    current_leases = await transaction.list_leases(states=ACTIVE_LEASE_STATES)
-                    current_workloads = await transaction.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
-                    loaded_workload_ids = {workload.id for workload in current_workloads}
-                    for missing_workload_id in sorted(
-                        {lease.workload_id for lease in current_leases} - loaded_workload_ids
-                    ):
-                        owner = await transaction.get_workload(missing_workload_id)
-                        if owner is not None:
-                            current_workloads.append(owner)
-                    current_cells = await transaction.list_cells()
-                    leased_ids = {lease.cell_id for lease in current_leases}
-                    simulation = CapacitySimulation.build(
-                        tuple(await transaction.list_capacity_pools()),
-                        tuple(current_cells),
-                        tuple(current_workloads),
-                        tuple(current_leases),
-                        utcnow(),
-                        policies=tuple(await transaction.list_policies()),
-                    )
-                    result = self.service.scheduler.schedule(
-                        current_workloads,
-                        simulation.cells,
-                        leases=current_leases,
-                        budgets=await transaction.list_budgets(),
-                        quotas=await transaction.list_quotas(),
-                        policies=await transaction.list_policies(),
-                        grants=grants,
-                        quota_grants=quota_grants,
-                        plane_id=self.service.plane_id,
-                    )
+                    snap = await self._load_scheduling_snapshot(tx)
+                    snap["grants"] = grants
+                    snap["quota_grants"] = quota_grants
+                    leased_ids = {lease.cell_id for lease in snap["leases"]}
+                    _, result = self._simulate_schedule(snap, snap["cells"], utcnow())
                     refused_owners = {
-                        failure.workload_id
-                        for failure in result.infeasibilities
-                        if failure.code in {InfeasibilityCode.BUDGET_EXCEEDED, InfeasibilityCode.QUOTA_EXCEEDED}
+                        f.workload_id
+                        for f in result.infeasibilities
+                        if f.code in {InfeasibilityCode.BUDGET_EXCEEDED, InfeasibilityCode.QUOTA_EXCEEDED}
                     }
-            for snapshot in candidates:
-                current = await transaction.get_cell(snapshot.id)
-                if (
-                    current is None
-                    or current.generation != snapshot.generation
-                    or current.autoscale_request_workload_id != snapshot.autoscale_request_workload_id
-                ):
+            for sc in candidates:
+                cur = await tx.get_cell(sc.id)
+                owner_id = sc.autoscale_request_workload_id
+                if cur is None or (cur.generation, cur.autoscale_request_workload_id) != (sc.generation, owner_id):
                     continue
-                owner_id = current.autoscale_request_workload_id
                 assert owner_id is not None
-                owner = await transaction.get_workload(owner_id)
-                if owner is not None and owner.state in _WAITING_FOR_CAPACITY:
-                    if owner_id not in refused_owners or current.id in leased_ids:
-                        continue
-                released = current.model_copy(
-                    update={
-                        "autoscale_request_workload_id": None,
-                        "updated_at": utcnow(),
-                    }
-                )
-                await transaction.put_cell(released)
+                owner = await tx.get_workload(owner_id)
+                still_valid = owner is not None and owner.state in _WAITING_FOR_CAPACITY
+                if still_valid and (owner_id not in refused_owners or cur.id in leased_ids):
+                    continue
+                released = cur.model_copy(update={"autoscale_request_workload_id": None, "updated_at": utcnow()})
+                await tx.put_cell(released)
                 released_by_id[released.id] = released
                 logger.info(
                     "releasing autoscale reservation on cell %s because workload %s is no longer waiting or admissible",
                     released.id,
                     owner_id,
                 )
-        return [released_by_id.get(cell.id, cell) for cell in cells]
+        return [released_by_id.get(c.id, c) for c in cells]
 
     def _cluster_capacity(self) -> ClusterCapacityPass:
-        """Return the pool cluster-capacity pass, built from the environment once.
-
-        Lazy rather than constructed with the controller so that enabling an
-        observed cluster as a plan input stays one file. A pass assigned before
-        the first reconciliation -- which is what a test does, and what an
-        embedder with its own Kubernetes credentials would do -- is used
-        unchanged.
-        """
-
-        existing: ClusterCapacityPass | None = getattr(self, "_cluster_capacity_pass", None)
-        if existing is None:
-            existing = ClusterCapacityPass.from_env()
-            self._cluster_capacity_pass = existing
+        if (existing := getattr(self, "_cluster_capacity_pass", None)) is None:
+            existing = self._cluster_capacity_pass = ClusterCapacityPass.from_env()
         return existing
+
+    async def _sync_pool_cells(self, raw_cells: list[_Cell], pools_by_id: dict[str, _Pool]) -> list[_Cell]:
+        cells: list[_Cell] = []
+        for cell in await self._release_inactive_autoscale_request_ownership(raw_cells):
+            if (pool := pools_by_id.get(cell.pool_id or "")) is not None and pool.enabled:
+                if (
+                    cell.state not in {_CS.DRAINING, _CS.DELETING, _CS.DELETED}
+                    and not _cp.cell_requires_replacement(cell, pool)
+                    and not _cp.cell_matches_pool(cell, pool)
+                ):
+                    try:
+                        updated, _ = await self._autoscale_upsert_cell(
+                            pool,
+                            cell.id,
+                            cell.worker_count,
+                            autoscale_request_workload_id=cell.autoscale_request_workload_id,
+                            idempotency_key=f"autoscale:update:{cell.id}:g{pool.generation}",
+                        )
+                        cell = updated or cell
+                    except ConflictError as exc:
+                        logger.info("cell %s metadata update is waiting for active leases: %s", cell.id, exc)
+                if cell.state is _CS.REGISTERING and cell.provider_phase is None and _cp.cell_matches_pool(cell, pool):
+                    try:
+                        cell = (await self._autoscale_requeue_unprovisioned_cell(pool, cell))[0] or cell
+                    except ConflictError as exc:
+                        logger.info("cell %s provisioning recovery became stale: %s", cell.id, exc)
+            cells.append(cell)
+        return cells
 
     async def reconcile_capacity_pools_once(self) -> dict[str, int]:
         """Reconcile declarative pools against global submitted workload demand."""
 
-        if self.service.scheduler is None:
+        if self.service.scheduler is None or not await self._cached_capacity_pools():
             return {"launched": 0, "drained": 0, "deleted": 0}
-        async with self.repository.transaction() as transaction:
-            pools = await transaction.list_capacity_pools()
-            if not pools:
-                return {"launched": 0, "drained": 0, "deleted": 0}
-            leases = await transaction.list_leases(states=ACTIVE_LEASE_STATES)
-            workloads = await transaction.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
-            loaded_workload_ids = {workload.id for workload in workloads}
-            for missing_workload_id in sorted({lease.workload_id for lease in leases} - loaded_workload_ids):
-                owner = await transaction.get_workload(missing_workload_id)
-                if owner is not None:
-                    workloads.append(owner)
-            cells = await transaction.list_cells()
-            budgets = await transaction.list_budgets()
-            quotas = await transaction.list_quotas()
-            policies = await transaction.list_policies()
-            grants = await transaction.list_budget_grants() if self.service.plane_id else []
-            quota_grants = await transaction.list_quota_grants() if self.service.plane_id else []
-
-        cells = await self._release_inactive_autoscale_request_ownership(cells)
-        pools_by_id = {pool.id: pool for pool in pools}
+        async with self._read_session() as tx:
+            snap = await self._load_scheduling_snapshot(tx)
+        pools: list[_Pool] = snap["pools"]
+        if not pools:
+            return {"launched": 0, "drained": 0, "deleted": 0}
+        leases = snap["leases"]
+        workloads = snap["workloads"]
         now = utcnow()
-        refreshed_cells: list[CellRecord] = []
+        cells = await self._sync_pool_cells(snap["cells"], {p.id: p for p in pools})
+        cells_by_pool: dict[str, list[_Cell]] = {p.id: [] for p in pools}
         for cell in cells:
-            pool = pools_by_id.get(cell.pool_id or "")
-            # The state tests come first on purpose: both template checks mint a
-            # whole CellRecord, and tombstones -- kept forever as id evidence --
-            # are nearly every cell a long-lived plane holds. Every term is a pure
-            # test, so the order changes the cost, never the answer.
-            if (
-                pool is not None
-                and pool.enabled
-                and cell.state not in {CellState.DRAINING, CellState.DELETING, CellState.DELETED}
-                and not cell_requires_replacement(cell, pool)
-                and not cell_matches_pool(cell, pool)
-            ):
-                try:
-                    updated, _ = await self._autoscale_upsert_cell(
-                        pool,
-                        cell.id,
-                        cell.worker_count,
-                        autoscale_request_workload_id=cell.autoscale_request_workload_id,
-                        idempotency_key=f"autoscale:update:{cell.id}:g{pool.generation}",
-                    )
-                    if updated is not None:
-                        cell = updated
-                except ConflictError as exc:
-                    logger.info("cell %s metadata update is waiting for active leases: %s", cell.id, exc)
-            if (
-                pool is not None
-                and pool.enabled
-                and cell.state is CellState.REGISTERING
-                and cell.provider_phase is None
-                and cell_matches_pool(cell, pool)
-            ):
-                try:
-                    repaired, _ = await self._autoscale_requeue_unprovisioned_cell(pool, cell)
-                    if repaired is not None:
-                        cell = repaired
-                except ConflictError as exc:
-                    logger.info("cell %s provisioning recovery became stale: %s", cell.id, exc)
-            refreshed_cells.append(cell)
-        cells = refreshed_cells
-        cells_by_pool: dict[str, list[CellRecord]] = {pool.id: [] for pool in pools}
-        for cell in cells:
-            pool_id = cell.pool_id
-            if pool_id is not None and pool_id in cells_by_pool:
-                cells_by_pool[pool_id].append(cell)
+            if cell.pool_id in cells_by_pool:
+                cells_by_pool[cell.pool_id].append(cell)
 
         pool_records = tuple(pools)
-        simulation = CapacitySimulation.build(
-            pool_records, tuple(cells), tuple(workloads), tuple(leases), now, policies=tuple(policies)
-        )
-        simulated = self.service.scheduler.schedule(
-            workloads,
-            simulation.cells,
-            leases=leases,
-            budgets=budgets,
-            quotas=quotas,
-            policies=policies,
-            grants=grants,
-            quota_grants=quota_grants,
-            plane_id=self.service.plane_id,
-        )
-        demand_by_pool = simulation.demand(
-            pool_records,
-            tuple(leases),
-            simulated,
-            tuple(workloads),
-            now,
-            race_width=max(int(self.settings.capacity_race_width), 1),
-        )
-        planner = CapacityPlanner(pool_records, cells_by_pool, now)
-        plans = planner.plan(demand_by_pool)
+        simulation, simulated = self._simulate_schedule(snap, cells, now)
+        race = max(int(self.settings.capacity_race_width), 1)
+        demand = simulation.demand(pool_records, tuple(leases), simulated, tuple(workloads), now, race_width=race)
+        planner = _cp.CapacityPlanner(pool_records, cells_by_pool, now)
+        plans = planner.plan(demand)
         await self._persist_shrink_clocks(pool_records, plans, now)
         await self._record_autoscale_quota_blocks(tuple(workloads), planner.quota_blocked_workload_ids)
         await self._record_acquisition_exhausted(tuple(workloads), simulation.acquisition_exhausted_workload_ids)
-        backoffs = planner.acquisition_backoffs
-        await self._announce_acquisition_backoffs(pool_records, backoffs, plans, now)
-        await self._record_acquisition_backoff_reasons(tuple(workloads), backoffs, now)
-
-        # Kueue's own view of the cluster, read once per Kubernetes pool. Taken
-        # here on purpose: every transaction above is closed and the launch loop
-        # below has not opened one, so a slow API server delays a pass instead of
-        # holding a lease. Off unless an operator enabled it, in which case this
-        # returns an empty mapping and issues no request at all.
-        cluster_capacity = await asyncio.to_thread(
-            self._cluster_capacity().advise_launches,
-            [(pool, plans[pool.id].launch_worker_counts) for pool in pool_records],
+        await self._announce_acquisition_backoffs(pool_records, planner.acquisition_backoffs, plans, now)
+        await self._record_acquisition_backoff_reasons(tuple(workloads), planner.acquisition_backoffs, now)
+        cluster_cap = await asyncio.to_thread(
+            self._cluster_capacity().advise_launches, [(p, plans[p.id].launch_worker_counts) for p in pool_records]
         )
 
-        launched = 0
-        drained = 0
-        deleted = 0
-        active_lease_cells = {lease.cell_id for lease in leases if lease.state in ACTIVE_LEASE_STATES}
-        cell_ids = {cell.id for cell in cells}
-
+        pending = [w.spec for w in workloads if w.state is _WS.PENDING]
+        ctx = _PoolSyncCtx(
+            cells=cells,
+            cell_ids={c.id for c in cells},
+            leased={lease.cell_id for lease in leases if lease.state in ACTIVE_LEASE_STATES},
+            wl_by_id={w.id: w for w in workloads},
+            elastic_max=max((s.worker_count for s in pending if s.placement is PlacementMode.ELASTIC), default=0),
+            atomic_sizes={s.worker_count for s in pending if s.placement is not PlacementMode.ELASTIC},
+            now=now,
+        )
+        launched = drained = deleted = 0
         for pool in sorted(pools, key=lambda item: item.id):
             try:
-                plan = plans[pool.id]
-                live = list(plan.live)
-                matching_supply = list(plan.matching_supply)
-                target = plan.target_worker_units
-                # Monotonic, from every cell this pool has ever had -- including
-                # deleted ones, whose records are the evidence their index is spent.
-                # `len(managed) + 1` walked backwards on deletion and handed the same
-                # id out twice; the second holder then inherited the first's provider
-                # resource under that name.
-                next_index = next_pool_cell_index(pool, cells)
-                advice = cluster_capacity.get(pool.id)
-                # An unknown cluster keeps the planner's own number. Only a fresh,
-                # exact reading that proved the cluster admits fewer cells than were
-                # planned withholds any, and it withholds from the tail so the
-                # workload-bearing launches the planner ordered first survive.
-                allowed = len(plan.launch_worker_counts) if advice is None else advice.allowed_cells
-                if advice is not None and advice.withheld_cells:
-                    logger.info(
-                        "pool %s is holding back %s of %s planned cell(s): %s",
-                        pool.id,
-                        advice.withheld_cells,
-                        advice.requested_cells,
-                        advice.reason,
-                    )
-                succeeded_launches: list[tuple[int, str | None]] = []
-                for worker_count, autoscale_request_workload_id in zip(
-                    plan.launch_worker_counts[:allowed],
-                    plan.launch_workload_ids[:allowed],
-                    strict=True,
-                ):
-                    # `pool_cell_id` carries a per-pool-record epoch. Without it the
-                    # counter restarts at 0001 on a control plane with an empty
-                    # database and collides with the agent's durable cell tombstones,
-                    # which fence every apply forever.
-                    #
-                    # If an older retention prune removed a pool's highest deleted
-                    # cell while its `autoscale:create:` idempotency key remained
-                    # live, `next_pool_cell_index` can land on a spent index. Skip
-                    # past spent autoscale keys rather than wedging the pool.
-                    created: CellRecord | None = None
-                    replayed = False
-                    cell_id = ""
-                    try:
-                        for _attempt in range(1024):
-                            cell_id = pool_cell_id(pool, next_index)
-                            while cell_id in cell_ids:
-                                next_index += 1
-                                cell_id = pool_cell_id(pool, next_index)
-                            try:
-                                created, replayed = await self._autoscale_upsert_cell(
-                                    pool,
-                                    cell_id,
-                                    worker_count,
-                                    autoscale_request_workload_id=autoscale_request_workload_id,
-                                    idempotency_key=f"autoscale:create:{cell_id}:g{pool.generation}",
-                                )
-                                break
-                            except ConflictError as exc:
-                                detail = str(exc)
-                                if "Idempotency-Key" not in detail and "missing cell" not in detail:
-                                    raise
-                                logger.warning(
-                                    "pool %s skipped spent autoscale cell id %s (%s); advancing index",
-                                    pool.id,
-                                    cell_id,
-                                    detail,
-                                )
-                                cell_ids.add(cell_id)
-                                next_index += 1
-                        else:
-                            raise ConflictError(f"pool {pool.id!r} exhausted autoscale cell index skip budget")
-                    except Exception:
-                        logger.exception(
-                            "autoscaler failed launching cell for pool %s; continuing remaining pools", pool.id
-                        )
-                        break
-                    if created is None:
-                        continue
-                    if not replayed:
-                        self._capacity_lifecycle.event(
-                            CapacityLifecycleEvent.PLANNED,
-                            created,
-                            reason=f"autoscaler launch for {worker_count} worker(s), target {target}",
-                        )
-                    cell_ids.add(cell_id)
-                    next_index += 1
-                    launched += 1
-                    succeeded_launches.append((worker_count, autoscale_request_workload_id))
-
-                # The resize leftover: an atomic launch of W workers can never use a
-                # smaller idle cell in this pool, so one that nothing else demands is
-                # known-unusable now -- draining it now, rather than at the idle
-                # timeout, is the difference between paying for the old shape for the
-                # whole provisioning window or not. Warm cells a pending workload
-                # could still lease (exact shape, or any size an elastic one can
-                # pack), leased cells, and in-flight acquisitions are untouched.
-                workload_by_id = {workload.id: workload for workload in workloads}
-                pending_specs = [workload.spec for workload in workloads if workload.state is WorkloadState.PENDING]
-                for worker_count, owner_id in succeeded_launches:
-                    owner = workload_by_id.get(owner_id) if owner_id is not None else None
-                    if owner is None or owner.spec.placement is PlacementMode.ELASTIC:
-                        continue
-                    for cell in matching_supply:
-                        if (
-                            cell.state is CellState.READY
-                            and cell.worker_count < worker_count
-                            and cell.id not in active_lease_cells
-                            and cell.autoscale_request_workload_id is None
-                            and cell.id not in plan.protected_cell_ids
-                            and not _still_demanded(cell, pending_specs)
-                        ):
-                            try:
-                                await self.drain_cell(
-                                    self._principal,
-                                    cell.id,
-                                    idempotency_key=f"superseded-shape:{cell.id}:g{cell.generation}",
-                                )
-                            except ConflictError:
-                                continue  # already draining or deleting; either way it is leaving
-                            drained += 1
-                            logger.info(
-                                "cell %s (%d workers) drained: superseded by an atomic %d-worker launch in pool %s",
-                                cell.id,
-                                cell.worker_count,
-                                worker_count,
-                                pool.id,
-                            )
-
-                if pool.enabled and pool.initialized_at is None:
-                    async with self.repository.transaction() as transaction:
-                        current = await transaction.get_capacity_pool(pool.id)
-                        if (
-                            current is not None
-                            and current.enabled
-                            and current.generation == pool.generation
-                            and current.initialized_at is None
-                        ):
-                            # Advice can withhold launches and a stale upsert can be
-                            # skipped. Only durable, current-template supply fulfills
-                            # the initial target, never the planner's hypothetical batch.
-                            supply = sum(
-                                cell.worker_count
-                                for cell in await transaction.list_cells(states=_NON_DELETED_CELL_STATES)
-                                if cell.pool_id == current.id and cell_provides_pool_supply(cell, current, now)
-                            )
-                            if supply >= current.initial_target:
-                                await transaction.put_capacity_pool(current.model_copy(update={"initialized_at": now}))
-
-                draining = [cell for cell in live if cell.state is CellState.DRAINING]
-                for cell in draining:
-                    if cell.id in active_lease_cells:
-                        continue
-                    try:
-                        await self.delete_cell(
-                            self._principal,
-                            cell.id,
-                            idempotency_key=f"autoscale:delete:{cell.id}:g{cell.generation + 1}",
-                            expected_cell_generation=cell.generation,
-                            expected_pool_generation=pool.generation,
-                        )
-                    except ConflictError:
-                        continue
-                    deleted += 1
-
-                current_candidates = [
-                    cell
-                    for cell in matching_supply
-                    if cell.state not in {CellState.DRAINING, CellState.DELETING} and cell.id not in active_lease_cells
-                ]
-                protected = set(plan.protected_cell_ids)
-
-                updates: list[tuple[str, int, datetime | None]] = []
-                stale_candidates = [
-                    cell
-                    for cell in live
-                    if cell not in matching_supply
-                    and cell.state not in {CellState.DRAINING, CellState.DELETING}
-                    and cell.id not in active_lease_cells
-                ]
-                ready_drain_budget = max(
-                    sum(cell.worker_count for cell in live if cell.state is CellState.READY) - target,
-                    0,
-                )
-                to_drain: list[CellRecord] = []
-                replacement_reasons: dict[str, CapacityReplacementReason] = {}
-                for cell in stale_candidates:
-                    if pool.enabled and cell.state is CellState.READY:
-                        if cell.id in plan.forced_drain_cell_ids:
-                            pass
-                        elif ready_drain_budget > 0:
-                            ready_drain_budget = max(ready_drain_budget - cell.worker_count, 0)
-                        else:
-                            continue
-                    to_drain.append(cell)
-                    replacement_reasons[cell.id] = _replacement_reason(cell, pool)
-                idle_timeout_s = pool.idle_timeout_s if pool.enabled else 0
-                for cell in current_candidates:
-                    if cell.id in plan.forced_drain_cell_ids:
-                        to_drain.append(cell)
-                        replacement_reasons[cell.id] = CapacityReplacementReason.SHARED_QUOTA_REBALANCE
-                        continue
-                    if cell.id in protected:
-                        # On a held shrink pass the shape is protected by the
-                        # hysteresis alone, and clearing idle clocks here would
-                        # erase the very clocks the post-window fall drains
-                        # against -- with the hold re-arming on every pass, no
-                        # clock ever survived long enough to time out. Cells
-                        # protected because demand wants them still get the reset.
-                        if not plan.shrink_held and cell.idle_since is not None:
-                            updates.append((cell.id, cell.generation, None))
-                        continue
-                    idle_since = cell.idle_since or now
-                    if cell.idle_since is None:
-                        updates.append((cell.id, cell.generation, idle_since))
-                    if (now - idle_since).total_seconds() >= idle_timeout_s:
-                        to_drain.append(cell)
-                if updates:
-                    async with self.repository.transaction() as transaction:
-                        for cell_id, generation, idle_since in updates:
-                            current = await transaction.get_cell(cell_id)
-                            if current is None or current.generation != generation:
-                                continue
-                            # Only the two fields this loop decided, applied to the
-                            # record as it is *now*. Writing back the whole snapshot
-                            # read before the transaction discarded anything that had
-                            # changed since without bumping the generation -- which is
-                            # exactly what a concurrent `capacity.apply` result does
-                            # when it moves a cell REGISTERING -> READY. The capacity
-                            # arrived, and the idle sweep put it back to registering,
-                            # so a fleet could hold provisioned cells it never used.
-                            await transaction.put_cell(
-                                current.model_copy(update={"idle_since": idle_since, "updated_at": now})
-                            )
-                for cell in {candidate.id: candidate for candidate in to_drain}.values():
-                    try:
-                        draining_cell, replayed = await self.drain_cell(
-                            self._principal,
-                            cell.id,
-                            idempotency_key=f"autoscale:drain:{cell.id}:g{cell.generation}",
-                            expected_cell_generation=cell.generation,
-                            expected_pool_generation=pool.generation,
-                            require_empty=True,
-                        )
-                    except ConflictError:
-                        continue
-                    # "Never delivered capacity" is the question, and `state` answers a
-                    # different one -- what the cell is *now*. A reclaimed spot cell is
-                    # draining or NEEDS_RECREATE by the time it reaches here, so a cell
-                    # that delivered and was later preempted must not be scored as a
-                    # STOCKOUT against a zone that supplied capacity.
-                    #
-                    # `provision_latencies_s` is appended only on the SUCCESS
-                    # transition into READY, so a non-empty list is the durable record
-                    # that this cell once delivered.
-                    never_delivered = not cell.availability.provision_latencies_s
-                    if not replayed and cell.state is not CellState.READY and never_delivered:
-                        # This cell is being reclaimed without ever having delivered
-                        # capacity -- it exceeded queue_timeout_s or provisioning_timeout_s
-                        # and stopped counting as supply. Nothing else records that: the
-                        # observation paths key off the provider's reported state, and a
-                        # cell parked in WAITING keeps reporting a *pending* status, which
-                        # leaves its belief untouched. Without this the autoscaler never
-                        # learns which zone is empty and keeps choosing it first forever.
-                        # `replayed` makes it once per (cell, generation).
-                        await self._record_capacity_stockout(cell)
-                    replacement_reason = replacement_reasons.get(cell.id)
-                    if replacement_reason is not None and not replayed:
-                        self._capacity_lifecycle.event(
-                            CapacityLifecycleEvent.REPLACEMENT,
-                            draining_cell,
-                            previous=cell,
-                            reason=replacement_reason.value,
-                        )
-                    drained += 1
+                dl, dd, dx = await self._reconcile_pool(pool, plans[pool.id], cluster_cap.get(pool.id), ctx)
+                launched += dl
+                drained += dd
+                deleted += dx
             except Exception:
                 logger.exception("autoscaler failed reconciling pool %s; continuing remaining pools", pool.id)
-                continue
-
         return {"launched": launched, "drained": drained, "deleted": deleted}
 
-    async def _record_acquisition_backoff_reasons(
-        self,
-        workloads: tuple[WorkloadRecord, ...],
-        backoffs: dict[str, PoolAcquisitionBackoff],
-        now: datetime,
-    ) -> None:
-        """Name a repeated acquisition failure on each pending workload it is holding up.
-
-        Without this a workload whose pool kept failing read "requesting one
-        elastic cell" -- the plane was asking, but every answer had been no and
-        nothing said so. Written only when the sentence changes, and only where
-        no stronger reason (quota, exhaustion, a queue denial) already owns the
-        field; cleared again, exactly, once the streak stops describing the pool.
-        """
-
-        updates: list[tuple[str, str | None]] = []
-        for workload in workloads:
-            if workload.state is not WorkloadState.PENDING:
+    async def _reconcile_pool(
+        self, pool: _Pool, plan: _cp.PoolScalePlan, advice: tp.Any, ctx: _PoolSyncCtx
+    ) -> tuple[int, int, int]:
+        launched = drained = deleted = 0
+        live = list(plan.live)
+        matching_supply = list(plan.matching_supply)
+        target = plan.target_worker_units
+        next_index = _cp.next_pool_cell_index(pool, ctx.cells)
+        allowed = len(plan.launch_worker_counts) if advice is None else advice.allowed_cells
+        if advice is not None and advice.withheld_cells:
+            logger.info(
+                "pool %s is holding back %s of %s planned cell(s): %s",
+                pool.id,
+                advice.withheld_cells,
+                advice.requested_cells,
+                advice.reason,
+            )
+        succeeded: list[tuple[int, str | None]] = []
+        for wc, owner_id in zip(plan.launch_worker_counts[:allowed], plan.launch_workload_ids[:allowed], strict=True):
+            created, replayed, cell_id, next_index = await self._launch_planned_cell(
+                pool, wc, owner_id, next_index, ctx.cell_ids
+            )
+            if cell_id is None:
+                break
+            if created is None:
                 continue
-            streak = workload_acquisition_backoff(workload, backoffs, now)
-            current = workload.scheduling_reason
-            if streak is not None and workload.autoscale_block_reason is None:
-                reason = acquisition_backoff_reason(streak, now)
-                if reason != current:
-                    updates.append((workload.id, reason))
-            elif is_acquisition_backoff_reason(current):
-                updates.append((workload.id, None))
+            if not replayed:
+                self._capacity_lifecycle.event(
+                    CapacityLifecycleEvent.PLANNED,
+                    created,
+                    reason=f"autoscaler launch for {wc} worker(s), target {target}",
+                )
+            launched += 1
+            succeeded.append((wc, owner_id))
+
+        # Drain smaller idle cells superseded by an atomic launch when nothing else demands them.
+        for wc, owner_id in succeeded:
+            owner = ctx.wl_by_id.get(owner_id) if owner_id is not None else None
+            if owner is None or owner.spec.placement is PlacementMode.ELASTIC:
+                continue
+            for c in matching_supply:
+                if (
+                    c.state is _CS.READY
+                    and c.worker_count < wc
+                    and c.id not in ctx.leased
+                    and c.autoscale_request_workload_id is None
+                    and c.id not in plan.protected_cell_ids
+                    and c.worker_count > ctx.elastic_max
+                    and c.worker_count not in ctx.atomic_sizes
+                    and await self._try_drain_cell(c.id, idempotency_key=f"superseded-shape:{c.id}:g{c.generation}")
+                ):
+                    drained += 1
+                    logger.info(
+                        "cell %s (%d workers) drained: superseded by an atomic %d-worker launch in pool %s",
+                        c.id,
+                        c.worker_count,
+                        wc,
+                        pool.id,
+                    )
+
+        if pool.enabled and pool.initialized_at is None:
+            async with self.repository.transaction() as tx:
+                cur = await tx.get_capacity_pool(pool.id)
+                if cur and cur.enabled and cur.generation == pool.generation and cur.initialized_at is None:
+                    supply = sum(
+                        c.worker_count
+                        for c in await tx.list_cells(states=_sup._NON_DELETED_CELL_STATES)
+                        if c.pool_id == cur.id and _cp.cell_provides_pool_supply(c, cur, ctx.now)
+                    )
+                    if supply >= cur.initial_target:
+                        await tx.put_capacity_pool(cur.model_copy(update={"initialized_at": ctx.now}))
+
+        protected = set(plan.protected_cell_ids)
+        matching_ids = {c.id for c in matching_supply}
+        updates: list[tuple[str, int, datetime | None]] = []
+        ready_drain_budget = max(sum(c.worker_count for c in live if c.state is _CS.READY) - target, 0)
+        to_drain: list[_Cell] = []
+        reasons: dict[str, CapacityReplacementReason] = {}
+        for c in live:
+            if c.id in ctx.leased or c.state is _CS.DELETING:
+                continue
+            if c.state is _CS.DRAINING:
+                try:
+                    await self.delete_cell(
+                        self._principal,
+                        c.id,
+                        idempotency_key=f"autoscale:delete:{c.id}:g{c.generation + 1}",
+                        expected_cell_generation=c.generation,
+                        expected_pool_generation=pool.generation,
+                    )
+                    deleted += 1
+                except ConflictError:
+                    pass
+                continue
+            if c.id not in matching_ids:
+                if pool.enabled and c.state is _CS.READY and c.id not in plan.forced_drain_cell_ids:
+                    if ready_drain_budget <= 0:
+                        continue
+                    ready_drain_budget = max(ready_drain_budget - c.worker_count, 0)
+                to_drain.append(c)
+                reasons[c.id] = _sup._replacement_reason(c, pool)
+            elif c.id in plan.forced_drain_cell_ids:
+                to_drain.append(c)
+                reasons[c.id] = CapacityReplacementReason.SHARED_QUOTA_REBALANCE
+            elif c.id in protected:
+                if not plan.shrink_held and c.idle_since is not None:
+                    updates.append((c.id, c.generation, None))
+            else:
+                idle_since = c.idle_since or ctx.now
+                if c.idle_since is None:
+                    updates.append((c.id, c.generation, idle_since))
+                if (ctx.now - idle_since).total_seconds() >= (pool.idle_timeout_s if pool.enabled else 0):
+                    to_drain.append(c)
+
+        if updates:
+            async with self.repository.transaction() as tx:
+                for cid, gen, new_idle in updates:
+                    if (cur := await tx.get_cell(cid)) is not None and cur.generation == gen:
+                        await tx.put_cell(cur.model_copy(update={"idle_since": new_idle, "updated_at": ctx.now}))
+        for c in {c.id: c for c in to_drain}.values():
+            res = await self._try_drain_cell(
+                c.id,
+                idempotency_key=f"autoscale:drain:{c.id}:g{c.generation}",
+                expected_cell_generation=c.generation,
+                expected_pool_generation=pool.generation,
+                require_empty=True,
+            )
+            if res is None:
+                continue
+            draining_cell, replayed = res
+            if not replayed and c.state is not _CS.READY and not c.availability.provision_latencies_s:
+                await self._record_capacity_stockout(c)
+            if (repl_reason := reasons.get(c.id)) is not None and not replayed:
+                self._capacity_lifecycle.event(
+                    CapacityLifecycleEvent.REPLACEMENT, draining_cell, previous=c, reason=repl_reason.value
+                )
+            drained += 1
+        return launched, drained, deleted
+
+    async def _launch_planned_cell(
+        self, pool: _Pool, worker_count: int, owner_id: str | None, next_index: int, cell_ids: set[str]
+    ) -> tuple[_Cell | None, bool, str | None, int]:
+        try:
+            for _ in range(1024):
+                cell_id = _cp.pool_cell_id(pool, next_index)
+                while cell_id in cell_ids:
+                    next_index += 1
+                    cell_id = _cp.pool_cell_id(pool, next_index)
+                try:
+                    created, replayed = await self._autoscale_upsert_cell(
+                        pool,
+                        cell_id,
+                        worker_count,
+                        autoscale_request_workload_id=owner_id,
+                        idempotency_key=f"autoscale:create:{cell_id}:g{pool.generation}",
+                    )
+                    if created is not None:
+                        cell_ids.add(cell_id)
+                        next_index += 1
+                    return created, replayed, cell_id, next_index
+                except ConflictError as exc:
+                    detail = str(exc)
+                    if "Idempotency-Key" not in detail and "missing cell" not in detail:
+                        raise
+                    logger.warning(
+                        "pool %s skipped spent autoscale cell id %s (%s); advancing index", pool.id, cell_id, detail
+                    )
+                    cell_ids.add(cell_id)
+                    next_index += 1
+            raise ConflictError(f"pool {pool.id!r} exhausted autoscale cell index skip budget")
+        except Exception:
+            logger.exception("autoscaler failed launching cell for pool %s; continuing remaining pools", pool.id)
+            return None, False, None, next_index
+
+    async def _record_acquisition_backoff_reasons(
+        self, workloads: tuple[_WL, ...], backoffs: dict[str, _ab.PoolAcquisitionBackoff], now: datetime
+    ) -> None:
+        updates: list[tuple[str, str | None]] = []
+        for w in workloads:
+            if w.state is not _WS.PENDING:
+                continue
+            streak = _ab.workload_acquisition_backoff(w, backoffs, now)
+            if streak is not None and w.autoscale_block_reason is None:
+                if (reason := _ab.acquisition_backoff_reason(streak, now)) != w.scheduling_reason:
+                    updates.append((w.id, reason))
+            elif _ab.is_acquisition_backoff_reason(w.scheduling_reason):
+                updates.append((w.id, None))
         if not updates:
             return
-        async with self.repository.transaction() as transaction:
-            for workload_id, reason in updates:
-                current_workload = await transaction.get_workload(workload_id)
-                if current_workload is None or current_workload.state is not WorkloadState.PENDING:
+        async with self.repository.transaction() as tx:
+            for wid, new_reason in updates:
+                cur = await tx.get_workload(wid)
+                if (
+                    cur is None
+                    or cur.state is not _WS.PENDING
+                    or (new_reason is None and not _ab.is_acquisition_backoff_reason(cur.scheduling_reason))
+                    or (new_reason is not None and cur.autoscale_block_reason is not None)
+                ):
                     continue
-                if reason is None and not is_acquisition_backoff_reason(current_workload.scheduling_reason):
-                    continue
-                if reason is not None and current_workload.autoscale_block_reason is not None:
-                    continue
-                await transaction.put_workload(
-                    current_workload.model_copy(update={"scheduling_reason": reason, "updated_at": utcnow()})
-                )
-
-    async def _announced_acquisition_backoff(self, pool_id: str) -> str | None:
-        """Return the streak last announced for ``pool_id``, from memory or the audit ledger.
-
-        The ledger is the durable answer, so a restarted or newly elected leader
-        neither repeats an announcement nor forgets to say a streak ended.
-        """
-
-        cache = self._acquisition_backoff_announcements
-        if pool_id in cache:
-            return cache[pool_id]
-        async with self.repository.transaction() as transaction:
-            events = await transaction.list_events(
-                entity_type="capacity_pool",
-                entity_id=pool_id,
-                newest_first=True,
-                limit=_BACKOFF_EVENT_SCAN_LIMIT,
-            )
-        announced: str | None = None
-        for event in events:
-            if event.action == ACQUISITION_BACKOFF_ACTION:
-                streak = event.payload.get("streak")
-                announced = streak if isinstance(streak, str) else None
-                break
-            if event.action == ACQUISITION_BACKOFF_CLEARED_ACTION:
-                break
-        cache[pool_id] = announced
-        return announced
+                await tx.put_workload(cur.model_copy(update={"scheduling_reason": new_reason, "updated_at": utcnow()}))
 
     async def _announce_acquisition_backoffs(
         self,
-        pools: tuple[CapacityPoolRecord, ...],
-        backoffs: dict[str, PoolAcquisitionBackoff],
-        plans: dict[str, PoolScalePlan],
+        pools: tuple[_Pool, ...],
+        backoffs: dict[str, _ab.PoolAcquisitionBackoff],
+        plans: dict[str, _cp.PoolScalePlan],
         now: datetime,
     ) -> None:
-        """Say once per failed incarnation that a pool is backing off, and once when it stops.
-
-        A pool that keeps failing used to be visible only as an ``unhealthy``
-        lifecycle line per cell, indistinguishable from one bad machine. This
-        names the pool, the run length, the last error and when it will be
-        asked again -- as an audit event, so it survives log rotation, and as a
-        warning. Bounded by construction: one announcement per failed cell, and
-        failed cells are what the backoff spaces out.
-        """
-
+        live_pool_ids = {pool.id for pool in pools}
+        for stale_id in list(self._acquisition_backoff_announcements):
+            if stale_id not in live_pool_ids:
+                self._acquisition_backoff_announcements.pop(stale_id, None)
         for pool in pools:
-            backoff = backoffs.get(pool.id)
-            repeated = backoff is not None and backoff.failed_attempts >= 2 and backoff.recent(now)
-            streak = f"{backoff.last_failed_cell_id}:{backoff.failed_attempts}" if repeated and backoff else None
-            announced = await self._announced_acquisition_backoff(pool.id)
+            b = backoffs.get(pool.id)
+            streak = (
+                f"{b.last_failed_cell_id}:{b.failed_attempts}"
+                if b and b.failed_attempts >= 2 and b.recent(now)
+                else None
+            )
+            if pool.id not in self._acquisition_backoff_announcements:
+                async with self.repository.transaction() as tx:
+                    events = await tx.list_events(
+                        entity_type="capacity_pool",
+                        entity_id=pool.id,
+                        newest_first=True,
+                        limit=_BACKOFF_EVENT_SCAN_LIMIT,
+                    )
+                backoff_actions = {ACQUISITION_BACKOFF_ACTION, ACQUISITION_BACKOFF_CLEARED_ACTION}
+                latest = next((ev for ev in events if ev.action in backoff_actions), None)
+                s = latest.payload.get("streak") if latest and latest.action == ACQUISITION_BACKOFF_ACTION else None
+                self._acquisition_backoff_announcements[pool.id] = s if isinstance(s, str) else None
+            announced = self._acquisition_backoff_announcements[pool.id]
             if streak == announced:
                 continue
-            if streak is not None and backoff is not None:
-                withheld = len(plans[pool.id].withheld_worker_counts) if pool.id in plans else 0
+            if streak is not None and b is not None:
+                next_at = b.next_attempt_at.isoformat()
+                last_err = b.last_error or "no diagnostic recorded"
                 payload: JsonObject = {
                     "streak": streak,
-                    "failed_attempts": backoff.failed_attempts,
-                    "backoff_s": backoff.backoff_s,
-                    "next_attempt_at": backoff.next_attempt_at.isoformat(),
-                    "last_failure_at": backoff.last_failure_at.isoformat(),
-                    "last_failed_cell_id": backoff.last_failed_cell_id,
-                    "failure_code": None if backoff.failure_code is None else backoff.failure_code.value,
-                    "last_error": backoff.last_error,
-                    "withheld_launches": withheld,
+                    "failed_attempts": b.failed_attempts,
+                    "backoff_s": b.backoff_s,
+                    "next_attempt_at": next_at,
+                    "last_failure_at": b.last_failure_at.isoformat(),
+                    "last_failed_cell_id": b.last_failed_cell_id,
+                    "failure_code": None if b.failure_code is None else b.failure_code.value,
+                    "last_error": b.last_error,
+                    "withheld_launches": len(plans[pool.id].withheld_worker_counts) if pool.id in plans else 0,
                 }
                 action = ACQUISITION_BACKOFF_ACTION
-                logger.warning(
+                msg = (
                     "capacity pool %s (fleet %s) failed %d capacity request(s) in a row; "
-                    "next attempt after %s (backoff %.0fs): %s",
-                    pool.id,
-                    pool.fleet_name,
-                    backoff.failed_attempts,
-                    backoff.next_attempt_at.isoformat(),
-                    backoff.backoff_s,
-                    backoff.last_error or "no diagnostic recorded",
+                    "next attempt after %s (backoff %.0fs): %s"
                 )
+                logger.warning(msg, pool.id, pool.fleet_name, b.failed_attempts, next_at, b.backoff_s, last_err)
             else:
                 payload = {"previous_streak": announced}
                 action = ACQUISITION_BACKOFF_CLEARED_ACTION
                 logger.info("capacity pool %s (fleet %s) is no longer backing off", pool.id, pool.fleet_name)
-            async with self.repository.transaction() as transaction:
-                await transaction.append_event(
-                    AuditEvent(
-                        id=f"evt_{uuid.uuid4().hex}",
-                        actor=self._principal.subject,
-                        entity_type="capacity_pool",
-                        entity_id=pool.id,
-                        action=action,
-                        payload=payload,
-                    )
-                )
+            async with self.repository.transaction() as tx:
+                await self._audit(tx, "capacity_pool", pool.id, action, payload=payload)
             self._acquisition_backoff_announcements[pool.id] = streak
 
     async def _persist_shrink_clocks(
-        self,
-        pools: tuple[CapacityPoolRecord, ...],
-        plans: dict[str, PoolScalePlan],
-        now: datetime,
+        self, pools: tuple[_Pool, ...], plans: dict[str, _cp.PoolScalePlan], now: datetime
     ) -> None:
-        """Persist what the planner decided about each pool's shrink clock.
-
-        The planner reads ``demand_below_supply_since`` and decides; this is the
-        write side. A pool whose record moved underneath the pass (an operator
-        edit bumped its generation) is skipped -- the next pass re-judges from
-        fresh state rather than stamping a stale view.
-        """
-
-        for pool in pools:
-            plan = plans[pool.id]
-            if not plan.shrink_since_changed:
-                continue
-            async with self.repository.transaction() as transaction:
-                current = await transaction.get_capacity_pool(pool.id)
-                if current is None or current.generation != pool.generation:
-                    continue
-                await transaction.put_capacity_pool(
-                    current.model_copy(update={"demand_below_supply_since": plan.shrink_since_update})
-                )
+        if not (changed := [pool for pool in pools if plans[pool.id].shrink_since_changed]):
+            return
+        async with self.repository.transaction() as tx:
+            for pool in changed:
+                if (cur := await tx.get_capacity_pool(pool.id)) is not None and cur.generation == pool.generation:
+                    await tx.put_capacity_pool(
+                        cur.model_copy(update={"demand_below_supply_since": plans[pool.id].shrink_since_update})
+                    )
 
     async def reconcile_unmanaged_capacity_recoveries_once(self) -> int:
         """Resume manual cells whose agent fence conflict survived a controller interruption."""
 
-        async with self.repository.transaction() as transaction:
-            candidates = [
-                cell
-                for cell in await transaction.list_cells(state=CellState.UNAVAILABLE)
-                if cell.pool_id is None and cell.provider_phase is CapacityStatus.NEEDS_RECREATE
-            ]
+        candidates = [
+            c
+            for c in await self._cached_non_deleted_cells()
+            if c.state is _CS.UNAVAILABLE and c.pool_id is None and c.provider_phase is CapacityStatus.NEEDS_RECREATE
+        ]
         recovered = 0
         for cell in candidates:
-            try:
-                recreated, replayed = await self.service.recreate_cell(
-                    self._principal,
-                    cell.id,
-                    expected_generation=cell.generation,
-                    idempotency_key=f"agent-fence-recreate:{cell.id}:g{cell.generation}",
-                )
-            except (ConflictError, NotFoundError) as exc:
-                logger.debug("manual cell %s cannot yet recover from an agent fence conflict: %s", cell.id, exc)
-                continue
-            if not replayed:
-                self._capacity_lifecycle.transition(
+            recovered += int(
+                await self._recreate_fence_conflicted_cell(
                     cell,
-                    recreated,
                     reason="resuming manual cell after an agent fence conflict",
+                    log_fn=logger.debug,
+                    log_msg="manual cell %s cannot yet recover from an agent fence conflict: %s",
                 )
-                recovered += 1
+            )
         return recovered
 
-    async def _require_current_pool_template(
-        self,
-        transaction: RepositorySession,
-        cell: CellRecord,
-    ) -> None:
-        """Reject capacity work whose managed pool was disabled, removed, or replaced."""
-
+    async def _require_current_pool_template(self, tx: _Tx, cell: _Cell) -> None:
         if cell.pool_id is None:
             return
-        pool = await transaction.get_capacity_pool(cell.pool_id)
+        pool = await tx.get_capacity_pool(cell.pool_id)
         if pool is None:
-            raise CapacityApplySuperseded(f"cell {cell.id!r} belongs to a removed capacity pool")
+            raise _sup.CapacityApplySuperseded(f"cell {cell.id!r} belongs to a removed capacity pool")
         if not pool.enabled:
-            raise CapacityApplySuperseded(f"cell {cell.id!r} belongs to disabled fleet {pool.fleet_name!r}")
-        if not cell_matches_pool(cell, pool):
-            raise CapacityApplySuperseded(f"cell {cell.id!r} no longer matches pool {pool.id!r}'s active template")
+            raise _sup.CapacityApplySuperseded(f"cell {cell.id!r} belongs to disabled fleet {pool.fleet_name!r}")
+        if not _cp.cell_matches_pool(cell, pool):
+            raise _sup.CapacityApplySuperseded(f"cell {cell.id!r} no longer matches pool {pool.id!r}'s active template")
+
+    async def _probe_agent_endpoints(
+        self, endpoints: dict[str, list[_Cell]], method: str, warn_msg: str
+    ) -> tuple[list[tuple[str, list[_Cell], tp.Any]], list[dict[str, str]]]:
+        results = []
+        unreachable = []
+        for ep, ep_cells in sorted(endpoints.items()):
+            try:
+                res = await asyncio.to_thread(getattr(self._agent_factory(ep_cells[0]), method))
+                results.append((ep, ep_cells, res))
+            except Exception as exc:
+                logger.warning(warn_msg, ep, exc)
+                unreachable.append({"endpoint": ep, "detail": str(exc)})
+        return results, unreachable
 
     async def capacity_orphans(self) -> dict[str, object]:
-        """Return cells an agent still holds that no control-plane record claims.
+        """Return cells held by agents that no control-plane record claims (read-only)."""
 
-        A fleet-state document outlives the control plane that wrote it. When a
-        control plane's database is replaced, its cells are left behind in the
-        agent -- and any left ``desired_state: up`` are re-ensured forever, so
-        the agent keeps provisioning capacity nobody asked for, invisible to the
-        control plane that would otherwise own it.
-
-        Read-only, and deliberately not automatic. One agent can legitimately be
-        shared by more than one control plane, so a record this control plane
-        does not recognise is not necessarily unowned -- reclaiming it is an
-        operator decision, and this is the information that decision needs.
-        """
-
-        async with self.repository.transaction() as transaction:
-            cells = await transaction.list_cells()
-        known = {cell.id for cell in cells}
-        endpoints: dict[str, CellRecord] = {}
-        for cell in cells:
-            if cell.endpoint and cell.state is not CellState.DELETED:
-                endpoints.setdefault(cell.endpoint, cell)
-        orphans: list[dict[str, str | int | None]] = []
-        unreachable: list[dict[str, str]] = []
-        for endpoint, sample in sorted(endpoints.items()):
-            try:
-                inventory = await asyncio.to_thread(self._agent_factory(sample).inventory)
-            except Exception as exc:
-                logger.warning("cell agent %s inventory is unavailable: %s", endpoint, exc)
-                unreachable.append({"endpoint": endpoint, "detail": str(exc)})
-                continue
-            for entry in inventory:
-                name = entry.get("name")
-                if isinstance(name, str) and name not in known:
-                    orphans.append({**entry, "endpoint": endpoint})
-        # An agent that could not be reached has reported nothing, which is not
-        # the same as reporting nothing to report. Returning a bare list made the
-        # two identical, so `eyvan capacity orphans` printed "no orphaned cell
-        # records" after contacting no agent at all -- including in the case this
-        # command exists for, where the control plane's database was replaced and
-        # therefore knows no cells, no endpoints, and scans nobody.
-        return {
-            "orphans": orphans,
-            "scanned_endpoints": sorted(endpoints),
-            "unreachable": unreachable,
-        }
+        async with self.repository.transaction() as tx:
+            cells = await tx.list_cells()
+        known = {c.id for c in cells}
+        endpoints = _live_cells_by_endpoint(cells)
+        scanned, unreachable = await self._probe_agent_endpoints(
+            endpoints, "inventory", "cell agent %s inventory is unavailable: %s"
+        )
+        orphans = [
+            {**e, "endpoint": ep}
+            for ep, _, inv in scanned
+            for e in inv
+            if isinstance(name := e.get("name"), str) and name not in known
+        ]
+        return {"orphans": orphans, "scanned_endpoints": sorted(endpoints), "unreachable": unreachable}
 
     async def fleet_builds(self) -> dict[str, object]:
-        """Report which build each agent runs, beside this plane's own.
+        """Report each agent and cell worker build alongside this plane's own (read-only)."""
 
-        Every component of this package reports one version string, so that
-        string cannot answer the question an upgrade actually raises. A proof has
-        already been run against a stale agent and read as evidence, and nothing
-        in the plane could have shown that at the time.
-
-        Read-only and operator-triggered, like the orphan scan it is modelled on:
-        one agent-build request per distinct endpoint and a worker-build request
-        per live cell, each failure recorded rather than failing the sweep.
-        Three outcomes per
-        agent and they stay distinct -- a digest, ``null`` from an agent that
-        predates the route, or an entry under ``unreachable``. Collapsing the
-        last two would report a plane nobody could reach as one in agreement.
-
-        Only endpoints that hold a cell are scanned, because that is where the
-        agent identity is discoverable from a durable record. A pool with no cell
-        is named in ``unscanned_pools`` rather than passed over in silence.
-        """
-
-        async with self.repository.transaction() as transaction:
-            cells = await transaction.list_cells(states=_NON_DELETED_CELL_STATES)
-            pools = await transaction.list_capacity_pools()
-        endpoints: dict[str, list[CellRecord]] = {}
-        for cell in cells:
-            if cell.endpoint and cell.state is not CellState.DELETED:
-                endpoints.setdefault(cell.endpoint, []).append(cell)
-        scanned_pools = {cell.pool_id for cell in cells if cell.endpoint and cell.state is not CellState.DELETED}
-
+        async with self.repository.transaction() as tx:
+            cells = await tx.list_cells(states=_sup._NON_DELETED_CELL_STATES)
+            pools = await tx.list_capacity_pools()
+        endpoints = _live_cells_by_endpoint(cells)
+        scanned_pools = {c.pool_id for cs in endpoints.values() for c in cs}
+        scanned, unreachable = await self._probe_agent_endpoints(
+            endpoints, "build", "cell agent %s could not report its build: %s"
+        )
         agents: list[dict[str, object]] = []
-        unreachable: list[dict[str, str]] = []
-        for endpoint, endpoint_cells in sorted(endpoints.items()):
-            sample = endpoint_cells[0]
-            try:
-                reported = await asyncio.to_thread(self._agent_factory(sample).build)
-            except Exception as exc:
-                logger.warning("cell agent %s could not report its build: %s", endpoint, exc)
-                unreachable.append({"endpoint": endpoint, "detail": str(exc)})
-                continue
-            # Agent identity belongs to the endpoint; worker identity belongs to
-            # a cell. One shared agent can own cells running different wheels.
-            for cell in sorted(endpoint_cells, key=lambda item: item.id):
+        for ep, ep_cells, reported in scanned:
+            bdict = None if reported is None else reported.model_dump(mode="json")
+            for cell in sorted(ep_cells, key=lambda item: item.id):
                 try:
                     workers = await asyncio.to_thread(self._agent_factory(cell).worker_builds, cell.id)
                 except Exception as exc:
-                    # The agent answered about itself, so this is not an unreachable
-                    # agent. Recorded against the cell instead, because "its workers
-                    # could not be asked" is a smaller fact than "the agent is gone".
                     logger.info("cell %s could not report its worker builds: %s", cell.id, exc)
                     workers = None
                 agents.append(
-                    {
-                        "endpoint": endpoint,
-                        "cell_id": cell.id,
-                        "pool_id": cell.pool_id,
-                        "build": None if reported is None else reported.model_dump(mode="json"),
-                        "workers": workers,
-                    }
+                    {"endpoint": ep, "cell_id": cell.id, "pool_id": cell.pool_id, "build": bdict, "workers": workers}
                 )
 
-        plane = build_identity()
-        # An unreadable known endpoint is an unknown comparison, not missing
-        # inventory. Proven skew still takes precedence over these unknowns.
-        matches: list[bool | None] = [None for _ in unreachable]
+        plane = _build_identity_mod.build_identity()
+        matches: list[bool | None] = [None] * len(unreachable)
         for entry in agents:
-            matches.append(plane.matches(entry["build"] or {}))
+            b = entry["build"]
             workers = entry["workers"]
+            matches.append(plane.matches(b if isinstance(b, dict) else {}))
             if workers is None:
-                # The agent could not be asked about its workers at all.
                 matches.append(None)
-                continue
-            # An empty list is not an unknown: this cell's backend runs the
-            # workload in the agent process, whose build is the line above.
-            for worker in workers if isinstance(workers, list) else ():
-                # An entry that is not a document is an agent this plane cannot
-                # read, which is an unknown rank rather than an exception out of
-                # an operator's read-only command.
-                matches.append(plane.matches(worker.get("build") or {}) if isinstance(worker, dict) else None)
+            elif isinstance(workers, list):
+                matches.extend(plane.matches(w.get("build") or {}) if isinstance(w, dict) else None for w in workers)
+        in_agreement = False if any(m is False for m in matches) else None if not matches or None in matches else True
         return {
             "plane": plane.as_dict(),
             "agents": agents,
             "unreachable": unreachable,
-            "unscanned_pools": sorted(pool.id for pool in pools if pool.id not in scanned_pools),
-            # Three answers, for the same reason every component has three. False
-            # only when something provably runs other code; None while any of
-            # them could not say, because "nothing disagreed" is not agreement.
-            # Workers count here as much as agents: they execute the workload,
-            # and a cell outlives the head that staged its wheel.
-            "in_agreement": (
-                False if any(match is False for match in matches) else None if not matches or None in matches else True
-            ),
+            "unscanned_pools": sorted(p.id for p in pools if p.id not in scanned_pools),
+            "in_agreement": in_agreement,
         }
