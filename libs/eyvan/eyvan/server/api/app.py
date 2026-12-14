@@ -1228,7 +1228,14 @@ def create_app(
 
     # System & capacity
     _get("build", _build_ep, m.BuildResponse, name="build")
-    _post("secrets/rotate", _rotate_secret, r.CredentialRotationRecord, body=SecretRotationRequest, admin=True)
+    _post(
+        "secrets/rotate",
+        _rotate_secret,
+        r.CredentialRotationRecord,
+        body=SecretRotationRequest,
+        name="rotate_secret_credential",
+        admin=True,
+    )
     _post("system/reconcile", _reconcile, admin=True, name="reconcile_once")
     _get("process/stacks", lambda _p: thread_stacks_as_json(), name="process_stacks", admin=True)
     _get("process/allocations", lambda _p: allocations_as_json(), name="process_allocations", admin=True)
@@ -2023,13 +2030,22 @@ def create_app(
         to_rec=3,
     )
     _act("PUT", "fleets/{fleet_name}", _apply_fleet, list[_CP], body=m.FleetApplyRequest, name="apply_fleet", to_rec=3)
-    _act("PUT", "organizations/{org_id}", _reg_org, r.OrganizationRecord, body=m.OrganizationRegisterRequest, to_rec=3)
+    _act(
+        "PUT",
+        "organizations/{org_id}",
+        _reg_org,
+        r.OrganizationRecord,
+        body=m.OrganizationRegisterRequest,
+        name="register_organization",
+        to_rec=3,
+    )
     _act(
         "PUT",
         "organizations/{org_id}/projects/{project_id}",
         _reg_proj,
         r.ProjectRecord,
         body=m.ProjectRegisterRequest,
+        name="register_project",
         to_rec=3,
     )
 
