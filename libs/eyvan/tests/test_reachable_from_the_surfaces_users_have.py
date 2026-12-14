@@ -55,7 +55,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from eyvan.sdk.client.jobs import AcceleratorConfig, CpuConfig, GpuConfig, TpuConfig
+from eyvan.sdk.client.jobs import COLAB_GPUS, AcceleratorConfig, ColabConfig, CpuConfig, GpuConfig, TpuConfig
 from eyvan.sdk.client.requests import pool_callable_request, pool_workload_request
 from eyvan.sdk.execution import execute
 from eyvan.server.persistence.sqlalchemy import SCHEMA_REVISION, create_schema
@@ -67,8 +67,13 @@ def _noop() -> int:
 
 @pytest.mark.parametrize(
     "config",
-    [TpuConfig(type="v5p-8"), GpuConfig(type="nvidia-tesla-a100"), CpuConfig()],
-    ids=["tpu", "gpu", "cpu"],
+    [
+        TpuConfig(type="v5p-8"),
+        GpuConfig(type="nvidia-tesla-a100"),
+        CpuConfig(),
+        ColabConfig(type=COLAB_GPUS.H100),
+    ],
+    ids=["tpu", "gpu", "cpu", "colab"],
 )
 def test_the_decorator_accepts_every_config_it_ships(config: AcceleratorConfig) -> None:
     """The whole defect: two of the three exported configs were refused."""
@@ -84,14 +89,14 @@ def test_a_config_class_is_rejected_with_a_sentence_that_names_the_mistake() -> 
     somewhere that mentions none of this.
     """
 
-    with pytest.raises(TypeError, match="TpuConfig, GpuConfig, or CpuConfig instance"):
+    with pytest.raises(TypeError, match="TpuConfig, GpuConfig, CpuConfig, or ColabConfig instance"):
         execute(TpuConfig)  # type: ignore[arg-type]
 
 
 def test_something_that_is_not_a_config_is_still_rejected() -> None:
     """Widening the gate must not remove it."""
 
-    with pytest.raises(TypeError, match="TpuConfig, GpuConfig, or CpuConfig instance"):
+    with pytest.raises(TypeError, match="TpuConfig, GpuConfig, CpuConfig, or ColabConfig instance"):
         execute(123)  # type: ignore[arg-type]
 
 
@@ -101,8 +106,9 @@ def test_something_that_is_not_a_config_is_still_rejected() -> None:
         TpuConfig(type="v5p-8", max_failure_retries=2),
         GpuConfig(type="a100", max_failure_retries=2),
         CpuConfig(max_failure_retries=2),
+        ColabConfig(type=COLAB_GPUS.L4, max_failure_retries=2),
     ],
-    ids=["tpu", "gpu", "cpu"],
+    ids=["tpu", "gpu", "cpu", "colab"],
 )
 def test_every_config_carries_the_job_failure_budget(config: AcceleratorConfig) -> None:
     """It existed server-side and on no client type."""

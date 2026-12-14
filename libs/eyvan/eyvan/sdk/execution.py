@@ -23,9 +23,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from eyvan.sdk.client.jobs import (
+    COLAB_GPUS,
+    COLAB_TPUS,
     AcceleratorConfig,
     CallableSubmission,
     CallableSubmitter,
+    ColabAccelerator,
+    ColabConfig,
     CpuConfig,
     EyvanJob,
     EyvanJobError,
@@ -38,6 +42,7 @@ from eyvan.sdk.client.jobs import (
     SetupValue,
     TpuConfig,
     format_reclaim_status,
+    is_driver_580_unsupported_gpu,
     normalize_cross_region_transfer_policy,
     placement_error_labels,
     reject_remote_callable_signing_key,
@@ -61,6 +66,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     for module, names in (
         ("eyvan.sdk.client.easydel_setup", ("EasyDeLSetup",)),
         ("eyvan.sdk.client.callables", ("EyvanCallableSubmitter",)),
+        ("eyvan.sdk.colab", ("submit_direct_colab_callable",)),
         ("eyvan.sdk.client.transport", ("EyvanHTTPError", "EyvanUnavailableError")),
         ("eyvan.sdk.client.endpoint", ("ControlPlaneEndpoint",)),
         ("eyvan.sdk.client.identity", ("resolve_control_plane_identity",)),
@@ -481,12 +487,14 @@ def _resolve_fleet_from_tpu(context: ExecutionContext[tp.Any], tpu: AcceleratorC
 
 
 def _refuse_unplaceable_config(config: AcceleratorConfig) -> None:
-    if isinstance(config, GpuConfig):
+    if isinstance(config, GpuConfig) and is_driver_580_unsupported_gpu(config.type) and config.vm_image is None:
         raise NotImplementedError(
-            "Eyvan places a callable on a GPU pool, but the default GPU image installs NVIDIA driver 580, which "
-            "does not support Pascal or Volta -- a P100 or V100 cell runs the job with an unusable GPU and still "
-            "reports success. Set a pool `vm_image` whose driver supports the accelerator, or use TpuConfig or "
-            "CpuConfig, or submit a command workload with `eyvan workload submit`."
+            f"Eyvan places a callable on a GPU pool, but the default GPU image installs NVIDIA driver 580, which "
+            f"does not support Pascal or Volta (or older) GPUs like {config.type!r} -- a P100 or V100 cell runs the "
+            f"job with an unusable GPU and still reports success. Set a pool `vm_image` (and pass "
+            f"`GpuConfig(type={config.type!r}, vm_image=...)`) whose driver supports the accelerator, or use a "
+            f"driver-580-supported GPU (T4, L4, A100, H100, H200, B200), TpuConfig, CpuConfig, ColabConfig, or "
+            f"submit a command workload with `eyvan workload submit`."
         )
 
 
@@ -516,8 +524,60 @@ class Executable(tp.Generic[P, R]):
     def fleet(self) -> str | None:
         return self._fleet
 
+    def _build_workspace_bundle(self) -> tp.Any:
+        explicit_root = None if (self._workspace is None or isinstance(self._workspace, bool)) else Path(self._workspace)
+        auto_root = _callable_workspace_root(self._fn) if self._workspace is None else None
+        for root, fail_loud in ((explicit_root, True), (auto_root, False)):
+            if root is None:
+                continue
+            try:
+                return _attr("build_workspace")(root)
+            except _attr("WorkspaceError") as error:
+                if fail_loud:
+                    raise
+                warnings.warn(
+                    f"the callable's directory {root} could not be shipped as a workspace "
+                    f"({error}); submitting without it",
+                    stacklevel=3,
+                )
+        return None
+
     def submit(self, *args: P.args, **kwargs: P.kwargs) -> EyvanJob[R]:
         """Serialize and submit one invocation, returning its durable handle."""
+
+        if (
+            isinstance(self._config, ColabConfig)
+            and self._fleet is None
+            and (self._context is None or self._context.submitter is None)
+        ):
+            if os.environ.get("PYTHONPATH"):
+                warnings.warn(
+                    "PYTHONPATH is set in this process and does not travel to the workers "
+                    "running the callable; ship the directories it names with @execute(..., workspace=...) instead",
+                    stacklevel=2,
+                )
+            inspect.signature(self._fn).bind(*args, **kwargs)
+            signing_key = self._context.signing_key if self._context is not None else None
+            callable_artifact = _attr("dump_callable")(
+                _zero_arg_invocation(self._fn, *args, **kwargs), signing_key=signing_key
+            )
+            bundle = self._build_workspace_bundle()
+            workspace_signature = (
+                hmac.new(signing_key, bundle.payload, hashlib.sha256).hexdigest()
+                if bundle is not None and signing_key is not None
+                else None
+            )
+            return tp.cast(
+                EyvanJob[R],
+                _attr("submit_direct_colab_callable")(
+                    config=self._config,
+                    callable_name=f"{self._fn.__module__}.{self._fn.__qualname__}",
+                    artifact=callable_artifact,
+                    workspace=bundle,
+                    workspace_signature=workspace_signature,
+                    signing_key=signing_key,
+                ),
+            )
 
         context = self._context or get_context()
         if context.submitter is None:
@@ -539,27 +599,11 @@ class Executable(tp.Generic[P, R]):
         )
 
         workspace_uri = workspace_sha256 = workspace_signature = None
-        explicit_root = None if self._workspace in (None, False) else Path(self._workspace)
-        auto_root = _callable_workspace_root(self._fn) if self._workspace is None else None
-        for root, fail_loud in ((explicit_root, True), (auto_root, False)):
-            if root is None:
-                continue
-            try:
-                bundle = _attr("build_workspace")(root)
-            except _attr("WorkspaceError") as error:
-                if fail_loud:
-                    raise
-                warnings.warn(
-                    f"the callable's directory {root} could not be shipped as a workspace "
-                    f"({error}); submitting without it",
-                    stacklevel=2,
-                )
-                continue
+        if (bundle := self._build_workspace_bundle()) is not None:
             workspace_uri = context.artifact_store.put_workspace(bundle.payload, bundle.sha256)
             workspace_sha256 = bundle.sha256
             if context.signing_key is not None:
                 workspace_signature = hmac.new(context.signing_key, bundle.payload, hashlib.sha256).hexdigest()
-            break
 
         return context.submitter.submit_callable(
             CallableSubmission(
@@ -670,7 +714,8 @@ def execute(
     else:
         if isinstance(config, type) or not isinstance(config, AcceleratorConfig):
             raise TypeError(
-                "execute requires a TpuConfig, GpuConfig, or CpuConfig instance, or a TPU shape string like 'v5p-128'"
+                "execute requires a TpuConfig, GpuConfig, CpuConfig, or ColabConfig instance, "
+                "or a TPU shape string like 'v5p-128'"
             )
         has_packages = isinstance(packages, (str, bytes)) or bool(packages)
         for bad, flag, target_arg in (
@@ -681,7 +726,8 @@ def execute(
             if bad:
                 raise ValueError(
                     f"{flag} cannot be combined with an already-constructed AcceleratorConfig; "
-                    f"pass {target_arg} to TpuConfig/GpuConfig/CpuConfig or pass a TPU shape string to execute()"
+                    f"pass {target_arg} to TpuConfig/GpuConfig/CpuConfig/ColabConfig "
+                    "or pass a TPU shape string to execute()"
                 )
         resolved_config = with_reclaim_options(
             config,
@@ -699,9 +745,13 @@ def execute(
 
 
 __all__ = (
+    "COLAB_GPUS",
+    "COLAB_TPUS",
     "AcceleratorConfig",
     "CallableSubmission",
     "CallableSubmitter",
+    "ColabAccelerator",
+    "ColabConfig",
     "CpuConfig",
     "EasyDeLSetup",
     "Executable",

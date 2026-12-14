@@ -29,6 +29,9 @@ _EXECUTION_BACKEND_ALIASES: dict[str, str] = {
     "native-remote": "eyvan-native",
     "native-worker": "eyvan-native",
     "eyvan": "eyvan-native",
+    "colab": "colab-cli",
+    "colab-cli": "colab-cli",
+    "google-colab": "colab-cli",
     "ray": "ray-jobs",
     "rayjobs": "ray-jobs",
 }
@@ -37,6 +40,7 @@ _AGENT_FAMILY_ALIASES: dict[str, str] = {
     **dict.fromkeys(("kubernetes", "k8s"), "kubernetes"),
     **dict.fromkeys(("aws", "aws-ec2", "ec2"), "aws"),
     **dict.fromkeys(("azure", "azure-vm"), "azure"),
+    **dict.fromkeys(("colab", "colab-cli", "google-colab"), "colab"),
 }
 
 
@@ -64,6 +68,7 @@ _BACKEND_CAPABILITIES: dict[str, BackendCapabilities] = {
     "aws-ec2": _DEFAULT_BACKEND_CAPABILITIES,
     "azure-vm": _DEFAULT_BACKEND_CAPABILITIES,
     "local": _DEFAULT_BACKEND_CAPABILITIES,
+    "colab": _DEFAULT_BACKEND_CAPABILITIES,
     "kubernetes": BackendCapabilities(multi_worker_cells=True, max_workers_per_cell=512),
     "onprem-ssh": BackendCapabilities(multi_worker_cells=True, max_workers_per_cell=512, existing_hardware=True),
     "manual": BackendCapabilities(multi_worker_cells=True, max_workers_per_cell=512, existing_hardware=True),

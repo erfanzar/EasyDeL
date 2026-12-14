@@ -14,6 +14,16 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+from eyvan.capacity.providers.colab.types import (
+    COLAB_AUTH_MODES,
+    COLAB_GPUS,
+    COLAB_TPUS,
+    ColabAccelerator,
+    ColabAuthMode,
+    normalize_colab_accelerator,
+    validate_colab_session_name,
+)
+
 if tp.TYPE_CHECKING:
     from eyvan.artifacts import StoredCallableArtifact
     from eyvan.records import (
@@ -29,6 +39,7 @@ if tp.TYPE_CHECKING:
 R_co = tp.TypeVar("R_co", covariant=True)
 
 _ACCELERATOR_TYPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_DRIVER_580_UNSUPPORTED_GPU_TOKENS = re.compile(r"(?:^|[^a-z0-9])(?:k80|m60|p4|p100|v100)(?:[^a-z0-9]|$)", re.IGNORECASE)
 _RECLAIM_FROM = re.compile(r"\bfrom\s+([A-Za-z0-9._@-]+)", re.IGNORECASE)
 _DEFAULT_MAX_RETRIES = 3
 _CALLABLE_SIGNING_KEY_ENV = "EYVAN_CALLABLE_SIGNING_KEY"
@@ -62,7 +73,7 @@ def reject_remote_callable_signing_environment(environment: tp.Mapping[str, str]
 
 @tp.runtime_checkable
 class AcceleratorConfig(tp.Protocol):
-    """Hardware request contract shared by ``TpuConfig``, ``GpuConfig``, and ``CpuConfig``."""
+    """Hardware request contract shared by ``TpuConfig``, ``GpuConfig``, ``CpuConfig``, and ``ColabConfig``."""
 
     type: str
     pods: int
@@ -290,11 +301,28 @@ class TpuConfig(_BaseAcceleratorConfig):
         return None if self.chips is None else _records().TpuChipRequest(count=self.chips, indexes=self.chips_indexes)
 
 
+def is_driver_580_unsupported_gpu(accelerator_type: str) -> bool:
+    """Return ``True`` for legacy Kepler/Maxwell/Pascal/Volta GPUs unsupported by NVIDIA driver 580."""
+
+    return bool(_DRIVER_580_UNSUPPORTED_GPU_TOKENS.search(accelerator_type.strip()))
+
+
 @dataclass(frozen=True, slots=True)
 class GpuConfig(_BaseAcceleratorConfig):
     """GPU shape and purchase class requested by an Eyvan callable."""
 
+    vm_image: str | None = None
     _label: tp.ClassVar[str] = "GPU"
+
+    def __post_init__(self) -> None:
+        _BaseAcceleratorConfig.__post_init__(self)
+        if self.vm_image is not None:
+            if not isinstance(self.vm_image, str):
+                raise ValueError("GPU vm_image must be a non-empty string")
+            normalized = self.vm_image.strip()
+            if not normalized or any(ch in normalized for ch in ("\x00", "\n", "\r")):
+                raise ValueError("GPU vm_image must be a single-line non-empty string without NUL bytes")
+            object.__setattr__(self, "vm_image", normalized)
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +331,68 @@ class CpuConfig(_BaseAcceleratorConfig):
 
     type: str = "cpu"
     _label: tp.ClassVar[str] = "CPU"
+
+
+@dataclass(frozen=True, slots=True)
+class ColabConfig(_BaseAcceleratorConfig):
+    """Google Colab runtime request executed via ``google-colab-cli``."""
+
+    type: str = ColabAccelerator.T4
+    auth: ColabAuthMode = "oauth2"
+    reuse_session: str | None = None
+    teardown_on_exit: bool | None = None
+    match_python_version: bool = True
+    gcp_auth: bool = False
+    colab_bin: str | None = None
+    state_dir: str | None = None
+    poll_interval_s: float = 1.0
+    stream_logs: bool = False
+    retry_backoff_s: float = 1.0
+
+    _label: tp.ClassVar[str] = "Colab"
+    _multi_worker: tp.ClassVar[bool] = False
+    _default_class_name: tp.ClassVar[str] = "SPOT"
+
+    def __post_init__(self) -> None:
+        _BaseAcceleratorConfig.__post_init__(self)
+        canonical, _ = normalize_colab_accelerator(self.type)
+        object.__setattr__(self, "type", canonical)
+        if self.auth not in COLAB_AUTH_MODES:
+            raise ValueError(f"Colab auth must be one of {', '.join(COLAB_AUTH_MODES)}")
+        if self.reuse_session is not None:
+            if not isinstance(self.reuse_session, str):
+                raise ValueError("Colab reuse_session must be a session name string")
+            object.__setattr__(self, "reuse_session", validate_colab_session_name(self.reuse_session.strip()))
+        if self.teardown_on_exit is None:
+            object.__setattr__(self, "teardown_on_exit", self.reuse_session is None)
+        elif not isinstance(self.teardown_on_exit, bool):
+            raise ValueError("Colab teardown_on_exit must be a boolean or None")
+        if not isinstance(self.match_python_version, bool):
+            raise ValueError("Colab match_python_version must be a boolean")
+        if not isinstance(self.gcp_auth, bool):
+            raise ValueError("Colab gcp_auth must be a boolean")
+        if self.colab_bin is not None:
+            if not isinstance(self.colab_bin, str) or not self.colab_bin.strip():
+                raise ValueError("Colab colab_bin must be a non-empty string when set")
+            object.__setattr__(self, "colab_bin", self.colab_bin.strip())
+        if self.state_dir is not None:
+            if not isinstance(self.state_dir, (str, Path)) or not str(self.state_dir).strip():
+                raise ValueError("Colab state_dir must be a non-empty path when set")
+            object.__setattr__(self, "state_dir", str(self.state_dir).strip())
+        if (
+            isinstance(self.poll_interval_s, bool)
+            or not isinstance(self.poll_interval_s, (int, float))
+            or self.poll_interval_s <= 0
+        ):
+            raise ValueError("Colab poll_interval_s must be a positive number")
+        if not isinstance(self.stream_logs, bool):
+            raise ValueError("Colab stream_logs must be a boolean")
+        if (
+            isinstance(self.retry_backoff_s, bool)
+            or not isinstance(self.retry_backoff_s, (int, float))
+            or self.retry_backoff_s < 0
+        ):
+            raise ValueError("Colab retry_backoff_s must be a non-negative number")
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,6 +444,8 @@ class EyvanJobError(RuntimeError):
 
 
 def placement_error_labels(config: AcceleratorConfig | None) -> tuple[str, str]:
+    if isinstance(config, ColabConfig):
+        return "Colab", "ColabConfig"
     if isinstance(config, CpuConfig):
         return "CPU", "CpuConfig"
     if isinstance(config, GpuConfig):
@@ -438,7 +530,7 @@ def with_reclaim_options(
         if isinstance(config, TpuConfig) and not config.capacity_class_explicit:
             updates["capacity_class"] = _UNSET_CAPACITY_CLASS
         return replace(config, **updates)
-    raise TypeError("reclaim overrides require a TpuConfig, GpuConfig, or CpuConfig instance")
+    raise TypeError("reclaim overrides require a TpuConfig, GpuConfig, CpuConfig, or ColabConfig instance")
 
 
 def _parse_deadline(value: object) -> datetime | None:
@@ -550,10 +642,15 @@ class CallableSubmitter(tp.Protocol[R_co]):
 
 
 __all__ = (
+    "COLAB_GPUS",
+    "COLAB_TPUS",
     "DEFAULT_RECLAIM_GRACE_SECONDS",
     "AcceleratorConfig",
     "CallableSubmission",
     "CallableSubmitter",
+    "ColabAccelerator",
+    "ColabAuthMode",
+    "ColabConfig",
     "CpuConfig",
     "EyvanJob",
     "EyvanJobError",
@@ -566,6 +663,7 @@ __all__ = (
     "TpuConfig",
     "format_countdown",
     "format_reclaim_status",
+    "is_driver_580_unsupported_gpu",
     "reject_remote_callable_signature",
     "reject_remote_callable_signing_environment",
     "reject_remote_callable_signing_key",

@@ -18,7 +18,15 @@ if tp.TYPE_CHECKING:
     from eyvan.records import CapacityClass, CrossRegionTransferPolicy
     from eyvan.sdk import AsyncEyvanClient, ClientIdentity, EyvanCallableSubmitter, EyvanClient
     from eyvan.sdk.client.easydel_setup import EasyDeLSetup
-    from eyvan.sdk.client.jobs import CpuConfig, GpuConfig, SetupScript
+    from eyvan.sdk.client.jobs import (
+        COLAB_GPUS,
+        COLAB_TPUS,
+        ColabAccelerator,
+        ColabConfig,
+        CpuConfig,
+        GpuConfig,
+        SetupScript,
+    )
     from eyvan.sdk.execution import (
         EyvanJob,
         EyvanJobError,
@@ -62,7 +70,10 @@ _EXPORT_GROUPS: tp.Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("eyvan.records", ("CapacityClass", "CrossRegionTransferPolicy")),
     ("eyvan.sdk", ("AsyncEyvanClient", "ClientIdentity", "EyvanCallableSubmitter", "EyvanClient")),
     ("eyvan.sdk.client.easydel_setup", ("EasyDeLSetup",)),
-    ("eyvan.sdk.client.jobs", ("CpuConfig", "GpuConfig", "SetupScript")),
+    (
+        "eyvan.sdk.client.jobs",
+        ("COLAB_GPUS", "COLAB_TPUS", "ColabAccelerator", "ColabConfig", "CpuConfig", "GpuConfig", "SetupScript"),
+    ),
     (
         "eyvan.sdk.execution",
         ("EyvanJob", "EyvanJobError", "EyvanPlacementError", "EyvanUnavailableError", "TpuConfig", "execute", "init"),

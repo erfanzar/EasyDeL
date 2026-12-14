@@ -709,6 +709,9 @@ class EyvanCallableSubmitter(tp.Generic[R]):
         )
 
         def submit(capacity_class: CapacityClass, idempotency_key: str) -> WorkloadRecord:
+            metadata: dict[str, tp.Any] = {"eyvan_invocation_id": request.invocation_id}
+            if isinstance(vm_image := getattr(tpu, "vm_image", None), str) and vm_image:
+                metadata["eyvan_requested_vm_image"] = vm_image
             return self.client.submit_pool_callable(
                 request.fleet,
                 tpu.type,
@@ -718,7 +721,7 @@ class EyvanCallableSubmitter(tp.Generic[R]):
                 pods=tpu.pods,
                 capacity_class=capacity_class,
                 name=request.callable_name[:200],
-                metadata={"eyvan_invocation_id": request.invocation_id},
+                metadata=metadata,
                 secret_mounts=tpu.secret_mounts,
                 max_retries=tpu.max_retries,
                 max_failure_retries=tpu.max_failure_retries,

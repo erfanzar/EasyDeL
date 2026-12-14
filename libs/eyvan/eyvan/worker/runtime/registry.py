@@ -138,6 +138,20 @@ def _eyvan_native_factory(
     return NativeRemoteExecutor(endpoint, secret=token, **({"mtls": mtls} if mtls is not None else {}))
 
 
+def _colab_cli_factory(
+    *,
+    endpoint: str | None = None,
+    state_dir: str | os.PathLike[str] | None = None,
+    token: str | None = None,
+) -> ExecutionDriver:
+    del token
+    if endpoint is None or not endpoint.strip():
+        raise ValueError("colab-cli execution requires a colab://<session> endpoint")
+    from eyvan.worker.runtime.colab import ColabExecutionDriver
+
+    return ColabExecutionDriver(endpoint, state_dir=state_dir)
+
+
 def _retired_ray_jobs_factory(
     *, endpoint: str | None = None, state_dir: str | os.PathLike[str] | None = None, token: str | None = None
 ) -> ExecutionDriver:
@@ -191,6 +205,7 @@ class ExecutionRuntimeRegistry:
 DEFAULT_EXECUTION_RUNTIMES = ExecutionRuntimeRegistry()
 DEFAULT_EXECUTION_RUNTIMES.register("native-local", _native_local_factory)
 DEFAULT_EXECUTION_RUNTIMES.register("eyvan-native", _eyvan_native_factory)
+DEFAULT_EXECUTION_RUNTIMES.register("colab-cli", _colab_cli_factory)
 DEFAULT_EXECUTION_RUNTIMES.register("ray-jobs", _retired_ray_jobs_factory)
 
 
@@ -297,10 +312,35 @@ class ExecutionDriverResolver:
             if (driver := self._drivers.get(key)) is None:
                 state_dir = (
                     self.state_dir / "executions" / hashlib.sha256(cell_id.encode()).hexdigest()[:24]
-                    if (self.state_dir is not None and self.backend == "native-local")
+                    if (self.state_dir is not None and self.backend in {"native-local", "colab-cli"})
                     else self.state_dir
                 )
-                if self.backend == "eyvan-native" and len(native_endpoints) > 1:
+                if self.backend == "colab-cli":
+                    from eyvan.capacity.providers.colab.types import COLAB_AUTH_MODES, ColabAuthMode
+                    from eyvan.worker.runtime.colab import ColabExecutionDriver
+
+                    if endpoint is None or not endpoint.strip():
+                        raise ValueError("colab-cli execution requires a colab://<session> endpoint")
+                    raw_auth = observation.metadata.get("colab_auth")
+                    colab_auth: ColabAuthMode = (
+                        tp.cast(ColabAuthMode, raw_auth)
+                        if isinstance(raw_auth, str) and raw_auth in COLAB_AUTH_MODES
+                        else "oauth2"
+                    )
+                    raw_bin = observation.metadata.get("colab_bin")
+                    colab_bin = raw_bin.strip() if isinstance(raw_bin, str) and raw_bin.strip() else None
+                    raw_colab_dir = observation.metadata.get("colab_state_dir")
+                    colab_state_dir = (
+                        raw_colab_dir.strip() if isinstance(raw_colab_dir, str) and raw_colab_dir.strip() else None
+                    )
+                    driver = ColabExecutionDriver(
+                        endpoint,
+                        state_dir=state_dir,
+                        colab_bin=colab_bin,
+                        auth=colab_auth,
+                        colab_state_dir=colab_state_dir,
+                    )
+                elif self.backend == "eyvan-native" and len(native_endpoints) > 1:
                     from eyvan.worker.runtime.native_slice import JaxClusterDetectionMode, NativeSliceExecutor
 
                     assert token is not None
