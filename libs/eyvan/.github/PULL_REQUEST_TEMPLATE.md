@@ -17,6 +17,6 @@
 - [ ] Docs updated where behavior changed (docs are tested by the suite — `tests/test_docs_are_grounded.py` and friends must pass).
 - [ ] No new `EYVAN_*` env var without regenerating `docs/env-surface.md` (`python scripts/enumerate_env_surface.py`).
 - [ ] AGPL-3.0 header present on every new `.py` / `.ts` / `.tsx` file (`python scripts/license_headers.py`).
-- [ ] Dependency changes: `uv lock` re-run **and** `requirements-*.txt` exports regenerated.
+- [ ] Dependency changes: `uv lock` re-run and `uv lock --check` passes.
 - [ ] `uv run ruff check eyvan tests` and `uv run ruff format --check eyvan tests` pass.
 - [ ] No external I/O inside database transactions; nothing that decides names a provider.

@@ -37,14 +37,17 @@ gate. To run the extended repository test locally:
 uv run pytest tests/test_repository_soak.py --soak-iterations=1000 -q
 ```
 
-The deployment-grade path installs the hash-pinned exports instead — what
-CI, the Dockerfiles, and `eyvan head up` use:
+The deployment-grade path installs hash-pinned exports generated directly from
+`uv.lock` — what CI, the Dockerfiles, and `eyvan head up` use:
 
 ```bash
+uv export --locked --no-emit-project --no-dev -o /tmp/requirements-runtime.txt
+uv export --locked --no-emit-project --extra dev -o /tmp/requirements-dev.txt
+uv export --locked --no-emit-project --only-group eyvan-build -o /tmp/requirements-build.txt
 uv venv --python 3.13
-uv pip install --python .venv/bin/python --require-hashes -r requirements-docker.txt
-uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
-uv pip install --python .venv/bin/python --require-hashes -r requirements-build.txt
+uv pip install --python .venv/bin/python --require-hashes -r /tmp/requirements-runtime.txt
+uv pip install --python .venv/bin/python --require-hashes -r /tmp/requirements-dev.txt
+uv pip install --python .venv/bin/python --require-hashes -r /tmp/requirements-build.txt
 uv pip install --python .venv/bin/python --no-build-isolation --no-deps -e .
 EYVAN_REQUIRE_POSTGRES=1 .venv/bin/python -m pytest tests
 ```

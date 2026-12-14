@@ -107,15 +107,18 @@ def test_every_install_is_hash_pinned() -> None:
         assert "--require-hashes" in line, line
 
 
-@pytest.mark.parametrize("name", ["requirements-docker.txt", "requirements-dev.txt", "requirements-build.txt"])
-def test_the_exports_the_workflows_install_from_are_shipped(name: str) -> None:
-    """A workflow that installs a file the subtree does not carry cannot run."""
+def test_the_lockfile_the_workflows_export_from_is_shipped() -> None:
+    """Workflows export hash-pinned requirements directly from uv.lock."""
 
-    export = _EYVAN / name
+    lock = _EYVAN / "uv.lock"
 
-    assert export.is_file(), f"{name} is missing"
-    lines = [line for line in export.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
-    assert any("--hash=sha256:" in line for line in lines), f"{name} carries no hashes"
+    assert lock.is_file(), "uv.lock is missing"
+    text = lock.read_text(encoding="utf-8")
+    assert 'hash = "sha256:' in text, "uv.lock carries no sha256 hashes"
+    ci_text = (_WORKFLOWS / "ci.yaml").read_text(encoding="utf-8")
+    assert "uv export --locked --no-emit-project --no-dev" in ci_text
+    assert "uv export --locked --no-emit-project --extra dev" in ci_text
+    assert "uv export --locked --no-emit-project --only-group eyvan-build" in ci_text
 
 
 def test_the_full_suite_is_scheduled_every_night_without_a_subset_filter() -> None:
@@ -179,17 +182,24 @@ def test_quarantine_diagnostics_do_not_mask_the_full_suite() -> None:
 
 
 def test_precommit_ruff_is_installed_by_the_documented_dev_setup() -> None:
+    import tomllib
+
     pins = set(re.findall(r"--from (ruff==[0-9.]+)", (_WORKFLOWS / "ci.yaml").read_text()))
     assert len(pins) == 1
     pin = pins.pop()
     assert f'"{pin}"' in (_EYVAN / "pyproject.toml").read_text()
-    assert pin in (_EYVAN / "requirements-dev.txt").read_text()
+    version = pin.split("==", 1)[1]
+    lock = tomllib.loads((_EYVAN / "uv.lock").read_text())
+    assert any(p.get("name") == "ruff" and p.get("version") == version for p in lock.get("package", []))
 
 
 def test_ci_enforces_import_boundaries_with_the_locked_dev_tool() -> None:
+    import tomllib
+
     steps = _workflow("ci.yaml")["jobs"]["python"]["steps"]
     assert any(step.get("run") == ".venv/bin/lint-imports" for step in steps)
-    assert "import-linter==" in (_EYVAN / "requirements-dev.txt").read_text()
+    lock = tomllib.loads((_EYVAN / "uv.lock").read_text())
+    assert any(p.get("name") == "import-linter" for p in lock.get("package", []))
 
 
 def test_ci_checks_scheduler_budgets_and_retains_nightly_ten_thousand_cell_samples() -> None:
@@ -261,13 +271,16 @@ def test_python_support_starts_at_311_and_the_ci_matrix_matches() -> None:
 
 
 def test_python_dependency_audit_uses_the_complete_hashed_export_without_pip_resolution() -> None:
+    import tomllib
+
     steps = _workflow("ci.yaml")["jobs"]["python"]["steps"]
     audit = next((step for step in steps if step.get("name") == "Python dependency audit"), None)
     assert audit is not None
     assert "--disable-pip" in audit["run"] and "--require-hashes" in audit["run"]
-    assert "--requirement requirements-docker.txt" in audit["run"]
+    assert "--requirement /tmp/requirements-runtime.txt" in audit["run"]
     assert "continue-on-error" not in audit
-    assert "pip-audit==2.10.1" in (_EYVAN / "requirements-dev.txt").read_text()
+    lock = tomllib.loads((_EYVAN / "uv.lock").read_text())
+    assert any(p.get("name") == "pip-audit" and p.get("version") == "2.10.1" for p in lock.get("package", []))
 
 
 def test_ci_fetches_the_immutable_wheel_upgrade_baseline() -> None:

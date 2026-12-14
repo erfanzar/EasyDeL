@@ -129,7 +129,9 @@ def test_rust_dataplane_dockerfile_defines_all_locked_targets() -> None:
         assert target in dockerfile
     for binary in ("eyvan-gateway", "eyvan-tracker", "eyvan-native-worker"):
         assert binary in dockerfile
-    assert "--require-hashes -r requirements-docker.txt" in dockerfile
+    assert "COPY pyproject.toml uv.lock ./" in dockerfile
+    assert "uv export --locked --no-emit-project --no-dev" in dockerfile
+    assert "--require-hashes -r /tmp/requirements-runtime.txt" in dockerfile
     assert "uv pip uninstall uv-build" in dockerfile
     assert ":latest" not in dockerfile
 

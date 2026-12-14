@@ -1166,14 +1166,15 @@ def test_workflow_separates_read_only_pr_and_environment_gated_release_lanes() -
         if step["name"] == "Build and smoke the exact wheel and sdist before OCI qualification"
     )
     assert "export UV_PYTHON_DOWNLOADS=never" in distribution_step["run"]
-    # The standalone repository has no uv workspace or lockfile: the wheel and
-    # sdist are built from the repo-root pyproject with the hash-pinned
-    # requirements-build.txt backend.
-    assert "--require-hashes -r requirements-build.txt" in distribution_step["run"]
+    # The standalone repository exports hash-pinned build and runtime requirements
+    # directly from uv.lock and installs them with --require-hashes.
+    assert "uv export --locked --no-emit-project --only-group eyvan-build" in distribution_step["run"]
+    assert "uv export --locked --no-emit-project --no-dev" in distribution_step["run"]
+    assert "--require-hashes -r /tmp/requirements-build.txt" in distribution_step["run"]
     assert "uv build --no-build-isolation --wheel --sdist --out-dir dist ." in distribution_step["run"]
     assert "smoke_distribution dist/eyvan-*.whl" in distribution_step["run"]
     assert "smoke_distribution dist/eyvan-*.tar.gz" in distribution_step["run"]
-    assert "--require-hashes -r requirements-build.txt -r requirements-docker.txt" in distribution_step["run"]
+    assert "--require-hashes -r /tmp/requirements-build.txt -r /tmp/requirements-runtime.txt" in distribution_step["run"]
     assert "EXPECTED_EYVAN_VERSION" in distribution_step["run"]
     assert "eyvan-migrate" in distribution_step["run"]
     governance_step = next(
@@ -1227,7 +1228,7 @@ def _release_step(step_name_prefix: str) -> dict[str, object]:
 
 def test_every_image_build_uses_the_repo_root_package_context() -> None:
     # The repository root is the package root: every Dockerfile copies
-    # dashboard/, requirements-*.txt, and eyvan/ relative to it and demands it
+    # dashboard/, pyproject.toml, uv.lock, and eyvan/ relative to it and demands it
     # as the build context; any other context kills all six builds at the
     # first COPY.
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "eyvan-oci-release.yaml").read_text())
@@ -1367,7 +1368,8 @@ def test_eyvan_publish_is_tag_gated_trusted_publishing_without_a_secret() -> Non
     assert "uv publish --trusted-publishing always" in content
     assert "secrets." not in content
     assert "gh release download" not in content
-    assert "--require-hashes -r requirements-build.txt" in content
+    assert "uv export --locked --no-emit-project --only-group eyvan-build" in content
+    assert "--require-hashes -r /tmp/requirements-build.txt" in content
     assert "eyvan-migrate" in content
 
 

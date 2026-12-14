@@ -19,8 +19,7 @@ from alembic.script import ScriptDirectory
 import eyvan.server.persistence.migrate as migrate
 
 EYVAN_ROOT = Path(__file__).resolve().parents[1]
-REQUIREMENTS_PATH = EYVAN_ROOT / "requirements-docker.txt"
-BUILD_REQUIREMENTS_PATH = EYVAN_ROOT / "requirements-build.txt"
+LOCK_PATH = EYVAN_ROOT / "uv.lock"
 
 
 def _normalize(name: str) -> str:
@@ -32,63 +31,54 @@ def _pyproject() -> dict[str, tp.Any]:
         return tomllib.load(handle)
 
 
-def _requirement_lines(path: Path) -> list[str]:
-    """Return logical requirement lines with backslash continuations joined."""
+def _lock_packages() -> dict[str, list[dict[str, tp.Any]]]:
+    with LOCK_PATH.open("rb") as handle:
+        document = tomllib.load(handle)
+    packages: dict[str, list[dict[str, tp.Any]]] = {}
+    for entry in document.get("package", []):
+        packages.setdefault(_normalize(entry["name"]), []).append(entry)
+    return packages
 
-    logical_lines: list[str] = []
-    buffer = ""
-    for raw_line in path.read_text().splitlines():
-        line = buffer + " " + raw_line.strip() if buffer else raw_line.strip()
-        if line.endswith("\\"):
-            buffer = line[:-1].rstrip()
+
+def _entry_has_sha256(entry: dict[str, tp.Any]) -> bool:
+    sdist_hash = str(entry.get("sdist", {}).get("hash", ""))
+    wheel_hashes = [str(wheel.get("hash", "")) for wheel in entry.get("wheels", [])]
+    return sdist_hash.startswith("sha256:") or any(h.startswith("sha256:") for h in wheel_hashes)
+
+
+def test_lockfile_exists_and_every_external_package_is_pinned_and_hashed() -> None:
+    assert LOCK_PATH.is_file(), "uv.lock is missing"
+    packages = _lock_packages()
+    assert packages, "uv.lock declares no packages"
+    eyvan_entries = packages.get("eyvan", [])
+    assert len(eyvan_entries) == 1
+    assert eyvan_entries[0]["version"] == _pyproject()["project"]["version"]
+    for name, entries in packages.items():
+        if name == "eyvan":
             continue
-        buffer = ""
-        if line:
-            logical_lines.append(line)
-    if buffer:
-        logical_lines.append(buffer)
-    return logical_lines
-
-
-def _pinned_requirements(path: Path) -> dict[str, str]:
-    pinned: dict[str, str] = {}
-    for line in _requirement_lines(path):
-        if line.startswith("#"):
-            continue
-        token = line.split()[0]
-        name, _, _version = token.partition("==")
-        pinned[_normalize(name)] = token
-    return pinned
-
-
-def test_requirements_docker_exists_and_every_line_is_pinned() -> None:
-    assert REQUIREMENTS_PATH.is_file(), "run: uv export --package eyvan --no-dev --no-emit-workspace --locked"
-    requirement_lines = [line for line in _requirement_lines(REQUIREMENTS_PATH) if not line.startswith("#")]
-    assert requirement_lines, "requirements-docker.txt has no requirement lines"
-    for line in requirement_lines:
-        token = line.split()[0]
-        assert "==" in token, f"requirement is not fully pinned: {token!r}"
-        assert "--hash=sha256:" in line, f"requirement is missing hashes: {token!r}"
+        for entry in entries:
+            assert entry.get("version"), f"locked package has no version: {name!r}"
+            assert _entry_has_sha256(entry), f"locked package is missing sha256 hashes: {name!r}"
 
 
 def test_build_backend_is_exactly_pinned_and_hashed() -> None:
     project = _pyproject()
     assert project["build-system"]["requires"] == ["uv_build==0.7.19"]
     assert project["dependency-groups"]["eyvan-build"] == ["uv-build==0.7.19"]
-    assert BUILD_REQUIREMENTS_PATH.is_file()
-    requirements = [line for line in _requirement_lines(BUILD_REQUIREMENTS_PATH) if not line.startswith("#")]
-    assert len(requirements) == 1
-    assert requirements[0].split()[0] == "uv-build==0.7.19"
-    assert "--hash=sha256:" in requirements[0]
+    packages = _lock_packages()
+    uv_build = packages.get("uv-build", [])
+    assert len(uv_build) == 1
+    assert uv_build[0]["version"] == "0.7.19"
+    assert _entry_has_sha256(uv_build[0])
 
 
 def test_requirements_cover_every_mandatory_pyproject_dependency() -> None:
     dependencies = _pyproject()["project"]["dependencies"]
     mandatory = {_normalize(re.match(r"[A-Za-z0-9_.-]+", dependency).group(0)) for dependency in dependencies}
     assert mandatory, "pyproject declares no mandatory dependencies"
-    pinned = _pinned_requirements(REQUIREMENTS_PATH)
-    missing = mandatory - pinned.keys()
-    assert not missing, f"mandatory dependencies missing from requirements-docker.txt: {sorted(missing)}"
+    locked = _lock_packages()
+    missing = mandatory - locked.keys()
+    assert not missing, f"mandatory dependencies missing from uv.lock: {sorted(missing)}"
 
 
 def test_published_dependency_contract_excludes_known_vulnerable_floors() -> None:
@@ -524,8 +514,14 @@ def test_dockerfiles_install_from_pinned_requirements() -> None:
     for name in ("Dockerfile", "Dockerfile.agent", "Dockerfile.worker"):
         content = (EYVAN_ROOT / name).read_text()
         assert "uv sync" not in content, f"{name} still re-resolves dependencies at image-build time"
-        assert "requirements-docker.txt" in content, f"{name} does not install the pinned runtime requirements"
-        assert "requirements-build.txt" in content, f"{name} does not install the pinned build backend"
+        assert "COPY pyproject.toml uv.lock ./" in content, f"{name} does not copy uv.lock"
+        assert "uv export --locked --no-emit-project --no-dev" in content, (
+            f"{name} does not export locked runtime requirements"
+        )
+        assert "uv export --locked --no-emit-project --only-group eyvan-build" in content, (
+            f"{name} does not export the locked build backend"
+        )
+        assert "--require-hashes" in content, f"{name} does not verify package hashes"
         assert "--no-build-isolation" in content, f"{name} still resolves an isolated build backend"
         assert "uv pip uninstall uv-build" in content, f"{name} leaves the build backend in the runtime image"
 
@@ -570,8 +566,9 @@ def test_package_smoke_builds_and_installs_both_artifact_types_outside_the_sourc
     assert "dist/*.whl" in script
     assert "dist/*.tar.gz" in script
     assert 'cd "${tmp}/outside-source"' in script
+    assert '"${UV_BIN}" export --locked --package eyvan --no-emit-workspace --only-group eyvan-build' in script
     assert '"${UV_BIN}" pip install' in script
-    assert '"${ROOT}/requirements-build.txt"' in script
+    assert '--require-hashes -r "${build_reqs}"' in script
     assert "--no-build-isolation" in script
     assert '"${venv}/bin/${entrypoint}" --help' in script
     assert "python -I" not in script  # invocation is the isolated venv path, not ambient Python

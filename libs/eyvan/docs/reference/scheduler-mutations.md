@@ -15,9 +15,10 @@ Create a new, empty scratch directory outside the main checkout:
 
 ```bash
 snapshot="$(mktemp -d)"
-rsync -a --exclude=__pycache__ eyvan tests pyproject.toml README.md requirements-dev.txt "$snapshot/"
+rsync -a --exclude=__pycache__ eyvan tests pyproject.toml uv.lock README.md "$snapshot/"
 cd "$snapshot"
-uvx --python 3.11 --from mutmut==3.7.0 --with-requirements requirements-dev.txt mutmut run --max-children 2
+uv export --locked --no-emit-project --extra dev -o "$snapshot/requirements-dev.txt"
+uvx --python 3.11 --from mutmut==3.7.0 --with-requirements "$snapshot/requirements-dev.txt" mutmut run --max-children 2
 uvx --python 3.11 --from mutmut==3.7.0 mutmut results
 ```
 
