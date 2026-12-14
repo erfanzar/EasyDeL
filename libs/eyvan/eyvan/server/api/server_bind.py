@@ -36,38 +36,36 @@ class ServerBindPolicy:
     @classmethod
     def from_host(cls, host: str) -> ServerBindPolicy:
         """Classify a literal IP bind address, treating hostnames as network-exposed."""
-
         normalized = host.strip()
         if not normalized:
             raise ValueError("server bind host must be a non-empty string")
         try:
-            address = ipaddress.ip_address(normalized)
+            exposure = (
+                ServerExposure.LOOPBACK if ipaddress.ip_address(normalized).is_loopback else ServerExposure.NETWORK
+            )
         except ValueError:
             exposure = ServerExposure.NETWORK
-        else:
-            exposure = ServerExposure.LOOPBACK if address.is_loopback else ServerExposure.NETWORK
         return cls(host=normalized, exposure=exposure)
 
     @property
     def is_loopback(self) -> bool:
-        """Return whether this policy binds only to a literal loopback address."""
-
         return self.exposure is ServerExposure.LOOPBACK
 
     @property
     def application_factory(self) -> str:
-        """Return the reload-safe Uvicorn factory matching this exposure."""
-
         return LOOPBACK_APP_FACTORY if self.is_loopback else NETWORK_APP_FACTORY
 
 
 def is_loopback_public_url(public_url: str) -> bool:
     """Return whether ``public_url`` names ``localhost`` or a literal loopback IP address."""
 
-    hostname = urlsplit(public_url.strip()).hostname
+    try:
+        hostname = (urlsplit(public_url.strip()).hostname or "").strip().lower()
+    except ValueError:
+        return False
     if not hostname:
         return False
-    if hostname.lower() == "localhost":
+    if hostname == "localhost":
         return True
     try:
         return ipaddress.ip_address(hostname).is_loopback
@@ -88,21 +86,13 @@ def loopback_unrestricted_callables(bind: ServerBindPolicy, settings: EyvanSetti
 
 
 def uvicorn_tls_kwargs(settings: EyvanSettings) -> dict[str, Any]:
-    """Return the uvicorn SSL keyword arguments for configured TLS material.
-
-    Empty when either file is unset: uvicorn then serves plaintext, which the
-    startup policy only permits for loopback binds or an explicit insecure
-    opt-in. Missing files on disk surface as uvicorn's own startup error.
-    """
+    """Return the uvicorn SSL keyword arguments for configured TLS material."""
 
     if not settings.tls_enabled:
         return {}
     assert settings.tls_cert_file is not None
     assert settings.tls_key_file is not None
-    return {
-        "ssl_certfile": str(settings.tls_cert_file),
-        "ssl_keyfile": str(settings.tls_key_file),
-    }
+    return {"ssl_certfile": str(settings.tls_cert_file), "ssl_keyfile": str(settings.tls_key_file)}
 
 
 __all__ = (

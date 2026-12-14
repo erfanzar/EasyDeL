@@ -3,45 +3,33 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""``eyvan-server bootstrap-admin``: the first fleet-admin invite, created on the plane host.
-
-A network-bound team plane refuses development headers, so nobody can sign in
-to create the first account over HTTP. Authority here is the ability to open
-the plane's own store with the plane's own configuration (database credentials
-or the owner-only local state file), which only the operator of the host has.
-
-Postgres planes (what a network bind requires) are bootstrapped while running.
-A local-document plane holds an exclusive lease, so it must be stopped first.
-The command prints exactly one secret: the one-time invite link.
-"""
+"""``eyvan-server bootstrap-admin``: create the first fleet-admin invite on the plane host."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import ipaddress
 import json
 import os
 import sys
 import typing as tp
 from dataclasses import replace
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from eyvan._internal.platform import load_platform_config, refuse_removed_team_variable, resolve_team_mode
 from eyvan.config import EyvanSettings, RepositoryBackend
+from eyvan.server.api.server_bind import is_loopback_public_url
 from eyvan.server.persistence.base import Repository
-from eyvan.server.persistence.local import LocalControlPlaneInUseError, LocalJsonRepository
 from eyvan.server.service.control_plane import ControlPlaneService
 from eyvan.server.service.errors import ConflictError, InputError
 
 
 class BootstrapError(RuntimeError):
-    """The first admin could not be bootstrapped; the message says why and what to do."""
+    """Raised when the first admin invite cannot be bootstrapped."""
 
 
 def _repository(settings: EyvanSettings) -> tuple[Repository, tp.Any]:
-    """Open the same durable store the plane uses, or refuse with the reason."""
+    """Open the durable store matching ``settings``, or raise ``BootstrapError``."""
 
     if settings.repository_backend is RepositoryBackend.MEMORY:
         raise BootstrapError(
@@ -49,9 +37,10 @@ def _repository(settings: EyvanSettings) -> tuple[Repository, tp.Any]:
             "from here would never reach it; run bootstrap-admin with the same EYVAN_* settings as the server"
         )
     if settings.repository_backend is RepositoryBackend.LOCAL:
+        from eyvan.server.persistence.local import LocalJsonRepository
         from eyvan.server.persistence.sqlite_migration import LocalSqliteRepository, resolve_local_sqlite_paths
 
-        sqlite_path, _legacy_json_path = resolve_local_sqlite_paths(settings.local_state_path)
+        sqlite_path, _ = resolve_local_sqlite_paths(settings.local_state_path)
         if sqlite_path.exists():
             sqlite_repo = LocalSqliteRepository(settings.local_state_path)
             return sqlite_repo, sqlite_repo.engine
@@ -75,6 +64,8 @@ async def bootstrap_admin(
             "or set `team: true` in the platform file, and use the same EYVAN_* settings as the server, or the "
             "link would point at a plane that does not serve invites"
         )
+    from eyvan.server.persistence.local import LocalControlPlaneInUseError
+
     repository, engine = _repository(settings)
     try:
         try:
@@ -104,51 +95,28 @@ async def bootstrap_admin(
     }
 
 
-def _is_loopback_url(url: str) -> bool:
-    """Return whether ``url`` addresses a literal loopback host or localhost."""
-
-    try:
-        hostname = (urlsplit(url.strip()).hostname or "").strip().lower()
-    except ValueError:
-        return False
-    if not hostname:
-        return False
-    if hostname == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(hostname).is_loopback
-    except ValueError:
-        return False
-
-
 def main(argv: tp.Sequence[str] | None = None) -> int:
-    """Run ``eyvan-server bootstrap-admin``; returns a process exit status."""
-
+    """Run ``eyvan-server bootstrap-admin`` and return a process exit code."""
     parser = argparse.ArgumentParser(
         prog="eyvan-server bootstrap-admin",
         description="Create the first fleet-admin invite on a team-mode plane that has no accounts yet.",
     )
     parser.add_argument("--username", required=True, help="User name for the admin account (e.g. operator).")
     parser.add_argument(
-        "--email",
-        help="Label stored on the account; nobody is emailed. Defaults to USERNAME@localhost.invalid.",
+        "--email", help="Label stored on the account; nobody is emailed. Defaults to USERNAME@localhost.invalid."
     )
     parser.add_argument("--public-url", help="Base URL people open (defaults to EYVAN_PUBLIC_URL).")
-    parser.add_argument(
-        "--local-state-path",
-        type=Path,
-        help="State document of a local-backend plane (default ~/.eyvan/control-plane.json, or a "
-        "supervised daemon profile's control-plane.json).",
-    )
-    parser.add_argument(
-        "--team",
-        action="store_true",
-        help="The plane runs `eyvan-server --team` (not needed when the platform file says `team: true`).",
-    )
+    parser.add_argument("--local-state-path", type=Path, help="State document of a local-backend plane.")
+    parser.add_argument("--team", action="store_true", help="The plane runs `eyvan-server --team`.")
     parser.add_argument("--json", action="store_true", help="Emit the result as JSON.")
     args = parser.parse_args(argv)
     username = args.username.strip().lower()
     email = args.email or f"{username}@localhost.invalid"
+
+    def _fail(msg: object) -> int:
+        print(f"bootstrap-admin: {msg}", file=sys.stderr)
+        return 1
+
     try:
         refuse_removed_team_variable()
         settings = EyvanSettings.from_env()
@@ -156,37 +124,29 @@ def main(argv: tp.Sequence[str] | None = None) -> int:
             settings, flag=args.team, platform=load_platform_config(settings.platform_config_path)
         )
     except ValueError as exc:
-        print(f"bootstrap-admin: {exc}", file=sys.stderr)
-        return 1
+        return _fail(exc)
     backend_configured = "EYVAN_REPOSITORY_BACKEND" in os.environ
     if args.local_state_path is not None:
         if backend_configured and settings.repository_backend is not RepositoryBackend.LOCAL:
-            print(
-                f"bootstrap-admin: --local-state-path conflicts with "
-                f"EYVAN_REPOSITORY_BACKEND={settings.repository_backend.value}",
-                file=sys.stderr,
+            return _fail(
+                f"--local-state-path conflicts with EYVAN_REPOSITORY_BACKEND={settings.repository_backend.value}"
             )
-            return 1
         settings = replace(
-            settings,
-            repository_backend=RepositoryBackend.LOCAL,
-            local_state_path=args.local_state_path.expanduser(),
+            settings, repository_backend=RepositoryBackend.LOCAL, local_state_path=args.local_state_path.expanduser()
         )
-    elif not backend_configured and _is_loopback_url(args.public_url or settings.public_url):
-        # Match eyvan-server's loopback startup default (server_startup.py):
-        # an unconfigured loopback plane persists to local JSON, not memory.
+    elif not backend_configured and is_loopback_public_url(args.public_url or settings.public_url):
         settings = replace(settings, repository_backend=RepositoryBackend.LOCAL)
     try:
         result = asyncio.run(bootstrap_admin(settings, email=email, username=username, public_url=args.public_url))
     except BootstrapError as exc:
-        print(f"bootstrap-admin: {exc}", file=sys.stderr)
-        return 1
+        return _fail(exc)
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:
-        print(f"first admin invite for {result['username']} (expires {result['expires_at']})")
-        print("open this link once, privately, and choose a password:")
-        print(f"  {result['url']}")
+        print(
+            f"first admin invite for {result['username']} (expires {result['expires_at']})\n"
+            f"open this link once, privately, and choose a password:\n  {result['url']}"
+        )
     return 0
 
 

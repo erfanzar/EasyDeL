@@ -12,7 +12,6 @@ import subprocess
 import typing as tp
 from pathlib import Path
 
-import yaml
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi import Path as ApiPath
 
@@ -30,26 +29,20 @@ _JobId = tp.Annotated[str, ApiPath(pattern=JOB_ID_PATTERN)]
 def _fleet_cell_states(
     pools: tp.Sequence[CapacityPoolRecord], cells: tp.Sequence[CellRecord]
 ) -> dict[str, dict[str, tp.Any]]:
-    """Return what each connected fleet's cells are actually doing, keyed by fleet name.
-
-    ``ready`` means a cell can take work now; ``connecting`` means a cell exists
-    but is not ready yet; ``failing`` means the newest attempts failed and the
-    pool is retrying (with the last error and when it retries); ``waiting``
-    means the pool exists but has no live cell and no recent failure.
-    """
+    """Return each connected fleet's live cell state and recent backoff summary."""
 
     from eyvan.capacity.acquisition_backoff import pool_acquisition_backoffs
 
     now = utcnow()
     pool_fleet = {pool.id: pool.fleet_name for pool in pools}
     backoffs = pool_acquisition_backoffs(pools, (cell for cell in cells if cell.pool_id in pool_fleet), now)
+    by_fleet: dict[str, list[CellRecord]] = {fleet: [] for fleet in pool_fleet.values()}
+    for cell in cells:
+        if (fleet := pool_fleet.get(cell.pool_id or "")) is not None and cell.state is not CellState.DELETED:
+            by_fleet[fleet].append(cell)
     states: dict[str, dict[str, tp.Any]] = {}
-    for fleet in set(pool_fleet.values()):
-        fleet_cells = [cell for cell in cells if pool_fleet.get(cell.pool_id or "") == fleet]
-        live = [cell for cell in fleet_cells if cell.state is not CellState.DELETED]
-        streaks = [
-            streak for pool_id, streak in backoffs.items() if pool_fleet.get(pool_id) == fleet and streak.recent(now)
-        ]
+    for fleet, live in by_fleet.items():
+        streaks = [s for pid, s in backoffs.items() if pool_fleet.get(pid) == fleet and s.recent(now)]
         streak = min(streaks, key=lambda s: s.next_attempt_at) if streaks else None
         if any(cell.state is CellState.READY for cell in live):
             state = "ready"
@@ -57,38 +50,38 @@ def _fleet_cell_states(
             cell.state is CellState.REGISTERING and not cell.availability.consecutive_failures for cell in live
         ):
             state = "failing"
-        elif live:
-            state = "connecting"
         else:
-            state = "waiting"
-        failing = state == "failing" and streak is not None
+            state = "connecting" if live else "waiting"
+        fail = streak if state == "failing" else None
         states[fleet] = {
             "cell_state": state,
-            "last_error": streak.last_error if failing and streak is not None else None,
-            "next_attempt_at": (streak.next_attempt_at.isoformat() if failing and streak is not None else None),
+            "last_error": fail.last_error if fail is not None else None,
+            "next_attempt_at": fail.next_attempt_at.isoformat() if fail is not None else None,
         }
     return states
 
 
 def _summary(plan: dict[str, tp.Any]) -> dict[str, tp.Any]:
-    """Extract display facts from the CLI's fleet YAML, without inventing defaults."""
+    """Extract display facts from the CLI's fleet YAML without inventing defaults."""
 
+    import yaml
+
+    hosts = len(plan.get("endpoints", []))
     try:
         fleet = yaml.safe_load(plan.get("fleet_yaml", ""))
-        pools = fleet.get("pools", {})
-        pool = next(iter(pools.values()), {})
+        pool = next(iter(fleet.get("pools", {}).values()), {})
         return {
             "shape": pool.get("accelerator_type"),
-            "hosts": len(plan.get("endpoints", [])),
+            "hosts": hosts,
             "capacity_class": fleet.get("capacity_class"),
             "endpoint_mode": pool.get("provider_options", {}).get("endpoint_mode"),
         }
     except (yaml.YAMLError, AttributeError, TypeError):
-        return {"shape": None, "hosts": len(plan.get("endpoints", [])), "capacity_class": None, "endpoint_mode": None}
+        return {"shape": None, "hosts": hosts, "capacity_class": None, "endpoint_mode": None}
 
 
 def is_loopback_development(server_bind: ServerBindPolicy, settings: EyvanSettings) -> bool:
-    """Whether this plane supports local attachments, independent of caller permissions."""
+    """Return whether this plane supports local attachments."""
 
     return server_bind.is_loopback and settings.dev_auth_enabled
 
@@ -96,7 +89,7 @@ def is_loopback_development(server_bind: ServerBindPolicy, settings: EyvanSettin
 def register_attachment_routes(
     app: FastAPI, *, settings: EyvanSettings, service: ControlPlaneService, server_bind: ServerBindPolicy
 ) -> None:
-    """Register local CLI operations, always guarded before disk or subprocess I/O."""
+    """Register local attachment routes, guarded before any disk or subprocess I/O."""
 
     def authorize(principal: Principal) -> None:
         service.authorizer.require(principal, Permission.MANAGE_FLEET)
@@ -110,8 +103,6 @@ def register_attachment_routes(
             )
 
     def plane_url(request: Request) -> str:
-        # The ASGI listening socket is authoritative, never an untrusted Host or
-        # forwarded-host header that could redirect a privileged CLI operation.
         server = request.scope.get("server")
         if server is None:
             raise HTTPException(status_code=503, detail="Cannot resolve the local plane's listening port.")
@@ -119,7 +110,6 @@ def register_attachment_routes(
         return f"{'https' if settings.tls_enabled else 'http'}://{host}:{server[1]}"
 
     def jobs(request: Request) -> AttachmentJobs:
-        # A test/embedding seam, not a new environment configuration surface.
         directory: Path | None = getattr(request.app.state, "attachments_directory", None)
         return AttachmentJobs(directory)
 
@@ -129,7 +119,6 @@ def register_attachment_routes(
     @app.post("/api/v1/attachments/plan", tags=["attachments"])
     async def attachment_plan(request: Request, body: AttachmentRequest, principal: _Principal) -> dict[str, tp.Any]:
         """Preview an existing TPU/SSH attachment without mutating the host or fleet."""
-
         authorize(principal)
         try:
             plan = await asyncio.to_thread(run_plan, payload(request, body, principal))
@@ -145,25 +134,18 @@ def register_attachment_routes(
     @app.post("/api/v1/attachments", status_code=202, tags=["attachments"])
     async def start_attachment(request: Request, body: AttachmentRequest, principal: _Principal) -> dict[str, tp.Any]:
         """Start a durable detached CLI job that survives local plane redeployment."""
-
         authorize(principal)
         return await asyncio.to_thread(jobs(request).start, payload(request, body, principal))
 
     @app.get("/api/v1/attachments", tags=["attachments"])
     async def recent_attachments(request: Request, principal: _Principal) -> dict[str, tp.Any]:
         """List recent local attachment jobs with their progress and terminal result."""
-
         authorize(principal)
         return {"jobs": await asyncio.to_thread(jobs(request).recent, url=plane_url(request))}
 
     @app.get("/api/v1/attachments/discovered", tags=["attachments"])
     async def discovered_tpus(request: Request, principal: _Principal) -> dict[str, tp.Any]:
-        """List every TPU VM the machine owner's gcloud account can see, with its fleet name.
-
-        Served from the read-only discovery index the local plane refreshes every
-        few minutes; a stale index is refreshed in the background, never inline.
-        """
-
+        """List discovered TPU VMs with their live connected fleet cell state."""
         authorize(principal)
         from eyvan.capacity.providers.gcp.tpu_discovery import DiscoveryIndex, refresh_in_background
 
@@ -176,19 +158,16 @@ def register_attachment_routes(
             return {"discovered_at": None, "tpus": [], "skipped": {}, "projects": []}
         states = _fleet_cell_states(pools, await service.list_cells(principal))
         document = snapshot.as_document()
+        _EMPTY = {"cell_state": None, "last_error": None, "next_attempt_at": None}
         for tpu in document["tpus"]:
             state = states.get(tpu["fleet"])
-            tpu["connected"] = state is not None
-            tpu["cell_state"] = None if state is None else state["cell_state"]
-            tpu["last_error"] = None if state is None else state["last_error"]
-            tpu["next_attempt_at"] = None if state is None else state["next_attempt_at"]
+            tpu.update(connected=state is not None, **(state if state is not None else _EMPTY))
         document.pop("version", None)
         return document
 
     @app.get("/api/v1/attachments/{attachment_id}", tags=["attachments"])
     async def get_attachment(request: Request, attachment_id: _JobId, principal: _Principal) -> dict[str, tp.Any]:
-        """Read durable progress even after the application process has restarted."""
-
+        """Read durable attachment job progress."""
         authorize(principal)
         try:
             return await asyncio.to_thread(jobs(request).get, attachment_id)
