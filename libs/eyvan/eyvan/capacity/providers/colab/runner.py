@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import tempfile
 import typing as tp
@@ -234,6 +235,7 @@ import datetime
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -287,8 +289,9 @@ def _run_setup(job_dir: Path, setup: dict[str, object], env: dict[str, str], log
     os.chmod(script_path, 0o700)
     raw_args = setup.get("args")
     args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+    shell_bin = shutil.which("bash") or "/bin/sh"
     proc = subprocess.run(
-        ["/bin/sh", str(script_path), *args],
+        [shell_bin, str(script_path), *args],
         stdin=subprocess.DEVNULL,
         stdout=log_fd,
         stderr=log_fd,
@@ -386,6 +389,16 @@ def _run(job_dir: Path) -> int:
         for k, v in raw_env.items():
             if isinstance(k, str) and isinstance(v, str):
                 env[k] = v
+
+    raw_python_bin = spec.get("python_bin")
+    if isinstance(raw_python_bin, str) and raw_python_bin.strip():
+        py_path = Path(raw_python_bin.strip())
+        bin_dir = str(py_path.parent)
+        existing_path = env.get("PATH", "")
+        if bin_dir and bin_dir not in existing_path.split(os.pathsep):
+            env["PATH"] = f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+        if (py_path.parent.parent / "pyvenv.cfg").is_file():
+            env["VIRTUAL_ENV"] = str(py_path.parent.parent)
 
     cwd = str(spec.get("cwd")) if isinstance(spec.get("cwd"), str) and spec.get("cwd") else str(job_dir)
     os.makedirs(cwd, exist_ok=True)
@@ -644,6 +657,7 @@ def stage_and_launch_job(
     env: tp.Mapping[str, str] | None = None,
     cwd: str | None = None,
     setup: tp.Mapping[str, tp.Any] | None = None,
+    python_bin: str | None = None,
     extra_files: tp.Mapping[str, bytes] | None = None,
     timeout_s: float = 120.0,
 ) -> dict[str, tp.Any]:
@@ -669,6 +683,8 @@ def stage_and_launch_job(
         spec["shell_command"] = shell_command
     if setup is not None:
         spec["setup"] = dict(setup)
+    if python_bin is not None and python_bin.strip():
+        spec["python_bin"] = python_bin.strip()
 
     with tempfile.TemporaryDirectory(prefix="eyvan-colab-stage-") as staging_root:
         stage_dir = Path(staging_root)
@@ -737,6 +753,112 @@ def poll_remote_job(
     )
     out = runtime.ssh_run(session, ("python3", "-c", probe_script, validated_dir), timeout_s=timeout_s)
     return _extract_last_json_object(out.stdout)
+
+
+_COLAB_LOG_CURSOR_RE = re.compile(r"^b(0|[1-9][0-9]*)$")
+
+
+def read_remote_log_page(
+    runtime: ColabCliRuntime,
+    session: str,
+    *,
+    job_dir: str,
+    after: str = "",
+    limit: int = 200,
+    is_terminal: bool = False,
+    max_bytes: int = _MAX_LOG_BYTES_DEFAULT,
+    timeout_s: float = 30.0,
+) -> tuple[tuple[tuple[str, str], ...], str, bool, str]:
+    """Read incremental lines from ``<job_dir>/job.log`` starting after byte cursor ``after``.
+
+    Returns ``(records, next_cursor, unavailable, detail)`` where each record is
+    ``(line_text, cursor)`` using ``b<byte_offset>`` cursors.
+    """
+
+    validated_dir = validate_colab_remote_path(job_dir)
+    if not after:
+        offset = 0
+    elif (match := _COLAB_LOG_CURSOR_RE.fullmatch(after)) is None:
+        return (), after, True, f"invalid colab-cli log cursor {after!r}"
+    else:
+        offset = int(match.group(1))
+
+    max_lines = max(1, int(limit))
+    byte_cap = max(1, int(max_bytes))
+    page_script = "\n".join(
+        (
+            "import json, os, sys",
+            "from pathlib import Path",
+            "p = Path(sys.argv[1]) / 'job.log'",
+            "offset = int(sys.argv[2])",
+            "max_lines = int(sys.argv[3])",
+            "byte_cap = int(sys.argv[4])",
+            "is_terminal = sys.argv[5] == '1'",
+            "if not p.is_file():",
+            "    if offset > 0:",
+            "        print(json.dumps({'unavailable': True, 'detail': f'colab log missing after cursor b{offset}'}))",
+            "    else:",
+            "        print(json.dumps({'unavailable': False, 'records': [], 'next_cursor': ''}))",
+            "    sys.exit(0)",
+            "with p.open('rb') as f:",
+            "    size = os.fstat(f.fileno()).st_size",
+            "    if offset > size:",
+            "        msg = f'colab log cursor b{offset} exceeds size {size}'",
+            "        print(json.dumps({'unavailable': True, 'detail': msg}))",
+            "        sys.exit(0)",
+            "    if offset == size:",
+            "        cur = f'b{offset}' if offset else ''",
+            "        print(json.dumps({'unavailable': False, 'records': [], 'next_cursor': cur}))",
+            "        sys.exit(0)",
+            "    f.seek(offset)",
+            "    records = []",
+            "    read_total = 0",
+            "    while len(records) < max_lines and read_total < byte_cap:",
+            "        raw = f.readline(byte_cap - read_total)",
+            "        if not raw:",
+            "            break",
+            "        if not raw.endswith(b'\\n') and offset + len(raw) >= size and not is_terminal:",
+            "            break",
+            "        offset += len(raw)",
+            "        read_total += len(raw)",
+            "        msg = raw.rstrip(b'\\r\\n').decode('utf-8', errors='replace')",
+            "        records.append([msg, f'b{offset}'])",
+            "    nxt = records[-1][1] if records else (f'b{offset}' if offset else '')",
+            "    print(json.dumps({'unavailable': False, 'records': records, 'next_cursor': nxt}))",
+        )
+    )
+    out = runtime.ssh_run(
+        session,
+        (
+            "python3",
+            "-c",
+            page_script,
+            validated_dir,
+            str(offset),
+            str(max_lines),
+            str(byte_cap),
+            "1" if is_terminal else "0",
+        ),
+        check=False,
+        timeout_s=timeout_s,
+    )
+    if out.returncode != 0:
+        detail = (out.stderr or out.stdout or f"colab log probe exited {out.returncode}").strip()
+        return (), after, True, detail[:300]
+    try:
+        payload = _extract_last_json_object(out.stdout)
+    except RuntimeError as exc:
+        return (), after, True, str(exc)
+    if payload.get("unavailable"):
+        return (), after, True, str(payload.get("detail") or "colab log unavailable")
+    raw_records = payload.get("records")
+    parsed: list[tuple[str, str]] = []
+    if isinstance(raw_records, list):
+        for item in raw_records:
+            if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], str):
+                parsed.append((item[0], item[1]))
+    next_cursor = str(payload.get("next_cursor") or after)
+    return tuple(parsed), next_cursor, False, ""
 
 
 def read_remote_logs(
@@ -873,6 +995,7 @@ __all__ = (
     "ensure_colab_python_env",
     "poll_remote_job",
     "read_remote_checkpoint_uri",
+    "read_remote_log_page",
     "read_remote_logs",
     "remote_job_dir",
     "signal_remote_job",

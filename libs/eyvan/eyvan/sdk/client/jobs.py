@@ -346,6 +346,8 @@ class ColabConfig(_BaseAcceleratorConfig):
     colab_bin: str | None = None
     state_dir: str | None = None
     poll_interval_s: float = 1.0
+    stream_logs: bool = False
+    retry_backoff_s: float = 1.0
 
     _label: tp.ClassVar[str] = "Colab"
     _multi_worker: tp.ClassVar[bool] = False
@@ -383,6 +385,14 @@ class ColabConfig(_BaseAcceleratorConfig):
             or self.poll_interval_s <= 0
         ):
             raise ValueError("Colab poll_interval_s must be a positive number")
+        if not isinstance(self.stream_logs, bool):
+            raise ValueError("Colab stream_logs must be a boolean")
+        if (
+            isinstance(self.retry_backoff_s, bool)
+            or not isinstance(self.retry_backoff_s, (int, float))
+            or self.retry_backoff_s < 0
+        ):
+            raise ValueError("Colab retry_backoff_s must be a non-negative number")
 
 
 @dataclass(frozen=True, slots=True)

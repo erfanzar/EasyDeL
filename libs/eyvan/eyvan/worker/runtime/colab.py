@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import time
 import typing as tp
 from contextlib import ExitStack
@@ -30,8 +31,11 @@ from eyvan.capacity.providers.colab.cli import (
     parse_colab_endpoint,
 )
 from eyvan.capacity.providers.colab.runner import (
+    COLAB_REMOTE_ROOT,
+    ensure_colab_python_env,
     poll_remote_job,
     read_remote_checkpoint_uri,
+    read_remote_log_page,
     read_remote_logs,
     remote_job_dir,
     signal_remote_job,
@@ -40,7 +44,80 @@ from eyvan.capacity.providers.colab.runner import (
 from eyvan.worker.runtime import _runtime_common as _rc
 from eyvan.worker.runtime._runtime_common import TERMINAL_STATES as _TERMINAL_STATES
 from eyvan.worker.runtime._runtime_common import utcnow as _utcnow
+from eyvan.worker.runtime.log_records import LogPage, LogRecord
+from eyvan.worker.runtime.oci_callable_stager import (
+    OCI_CALLABLE_RUNNER_FILENAME,
+    OCI_DEPENDENCY_ENTRY_FILENAME,
+    OCI_WORKSPACE_ENTRY_FILENAME,
+    stage_oci_callable_runner,
+)
 from eyvan.worker.runtime.preemption import CHECKPOINT_RECEIPT_PATH_ENV, RECLAIM_NOTICE_PATH_ENV
+
+COLAB_STAGED_RUNNER_DIR = f"{COLAB_REMOTE_ROOT}/staged-runner"
+_STAGED_MODULES: tp.Final[dict[str, str]] = {
+    "eyvan.worker.runtime.callable_worker": OCI_CALLABLE_RUNNER_FILENAME,
+    "eyvan.worker.runtime.dependency_entry": OCI_DEPENDENCY_ENTRY_FILENAME,
+    "eyvan.worker.runtime.workspace_entry": OCI_WORKSPACE_ENTRY_FILENAME,
+}
+
+
+def rewrite_colab_staged_entrypoint(
+    entrypoint: str,
+    *,
+    staged_dir: str = COLAB_STAGED_RUNNER_DIR,
+) -> tuple[str, bool, bool]:
+    """Rewrite Eyvan module invocations to standalone staged scripts on Colab.
+
+    Returns ``(rewritten_entrypoint, used_staged_runner, needs_cloudpickle)``.
+    """
+
+    if not any(mod in entrypoint for mod in _STAGED_MODULES):
+        return entrypoint, False, False
+    try:
+        parts = shlex.split(entrypoint)
+    except ValueError:
+        return entrypoint, False, False
+
+    rewritten: list[str] = []
+    changed = False
+    needs_cloudpickle = False
+    idx = 0
+    while idx < len(parts):
+        token = parts[idx]
+        if token == "-m" and idx + 1 < len(parts) and parts[idx + 1] in _STAGED_MODULES:
+            mod = parts[idx + 1]
+            # Normalize bare 'python' to 'python3' and drop '-I' (isolated mode omits the
+            # script's sibling directory from sys.path, blocking staged imports like callable_protocol).
+            drop_indices: list[int] = []
+            for back in range(len(rewritten) - 1, max(-1, len(rewritten) - 4), -1):
+                if rewritten[back] == "python":
+                    rewritten[back] = "python3"
+                    break
+                if rewritten[back] == "-I":
+                    drop_indices.append(back)
+                    continue
+                if not rewritten[back].startswith("-"):
+                    break
+            for drop_idx in drop_indices:
+                del rewritten[drop_idx]
+            rewritten.append(f"{staged_dir}/{_STAGED_MODULES[mod]}")
+            changed = True
+            if mod == "eyvan.worker.runtime.callable_worker":
+                needs_cloudpickle = True
+            idx += 2
+            continue
+        if token == "-c" and idx + 1 < len(parts) and any(mod in parts[idx + 1] for mod in _STAGED_MODULES):
+            inner, inner_changed, inner_cp = rewrite_colab_staged_entrypoint(parts[idx + 1], staged_dir=staged_dir)
+            rewritten.append(token)
+            rewritten.append(inner)
+            changed = changed or inner_changed
+            needs_cloudpickle = needs_cloudpickle or inner_cp
+            idx += 2
+            continue
+        rewritten.append(token)
+        idx += 1
+
+    return (shlex.join(rewritten) if changed else entrypoint), changed, needs_cloudpickle
 
 
 def _atomic_write_json(path: Path, value: tp.Mapping[str, JsonValue]) -> None:
@@ -106,6 +183,26 @@ class ColabExecutionDriver:
             )
         )
         self._lock = RLock()
+        self._staged_uploaded = False
+        self._cloudpickle_verified = False
+
+    def _ensure_staged_runner(self, *, need_cloudpickle: bool) -> None:
+        with self._lock:
+            if not self._staged_uploaded:
+                local_staged = self.state_dir / "staged-runner"
+                stage_oci_callable_runner(local_staged)
+                self.runtime.upload(self.session, local_staged, COLAB_STAGED_RUNNER_DIR, recursive=True)
+                self._staged_uploaded = True
+            if need_cloudpickle and not self._cloudpickle_verified:
+                ensure_colab_python_env(
+                    self.runtime,
+                    self.session,
+                    target_python=None,
+                    dependencies=(),
+                    match_python_version=False,
+                    require_cloudpickle=True,
+                )
+                self._cloudpickle_verified = True
 
     def _record_path(self, remote_id: str) -> Path:
         return self.records_dir / f"{_rc.record_name(remote_id)}.json"
@@ -137,6 +234,12 @@ class ColabExecutionDriver:
         environment.setdefault(RECLAIM_NOTICE_PATH_ENV, f"{rdir}/reclaim.notice.json")
         environment.setdefault(CHECKPOINT_RECEIPT_PATH_ENV, f"{rdir}/checkpoint.receipt.json")
         environment.setdefault("EYVAN_COLAB_SESSION", self.session)
+        rewritten_entrypoint, used_staged, needs_cloudpickle = rewrite_colab_staged_entrypoint(entrypoint)
+        cross_region_armed = (environment.get("EYVAN_CROSS_REGION_POLICY") or "").strip().lower() in {"warn", "ban"}
+        if used_staged or cross_region_armed:
+            self._ensure_staged_runner(need_cloudpickle=needs_cloudpickle)
+            if cross_region_armed:
+                _rc.prepend_pythonpath(environment, COLAB_STAGED_RUNNER_DIR)
 
         with self._lock, ExitStack() as publication_locks:
             if (existing := _read_record(record_path)) is not None:
@@ -172,7 +275,7 @@ class ColabExecutionDriver:
                         self.runtime,
                         self.session,
                         job_dir=rdir,
-                        shell_command=entrypoint,
+                        shell_command=rewritten_entrypoint,
                         env=environment,
                     )
                 except BaseException as exc:
@@ -405,6 +508,31 @@ class ColabExecutionDriver:
         except CapacityProviderError:
             return ""
 
+    def log_page(self, remote_id: str, *, after: str = "", limit: int = 200) -> LogPage:
+        record = _read_record(self._record_path(remote_id))
+        if record is None:
+            return LogPage(unavailable=True, detail="no durable execution record")
+        rdir = str(record.get("remote_job_dir") or remote_job_dir(remote_id))
+        is_terminal = _persisted_status(remote_id, record) in _TERMINAL_STATES
+        pid = _rc.positive_int(record.get("child_pid"))
+        try:
+            raw_records, next_cursor, unavailable, detail = read_remote_log_page(
+                self.runtime,
+                self.session,
+                job_dir=rdir,
+                after=after,
+                limit=limit,
+                is_terminal=is_terminal,
+            )
+        except CapacityProviderError as exc:
+            return LogPage(unavailable=True, detail=exc.diagnostic)
+        if unavailable:
+            return LogPage(unavailable=True, detail=detail)
+        return LogPage(
+            records=tuple(LogRecord(msg, "stdout", None, cursor, 0, pid) for msg, cursor in raw_records),
+            next_cursor=next_cursor,
+        )
+
     def process_status(self, remote_id: str) -> JsonObject:
         record = _read_record(self._record_path(remote_id))
         if record is None:
@@ -424,4 +552,4 @@ class ColabExecutionDriver:
         return None
 
 
-__all__ = ("ColabExecutionDriver",)
+__all__ = ("COLAB_STAGED_RUNNER_DIR", "ColabExecutionDriver", "rewrite_colab_staged_entrypoint")

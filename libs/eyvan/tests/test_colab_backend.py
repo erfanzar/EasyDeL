@@ -52,9 +52,17 @@ from eyvan.records import CapacityClass, WorkloadState
 from eyvan.sdk.client.jobs import EyvanJobError, is_driver_580_unsupported_gpu, placement_error_labels
 from eyvan.sdk.colab import _ACTIVE_EPHEMERAL_SESSIONS, DirectColabJobBackend, submit_direct_colab_callable
 from eyvan.sdk.execution import ExecutionContext
-from eyvan.worker.runtime.callable_protocol import dump_callable
-from eyvan.worker.runtime.colab import ColabExecutionDriver
-from eyvan.worker.runtime.registry import DEFAULT_EXECUTION_RUNTIMES, ExecutionDriverResolver
+from eyvan.worker.runtime.callable_protocol import dump_callable, load_result
+from eyvan.worker.runtime.colab import (
+    COLAB_STAGED_RUNNER_DIR,
+    ColabExecutionDriver,
+    rewrite_colab_staged_entrypoint,
+)
+from eyvan.worker.runtime.registry import (
+    DEFAULT_EXECUTION_RUNTIMES,
+    ExecutionDriverResolver,
+    StructuredLogExecutionDriver,
+)
 
 _FAKE_COLAB_CLI_BODY = textwrap.dedent(
     """\
@@ -243,6 +251,11 @@ _FAKE_COLAB_CLI_BODY = textwrap.dedent(
                         spec["argv"] = [
                             str(a).replace("/tmp/eyvan", str(sroot / "tmp" / "eyvan")) for a in spec["argv"]
                         ]
+                    if isinstance(spec.get("shell_command"), str):
+                        sc = spec["shell_command"].replace("/tmp/eyvan", str(sroot / "tmp" / "eyvan"))
+                        if sc.startswith("python3 "):
+                            sc = sys.executable + sc[len("python3") :]
+                        spec["shell_command"] = sc
                     if isinstance(spec.get("env"), dict):
                         spec["env"] = {
                             k: str(v).replace("/tmp/eyvan", str(sroot / "tmp" / "eyvan"))
@@ -990,3 +1003,259 @@ def test_fleet_config_supports_colab_backend_and_rejects_mismatches() -> None:
                 },
             }
         )
+
+
+@pytest.mark.fast
+def test_direct_colab_bash_setup_with_pipefail_and_venv_path(fake_colab_bin: Path, tmp_path: Path) -> None:
+    """Bash setup scripts (such as EasyDeLSetup using set -euo pipefail) run under bash with target Python PATH."""
+
+    state_dir = tmp_path / "bash-setup-state"
+    bash_setup = textwrap.dedent(
+        """\
+        #!/usr/bin/env bash
+        set -euo pipefail
+        items=(alpha beta)
+        if [[ "${items[1]}" == "beta" ]]; then
+            echo "bash-setup-ok path_head=${PATH%%:*}"
+        fi
+        """
+    )
+
+    @execute(
+        ColabConfig(
+            type=COLAB_GPUS.T4,
+            colab_bin=str(fake_colab_bin),
+            state_dir=str(state_dir),
+            setup=bash_setup,
+            poll_interval_s=0.05,
+        ),
+        workspace=False,
+    )
+    def check_env() -> str:
+        return os.environ["PATH"].split(os.pathsep)[0]
+
+    job = check_env.submit()
+    head = job.result(timeout=30.0)
+    assert head == str(Path(sys.executable).parent)
+    assert f"bash-setup-ok path_head={head}" in job.logs()
+    assert _read_colab_state(state_dir)["sessions"] == {}
+
+
+@pytest.mark.fast
+def test_direct_colab_live_log_streaming_and_retries(fake_colab_bin: Path, tmp_path: Path) -> None:
+    """Phase 1 direct Colab streams incremental logs and honors failure + preemption retry budgets."""
+
+    state_dir = tmp_path / "retry-stream-state"
+    streamed: list[str] = []
+    backend = DirectColabJobBackend()
+
+    # 1) Live log streaming captures every emitted line before ephemeral teardown.
+    cfg_stream = ColabConfig(
+        type=COLAB_GPUS.L4,
+        colab_bin=str(fake_colab_bin),
+        state_dir=str(state_dir),
+        poll_interval_s=0.03,
+        stream_logs=True,
+        retry_backoff_s=0.01,
+    )
+
+    def _emit_three() -> str:
+        for step in (1, 2, 3):
+            print(f"stream-line-{step}", flush=True)
+            time.sleep(0.05)
+        return "streamed-ok"
+
+    job_stream = submit_direct_colab_callable(
+        config=cfg_stream,
+        callable_name="emit_three",
+        artifact=dump_callable(_emit_three),
+        backend=backend,
+        log_sink=streamed.append,
+    )
+    assert job_stream.result(timeout=30.0) == "streamed-ok"
+    assert [line for line in streamed if line.startswith("stream-line-")] == [
+        "stream-line-1",
+        "stream-line-2",
+        "stream-line-3",
+    ]
+    assert _read_colab_state(state_dir)["sessions"] == {}
+
+    # 2) Failure retry: fails on attempt 1, succeeds on attempt 2 only when max_failure_retries >= 1.
+    def _flaky() -> int:
+        attempt = int(os.environ.get("EYVAN_ATTEMPT", "1"))
+        print(f"attempt={attempt}", flush=True)
+        if attempt < 2:
+            raise RuntimeError("transient first attempt failure")
+        return 99
+
+    cfg_no_retry = ColabConfig(
+        type=COLAB_GPUS.T4,
+        colab_bin=str(fake_colab_bin),
+        state_dir=str(state_dir),
+        max_failure_retries=0,
+        poll_interval_s=0.03,
+        retry_backoff_s=0.01,
+    )
+    job_fail = submit_direct_colab_callable(
+        config=cfg_no_retry,
+        callable_name="flaky_no_retry",
+        artifact=dump_callable(_flaky),
+        backend=backend,
+    )
+    with pytest.raises(EyvanJobError, match="transient first attempt failure"):
+        job_fail.result(timeout=30.0)
+
+    cfg_retry = ColabConfig(
+        type=COLAB_GPUS.T4,
+        colab_bin=str(fake_colab_bin),
+        state_dir=str(state_dir),
+        max_failure_retries=1,
+        poll_interval_s=0.03,
+        retry_backoff_s=0.01,
+    )
+    job_ok = submit_direct_colab_callable(
+        config=cfg_retry,
+        callable_name="flaky_with_retry",
+        artifact=dump_callable(_flaky),
+        backend=backend,
+    )
+    assert job_ok.result(timeout=30.0) == 99
+    assert "failure retry 1/1" in job_ok.logs()
+    assert _read_colab_state(state_dir)["sessions"] == {}
+
+    # 3) Preemption retry: externally stopping the first session mid-run spins up a fresh runtime and succeeds.
+    preempt_flag = tmp_path / "did-preempt.flag"
+
+    def _preemptable() -> str:
+        if not preempt_flag.exists():
+            # Wait briefly so the test kills this session before completion, then re-runs on a fresh session.
+            time.sleep(1.5)
+        return f"recovered-attempt-{os.environ.get('EYVAN_ATTEMPT')}"
+
+    cfg_preempt = ColabConfig(
+        type=COLAB_GPUS.H100,
+        colab_bin=str(fake_colab_bin),
+        state_dir=str(state_dir),
+        max_preemption_retries=2,
+        poll_interval_s=0.05,
+        retry_backoff_s=0.01,
+    )
+    job_preempt = submit_direct_colab_callable(
+        config=cfg_preempt,
+        callable_name="preemptable",
+        artifact=dump_callable(_preemptable),
+        backend=backend,
+    )
+    entry = backend._get(job_preempt.id)
+    first_session = entry.session
+    # Signal the first child cleanly, mark flag so attempt 2 returns immediately, and vanish session 1.
+    preempt_flag.write_text("1", encoding="utf-8")
+    rt = ColabCliRuntime(colab_bin=str(fake_colab_bin), state_dir=state_dir)
+    rt.stop_session(first_session)
+
+    recovered = job_preempt.result(timeout=30.0)
+    assert recovered == "recovered-attempt-2"
+    assert "preemption retry 1/2" in job_preempt.logs()
+    assert _read_colab_state(state_dir)["sessions"] == {}
+    assert not _ACTIVE_EPHEMERAL_SESSIONS
+    backend.close()
+
+
+@pytest.mark.fast
+def test_colab_execution_driver_log_page_and_standalone_staged_callable(fake_colab_bin: Path, tmp_path: Path) -> None:
+    """Phase 2 ColabExecutionDriver supports cursor-based log_page() and standalone staged callable_worker."""
+
+    # Unit check on entrypoint rewriting (including nested dependency_entry -> callable_worker).
+    rewritten, used, needs_cp = rewrite_colab_staged_entrypoint(
+        "python -I -m eyvan.worker.runtime.dependency_entry --require einops -- "
+        "python -I -m eyvan.worker.runtime.callable_worker --sha256 abc --python 3.13"
+    )
+    assert used is True
+    assert needs_cp is True
+    assert f"{COLAB_STAGED_RUNNER_DIR}/dependency_entry.py" in rewritten
+    assert f"{COLAB_STAGED_RUNNER_DIR}/eyvan_oci_callable_worker.py" in rewritten
+    assert "eyvan.worker.runtime" not in rewritten
+
+    colab_dir = tmp_path / "phase2-colab-state"
+    exec_state_dir = tmp_path / "phase2-exec-records"
+    fleet_state = FleetStateStore(LocalBackend(tmp_path / "fleet.json"))
+    cap_driver = ColabCapacityDriver(fleet_state, colab_bin=str(fake_colab_bin), state_dir=colab_dir)
+    obs = cap_driver.apply_capacity(
+        "cell-phase2-1",
+        {
+            "provider": "colab",
+            "capacity_backend": "colab",
+            "executor": "colab-cli",
+            "accelerator_type": "A100",
+            "capacity_class": "spot",
+            "region": "colab",
+        },
+        _ctx("cap-p2", generation=1, token="tok-p2"),
+    )
+    resolver = ExecutionDriverResolver(backend="colab-cli", state_dir=exec_state_dir)
+    exec_driver = resolver.resolve("cell-phase2-1", obs)
+    assert isinstance(exec_driver, ColabExecutionDriver)
+    assert isinstance(exec_driver, StructuredLogExecutionDriver)
+
+    # 1) Cursor-based log_page() pagination.
+    rid_logs = exec_driver.submit(
+        {
+            "entrypoint": "printf 'line-a\\nline-b\\nline-c\\nline-d\\n'",
+            "gang": {"replicas": 1, "per_replica": {"cpu": 1}},
+            "metadata": {"eyvan_workload_id": "wl-logpage"},
+        },
+        _ctx("sub-logpage", generation=1, token="tok-p2"),
+    )
+    deadline = time.monotonic() + 15.0
+    while exec_driver.status(rid_logs).status is not ExecutionWorkloadStatus.SUCCEEDED:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+    p1 = exec_driver.log_page(rid_logs, after="", limit=2)
+    assert not p1.unavailable
+    assert [r.message for r in p1.records] == ["line-a", "line-b"]
+    assert p1.next_cursor.startswith("b")
+
+    p2 = exec_driver.log_page(rid_logs, after=p1.next_cursor, limit=2)
+    assert not p2.unavailable
+    assert [r.message for r in p2.records] == ["line-c", "line-d"]
+
+    p3 = exec_driver.log_page(rid_logs, after=p2.next_cursor, limit=2)
+    assert not p3.unavailable
+    assert p3.records == ()
+    assert p3.next_cursor == p2.next_cursor
+
+    bad = exec_driver.log_page(rid_logs, after="not-a-cursor", limit=2)
+    assert bad.unavailable
+
+    # 2) Real standalone callable_worker execution (python3 -I without importing host eyvan!).
+    art = dump_callable(lambda: {"ok": True, "value": 1234})
+    callable_file = tmp_path / "callable.bin"
+    result_file = tmp_path / "result.bin"
+    callable_file.write_bytes(art.payload)
+
+    callable_cmd = (
+        f"python -I -m eyvan.worker.runtime.callable_worker "
+        f"--sha256 {art.sha256} --python {art.python} --format-version {art.format_version} "
+        f"--uri {callable_file} --result-uri {result_file}"
+    )
+    rid_call = exec_driver.submit(
+        {
+            "entrypoint": callable_cmd,
+            "gang": {"replicas": 1, "per_replica": {"cpu": 1}},
+            "metadata": {"eyvan_workload_id": "wl-staged-callable"},
+        },
+        _ctx("sub-staged-callable", generation=1, token="tok-p2"),
+    )
+    deadline = time.monotonic() + 20.0
+    st = exec_driver.status(rid_call)
+    while st.status not in {ExecutionWorkloadStatus.SUCCEEDED, ExecutionWorkloadStatus.FAILED}:
+        assert time.monotonic() < deadline, f"staged callable timed out: {st}"
+        time.sleep(0.05)
+        st = exec_driver.status(rid_call)
+    assert st.status is ExecutionWorkloadStatus.SUCCEEDED, exec_driver.logs(rid_call)
+    assert load_result(result_file.read_bytes()) == {"ok": True, "value": 1234}
+
+    cap_driver.release("cell-phase2-1", _ctx("rel-p2", generation=1, token="tok-p2"))
+    resolver.close()
+    assert _read_colab_state(colab_dir)["sessions"] == {}
