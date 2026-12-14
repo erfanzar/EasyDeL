@@ -19,17 +19,15 @@ from eyvan.artifacts.managed import (
 )
 from eyvan.artifacts.managed import result_uri as managed_result_uri
 
+_TRANSFER_SPECS = {
+    ManagedArtifactKind.CALLABLES: (ArtifactAction.READ, True, "callable download"),
+    ManagedArtifactKind.WORKSPACES: (ArtifactAction.READ, True, "workspace download"),
+    ManagedArtifactKind.RESULTS: (ArtifactAction.WRITE, False, "result upload"),
+}
+
 
 def progress_report_uri(workload_id: str, generation: int) -> str:
-    """Return the generation-bound managed URI used to scope progress-report tokens.
-
-    Managed ``eyvan://`` callables already receive this exact URI from
-    ``result_spec_for_generation``. External-result callables (``gs://``,
-    ``s3://``) share this signing scope so retries revoke superseded attempt
-    tokens identically while ``authorize_current_result_target`` continues to
-    refuse managed result uploads unless ``execution.result_uri`` matches.
-    """
-
+    """Return the generation-bound managed URI used to scope progress-report tokens."""
     return managed_result_uri(f"{workload_id}-g{generation}")
 
 
@@ -39,6 +37,9 @@ class ManagedArtifactTransfer:
 
     url: str
     token: str
+
+
+_Tx = ManagedArtifactTransfer
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,8 +52,7 @@ class ManagedArtifactAccess:
     token_ttl_seconds: int
 
     def __post_init__(self) -> None:
-        public_url = self.public_url.strip().rstrip("/")
-        parsed = urlsplit(public_url)
+        parsed = urlsplit(self.public_url.strip().rstrip("/"))
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError("managed artifact public URL must be an absolute HTTP or HTTPS URL")
         if parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -66,155 +66,50 @@ class ManagedArtifactAccess:
         object.__setattr__(self, "public_url", urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", "")))
 
     def _transfer(
-        self,
-        action: ArtifactAction,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-        workload_id: str,
-        ttl_seconds: int | None = None,
-        expires: bool = True,
-    ) -> ManagedArtifactTransfer:
-        reference = parse_managed_uri(uri)
-        token = self.signer.issue(
-            action,
-            reference.uri,
-            org_id=org_id,
-            project_id=project_id,
-            workload_id=workload_id,
-            ttl_seconds=(self.token_ttl_seconds if ttl_seconds is None else ttl_seconds) if expires else None,
-            expires=expires,
+        self, kind: ManagedArtifactKind, uri: str, org_id: str, proj: str, wl: str, ttl_s: int | None = None
+    ) -> _Tx:
+        action, expires, label = _TRANSFER_SPECS[kind]
+        ref = parse_managed_uri(uri)
+        if ref.kind is not kind:
+            raise ValueError(f"{label} requires an eyvan://{kind.value} URI")
+        ttl = (self.token_ttl_seconds if ttl_s is None else ttl_s) if expires else None
+        tok = self.signer.issue(
+            action, ref.uri, org_id=org_id, project_id=proj, workload_id=wl, ttl_seconds=ttl, expires=expires
         )
-        query = urlencode(
-            {
-                "org_id": org_id,
-                "project_id": project_id,
-                "workload_id": workload_id,
-            }
-        )
-        url = f"{self.public_url}/api/v1/artifacts/{reference.kind.value}/{reference.object_id}/content?{query}"
-        return ManagedArtifactTransfer(url=url, token=token)
+        q = urlencode({"org_id": org_id, "project_id": proj, "workload_id": wl})
+        return _Tx(f"{self.public_url}/api/v1/artifacts/{ref.kind.value}/{ref.object_id}/content?{q}", tok)
 
     def callable_download_transfer(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-        workload_id: str,
-        ttl_seconds: int | None = None,
-    ) -> ManagedArtifactTransfer:
+        self, uri: str, *, org_id: str, project_id: str, workload_id: str, ttl_seconds: int | None = None
+    ) -> _Tx:
         """Issue a scoped callable download transfer for one workload."""
-
-        reference = parse_managed_uri(uri)
-        if reference.kind is not ManagedArtifactKind.CALLABLES:
-            raise ValueError("callable download requires an eyvan://callables URI")
-        return self._transfer(
-            ArtifactAction.READ,
-            reference.uri,
-            org_id=org_id,
-            project_id=project_id,
-            workload_id=workload_id,
-            ttl_seconds=ttl_seconds,
-        )
+        return self._transfer(ManagedArtifactKind.CALLABLES, uri, org_id, project_id, workload_id, ttl_seconds)
 
     def workspace_download_transfer(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-        workload_id: str,
-        ttl_seconds: int | None = None,
-    ) -> ManagedArtifactTransfer:
-        """Issue a scoped workspace-bundle download transfer for one workload.
+        self, uri: str, *, org_id: str, project_id: str, workload_id: str, ttl_seconds: int | None = None
+    ) -> _Tx:
+        """Issue a scoped workspace-bundle download transfer for one workload."""
+        return self._transfer(ManagedArtifactKind.WORKSPACES, uri, org_id, project_id, workload_id, ttl_seconds)
 
-        A bundle is fetched like a callable, so it uses the expiring READ
-        capability rather than the durable generation-revoked WRITE one.
-        """
-
-        reference = parse_managed_uri(uri)
-        if reference.kind is not ManagedArtifactKind.WORKSPACES:
-            raise ValueError("workspace download requires an eyvan://workspaces URI")
-        return self._transfer(
-            ArtifactAction.READ,
-            reference.uri,
-            org_id=org_id,
-            project_id=project_id,
-            workload_id=workload_id,
-            ttl_seconds=ttl_seconds,
-        )
-
-    def result_upload_transfer(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-        workload_id: str,
-    ) -> ManagedArtifactTransfer:
+    def result_upload_transfer(self, uri: str, *, org_id: str, project_id: str, workload_id: str) -> _Tx:
         """Issue a generation-revoked result upload transfer for one workload."""
-
-        reference = parse_managed_uri(uri)
-        if reference.kind is not ManagedArtifactKind.RESULTS:
-            raise ValueError("result upload requires an eyvan://results URI")
-        return self._transfer(
-            ArtifactAction.WRITE,
-            reference.uri,
-            org_id=org_id,
-            project_id=project_id,
-            workload_id=workload_id,
-            expires=False,
-        )
+        return self._transfer(ManagedArtifactKind.RESULTS, uri, org_id, project_id, workload_id)
 
     def progress_report_transfer(
-        self,
-        *,
-        org_id: str,
-        project_id: str,
-        workload_id: str,
-        generation: int,
-        result_uri: str | None = None,
-    ) -> ManagedArtifactTransfer:
-        """Issue a generation-revoked progress-report transfer for one workload attempt.
-
-        Managed ``eyvan://results/...`` URIs bind to that exact URI (matching
-        ``result_upload_transfer``). External result URIs (such as ``gs://``)
-        bind to :func:`progress_report_uri` so the progress route verifies and
-        generation-revokes them without requiring managed artifact storage.
-        """
-
-        if result_uri is not None and result_uri.startswith("eyvan://"):
-            scope_uri = parse_managed_uri(result_uri).uri
-        else:
-            scope_uri = progress_report_uri(workload_id, generation)
-        token = self.signer.issue(
-            ArtifactAction.WRITE,
-            scope_uri,
-            org_id=org_id,
-            project_id=project_id,
-            workload_id=workload_id,
-            expires=False,
+        self, *, org_id: str, project_id: str, workload_id: str, generation: int, result_uri: str | None = None
+    ) -> _Tx:
+        """Issue a generation-revoked progress-report transfer for one workload attempt."""
+        use_res = result_uri is not None and result_uri.startswith("eyvan://")
+        scope = parse_managed_uri(result_uri).uri if use_res else progress_report_uri(workload_id, generation)  # type: ignore[arg-type]
+        tok = self.signer.issue(
+            ArtifactAction.WRITE, scope, org_id=org_id, project_id=project_id, workload_id=workload_id, expires=False
         )
-        return ManagedArtifactTransfer(
-            url=self.progress_report_url(workload_id=workload_id, org_id=org_id, project_id=project_id),
-            token=token,
-        )
+        return _Tx(self.progress_report_url(workload_id=workload_id, org_id=org_id, project_id=project_id), tok)
 
     def progress_report_url(self, *, workload_id: str, org_id: str, project_id: str) -> str:
-        """Return the address a running attempt posts its own progress to.
-
-        No token of its own: the progress route authenticates with the attempt's
-        result-write capability, which is already scoped to this workload,
-        already revoked by a generation bump, and already delivered to every
-        rank. This method exists so the URL is built where every other
-        control-plane address is built, rather than assembled inside a job from
-        a base URL it would otherwise have to be told separately.
-        """
-
-        query = urlencode({"org_id": org_id, "project_id": project_id})
-        return f"{self.public_url}/api/v1/workloads/{quote(workload_id, safe='')}/progress-reports?{query}"
+        """Return the progress-report URL for one running workload attempt."""
+        q = urlencode({"org_id": org_id, "project_id": project_id})
+        return f"{self.public_url}/api/v1/workloads/{quote(workload_id, safe='')}/progress-reports?{q}"
 
 
 __all__ = ("ManagedArtifactAccess", "ManagedArtifactTransfer", "progress_report_uri")

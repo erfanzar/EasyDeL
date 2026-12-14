@@ -15,20 +15,33 @@ from pathlib import Path
 from eyvan._internal.workspace import create_private_directory
 
 
-class OwnerOnlyFileStore:
-    """Read, atomically create, or atomically replace one owner-only POSIX secret file.
+def atomic_write_text(target: Path, text: str, *, mode: int = 0o600, private_parent: bool = True) -> Path:
+    """Atomically write ``text`` to ``target`` with ``mode``, fsynced before replace."""
 
-    Preserves fail-closed POSIX invariants across callers:
-    - Parent directory and target file are opened with ``O_NOFOLLOW`` (and
-      ``O_DIRECTORY`` for directories) and checked via ``os.fstat`` on the open
-      file descriptor rather than path-based races.
-    - Both directory (``0o700``) and file (``0o600``) must be owned by the
-      current OS UID with no group or world permission bits (``0o077 == 0``).
-    - Writes go to a same-directory ``mkstemp`` file with ``os.fchmod(0o600)``,
-      looped ``os.write``, and ``os.fsync(fd)`` before atomic publication via
-      ``os.link`` (exclusive create) or ``os.replace`` (replacement), followed
-      by ``os.fsync`` of the parent directory descriptor.
-    """
+    if private_parent:
+        create_private_directory(target.parent)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, mode)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            descriptor = -1
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+        os.chmod(target, mode)
+        return target
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+
+
+class OwnerOnlyFileStore:
+    """Read, atomically create, or atomically replace one owner-only POSIX secret file."""
 
     def __init__(
         self,
@@ -47,9 +60,17 @@ class OwnerOnlyFileStore:
         self._max_bytes = max_bytes
         self._temp_suffix = temp_suffix
 
-    def read_bytes(self) -> bytes:
-        """Validate parent and file ownership/permissions, then read bounded bytes."""
+    def _open_parent(self, *, action: str, reraise_missing: bool = False) -> int:
+        try:
+            return os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            if reraise_missing:
+                raise
+            raise self._error_type(f"could not {action} {self._directory_label} {self.path.parent}") from None
+        except OSError as exc:
+            raise self._error_type(f"could not {action} {self._directory_label} {self.path.parent}: {exc}") from exc
 
+    def read_bytes(self) -> bytes:
         self.validate_existing_parent_directory()
         descriptor = self._open_existing()
         try:
@@ -59,41 +80,28 @@ class OwnerOnlyFileStore:
             os.close(descriptor)
 
     def prepare_parent_directory(self) -> None:
-        """Create and secure the directory holding this owner-only file."""
-
-        parent = self.path.parent
         try:
-            create_private_directory(parent)
-            descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            create_private_directory(self.path.parent)
         except OSError as exc:
-            raise self._error_type(f"could not prepare {self._directory_label} {parent}: {exc}") from exc
+            raise self._error_type(f"could not prepare {self._directory_label} {self.path.parent}: {exc}") from exc
+        descriptor = self._open_parent(action="prepare")
         try:
             self._validate_directory(os.fstat(descriptor), require_owner_only=False)
             os.fchmod(descriptor, 0o700)
             self._validate_directory(os.fstat(descriptor), require_owner_only=True)
         except OSError as exc:
-            raise self._error_type(f"could not secure {self._directory_label} {parent}: {exc}") from exc
+            raise self._error_type(f"could not secure {self._directory_label} {self.path.parent}: {exc}") from exc
         finally:
             os.close(descriptor)
 
     def validate_existing_parent_directory(self) -> None:
-        """Reject a parent directory that another OS user can inspect or replace."""
-
-        parent = self.path.parent
-        try:
-            descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            raise
-        except OSError as exc:
-            raise self._error_type(f"could not open {self._directory_label} {parent}: {exc}") from exc
+        descriptor = self._open_parent(action="open", reraise_missing=True)
         try:
             self._validate_directory(os.fstat(descriptor), require_owner_only=True)
         finally:
             os.close(descriptor)
 
     def validate_existing_file_if_present(self) -> None:
-        """Validate an existing destination file before a replacement write."""
-
         try:
             descriptor = self._open_existing()
         except FileNotFoundError:
@@ -104,11 +112,10 @@ class OwnerOnlyFileStore:
             os.close(descriptor)
 
     def replace_atomically(self, payload: bytes) -> None:
-        """Write a complete owner-only document before atomically replacing the destination."""
-
-        temporary_path = self._write_temporary(payload)
+        temporary_path: Path | None = self._write_temporary(payload)
         try:
             self.validate_existing_file_if_present()
+            assert temporary_path is not None
             os.replace(temporary_path, self.path)
             temporary_path = None
             self.fsync_parent_directory()
@@ -119,11 +126,8 @@ class OwnerOnlyFileStore:
                 temporary_path.unlink(missing_ok=True)
 
     def create_exclusive(self, payload: bytes, *, validate_on_exists: bool = False) -> None:
-        """Atomically link a complete temporary document into place without replacing an existing file."""
-
         temporary_path = self._write_temporary(payload)
         try:
-            # A hard link publishes complete bytes without replacing a concurrent winner.
             os.link(temporary_path, self.path)
         except FileExistsError as exc:
             if validate_on_exists:
@@ -136,23 +140,15 @@ class OwnerOnlyFileStore:
         self.fsync_parent_directory()
 
     def fsync_parent_directory(self) -> None:
-        """Persist the directory entry after creating or replacing the file."""
-
-        parent = self.path.parent
-        try:
-            descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError as exc:
-            raise self._error_type(f"could not open {self._directory_label} {parent} for syncing: {exc}") from exc
+        descriptor = self._open_parent(action="open")
         try:
             os.fsync(descriptor)
         except OSError as exc:
-            raise self._error_type(f"could not sync {self._directory_label} {parent}: {exc}") from exc
+            raise self._error_type(f"could not sync {self._directory_label} {self.path.parent}: {exc}") from exc
         finally:
             os.close(descriptor)
 
     def _validate_directory(self, metadata: os.stat_result, *, require_owner_only: bool) -> None:
-        """Ensure the parent directory is a real directory owned by this OS user."""
-
         if not stat.S_ISDIR(metadata.st_mode):
             raise self._error_type(f"{self._directory_label} {self.path.parent} must be a real directory")
         if metadata.st_uid != os.getuid():
@@ -161,8 +157,6 @@ class OwnerOnlyFileStore:
             raise self._error_type(f"{self._directory_label} {self.path.parent} must not be group- or world-accessible")
 
     def _open_existing(self) -> int:
-        """Open the target file without following symlinks."""
-
         try:
             return os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
@@ -171,8 +165,6 @@ class OwnerOnlyFileStore:
             raise self._error_type(f"could not open {self._file_label} {self.path}: {exc}") from exc
 
     def _validate_file(self, metadata: os.stat_result) -> None:
-        """Reject files that another OS user could observe or replace."""
-
         if not stat.S_ISREG(metadata.st_mode):
             raise self._error_type(f"{self._file_label} {self.path} must be a regular file")
         if metadata.st_uid != os.getuid():
@@ -181,11 +173,9 @@ class OwnerOnlyFileStore:
             raise self._error_type(f"{self._file_label} {self.path} must not be group- or world-readable")
 
     def _read_descriptor(self, descriptor: int) -> bytes:
-        """Read one bounded payload from an already validated descriptor."""
-
         chunks: list[bytes] = []
         total = 0
-        while chunk := os.read(descriptor, 4096):
+        while chunk := os.read(descriptor, 65536):
             total += len(chunk)
             if total > self._max_bytes:
                 raise self._error_type(f"{self._file_label} {self.path} is too large")
@@ -193,16 +183,12 @@ class OwnerOnlyFileStore:
         return b"".join(chunks)
 
     def _write_temporary(self, payload: bytes) -> Path:
-        """Persist an owner-only temporary document in the target directory."""
-
         descriptor = -1
         temporary_path: Path | None = None
         completed = False
         try:
             descriptor, temporary_name = tempfile.mkstemp(
-                prefix=f".{self.path.name}.",
-                suffix=self._temp_suffix,
-                dir=self.path.parent,
+                prefix=f".{self.path.name}.", suffix=self._temp_suffix, dir=self.path.parent
             )
             temporary_path = Path(temporary_name)
             os.fchmod(descriptor, 0o600)
@@ -223,8 +209,6 @@ class OwnerOnlyFileStore:
                 temporary_path.unlink(missing_ok=True)
 
     def _write_all_and_sync(self, descriptor: int, payload: bytes) -> None:
-        """Write and sync a complete payload to one private file descriptor."""
-
         try:
             offset = 0
             while offset < len(payload):
@@ -237,4 +221,4 @@ class OwnerOnlyFileStore:
             raise self._error_type(f"could not persist {self._file_label} {self.path}: {exc}") from exc
 
 
-__all__ = ("OwnerOnlyFileStore",)
+__all__ = ("OwnerOnlyFileStore", "atomic_write_text")

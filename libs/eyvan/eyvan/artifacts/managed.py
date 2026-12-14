@@ -3,10 +3,11 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Managed callable and result artifacts with scoped transfer authorization."""
+"""Managed callable, workspace, log, and result artifacts with scoped authorization."""
 
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
 import errno
@@ -18,7 +19,6 @@ import inspect
 import json
 import os
 import re
-import stat as stat_module
 import subprocess
 import tempfile
 import threading
@@ -26,6 +26,7 @@ import time
 import typing as tp
 from dataclasses import dataclass, field
 from pathlib import Path
+from stat import S_ISDIR, S_ISLNK, S_ISREG, S_IWGRP, S_IWOTH
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import url2pathname
 
@@ -34,22 +35,34 @@ import httpx
 from eyvan._internal.compat import StrEnum
 from eyvan._internal.subprocess_env import provider_cli_env
 from eyvan._internal.workspace import create_private_directory
-from eyvan.artifacts._capability_tokens import InvalidCapabilityToken, sign_claims, verify_signature
-from eyvan.identity.rotation import CapabilityKeyring, StaticCredential
+from eyvan.artifacts._capability_tokens import (
+    InvalidCapabilityToken,
+    KeyringTokenSigner,
+    constant_time_text_equal,
+    require_int,
+)
+from eyvan.identity.rotation import CapabilityKeyring
 
 _CALLABLE_ID = re.compile(r"^[0-9a-f]{64}$")
 _RESULT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-
-#: Width of a log chunk's zero-padded sequence, and the ceiling that width
-#: implies. Fixed width is what makes lexicographic URI order numeric order, so
-#: a writer can find its last chunk by listing rather than by probing. Six
-#: digits is a million chunks for one attempt -- at any sane archive interval,
-#: longer than any run and longer than any retention window.
 LOG_CHUNK_SEQUENCE_DIGITS = 6
 LOG_CHUNK_MAX_SEQUENCE = 10**LOG_CHUNK_SEQUENCE_DIGITS - 1
 _LOG_CHUNK_SEQUENCE = re.compile(rf"^[0-9]{{{LOG_CHUNK_SEQUENCE_DIGITS}}}$")
-_TOKEN_SEGMENT = re.compile(r"^[A-Za-z0-9_-]+$")
 _TOKEN_VERSION = "v1"
+
+MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE = 1000
+_GCS_JSON_API_ROOT = "https://storage.googleapis.com/storage/v1"
+_GCS_UPLOAD_API_ROOT = "https://storage.googleapis.com/upload/storage/v1"
+_GCS_TIMEOUT_S = 30.0
+_GCS_ACCESS_TOKEN_REUSE_SECONDS = 300.0
+_GCS_METADATA_TOKEN_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+_MAX_GCS_TOKEN_BYTES = 16 * 1024
+_MAX_GCS_BODY_BYTES = 2 * 1024 * 1024
+_STREAM_CHUNK_BYTES = 1024 * 1024
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_FILE_FLAGS = os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_CLOEXEC", 0)
+_EOPNOTSUPP = getattr(errno, "EOPNOTSUPP", errno.EINVAL)
+_UNSAFE_ERRNOS = frozenset({errno.ELOOP, errno.ENOTDIR, errno.ENXIO, errno.ENODEV, _EOPNOTSUPP})
 
 
 class ManagedArtifactKind(StrEnum):
@@ -58,16 +71,11 @@ class ManagedArtifactKind(StrEnum):
     CALLABLES = "callables"
     RESULTS = "results"
     WORKSPACES = "workspaces"
-    #: Archived structured logs for one terminal attempt. The only durable copy:
-    #: journald lives on the cell, and releasing a cell destroys it, so an
-    #: attempt's output disappears exactly when the capacity bill stops -- which
-    #: is also when someone starts asking what happened.
     LOGS = "logs"
 
 
-#: Kinds whose object ID *is* the SHA-256 of the stored bytes, so the stored
-#: payload is verified against its own URI on every write and read.
 CONTENT_ADDRESSED_KINDS = frozenset({ManagedArtifactKind.CALLABLES, ManagedArtifactKind.WORKSPACES})
+_OBJECT_EXTENSIONS = dict(zip(ManagedArtifactKind, (".pkl", ".result", ".tar.gz", ".jsonl"), strict=True))
 
 
 class ArtifactAction(StrEnum):
@@ -77,43 +85,34 @@ class ArtifactAction(StrEnum):
     WRITE = "write"
 
 
+class ManagedArtifactDeleteStatus(StrEnum):
+    """Conclusive outcomes of one conditional physical deletion."""
+
+    DELETED = "deleted"
+    ABSENT = "absent"
+    VERSION_MISMATCH = "version_mismatch"
+
+
 class InvalidManagedArtifactURI(ValueError):
     """Raised when a managed artifact URI is malformed or unsafe."""
 
 
-class ManagedArtifactConflictError(RuntimeError):
-    """Raised when an immutable managed object already has different bytes."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        current_metadata: ManagedArtifactObjectMetadata | None = None,
-    ) -> None:
+class _MetadataError(RuntimeError):
+    def __init__(self, message: str, *, current_metadata: ManagedArtifactObjectMetadata | None = None) -> None:
         super().__init__(message)
         self.current_metadata = current_metadata
+
+
+class ManagedArtifactConflictError(_MetadataError):
+    """Raised when an immutable managed object already has different bytes."""
+
+
+class ManagedArtifactVersionMismatchError(_MetadataError):
+    """Raised when an exact-version read observes a different live object."""
 
 
 class ManagedArtifactInventoryError(RuntimeError):
-    """Raised when physical inventory cannot be observed conclusively.
-
-    A list or metadata failure is never translated into an empty scope or a
-    missing object. Callers must surface the inventory as inconclusive and must
-    not reindex from a partial observation.
-    """
-
-
-class ManagedArtifactVersionMismatchError(RuntimeError):
-    """Raised when an exact-version read observes a different live object."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        current_metadata: ManagedArtifactObjectMetadata | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.current_metadata = current_metadata
+    """Raised when physical inventory cannot be observed conclusively."""
 
 
 class ManagedArtifactOperationInconclusiveError(RuntimeError):
@@ -128,41 +127,16 @@ class ManagedArtifactDeleteInconclusiveError(ManagedArtifactOperationInconclusiv
     """Raised when a conditional physical delete has no conclusive outcome."""
 
 
-MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE = 1000
-
-_GCS_JSON_API_ROOT = "https://storage.googleapis.com/storage/v1"
-_GCS_UPLOAD_API_ROOT = "https://storage.googleapis.com/upload/storage/v1"
-#: What a JSON API create answers with: the stat fields plus GCS's own MD5 of
-#: the bytes it stored, which is what lets a create be proven without a read.
-_GCS_UPLOAD_FIELDS = "name,size,generation,md5Hash"
-_GCS_INVENTORY_FIELDS = "items(name,size,generation),nextPageToken"
-_GCS_STAT_FIELDS = "name,size,generation"
-_GCS_INVENTORY_TIMEOUT_SECONDS = 30.0
-_GCS_ACCESS_TOKEN_TIMEOUT_SECONDS = 10.0
-_GCS_METADATA_TOKEN_TIMEOUT_SECONDS = 2.0
-_GCS_TRANSFER_TIMEOUT_SECONDS = 30.0
-#: How long one ambient access token is reused. Far inside the hour Google
-#: issues them for, and a 401 drops it sooner.
-_GCS_ACCESS_TOKEN_REUSE_SECONDS = 300.0
-#: Sentinel for a 401 answer, distinct from ``None`` (an absent object).
-_GCS_UNAUTHORIZED = object()
-_GCS_METADATA_TOKEN_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
-_MAX_INVENTORY_CURSOR_BYTES = 512
-_MAX_GCS_ACCESS_TOKEN_BYTES = 16 * 1024
-_MAX_GCS_PAGE_TOKEN_BYTES = 16 * 1024
-_MAX_GCS_OBJECT_NAME_BYTES = 1024
-_MAX_GCS_INVENTORY_URL_BYTES = 16 * 1024
-_MAX_GCS_INVENTORY_RESPONSE_BYTES = 2 * 1024 * 1024
-_MAX_GCS_INTEGER_DIGITS = 20
-_MAX_GCS_INVENTORY_SCAN_PAGES = 32
-
-
 class InvalidArtifactToken(ValueError):
     """Raised when a managed artifact transfer token is invalid."""
 
 
 class ExpiredArtifactToken(InvalidArtifactToken):
     """Raised when a validly signed managed artifact token has expired."""
+
+
+class _GCSInventoryResponseTooLarge(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,8 +148,6 @@ class ManagedArtifactRef:
 
     @property
     def uri(self) -> str:
-        """Return the canonical managed URI."""
-
         return f"eyvan://{self.kind.value}/{self.object_id}"
 
 
@@ -195,41 +167,15 @@ class ArtifactTokenClaims:
 class ManagedArtifactStore(tp.Protocol):
     """Tenant-scoped storage boundary for managed callable and result bytes."""
 
-    def put(self, uri: str, payload: bytes, *, org_id: str, project_id: str) -> str:
-        """Atomically create ``uri`` or accept an identical existing object."""
-
-        ...
-
-    def get(self, uri: str, *, org_id: str, project_id: str) -> bytes:
-        """Read ``uri`` from the specified tenant scope."""
-
-        ...
-
-    def exists(self, uri: str, *, org_id: str, project_id: str) -> bool:
-        """Return whether ``uri`` exists in the specified tenant scope."""
-
-        ...
-
-    def delete(self, uri: str, *, org_id: str, project_id: str) -> bool:
-        """Remove ``uri`` from the specified tenant scope.
-
-        Returns whether an object was removed. Deleting an absent object is not an
-        error: the collector is at-least-once, so a retry after a partial failure
-        must be able to finish rather than raise on the half it already did.
-        """
-
-        ...
+    def put(self, uri: str, payload: bytes, *, org_id: str, project_id: str) -> str: ...
+    def get(self, uri: str, *, org_id: str, project_id: str) -> bytes: ...
+    def exists(self, uri: str, *, org_id: str, project_id: str) -> bool: ...
+    def delete(self, uri: str, *, org_id: str, project_id: str) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
 class ManagedArtifactObjectMetadata:
-    """Authoritative metadata captured from one physical object observation.
-
-    ``object_version`` identifies the exact provider generation or local file
-    instance observed alongside ``size_bytes``. ``sha256`` is present when the
-    backend observed the bytes through the exact descriptor/generation (writes
-    and exact reads); provider metadata-only inventory may leave it ``None``.
-    """
+    """Authoritative metadata captured from one physical object observation."""
 
     uri: str
     size_bytes: int
@@ -238,8 +184,7 @@ class ManagedArtifactObjectMetadata:
 
     def __post_init__(self) -> None:
         parse_managed_uri(self.uri)
-        if isinstance(self.size_bytes, bool) or not isinstance(self.size_bytes, int) or self.size_bytes < 0:
-            raise ValueError("managed artifact inventory size must be non-negative")
+        require_int(self.size_bytes, "managed artifact inventory size must be non-negative", minimum=0)
         if not isinstance(self.object_version, str) or not self.object_version.strip():
             raise ValueError("managed artifact inventory object version must not be blank")
         if self.sha256 is not None and (not isinstance(self.sha256, str) or not _CALLABLE_ID.fullmatch(self.sha256)):
@@ -248,12 +193,7 @@ class ManagedArtifactObjectMetadata:
 
 @dataclass(frozen=True, slots=True)
 class ManagedArtifactWrite:
-    """Outcome of an immutable write and its exact physical object version.
-
-    ``created`` is ``None`` only when a provider failure made authorship
-    ambiguous but an exact read proved that the current object has identical
-    bytes.
-    """
+    """Outcome of an immutable write and its exact physical object version."""
 
     metadata: ManagedArtifactObjectMetadata
     created: bool | None
@@ -272,22 +212,24 @@ class ManagedArtifactRead:
     payload: bytes
     metadata: ManagedArtifactObjectMetadata
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.payload, bytes):
-            raise TypeError("managed artifact read payload must be bytes")
-        if len(self.payload) != self.metadata.size_bytes:
+    @staticmethod
+    def _validate(payload: bytes, meta: ManagedArtifactObjectMetadata, *, check_hash: bool = False) -> None:
+        _require(isinstance(payload, bytes), TypeError, "managed artifact read payload must be bytes")
+        if len(payload) != meta.size_bytes:
             raise ValueError("managed artifact read payload size does not match its metadata")
-        digest = hashlib.sha256(self.payload).hexdigest()
-        if self.metadata.sha256 is None or not hmac.compare_digest(digest, self.metadata.sha256):
-            raise ValueError("managed artifact read digest does not match its metadata")
+        ok = meta.sha256 is not None and (not check_hash or hmac.compare_digest(_sha256_hex(payload), meta.sha256))
+        _require(ok, ValueError, "managed artifact read digest does not match its metadata")
 
+    def __post_init__(self) -> None:
+        self._validate(self.payload, self.metadata, check_hash=True)
 
-class ManagedArtifactDeleteStatus(StrEnum):
-    """Conclusive outcomes of one conditional physical deletion."""
-
-    DELETED = "deleted"
-    ABSENT = "absent"
-    VERSION_MISMATCH = "version_mismatch"
+    @classmethod
+    def _from_verified(cls, payload: bytes, meta: ManagedArtifactObjectMetadata) -> ManagedArtifactRead:
+        cls._validate(payload, meta)
+        inst = object.__new__(cls)
+        object.__setattr__(inst, "payload", payload)
+        object.__setattr__(inst, "metadata", meta)
+        return inst
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,52 +242,10 @@ class ManagedArtifactDeleteResult:
     def __post_init__(self) -> None:
         if not isinstance(self.status, ManagedArtifactDeleteStatus):
             raise TypeError("managed artifact delete status must be a ManagedArtifactDeleteStatus")
-        if self.status is ManagedArtifactDeleteStatus.VERSION_MISMATCH:
-            if self.current_metadata is None:
-                raise ValueError("version mismatch deletion results require current metadata")
-        elif self.current_metadata is not None:
-            raise ValueError("only version mismatch deletion results may include current metadata")
-
-
-@tp.runtime_checkable
-class ManagedArtifactVersionedStore(ManagedArtifactStore, tp.Protocol):
-    """Physical store seam with exact versions and conditional deletion."""
-
-    def put_versioned(
-        self,
-        uri: str,
-        payload: bytes,
-        *,
-        org_id: str,
-        project_id: str,
-    ) -> ManagedArtifactWrite:
-        """Create an immutable object or return its identical live version."""
-
-        ...
-
-    def get_versioned(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-        object_version: str | None = None,
-    ) -> ManagedArtifactRead:
-        """Read the current object, optionally requiring an exact version."""
-
-        ...
-
-    def delete_versioned(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-        object_version: str,
-    ) -> ManagedArtifactDeleteResult:
-        """Delete only the supplied exact physical object version."""
-
-        ...
+        mismatch = self.status is ManagedArtifactDeleteStatus.VERSION_MISMATCH
+        if mismatch != (self.current_metadata is not None):
+            msg = "version mismatch deletion results require current metadata"
+            raise ValueError(msg if mismatch else "only version mismatch deletion results may include current metadata")
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,425 +261,309 @@ class ManagedArtifactInventoryPage:
 
 
 @tp.runtime_checkable
-class ManagedArtifactInventoryStore(ManagedArtifactStore, tp.Protocol):
-    """The seam a dry-run inventory reconciler requires from every backend.
+class ManagedArtifactVersionedStore(ManagedArtifactStore, tp.Protocol):
+    """Physical store seam with exact versions and conditional deletion."""
 
-    Listing is scope-explicit and bounded. Errors propagate: a failed listing is
-    inconclusive and must never be interpreted as an empty prefix. ``stat`` and
-    page entries carry immutable object versions so a future reconciler can
-    distinguish replacements without reading or deleting bytes.
-    """
+    def put_versioned(self, uri: str, payload: bytes, *, org_id: str, project_id: str) -> ManagedArtifactWrite: ...
+    def get_versioned(
+        self, uri: str, *, org_id: str, project_id: str, object_version: str | None = None
+    ) -> ManagedArtifactRead: ...
+    def delete_versioned(
+        self, uri: str, *, org_id: str, project_id: str, object_version: str
+    ) -> ManagedArtifactDeleteResult: ...
+
+
+@tp.runtime_checkable
+class ManagedArtifactInventoryStore(ManagedArtifactStore, tp.Protocol):
+    """Scope-explicit bounded physical inventory seam."""
 
     def list_scope(
-        self,
-        *,
-        org_id: str,
-        project_id: str,
-        cursor: str | None = None,
-        limit: int = 1000,
+        self, *, org_id: str, project_id: str, cursor: str | None = None, limit: int = 1000
     ) -> ManagedArtifactInventoryPage: ...
-
     def stat(self, uri: str, *, org_id: str, project_id: str) -> ManagedArtifactObjectMetadata | None: ...
-
-
-def _validate_inventory_page_request(cursor: str | None, limit: int) -> str | None:
-    if (
-        isinstance(limit, bool)
-        or not isinstance(limit, int)
-        or not 1 <= limit <= MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE
-    ):
-        raise ValueError(
-            f"managed artifact inventory limit must be between 1 and {MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE}"
-        )
-    if cursor is not None:
-        if not isinstance(cursor, str) or not cursor.strip():
-            raise ValueError("managed artifact inventory cursor must not be blank")
-        try:
-            cursor_size = len(cursor.encode("utf-8"))
-        except UnicodeEncodeError:
-            raise ValueError("managed artifact inventory cursor must be valid UTF-8") from None
-        if cursor_size > _MAX_INVENTORY_CURSOR_BYTES:
-            raise ValueError("managed artifact inventory cursor is too large")
-        parse_managed_uri(cursor)
-    return cursor
 
 
 class CommandRunner(tp.Protocol):
     """Injectable subprocess boundary used by the GCS byte-transfer backend."""
 
     def __call__(
-        self,
-        args: tp.Sequence[str],
-        *,
-        check: bool,
-        capture_output: bool,
-        timeout: float,
+        self, args: tp.Sequence[str], *, check: bool, capture_output: bool, timeout: float
     ) -> subprocess.CompletedProcess[bytes]: ...
 
 
+def _require(ok: bool, err: type[Exception], msg: str) -> None:
+    if not ok:
+        raise err(msg)
+
+
+def _sha256_hex(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _md5_base64(payload: bytes) -> str:
+    return base64.b64encode(hashlib.md5(payload, usedforsecurity=False).digest()).decode("ascii")
+
+
 def _default_gcloud_runner(
-    args: tp.Sequence[str],
-    *,
-    check: bool,
-    capture_output: bool,
-    timeout: float,
+    args: tp.Sequence[str], *, check: bool, capture_output: bool, timeout: float
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run ``gcloud`` without the caller's Python interpreter steering.
-
-    The default used to be a bare ``subprocess.run``, which leaked a
-    submitting process's ``PYTHONPATH`` into gcloud's own interpreter; see
-    ``eyvan._internal.subprocess_env``.
-    """
-
     return subprocess.run(args, check=check, capture_output=capture_output, timeout=timeout, env=provider_cli_env())
 
 
-class _GCSInventoryTransport(tp.Protocol):
-    """Injectable, read-only HTTP boundary for the GCS JSON inventory API."""
+@contextlib.contextmanager
+def _temp_payload_file(payload: bytes, *, directory: Path | None = None) -> tp.Iterator[tuple[Path, os.stat_result]]:
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as h:
+            h.write(payload)
+            h.flush()
+            os.fsync(h.fileno())
+            st = os.fstat(h.fileno())
+            temp_path = Path(h.name)
+        yield temp_path, st
+    finally:
+        if temp_path is not None:
+            with contextlib.suppress(OSError):
+                temp_path.unlink(missing_ok=True)
 
-    def __call__(
-        self,
-        url: str,
-        *,
-        headers: tp.Mapping[str, str],
-        timeout_seconds: float,
-        maximum_response_bytes: int,
-    ) -> tuple[int, bytes]: ...
+
+_GCS_HTTP_CLIENT_LOCK = threading.Lock()
+_GCS_HTTP_CLIENT: httpx.Client | None = None
 
 
-class _GCSInventoryResponseTooLarge(RuntimeError):
-    """Internal signal that a streaming response crossed its fixed body cap."""
+def _pooled_gcs_http_client() -> httpx.Client:
+    global _GCS_HTTP_CLIENT
+    if (client := _GCS_HTTP_CLIENT) is None or client.is_closed:
+        with _GCS_HTTP_CLIENT_LOCK:
+            if _GCS_HTTP_CLIENT is None or _GCS_HTTP_CLIENT.is_closed:
+                limits = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0)
+                _GCS_HTTP_CLIENT = httpx.Client(follow_redirects=False, limits=limits)
+            client = _GCS_HTTP_CLIENT
+    return client
+
+
+def _close_pooled_gcs_http_client() -> None:
+    global _GCS_HTTP_CLIENT
+    with _GCS_HTTP_CLIENT_LOCK:
+        client, _GCS_HTTP_CLIENT = _GCS_HTTP_CLIENT, None
+    if client is not None and not client.is_closed:
+        client.close()
+
+
+atexit.register(_close_pooled_gcs_http_client)
+
+
+def _gcs_http(
+    method: str, url: str, headers: tp.Mapping[str, str], timeout_s: float, **opts: tp.Any
+) -> tuple[int, dict[str, str], bytes]:
+    kw: dict[str, tp.Any] = {"headers": dict(headers), "timeout": httpx.Timeout(timeout_s)}
+    if (content := opts.get("content")) is not None:
+        kw["content"] = content
+    max_bytes: int | None = opts.get("max_bytes")
+    trust_env: bool = opts.get("trust_env", True)
+    cm: tp.Any = (
+        contextlib.nullcontext(_pooled_gcs_http_client())
+        if trust_env
+        else httpx.Client(follow_redirects=False, trust_env=False)
+    )
+    try:
+        with cm as client, client.stream(method, url, **kw) as resp:
+            if method == "GET" and max_bytes is not None and (cl := resp.headers.get("content-length")) is not None:
+                if len(cl) > 20 or not cl.isascii() or not cl.isdigit() or int(cl) > max_bytes:
+                    raise _GCSInventoryResponseTooLarge
+            body = bytearray()
+            for chunk in resp.iter_raw() if max_bytes is None else resp.iter_bytes():
+                if max_bytes is not None and len(body) + len(chunk) > max_bytes:
+                    raise _GCSInventoryResponseTooLarge
+                body.extend(chunk)
+            return resp.status_code, {k.lower(): v for k, v in resp.headers.items()}, bytes(body)
+    except _GCSInventoryResponseTooLarge:
+        raise
+    except httpx.TimeoutException as exc:
+        raise TimeoutError from exc
+    except httpx.HTTPError as exc:
+        raise OSError from exc
 
 
 def _httpx_gcs_inventory_transport(
-    url: str,
-    *,
-    headers: tp.Mapping[str, str],
-    timeout_seconds: float,
-    maximum_response_bytes: int,
+    url: str, *, headers: tp.Mapping[str, str], timeout_seconds: float, maximum_response_bytes: int
 ) -> tuple[int, bytes]:
-    """Perform one non-redirecting, response-bounded GCS JSON API request."""
-
-    timeout = httpx.Timeout(timeout_seconds)
-    try:
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            with client.stream("GET", url, headers=dict(headers)) as response:
-                raw_length = response.headers.get("content-length")
-                if raw_length is not None:
-                    if len(raw_length) > _MAX_GCS_INTEGER_DIGITS or not raw_length.isascii() or not raw_length.isdigit():
-                        raise _GCSInventoryResponseTooLarge
-                    if int(raw_length) > maximum_response_bytes:
-                        raise _GCSInventoryResponseTooLarge
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    if len(body) + len(chunk) > maximum_response_bytes:
-                        raise _GCSInventoryResponseTooLarge
-                    body.extend(chunk)
-                return response.status_code, bytes(body)
-    except _GCSInventoryResponseTooLarge:
-        raise
-    except httpx.TimeoutException as exc:
-        raise TimeoutError from exc
-    except httpx.HTTPError as exc:
-        raise OSError from exc
-
-
-class _GCSUploadTransport(tp.Protocol):
-    """Injectable HTTP boundary for one conditional JSON API object create."""
-
-    def __call__(
-        self,
-        url: str,
-        *,
-        headers: tp.Mapping[str, str],
-        content: bytes,
-        timeout_seconds: float,
-        maximum_response_bytes: int,
-    ) -> tuple[int, bytes]: ...
+    s, _, b = _gcs_http("GET", url, headers, timeout_seconds, max_bytes=maximum_response_bytes)
+    return s, b
 
 
 def _httpx_gcs_upload_transport(
-    url: str,
-    *,
-    headers: tp.Mapping[str, str],
-    content: bytes,
-    timeout_seconds: float,
-    maximum_response_bytes: int,
+    url: str, *, headers: tp.Mapping[str, str], content: bytes, timeout_seconds: float, maximum_response_bytes: int
 ) -> tuple[int, bytes]:
-    """POST one simple-media upload, non-redirecting, with a bounded response body."""
-
-    timeout = httpx.Timeout(timeout_seconds)
-    try:
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            with client.stream("POST", url, headers=dict(headers), content=content) as response:
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    if len(body) + len(chunk) > maximum_response_bytes:
-                        raise _GCSInventoryResponseTooLarge
-                    body.extend(chunk)
-                return response.status_code, bytes(body)
-    except _GCSInventoryResponseTooLarge:
-        raise
-    except httpx.TimeoutException as exc:
-        raise TimeoutError from exc
-    except httpx.HTTPError as exc:
-        raise OSError from exc
-
-
-class _GCSDownloadTransport(tp.Protocol):
-    """Injectable HTTP boundary for one conditional JSON API media read."""
-
-    def __call__(
-        self,
-        url: str,
-        *,
-        headers: tp.Mapping[str, str],
-        timeout_seconds: float,
-    ) -> tuple[int, tp.Mapping[str, str], bytes]: ...
+    s, _, b = _gcs_http("POST", url, headers, timeout_seconds, content=content, max_bytes=maximum_response_bytes)
+    return s, b
 
 
 def _httpx_gcs_download_transport(
-    url: str,
-    *,
-    headers: tp.Mapping[str, str],
-    timeout_seconds: float,
+    url: str, *, headers: tp.Mapping[str, str], timeout_seconds: float
 ) -> tuple[int, tp.Mapping[str, str], bytes]:
-    """GET one object's media, non-redirecting; return status, lower-cased headers and body.
-
-    The body is not capped, matching the ``gcloud storage cat`` it replaces.
-    """
-
-    timeout = httpx.Timeout(timeout_seconds)
-    try:
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            with client.stream("GET", url, headers=dict(headers)) as response:
-                body = bytearray()
-                for chunk in response.iter_raw():
-                    body.extend(chunk)
-                return (
-                    response.status_code,
-                    {key.lower(): value for key, value in response.headers.items()},
-                    bytes(body),
-                )
-    except httpx.TimeoutException as exc:
-        raise TimeoutError from exc
-    except httpx.HTTPError as exc:
-        raise OSError from exc
+    return _gcs_http("GET", url, headers, timeout_seconds)
 
 
-def _gcs_md5_header(value: str | None) -> str | None:
-    """Return the base64 MD5 from an ``x-goog-hash`` header, if it carries one."""
+class _GcsTokenCache:
+    """Thread-safe short-lived cache for ambient GCS bearer tokens."""
 
-    if not value:
-        return None
-    for part in value.split(","):
-        name, separator, digest = part.strip().partition("=")
-        if separator and name == "md5" and digest:
-            return digest
-    return None
+    def __init__(self, source: tp.Callable[[], str | None], *, ttl_s: float = _GCS_ACCESS_TOKEN_REUSE_SECONDS) -> None:
+        self._source = source
+        self._ttl_s = ttl_s
+        self._lock = threading.Lock()
+        self._token: str | None = None
+        self._expires_at = 0.0
+
+    def get(self, *, refresh: bool = False) -> str | None:
+        with self._lock:
+            if not refresh and self._token is not None and time.monotonic() < self._expires_at:
+                return self._token
+            self._token = self._source() or None
+            self._expires_at = (time.monotonic() + self._ttl_s) if self._token else 0.0
+            return self._token
+
+    def forget(self, token: str) -> None:
+        with self._lock:
+            if self._token == token:
+                self._token = None
+                self._expires_at = 0.0
 
 
 def _gcloud_inventory_access_token() -> str:
-    """Read an ephemeral OAuth token from the ambient gcloud/workload identity."""
-
+    """Read an ephemeral OAuth token from ambient gcloud credentials."""
+    cmd = ["gcloud", "auth", "print-access-token"]
     try:
-        completed = subprocess.run(
-            ["gcloud", "auth", "print-access-token"],
-            check=False,
-            capture_output=True,
-            timeout=_GCS_ACCESS_TOKEN_TIMEOUT_SECONDS,
-            env=provider_cli_env(),
-        )
+        done = subprocess.run(cmd, check=False, capture_output=True, timeout=10.0, env=provider_cli_env())
     except (OSError, subprocess.SubprocessError):
         raise ManagedArtifactInventoryError("ambient GCS credential lookup failed") from None
-    if completed.returncode != 0:
-        raise ManagedArtifactInventoryError("ambient GCS credential lookup failed")
-    raw_token = completed.stdout
-    if not isinstance(raw_token, bytes) or len(raw_token) > _MAX_GCS_ACCESS_TOKEN_BYTES:
-        raise ManagedArtifactInventoryError("ambient GCS credential lookup returned an invalid access token")
+    _require(done.returncode == 0, ManagedArtifactInventoryError, "ambient GCS credential lookup failed")
+    raw = done.stdout
+    bad = "ambient GCS credential lookup returned an invalid access token"
+    _require(isinstance(raw, bytes) and len(raw) <= _MAX_GCS_TOKEN_BYTES, ManagedArtifactInventoryError, bad)
     try:
-        token = raw_token.decode("ascii").strip()
+        return raw.decode("ascii").strip()
     except UnicodeDecodeError:
-        raise ManagedArtifactInventoryError("ambient GCS credential lookup returned an invalid access token") from None
-    return token
-
-
-def _metadata_inventory_access_token() -> str:
-    """Read an ephemeral token from the fixed Google workload metadata endpoint."""
-
-    maximum_body_bytes = _MAX_GCS_ACCESS_TOKEN_BYTES * 2
-    try:
-        with httpx.Client(
-            timeout=httpx.Timeout(_GCS_METADATA_TOKEN_TIMEOUT_SECONDS),
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            with client.stream(
-                "GET",
-                _GCS_METADATA_TOKEN_URL,
-                headers={"Accept-Encoding": "identity", "Metadata-Flavor": "Google"},
-            ) as response:
-                if response.status_code != 200 or response.headers.get("metadata-flavor") != "Google":
-                    raise ManagedArtifactInventoryError("ambient GCS credential lookup failed")
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    if len(body) + len(chunk) > maximum_body_bytes:
-                        raise ManagedArtifactInventoryError("ambient GCS credential lookup failed")
-                    body.extend(chunk)
-    except ManagedArtifactInventoryError:
-        raise
-    except (httpx.HTTPError, OSError):
-        raise ManagedArtifactInventoryError("ambient GCS credential lookup failed") from None
-    try:
-        document = json.loads(bytes(body))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise ManagedArtifactInventoryError("ambient GCS credential lookup failed") from None
-    if not isinstance(document, dict) or set(document) - {"access_token", "expires_in", "token_type"}:
-        raise ManagedArtifactInventoryError("ambient GCS credential lookup failed")
-    token = document.get("access_token")
-    if not isinstance(token, str):
-        raise ManagedArtifactInventoryError("ambient GCS credential lookup failed")
-    return token
+        raise ManagedArtifactInventoryError(bad) from None
 
 
 def _ambient_gcs_inventory_access_token() -> str:
-    """Use ambient gcloud credentials, then workload metadata when gcloud is absent."""
-
-    try:
+    with contextlib.suppress(ManagedArtifactInventoryError):
         return _gcloud_inventory_access_token()
-    except ManagedArtifactInventoryError:
-        try:
-            return _metadata_inventory_access_token()
-        except ManagedArtifactInventoryError:
-            raise ManagedArtifactInventoryError("ambient GCS credential lookup failed") from None
+    err = "ambient GCS credential lookup failed"
+    hdrs = {"Accept-Encoding": "identity", "Metadata-Flavor": "Google"}
+    try:
+        lim = _MAX_GCS_TOKEN_BYTES * 2
+        st, rh, raw = _gcs_http("GET", _GCS_METADATA_TOKEN_URL, hdrs, 2.0, max_bytes=lim, trust_env=False)
+        doc = json.loads(raw) if st == 200 and rh.get("metadata-flavor") == "Google" else None
+    except (_GCSInventoryResponseTooLarge, OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise ManagedArtifactInventoryError(err) from None
+    allowed = {"access_token", "expires_in", "token_type"}
+    if not isinstance(doc, dict) or set(doc) - allowed or not isinstance(doc.get("access_token"), str):
+        raise ManagedArtifactInventoryError(err)
+    return doc["access_token"]
+
+
+def _encode_bounded(
+    value: object, encoding: str, max_bytes: int, err: type[Exception], bad: str, big: str | None = None
+) -> bytes:
+    _require(isinstance(value, str), err, bad)
+    assert isinstance(value, str)
+    try:
+        raw = value.encode(encoding)
+    except UnicodeEncodeError:
+        raise err(bad) from None
+    _require(len(raw) <= max_bytes, err, big or bad)
+    return raw
+
+
+def _validate_inventory_page_request(cursor: str | None, limit: int) -> str | None:
+    msg = f"managed artifact inventory limit must be between 1 and {MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE}"
+    _require(require_int(limit, msg) <= MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE, ValueError, msg)
+    if cursor is not None:
+        if not isinstance(cursor, str) or not cursor.strip():
+            raise ValueError("managed artifact inventory cursor must not be blank")
+        bad = "managed artifact inventory cursor must be valid UTF-8"
+        _encode_bounded(cursor, "utf-8", 512, ValueError, bad, "managed artifact inventory cursor is too large")
+        parse_managed_uri(cursor)
+    return cursor
 
 
 def _validate_object_id(kind: ManagedArtifactKind, object_id: str) -> str:
-    content_addressed = kind in CONTENT_ADDRESSED_KINDS
-    pattern = _CALLABLE_ID if content_addressed else _RESULT_ID
-    if not isinstance(object_id, str) or not pattern.fullmatch(object_id):
-        expected = "a lowercase SHA-256 digest" if content_addressed else "a safe result identifier"
-        raise InvalidManagedArtifactURI(f"{kind.value} object ID must be {expected}")
+    ca = kind in CONTENT_ADDRESSED_KINDS
+    desc = "a lowercase SHA-256 digest" if ca else "a safe result identifier"
+    if not isinstance(object_id, str) or not (_CALLABLE_ID if ca else _RESULT_ID).fullmatch(object_id):
+        raise InvalidManagedArtifactURI(f"{kind.value} object ID must be {desc}")
     return object_id
+
+
+def _uri(kind: ManagedArtifactKind, object_id: str) -> str:
+    return ManagedArtifactRef(kind, _validate_object_id(kind, object_id)).uri
 
 
 def callable_uri(sha256: str) -> str:
     """Build a canonical managed URI for a content-addressed callable."""
-
-    return ManagedArtifactRef(
-        ManagedArtifactKind.CALLABLES, _validate_object_id(ManagedArtifactKind.CALLABLES, sha256)
-    ).uri
+    return _uri(ManagedArtifactKind.CALLABLES, sha256)
 
 
 def workspace_uri(sha256: str) -> str:
     """Build a canonical managed URI for a content-addressed workspace bundle."""
-
-    return ManagedArtifactRef(
-        ManagedArtifactKind.WORKSPACES, _validate_object_id(ManagedArtifactKind.WORKSPACES, sha256)
-    ).uri
-
-
-def log_uri(workload_id: str, attempt: int, rank: int) -> str:
-    """Build a canonical managed URI for one rank's archived logs.
-
-    Keyed by attempt as well as workload: a retry produces different output from
-    a different execution, and overwriting the predecessor's would destroy the
-    record of the failure that caused the retry -- the one an operator is most
-    likely to be looking for.
-    """
-
-    if attempt < 1 or rank < 0:
-        raise InvalidManagedArtifactURI("log archives require a positive attempt and a non-negative rank")
-    object_id = f"{workload_id}-a{attempt}-r{rank}"
-    return ManagedArtifactRef(ManagedArtifactKind.LOGS, _validate_object_id(ManagedArtifactKind.LOGS, object_id)).uri
-
-
-def log_manifest_uri(workload_id: str, attempt: int) -> str:
-    """Build a canonical managed URI for one attempt's archive manifest.
-
-    A first-class object beside the per-rank blobs rather than a line inside
-    rank zero's own blob. An index that lives inside the first object it
-    describes can only ever name what the writer *intends* to upload: rank zero
-    is written before any other rank exists, so it claims objects that may still
-    fail, and losing rank zero itself hides every rank that did land. A separate
-    URI can be committed last, once every blob's fate is known, and is
-    discoverable without reading any rank at all.
-
-    ``-manifest`` cannot collide with ``-r{rank}`` because a rank suffix is
-    always decimal digits.
-    """
-
-    if attempt < 1:
-        raise InvalidManagedArtifactURI("log archive manifests require a positive attempt")
-    object_id = f"{workload_id}-a{attempt}-manifest"
-    return ManagedArtifactRef(ManagedArtifactKind.LOGS, _validate_object_id(ManagedArtifactKind.LOGS, object_id)).uri
-
-
-def log_chunk_uri(workload_id: str, attempt: int, sequence: int) -> str:
-    """Build a canonical managed URI for one incremental log chunk.
-
-    Chunks are how an attempt's output survives losing its host. The terminal
-    archive can only ever be written on the release path, so an attempt whose
-    machine is reclaimed rather than released -- every preemption, which is the
-    common case on spot -- reaches settlement with no journal left to read. A
-    chunk is written while the cell is alive and is immutable once written, so
-    what it holds is already safe when the host disappears.
-
-    The sequence is zero-padded so that lexicographic URI order is numeric
-    order. That is what lets the writer recover its position after a leadership
-    change by listing the prefix and taking the last entry, rather than by
-    probing every sequence from zero.
-
-    ``-c{sequence}`` cannot collide with ``-r{rank}`` or ``-manifest``.
-    """
-
-    if attempt < 1 or sequence < 0:
-        raise InvalidManagedArtifactURI("log chunks require a positive attempt and a non-negative sequence")
-    if sequence > LOG_CHUNK_MAX_SEQUENCE:
-        raise InvalidManagedArtifactURI(f"log chunk sequence must not exceed {LOG_CHUNK_MAX_SEQUENCE}")
-    object_id = f"{log_chunk_object_prefix(workload_id, attempt)}{sequence:0{LOG_CHUNK_SEQUENCE_DIGITS}d}"
-    return ManagedArtifactRef(ManagedArtifactKind.LOGS, _validate_object_id(ManagedArtifactKind.LOGS, object_id)).uri
-
-
-def log_chunk_object_prefix(workload_id: str, attempt: int) -> str:
-    """Return the object-ID prefix every chunk of one attempt shares."""
-
-    if attempt < 1:
-        raise InvalidManagedArtifactURI("log chunks require a positive attempt")
-    return f"{workload_id}-a{attempt}-c"
-
-
-def log_chunk_uri_prefix(workload_id: str, attempt: int) -> str:
-    """Return the URI prefix every chunk of one attempt shares."""
-
-    return f"eyvan://{ManagedArtifactKind.LOGS.value}/{log_chunk_object_prefix(workload_id, attempt)}"
-
-
-def log_chunk_sequence(uri: str, workload_id: str, attempt: int) -> int | None:
-    """Return the sequence a chunk URI names, or ``None`` if it names no chunk."""
-
-    prefix = log_chunk_uri_prefix(workload_id, attempt)
-    if not uri.startswith(prefix):
-        return None
-    suffix = uri[len(prefix) :]
-    # ``str.isdigit`` is true of superscripts and other unicode digits that
-    # ``int`` then parses into a sequence no writer ever minted.
-    if not _LOG_CHUNK_SEQUENCE.fullmatch(suffix):
-        return None
-    return int(suffix)
+    return _uri(ManagedArtifactKind.WORKSPACES, sha256)
 
 
 def result_uri(result_id: str) -> str:
     """Build a canonical managed URI for a result object."""
+    return _uri(ManagedArtifactKind.RESULTS, result_id)
 
-    return ManagedArtifactRef(
-        ManagedArtifactKind.RESULTS, _validate_object_id(ManagedArtifactKind.RESULTS, result_id)
-    ).uri
+
+def log_uri(workload_id: str, attempt: int, rank: int) -> str:
+    """Build a canonical managed URI for one rank's archived logs."""
+    _require(
+        attempt >= 1 and rank >= 0,
+        InvalidManagedArtifactURI,
+        "log archives require a positive attempt and a non-negative rank",
+    )
+    return _uri(ManagedArtifactKind.LOGS, f"{workload_id}-a{attempt}-r{rank}")
+
+
+def log_manifest_uri(workload_id: str, attempt: int) -> str:
+    """Build a canonical managed URI for one attempt's archive manifest."""
+    _require(attempt >= 1, InvalidManagedArtifactURI, "log archive manifests require a positive attempt")
+    return _uri(ManagedArtifactKind.LOGS, f"{workload_id}-a{attempt}-manifest")
+
+
+def log_chunk_object_prefix(workload_id: str, attempt: int) -> str:
+    """Return the object-ID prefix shared by every incremental log chunk of one attempt."""
+    _require(attempt >= 1, InvalidManagedArtifactURI, "log chunks require a positive attempt")
+    return f"{workload_id}-a{attempt}-c"
+
+
+def log_chunk_uri_prefix(workload_id: str, attempt: int) -> str:
+    """Return the URI prefix shared by every incremental log chunk of one attempt."""
+    return f"eyvan://{ManagedArtifactKind.LOGS.value}/{log_chunk_object_prefix(workload_id, attempt)}"
+
+
+def log_chunk_uri(workload_id: str, attempt: int, sequence: int) -> str:
+    """Build a canonical managed URI for one zero-padded incremental log chunk."""
+    if attempt < 1 or sequence < 0:
+        raise InvalidManagedArtifactURI("log chunks require a positive attempt and a non-negative sequence")
+    _require(
+        sequence <= LOG_CHUNK_MAX_SEQUENCE,
+        InvalidManagedArtifactURI,
+        f"log chunk sequence must not exceed {LOG_CHUNK_MAX_SEQUENCE}",
+    )
+    obj_id = f"{log_chunk_object_prefix(workload_id, attempt)}{sequence:0{LOG_CHUNK_SEQUENCE_DIGITS}d}"
+    return _uri(ManagedArtifactKind.LOGS, obj_id)
+
+
+def log_chunk_sequence(uri: str, workload_id: str, attempt: int) -> int | None:
+    """Return the sequence number a chunk URI names, or ``None`` if it names no chunk."""
+    prefix = log_chunk_uri_prefix(workload_id, attempt)
+    return int(s) if uri.startswith(prefix) and _LOG_CHUNK_SEQUENCE.fullmatch(s := uri[len(prefix) :]) else None
 
 
 def parse_managed_uri(uri: str) -> ManagedArtifactRef:
     """Parse a canonical ``eyvan://`` artifact URI without path normalization."""
-
     if not isinstance(uri, str):
         raise InvalidManagedArtifactURI("managed artifact URI must be a string")
     parsed = urlsplit(uri)
@@ -788,25 +572,17 @@ def parse_managed_uri(uri: str) -> ManagedArtifactRef:
     try:
         kind = ManagedArtifactKind(parsed.netloc)
     except ValueError as exc:
-        kinds = ", ".join(sorted(member.value for member in ManagedArtifactKind))
+        kinds = ", ".join(sorted(m.value for m in ManagedArtifactKind))
         raise InvalidManagedArtifactURI(f"managed artifact URI kind must be one of: {kinds}") from exc
     if not parsed.path.startswith("/") or parsed.path.count("/") != 1:
         raise InvalidManagedArtifactURI("managed artifact URI must contain exactly one object ID")
-    object_id = _validate_object_id(kind, parsed.path[1:])
-    reference = ManagedArtifactRef(kind, object_id)
-    if uri != reference.uri:
-        raise InvalidManagedArtifactURI("managed artifact URI must use its canonical form")
-    return reference
+    ref = ManagedArtifactRef(kind, _validate_object_id(kind, parsed.path[1:]))
+    _require(uri == ref.uri, InvalidManagedArtifactURI, "managed artifact URI must use its canonical form")
+    return ref
 
 
 def is_managed_uri(uri: str) -> bool:
-    """Return whether ``uri`` is a canonical managed artifact URI.
-
-    A predicate rather than a try/except at each call site: a workload may name
-    a ``gs://`` or local result URI, and "not managed" is an ordinary answer
-    there, not an error worth constructing an exception for.
-    """
-
+    """Return whether ``uri`` is a canonical managed artifact URI."""
     try:
         parse_managed_uri(uri)
     except InvalidManagedArtifactURI:
@@ -815,107 +591,138 @@ def is_managed_uri(uri: str) -> bool:
 
 
 def _validate_scope_value(value: str, name: str, *, max_length: int = 128) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > max_length:
-        raise ValueError(f"{name} must be a non-empty string of at most {max_length} characters")
+    ok = isinstance(value, str) and bool(value.strip()) and len(value) <= max_length
+    _require(ok, ValueError, f"{name} must be a non-empty string of at most {max_length} characters")
     return value
 
 
 def storage_scope(org_id: str, project_id: str) -> str:
     """Return the opaque physical namespace for one organization project."""
-
-    org_id = _validate_scope_value(org_id, "org_id")
-    project_id = _validate_scope_value(project_id, "project_id")
-    encoded = json.dumps((org_id, project_id), ensure_ascii=True, separators=(",", ":")).encode()
-    return f"scope_{hashlib.sha256(encoded).hexdigest()}"
+    pair = (_validate_scope_value(org_id, "org_id"), _validate_scope_value(project_id, "project_id"))
+    return f"scope_{_sha256_hex(json.dumps(pair, ensure_ascii=True, separators=(',', ':')).encode())}"
 
 
-def _validate_payload(reference: ManagedArtifactRef, payload: bytes) -> bytes:
-    if not isinstance(payload, bytes):
-        raise TypeError("managed artifact payload must be bytes")
-    if reference.kind in CONTENT_ADDRESSED_KINDS:
-        digest = hashlib.sha256(payload).hexdigest()
-        if not hmac.compare_digest(digest, reference.object_id):
-            raise ValueError(f"{reference.kind.value} payload does not match its content-addressed URI")
-    return payload
+def _validate_payload(ref: ManagedArtifactRef, payload: bytes) -> tuple[bytes, str]:
+    _require(isinstance(payload, bytes), TypeError, "managed artifact payload must be bytes")
+    digest = _sha256_hex(payload)
+    if ref.kind in CONTENT_ADDRESSED_KINDS and not hmac.compare_digest(digest, ref.object_id):
+        raise ValueError(f"{ref.kind.value} payload does not match its content-addressed URI")
+    return payload, digest
 
 
-def _validate_loaded_payload(reference: ManagedArtifactRef, payload: bytes) -> bytes:
-    if reference.kind in CONTENT_ADDRESSED_KINDS:
-        digest = hashlib.sha256(payload).hexdigest()
-        if not hmac.compare_digest(digest, reference.object_id):
-            raise ValueError(f"stored {reference.kind.value} payload does not match its content-addressed URI")
-    return payload
+def _finalize_read(ref: ManagedArtifactRef, payload: bytes, meta: ManagedArtifactObjectMetadata) -> ManagedArtifactRead:
+    if ref.kind in CONTENT_ADDRESSED_KINDS and (not meta.sha256 or not hmac.compare_digest(meta.sha256, ref.object_id)):
+        raise ManagedArtifactConflictError(
+            "managed artifact bytes do not match their content-addressed URI", current_metadata=meta
+        )
+    return ManagedArtifactRead._from_verified(payload, meta)
 
 
-_OBJECT_EXTENSIONS = {
-    ManagedArtifactKind.CALLABLES: ".pkl",
-    ManagedArtifactKind.RESULTS: ".result",
-    ManagedArtifactKind.WORKSPACES: ".tar.gz",
-    # JSON lines, the same shape the live log page returns, so a reader needs
-    # one parser for archived logs and streaming ones rather than two.
-    ManagedArtifactKind.LOGS: ".jsonl",
-}
+def _relative_object_path(ref: ManagedArtifactRef, org_id: str, project_id: str) -> Path:
+    name = f"{ref.object_id}{_OBJECT_EXTENSIONS[ref.kind]}"
+    return Path("scopes", storage_scope(org_id, project_id), ref.kind.value, name)
 
 
-def _relative_object_path(reference: ManagedArtifactRef, org_id: str, project_id: str) -> Path:
-    extension = _OBJECT_EXTENSIONS[reference.kind]
-    return Path("scopes", storage_scope(org_id, project_id), reference.kind.value, f"{reference.object_id}{extension}")
+def _parse_stored_filename(kind: ManagedArtifactKind, filename: str, *, gcs: bool) -> ManagedArtifactRef:
+    ext = _OBJECT_EXTENSIONS[kind]
+    if gcs:
+        ext_e = "GCS inventory returned an object with an unexpected extension"
+        id_e = "GCS inventory returned a non-canonical managed artifact ID"
+    else:
+        ext_e = f"managed artifact inventory found an unexpected file in {kind.value!r}"
+        id_e = f"managed artifact inventory found a non-canonical object in {kind.value!r}"
+    _require(filename.endswith(ext), ManagedArtifactInventoryError, ext_e)
+    try:
+        ref = ManagedArtifactRef(kind, _validate_object_id(kind, filename[: -len(ext)]))
+    except (InvalidManagedArtifactURI, ValueError):
+        raise ManagedArtifactInventoryError(id_e) from None
+    _require(filename == f"{ref.object_id}{ext}", ManagedArtifactInventoryError, id_e)
+    return ref
 
 
-def _payload_digest(payload: bytes) -> bytes:
-    return hashlib.sha256(payload).digest()
+def _digest_matches(size: int, sha: str | None, payload: bytes, digest: str) -> bool:
+    return size == len(payload) and sha is not None and hmac.compare_digest(sha, digest)
 
 
-def _payloads_match(left: bytes, right: bytes) -> bool:
-    return len(left) == len(right) and hmac.compare_digest(_payload_digest(left), _payload_digest(right))
-
-
-def _parse_canonical_uint64(value: str, *, description: str, minimum: int) -> int:
+def _parse_uint64(value: object, desc: str, minimum: int, err_cls: type[Exception] = ValueError) -> int:
     if (
-        not value
-        or len(value) > _MAX_GCS_INTEGER_DIGITS
-        or not value.isascii()
-        or not value.isdigit()
-        or (len(value) > 1 and value.startswith("0"))
+        not isinstance(value, str)
+        or not (0 < len(value) <= 20)
+        or not (value.isascii() and value.isdigit())
+        or (len(value) > 1 and value[0] == "0")
     ):
-        raise ValueError(f"{description} must contain canonical unsigned integers")
-    parsed = int(value)
-    if parsed < minimum or parsed > (1 << 64) - 1:
-        raise ValueError(f"{description} is outside the supported numeric range")
+        raise err_cls(f"{desc} must contain canonical unsigned integers" if err_cls is ValueError else desc)
+    if not minimum <= (parsed := int(value)) <= (1 << 64) - 1:
+        raise err_cls(f"{desc} is outside the supported numeric range" if err_cls is ValueError else desc)
     return parsed
 
 
-@dataclass(frozen=True, slots=True)
-class _LocalObjectVersion:
+def _validate_ascii_token(value: object, max_bytes: int, err: str) -> str:
+    raw = _encode_bounded(value, "ascii", max_bytes, ManagedArtifactInventoryError, err)
+    assert isinstance(value, str)
+    _require(
+        bool(value) and value == value.strip() and all(0x21 <= b <= 0x7E for b in raw),
+        ManagedArtifactInventoryError,
+        err,
+    )
+    return value
+
+
+def _ino(st: os.stat_result) -> tuple[int, int]:
+    return (st.st_dev, st.st_ino)
+
+
+def _lstat(dir_fd: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _hardlink(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+    os.link(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd, follow_symlinks=False)
+
+
+def _fsync(*fds: int) -> None:
+    for fd in fds:
+        os.fsync(fd)
+
+
+def _slice_page(items: list[ManagedArtifactObjectMetadata], limit: int) -> ManagedArtifactInventoryPage:
+    selected = tuple(items[:limit])
+    return ManagedArtifactInventoryPage(selected, selected[-1].uri if len(items) > limit else None)
+
+
+@contextlib.contextmanager
+def _delete_oserror(msg: str) -> tp.Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        raise ManagedArtifactDeleteInconclusiveError(msg) from exc
+
+
+class _LocalObjectVersion(tp.NamedTuple):
     device: int
     inode: int
     ctime_ns: int
     generation_digest: str | None = None
 
 
-_LOCAL_DELETE_TRANSACTION = re.compile(
-    r"^\.delete-v1-(?P<layout>[12])-(?P<digest>[0-9a-f]{64})-"
-    r"(?P<device>0|[1-9][0-9]*)-(?P<inode>0|[1-9][0-9]*)-(?P<ctime_ns>0|[1-9][0-9]*)$"
+class _LocalTxCtx(tp.NamedTuple):
+    gen_fd: int
+    dir_fd: int
+    relative: Path
+    ref: ManagedArtifactRef
+
+
+_LOCAL_DELETE_RE = re.compile(
+    r"^\.delete-v1-(?P<layout>[12])-(?P<digest>[0-9a-f]{64})-(?P<device>0|[1-9][0-9]*)-(?P<inode>0|[1-9][0-9]*)-(?P<ctime_ns>0|[1-9][0-9]*)$"
 )
-_LOCAL_DELETE_RECEIPT_ENTRIES = frozenset(
-    {
-        "cleanup-safe",
-        "complete",
-        "destroyed-anchor",
-        "detached",
-        "preserved-anchor",
-        "replacement-anchor",
-        "validated",
-    }
-)
-_MAX_LOCAL_GENERATION_DIRECTORY_ENTRIES = 256
-_MAX_LOCAL_DELETE_RECEIPT_ENTRIES = 16
+_DELETE_PAYLOAD_ENTRIES = frozenset({"destroyed-anchor", "detached", "preserved-anchor", "replacement-anchor"})
+_DELETE_RECEIPT_ENTRIES = _DELETE_PAYLOAD_ENTRIES | {"cleanup-safe", "complete", "validated"}
 
 
-@dataclass(frozen=True, slots=True)
-class _LocalDeleteIntent:
-    """Self-describing identity of one durable local deletion transaction."""
-
+class _LocalDeleteIntent(tp.NamedTuple):
     layout: int
     digest: str
     device: int
@@ -930,114 +737,73 @@ class _LocalDeleteIntent:
     def trash_directory_name(self) -> str:
         return self.directory_name.replace(".delete-", ".trash-", 1)
 
-    @property
-    def anchored(self) -> bool:
-        return self.layout == 2
+    def matches_version(self, v: _LocalObjectVersion) -> bool:
+        same = (self.device, self.inode, self.ctime_ns) == (v.device, v.inode, v.ctime_ns)
+        same_anchor = (self.layout == 2) == (v.generation_digest is not None)
+        return same and same_anchor and v.generation_digest in (None, self.digest)
 
-    def matches_version(self, version: _LocalObjectVersion) -> bool:
-        return (
-            self.device == version.device
-            and self.inode == version.inode
-            and self.ctime_ns == version.ctime_ns
-            and (version.generation_digest is None or self.digest == version.generation_digest)
-            and self.anchored == (version.generation_digest is not None)
+    @classmethod
+    def parse(cls, name: str, *, trash: bool = False) -> _LocalDeleteIntent:
+        _require(not trash or name.startswith(".trash-"), ValueError, "local deletion trash receipt name is invalid")
+        cand = name.replace(".trash-", ".delete-", 1) if trash else name
+        if (m := _LOCAL_DELETE_RE.fullmatch(cand)) is None:
+            raise ValueError("local deletion transaction name is invalid")
+        dev, ino, ctime = (
+            _parse_uint64(m.group(k), "local deletion transaction", 0) for k in ("device", "inode", "ctime_ns")
         )
+        intent = cls(int(m.group("layout")), m.group("digest"), dev, ino, ctime)
+        if trash and intent.trash_directory_name != name:
+            raise ValueError("local deletion trash receipt name is invalid")
+        return intent
 
 
-def _parse_local_delete_intent(directory_name: str) -> _LocalDeleteIntent:
-    match = _LOCAL_DELETE_TRANSACTION.fullmatch(directory_name)
-    if match is None:
-        raise ValueError("local deletion transaction name is invalid")
-    layout = int(match.group("layout"))
-    digest = match.group("digest")
-    device, inode, ctime_ns = (
-        _parse_canonical_uint64(
-            match.group(component),
-            description="local deletion transaction",
-            minimum=0,
-        )
-        for component in ("device", "inode", "ctime_ns")
-    )
-    return _LocalDeleteIntent(
-        layout=layout,
-        digest=digest,
-        device=device,
-        inode=inode,
-        ctime_ns=ctime_ns,
-    )
+_Intent = _LocalDeleteIntent
 
 
-def _parse_local_trash_intent(directory_name: str) -> _LocalDeleteIntent:
-    if not directory_name.startswith(".trash-"):
-        raise ValueError("local deletion trash receipt name is invalid")
-    intent = _parse_local_delete_intent(directory_name.replace(".trash-", ".delete-", 1))
-    if intent.trash_directory_name != directory_name:
-        raise ValueError("local deletion trash receipt name is invalid")
-    return intent
-
-
-def _parse_local_object_version(object_version: str) -> _LocalObjectVersion:
-    if not isinstance(object_version, str) or not object_version.startswith("local:"):
+def _parse_local_object_version(version: str) -> _LocalObjectVersion:
+    if not isinstance(version, str) or not version.startswith("local:"):
         raise ValueError("local managed artifact version must use the local: prefix")
-    components = object_version.split(":")
-    if len(components) == 4:
-        numeric = components[1:]
-        generation_digest = None
-    elif len(components) == 6 and components[1] == "2" and _CALLABLE_ID.fullmatch(components[2]):
-        numeric = components[3:]
-        generation_digest = components[2]
+    parts = version.split(":")
+    if len(parts) == 4:
+        numeric = parts[1:]
+        gen_digest = None
+    elif len(parts) == 6 and parts[1] == "2" and _CALLABLE_ID.fullmatch(parts[2]):
+        numeric = parts[3:]
+        gen_digest = parts[2]
     else:
         raise ValueError("local managed artifact version must contain a supported immutable file identity")
-    device, inode, ctime_ns = (
-        _parse_canonical_uint64(component, description="local managed artifact version", minimum=0)
-        for component in numeric
-    )
-    return _LocalObjectVersion(
-        device=device,
-        inode=inode,
-        ctime_ns=ctime_ns,
-        generation_digest=generation_digest,
-    )
+    dev, ino, ctime = (_parse_uint64(p, "local managed artifact version", 0) for p in numeric)
+    return _LocalObjectVersion(dev, ino, ctime, gen_digest)
 
 
-def _parse_gcs_object_version(object_version: str) -> int:
-    if not isinstance(object_version, str) or not object_version.startswith("gcs:"):
-        raise ValueError("GCS managed artifact version must use the gcs: prefix")
-    components = object_version.split(":")
-    if len(components) != 2:
-        raise ValueError("GCS managed artifact version must contain exactly one generation")
-    return _parse_canonical_uint64(
-        components[1],
-        description="GCS managed artifact generation",
-        minimum=1,
-    )
+def _parse_gcs_object_version(version: str) -> int:
+    if not isinstance(version, str) or not version.startswith("gcs:") or len(parts := version.split(":")) != 2:
+        raise ValueError("GCS managed artifact version must use gcs:<generation>")
+    return _parse_uint64(parts[1], "GCS managed artifact generation", 1)
 
 
-class LocalManagedArtifactStore:
-    """Immutable local storage with durable generation deletion transactions.
+class _VersionedStoreCompatMixin:
+    """Shared ``put``/``get``/``exists``/``delete`` compatibility wrappers."""
 
-    Canonical object paths remain regular files for compatibility. New writes
-    also create an owner-only hard-link anchor outside ``scopes``. Conditional
-    deletion renames the canonical entry into a deterministic transaction
-    directory below that anchor, rehashes the exact detached descriptor, durably
-    marks validation, and destroys the selected inode through ``ftruncate`` on
-    that descriptor. It never unlinks the detached pathname while the transaction
-    is active. A completed transaction is first archived under a private
-    ``.trash-*`` name, then its fixed set of receipt links and markers is removed
-    through no-follow directory-relative operations. A crash leaves only a
-    resumable bounded receipt. A path replacement observed at any boundary is
-    preserved before archival and, when valid, copied back as the new current
-    generation.
+    def put(self, uri: str, payload: bytes, *, org_id: str, project_id: str) -> str:
+        return self.put_versioned(uri, payload, org_id=org_id, project_id=project_id).metadata.uri  # type: ignore[attr-defined]
 
-    The configured root, ``.locks``, and ``.generations`` are a trusted operator
-    boundary: processes able to write those hidden directories can forge store
-    transactions and are therefore administrators, not artifact writers. Entries
-    below ``scopes`` are still treated as hostile even when changed by the same
-    UID. Opens are no-follow/nonblocking, every descriptor must be regular, and
-    unrecognized hard links fail closed because an unseen alias defeats deletion
-    accounting. Existing pre-anchor files remain readable and use the same
-    descriptor-bound transaction when deleted.
-    """
+    def get(self, uri: str, *, org_id: str, project_id: str) -> bytes:
+        return self.get_versioned(uri, org_id=org_id, project_id=project_id).payload  # type: ignore[attr-defined]
+
+    def exists(self, uri: str, *, org_id: str, project_id: str) -> bool:
+        parse_managed_uri(uri)
+        return self.stat(uri, org_id=org_id, project_id=project_id) is not None  # type: ignore[attr-defined]
+
+    def delete(self, uri: str, *, org_id: str, project_id: str) -> bool:
+        if (cur := self.stat(uri, org_id=org_id, project_id=project_id)) is None:  # type: ignore[attr-defined]
+            return False
+        res = self.delete_versioned(uri, org_id=org_id, project_id=project_id, object_version=cur.object_version)  # type: ignore[attr-defined]
+        return res.status is ManagedArtifactDeleteStatus.DELETED
+
+
+class LocalManagedArtifactStore(_VersionedStoreCompatMixin):
+    """Immutable local storage with hard-link generation anchors and crash-safe delete transactions."""
 
     _LOCK_DIRECTORY = ".locks"
     _LOCK_LAYOUT_DIRECTORY = "layout-v2"
@@ -1050,816 +816,519 @@ class LocalManagedArtifactStore:
         self._ensure_lock_layout()
 
     def _ensure_lock_layout(self) -> None:
-        """Initialize empty roots only; never migrate a legacy flock domain."""
-
-        maintenance_error = "local artifact lock layout requires quiesced operator maintenance; legacy files preserved"
+        err = "local artifact lock layout requires quiesced operator maintenance; legacy files preserved"
+        need_init = False
         try:
-            with self._open_directory((self._LOCK_DIRECTORY, self._LOCK_LAYOUT_DIRECTORY), create=False) as descriptor:
-                self._validate_control_directory(descriptor)
+            with self._open_directory((self._LOCK_DIRECTORY, self._LOCK_LAYOUT_DIRECTORY), create=False, control=True):
+                pass
         except FileNotFoundError:
-            with self._open_directory((), create=False) as root_fd:
-                with os.scandir(root_fd) as entries:
-                    if next(entries, None) is not None:
-                        raise InvalidManagedArtifactURI(maintenance_error) from None
-                # A concurrent constructor may see this incomplete initialization
-                # and refuse. It must never infer a legacy directory is safe.
-                os.mkdir(self._LOCK_DIRECTORY, mode=0o700, dir_fd=root_fd)
-                os.fsync(root_fd)
-            with self._open_control_directory(self._LOCK_DIRECTORY, create=False) as lock_fd:
-                os.mkdir(self._LOCK_LAYOUT_DIRECTORY, mode=0o700, dir_fd=lock_fd)
-                os.fsync(lock_fd)
-        allowed = {self._LOCK_LAYOUT_DIRECTORY, *(f"stripe-{index:02x}.lock" for index in range(self._LOCK_STRIPES))}
-        with self._open_control_directory(self._LOCK_DIRECTORY, create=False) as lock_fd:
-            with os.scandir(lock_fd) as entries:
-                for entry in entries:
-                    if entry.name not in allowed:
-                        raise InvalidManagedArtifactURI(maintenance_error)
-
-    @staticmethod
-    def _directory_open_flags() -> int:
-        return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-
-    @staticmethod
-    def _object_open_flags() -> int:
-        return (
-            os.O_RDONLY
-            | os.O_NOFOLLOW
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_NOCTTY", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
+            need_init = True
+            with self._open_directory((), create=False) as rfd, os.scandir(rfd) as ents:
+                _require(next(ents, None) is None, InvalidManagedArtifactURI, err)
+                os.mkdir(self._LOCK_DIRECTORY, 0o700, dir_fd=rfd)
+                os.fsync(rfd)
+        allowed = {self._LOCK_LAYOUT_DIRECTORY, *(f"stripe-{i:02x}.lock" for i in range(self._LOCK_STRIPES))}
+        with self._open_directory((self._LOCK_DIRECTORY,), create=False, control=True) as lfd:
+            if need_init:
+                os.mkdir(self._LOCK_LAYOUT_DIRECTORY, 0o700, dir_fd=lfd)
+                os.fsync(lfd)
+            with os.scandir(lfd) as ents:
+                _require(all(entry.name in allowed for entry in ents), InvalidManagedArtifactURI, err)
 
     @staticmethod
     def _translate_unsafe_path(exc: OSError) -> tp.NoReturn:
-        if exc.errno in {
-            errno.ELOOP,
-            errno.ENOTDIR,
-            errno.ENXIO,
-            errno.ENODEV,
-            getattr(errno, "EOPNOTSUPP", errno.EINVAL),
-        }:
-            raise InvalidManagedArtifactURI(
-                "managed artifact storage path cannot contain symbolic links, special files, or non-directories"
-            ) from exc
+        if exc.errno in _UNSAFE_ERRNOS:
+            msg = "managed artifact storage path cannot contain symbolic links, special files, or non-directories"
+            raise InvalidManagedArtifactURI(msg) from exc
         raise exc
 
-    @contextlib.contextmanager
-    def _open_directory(self, components: tp.Sequence[str], *, create: bool) -> tp.Iterator[int]:
-        """Open a root-confined directory chain without pathname re-resolution."""
-
-        descriptors: list[int] = []
-        try:
-            try:
-                descriptors.append(os.open(self.root, self._directory_open_flags()))
-            except OSError as exc:
-                self._translate_unsafe_path(exc)
-            self._validate_control_directory(descriptors[-1])
-            for component in components:
-                if not component or component in {".", ".."} or "/" in component:
-                    raise InvalidManagedArtifactURI("managed artifact storage path contains an unsafe component")
-                if create:
-                    try:
-                        os.mkdir(component, mode=0o700, dir_fd=descriptors[-1])
-                        os.fsync(descriptors[-1])
-                    except FileExistsError:
-                        pass
-                try:
-                    descriptor = os.open(component, self._directory_open_flags(), dir_fd=descriptors[-1])
-                except OSError as exc:
-                    self._translate_unsafe_path(exc)
-                descriptors.append(descriptor)
-            yield descriptors[-1]
-        finally:
-            for descriptor in reversed(descriptors):
-                os.close(descriptor)
-
     @staticmethod
-    def _validate_control_directory(descriptor: int) -> None:
-        metadata = os.fstat(descriptor)
-        effective_uid = getattr(os, "geteuid", lambda: metadata.st_uid)()
-        if (
-            not stat_module.S_ISDIR(metadata.st_mode)
-            or metadata.st_uid != effective_uid
-            or metadata.st_mode & (stat_module.S_IWGRP | stat_module.S_IWOTH)
-        ):
-            raise InvalidManagedArtifactURI("managed artifact control directories must be owner-only real directories")
+    def _validate_control_dir(fd: int) -> None:
+        m = os.fstat(fd)
+        uid = getattr(os, "geteuid", lambda: m.st_uid)()
+        ok = S_ISDIR(m.st_mode) and m.st_uid == uid and not (m.st_mode & (S_IWGRP | S_IWOTH))
+        _require(
+            ok, InvalidManagedArtifactURI, "managed artifact control directories must be owner-only real directories"
+        )
+
+    @classmethod
+    def _safe_open(cls, name: str | Path, flags: int, mode: int = 0o600, *, dir_fd: int | None = None) -> int:
+        try:
+            return os.open(name, flags, mode) if dir_fd is None else os.open(name, flags, mode, dir_fd=dir_fd)
+        except OSError as exc:
+            cls._translate_unsafe_path(exc)
+
+    @classmethod
+    def _open_dir_entry(cls, parent_fd: int | None, name: str | Path, *, create: bool = False) -> int:
+        if create and parent_fd is not None:
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                cls._translate_unsafe_path(exc)
+        return cls._safe_open(name, _DIR_FLAGS, dir_fd=parent_fd)
 
     @contextlib.contextmanager
-    def _open_control_directory(self, name: str, *, create: bool) -> tp.Iterator[int]:
-        with self._open_directory((name,), create=create) as descriptor:
-            self._validate_control_directory(descriptor)
-            yield descriptor
+    def _open_directory(self, components: tp.Sequence[str], *, create: bool, control: bool = False) -> tp.Iterator[int]:
+        fds: list[int] = []
+        try:
+            fds.append(self._open_dir_entry(None, self.root))
+            self._validate_control_dir(fds[-1])
+            for part in components:
+                if not part or part in {".", ".."} or "/" in part:
+                    raise InvalidManagedArtifactURI("managed artifact storage path contains an unsafe component")
+                fds.append(self._open_dir_entry(fds[-1], part, create=create))
+            if control:
+                self._validate_control_dir(fds[-1])
+            yield fds[-1]
+        finally:
+            for fd in reversed(fds):
+                os.close(fd)
+
+    @contextlib.contextmanager
+    def _open_subdir(self, parent_fd: int, name: str, *, create: bool = False, trash: bool = False) -> tp.Iterator[int]:
+        try:
+            fd = self._open_dir_entry(parent_fd, name, create=create)
+        except (OSError, InvalidManagedArtifactURI) as exc:
+            if trash and not isinstance(exc, FileNotFoundError):
+                raise ManagedArtifactDeleteInconclusiveError("local deletion trash receipt could not be opened") from exc
+            raise
+        try:
+            self._validate_control_dir(fd)
+            yield fd
+        except InvalidManagedArtifactURI as exc:
+            if trash:
+                raise ManagedArtifactDeleteInconclusiveError("local deletion trash receipt is unsafe") from exc
+            raise
+        finally:
+            os.close(fd)
 
     @staticmethod
     def _object_key(relative: Path) -> str:
-        return hashlib.sha256(relative.as_posix().encode("ascii")).hexdigest()
-
-    @contextlib.contextmanager
-    def _open_generation_directory(self, relative: Path, *, create: bool) -> tp.Iterator[int]:
-        key = self._object_key(relative)
-        with self._open_control_directory(self._GENERATION_DIRECTORY, create=create) as parent_fd:
-            with self._open_directory((self._GENERATION_DIRECTORY, key), create=create) as descriptor:
-                self._validate_control_directory(descriptor)
-                identity = os.fstat(descriptor)
-                yield descriptor
-            # Mutation callers hold the stable stripe through descriptor close
-            # and directory retirement. Read-only anchor lookups never retire.
-            # rmdir itself proves emptiness; unknown receipts/anchors are kept.
-            if create:
-                current = os.stat(key, dir_fd=parent_fd, follow_symlinks=False)
-                if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
-                    raise ManagedArtifactDeleteInconclusiveError("local generation directory identity changed")
-                try:
-                    os.rmdir(key, dir_fd=parent_fd)
-                except OSError as exc:
-                    if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
-                        raise
-                else:
-                    os.fsync(parent_fd)
+        return _sha256_hex(relative.as_posix().encode("ascii"))
 
     def _relative_object(self, reference: ManagedArtifactRef, org_id: str, project_id: str) -> Path:
         return _relative_object_path(reference, org_id, project_id)
 
     @contextlib.contextmanager
-    def _object_lock(
-        self,
-        reference: ManagedArtifactRef,
-        org_id: str,
-        project_id: str,
-    ) -> tp.Iterator[None]:
-        """Serialize cooperating writers while pathname safety remains independent."""
+    def _open_generation_directory(self, relative: Path, *, create: bool) -> tp.Iterator[int]:
+        key = self._object_key(relative)
+        with self._open_directory((self._GENERATION_DIRECTORY,), create=create, control=True) as parent_fd:
+            with self._open_subdir(parent_fd, key, create=create) as fd:
+                identity = _ino(os.fstat(fd))
+                yield fd
+            if create:
+                if (cur := _lstat(parent_fd, key)) is None or _ino(cur) != identity:
+                    raise ManagedArtifactDeleteInconclusiveError("local generation directory identity changed")
+                try:
+                    os.rmdir(key, dir_fd=parent_fd)
+                    os.fsync(parent_fd)
+                except OSError as exc:
+                    if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                        raise
 
-        relative = self._relative_object(reference, org_id, project_id).as_posix().encode("ascii")
-        stripe = int(hashlib.sha256(relative).hexdigest(), 16) % self._LOCK_STRIPES
+    @contextlib.contextmanager
+    def _object_lock(self, reference: ManagedArtifactRef, org_id: str, project_id: str) -> tp.Iterator[None]:
+        stripe = int(self._object_key(self._relative_object(reference, org_id, project_id)), 16) % self._LOCK_STRIPES
         lock_name = f"stripe-{stripe:02x}.lock"
-        with self._open_control_directory(self._LOCK_DIRECTORY, create=True) as lock_directory_fd:
-            common_flags = (
-                os.O_RDWR
-                | os.O_NOFOLLOW
-                | getattr(os, "O_NONBLOCK", 0)
-                | getattr(os, "O_NOCTTY", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
+        flags = os.O_RDWR | _FILE_FLAGS
+        with self._open_directory((self._LOCK_DIRECTORY,), create=True, control=True) as lock_fd:
             while True:
                 try:
-                    descriptor = os.open(lock_name, common_flags, dir_fd=lock_directory_fd)
+                    fd = self._safe_open(lock_name, flags, dir_fd=lock_fd)
                     break
                 except FileNotFoundError:
-                    try:
-                        descriptor = os.open(
-                            lock_name,
-                            common_flags | os.O_CREAT | os.O_EXCL,
-                            0o600,
-                            dir_fd=lock_directory_fd,
-                        )
+                    with contextlib.suppress(FileExistsError):
+                        fd = self._safe_open(lock_name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=lock_fd)
                         break
-                    except FileExistsError:
-                        continue
-                    except OSError as exc:
-                        self._translate_unsafe_path(exc)
-                except OSError as exc:
-                    self._translate_unsafe_path(exc)
             try:
-                metadata = os.fstat(descriptor)
-                if not stat_module.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                meta = os.fstat(fd)
+                if not S_ISREG(meta.st_mode) or meta.st_nlink != 1:
                     raise InvalidManagedArtifactURI("managed artifact lock must be an unlinked regular file")
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX)
                 try:
                     yield
                 finally:
-                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
-                os.close(descriptor)
+                os.close(fd)
+
+    @contextlib.contextmanager
+    def _open_rel(self, rel: Path) -> tp.Iterator[int]:
+        with self._open_directory(rel.parts[:-1], create=False) as d, self._opened_object(d, rel.name) as fd:
+            yield fd
+
+    @contextlib.contextmanager
+    def _locked_tx(self, ref: ManagedArtifactRef, org_id: str, project_id: str) -> tp.Iterator[_LocalTxCtx]:
+        rel = self._relative_object(ref, org_id, project_id)
+        with (
+            self._object_lock(ref, org_id, project_id),
+            self._open_directory(rel.parts[:-1], create=True) as dir_fd,
+            self._open_generation_directory(rel, create=True) as gen_fd,
+        ):
+            yield _LocalTxCtx(gen_fd, dir_fd, rel, ref)
 
     @staticmethod
-    def _regular_stat(
-        descriptor: int,
-        *,
-        conflict_on_non_file: bool = False,
-    ) -> os.stat_result:
-        metadata = os.fstat(descriptor)
-        if not stat_module.S_ISREG(metadata.st_mode):
-            if conflict_on_non_file:
+    def _regular_stat(fd: int, *, conflict: bool = False) -> os.stat_result:
+        meta = os.fstat(fd)
+        if not S_ISREG(meta.st_mode):
+            if conflict:
                 raise ManagedArtifactConflictError("managed artifact target is not a regular file")
             raise InvalidManagedArtifactURI("managed artifact object must be a regular file")
-        if metadata.st_nlink < 1:
-            raise ManagedArtifactVersionMismatchError("managed artifact object was unlinked while observed")
-        return metadata
+        _require(
+            meta.st_nlink >= 1,
+            ManagedArtifactVersionMismatchError,
+            "managed artifact object was unlinked while observed",
+        )
+        return meta
 
     @staticmethod
-    def _stable_stat_identity(metadata: os.stat_result) -> tuple[int, ...]:
-        return (
-            metadata.st_mode,
-            metadata.st_dev,
-            metadata.st_ino,
-            metadata.st_nlink,
-            metadata.st_size,
-            metadata.st_mtime_ns,
-            metadata.st_ctime_ns,
-        )
+    def _stable_stat(m: os.stat_result) -> tuple[int, ...]:
+        return (m.st_mode, m.st_dev, m.st_ino, m.st_nlink, m.st_size, m.st_mtime_ns, m.st_ctime_ns)
 
     @classmethod
-    def _read_regular_descriptor(
-        cls,
-        descriptor: int,
-        *,
-        retain_payload: bool,
-        conflict_on_non_file: bool = False,
-    ) -> tuple[bytes | None, str, os.stat_result]:
-        before = cls._regular_stat(descriptor, conflict_on_non_file=conflict_on_non_file)
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        digest = hashlib.sha256()
-        chunks: list[bytes] | None = [] if retain_payload else None
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-            if chunks is not None:
-                chunks.append(chunk)
-        after = cls._regular_stat(descriptor, conflict_on_non_file=conflict_on_non_file)
-        if cls._stable_stat_identity(after) != cls._stable_stat_identity(before):
-            raise ManagedArtifactVersionMismatchError("managed artifact object changed while it was read")
-        payload = b"".join(chunks) if chunks is not None else None
-        return payload, digest.hexdigest(), after
-
-    @classmethod
-    def _open_object(cls, directory_fd: int, filename: str) -> int:
+    @contextlib.contextmanager
+    def _opened_object(cls, dir_fd: int, name: str) -> tp.Iterator[int]:
+        fd = cls._safe_open(name, os.O_RDONLY | _FILE_FLAGS, dir_fd=dir_fd)
         try:
-            return os.open(filename, cls._object_open_flags(), dir_fd=directory_fd)
-        except OSError as exc:
-            cls._translate_unsafe_path(exc)
+            yield fd
+        finally:
+            os.close(fd)
+
+    def _stat_entry(
+        self, dfd: int, name: str, ident: tuple[int, int] | None = None, conflict: bool = False, quiet: bool = False
+    ) -> os.stat_result | None:
+        try:
+            with self._opened_object(dfd, name) as fd:
+                meta = self._regular_stat(fd, conflict=conflict)
+                return meta if (ident is None or _ino(meta) == ident) else None
+        except FileNotFoundError:
+            return None
+        except InvalidManagedArtifactURI:
+            if quiet:
+                return None
+            raise
+
+    @classmethod
+    def _read_fd(cls, fd: int, retain: bool, conflict: bool = False) -> tuple[bytes | None, str, os.stat_result]:
+        before = cls._regular_stat(fd, conflict=conflict)
+        os.lseek(fd, 0, os.SEEK_SET)
+        sz = before.st_size if retain and 0 < before.st_size <= 64 * _STREAM_CHUNK_BYTES else _STREAM_CHUNK_BYTES
+        first = os.read(fd, sz)
+        trailing = os.read(fd, _STREAM_CHUNK_BYTES) if retain and first and len(first) == before.st_size else b""
+        payload: bytes | None
+        if retain and len(first) == before.st_size and not trailing:
+            payload = first
+            digest_hex = _sha256_hex(first)
+        else:
+            hasher = hashlib.sha256(first)
+            chunks = ([first] if first else []) if retain else None
+            part = trailing
+            while part or (first and (part := os.read(fd, _STREAM_CHUNK_BYTES))):
+                hasher.update(part)
+                if chunks is not None:
+                    chunks.append(part)
+                part = b""
+            payload = b"".join(chunks) if chunks is not None else None
+            digest_hex = hasher.hexdigest()
+        after = cls._regular_stat(fd, conflict=conflict)
+        if cls._stable_stat(after) != cls._stable_stat(before):
+            raise ManagedArtifactVersionMismatchError("managed artifact object changed while it was read")
+        return payload, digest_hex, after
 
     @staticmethod
     def _write_descriptor(descriptor: int, payload: bytes) -> None:
         remaining = memoryview(payload)
         while remaining:
-            written = os.write(descriptor, remaining)
-            if written <= 0:
+            if (written := os.write(descriptor, remaining)) <= 0:
                 raise OSError("managed artifact generation write made no progress")
             remaining = remaining[written:]
         os.fsync(descriptor)
 
-    @staticmethod
-    def _same_inode(left: os.stat_result, right: os.stat_result) -> bool:
-        return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
-
-    def _has_exact_generation_anchor(
+    def _meta_from_obs(
         self,
-        relative: Path,
+        uri: str,
+        rel: Path,
         digest: str,
-        metadata: os.stat_result,
+        meta: os.stat_result,
         *,
-        conflict_on_unsafe: bool,
-    ) -> bool:
+        conflict: bool = False,
+        gen_fd: int | None = None,
+    ) -> ManagedArtifactObjectMetadata:
+        anchor: os.stat_result | None = None
         try:
-            with self._open_generation_directory(relative, create=False) as generation_fd:
-                descriptor = self._open_object(generation_fd, f"{digest}.artifact")
-                try:
-                    anchor = self._regular_stat(descriptor, conflict_on_non_file=conflict_on_unsafe)
-                finally:
-                    os.close(descriptor)
+            if gen_fd is not None:
+                anchor = self._stat_entry(gen_fd, f"{digest}.artifact", conflict=conflict)
+            else:
+                with self._open_generation_directory(rel, create=False) as gfd:
+                    anchor = self._stat_entry(gfd, f"{digest}.artifact", conflict=conflict)
         except FileNotFoundError:
-            anchor = None
+            pass
         except InvalidManagedArtifactURI:
-            if conflict_on_unsafe:
+            if conflict:
                 raise ManagedArtifactConflictError("managed artifact generation anchor is unsafe") from None
             raise
-
-        if anchor is not None and self._same_inode(anchor, metadata):
-            if metadata.st_nlink != 2:
-                message = "managed artifact generation has unexpected hard links"
-                if conflict_on_unsafe:
-                    raise ManagedArtifactConflictError(message)
-                raise InvalidManagedArtifactURI(message)
-            return True
-        if metadata.st_nlink != 1:
-            message = "managed artifact object has an unrecognized hard link"
-            if conflict_on_unsafe:
-                raise ManagedArtifactConflictError(message)
-            raise InvalidManagedArtifactURI(message)
-        return False
-
-    def _metadata_from_observation(
-        self,
-        uri: str,
-        relative: Path,
-        digest: str,
-        metadata: os.stat_result,
-        *,
-        conflict_on_unsafe: bool = False,
-    ) -> ManagedArtifactObjectMetadata:
-        anchored = self._has_exact_generation_anchor(
-            relative,
-            digest,
-            metadata,
-            conflict_on_unsafe=conflict_on_unsafe,
-        )
-        if anchored:
-            version = f"local:2:{digest}:{metadata.st_dev}:{metadata.st_ino}:{metadata.st_ctime_ns}"
-        else:
-            version = f"local:{metadata.st_dev}:{metadata.st_ino}:{metadata.st_ctime_ns}"
+        err_cls = ManagedArtifactConflictError if conflict else InvalidManagedArtifactURI
+        anchored = anchor is not None and _ino(anchor) == _ino(meta)
+        _require(not anchored or meta.st_nlink == 2, err_cls, "managed artifact generation has unexpected hard links")
+        _require(anchored or meta.st_nlink == 1, err_cls, "managed artifact object has an unrecognized hard link")
+        prefix = f"local:2:{digest}" if anchored else "local"
         return ManagedArtifactObjectMetadata(
-            uri=uri,
-            size_bytes=metadata.st_size,
-            object_version=version,
-            sha256=digest,
+            uri, meta.st_size, f"{prefix}:{meta.st_dev}:{meta.st_ino}:{meta.st_ctime_ns}", sha256=digest
         )
 
-    def _read_descriptor(
-        self,
-        descriptor: int,
-        uri: str,
-        relative: Path,
-        *,
-        object_version: str | None = None,
-        conflict_on_unsafe: bool = False,
-    ) -> ManagedArtifactRead:
-        raw_payload, digest, metadata = self._read_regular_descriptor(
-            descriptor,
-            retain_payload=True,
-            conflict_on_non_file=conflict_on_unsafe,
-        )
-        assert raw_payload is not None
-        observed = self._metadata_from_observation(
-            uri,
-            relative,
-            digest,
-            metadata,
-            conflict_on_unsafe=conflict_on_unsafe,
-        )
-        if object_version is not None and observed.object_version != object_version:
-            raise ManagedArtifactVersionMismatchError(
-                "managed artifact object version does not match",
-                current_metadata=observed,
-            )
-        return ManagedArtifactRead(payload=raw_payload, metadata=observed)
-
-    def _observe_descriptor(
-        self,
-        descriptor: int,
-        uri: str,
-        relative: Path,
+    def _observe(
+        self, fd: int, uri: str, rel: Path, *, conflict: bool = False, gen_fd: int | None = None
     ) -> ManagedArtifactObjectMetadata:
-        _payload, digest, metadata = self._read_regular_descriptor(descriptor, retain_payload=False)
-        return self._metadata_from_observation(uri, relative, digest, metadata)
+        _, digest, meta = self._read_fd(fd, False, conflict)
+        return self._meta_from_obs(uri, rel, digest, meta, conflict=conflict, gen_fd=gen_fd)
 
-    def _existing_write(
-        self,
-        directory_fd: int,
-        relative: Path,
-        uri: str,
-        payload: bytes,
-        *,
-        created: bool | None = False,
-    ) -> ManagedArtifactWrite | None:
+    def _current_meta(
+        self, dir_fd: int, rel: Path, uri: str, *, gen_fd: int | None = None
+    ) -> ManagedArtifactObjectMetadata | None:
         try:
-            descriptor = self._open_object(directory_fd, relative.name)
+            with self._opened_object(dir_fd, rel.name) as fd:
+                return self._observe(fd, uri, rel, conflict=True, gen_fd=gen_fd)
         except FileNotFoundError:
             return None
-        try:
-            existing = self._read_descriptor(
-                descriptor,
-                uri,
-                relative,
-                conflict_on_unsafe=True,
-            )
-        finally:
-            os.close(descriptor)
-        if not _payloads_match(existing.payload, payload):
+
+    def _existing_write(self, ctx: _LocalTxCtx, payload: bytes, digest: str) -> ManagedArtifactWrite | None:
+        if (existing := self._current_meta(ctx.dir_fd, ctx.relative, ctx.ref.uri, gen_fd=ctx.gen_fd)) is None:
+            return None
+        if not _digest_matches(existing.size_bytes, existing.sha256, payload, digest):
             raise ManagedArtifactConflictError(
-                "managed object already contains different bytes",
-                current_metadata=existing.metadata,
+                "managed object already contains different bytes", current_metadata=existing
             )
-        return ManagedArtifactWrite(metadata=existing.metadata, created=created)
+        return ManagedArtifactWrite(existing, created=False)
 
-    def _recover_generation_stage(self, generation_fd: int, filename: str, payload: bytes) -> None:
-        """Remove only positively unpublished staging links under the object lock."""
-
-        staging_name = f".pending-{filename}.tmp"
-        try:
-            descriptor = self._open_object(generation_fd, staging_name)
-        except FileNotFoundError:
-            return
-        try:
-            metadata = self._regular_stat(descriptor, conflict_on_non_file=True)
-            if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+    def _recover_generation_stage(self, gen_fd: int, filename: str, payload: bytes, digest: str) -> None:
+        staging = f".pending-{filename}.tmp"
+        with contextlib.suppress(FileNotFoundError), self._opened_object(gen_fd, staging) as fd:
+            meta = self._regular_stat(fd, conflict=True)
+            if meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
                 raise ManagedArtifactWriteInconclusiveError("managed artifact staging ownership is unsafe")
-            if metadata.st_nlink == 2:
-                # Publication may have committed just before process death. The
-                # other link must be the complete digest anchor, not an alias.
-                anchor = self._open_object(generation_fd, filename)
-                try:
-                    anchored_payload, digest, anchored = self._read_regular_descriptor(
-                        anchor, retain_payload=True, conflict_on_non_file=True
-                    )
-                finally:
-                    os.close(anchor)
-                if (
-                    not self._same_inode(metadata, anchored)
-                    or filename != f"{digest}.artifact"
-                    or anchored_payload != payload
-                ):
+            if meta.st_nlink == 2:
+                with self._opened_object(gen_fd, filename) as anchor:
+                    _, a_dig, anc = self._read_fd(anchor, False, True)
+                ok = _ino(meta) == _ino(anc) and filename == f"{a_dig}.artifact"
+                if not ok or not _digest_matches(anc.st_size, a_dig, payload, digest):
                     raise ManagedArtifactWriteInconclusiveError("managed artifact staging publication is ambiguous")
-            elif metadata.st_nlink != 1:
-                raise ManagedArtifactWriteInconclusiveError("managed artifact staging has unexpected hard links")
-            current = os.stat(staging_name, dir_fd=generation_fd, follow_symlinks=False)
-            if self._stable_stat_identity(current) != self._stable_stat_identity(metadata):
+            else:
+                _require(
+                    meta.st_nlink == 1,
+                    ManagedArtifactWriteInconclusiveError,
+                    "managed artifact staging has unexpected hard links",
+                )
+            if (cur := _lstat(gen_fd, staging)) is None or self._stable_stat(cur) != self._stable_stat(meta):
                 raise ManagedArtifactWriteInconclusiveError("managed artifact staging was replaced during recovery")
-            os.unlink(staging_name, dir_fd=generation_fd)
-            os.fsync(generation_fd)
-        finally:
-            os.close(descriptor)
+            os.unlink(staging, dir_fd=gen_fd)
+            os.fsync(gen_fd)
 
     def _open_or_create_generation(
-        self,
-        generation_fd: int,
-        filename: str,
-        payload: bytes,
-    ) -> tuple[int, bool]:
-        self._recover_generation_stage(generation_fd, filename, payload)
-        created = False
+        self, gen_fd: int, name: str, payload: bytes, digest: str
+    ) -> tuple[int, bool, os.stat_result]:
+        self._recover_generation_stage(gen_fd, name, payload, digest)
         try:
-            descriptor = self._open_object(generation_fd, filename)
+            fd = self._safe_open(name, os.O_RDONLY | _FILE_FLAGS, dir_fd=gen_fd)
         except FileNotFoundError:
-            staging_name = f".pending-{filename}.tmp"
-            flags = (
-                os.O_RDWR
-                | os.O_CREAT
-                | os.O_EXCL
-                | os.O_NOFOLLOW
-                | getattr(os, "O_NONBLOCK", 0)
-                | getattr(os, "O_NOCTTY", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
+            staging = f".pending-{name}.tmp"
+            fd = self._safe_open(staging, os.O_RDWR | os.O_CREAT | os.O_EXCL | _FILE_FLAGS, 0o600, dir_fd=gen_fd)
             try:
-                descriptor = os.open(staging_name, flags, 0o600, dir_fd=generation_fd)
-            except OSError as exc:
-                self._translate_unsafe_path(exc)
-            try:
-                self._write_descriptor(descriptor, payload)
-                os.fchmod(descriptor, 0o400)
-                os.fsync(descriptor)
+                self._write_descriptor(fd, payload)
+                os.fchmod(fd, 0o400)
+                os.fsync(fd)
                 try:
-                    os.link(
-                        staging_name,
-                        filename,
-                        src_dir_fd=generation_fd,
-                        dst_dir_fd=generation_fd,
-                        follow_symlinks=False,
-                    )
-                    created = True
-                    os.fsync(generation_fd)
+                    _hardlink(gen_fd, staging, gen_fd, name)
+                    os.fsync(gen_fd)
+                    w = self._regular_stat(fd, conflict=True)
+                    stg = _lstat(gen_fd, staging)
+                    w_ok = stg is not None and self._stable_stat(stg) == self._stable_stat(w)
+                    if w_ok and w.st_nlink == 2 and w.st_size == len(payload):
+                        os.unlink(staging, dir_fd=gen_fd)
+                        os.fsync(gen_fd)
+                        fin = self._regular_stat(fd, conflict=True)
+                        f_id = (*_ino(fin), fin.st_size, fin.st_mtime_ns)
+                        if fin.st_nlink == 1 and f_id == (*_ino(w), len(payload), w.st_mtime_ns):
+                            return fd, True, fin
                 except FileExistsError:
-                    existing = self._open_object(generation_fd, filename)
-                    os.close(descriptor)
-                    descriptor = existing
-                self._recover_generation_stage(generation_fd, filename, payload)
+                    existing = self._safe_open(name, os.O_RDONLY | _FILE_FLAGS, dir_fd=gen_fd)
+                    os.close(fd)
+                    fd = existing
+                self._recover_generation_stage(gen_fd, name, payload, digest)
             except BaseException:
-                os.close(descriptor)
-                try:
-                    self._recover_generation_stage(generation_fd, filename, payload)
-                except (
+                os.close(fd)
+                with contextlib.suppress(
                     OSError,
                     ManagedArtifactOperationInconclusiveError,
                     ManagedArtifactConflictError,
                     InvalidManagedArtifactURI,
                 ):
-                    pass
+                    self._recover_generation_stage(gen_fd, name, payload, digest)
                 raise
         try:
-            observed_payload, observed_digest, metadata = self._read_regular_descriptor(
-                descriptor,
-                retain_payload=True,
-                conflict_on_non_file=True,
-            )
-            assert observed_payload is not None
-            if not _payloads_match(observed_payload, payload):
+            _, obs_dig, meta = self._read_fd(fd, False, True)
+            if not _digest_matches(meta.st_size, obs_dig, payload, digest):
                 raise ManagedArtifactConflictError("managed artifact generation contains different bytes")
-            if filename != f"{observed_digest}.artifact":
+            if name != f"{obs_dig}.artifact":
                 raise ManagedArtifactConflictError("managed artifact generation digest does not match its name")
-            if metadata.st_nlink not in {1, 2}:
-                raise ManagedArtifactConflictError("managed artifact generation has unexpected hard links")
-            return descriptor, created
+            _require(
+                meta.st_nlink in {1, 2},
+                ManagedArtifactConflictError,
+                "managed artifact generation has unexpected hard links",
+            )
+            return fd, False, meta
         except BaseException:
-            os.close(descriptor)
+            os.close(fd)
             raise
 
-    def _remove_generation_if_orphaned(
-        self,
-        generation_fd: int,
-        filename: str,
-        expected: os.stat_result,
-    ) -> None:
-        try:
-            descriptor = self._open_object(generation_fd, filename)
-        except FileNotFoundError:
+    def _remove_generation_if_orphaned(self, gen_fd: int, filename: str, expected: os.stat_result) -> None:
+        if (cur := self._stat_entry(gen_fd, filename)) is None:
             return
-        try:
-            current = self._regular_stat(descriptor)
-            if not self._same_inode(current, expected):
-                raise ManagedArtifactWriteInconclusiveError("local generation cleanup found a replacement")
-            if current.st_nlink != 1:
-                return
-            os.unlink(filename, dir_fd=generation_fd)
-            os.fsync(generation_fd)
-        finally:
-            os.close(descriptor)
+        _require(
+            _ino(cur) == _ino(expected),
+            ManagedArtifactWriteInconclusiveError,
+            "local generation cleanup found a replacement",
+        )
+        if cur.st_nlink == 1:
+            os.unlink(filename, dir_fd=gen_fd)
+            os.fsync(gen_fd)
 
-    def put_versioned(
-        self,
-        uri: str,
-        payload: bytes,
-        *,
-        org_id: str,
-        project_id: str,
-    ) -> ManagedArtifactWrite:
+    def put_versioned(self, uri: str, payload: bytes, *, org_id: str, project_id: str) -> ManagedArtifactWrite:
         """Create a scoped immutable generation and return its observed digest."""
-
-        reference = parse_managed_uri(uri)
-        payload = _validate_payload(reference, payload)
-        relative = self._relative_object(reference, org_id, project_id)
-        digest = hashlib.sha256(payload).hexdigest()
-        with self._object_lock(reference, org_id, project_id):
-            with self._open_directory(relative.parts[:-1], create=True) as directory_fd:
-                with self._open_generation_directory(relative, create=True) as generation_fd:
-                    try:
-                        self._recover_delete_transactions(
-                            generation_fd,
-                            directory_fd,
-                            relative,
-                            reference,
-                        )
-                    except ManagedArtifactDeleteInconclusiveError as exc:
+        ref = parse_managed_uri(uri)
+        payload, digest = _validate_payload(ref, payload)
+        with self._locked_tx(ref, org_id, project_id) as ctx:
+            gen_fd, dir_fd, rel, _ = ctx
+            try:
+                self._recover_delete_transactions(ctx)
+            except ManagedArtifactDeleteInconclusiveError as exc:
+                raise ManagedArtifactWriteInconclusiveError(
+                    f"local deletion recovery blocked the managed artifact write: {exc}"
+                ) from exc
+            if (existing := self._existing_write(ctx, payload, digest)) is not None:
+                return existing
+            gen_name = f"{digest}.artifact"
+            gen_obj_fd, created, gen_stat = self._open_or_create_generation(gen_fd, gen_name, payload, digest)
+            try:
+                try:
+                    _hardlink(gen_fd, gen_name, dir_fd, rel.name)
+                except FileExistsError:
+                    existing = self._existing_write(ctx, payload, digest)
+                    self._remove_generation_if_orphaned(gen_fd, gen_name, gen_stat)
+                    if existing is None:
                         raise ManagedArtifactWriteInconclusiveError(
-                            f"local deletion recovery blocked the managed artifact write: {exc}"
-                        ) from exc
-                    existing = self._existing_write(directory_fd, relative, reference.uri, payload)
-                    if existing is not None:
-                        return existing
-
-                    generation_name = f"{digest}.artifact"
-                    generation_descriptor, _anchor_created = self._open_or_create_generation(
-                        generation_fd,
-                        generation_name,
-                        payload,
-                    )
-                    try:
-                        generation_stat = self._regular_stat(
-                            generation_descriptor,
-                            conflict_on_non_file=True,
-                        )
-                        try:
-                            os.link(
-                                generation_name,
-                                relative.name,
-                                src_dir_fd=generation_fd,
-                                dst_dir_fd=directory_fd,
-                                follow_symlinks=False,
-                            )
-                        except FileExistsError:
-                            existing = self._existing_write(directory_fd, relative, reference.uri, payload)
-                            self._remove_generation_if_orphaned(
-                                generation_fd,
-                                generation_name,
-                                generation_stat,
-                            )
-                            if existing is None:
-                                raise ManagedArtifactWriteInconclusiveError(
-                                    "local managed artifact create was inconclusive"
-                                ) from None
-                            return existing
-                        except OSError as exc:
+                            "local managed artifact create was inconclusive"
+                        ) from None
+                    return existing
+                except OSError as exc:
+                    raise ManagedArtifactWriteInconclusiveError(
+                        "local managed artifact create was inconclusive"
+                    ) from exc
+                try:
+                    os.fsync(dir_fd)
+                    with self._opened_object(dir_fd, rel.name) as fd:
+                        cur = self._regular_stat(fd, conflict=True)
+                        if _ino(cur) != _ino(gen_stat):
                             raise ManagedArtifactWriteInconclusiveError(
-                                "local managed artifact create was inconclusive"
-                            ) from exc
-
-                        try:
-                            os.fsync(directory_fd)
-                            descriptor = self._open_object(directory_fd, relative.name)
-                            try:
-                                current_stat = self._regular_stat(descriptor, conflict_on_non_file=True)
-                                if not self._same_inode(current_stat, generation_stat):
-                                    raise ManagedArtifactWriteInconclusiveError(
-                                        "local managed artifact was replaced during create"
-                                    )
-                                observed = self._read_descriptor(
-                                    descriptor,
-                                    reference.uri,
-                                    relative,
-                                    conflict_on_unsafe=True,
-                                )
-                            finally:
-                                os.close(descriptor)
-                        except Exception as exc:
-                            self._remove_generation_if_orphaned(
-                                generation_fd,
-                                generation_name,
-                                generation_stat,
+                                "local managed artifact was replaced during create"
                             )
-                            if isinstance(exc, (ManagedArtifactConflictError, ManagedArtifactWriteInconclusiveError)):
-                                raise
-                            raise ManagedArtifactWriteInconclusiveError(
-                                "local managed artifact create was inconclusive"
-                            ) from exc
-                        return ManagedArtifactWrite(metadata=observed.metadata, created=True)
-                    finally:
-                        os.close(generation_descriptor)
+                        exp_st = (gen_stat.st_mode, len(payload), gen_stat.st_mtime_ns)
+                        if created and (cur.st_mode, cur.st_size, cur.st_mtime_ns) == exp_st:
+                            meta = self._meta_from_obs(ref.uri, rel, digest, cur, conflict=True, gen_fd=gen_fd)
+                        else:
+                            meta = self._observe(fd, ref.uri, rel, conflict=True, gen_fd=gen_fd)
+                except Exception as exc:
+                    self._remove_generation_if_orphaned(gen_fd, gen_name, gen_stat)
+                    if isinstance(exc, (ManagedArtifactConflictError, ManagedArtifactWriteInconclusiveError)):
+                        raise
+                    raise ManagedArtifactWriteInconclusiveError(
+                        "local managed artifact create was inconclusive"
+                    ) from exc
+                return ManagedArtifactWrite(meta, created=True)
+            finally:
+                os.close(gen_obj_fd)
 
     def get_versioned(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-        object_version: str | None = None,
+        self, uri: str, *, org_id: str, project_id: str, object_version: str | None = None
     ) -> ManagedArtifactRead:
         """Read one current local file, optionally requiring its exact identity."""
-
-        reference = parse_managed_uri(uri)
+        ref = parse_managed_uri(uri)
         if object_version is not None:
             _parse_local_object_version(object_version)
-        relative = self._relative_object(reference, org_id, project_id)
+        rel = self._relative_object(ref, org_id, project_id)
         try:
-            with self._open_directory(relative.parts[:-1], create=False) as directory_fd:
-                descriptor = self._open_object(directory_fd, relative.name)
-                try:
-                    observed = self._read_descriptor(
-                        descriptor,
-                        reference.uri,
-                        relative,
-                        object_version=object_version,
-                    )
-                finally:
-                    os.close(descriptor)
+            with self._open_rel(rel) as fd:
+                raw_payload, digest, stat_res = self._read_fd(fd, True)
         except FileNotFoundError:
             raise FileNotFoundError("managed artifact object is absent") from None
-        try:
-            payload = _validate_loaded_payload(reference, observed.payload)
-        except ValueError as exc:
-            raise ManagedArtifactConflictError(
-                "managed artifact bytes do not match their content-addressed URI",
-                current_metadata=observed.metadata,
-            ) from exc
-        return ManagedArtifactRead(payload=payload, metadata=observed.metadata)
-
-    def put(self, uri: str, payload: bytes, *, org_id: str, project_id: str) -> str:
-        """Compatibility wrapper returning the canonical logical URI."""
-
-        return self.put_versioned(uri, payload, org_id=org_id, project_id=project_id).metadata.uri
-
-    def get(self, uri: str, *, org_id: str, project_id: str) -> bytes:
-        """Compatibility wrapper returning current scoped object bytes."""
-
-        return self.get_versioned(uri, org_id=org_id, project_id=project_id).payload
-
-    def exists(self, uri: str, *, org_id: str, project_id: str) -> bool:
-        """Return whether a regular, safely linked scoped local object exists."""
-
-        parse_managed_uri(uri)
-        return self.stat(uri, org_id=org_id, project_id=project_id) is not None
-
-    @contextlib.contextmanager
-    def _inventory_scope_directory(self, org_id: str, project_id: str) -> tp.Iterator[int | None]:
-        """Pin one root-confined scope directory until inventory finishes."""
-
-        with contextlib.ExitStack() as stack:
-            try:
-                descriptor = stack.enter_context(
-                    self._open_directory(("scopes", storage_scope(org_id, project_id)), create=False)
-                )
-            except FileNotFoundError:
-                yield None
-                return
-            except (OSError, InvalidManagedArtifactURI) as exc:
-                raise ManagedArtifactInventoryError(
-                    "managed artifact inventory scope must contain only real directories"
-                ) from exc
-            yield descriptor
-
-    def _local_inventory_metadata(
-        self,
-        directory_fd: int,
-        filename: str,
-        uri: str,
-        relative: Path,
-    ) -> ManagedArtifactObjectMetadata | None:
-        """Observe metadata relative to a pinned, no-follow kind directory."""
-
-        try:
-            descriptor = os.open(filename, self._object_open_flags(), dir_fd=directory_fd)
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            raise ManagedArtifactInventoryError("could not open managed artifact inventory object") from exc
-        try:
-            try:
-                return self._observe_descriptor(descriptor, uri, relative)
-            except (InvalidManagedArtifactURI, ManagedArtifactVersionMismatchError) as exc:
-                raise ManagedArtifactInventoryError("managed artifact inventory object was unsafe or unstable") from exc
-        finally:
-            os.close(descriptor)
-
-    @staticmethod
-    def _reference_from_local_entry(kind: ManagedArtifactKind, filename: str) -> ManagedArtifactRef:
-        extension = _OBJECT_EXTENSIONS[kind]
-        if not filename.endswith(extension):
-            raise ManagedArtifactInventoryError(f"managed artifact inventory found an unexpected file in {kind.value!r}")
-        object_id = filename[: -len(extension)]
-        try:
-            reference = ManagedArtifactRef(kind, _validate_object_id(kind, object_id))
-        except (InvalidManagedArtifactURI, ValueError) as exc:
-            raise ManagedArtifactInventoryError(
-                f"managed artifact inventory found a non-canonical object in {kind.value!r}"
-            ) from exc
-        if filename != f"{reference.object_id}{extension}":
-            raise ManagedArtifactInventoryError(
-                f"managed artifact inventory found a non-canonical object in {kind.value!r}"
+        assert raw_payload is not None
+        observed = self._meta_from_obs(ref.uri, rel, digest, stat_res)
+        if object_version is not None and observed.object_version != object_version:
+            raise ManagedArtifactVersionMismatchError(
+                "managed artifact object version does not match", current_metadata=observed
             )
-        return reference
+        return _finalize_read(ref, raw_payload, observed)
 
-    def list_scope(
-        self,
-        *,
-        org_id: str,
-        project_id: str,
-        cursor: str | None = None,
-        limit: int = MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE,
-    ) -> ManagedArtifactInventoryPage:
-        """List a bounded page from exactly one explicitly supplied local scope."""
-
-        cursor = _validate_inventory_page_request(cursor, limit)
+    def _iter_scope(
+        self, scope_fd: int, org_id: str, project_id: str, cursor: str | None
+    ) -> tp.Iterator[ManagedArtifactObjectMetadata]:
         known = {kind.value: kind for kind in ManagedArtifactKind}
-
-        def observed(scope_fd: int) -> tp.Iterator[ManagedArtifactObjectMetadata]:
-            try:
-                with os.scandir(scope_fd) as entries:
-                    kinds = tuple(entries)
-            except OSError as exc:
-                raise ManagedArtifactInventoryError(f"could not list managed artifact inventory scope: {exc}") from exc
-            for entry in kinds:
+        with os.scandir(scope_fd) as entries:
+            for entry in entries:
                 if entry.name not in known or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                     raise ManagedArtifactInventoryError("managed artifact inventory scope contains an unexpected entry")
                 kind = known[entry.name]
-                try:
-                    kind_fd = os.open(entry.name, self._directory_open_flags(), dir_fd=scope_fd)
-                except OSError as exc:
-                    raise ManagedArtifactInventoryError(
-                        f"could not open managed artifact inventory kind {kind.value!r}"
-                    ) from exc
+                kind_fd = os.open(entry.name, _DIR_FLAGS, dir_fd=scope_fd)
                 try:
                     with os.scandir(kind_fd) as children:
                         for child in children:
                             if child.is_symlink() or not child.is_file(follow_symlinks=False):
-                                raise ManagedArtifactInventoryError(
-                                    f"managed artifact inventory kind {kind.value!r} contains a non-file entry"
-                                )
-                            reference = self._reference_from_local_entry(kind, child.name)
-                            if cursor is not None and reference.uri <= cursor:
+                                msg = f"managed artifact inventory kind {kind.value!r} contains a non-file entry"
+                                raise ManagedArtifactInventoryError(msg)
+                            ref = _parse_stored_filename(kind, child.name, gcs=False)
+                            if cursor is not None and ref.uri <= cursor:
                                 continue
-                            relative = self._relative_object(reference, org_id, project_id)
-                            metadata = self._local_inventory_metadata(kind_fd, child.name, reference.uri, relative)
-                            if metadata is None:
+                            try:
+                                with self._opened_object(kind_fd, child.name) as fd:
+                                    yield self._observe(fd, ref.uri, self._relative_object(ref, org_id, project_id))
+                            except FileNotFoundError:
+                                msg = "managed artifact disappeared while its inventory page was being observed"
+                                raise ManagedArtifactInventoryError(msg) from None
+                            except (InvalidManagedArtifactURI, ManagedArtifactVersionMismatchError) as exc:
                                 raise ManagedArtifactInventoryError(
-                                    "managed artifact disappeared while its inventory page was being observed"
-                                )
-                            yield metadata
-                except OSError as exc:
-                    raise ManagedArtifactInventoryError(
-                        f"could not list managed artifact inventory kind {kind.value!r}"
-                    ) from exc
+                                    "managed artifact inventory object was unsafe or unstable"
+                                ) from exc
                 finally:
                     os.close(kind_fd)
 
-        with self._inventory_scope_directory(org_id, project_id) as scope_fd:
-            if scope_fd is None:
-                return ManagedArtifactInventoryPage(objects=())
-            page = heapq.nsmallest(limit + 1, observed(scope_fd), key=lambda item: item.uri)
-        has_more = len(page) > limit
-        selected = tuple(page[:limit])
-        return ManagedArtifactInventoryPage(
-            objects=selected,
-            next_cursor=selected[-1].uri if has_more else None,
-        )
-
-    def stat(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-    ) -> ManagedArtifactObjectMetadata | None:
-        """Observe one current local object's exact digest, size, and identity."""
-
-        reference = parse_managed_uri(uri)
-        relative = self._relative_object(reference, org_id, project_id)
+    def list_scope(
+        self, *, org_id: str, project_id: str, cursor: str | None = None, limit: int = 1000
+    ) -> ManagedArtifactInventoryPage:
+        """List a bounded page from exactly one explicitly supplied local scope."""
+        cursor = _validate_inventory_page_request(cursor, limit)
         try:
-            with self._open_directory(relative.parts[:-1], create=False) as directory_fd:
-                descriptor = self._open_object(directory_fd, relative.name)
-                try:
-                    return self._observe_descriptor(descriptor, reference.uri, relative)
-                finally:
-                    os.close(descriptor)
+            with self._open_directory(("scopes", storage_scope(org_id, project_id)), create=False) as scope_fd:
+                it = self._iter_scope(scope_fd, org_id, project_id, cursor)
+                page = heapq.nsmallest(limit + 1, it, key=lambda m: m.uri)
+        except FileNotFoundError:
+            return ManagedArtifactInventoryPage(())
+        except ManagedArtifactInventoryError:
+            raise
+        except (OSError, InvalidManagedArtifactURI) as exc:
+            raise ManagedArtifactInventoryError(
+                "managed artifact inventory scope must contain only real directories"
+            ) from exc
+        return _slice_page(page, limit)
+
+    def stat(self, uri: str, *, org_id: str, project_id: str) -> ManagedArtifactObjectMetadata | None:
+        """Observe one current local object's exact digest, size, and identity."""
+        ref = parse_managed_uri(uri)
+        rel = self._relative_object(ref, org_id, project_id)
+        try:
+            with self._open_rel(rel) as fd:
+                return self._observe(fd, ref.uri, rel)
         except FileNotFoundError:
             return None
         except ManagedArtifactVersionMismatchError as exc:
@@ -1867,1726 +1336,706 @@ class LocalManagedArtifactStore:
         except OSError as exc:
             raise ManagedArtifactInventoryError("could not observe managed artifact inventory object") from exc
 
-    @contextlib.contextmanager
-    def _open_delete_transaction(
-        self,
-        generation_fd: int,
-        intent: _LocalDeleteIntent,
-        *,
-        create: bool,
-    ) -> tp.Iterator[int]:
-        name = intent.directory_name
-        if create:
-            try:
-                os.mkdir(name, mode=0o700, dir_fd=generation_fd)
-                os.fsync(generation_fd)
-            except FileExistsError:
-                pass
-            except OSError as exc:
-                self._translate_unsafe_path(exc)
-        try:
-            descriptor = os.open(name, self._directory_open_flags(), dir_fd=generation_fd)
-        except OSError as exc:
-            self._translate_unsafe_path(exc)
-        try:
-            self._validate_control_directory(descriptor)
-            yield descriptor
-        finally:
-            os.close(descriptor)
-
-    @contextlib.contextmanager
-    def _open_archived_delete_receipt(
-        self,
-        generation_fd: int,
-        intent: _LocalDeleteIntent,
-    ) -> tp.Iterator[int]:
-        try:
-            descriptor = os.open(
-                intent.trash_directory_name,
-                self._directory_open_flags(),
-                dir_fd=generation_fd,
-            )
-        except FileNotFoundError:
-            raise
-        except OSError as exc:
-            raise ManagedArtifactDeleteInconclusiveError("local deletion trash receipt could not be opened") from exc
-        try:
-            try:
-                self._validate_control_directory(descriptor)
-            except InvalidManagedArtifactURI as exc:
-                raise ManagedArtifactDeleteInconclusiveError("local deletion trash receipt is unsafe") from exc
-            yield descriptor
-        finally:
-            os.close(descriptor)
-
     @staticmethod
-    def _bounded_local_directory_names(
-        directory_fd: int,
-        *,
-        limit: int,
-        description: str,
-    ) -> tuple[str, ...]:
+    def _bounded_names(dir_fd: int, limit: int, desc: str) -> tuple[str, ...]:
         names: list[str] = []
-        try:
-            with os.scandir(directory_fd) as entries:
-                for entry in entries:
-                    if len(names) >= limit:
-                        raise ManagedArtifactDeleteInconclusiveError(f"{description} exceeded its bounded scan limit")
-                    names.append(entry.name)
-        except ManagedArtifactDeleteInconclusiveError:
-            raise
-        except OSError as exc:
-            raise ManagedArtifactDeleteInconclusiveError(f"{description} could not be listed") from exc
+        with _delete_oserror(f"{desc} could not be listed"), os.scandir(dir_fd) as entries:
+            for entry in entries:
+                _require(
+                    len(names) < limit, ManagedArtifactDeleteInconclusiveError, f"{desc} exceeded its bounded scan limit"
+                )
+                names.append(entry.name)
         return tuple(sorted(names))
 
-    def _cleanup_archived_delete_receipt(self, generation_fd: int, intent: _LocalDeleteIntent) -> None:
-        """Remove one completed receipt without opening or traversing its entries."""
-
-        receipt_name = intent.trash_directory_name
+    def _cleanup_archived_delete_receipt(self, gen_fd: int, intent: _Intent) -> None:
+        receipt = intent.trash_directory_name
         try:
-            receipt_context = self._open_archived_delete_receipt(generation_fd, intent)
-            with receipt_context as receipt_fd:
-                names = self._bounded_local_directory_names(
-                    receipt_fd,
-                    limit=_MAX_LOCAL_DELETE_RECEIPT_ENTRIES,
-                    description="local deletion trash receipt",
-                )
-                if any(name not in _LOCAL_DELETE_RECEIPT_ENTRIES for name in names):
+            with self._open_subdir(gen_fd, receipt, trash=True) as r_fd:
+                names = self._bounded_names(r_fd, 16, "local deletion trash receipt")
+                if any(n not in _DELETE_RECEIPT_ENTRIES for n in names):
                     raise ManagedArtifactDeleteInconclusiveError(
                         "local deletion trash receipt contains an unexpected entry"
                     )
-
-                # Preflight the complete bounded set before removing anything. A
-                # known name may be a symlink, FIFO, socket, or device: unlinkat
-                # removes that directory entry itself and never opens or follows
-                # it. Directories are retained because cleanup never recurses.
-                for name in names:
-                    try:
-                        metadata = os.stat(name, dir_fd=receipt_fd, follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue
-                    except OSError as exc:
-                        raise ManagedArtifactDeleteInconclusiveError(
-                            "local deletion trash receipt entry could not be observed"
-                        ) from exc
-                    if stat_module.S_ISDIR(metadata.st_mode):
-                        raise ManagedArtifactDeleteInconclusiveError(
-                            "local deletion trash receipt contains a nested directory"
-                        )
-
-                # ``complete`` alone may describe a deliberately retained,
-                # unvalidated inode. Only the stronger durable marker proves
-                # that every payload-bearing receipt entry is either truncated
-                # or has a validated replacement in the normal object layout.
-                # The marker is unlinked last. If a crash has already removed
-                # it, an empty/marker-only receipt is a partial safe cleanup;
-                # any remaining payload-bearing name is retained instead.
-                cleanup_safe = self._transaction_marker_exists(receipt_fd, "cleanup-safe")
-                payload_entries = {
-                    "destroyed-anchor",
-                    "detached",
-                    "preserved-anchor",
-                    "replacement-anchor",
-                }.intersection(names)
-                if not cleanup_safe and payload_entries:
-                    return
-                cleanup_order = tuple(name for name in names if name != "cleanup-safe")
-                if cleanup_safe:
-                    cleanup_order += ("cleanup-safe",)
-
-                for name in cleanup_order:
-                    try:
-                        os.unlink(name, dir_fd=receipt_fd)
-                    except FileNotFoundError:
-                        continue
-                    except OSError as exc:
-                        raise ManagedArtifactDeleteInconclusiveError(
-                            "local deletion trash receipt entry could not be removed"
-                        ) from exc
-                try:
-                    os.fsync(receipt_fd)
-                except OSError as exc:
-                    raise ManagedArtifactDeleteInconclusiveError(
-                        "local deletion trash receipt cleanup could not be persisted"
-                    ) from exc
-
-                try:
-                    opened_receipt = os.fstat(receipt_fd)
-                except OSError as exc:
-                    raise ManagedArtifactDeleteInconclusiveError(
-                        "local deletion trash receipt descriptor could not be re-observed"
-                    ) from exc
-                try:
-                    current_receipt = os.stat(receipt_name, dir_fd=generation_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    current_receipt = None
-                except OSError as exc:
-                    raise ManagedArtifactDeleteInconclusiveError(
-                        "local deletion trash receipt could not be re-observed"
-                    ) from exc
-                if current_receipt is not None:
-                    if not stat_module.S_ISDIR(current_receipt.st_mode) or not self._same_inode(
-                        opened_receipt,
-                        current_receipt,
-                    ):
-                        raise ManagedArtifactDeleteInconclusiveError(
-                            "local deletion trash receipt was replaced during cleanup"
-                        )
-                    try:
-                        os.rmdir(receipt_name, dir_fd=generation_fd)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as exc:
-                        raise ManagedArtifactDeleteInconclusiveError(
-                            "local deletion trash receipt could not be removed"
-                        ) from exc
+                with _delete_oserror("local deletion trash receipt cleanup failed"):
+                    no_dirs = not any((m := _lstat(r_fd, n)) is not None and S_ISDIR(m.st_mode) for n in names)
+                    _require(
+                        no_dirs,
+                        ManagedArtifactDeleteInconclusiveError,
+                        "local deletion trash receipt contains a nested directory",
+                    )
+                    safe = self._marker_exists(r_fd, "cleanup-safe")
+                    if not safe and _DELETE_PAYLOAD_ENTRIES.intersection(names):
+                        return
+                    for name in [n for n in names if n != "cleanup-safe"] + (["cleanup-safe"] if safe else []):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(name, dir_fd=r_fd)
+                    os.fsync(r_fd)
+                    if (cur := _lstat(gen_fd, receipt)) is not None:
+                        if not S_ISDIR(cur.st_mode) or _ino(os.fstat(r_fd)) != _ino(cur):
+                            raise ManagedArtifactDeleteInconclusiveError(
+                                "local deletion trash receipt was replaced during cleanup"
+                            )
+                        with contextlib.suppress(FileNotFoundError):
+                            os.rmdir(receipt, dir_fd=gen_fd)
         except FileNotFoundError:
             return
-        try:
-            os.fsync(generation_fd)
-        except OSError as exc:
-            raise ManagedArtifactDeleteInconclusiveError(
-                "local deletion trash receipt retirement could not be persisted"
-            ) from exc
+        with _delete_oserror("local deletion trash receipt retirement could not be persisted"):
+            os.fsync(gen_fd)
 
-    def _archive_delete_transaction(self, generation_fd: int, intent: _LocalDeleteIntent) -> None:
-        source = intent.directory_name
-        destination = intent.trash_directory_name
-        try:
-            destination_stat = os.stat(destination, dir_fd=generation_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            destination_stat = None
-        except OSError as exc:
-            raise ManagedArtifactDeleteInconclusiveError("local deletion trash receipt could not be observed") from exc
-        if destination_stat is not None:
-            if not stat_module.S_ISDIR(destination_stat.st_mode):
-                raise ManagedArtifactDeleteInconclusiveError("local deletion trash receipt is unsafe")
-            try:
-                os.stat(source, dir_fd=generation_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                self._cleanup_archived_delete_receipt(generation_fd, intent)
-                return
-            except OSError as exc:
-                raise ManagedArtifactDeleteInconclusiveError("local deletion transaction could not be observed") from exc
-            raise ManagedArtifactDeleteInconclusiveError(
-                "local deletion transaction collides with an existing trash receipt"
-            )
-        try:
-            os.rename(source, destination, src_dir_fd=generation_fd, dst_dir_fd=generation_fd)
-            os.fsync(generation_fd)
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            raise ManagedArtifactDeleteInconclusiveError("local deletion transaction could not be archived") from exc
-        self._cleanup_archived_delete_receipt(generation_fd, intent)
-
-    @staticmethod
-    def _matches_delete_intent(metadata: os.stat_result, intent: _LocalDeleteIntent) -> bool:
-        return (metadata.st_dev, metadata.st_ino) == (intent.device, intent.inode)
-
-    def _matching_transaction_entry(
-        self,
-        directory_fd: int,
-        name: str,
-        intent: _LocalDeleteIntent,
-    ) -> os.stat_result | None:
-        try:
-            descriptor = self._open_object(directory_fd, name)
-        except FileNotFoundError:
-            return None
-        try:
-            try:
-                metadata = self._regular_stat(descriptor)
-            except InvalidManagedArtifactURI:
-                return None
-            if not self._matches_delete_intent(metadata, intent):
-                return None
-            return metadata
-        finally:
-            os.close(descriptor)
-
-    def _transaction_marker_exists(self, transaction_fd: int, name: str) -> bool:
-        try:
-            descriptor = self._open_object(transaction_fd, name)
-        except FileNotFoundError:
-            return False
-        try:
-            metadata = self._regular_stat(descriptor)
-            if metadata.st_nlink != 1 or metadata.st_size != 0:
-                raise ManagedArtifactDeleteInconclusiveError("local deletion transaction marker is unsafe")
-            return True
-        finally:
-            os.close(descriptor)
-
-    def _create_transaction_marker(self, transaction_fd: int, name: str) -> None:
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | os.O_NOFOLLOW
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_NOCTTY", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        try:
-            descriptor = os.open(name, flags, 0o600, dir_fd=transaction_fd)
-        except FileExistsError:
-            if not self._transaction_marker_exists(transaction_fd, name):
-                raise ManagedArtifactDeleteInconclusiveError("local deletion transaction marker disappeared") from None
-            return
-        except OSError as exc:
-            self._translate_unsafe_path(exc)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        os.fsync(transaction_fd)
-
-    def _current_read_from_directory(
-        self,
-        directory_fd: int,
-        relative: Path,
-        uri: str,
-    ) -> ManagedArtifactRead | None:
-        try:
-            descriptor = self._open_object(directory_fd, relative.name)
-        except FileNotFoundError:
-            return None
-        try:
-            return self._read_descriptor(
-                descriptor,
-                uri,
-                relative,
-                conflict_on_unsafe=True,
-            )
-        finally:
-            os.close(descriptor)
-
-    def _canonical_matches_delete_intent(
-        self,
-        directory_fd: int,
-        relative: Path,
-        intent: _LocalDeleteIntent,
-    ) -> bool:
-        try:
-            descriptor = self._open_object(directory_fd, relative.name)
-        except FileNotFoundError:
-            return False
-        try:
-            metadata = self._regular_stat(descriptor, conflict_on_non_file=True)
-            return self._matches_delete_intent(metadata, intent)
-        finally:
-            os.close(descriptor)
-
-    @staticmethod
-    def _writable_object_open_flags() -> int:
-        return (
-            os.O_RDWR
-            | os.O_NOFOLLOW
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_NOCTTY", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-
-    def _open_writable_transaction_entry(
-        self,
-        directory_fd: int,
-        name: str,
-        intent: _LocalDeleteIntent,
-    ) -> tuple[int, str, os.stat_result] | None:
-        try:
-            read_descriptor = self._open_object(directory_fd, name)
-        except FileNotFoundError:
-            return None
-        try:
-            before = self._regular_stat(read_descriptor)
-            if not self._matches_delete_intent(before, intent):
-                return None
-            os.fchmod(read_descriptor, 0o600)
-            try:
-                descriptor = os.open(
-                    name,
-                    self._writable_object_open_flags(),
-                    dir_fd=directory_fd,
+    def _archive_delete_transaction(self, gen_fd: int, intent: _Intent) -> None:
+        src = intent.directory_name
+        dst = intent.trash_directory_name
+        with _delete_oserror("local deletion transaction could not be archived"):
+            if (dst_stat := _lstat(gen_fd, dst)) is not None:
+                _require(
+                    S_ISDIR(dst_stat.st_mode),
+                    ManagedArtifactDeleteInconclusiveError,
+                    "local deletion trash receipt is unsafe",
                 )
-            except OSError as exc:
-                self._translate_unsafe_path(exc)
-        finally:
-            os.close(read_descriptor)
-        try:
-            _payload, digest, metadata = self._read_regular_descriptor(
-                descriptor,
-                retain_payload=False,
-            )
-            if not self._matches_delete_intent(metadata, intent):
-                os.close(descriptor)
-                return None
-            return descriptor, digest, metadata
-        except Exception:
-            os.close(descriptor)
-            raise
+                if _lstat(gen_fd, src) is not None:
+                    raise ManagedArtifactDeleteInconclusiveError(
+                        "local deletion transaction collides with an existing trash receipt"
+                    )
+            else:
+                try:
+                    os.rename(src, dst, src_dir_fd=gen_fd, dst_dir_fd=gen_fd)
+                    os.fsync(gen_fd)
+                except FileNotFoundError:
+                    return
+        self._cleanup_archived_delete_receipt(gen_fd, intent)
 
-    def _move_expected_anchor_into_transaction(
-        self,
-        generation_fd: int,
-        transaction_fd: int,
-        intent: _LocalDeleteIntent,
-        destination: str,
-    ) -> bool:
-        if not intent.anchored:
+    def _marker_exists(self, tx_fd: int, name: str) -> bool:
+        if (meta := self._stat_entry(tx_fd, name)) is None:
             return False
-        anchor_name = f"{intent.digest}.artifact"
-        destination_stat = self._matching_transaction_entry(transaction_fd, destination, intent)
-        if destination_stat is not None:
-            source_stat = self._matching_transaction_entry(generation_fd, anchor_name, intent)
-            if source_stat is not None:
+        _require(
+            meta.st_nlink == 1 and meta.st_size == 0,
+            ManagedArtifactDeleteInconclusiveError,
+            "local deletion transaction marker is unsafe",
+        )
+        return True
+
+    def _create_marker(self, tx_fd: int, name: str) -> None:
+        try:
+            fd = self._safe_open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_FLAGS, 0o600, dir_fd=tx_fd)
+        except FileExistsError:
+            _require(
+                self._marker_exists(tx_fd, name),
+                ManagedArtifactDeleteInconclusiveError,
+                "local deletion transaction marker disappeared",
+            )
+            return
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(tx_fd)
+
+    def _open_writable_entry(self, dir_fd: int, name: str, intent: _Intent) -> tuple[int, str, os.stat_result] | None:
+        identity = (intent.device, intent.inode)
+        try:
+            with self._opened_object(dir_fd, name) as r_fd:
+                if _ino(self._regular_stat(r_fd)) != identity:
+                    return None
+                os.fchmod(r_fd, 0o600)
+                fd = self._safe_open(name, os.O_RDWR | _FILE_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        try:
+            _, digest, meta = self._read_fd(fd, False)
+            if _ino(meta) == identity:
+                return fd, digest, meta
+        except Exception:
+            os.close(fd)
+            raise
+        os.close(fd)
+        return None
+
+    def _move_anchor(
+        self, gen_fd: int, tx_fd: int, anchor: str, dst: str, identity: tuple[int, int], *, replacement: bool
+    ) -> None:
+        quiet = not replacement
+        if (dest := self._stat_entry(tx_fd, dst, quiet=quiet)) is not None:
+            _require(
+                _ino(dest) == identity,
+                ManagedArtifactDeleteInconclusiveError,
+                "local replacement anchor receipt has a different identity",
+            )
+            if self._stat_entry(gen_fd, anchor, identity, quiet=quiet) is not None:
                 raise ManagedArtifactDeleteInconclusiveError(
                     "local deletion transaction retained duplicate generation anchors"
                 )
-            return True
-        try:
-            destination_lstat = os.stat(destination, dir_fd=transaction_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            destination_lstat = None
-        if destination_lstat is not None:
+            return
+        if quiet and _lstat(tx_fd, dst) is not None:
             raise ManagedArtifactDeleteInconclusiveError("local deletion transaction anchor receipt is unsafe")
-        source_stat = self._matching_transaction_entry(generation_fd, anchor_name, intent)
-        if source_stat is None:
-            return False
-        try:
-            os.rename(
-                anchor_name,
-                destination,
-                src_dir_fd=generation_fd,
-                dst_dir_fd=transaction_fd,
-            )
-        except OSError as exc:
-            raise ManagedArtifactDeleteInconclusiveError("local generation anchor could not be retired durably") from exc
-        os.fsync(generation_fd)
-        os.fsync(transaction_fd)
-        return True
-
-    def _move_replacement_anchor_into_transaction(
-        self,
-        generation_fd: int,
-        transaction_fd: int,
-        digest: str,
-        metadata: os.stat_result,
-    ) -> None:
-        anchor_name = f"{digest}.artifact"
-        destination = "replacement-anchor"
-        try:
-            destination_descriptor = self._open_object(transaction_fd, destination)
-        except FileNotFoundError:
-            destination_descriptor = None
-        if destination_descriptor is not None:
-            try:
-                destination_stat = self._regular_stat(destination_descriptor)
-                if not self._same_inode(destination_stat, metadata):
-                    raise ManagedArtifactDeleteInconclusiveError(
-                        "local replacement anchor receipt has a different identity"
-                    )
-            finally:
-                os.close(destination_descriptor)
-            try:
-                source_descriptor = self._open_object(generation_fd, anchor_name)
-            except FileNotFoundError:
-                return
-            try:
-                source_stat = self._regular_stat(source_descriptor)
-                if self._same_inode(source_stat, metadata):
-                    raise ManagedArtifactDeleteInconclusiveError(
-                        "local replacement retained duplicate generation anchors"
-                    )
-            finally:
-                os.close(source_descriptor)
-            # A different inode is the replacement copy created by an earlier
-            # recovery attempt that crashed before recording completion.
+        if self._stat_entry(gen_fd, anchor, identity, quiet=quiet) is None:
             return
-
-        try:
-            source_descriptor = self._open_object(generation_fd, anchor_name)
-        except FileNotFoundError:
-            return
-        try:
-            source_stat = self._regular_stat(source_descriptor)
-            if not self._same_inode(source_stat, metadata):
-                return
-        finally:
-            os.close(source_descriptor)
-        try:
-            os.rename(
-                anchor_name,
-                destination,
-                src_dir_fd=generation_fd,
-                dst_dir_fd=transaction_fd,
-            )
-        except OSError as exc:
-            raise ManagedArtifactDeleteInconclusiveError(
-                "local replacement generation anchor could not be quarantined"
-            ) from exc
-        os.fsync(generation_fd)
-        os.fsync(transaction_fd)
-
-    def _read_detached_transaction_entry(
-        self,
-        transaction_fd: int,
-    ) -> tuple[bytes, str, os.stat_result] | None:
-        try:
-            descriptor = self._open_object(transaction_fd, "detached")
-        except FileNotFoundError:
-            return None
-        try:
-            raw_payload, digest, metadata = self._read_regular_descriptor(
-                descriptor,
-                retain_payload=True,
-            )
-            assert raw_payload is not None
-            return raw_payload, digest, metadata
-        finally:
-            os.close(descriptor)
+        with _delete_oserror("local generation anchor could not be retired durably"):
+            os.rename(anchor, dst, src_dir_fd=gen_fd, dst_dir_fd=tx_fd)
+        _fsync(gen_fd, tx_fd)
 
     def _install_preserved_replacement(
-        self,
-        generation_fd: int,
-        directory_fd: int,
-        relative: Path,
-        reference: ManagedArtifactRef,
-        payload: bytes,
+        self, generation_fd: int, directory_fd: int, relative: Path, reference: ManagedArtifactRef, payload: bytes
     ) -> ManagedArtifactObjectMetadata | None:
-        try:
-            payload = _validate_loaded_payload(reference, payload)
-        except ValueError:
+        digest = _sha256_hex(payload)
+        if reference.kind in CONTENT_ADDRESSED_KINDS and not hmac.compare_digest(digest, reference.object_id):
             return None
-        digest = hashlib.sha256(payload).hexdigest()
-        current = self._current_read_from_directory(directory_fd, relative, reference.uri)
-        if current is not None:
-            if current.metadata.sha256 != digest or not _payloads_match(current.payload, payload):
-                return None
-            # A raw scope entry is not itself durable replacement proof. Link
-            # that exact pathname into the trusted generation directory, then
-            # re-open and revalidate the same inode before cleanup may retire
-            # the transaction copy. A concurrent C either remains canonical or
-            # is anchored too; detached B is retained unless the exact B inode
-            # has the normal two-link layout.
-            generation_name = f"{digest}.artifact"
-            try:
-                os.link(
-                    relative.name,
-                    generation_name,
-                    src_dir_fd=directory_fd,
-                    dst_dir_fd=generation_fd,
-                    follow_symlinks=False,
-                )
-            except FileExistsError:
-                pass
-            except OSError as exc:
-                raise ManagedArtifactDeleteInconclusiveError(
-                    "preserved local replacement could not be anchored"
-                ) from exc
-            descriptor = self._open_object(directory_fd, relative.name)
-            try:
-                anchored = self._read_descriptor(
-                    descriptor,
-                    reference.uri,
-                    relative,
-                    conflict_on_unsafe=True,
-                )
-                if (
-                    anchored.metadata.sha256 != digest
-                    or not _payloads_match(anchored.payload, payload)
-                    or not anchored.metadata.object_version.startswith(f"local:2:{digest}:")
-                ):
-                    return None
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            # Persist file contents before either directory entry.
-            os.fsync(generation_fd)
-            os.fsync(directory_fd)
-            return anchored.metadata
+        gen_name = f"{digest}.artifact"
 
-        generation_name = f"{digest}.artifact"
-        generation_descriptor, _created = self._open_or_create_generation(
-            generation_fd,
-            generation_name,
-            payload,
-        )
+        def _cur() -> ManagedArtifactObjectMetadata | None:
+            return self._current_meta(directory_fd, relative, reference.uri, gen_fd=generation_fd)
+
+        if (cur := _cur()) is not None:
+            if not _digest_matches(cur.size_bytes, cur.sha256, payload, digest):
+                return None
+            with (
+                _delete_oserror("preserved local replacement could not be anchored"),
+                contextlib.suppress(FileExistsError),
+            ):
+                _hardlink(directory_fd, relative.name, generation_fd, gen_name)
+            with self._opened_object(directory_fd, relative.name) as fd:
+                anc = self._observe(fd, reference.uri, relative, conflict=True, gen_fd=generation_fd)
+                ok = _digest_matches(anc.size_bytes, anc.sha256, payload, digest)
+                if not ok or not anc.object_version.startswith(f"local:2:{digest}:"):
+                    return None
+                os.fsync(fd)
+            _fsync(generation_fd, directory_fd)
+            return anc
+        gen_obj_fd, _, gen_stat = self._open_or_create_generation(generation_fd, gen_name, payload, digest)
         try:
-            generation_stat = self._regular_stat(
-                generation_descriptor,
-                conflict_on_non_file=True,
-            )
-            if generation_stat.st_nlink != 1:
-                current = self._current_read_from_directory(directory_fd, relative, reference.uri)
-                if current is not None and (
-                    current.metadata.sha256 == digest and _payloads_match(current.payload, payload)
-                ):
-                    return current.metadata
+            if gen_stat.st_nlink != 1:
+                if (cur := _cur()) is not None and _digest_matches(cur.size_bytes, cur.sha256, payload, digest):
+                    return cur
                 raise ManagedArtifactDeleteInconclusiveError(
                     "preserved local replacement has an ambiguous generation anchor"
                 )
-            try:
-                os.link(
-                    generation_name,
-                    relative.name,
-                    src_dir_fd=generation_fd,
-                    dst_dir_fd=directory_fd,
-                    follow_symlinks=False,
-                )
-            except FileExistsError:
-                current = self._current_read_from_directory(directory_fd, relative, reference.uri)
-                if current is None:
-                    raise ManagedArtifactDeleteInconclusiveError(
-                        "local replacement appeared without an observable current object"
-                    ) from None
-                return current.metadata
-            except OSError as exc:
-                raise ManagedArtifactDeleteInconclusiveError("local replacement could not be restored") from exc
-            os.fsync(directory_fd)
-            os.fsync(generation_fd)
-            current = self._current_read_from_directory(directory_fd, relative, reference.uri)
-            if current is None:
+            with _delete_oserror("local replacement could not be restored"):
+                try:
+                    _hardlink(generation_fd, gen_name, directory_fd, relative.name)
+                except FileExistsError:
+                    if (cur := _cur()) is None:
+                        raise ManagedArtifactDeleteInconclusiveError(
+                            "local replacement appeared without an observable current object"
+                        ) from None
+                    return cur
+            _fsync(directory_fd, generation_fd)
+            if (cur := _cur()) is None:
                 raise ManagedArtifactDeleteInconclusiveError("restored local replacement disappeared")
-            return current.metadata
+            return cur
         finally:
-            os.close(generation_descriptor)
+            os.close(gen_obj_fd)
 
-    def _preserve_special_detached_entry(
-        self,
-        transaction_fd: int,
-        directory_fd: int,
-        relative: Path,
-    ) -> None:
-        try:
-            metadata = os.stat("detached", dir_fd=transaction_fd, follow_symlinks=False)
-        except FileNotFoundError:
+    def _restore_detached_replacement(self, ctx: _LocalTxCtx, tx_fd: int, intent: _Intent, *, force: bool) -> None:
+        if (detached := _lstat(tx_fd, "detached")) is None:
             return
-        if stat_module.S_ISLNK(metadata.st_mode) or stat_module.S_ISDIR(metadata.st_mode):
-            return
-        try:
-            os.link(
-                "detached",
-                relative.name,
-                src_dir_fd=transaction_fd,
-                dst_dir_fd=directory_fd,
-                follow_symlinks=False,
-            )
-        except FileExistsError:
-            return
-        except OSError:
-            return
-        os.fsync(directory_fd)
-        os.fsync(transaction_fd)
-
-    def _restore_detached_replacement(
-        self,
-        generation_fd: int,
-        transaction_fd: int,
-        directory_fd: int,
-        relative: Path,
-        reference: ManagedArtifactRef,
-        intent: _LocalDeleteIntent,
-        *,
-        force: bool,
-    ) -> ManagedArtifactObjectMetadata | None:
-        try:
-            detached_lstat = os.stat("detached", dir_fd=transaction_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return None
-        if not stat_module.S_ISREG(detached_lstat.st_mode):
-            self._preserve_special_detached_entry(transaction_fd, directory_fd, relative)
+        if not S_ISREG(detached.st_mode):
+            if not (S_ISLNK(detached.st_mode) or S_ISDIR(detached.st_mode)):
+                with contextlib.suppress(FileExistsError, OSError):
+                    _hardlink(tx_fd, "detached", ctx.dir_fd, ctx.relative.name)
+                    _fsync(ctx.dir_fd, tx_fd)
             raise ManagedArtifactDeleteInconclusiveError(
                 "unvalidated local replacement was retained in the deletion transaction"
             )
-        observed = self._read_detached_transaction_entry(transaction_fd)
-        if observed is None:
-            return None
-        payload, digest, metadata = observed
-        if not force and self._matches_delete_intent(metadata, intent):
-            return None
-        self._move_replacement_anchor_into_transaction(
-            generation_fd,
-            transaction_fd,
-            digest,
-            metadata,
-        )
-        restored = self._install_preserved_replacement(
-            generation_fd,
-            directory_fd,
-            relative,
-            reference,
-            payload,
-        )
-        if restored is None:
+        try:
+            with self._opened_object(tx_fd, "detached") as fd:
+                payload, digest, meta = self._read_fd(fd, True)
+        except FileNotFoundError:
+            return
+        assert payload is not None
+        if not force and _ino(meta) == (intent.device, intent.inode):
+            return
+        self._move_anchor(ctx.gen_fd, tx_fd, f"{digest}.artifact", "replacement-anchor", _ino(meta), replacement=True)
+        if self._install_preserved_replacement(ctx.gen_fd, ctx.dir_fd, ctx.relative, ctx.ref, payload) is None:
             raise ManagedArtifactDeleteInconclusiveError(
                 "unvalidated local replacement was retained in the deletion transaction"
             )
-        return restored
 
-    def _complete_unvalidated_transaction(
-        self,
-        generation_fd: int,
-        transaction_fd: int,
-        directory_fd: int,
-        relative: Path,
-        reference: ManagedArtifactRef,
-        intent: _LocalDeleteIntent,
-    ) -> None:
-        self._move_expected_anchor_into_transaction(
-            generation_fd,
-            transaction_fd,
-            intent,
-            "preserved-anchor",
-        )
-        self._restore_detached_replacement(
-            generation_fd,
-            transaction_fd,
-            directory_fd,
-            relative,
-            reference,
-            intent,
-            force=True,
-        )
-        self._create_transaction_marker(transaction_fd, "complete")
-
-    def _recover_delete_transaction(
-        self,
-        generation_fd: int,
-        transaction_fd: int,
-        directory_fd: int,
-        relative: Path,
-        reference: ManagedArtifactRef,
-        intent: _LocalDeleteIntent,
-    ) -> bool:
-        """Finish one self-describing deletion intent without pathname deletion.
-
-        Before ``validated`` exists, detached bytes must still hash to the
-        intended generation (or its exact anchor must). Once that marker is
-        durable, descriptor truncation may be repeated after any crash. A
-        mismatched detached entry is never truncated: its bytes stay in the
-        transaction receipt and a valid regular payload is copied back through
-        the normal anchored-generation layout.
-        """
-
-        if self._transaction_marker_exists(transaction_fd, "complete"):
+    def _recover_delete_transaction(self, ctx: _LocalTxCtx, tx_fd: int, intent: _Intent) -> bool:
+        if self._marker_exists(tx_fd, "complete"):
             return False
-
-        validated = self._transaction_marker_exists(transaction_fd, "validated")
+        validated = self._marker_exists(tx_fd, "validated")
         candidate: tuple[int, str, os.stat_result] | None = None
-        detached_stat = self._matching_transaction_entry(transaction_fd, "detached", intent)
-        canonical_matches = self._canonical_matches_delete_intent(directory_fd, relative, intent)
-
+        anchored = intent.layout == 2
+        anchor = f"{intent.digest}.artifact"
+        identity = (intent.device, intent.inode)
         if not validated:
-            candidate_directory_fd: int | None = None
-            candidate_name: str | None = None
-            required_links: int | None = None
-            if detached_stat is not None:
-                candidate_directory_fd = transaction_fd
-                candidate_name = "detached"
-                required_links = 2 if intent.anchored else 1
-                if intent.anchored:
-                    anchor_stat = self._matching_transaction_entry(
-                        generation_fd,
-                        f"{intent.digest}.artifact",
-                        intent,
-                    )
-                    if anchor_stat is None or not self._same_inode(anchor_stat, detached_stat):
-                        candidate_directory_fd = None
-            elif intent.anchored and not canonical_matches:
-                anchor_stat = self._matching_transaction_entry(
-                    generation_fd,
-                    f"{intent.digest}.artifact",
-                    intent,
-                )
-                if anchor_stat is not None:
-                    candidate_directory_fd = generation_fd
-                    candidate_name = f"{intent.digest}.artifact"
-                    required_links = 1
-            elif canonical_matches:
-                # The durable directory was created, but the canonical rename did
-                # not commit. The caller can retry the detach with this intent.
+            has_anchor = anchored and self._stat_entry(ctx.gen_fd, anchor, identity, quiet=True) is not None
+            detached = self._stat_entry(tx_fd, "detached", identity, quiet=True) is not None
+            canonical = self._stat_entry(ctx.dir_fd, ctx.relative.name, identity, conflict=True) is not None
+            target: tuple[int, str, int] | None = None
+            if detached and (not anchored or has_anchor):
+                target = (tx_fd, "detached", 2 if anchored else 1)
+            elif has_anchor and not canonical:
+                target = (ctx.gen_fd, anchor, 1)
+            elif not detached and canonical:
                 return False
-
-            if candidate_directory_fd is not None and candidate_name is not None:
-                candidate = self._open_writable_transaction_entry(
-                    candidate_directory_fd,
-                    candidate_name,
-                    intent,
-                )
-                if candidate is not None:
-                    descriptor, digest, metadata = candidate
-                    try:
-                        if digest == intent.digest and metadata.st_nlink == required_links:
-                            self._create_transaction_marker(transaction_fd, "validated")
-                            validated = True
-                    finally:
-                        # Ownership transfers to the truncation block only after
-                        # validation is durable, including both marker fsyncs.
-                        if not validated:
-                            os.close(descriptor)
-                            candidate = None
-
-            if not validated:
-                self._complete_unvalidated_transaction(
-                    generation_fd,
-                    transaction_fd,
-                    directory_fd,
-                    relative,
-                    reference,
-                    intent,
-                )
-                return True
-
-        if candidate is None:
-            candidates = (
-                (generation_fd, f"{intent.digest}.artifact"),
-                (transaction_fd, "detached"),
-                (transaction_fd, "destroyed-anchor"),
-            )
-            for candidate_directory_fd, candidate_name in candidates:
-                candidate = self._open_writable_transaction_entry(
-                    candidate_directory_fd,
-                    candidate_name,
-                    intent,
-                )
-                if candidate is not None:
-                    break
-
-        if candidate is not None:
-            descriptor, _digest, _metadata = candidate
-            try:
-                # This is the deletion primitive: it operates on the descriptor
-                # validated after detachment, not on a pathname that can be
-                # replaced between an fstat and unlink.
-                os.ftruncate(descriptor, 0)
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-
-        self._move_expected_anchor_into_transaction(
-            generation_fd,
-            transaction_fd,
-            intent,
-            "destroyed-anchor",
-        )
-        self._restore_detached_replacement(
-            generation_fd,
-            transaction_fd,
-            directory_fd,
-            relative,
-            reference,
-            intent,
-            force=False,
-        )
-        # ``complete`` also describes conservative transactions that retain an
-        # unvalidated payload. Cleanup requires this stronger marker, written
-        # only after the selected inode was descriptor-truncated and every
-        # observed replacement was durably restored through the normal layout.
-        self._create_transaction_marker(transaction_fd, "cleanup-safe")
-        self._create_transaction_marker(transaction_fd, "complete")
+            if target is not None and (candidate := self._open_writable_entry(target[0], target[1], intent)) is not None:
+                fd, digest, meta = candidate
+                try:
+                    if digest == intent.digest and meta.st_nlink == target[2]:
+                        self._create_marker(tx_fd, "validated")
+                        validated = True
+                finally:
+                    if not validated:
+                        os.close(fd)
+                        candidate = None
+        if validated:
+            if candidate is None:
+                for d_fd, name in ((ctx.gen_fd, anchor), (tx_fd, "detached"), (tx_fd, "destroyed-anchor")):
+                    if (candidate := self._open_writable_entry(d_fd, name, intent)) is not None:
+                        break
+            if candidate is not None:
+                try:
+                    os.ftruncate(candidate[0], 0)
+                    os.fsync(candidate[0])
+                finally:
+                    os.close(candidate[0])
+        if anchored:
+            dst = "destroyed-anchor" if validated else "preserved-anchor"
+            self._move_anchor(ctx.gen_fd, tx_fd, anchor, dst, identity, replacement=False)
+        self._restore_detached_replacement(ctx, tx_fd, intent, force=not validated)
+        if validated:
+            self._create_marker(tx_fd, "cleanup-safe")
+        self._create_marker(tx_fd, "complete")
         return True
 
-    def _delete_transaction_intents(
-        self,
-        generation_fd: int,
-    ) -> tuple[tuple[_LocalDeleteIntent, ...], tuple[_LocalDeleteIntent, ...]]:
-        names = self._bounded_local_directory_names(
-            generation_fd,
-            limit=_MAX_LOCAL_GENERATION_DIRECTORY_ENTRIES,
-            description="local generation directory",
-        )
-        active: list[_LocalDeleteIntent] = []
-        archived: list[_LocalDeleteIntent] = []
-        for name in names:
-            if name.startswith(".delete-"):
-                parser = _parse_local_delete_intent
-                destination = active
-                description = "local deletion transaction"
-            elif name.startswith(".trash-"):
-                parser = _parse_local_trash_intent
-                destination = archived
-                description = "local deletion trash receipt"
+    def _run_delete_tx(self, ctx: _LocalTxCtx, intent: _Intent, *, create: bool, detach: bool = False) -> bool:
+        with self._open_subdir(ctx.gen_fd, intent.directory_name, create=create) as tx_fd:
+            if detach:
+                if self._marker_exists(tx_fd, "complete"):
+                    raise ManagedArtifactDeleteInconclusiveError("local deletion transaction identity was reused")
+                if _lstat(tx_fd, "detached") is not None:
+                    raise ManagedArtifactDeleteInconclusiveError(
+                        "local deletion transaction already has a detached entry"
+                    )
+                try:
+                    os.rename(ctx.relative.name, "detached", src_dir_fd=ctx.dir_fd, dst_dir_fd=tx_fd)
+                except FileNotFoundError:
+                    self._recover_delete_transactions(ctx)
+                    recovered = False
+                else:
+                    _fsync(ctx.dir_fd, tx_fd)
+                    recovered = self._recover_delete_transaction(ctx, tx_fd, intent)
             else:
+                recovered = self._recover_delete_transaction(ctx, tx_fd, intent)
+            complete = self._marker_exists(tx_fd, "complete")
+        if not detach:
+            _require(
+                not recovered or complete,
+                ManagedArtifactDeleteInconclusiveError,
+                "local deletion transaction recovery was not durably completed",
+            )
+        if complete:
+            self._archive_delete_transaction(ctx.gen_fd, intent)
+        return complete
+
+    def _recover_delete_transactions(self, ctx: _LocalTxCtx) -> tuple[_Intent, ...]:
+        active: list[_Intent] = []
+        archived: list[_Intent] = []
+        for name in self._bounded_names(ctx.gen_fd, 256, "local generation directory"):
+            if not name.startswith((".delete-", ".trash-")):
                 continue
+            trash = name.startswith(".trash-")
+            desc = "local deletion trash receipt" if trash else "local deletion transaction"
             try:
-                intent = parser(name)
+                intent = _Intent.parse(name, trash=trash)
             except ValueError as exc:
-                raise ManagedArtifactDeleteInconclusiveError(f"{description} has an invalid identity") from exc
-            try:
-                metadata = os.stat(name, dir_fd=generation_fd, follow_symlinks=False)
-            except OSError as exc:
-                raise ManagedArtifactDeleteInconclusiveError(f"{description} could not be observed") from exc
-            if not stat_module.S_ISDIR(metadata.st_mode):
-                raise ManagedArtifactDeleteInconclusiveError(f"{description} is not a directory")
-            destination.append(intent)
+                raise ManagedArtifactDeleteInconclusiveError(f"{desc} has an invalid identity") from exc
+            with _delete_oserror(f"{desc} could not be observed"):
+                meta = os.stat(name, dir_fd=ctx.gen_fd, follow_symlinks=False)
+            _require(S_ISDIR(meta.st_mode), ManagedArtifactDeleteInconclusiveError, f"{desc} is not a directory")
+            (archived if trash else active).append(intent)
         if set(active).intersection(archived):
             raise ManagedArtifactDeleteInconclusiveError(
                 "local deletion transaction collides with an existing trash receipt"
             )
-        return tuple(active), tuple(archived)
-
-    def _recover_delete_transactions(
-        self,
-        generation_fd: int,
-        directory_fd: int,
-        relative: Path,
-        reference: ManagedArtifactRef,
-    ) -> tuple[_LocalDeleteIntent, ...]:
-        active, archived = self._delete_transaction_intents(generation_fd)
-        completed: list[_LocalDeleteIntent] = []
         for intent in archived:
-            self._cleanup_archived_delete_receipt(generation_fd, intent)
-            completed.append(intent)
-        for intent in active:
-            with self._open_delete_transaction(generation_fd, intent, create=False) as transaction_fd:
-                recovered = self._recover_delete_transaction(
-                    generation_fd,
-                    transaction_fd,
-                    directory_fd,
-                    relative,
-                    reference,
-                    intent,
-                )
-                is_complete = self._transaction_marker_exists(transaction_fd, "complete")
-            if recovered and not is_complete:
-                raise ManagedArtifactDeleteInconclusiveError(
-                    "local deletion transaction recovery was not durably completed"
-                )
-            if is_complete:
-                self._archive_delete_transaction(generation_fd, intent)
-                completed.append(intent)
-        return tuple(completed)
-
-    def _retire_absent_generation(
-        self,
-        generation_fd: int,
-        directory_fd: int,
-        relative: Path,
-        reference: ManagedArtifactRef,
-        expected: _LocalObjectVersion,
-    ) -> _LocalDeleteIntent | None:
-        if expected.generation_digest is None:
-            return None
-        intent = _LocalDeleteIntent(
-            layout=2,
-            digest=expected.generation_digest,
-            device=expected.device,
-            inode=expected.inode,
-            ctime_ns=expected.ctime_ns,
-        )
-        anchor = self._matching_transaction_entry(
-            generation_fd,
-            f"{intent.digest}.artifact",
-            intent,
-        )
-        if anchor is None:
-            return None
-        with self._open_delete_transaction(generation_fd, intent, create=True) as transaction_fd:
-            recovered = self._recover_delete_transaction(
-                generation_fd,
-                transaction_fd,
-                directory_fd,
-                relative,
-                reference,
-                intent,
-            )
-            is_complete = self._transaction_marker_exists(transaction_fd, "complete")
-        if recovered and not is_complete:
-            raise ManagedArtifactDeleteInconclusiveError("local deletion transaction recovery was not durably completed")
-        if is_complete:
-            self._archive_delete_transaction(generation_fd, intent)
-            return intent
-        return None
+            self._cleanup_archived_delete_receipt(ctx.gen_fd, intent)
+        return (*archived, *(i for i in active if self._run_delete_tx(ctx, i, create=False)))
 
     def delete_versioned(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-        object_version: str,
+        self, uri: str, *, org_id: str, project_id: str, object_version: str
     ) -> ManagedArtifactDeleteResult:
         """Delete only one descriptor-verified local generation."""
-
-        reference = parse_managed_uri(uri)
-        expected = _parse_local_object_version(object_version)
-        relative = self._relative_object(reference, org_id, project_id)
-        with self._object_lock(reference, org_id, project_id):
-            try:
-                with self._open_directory(relative.parts[:-1], create=True) as directory_fd:
-                    with self._open_generation_directory(relative, create=True) as generation_fd:
-                        completed = list(
-                            self._recover_delete_transactions(
-                                generation_fd,
-                                directory_fd,
-                                relative,
-                                reference,
-                            )
-                        )
-                        current = self._current_read_from_directory(
-                            directory_fd,
-                            relative,
-                            reference.uri,
-                        )
-                        if current is None:
-                            retired = self._retire_absent_generation(
-                                generation_fd,
-                                directory_fd,
-                                relative,
-                                reference,
-                                expected,
-                            )
-                            if retired is not None:
-                                completed.append(retired)
-                            status = (
-                                ManagedArtifactDeleteStatus.DELETED
-                                if any(intent.matches_version(expected) for intent in completed)
-                                else ManagedArtifactDeleteStatus.ABSENT
-                            )
-                            return ManagedArtifactDeleteResult(status)
-                        if current.metadata.object_version != object_version:
-                            return ManagedArtifactDeleteResult(
-                                ManagedArtifactDeleteStatus.VERSION_MISMATCH,
-                                current_metadata=current.metadata,
-                            )
-                        assert current.metadata.sha256 is not None
-                        intent = _LocalDeleteIntent(
-                            layout=2 if expected.generation_digest is not None else 1,
-                            digest=current.metadata.sha256,
-                            device=expected.device,
-                            inode=expected.inode,
-                            ctime_ns=expected.ctime_ns,
-                        )
-                        if expected.generation_digest is not None and intent.digest != expected.generation_digest:
-                            raise ManagedArtifactDeleteInconclusiveError(
-                                "local generation digest does not match its version"
-                            )
-                        with self._open_delete_transaction(
-                            generation_fd,
-                            intent,
-                            create=True,
-                        ) as transaction_fd:
-                            if self._transaction_marker_exists(transaction_fd, "complete"):
-                                raise ManagedArtifactDeleteInconclusiveError(
-                                    "local deletion transaction identity was reused"
-                                )
-                            try:
-                                os.stat("detached", dir_fd=transaction_fd, follow_symlinks=False)
-                            except FileNotFoundError:
-                                pass
-                            else:
-                                raise ManagedArtifactDeleteInconclusiveError(
-                                    "local deletion transaction already has a detached entry"
-                                )
-                            try:
-                                os.rename(
-                                    relative.name,
-                                    "detached",
-                                    src_dir_fd=directory_fd,
-                                    dst_dir_fd=transaction_fd,
-                                )
-                            except FileNotFoundError:
-                                completed.extend(
-                                    self._recover_delete_transactions(
-                                        generation_fd,
-                                        directory_fd,
-                                        relative,
-                                        reference,
-                                    )
-                                )
-                            else:
-                                os.fsync(directory_fd)
-                                os.fsync(transaction_fd)
-                                if self._recover_delete_transaction(
-                                    generation_fd,
-                                    transaction_fd,
-                                    directory_fd,
-                                    relative,
-                                    reference,
-                                    intent,
-                                ):
-                                    completed.append(intent)
-                            transaction_complete = self._transaction_marker_exists(transaction_fd, "complete")
-                        if transaction_complete:
-                            self._archive_delete_transaction(generation_fd, intent)
-
-                        replacement = self._current_read_from_directory(
-                            directory_fd,
-                            relative,
-                            reference.uri,
-                        )
-                        if replacement is not None:
-                            return ManagedArtifactDeleteResult(
-                                ManagedArtifactDeleteStatus.VERSION_MISMATCH,
-                                current_metadata=replacement.metadata,
-                            )
-                        return ManagedArtifactDeleteResult(ManagedArtifactDeleteStatus.DELETED)
-            except ManagedArtifactDeleteInconclusiveError:
-                raise
-            except (InvalidManagedArtifactURI, ManagedArtifactConflictError, ManagedArtifactVersionMismatchError) as exc:
-                raise ManagedArtifactDeleteInconclusiveError("local managed artifact deletion was inconclusive") from exc
-            except OSError as exc:
-                raise ManagedArtifactDeleteInconclusiveError("local managed artifact deletion was inconclusive") from exc
-
-    def delete(self, uri: str, *, org_id: str, project_id: str) -> bool:
-        """Compatibility wrapper that conditionally removes the observed object."""
-
-        current = self.stat(uri, org_id=org_id, project_id=project_id)
-        if current is None:
-            return False
-        deleted = self.delete_versioned(
-            uri,
-            org_id=org_id,
-            project_id=project_id,
-            object_version=current.object_version,
-        )
-        return deleted.status is ManagedArtifactDeleteStatus.DELETED
+        ref = parse_managed_uri(uri)
+        exp = _parse_local_object_version(object_version)
+        try:
+            with self._locked_tx(ref, org_id, project_id) as ctx:
+                gen_fd, dir_fd, rel, _ = ctx
+                completed = list(self._recover_delete_transactions(ctx))
+                if (cur := self._current_meta(dir_fd, rel, ref.uri, gen_fd=gen_fd)) is None:
+                    if exp.generation_digest is not None:
+                        ab = _Intent(2, exp.generation_digest, exp.device, exp.inode, exp.ctime_ns)
+                        anc = self._stat_entry(gen_fd, f"{ab.digest}.artifact", (exp.device, exp.inode), quiet=True)
+                        if anc is not None and self._run_delete_tx(ctx, ab, create=True):
+                            completed.append(ab)
+                    hit = any(i.matches_version(exp) for i in completed)
+                    return ManagedArtifactDeleteResult(
+                        ManagedArtifactDeleteStatus.DELETED if hit else ManagedArtifactDeleteStatus.ABSENT
+                    )
+                if cur.object_version != object_version:
+                    return ManagedArtifactDeleteResult(
+                        ManagedArtifactDeleteStatus.VERSION_MISMATCH, current_metadata=cur
+                    )
+                assert cur.sha256 is not None
+                layout = 2 if exp.generation_digest is not None else 1
+                intent = _Intent(layout, cur.sha256, exp.device, exp.inode, exp.ctime_ns)
+                if exp.generation_digest not in (None, intent.digest):
+                    raise ManagedArtifactDeleteInconclusiveError("local generation digest does not match its version")
+                self._run_delete_tx(ctx, intent, create=True, detach=True)
+                if (rep := self._current_meta(dir_fd, rel, ref.uri, gen_fd=gen_fd)) is not None:
+                    return ManagedArtifactDeleteResult(
+                        ManagedArtifactDeleteStatus.VERSION_MISMATCH, current_metadata=rep
+                    )
+                return ManagedArtifactDeleteResult(ManagedArtifactDeleteStatus.DELETED)
+        except ManagedArtifactDeleteInconclusiveError:
+            raise
+        except (
+            InvalidManagedArtifactURI,
+            ManagedArtifactConflictError,
+            ManagedArtifactVersionMismatchError,
+            OSError,
+        ) as exc:
+            raise ManagedArtifactDeleteInconclusiveError("local managed artifact deletion was inconclusive") from exc
 
 
-class GCSManagedArtifactStore:
-    """Immutable GCS storage with a bounded, live-only JSON API inventory path."""
+def _parse_gcs_root(root_uri: str) -> tuple[str, str, str]:
+    ok_str = isinstance(root_uri, str) and all(0x20 <= ord(c) != 0x7F for c in root_uri)
+    _require(ok_str, ValueError, "GCS managed artifact root must be a canonical URI without control characters")
+    parsed = urlsplit(root_uri.rstrip("/"))
+    if parsed.scheme != "gs" or not parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError("GCS managed artifact storage requires a gs://bucket[/prefix] URI")
+    bad = any(c in parsed.netloc for c in "@:") or "%" in parsed.path
+    if bad or any(c in f"{parsed.netloc}{parsed.path}" for c in "*?[]\r\n\0"):
+        raise ValueError("GCS managed artifact root must use a canonical, non-wildcard bucket and prefix")
+    parts = tuple(p for p in parsed.path.split("/") if p)
+    if any(p in {".", ".."} for p in parts):
+        raise ValueError("GCS managed artifact root cannot contain relative path components")
+    prefix = "/".join(parts)
+    return parsed.netloc, prefix, f"gs://{parsed.netloc}/{prefix}" if parts else f"gs://{parsed.netloc}"
+
+
+def _reject_json_constant(_: str) -> tp.NoReturn:
+    raise ValueError("non-standard JSON constant")
+
+
+class GCSManagedArtifactStore(_VersionedStoreCompatMixin):
+    """Immutable GCS storage with bounded JSON API inventory, upload, and exact-read paths."""
 
     def __init__(
         self,
         root_uri: str,
         *,
         runner: CommandRunner = _default_gcloud_runner,
-        inventory_transport: _GCSInventoryTransport = _httpx_gcs_inventory_transport,
+        inventory_transport: tp.Callable[..., tuple[int, bytes]] = _httpx_gcs_inventory_transport,
         access_token_provider: tp.Callable[[], str] = _ambient_gcs_inventory_access_token,
-        inventory_timeout_seconds: float = _GCS_INVENTORY_TIMEOUT_SECONDS,
-        upload_transport: _GCSUploadTransport | None = None,
-        download_transport: _GCSDownloadTransport | None = None,
+        inventory_timeout_seconds: float = _GCS_TIMEOUT_S,
+        upload_transport: tp.Callable[..., tuple[int, bytes]] | None = None,
+        download_transport: tp.Callable[..., tuple[int, tp.Mapping[str, str], bytes]] | None = None,
     ):
-        if not isinstance(root_uri, str) or any(
-            ord(character) < 0x20 or ord(character) == 0x7F for character in root_uri
-        ):
-            raise ValueError("GCS managed artifact root must be a canonical URI without control characters")
-        parsed = urlsplit(root_uri.rstrip("/"))
-        if parsed.scheme != "gs" or not parsed.netloc or parsed.query or parsed.fragment:
-            raise ValueError("GCS managed artifact storage requires a gs://bucket[/prefix] URI")
-        if (
-            "@" in parsed.netloc
-            or ":" in parsed.netloc
-            or "%" in parsed.path
-            or any(character in f"{parsed.netloc}{parsed.path}" for character in "*?[]\r\n\0")
-        ):
-            raise ValueError("GCS managed artifact root must use a canonical, non-wildcard bucket and prefix")
-        components = tuple(component for component in parsed.path.split("/") if component)
-        if any(component in {".", ".."} for component in components):
-            raise ValueError("GCS managed artifact root cannot contain relative path components")
-        suffix = f"/{'/'.join(components)}" if components else ""
-        self.root_uri = f"gs://{parsed.netloc}{suffix}"
-        self._bucket = parsed.netloc
-        self._root_object_prefix = "/".join(components)
-        if not callable(runner) or not callable(inventory_transport) or not callable(access_token_provider):
+        self._bucket, self._root_object_prefix, self.root_uri = _parse_gcs_root(root_uri)
+        if not (callable(runner) and callable(inventory_transport) and callable(access_token_provider)):
             raise TypeError("GCS command runner, inventory transport, and access token provider must be callable")
         self._runner = runner
         try:
-            runner_signature = inspect.signature(runner)
+            ps = inspect.signature(runner).parameters.values()
+            self._runner_accepts_timeout = any(
+                p.name == "timeout" or p.kind is inspect.Parameter.VAR_KEYWORD for p in ps
+            )
         except (TypeError, ValueError):
             self._runner_accepts_timeout = runner is subprocess.run
-        else:
-            self._runner_accepts_timeout = "timeout" in runner_signature.parameters or any(
-                parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in runner_signature.parameters.values()
-            )
-        if (
-            isinstance(inventory_timeout_seconds, bool)
-            or not isinstance(inventory_timeout_seconds, (int, float))
-            or not 0 < inventory_timeout_seconds <= 120
-        ):
+        t = inventory_timeout_seconds
+        if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 < t <= 120:
             raise ValueError("GCS inventory timeout must be between 0 and 120 seconds")
         self._inventory_transport = inventory_transport
         self._access_token_provider = access_token_provider
-        self._inventory_timeout_seconds = float(inventory_timeout_seconds)
-        # The ambient provider spawns `gcloud auth print-access-token` (~0.3 s),
-        # and one immutable write stats its object about four times -- so every
-        # archived rank paid over a second just for credentials, eight at once.
-        # A token is reused for a bounded window and dropped on the first 401.
-        self._token_lock = threading.Lock()
-        self._cached_token: tuple[str, float] | None = None
-        # Writes go through the JSON API whenever this store talks to real GCS.
-        # A caller that injected its own gcloud runner without an upload
-        # transport keeps the `gcloud storage cp` path it was written against.
-        if upload_transport is None and runner is _default_gcloud_runner:
-            upload_transport = _httpx_gcs_upload_transport
-        if upload_transport is not None and not callable(upload_transport):
-            raise TypeError("GCS upload transport must be callable")
+        self._inv_timeout_s = float(t)
+        self._token_cache = _GcsTokenCache(self._fresh_access_token, ttl_s=_GCS_ACCESS_TOKEN_REUSE_SECONDS)
+        default_tx = runner is _default_gcloud_runner
+        upload_transport = _httpx_gcs_upload_transport if upload_transport is None and default_tx else upload_transport
+        download_transport = (
+            _httpx_gcs_download_transport if download_transport is None and default_tx else download_transport
+        )
+        for name, fn in (("upload", upload_transport), ("download", download_transport)):
+            _require(fn is None or callable(fn), TypeError, f"GCS {name} transport must be callable")
         self._upload_transport = upload_transport
-        # Same rule for exact reads: one generation-pinned JSON API GET instead
-        # of a `gcloud storage cat` process between two stats.
-        if download_transport is None and runner is _default_gcloud_runner:
-            download_transport = _httpx_gcs_download_transport
-        if download_transport is not None and not callable(download_transport):
-            raise TypeError("GCS download transport must be callable")
         self._download_transport = download_transport
 
     def _run_gcloud(self, args: tp.Sequence[str]) -> subprocess.CompletedProcess[bytes]:
-        """Run one transfer command with a production deadline.
-
-        The timeout keyword is omitted only for legacy injected runners whose
-        inspected signature predates the additive runner contract. The default
-        runner path and all conforming runners always receive it.
-        """
-
-        arguments: dict[str, tp.Any] = {"check": False, "capture_output": True}
+        kw: dict[str, tp.Any] = {"check": False, "capture_output": True}
         if self._runner_accepts_timeout:
-            arguments["timeout"] = _GCS_TRANSFER_TIMEOUT_SECONDS
-        return self._runner(args, **arguments)
+            kw["timeout"] = _GCS_TIMEOUT_S
+        return self._runner(args, **kw)
 
-    def _object_uri(self, reference: ManagedArtifactRef, org_id: str, project_id: str) -> str:
-        relative = _relative_object_path(reference, org_id, project_id).as_posix()
-        return f"{self.root_uri}/{relative}"
+    def _object_uri(self, ref: ManagedArtifactRef, org_id: str, project_id: str) -> str:
+        return f"{self.root_uri}/{_relative_object_path(ref, org_id, project_id).as_posix()}"
 
-    def _send_download(self, url: str, token: str) -> tuple[int, tp.Mapping[str, str], bytes]:
-        download = tp.cast("_GCSDownloadTransport", self._download_transport)
-        response = download(
-            url,
-            headers={"Accept-Encoding": "identity", "Authorization": f"Bearer {token}"},
-            timeout_seconds=_GCS_TRANSFER_TIMEOUT_SECONDS,
-        )
-        if not isinstance(response, tuple) or len(response) != 3:
-            raise ManagedArtifactInventoryError("GCS download transport returned an invalid response")
-        status_code, headers, body = response
-        if (
-            isinstance(status_code, bool)
-            or not isinstance(status_code, int)
-            or not isinstance(headers, tp.Mapping)
-            or not isinstance(body, bytes)
-        ):
-            raise ManagedArtifactInventoryError("GCS download transport returned an invalid response")
-        return status_code, headers, body
-
-    def _download_exact(
-        self,
-        reference: ManagedArtifactRef,
-        *,
-        org_id: str,
-        project_id: str,
-        object_version: str,
-    ) -> ManagedArtifactRead | None:
-        """Read exactly ``object_version`` in one request, or return ``None``.
-
-        The stat / ``gcloud storage cat`` / stat sandwich proved that the bytes
-        came from one current generation. ``ifGenerationMatch`` on the media GET
-        makes GCS itself serve that generation or refuse, and the stored MD5 and
-        length it reports are checked against the bytes received. Anything that
-        does not prove the read -- a refusal, a missing or disagreeing checksum,
-        a transcoded object, a transport error -- returns ``None``, and the
-        caller performs the sandwich read exactly as before, which is also what
-        produces the precise mismatch or absence error.
-        """
-
-        if self._download_transport is None:
-            return None
-        try:
-            generation = str(_parse_gcs_object_version(object_version))
-            object_name = self._object_name(reference, org_id, project_id)
-            url = self._json_api_url(
-                f"b/{quote(self._bucket, safe='')}/o/{quote(object_name, safe='')}",
-                {"alt": "media", "ifGenerationMatch": generation},
-            )
-            token = self._access_token()
-            status_code, headers, body = self._send_download(url, token)
-            if status_code == 401:
-                self._forget_access_token(token)
-                status_code, headers, body = self._send_download(url, self._access_token())
-        except Exception:
-            return None
-        lowered = {str(key).lower(): str(value) for key, value in headers.items()}
-        stored_length = lowered.get("x-goog-stored-content-length", "")
-        reported_md5 = _gcs_md5_header(lowered.get("x-goog-hash"))
-        if (
-            status_code != 200
-            or lowered.get("x-goog-generation") != generation
-            or lowered.get("x-goog-stored-content-encoding", "identity") != "identity"
-            or not stored_length.isascii()
-            or not stored_length.isdigit()
-            or int(stored_length) != len(body)
-            or reported_md5 is None
-        ):
-            return None
-        expected_md5 = base64.b64encode(hashlib.md5(body, usedforsecurity=False).digest()).decode("ascii")
-        if not hmac.compare_digest(reported_md5, expected_md5):
-            return None
-        metadata = ManagedArtifactObjectMetadata(
-            uri=reference.uri,
-            size_bytes=len(body),
-            object_version=f"gcs:{generation}",
-            sha256=hashlib.sha256(body).hexdigest(),
-        )
-        try:
-            payload = _validate_loaded_payload(reference, body)
-        except ValueError as exc:
-            raise ManagedArtifactConflictError(
-                "managed artifact bytes do not match their content-addressed URI",
-                current_metadata=metadata,
-            ) from exc
-        return ManagedArtifactRead(payload=payload, metadata=metadata)
-
-    def _get_object(self, object_uri: str) -> bytes:
-        try:
-            completed = self._run_gcloud(["gcloud", "storage", "cat", object_uri])
-        except Exception:
-            raise ManagedArtifactOperationInconclusiveError("GCS managed artifact read failed") from None
-        if completed.returncode != 0 or not isinstance(completed.stdout, bytes):
-            raise ManagedArtifactOperationInconclusiveError("GCS managed artifact read failed")
-        return completed.stdout
-
-    def get_versioned(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-        object_version: str | None = None,
-    ) -> ManagedArtifactRead:
-        """Read one exact current GCS generation with a metadata sandwich."""
-
-        reference = parse_managed_uri(uri)
-        if object_version is not None:
-            _parse_gcs_object_version(object_version)
-            exact = self._download_exact(reference, org_id=org_id, project_id=project_id, object_version=object_version)
-            if exact is not None:
-                return exact
-        before = self.stat(reference.uri, org_id=org_id, project_id=project_id)
-        if before is None:
-            raise FileNotFoundError("managed artifact object is absent")
-        if object_version is not None and before.object_version != object_version:
-            raise ManagedArtifactVersionMismatchError(
-                "managed artifact object version does not match",
-                current_metadata=before,
-            )
-        try:
-            payload = self._get_object(self._object_uri(reference, org_id, project_id))
-        except ManagedArtifactOperationInconclusiveError:
-            try:
-                current = self.stat(reference.uri, org_id=org_id, project_id=project_id)
-            except ManagedArtifactInventoryError:
-                raise ManagedArtifactOperationInconclusiveError(
-                    "GCS managed artifact read verification failed"
-                ) from None
-            if current is None:
-                raise FileNotFoundError("managed artifact object is absent") from None
-            if current.object_version != before.object_version:
-                raise ManagedArtifactVersionMismatchError(
-                    "managed artifact object changed while it was read",
-                    current_metadata=current,
-                ) from None
-            raise
-        try:
-            after = self.stat(reference.uri, org_id=org_id, project_id=project_id)
-        except ManagedArtifactInventoryError:
-            raise ManagedArtifactOperationInconclusiveError("GCS managed artifact read verification failed") from None
-        if after is None:
-            raise FileNotFoundError("managed artifact object is absent")
-        if after.object_version != before.object_version:
-            raise ManagedArtifactVersionMismatchError(
-                "managed artifact object changed while it was read",
-                current_metadata=after,
-            )
-        if after != before:
-            raise ManagedArtifactOperationInconclusiveError(
-                "GCS returned inconsistent metadata for one object generation"
-            )
-        observed_metadata = ManagedArtifactObjectMetadata(
-            uri=after.uri,
-            size_bytes=after.size_bytes,
-            object_version=after.object_version,
-            sha256=hashlib.sha256(payload).hexdigest(),
-        )
-        try:
-            payload = _validate_loaded_payload(reference, payload)
-        except ValueError as exc:
-            raise ManagedArtifactConflictError(
-                "managed artifact bytes do not match their content-addressed URI",
-                current_metadata=observed_metadata,
-            ) from exc
-        return ManagedArtifactRead(payload=payload, metadata=observed_metadata)
-
-    def _matching_current_write(
-        self,
-        uri: str,
-        payload: bytes,
-        *,
-        org_id: str,
-        project_id: str,
-        created: bool | None,
-    ) -> ManagedArtifactWrite | None:
-        """Return an identical stable current generation, retrying replacement races."""
-
-        for _attempt in range(3):
-            current = self.stat(uri, org_id=org_id, project_id=project_id)
-            if current is None:
-                return None
-            try:
-                observed = self.get_versioned(
-                    uri,
-                    org_id=org_id,
-                    project_id=project_id,
-                    object_version=current.object_version,
-                )
-            except (FileNotFoundError, ManagedArtifactVersionMismatchError):
-                continue
-            if not _payloads_match(observed.payload, payload):
-                raise ManagedArtifactConflictError(
-                    "managed object already contains different bytes",
-                    current_metadata=observed.metadata,
-                )
-            return ManagedArtifactWrite(metadata=observed.metadata, created=created)
-        raise ManagedArtifactWriteInconclusiveError("GCS managed artifact write verification was inconclusive")
-
-    def put_versioned(
-        self,
-        uri: str,
-        payload: bytes,
-        *,
-        org_id: str,
-        project_id: str,
-    ) -> ManagedArtifactWrite:
-        """Conditionally create a GCS object and return its current generation."""
-
-        reference = parse_managed_uri(uri)
-        payload = _validate_payload(reference, payload)
-        existing = self._matching_current_write(
-            reference.uri,
-            payload,
-            org_id=org_id,
-            project_id=project_id,
-            created=False,
-        )
-        if existing is not None:
-            return existing
-
-        authored: ManagedArtifactWrite | None = None
-        if self._upload_transport is not None:
-            command_succeeded, authored = self._upload_object(reference, payload, org_id=org_id, project_id=project_id)
-        else:
-            command_succeeded = self._copy_object(reference, payload, org_id=org_id, project_id=project_id)
-        if authored is not None:
-            return authored
-
-        try:
-            # Anything the upload could not prove by checksum -- a failed or
-            # timed-out create, a precondition race, an absent or disagreeing
-            # checksum -- takes the exact byte read, exactly as before.
-            observed = self._matching_current_write(
-                reference.uri,
-                payload,
-                org_id=org_id,
-                project_id=project_id,
-                created=True if command_succeeded else None,
-            )
-        except ManagedArtifactConflictError:
-            raise
-        except (ManagedArtifactInventoryError, ManagedArtifactOperationInconclusiveError, OSError, ValueError):
-            raise ManagedArtifactWriteInconclusiveError("GCS managed artifact write was inconclusive") from None
-        if observed is not None:
-            return observed
-        raise ManagedArtifactWriteInconclusiveError("GCS managed artifact write was inconclusive")
-
-    def _copy_object(self, reference: ManagedArtifactRef, payload: bytes, *, org_id: str, project_id: str) -> bool:
-        """Conditionally create the object with ``gcloud storage cp``; return whether it answered success."""
-
-        object_uri = self._object_uri(reference, org_id, project_id)
-        temporary_path: Path | None = None
-        command_succeeded = False
-        try:
-            with tempfile.NamedTemporaryFile(delete=False) as temporary:
-                temporary.write(payload)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-                temporary_path = Path(temporary.name)
-            command = [
-                "gcloud",
-                "storage",
-                "cp",
-                "--if-generation-match=0",
-                str(temporary_path),
-                object_uri,
-            ]
-            try:
-                completed = self._run_gcloud(command)
-                command_succeeded = completed.returncode == 0
-            except Exception:
-                command_succeeded = False
-        finally:
-            if temporary_path is not None:
-                try:
-                    temporary_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        return command_succeeded
-
-    def _send_upload(self, url: str, payload: bytes, token: str) -> tuple[int, bytes]:
-        upload = tp.cast("_GCSUploadTransport", self._upload_transport)
-        response = upload(
-            url,
-            headers={
-                "Accept": "application/json",
-                "Accept-Encoding": "identity",
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/octet-stream",
-            },
-            content=payload,
-            timeout_seconds=_GCS_TRANSFER_TIMEOUT_SECONDS,
-            maximum_response_bytes=_MAX_GCS_INVENTORY_RESPONSE_BYTES,
-        )
-        if not isinstance(response, tuple) or len(response) != 2:
-            raise ManagedArtifactInventoryError("GCS upload transport returned an invalid response")
-        status_code, body = response
-        if isinstance(status_code, bool) or not isinstance(status_code, int) or not isinstance(body, bytes):
-            raise ManagedArtifactInventoryError("GCS upload transport returned an invalid response")
-        return status_code, body
-
-    def _upload_object(
-        self,
-        reference: ManagedArtifactRef,
-        payload: bytes,
-        *,
-        org_id: str,
-        project_id: str,
-    ) -> tuple[bool, ManagedArtifactWrite | None]:
-        """Conditionally create the object through the JSON API in one request.
-
-        Replaces a ``gcloud storage cp`` process (~2 s) and the full
-        ``gcloud storage cat`` that verified it (~2 s), which together made
-        every archived log rank cost seconds. Returns whether the create was
-        answered as this store's own, and the write when GCS's MD5 of the
-        object it created matches the payload exactly. A create this store
-        authored under ``ifGenerationMatch=0`` whose checksum and size agree is
-        proven without reading the bytes back; every other outcome -- an error,
-        a precondition race, a missing or disagreeing checksum -- returns no
-        write, and the caller performs the exact byte read it always has.
-        """
-
-        object_name = self._object_name(reference, org_id, project_id)
-        url = self._json_api_url(
-            f"b/{quote(self._bucket, safe='')}/o",
-            {"uploadType": "media", "name": object_name, "ifGenerationMatch": "0", "fields": _GCS_UPLOAD_FIELDS},
-            root=_GCS_UPLOAD_API_ROOT,
-        )
-        try:
-            token = self._access_token()
-            status_code, body = self._send_upload(url, payload, token)
-            if status_code == 401:
-                # Same rule as inventory: a reused token may have lapsed. The
-                # create never happened, so retrying it once is safe.
-                self._forget_access_token(token)
-                status_code, body = self._send_upload(url, payload, self._access_token())
-        except Exception:
-            return False, None
-        if status_code != 200:
-            return False, None
-        try:
-            decoded = self._decode_gcs_json(body)
-            reported_md5 = decoded.pop("md5Hash", None)
-            _name, metadata = self._metadata_from_gcs_item(
-                decoded,
-                org_id=org_id,
-                project_id=project_id,
-                expected_name=object_name,
-            )
-        except ManagedArtifactInventoryError:
-            return True, None
-        expected_md5 = base64.b64encode(hashlib.md5(payload, usedforsecurity=False).digest()).decode("ascii")
-        if (
-            not isinstance(reported_md5, str)
-            or not hmac.compare_digest(reported_md5, expected_md5)
-            or metadata.size_bytes != len(payload)
-        ):
-            return True, None
-        return True, ManagedArtifactWrite(
-            metadata=ManagedArtifactObjectMetadata(
-                uri=metadata.uri,
-                size_bytes=metadata.size_bytes,
-                object_version=metadata.object_version,
-                sha256=hashlib.sha256(payload).hexdigest(),
-            ),
-            created=True,
-        )
-
-    def put(self, uri: str, payload: bytes, *, org_id: str, project_id: str) -> str:
-        """Compatibility wrapper returning the canonical logical URI."""
-
-        return self.put_versioned(uri, payload, org_id=org_id, project_id=project_id).metadata.uri
-
-    def get(self, uri: str, *, org_id: str, project_id: str) -> bytes:
-        """Compatibility wrapper returning current scoped object bytes."""
-
-        return self.get_versioned(uri, org_id=org_id, project_id=project_id).payload
-
-    def exists(self, uri: str, *, org_id: str, project_id: str) -> bool:
-        """Return whether a scoped current GCS object exists conclusively."""
-
-        parse_managed_uri(uri)
-        return self.stat(uri, org_id=org_id, project_id=project_id) is not None
-
-    def _scope_object_name_prefix(self, org_id: str, project_id: str) -> str:
-        suffix = f"scopes/{storage_scope(org_id, project_id)}/"
-        prefix = f"{self._root_object_prefix}/{suffix}" if self._root_object_prefix else suffix
-        self._validate_gcs_object_name(prefix, description="scope prefix")
-        return prefix
-
-    @staticmethod
-    def _validate_gcs_object_name(name: str, *, description: str) -> str:
-        if not isinstance(name, str) or not name:
-            raise ManagedArtifactInventoryError(f"GCS inventory returned an invalid {description}")
-        try:
-            encoded = name.encode("utf-8")
-        except UnicodeEncodeError:
-            raise ManagedArtifactInventoryError(f"GCS inventory returned an invalid {description}") from None
-        if len(encoded) > _MAX_GCS_OBJECT_NAME_BYTES:
-            raise ManagedArtifactInventoryError(f"GCS inventory returned an oversized {description}")
-        return name
-
-    def _object_name(self, reference: ManagedArtifactRef, org_id: str, project_id: str) -> str:
-        parsed = urlsplit(self._object_uri(reference, org_id, project_id))
-        if parsed.scheme != "gs" or parsed.netloc != self._bucket:
-            raise ManagedArtifactInventoryError("managed artifact inventory object escaped its configured GCS bucket")
-        return self._validate_gcs_object_name(parsed.path.lstrip("/"), description="object name")
-
-    def _reference_from_gcs_name(self, name: str, org_id: str, project_id: str) -> ManagedArtifactRef:
-        name = self._validate_gcs_object_name(name, description="object name")
-        prefix = self._scope_object_name_prefix(org_id, project_id)
-        if not name.startswith(prefix):
-            raise ManagedArtifactInventoryError("GCS inventory returned an object outside the requested scope prefix")
-        relative = name[len(prefix) :]
-        components = relative.split("/")
-        if len(components) != 2:
-            raise ManagedArtifactInventoryError("GCS inventory returned a non-canonical managed artifact path")
-        try:
-            kind = ManagedArtifactKind(components[0])
-        except ValueError:
-            raise ManagedArtifactInventoryError("GCS inventory returned an unknown managed artifact kind") from None
-        filename = components[1]
-        extension = _OBJECT_EXTENSIONS[kind]
-        if not filename.endswith(extension):
-            raise ManagedArtifactInventoryError("GCS inventory returned an object with an unexpected extension")
-        object_id = filename[: -len(extension)]
-        try:
-            reference = ManagedArtifactRef(kind, _validate_object_id(kind, object_id))
-        except (InvalidManagedArtifactURI, ValueError):
-            raise ManagedArtifactInventoryError("GCS inventory returned a non-canonical managed artifact ID") from None
-        if self._object_name(reference, org_id, project_id) != name:
-            raise ManagedArtifactInventoryError("GCS inventory returned a non-canonical managed artifact path")
-        return reference
-
-    @staticmethod
-    def _json_api_url(path: str, parameters: tp.Mapping[str, str], *, root: str = _GCS_JSON_API_ROOT) -> str:
-        query = urlencode(tuple(parameters.items()), doseq=False, safe="", quote_via=quote)
-        url = f"{root}/{path}?{query}"
-        try:
-            url_size = len(url.encode("ascii"))
-        except UnicodeEncodeError:
-            raise ManagedArtifactInventoryError("GCS inventory request URL was invalid") from None
-        if url_size > _MAX_GCS_INVENTORY_URL_BYTES:
-            raise ManagedArtifactInventoryError("GCS inventory request URL was too large")
+    def _api_url(self, params: tp.Mapping[str, str], obj_name: str | None = None, root: str = _GCS_JSON_API_ROOT) -> str:
+        path = f"b/{quote(self._bucket, safe='')}/o" + (f"/{quote(obj_name, safe='')}" if obj_name is not None else "")
+        url = f"{root}/{path}?{urlencode(tuple(params.items()), doseq=False, safe='', quote_via=quote)}"
+        msg = "GCS inventory request URL was "
+        _encode_bounded(url, "ascii", 16 * 1024, ManagedArtifactInventoryError, f"{msg}invalid", f"{msg}too large")
         return url
-
-    def _access_token(self) -> str:
-        with self._token_lock:
-            now = time.monotonic()
-            if self._cached_token is not None and self._cached_token[1] > now:
-                return self._cached_token[0]
-            token = self._fresh_access_token()
-            self._cached_token = (token, now + _GCS_ACCESS_TOKEN_REUSE_SECONDS)
-            return token
-
-    def _forget_access_token(self, token: str) -> None:
-        with self._token_lock:
-            if self._cached_token is not None and self._cached_token[0] == token:
-                self._cached_token = None
 
     def _fresh_access_token(self) -> str:
         try:
             token = self._access_token_provider()
         except Exception:
             raise ManagedArtifactInventoryError("ambient GCS credential lookup failed") from None
-        if not isinstance(token, str):
-            raise ManagedArtifactInventoryError("ambient GCS credential lookup returned an invalid access token")
+        err = "ambient GCS credential lookup returned an invalid access token"
+        return _validate_ascii_token(token, _MAX_GCS_TOKEN_BYTES, err)
+
+    def _call_tx(
+        self, fn: tp.Callable[..., tp.Any], url: str, label: str, arity: int, **kw: tp.Any
+    ) -> tuple[tp.Any, ...]:
+        hdrs = kw.pop("hdrs", None)
+        timeout_s = kw.pop("timeout_s", _GCS_TIMEOUT_S)
+        resp: tuple[tp.Any, ...] = ()
+        err = f"GCS {label} transport returned an invalid response"
+        for attempt in range(2):
+            token = self._token_cache.get()
+            assert token is not None
+            req_hdrs = {"Accept-Encoding": "identity", "Authorization": f"Bearer {token}", **(hdrs or {})}
+            resp = fn(url, headers=req_hdrs, timeout_seconds=timeout_s, **kw)
+            if (
+                not isinstance(resp, tuple)
+                or len(resp) != arity
+                or isinstance(resp[0], bool)
+                or not isinstance(resp[0], int)
+            ):
+                raise ManagedArtifactInventoryError(err)
+            body_ok = (
+                isinstance(resp[1], bytes)
+                if arity == 2
+                else isinstance(resp[1], tp.Mapping) and isinstance(resp[2], bytes)
+            )
+            _require(body_ok, ManagedArtifactInventoryError, err)
+            if resp[0] != 401 or attempt == 1:
+                return resp
+            self._token_cache.forget(token)
+        return resp
+
+    def _call_json_tx(
+        self, fn: tp.Callable[..., tuple[int, bytes]], url: str, label: str, **kw: tp.Any
+    ) -> tuple[int, bytes]:
+        hdrs = {"Accept": "application/json", **(kw.pop("extra", None) or {})}
+        s, b = self._call_tx(fn, url, label, 2, hdrs=hdrs, maximum_response_bytes=_MAX_GCS_BODY_BYTES, **kw)
+        return s, b
+
+    def _download_exact(
+        self, ref: ManagedArtifactRef, org_id: str, project_id: str, object_version: str
+    ) -> ManagedArtifactRead | None:
+        if self._download_transport is None:
+            return None
         try:
-            encoded = token.encode("ascii")
-        except UnicodeEncodeError:
-            raise ManagedArtifactInventoryError(
-                "ambient GCS credential lookup returned an invalid access token"
-            ) from None
-        if (
-            not token
-            or token != token.strip()
-            or len(encoded) > _MAX_GCS_ACCESS_TOKEN_BYTES
-            or any(character < 0x21 or character > 0x7E for character in encoded)
+            gen = str(_parse_gcs_object_version(object_version))
+            url = self._api_url({"alt": "media", "ifGenerationMatch": gen}, self._object_name(ref, org_id, project_id))
+            status, hdrs, body = self._call_tx(self._download_transport, url, "download", 3)
+        except Exception:
+            return None
+        low = {str(k).lower(): str(v) for k, v in hdrs.items()}
+        slen = low.get("x-goog-stored-content-length", "")
+        enc = low.get("x-goog-stored-content-encoding", "identity")
+        if status != 200 or low.get("x-goog-generation") != gen or enc != "identity":
+            return None
+        if not (slen.isascii() and slen.isdigit() and int(slen) == len(body)):
+            return None
+        md5 = dict(p.strip().split("=", 1) for p in low.get("x-goog-hash", "").split(",") if "=" in p).get("md5")
+        if not md5 or not hmac.compare_digest(md5, _md5_base64(body)):
+            return None
+        return _finalize_read(
+            ref, body, ManagedArtifactObjectMetadata(ref.uri, len(body), f"gcs:{gen}", sha256=_sha256_hex(body))
+        )
+
+    def get_versioned(
+        self, uri: str, *, org_id: str, project_id: str, object_version: str | None = None
+    ) -> ManagedArtifactRead:
+        """Read one exact current GCS generation via pinned JSON GET or metadata sandwich."""
+        ref = parse_managed_uri(uri)
+        if object_version is not None:
+            _parse_gcs_object_version(object_version)
+            if (exact := self._download_exact(ref, org_id, project_id, object_version)) is not None:
+                return exact
+        if (before := self.stat(ref.uri, org_id=org_id, project_id=project_id)) is None:
+            raise FileNotFoundError("managed artifact object is absent")
+        if object_version is not None and before.object_version != object_version:
+            raise ManagedArtifactVersionMismatchError(
+                "managed artifact object version does not match", current_metadata=before
+            )
+
+        def _recheck() -> ManagedArtifactObjectMetadata:
+            try:
+                cur = self.stat(ref.uri, org_id=org_id, project_id=project_id)
+            except ManagedArtifactInventoryError:
+                raise ManagedArtifactOperationInconclusiveError(
+                    "GCS managed artifact read verification failed"
+                ) from None
+            if cur is None:
+                raise FileNotFoundError("managed artifact object is absent") from None
+            if cur.object_version != before.object_version:
+                raise ManagedArtifactVersionMismatchError(
+                    "managed artifact object changed while it was read", current_metadata=cur
+                ) from None
+            return cur
+
+        payload: bytes | None = None
+        with contextlib.suppress(Exception):
+            done = self._run_gcloud(["gcloud", "storage", "cat", self._object_uri(ref, org_id, project_id)])
+            if done.returncode == 0 and isinstance(done.stdout, bytes):
+                payload = done.stdout
+        if payload is None:
+            _recheck()
+            raise ManagedArtifactOperationInconclusiveError("GCS managed artifact read failed")
+        _require(
+            (after := _recheck()) == before,
+            ManagedArtifactOperationInconclusiveError,
+            "GCS returned inconsistent metadata for one object generation",
+        )
+        meta = ManagedArtifactObjectMetadata(
+            after.uri, after.size_bytes, after.object_version, sha256=_sha256_hex(payload)
+        )
+        return _finalize_read(ref, payload, meta)
+
+    def _matching_write(
+        self, uri: str, payload: bytes, digest: str, org_id: str, project_id: str, created: bool | None
+    ) -> ManagedArtifactWrite | None:
+        for _ in range(3):
+            if (cur := self.stat(uri, org_id=org_id, project_id=project_id)) is None:
+                return None
+            try:
+                obs = self.get_versioned(uri, org_id=org_id, project_id=project_id, object_version=cur.object_version)
+            except (FileNotFoundError, ManagedArtifactVersionMismatchError):
+                continue
+            if not _digest_matches(obs.metadata.size_bytes, obs.metadata.sha256, payload, digest):
+                raise ManagedArtifactConflictError(
+                    "managed object already contains different bytes", current_metadata=obs.metadata
+                )
+            return ManagedArtifactWrite(obs.metadata, created=created)
+        raise ManagedArtifactWriteInconclusiveError("GCS managed artifact write verification was inconclusive")
+
+    def put_versioned(self, uri: str, payload: bytes, *, org_id: str, project_id: str) -> ManagedArtifactWrite:
+        """Conditionally create a GCS object and return its current generation."""
+        ref = parse_managed_uri(uri)
+        payload, digest = _validate_payload(ref, payload)
+        if (existing := self._matching_write(ref.uri, payload, digest, org_id, project_id, False)) is not None:
+            return existing
+        authored: ManagedArtifactWrite | None = None
+        if self._upload_transport is not None:
+            succeeded, authored = self._upload_object(ref, payload, digest, org_id, project_id)
+        else:
+            obj_uri = self._object_uri(ref, org_id, project_id)
+            succeeded = False
+            with _temp_payload_file(payload) as (tmp, _), contextlib.suppress(Exception):
+                cmd = ["gcloud", "storage", "cp", "--if-generation-match=0", str(tmp), obj_uri]
+                succeeded = self._run_gcloud(cmd).returncode == 0
+        if authored is not None:
+            return authored
+        try:
+            obs = self._matching_write(ref.uri, payload, digest, org_id, project_id, True if succeeded else None)
+        except ManagedArtifactConflictError:
+            raise
+        except (ManagedArtifactInventoryError, ManagedArtifactOperationInconclusiveError, OSError, ValueError):
+            raise ManagedArtifactWriteInconclusiveError("GCS managed artifact write was inconclusive") from None
+        if obs is None:
+            raise ManagedArtifactWriteInconclusiveError("GCS managed artifact write was inconclusive")
+        return obs
+
+    def _upload_object(
+        self, ref: ManagedArtifactRef, payload: bytes, digest: str, org_id: str, project_id: str
+    ) -> tuple[bool, ManagedArtifactWrite | None]:
+        obj_name = self._object_name(ref, org_id, project_id)
+        q = {"uploadType": "media", "name": obj_name, "ifGenerationMatch": "0", "fields": "name,size,generation,md5Hash"}
+        url = self._api_url(q, root=_GCS_UPLOAD_API_ROOT)
+        assert self._upload_transport is not None
+        try:
+            ct = {"Content-Type": "application/octet-stream"}
+            status, body = self._call_json_tx(self._upload_transport, url, "upload", extra=ct, content=payload)
+        except Exception:
+            return False, None
+        if status != 200:
+            return False, None
+        try:
+            decoded = self._decode_gcs_json(body)
+            md5 = decoded.pop("md5Hash", None)
+            _, meta = self._metadata_from_gcs_item(decoded, org_id, project_id, obj_name)
+        except ManagedArtifactInventoryError:
+            return True, None
+        if not (
+            isinstance(md5, str) and meta.size_bytes == len(payload) and hmac.compare_digest(md5, _md5_base64(payload))
         ):
-            raise ManagedArtifactInventoryError("ambient GCS credential lookup returned an invalid access token")
-        return token
+            return True, None
+        return True, ManagedArtifactWrite(
+            ManagedArtifactObjectMetadata(meta.uri, meta.size_bytes, meta.object_version, sha256=digest), created=True
+        )
+
+    @staticmethod
+    def _validate_gcs_name(name: str, desc: str) -> str:
+        pfx = "GCS inventory returned an "
+        _require(isinstance(name, str) and bool(name), ManagedArtifactInventoryError, f"{pfx}invalid {desc}")
+        _encode_bounded(
+            name, "utf-8", 1024, ManagedArtifactInventoryError, f"{pfx}invalid {desc}", f"{pfx}oversized {desc}"
+        )
+        return name
+
+    def _scope_prefix(self, org_id: str, project_id: str) -> str:
+        suffix = f"scopes/{storage_scope(org_id, project_id)}/"
+        pfx = f"{self._root_object_prefix}/{suffix}" if self._root_object_prefix else suffix
+        return self._validate_gcs_name(pfx, "scope prefix")
+
+    def _object_name(self, ref: ManagedArtifactRef, org_id: str, project_id: str) -> str:
+        parsed = urlsplit(self._object_uri(ref, org_id, project_id))
+        if parsed.scheme != "gs" or parsed.netloc != self._bucket:
+            raise ManagedArtifactInventoryError("managed artifact inventory object escaped its configured GCS bucket")
+        return self._validate_gcs_name(parsed.path.lstrip("/"), "object name")
+
+    def _reference_from_gcs_name(self, name: str, org_id: str, project_id: str) -> ManagedArtifactRef:
+        name, prefix = self._validate_gcs_name(name, "object name"), self._scope_prefix(org_id, project_id)
+        if not name.startswith(prefix):
+            raise ManagedArtifactInventoryError("GCS inventory returned an object outside the requested scope prefix")
+        if len(parts := name[len(prefix) :].split("/")) != 2:
+            raise ManagedArtifactInventoryError("GCS inventory returned a non-canonical managed artifact path")
+        try:
+            kind = ManagedArtifactKind(parts[0])
+        except ValueError:
+            raise ManagedArtifactInventoryError("GCS inventory returned an unknown managed artifact kind") from None
+        ref = _parse_stored_filename(kind, parts[1], gcs=True)
+        if self._object_name(ref, org_id, project_id) != name:
+            raise ManagedArtifactInventoryError("GCS inventory returned a non-canonical managed artifact path")
+        return ref
 
     def _request_inventory_json(self, url: str, *, absent_on_not_found: bool = False) -> bytes | None:
-        token = self._access_token()
-        payload = self._request_inventory_json_once(url, token, absent_on_not_found=absent_on_not_found)
-        if payload is _GCS_UNAUTHORIZED:
-            # A reused token can expire or be revoked inside its window. Drop it
-            # and ask once more with a fresh one; a second 401 is the answer.
-            self._forget_access_token(token)
-            payload = self._request_inventory_json_once(
-                url, self._access_token(), absent_on_not_found=absent_on_not_found
-            )
-            if payload is _GCS_UNAUTHORIZED:
-                raise ManagedArtifactInventoryError("GCS inventory request failed with HTTP status 401")
-        return tp.cast("bytes | None", payload)
-
-    def _request_inventory_json_once(self, url: str, token: str, *, absent_on_not_found: bool) -> object:
         try:
-            response = self._inventory_transport(
-                url,
-                headers={
-                    "Accept": "application/json",
-                    "Accept-Encoding": "identity",
-                    "Authorization": f"Bearer {token}",
-                },
-                timeout_seconds=self._inventory_timeout_seconds,
-                maximum_response_bytes=_MAX_GCS_INVENTORY_RESPONSE_BYTES,
-            )
+            st, payload = self._call_json_tx(self._inventory_transport, url, "inventory", timeout_s=self._inv_timeout_s)
         except _GCSInventoryResponseTooLarge:
             raise ManagedArtifactInventoryError("GCS inventory response exceeded the bounded body size") from None
         except (TimeoutError, httpx.TimeoutException):
             raise ManagedArtifactInventoryError("GCS inventory request timed out") from None
+        except ManagedArtifactInventoryError:
+            raise
         except Exception:
             raise ManagedArtifactInventoryError("GCS inventory request failed") from None
-        if not isinstance(response, tuple) or len(response) != 2:
-            raise ManagedArtifactInventoryError("GCS inventory transport returned an invalid response")
-        status_code, payload = response
-        if isinstance(status_code, bool) or not isinstance(status_code, int) or not 100 <= status_code <= 599:
-            raise ManagedArtifactInventoryError("GCS inventory transport returned an invalid status")
-        if not isinstance(payload, bytes) or len(payload) > _MAX_GCS_INVENTORY_RESPONSE_BYTES:
-            raise ManagedArtifactInventoryError("GCS inventory response exceeded the bounded body size")
-        if absent_on_not_found and status_code == 404:
+        _require(100 <= st <= 599, ManagedArtifactInventoryError, "GCS inventory transport returned an invalid status")
+        _require(
+            len(payload) <= _MAX_GCS_BODY_BYTES,
+            ManagedArtifactInventoryError,
+            "GCS inventory response exceeded the bounded body size",
+        )
+        if absent_on_not_found and st == 404:
             return None
-        if status_code == 401:
-            return _GCS_UNAUTHORIZED
-        if status_code != 200:
-            # The status is useful and bounded. Provider bodies and URLs may
-            # contain secrets, tenant identifiers, or attacker-controlled text.
-            raise ManagedArtifactInventoryError(f"GCS inventory request failed with HTTP status {status_code}")
+        _require(st == 200, ManagedArtifactInventoryError, f"GCS inventory request failed with HTTP status {st}")
         return payload
 
     @staticmethod
     def _decode_gcs_json(payload: bytes) -> dict[str, tp.Any]:
-        def unique_object(pairs: list[tuple[str, tp.Any]]) -> dict[str, tp.Any]:
-            value: dict[str, tp.Any] = {}
-            for key, item in pairs:
-                if key in value:
-                    raise ValueError("duplicate JSON key")
-                value[key] = item
-            return value
-
-        def reject_constant(_value: str) -> tp.NoReturn:
-            raise ValueError("non-finite JSON number")
+        def _unique(pairs: list[tuple[str, tp.Any]]) -> dict[str, tp.Any]:
+            out: dict[str, tp.Any] = {}
+            for k, v in pairs:
+                _require(k not in out, ValueError, "duplicate JSON key")
+                out[k] = v
+            return out
 
         try:
             decoded = json.loads(
-                payload.decode("utf-8"),
-                object_pairs_hook=unique_object,
-                parse_constant=reject_constant,
+                payload.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_reject_json_constant
             )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             raise ManagedArtifactInventoryError("GCS inventory returned malformed JSON") from None
@@ -3594,228 +2043,119 @@ class GCSManagedArtifactStore:
             raise ManagedArtifactInventoryError("GCS inventory returned an invalid JSON document")
         return decoded
 
-    @staticmethod
-    def _parse_gcs_uint64(value: tp.Any, *, field: str, minimum: int) -> tuple[int, str]:
-        if (
-            not isinstance(value, str)
-            or not value
-            or len(value) > _MAX_GCS_INTEGER_DIGITS
-            or not value.isascii()
-            or not value.isdigit()
-            or (len(value) > 1 and value.startswith("0"))
-        ):
-            raise ManagedArtifactInventoryError(f"GCS inventory returned an invalid {field}")
-        parsed = int(value)
-        if parsed < minimum or parsed > (1 << 64) - 1:
-            raise ManagedArtifactInventoryError(f"GCS inventory returned an invalid {field}")
-        return parsed, value
-
     def _metadata_from_gcs_item(
-        self,
-        item: tp.Any,
-        *,
-        org_id: str,
-        project_id: str,
-        expected_name: str | None = None,
+        self, item: tp.Any, org_id: str, project_id: str, expected_name: str | None = None
     ) -> tuple[str, ManagedArtifactObjectMetadata]:
         if not isinstance(item, dict) or set(item) != {"name", "size", "generation"}:
             raise ManagedArtifactInventoryError("GCS inventory returned an invalid object metadata document")
-        name = self._validate_gcs_object_name(item["name"], description="object name")
+        name = self._validate_gcs_name(item["name"], "object name")
         if expected_name is not None and name != expected_name:
             raise ManagedArtifactInventoryError("GCS stat returned metadata for a different object")
-        size_bytes, _size_text = self._parse_gcs_uint64(item["size"], field="object size", minimum=0)
-        _generation, generation_text = self._parse_gcs_uint64(item["generation"], field="object generation", minimum=1)
-        reference = self._reference_from_gcs_name(name, org_id, project_id)
-        return (
-            name,
-            ManagedArtifactObjectMetadata(
-                uri=reference.uri,
-                size_bytes=size_bytes,
-                object_version=f"gcs:{generation_text}",
-            ),
+        size = _parse_uint64(
+            item["size"], "GCS inventory returned an invalid object size", 0, ManagedArtifactInventoryError
         )
+        _parse_uint64(
+            item["generation"], "GCS inventory returned an invalid object generation", 1, ManagedArtifactInventoryError
+        )
+        uri = self._reference_from_gcs_name(name, org_id, project_id).uri
+        return name, ManagedArtifactObjectMetadata(uri, size, f"gcs:{item['generation']}")
 
     def _parse_gcs_list_page(
-        self,
-        payload: bytes,
-        *,
-        org_id: str,
-        project_id: str,
-        maximum_items: int,
+        self, payload: bytes, org_id: str, project_id: str, max_items: int
     ) -> tuple[list[tuple[str, ManagedArtifactObjectMetadata]], str | None]:
         decoded = self._decode_gcs_json(payload)
         if not set(decoded).issubset({"items", "nextPageToken"}):
             raise ManagedArtifactInventoryError("GCS inventory returned unexpected JSON fields")
         raw_items = decoded.get("items", [])
-        if not isinstance(raw_items, list) or len(raw_items) > maximum_items:
+        if not isinstance(raw_items, list) or len(raw_items) > max_items:
             raise ManagedArtifactInventoryError("GCS inventory returned an invalid or unbounded object page")
         parsed: list[tuple[str, ManagedArtifactObjectMetadata]] = []
-        names: set[str] = set()
-        previous_name: str | None = None
         for item in raw_items:
-            name, metadata = self._metadata_from_gcs_item(item, org_id=org_id, project_id=project_id)
-            if name in names:
-                raise ManagedArtifactInventoryError("GCS inventory returned duplicate object names")
-            if previous_name is not None and name < previous_name:
-                raise ManagedArtifactInventoryError("GCS inventory returned objects out of lexical order")
-            names.add(name)
-            previous_name = name
-            parsed.append((name, metadata))
-
-        next_page_token: str | None = None
-        if "nextPageToken" in decoded:
-            raw_token = decoded["nextPageToken"]
-            if not isinstance(raw_token, str):
-                raise ManagedArtifactInventoryError("GCS inventory returned an invalid page token")
-            try:
-                encoded_token = raw_token.encode("ascii")
-            except UnicodeEncodeError:
-                raise ManagedArtifactInventoryError("GCS inventory returned an invalid page token") from None
-            if (
-                not raw_token
-                or raw_token != raw_token.strip()
-                or len(encoded_token) > _MAX_GCS_PAGE_TOKEN_BYTES
-                or any(character < 0x21 or character > 0x7E for character in encoded_token)
-            ):
-                raise ManagedArtifactInventoryError("GCS inventory returned an invalid page token")
-            next_page_token = raw_token
-        return parsed, next_page_token
+            name, meta = self._metadata_from_gcs_item(item, org_id, project_id)
+            if parsed:
+                _require(
+                    name != parsed[-1][0], ManagedArtifactInventoryError, "GCS inventory returned duplicate object names"
+                )
+                _require(
+                    name > parsed[-1][0],
+                    ManagedArtifactInventoryError,
+                    "GCS inventory returned objects out of lexical order",
+                )
+            parsed.append((name, meta))
+        tok = (
+            _validate_ascii_token(decoded["nextPageToken"], 16 * 1024, "GCS inventory returned an invalid page token")
+            if "nextPageToken" in decoded
+            else None
+        )
+        return parsed, tok
 
     def list_scope(
-        self,
-        *,
-        org_id: str,
-        project_id: str,
-        cursor: str | None = None,
-        limit: int = MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE,
+        self, *, org_id: str, project_id: str, cursor: str | None = None, limit: int = 1000
     ) -> ManagedArtifactInventoryPage:
-        """Return the smallest logical URIs after the public cursor, or fail closed.
-
-        Appending a physical suffix changes prefix/punctuation ordering, so a
-        filename-ordered provider page cannot be merged with the logical index.
-        Scan the exact live scope with a fixed request budget and retain only
-        ``limit+1`` logical candidates. No partial page escapes an exhausted or
-        nonprogressing scan. Physical names and stored generations are unchanged.
-        """
-
+        """Return the smallest logical URIs after ``cursor`` from the live GCS scope."""
         cursor = _validate_inventory_page_request(cursor, limit)
         maximum = MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE
-        parameters = {
-            "prefix": self._scope_object_name_prefix(org_id, project_id),
+        params = {
+            "prefix": self._scope_prefix(org_id, project_id),
             "maxResults": str(maximum),
             "versions": "false",
             "softDeleted": "false",
             "projection": "noAcl",
-            "fields": _GCS_INVENTORY_FIELDS,
+            "fields": "items(name,size,generation),nextPageToken",
         }
-        bucket = quote(self._bucket, safe="")
-        candidates: list[ManagedArtifactObjectMetadata] = []
-        previous_name: str | None = None
-        seen_tokens: set[str] = set()
-        for _page in range(_MAX_GCS_INVENTORY_SCAN_PAGES):
-            url = self._json_api_url(f"b/{bucket}/o", parameters)
-            payload = self._request_inventory_json(url)
+        cands: list[ManagedArtifactObjectMetadata] = []
+        prev_name: str | None = None
+        seen: set[str] = set()
+        for _ in range(32):
+            payload = self._request_inventory_json(self._api_url(params))
             assert payload is not None
-            parsed, next_page_token = self._parse_gcs_list_page(
-                payload,
-                org_id=org_id,
-                project_id=project_id,
-                maximum_items=maximum,
-            )
-            if parsed and previous_name is not None and parsed[0][0] <= previous_name:
+            parsed, next_token = self._parse_gcs_list_page(payload, org_id, project_id, maximum)
+            if parsed and prev_name is not None and parsed[0][0] <= prev_name:
                 raise ManagedArtifactInventoryError("GCS inventory page did not advance monotonically")
             if parsed:
-                previous_name = parsed[-1][0]
-            candidates = heapq.nsmallest(
-                limit + 1,
-                (
-                    *candidates,
-                    *(metadata for _name, metadata in parsed if cursor is None or metadata.uri > cursor),
-                ),
-                key=lambda metadata: metadata.uri,
+                prev_name = parsed[-1][0]
+            items = (*cands, *(m for _, m in parsed if cursor is None or m.uri > cursor))
+            cands = heapq.nsmallest(limit + 1, items, key=lambda m: m.uri)
+            if next_token is None:
+                return _slice_page(cands, limit)
+            _require(
+                bool(parsed) and next_token not in seen,
+                ManagedArtifactInventoryError,
+                "GCS inventory page token did not advance",
             )
-            if next_page_token is None:
-                selected = tuple(candidates[:limit])
-                return ManagedArtifactInventoryPage(
-                    objects=selected,
-                    next_cursor=selected[-1].uri if len(candidates) > limit else None,
-                )
-            if not parsed or next_page_token in seen_tokens:
-                raise ManagedArtifactInventoryError("GCS inventory page token did not advance")
-            seen_tokens.add(next_page_token)
-            parameters["pageToken"] = next_page_token
+            seen.add(next_token)
+            params["pageToken"] = next_token
         raise ManagedArtifactInventoryError("GCS inventory exhausted its bounded scan budget")
 
-    def stat(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-    ) -> ManagedArtifactObjectMetadata | None:
-        """GET metadata for exactly one current live object, never its versions."""
-
-        reference = parse_managed_uri(uri)
-        object_name = self._object_name(reference, org_id, project_id)
-        bucket = quote(self._bucket, safe="")
-        encoded_name = quote(object_name, safe="")
-        url = self._json_api_url(
-            f"b/{bucket}/o/{encoded_name}",
-            {"projection": "noAcl", "softDeleted": "false", "fields": _GCS_STAT_FIELDS},
-        )
-        payload = self._request_inventory_json(url, absent_on_not_found=True)
-        if payload is None:
+    def stat(self, uri: str, *, org_id: str, project_id: str) -> ManagedArtifactObjectMetadata | None:
+        """GET metadata for exactly one current live GCS object."""
+        ref = parse_managed_uri(uri)
+        obj_name = self._object_name(ref, org_id, project_id)
+        params = {"projection": "noAcl", "softDeleted": "false", "fields": "name,size,generation"}
+        if (payload := self._request_inventory_json(self._api_url(params, obj_name), absent_on_not_found=True)) is None:
             return None
-        decoded = self._decode_gcs_json(payload)
-        _name, metadata = self._metadata_from_gcs_item(
-            decoded,
-            org_id=org_id,
-            project_id=project_id,
-            expected_name=object_name,
-        )
-        return metadata
+        return self._metadata_from_gcs_item(self._decode_gcs_json(payload), org_id, project_id, obj_name)[1]
 
     def delete_versioned(
-        self,
-        uri: str,
-        *,
-        org_id: str,
-        project_id: str,
-        object_version: str,
+        self, uri: str, *, org_id: str, project_id: str, object_version: str
     ) -> ManagedArtifactDeleteResult:
         """Delete only the supplied current GCS generation."""
-
-        reference = parse_managed_uri(uri)
-        generation = _parse_gcs_object_version(object_version)
-        command = [
-            "gcloud",
-            "storage",
-            "rm",
-            f"--if-generation-match={generation}",
-            self._object_uri(reference, org_id, project_id),
-        ]
+        ref = parse_managed_uri(uri)
+        gen = _parse_gcs_object_version(object_version)
+        cmd = ["gcloud", "storage", "rm", f"--if-generation-match={gen}", self._object_uri(ref, org_id, project_id)]
+        with contextlib.suppress(Exception):
+            if self._run_gcloud(cmd).returncode == 0:
+                return ManagedArtifactDeleteResult(ManagedArtifactDeleteStatus.DELETED)
         try:
-            completed = self._run_gcloud(command)
-            command_succeeded = completed.returncode == 0
-        except Exception:
-            command_succeeded = False
-        if command_succeeded:
-            return ManagedArtifactDeleteResult(ManagedArtifactDeleteStatus.DELETED)
-
-        try:
-            current = self.stat(reference.uri, org_id=org_id, project_id=project_id)
+            cur = self.stat(ref.uri, org_id=org_id, project_id=project_id)
         except (ManagedArtifactInventoryError, ManagedArtifactOperationInconclusiveError):
             raise ManagedArtifactDeleteInconclusiveError("GCS managed artifact deletion was inconclusive") from None
-        if current is None:
+        if cur is None:
             return ManagedArtifactDeleteResult(ManagedArtifactDeleteStatus.ABSENT)
-        if current.object_version != object_version:
+        if cur.object_version != object_version:
             try:
-                replacement = self.get_versioned(
-                    reference.uri,
-                    org_id=org_id,
-                    project_id=project_id,
-                    object_version=current.object_version,
-                )
+                ver = cur.object_version
+                rep = self.get_versioned(ref.uri, org_id=org_id, project_id=project_id, object_version=ver)
             except (
                 FileNotFoundError,
                 ManagedArtifactInventoryError,
@@ -3826,29 +2166,13 @@ class GCSManagedArtifactStore:
             ):
                 raise ManagedArtifactDeleteInconclusiveError("GCS managed artifact deletion was inconclusive") from None
             return ManagedArtifactDeleteResult(
-                ManagedArtifactDeleteStatus.VERSION_MISMATCH,
-                current_metadata=replacement.metadata,
+                ManagedArtifactDeleteStatus.VERSION_MISMATCH, current_metadata=rep.metadata
             )
         raise ManagedArtifactDeleteInconclusiveError("GCS managed artifact deletion was inconclusive")
-
-    def delete(self, uri: str, *, org_id: str, project_id: str) -> bool:
-        """Compatibility wrapper that conditionally removes the observed object."""
-
-        current = self.stat(uri, org_id=org_id, project_id=project_id)
-        if current is None:
-            return False
-        deleted = self.delete_versioned(
-            uri,
-            org_id=org_id,
-            project_id=project_id,
-            object_version=current.object_version,
-        )
-        return deleted.status is ManagedArtifactDeleteStatus.DELETED
 
 
 def managed_artifact_store_from_uri(uri: str) -> ManagedArtifactVersionedStore:
     """Create the version-aware managed backend selected by a server-owned root URI."""
-
     if uri.startswith("gs://"):
         return GCSManagedArtifactStore(uri)
     parsed = urlsplit(uri)
@@ -3861,35 +2185,16 @@ def managed_artifact_store_from_uri(uri: str) -> ManagedArtifactVersionedStore:
     return LocalManagedArtifactStore(uri)
 
 
-def _b64encode(payload: bytes) -> str:
-    return base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+_ARTIFACT_REQUIRED_CLAIMS = frozenset("action expires_at issued_at kind object_id org_id project_id version".split())
+_ARTIFACT_ALLOWED_CLAIM_SETS = frozenset({_ARTIFACT_REQUIRED_CLAIMS, _ARTIFACT_REQUIRED_CLAIMS | {"workload_id"}})
 
 
-def _b64decode(segment: str) -> bytes:
-    if not _TOKEN_SEGMENT.fullmatch(segment):
-        raise InvalidArtifactToken("invalid artifact transfer token")
-    padding = "=" * (-len(segment) % 4)
-    try:
-        decoded = base64.b64decode(segment + padding, altchars=b"-_", validate=True)
-    except (ValueError, TypeError) as exc:
-        raise InvalidArtifactToken("invalid artifact transfer token") from exc
-    if not hmac.compare_digest(_b64encode(decoded), segment):
-        raise InvalidArtifactToken("invalid artifact transfer token")
-    return decoded
+class ArtifactTokenSigner(KeyringTokenSigner):
+    """Issue and verify scoped HMAC capabilities for managed object actions."""
 
-
-def _constant_time_text_equal(left: str, right: str) -> bool:
-    return hmac.compare_digest(left.encode(), right.encode())
-
-
-class ArtifactTokenSigner:
-    """Issue and verify scoped HMAC capabilities for managed object actions.
-
-    ``secret`` is bytes or a :class:`~eyvan.identity.rotation.CapabilityKeyring`.
-    The keyring form is what makes rotation survivable: tokens mint under the
-    signing material, while verification walks every material still inside its
-    retirement window, so outstanding capabilities outlive the swap.
-    """
+    _VERSION = _TOKEN_VERSION
+    _SECRET_NAME = "artifact token secret"
+    _EMPTY_MATERIALS_MESSAGE = "artifact token signer has no verifiable signing material"
 
     def __init__(
         self,
@@ -3900,67 +2205,27 @@ class ArtifactTokenSigner:
         clock_skew_seconds: int = 0,
         clock: tp.Callable[[], float] = time.time,
     ):
-        for value, name, allow_zero in (
-            (default_ttl_seconds, "default_ttl_seconds", False),
-            (max_ttl_seconds, "max_ttl_seconds", False),
-            (clock_skew_seconds, "clock_skew_seconds", True),
-        ):
-            if isinstance(value, bool) or not isinstance(value, int) or value < (0 if allow_zero else 1):
-                qualifier = "non-negative" if allow_zero else "positive"
-                raise ValueError(f"{name} must be a {qualifier} integer")
-        if default_ttl_seconds > max_ttl_seconds:
-            raise ValueError("default_ttl_seconds cannot exceed max_ttl_seconds")
-        if isinstance(secret, bytes):
-            if len(secret) < 32:
-                raise ValueError("artifact token secret must contain at least 32 bytes")
-            self._keyring: CapabilityKeyring = StaticCredential(secret)
-        else:
-            self._keyring = secret
-        self._default_ttl_seconds = default_ttl_seconds
-        self._max_ttl_seconds = max_ttl_seconds
-        self._clock_skew_seconds = clock_skew_seconds
-        self._clock = clock
-
-    def _verified_payload(self, token: str) -> dict[str, object]:
-        """Verify a token against every material the keyring still trusts.
-
-        Newest first, so the common case costs one HMAC. Which generation a
-        token failed against is never reported: that would tell a prober when
-        a rotation happened.
-        """
-
-        # The shared verifier decodes segments without validating the base64
-        # alphabet, so junk interleaved with a signature would otherwise be
-        # discarded and the remainder verified. Tokens are canonical unpadded
-        # base64url end to end; anything else is not one of ours.
-        parts = token.split(".") if isinstance(token, str) else []
-        if len(parts) != 3 or parts[0] != _TOKEN_VERSION:
-            raise InvalidCapabilityToken("invalid artifact token")
-        try:
-            _b64decode(parts[1])
-            _b64decode(parts[2])
-        except InvalidArtifactToken as exc:
-            raise InvalidCapabilityToken("invalid artifact token") from exc
-        materials = self._keyring.verification_materials()
-        if not materials:
-            raise InvalidCapabilityToken("artifact token signer has no verifiable signing material")
-        for material in materials:
-            try:
-                return verify_signature(material, _TOKEN_VERSION, token)
-            except InvalidCapabilityToken:
-                continue
-        raise InvalidCapabilityToken("invalid artifact token")
+        require_int(default_ttl_seconds, "default_ttl_seconds must be a positive integer")
+        require_int(max_ttl_seconds, "max_ttl_seconds must be a positive integer")
+        require_int(clock_skew_seconds, "clock_skew_seconds must be a non-negative integer", minimum=0)
+        _require(default_ttl_seconds <= max_ttl_seconds, ValueError, "default_ttl_seconds cannot exceed max_ttl_seconds")
+        super().__init__(secret, clock=clock)
+        self._default_ttl = default_ttl_seconds
+        self._max_ttl = max_ttl_seconds
+        self._skew = clock_skew_seconds
 
     @staticmethod
-    def _action(value: ArtifactAction | str) -> ArtifactAction:
+    def _validate_request(
+        action: tp.Any, uri: tp.Any, org_id: tp.Any, project_id: tp.Any, workload_id: tp.Any
+    ) -> tuple[ArtifactAction, ManagedArtifactRef, str, str, str | None]:
         try:
-            return ArtifactAction(value)
+            act = ArtifactAction(action)
         except ValueError as exc:
             raise ValueError("artifact action must be read or write") from exc
-
-    @staticmethod
-    def _workload(value: str | None) -> str | None:
-        return None if value is None else _validate_scope_value(value, "workload_id", max_length=256)
+        org = _validate_scope_value(org_id, "org_id")
+        proj = _validate_scope_value(project_id, "project_id")
+        wl = None if workload_id is None else _validate_scope_value(workload_id, "workload_id", max_length=256)
+        return act, parse_managed_uri(uri), org, proj, wl
 
     def issue(
         self,
@@ -3974,41 +2239,28 @@ class ArtifactTokenSigner:
         expires: bool = True,
     ) -> str:
         """Issue a URL-safe token bound to one action, object, and tenant."""
-
-        action = self._action(action)
-        reference = parse_managed_uri(uri)
-        org_id = _validate_scope_value(org_id, "org_id")
-        project_id = _validate_scope_value(project_id, "project_id")
-        workload_id = self._workload(workload_id)
+        act, ref, org_id, project_id, workload_id = self._validate_request(action, uri, org_id, project_id, workload_id)
         issued_at = int(self._clock())
         if expires:
-            ttl_seconds = self._default_ttl_seconds if ttl_seconds is None else ttl_seconds
-            if (
-                isinstance(ttl_seconds, bool)
-                or not isinstance(ttl_seconds, int)
-                or not 1 <= ttl_seconds <= self._max_ttl_seconds
-            ):
-                raise ValueError(f"ttl_seconds must be an integer between 1 and {self._max_ttl_seconds}")
-            expires_at: int | None = issued_at + ttl_seconds
+            ttl = self._default_ttl if ttl_seconds is None else ttl_seconds
+            msg = f"ttl_seconds must be an integer between 1 and {self._max_ttl}"
+            _require(require_int(ttl, msg) <= self._max_ttl, ValueError, msg)
+            expires_at: int | None = issued_at + ttl
         else:
-            if ttl_seconds is not None:
-                raise ValueError("non-expiring artifact tokens do not accept ttl_seconds")
-            if action is not ArtifactAction.WRITE or workload_id is None:
+            _require(ttl_seconds is None, ValueError, "non-expiring artifact tokens do not accept ttl_seconds")
+            if act is not ArtifactAction.WRITE or workload_id is None:
                 raise ValueError("non-expiring artifact tokens require a workload-bound write action")
             expires_at = None
-        payload: dict[str, str | int | None] = {
-            "action": action.value,
+        payload: dict[str, tp.Any] = {
+            "action": act.value,
             "expires_at": expires_at,
             "issued_at": issued_at,
-            "kind": reference.kind.value,
-            "object_id": reference.object_id,
-            "org_id": org_id,
-            "project_id": project_id,
             "version": 1,
         }
+        payload.update({"kind": ref.kind.value, "object_id": ref.object_id, "org_id": org_id, "project_id": project_id})
         if workload_id is not None:
             payload["workload_id"] = workload_id
-        return sign_claims(self._keyring.signing_material(), _TOKEN_VERSION, payload)
+        return self._sign_claims(payload)
 
     def verify(
         self,
@@ -4021,91 +2273,46 @@ class ArtifactTokenSigner:
         workload_id: str | None = None,
     ) -> ArtifactTokenClaims:
         """Verify signature, expiry, and the complete expected request scope."""
-
-        action = self._action(action)
-        reference = parse_managed_uri(uri)
-        org_id = _validate_scope_value(org_id, "org_id")
-        project_id = _validate_scope_value(project_id, "project_id")
-        workload_id = self._workload(workload_id)
+        bad = "invalid artifact transfer token"
+        act, ref, org_id, project_id, workload_id = self._validate_request(action, uri, org_id, project_id, workload_id)
         try:
-            payload = self._verified_payload(token)
+            payload = self._verify_keyring(token)
         except InvalidCapabilityToken as exc:
-            raise InvalidArtifactToken("invalid artifact transfer token") from exc
-        required = {
-            "action",
-            "expires_at",
-            "issued_at",
-            "kind",
-            "object_id",
-            "org_id",
-            "project_id",
-            "version",
-        }
-        if not isinstance(payload, dict) or frozenset(payload) not in {
-            frozenset(required),
-            frozenset((*required, "workload_id")),
-        }:
-            raise InvalidArtifactToken("invalid artifact transfer token")
+            raise InvalidArtifactToken(bad) from exc
+        if not isinstance(payload, dict) or frozenset(payload) not in _ARTIFACT_ALLOWED_CLAIM_SETS:
+            raise InvalidArtifactToken(bad)
         try:
-            claims_action = ArtifactAction(payload["action"])
-            claims_kind = ManagedArtifactKind(payload["kind"])
-            claims_object_id = _validate_object_id(claims_kind, payload["object_id"])
-            claims_org = _validate_scope_value(payload["org_id"], "org_id")
-            claims_project = _validate_scope_value(payload["project_id"], "project_id")
-            claims_workload = self._workload(payload.get("workload_id"))
-        except (KeyError, TypeError, ValueError) as exc:
-            raise InvalidArtifactToken("invalid artifact transfer token") from exc
-        issued_at = payload.get("issued_at")
-        expires_at = payload.get("expires_at")
-        if (
-            isinstance(payload.get("version"), bool)
-            or not isinstance(payload.get("version"), int)
-            or payload.get("version") != 1
-            or isinstance(issued_at, bool)
-            or not isinstance(issued_at, int)
-        ):
-            raise InvalidArtifactToken("invalid artifact transfer token")
-        if expires_at is None:
-            if claims_action is not ArtifactAction.WRITE or claims_workload is None:
-                raise InvalidArtifactToken("invalid artifact transfer token")
-        elif (
-            isinstance(expires_at, bool)
-            or not isinstance(expires_at, int)
-            or expires_at <= issued_at
-            or expires_at - issued_at > self._max_ttl_seconds
-        ):
-            raise InvalidArtifactToken("invalid artifact transfer token")
-        now = int(self._clock())
-        if issued_at > now + self._clock_skew_seconds:
-            raise InvalidArtifactToken("invalid artifact transfer token")
-        if expires_at is not None and expires_at <= now - self._clock_skew_seconds:
-            raise ExpiredArtifactToken("artifact transfer token has expired")
-        scope_matches = (
-            claims_action is action
-            and claims_kind is reference.kind
-            and _constant_time_text_equal(claims_object_id, reference.object_id)
-            and _constant_time_text_equal(claims_org, org_id)
-            and _constant_time_text_equal(claims_project, project_id)
-            and (
-                (claims_workload is None and workload_id is None)
-                or (
-                    claims_workload is not None
-                    and workload_id is not None
-                    and _constant_time_text_equal(claims_workload, workload_id)
-                )
+            if not isinstance(k_raw := payload["kind"], str) or not isinstance(o_raw := payload["object_id"], str):
+                raise TypeError
+            c_act, c_ref, c_org, c_proj, c_wl = self._validate_request(
+                payload["action"],
+                f"eyvan://{k_raw}/{o_raw}",
+                payload["org_id"],
+                payload["project_id"],
+                payload.get("workload_id"),
             )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InvalidArtifactToken(bad) from exc
+        _require(not isinstance(ver := payload.get("version"), bool) and ver == 1, InvalidArtifactToken, bad)
+        issued_at = require_int(payload.get("issued_at"), bad, minimum=None, error_cls=InvalidArtifactToken)
+        if (raw_exp := payload.get("expires_at")) is None:
+            _require(c_act is ArtifactAction.WRITE and c_wl is not None, InvalidArtifactToken, bad)
+            expires_at: int | None = None
+        else:
+            expires_at = require_int(raw_exp, bad, minimum=None, error_cls=InvalidArtifactToken)
+            _require(0 < expires_at - issued_at <= self._max_ttl, InvalidArtifactToken, bad)
+        now = int(self._clock())
+        _require(issued_at <= now + self._skew, InvalidArtifactToken, bad)
+        if expires_at is not None and expires_at <= now - self._skew:
+            raise ExpiredArtifactToken("artifact transfer token has expired")
+        wl_ok = (
+            c_wl is workload_id if (c_wl is None or workload_id is None) else constant_time_text_equal(c_wl, workload_id)
         )
-        if not scope_matches:
+        pairs = ((c_ref.object_id, ref.object_id), (c_org, org_id), (c_proj, project_id))
+        same = all(constant_time_text_equal(a, b) for a, b in pairs)
+        if not (c_act is act and c_ref.kind is ref.kind and wl_ok and same):
             raise InvalidArtifactToken("artifact transfer token scope does not match request")
-        return ArtifactTokenClaims(
-            action=claims_action,
-            artifact=ManagedArtifactRef(claims_kind, claims_object_id),
-            org_id=claims_org,
-            project_id=claims_project,
-            issued_at=issued_at,
-            expires_at=expires_at,
-            workload_id=claims_workload,
-        )
+        return ArtifactTokenClaims(c_act, c_ref, c_org, c_proj, issued_at, expires_at, c_wl)
 
 
 __all__ = (

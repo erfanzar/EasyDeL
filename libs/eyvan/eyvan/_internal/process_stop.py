@@ -21,20 +21,14 @@ ProcessVerifier: tp.TypeAlias = tp.Callable[[int], bool]
 
 
 class VerifiedProcessStopOutcome(StrEnum):
-    """Result of stopping a process whose identity was checked before signalling it."""
-
     STOPPED = "stopped"
     PROCESS_CHANGED = "process_changed"
     TIMED_OUT = "timed_out"
 
 
 def single_option_value(arguments: tuple[str, ...], option: str) -> str | None:
-    """Return an unambiguous command-line option value, if it is present exactly once."""
-
-    values = tuple(arguments[index + 1] for index, value in enumerate(arguments[:-1]) if value == option)
-    if len(values) != 1:
-        return None
-    return values[0]
+    values = tuple(arguments[i + 1] for i, value in enumerate(arguments[:-1]) if value == option)
+    return values[0] if len(values) == 1 else None
 
 
 def _wait_for_process_exit(
@@ -46,8 +40,6 @@ def _wait_for_process_exit(
     clock: Clock,
     sleeper: Sleeper,
 ) -> bool:
-    """Wait for one PID to exit without sending any additional signals."""
-
     deadline = clock() + timeout_s
     while process_liveness(pid):
         remaining = deadline - clock()
@@ -70,25 +62,19 @@ def stop_verified_process(
     clock: Clock,
     sleeper: Sleeper,
 ) -> VerifiedProcessStopOutcome:
-    """Stop a verified owned PID, escalating only after it ignores graceful shutdown.
+    """Stop a verified owned PID, escalating to SIGKILL only after re-verifying identity."""
 
-    The process command is verified again immediately before ``SIGKILL``. This
-    prevents a recycled PID from receiving a forced signal after the original
-    Eyvan process has exited.
-    """
-
+    wait_kw = {
+        "process_liveness": process_liveness,
+        "poll_interval_s": poll_interval_s,
+        "clock": clock,
+        "sleeper": sleeper,
+    }
     try:
         process_terminator(pid)
     except ProcessLookupError:
         return VerifiedProcessStopOutcome.STOPPED
-    if _wait_for_process_exit(
-        pid,
-        process_liveness=process_liveness,
-        timeout_s=graceful_timeout_s,
-        poll_interval_s=poll_interval_s,
-        clock=clock,
-        sleeper=sleeper,
-    ):
+    if _wait_for_process_exit(pid, timeout_s=graceful_timeout_s, **wait_kw):
         return VerifiedProcessStopOutcome.STOPPED
     if not process_verifier(pid):
         return VerifiedProcessStopOutcome.PROCESS_CHANGED
@@ -96,14 +82,7 @@ def stop_verified_process(
         process_killer(pid)
     except ProcessLookupError:
         return VerifiedProcessStopOutcome.STOPPED
-    if _wait_for_process_exit(
-        pid,
-        process_liveness=process_liveness,
-        timeout_s=forced_timeout_s,
-        poll_interval_s=poll_interval_s,
-        clock=clock,
-        sleeper=sleeper,
-    ):
+    if _wait_for_process_exit(pid, timeout_s=forced_timeout_s, **wait_kw):
         return VerifiedProcessStopOutcome.STOPPED
     return VerifiedProcessStopOutcome.TIMED_OUT
 
@@ -115,37 +94,18 @@ def stop_recorded_managed_process(
     log_path: Path,
     process_label: str,
     error_type: type[Exception],
-    process_liveness: ProcessLiveness,
-    process_verifier: ProcessVerifier,
-    process_terminator: ProcessTerminator,
-    process_killer: ProcessKiller,
-    graceful_timeout_s: float,
-    forced_timeout_s: float,
-    poll_interval_s: float,
-    clock: Clock,
-    sleeper: Sleeper,
+    **stop_kwargs: tp.Any,
 ) -> None:
-    """Verify and stop one recorded locally managed Eyvan process, raising ``error_type`` on failure."""
+    """Verify and stop one recorded locally managed Eyvan process."""
 
-    if not process_liveness(pid):
+    if not stop_kwargs["process_liveness"](pid):
         return
-    if not process_verifier(pid):
+    if not stop_kwargs["process_verifier"](pid):
         raise error_type(
             f"the recorded PID {pid} for {endpoint_url} is not the expected {process_label} process; refusing to stop it"
         )
     try:
-        outcome = stop_verified_process(
-            pid,
-            process_liveness=process_liveness,
-            process_verifier=process_verifier,
-            process_terminator=process_terminator,
-            process_killer=process_killer,
-            graceful_timeout_s=graceful_timeout_s,
-            forced_timeout_s=forced_timeout_s,
-            poll_interval_s=poll_interval_s,
-            clock=clock,
-            sleeper=sleeper,
-        )
+        outcome = stop_verified_process(pid, **stop_kwargs)
     except ProcessLookupError:
         return
     except PermissionError as exc:

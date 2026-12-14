@@ -3,16 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Health, build-identity, and fallback-mode checks for Eyvan Rust data-plane binaries.
-
-Eyvan ships optional Rust data-plane binaries (``eyvan-gateway``, ``eyvan-tracker``,
-``eyvan-native-worker``) and an optional PyO3 scheduler accelerator (``eyvancore``)
-while preserving full pure-Python fallback paths when they are not installed.
-
-This module inspects availability, executable permissions, native-vs-Python-script
-identity, CLI ``--version`` health, optional live ``/api/v1/build`` identity
-agreement, and fallback mode without introducing any new environment variables.
-"""
+"""Health, build-identity, and fallback-mode checks for Eyvan Rust data-plane binaries."""
 
 from __future__ import annotations
 
@@ -24,21 +15,16 @@ import shutil
 import stat
 import subprocess
 import typing as tp
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 
-import httpx
+if tp.TYPE_CHECKING:
+    import httpx
 
-import eyvan
-from eyvan._internal.plane_tls import control_plane_httpx_options
-
-#: One check result as ``DoctorCommandService`` consumes it:
-#: ``(name, status, detail, remedy)``.
 BinaryPreflightOutcome = tuple[str, str, str, str]
 
-#: Magic prefixes for native compiled binaries (ELF, Mach-O 32/64/universal, PE).
-_NATIVE_MAGIC_PREFIXES: tuple[bytes, ...] = (
+_NATIVE_MAGIC_PREFIXES = (
     b"\x7fELF",
     b"\xfe\xed\xfa\xce",
     b"\xce\xfa\xed\xfe",
@@ -48,15 +34,10 @@ _NATIVE_MAGIC_PREFIXES: tuple[bytes, ...] = (
     b"\xbe\xba\xfe\xca",
     b"MZ",
 )
-
-#: Extract a dotted semantic version token from ``--version`` output.
 _VERSION_TOKEN_RE = re.compile(r"\b([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)\b")
-
-#: Maximum characters kept from one diagnostic line emitted by ``--version``.
 _MAX_VERSION_LINE_CHARS = 200
-
-#: Optional accelerator check name.
 EYVANCORE_CHECK_NAME = "accelerator-eyvancore"
+_SCHEDULER_SYMBOLS = ("schedule_snapshot", "schedule", "schedule_json", "PyScheduler", "Scheduler", "pick_chips")
 
 
 class BinaryMode(str, Enum):  # noqa: UP042 -- match doctor.CheckStatus string rendering
@@ -77,30 +58,16 @@ class DataPlaneBinarySpec:
     fallback_runtime: str
     build_path: str = "/api/v1/build"
 
+    def report(self, status: str, mode: BinaryMode, detail: str, remedy: str = "", **kw: tp.Any) -> BinaryHealthReport:
+        return BinaryHealthReport(self.check_name, self.binary_name, status, mode, detail, remedy, **kw)
 
-#: Ordered specifications for all three Rust data-plane binaries.
+
 DATA_PLANE_BINARIES: tuple[DataPlaneBinarySpec, ...] = (
-    DataPlaneBinarySpec(
-        binary_name="eyvan-gateway",
-        check_name="binary-eyvan-gateway",
-        fallback_runtime="pure-Python InferenceRouterRuntime",
-    ),
-    DataPlaneBinarySpec(
-        binary_name="eyvan-tracker",
-        check_name="binary-eyvan-tracker",
-        fallback_runtime="pure-Python eyvan.track.tracker",
-    ),
-    DataPlaneBinarySpec(
-        binary_name="eyvan-native-worker",
-        check_name="binary-eyvan-native-worker",
-        fallback_runtime="pure-Python eyvan-native-worker",
-    ),
+    DataPlaneBinarySpec("eyvan-gateway", "binary-eyvan-gateway", "pure-Python InferenceRouterRuntime"),
+    DataPlaneBinarySpec("eyvan-tracker", "binary-eyvan-tracker", "pure-Python eyvan.track.tracker"),
+    DataPlaneBinarySpec("eyvan-native-worker", "binary-eyvan-native-worker", "pure-Python eyvan-native-worker"),
 )
-
-BINARY_CHECK_NAMES: tuple[str, ...] = (
-    *(spec.check_name for spec in DATA_PLANE_BINARIES),
-    EYVANCORE_CHECK_NAME,
-)
+BINARY_CHECK_NAMES: tuple[str, ...] = (*(spec.check_name for spec in DATA_PLANE_BINARIES), EYVANCORE_CHECK_NAME)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,62 +87,30 @@ class BinaryHealthReport:
     build_identity: dict[str, object] | None = None
 
     def as_outcome(self) -> BinaryPreflightOutcome:
-        """Convert to the ``(name, status, detail, remedy)`` tuple used by doctor."""
-
         return (self.check_name, self.status, self.detail, self.remedy)
 
 
 def default_binary_search_dirs() -> tuple[Path, ...]:
-    """Return deterministic local directories to inspect before ``PATH``.
+    """Return deterministic local directories inspected before ``PATH``."""
+    import eyvan
 
-    Inspects the packaged ``eyvan/_bin`` directory and, inside a source checkout,
-    ``libs/eyvan/rust/target/{release,debug}``. Reads no custom environment
-    variables.
-    """
-
-    package_dir = Path(eyvan.__file__).resolve().parent
-    candidates: list[Path] = [package_dir / "_bin"]
-    package_root = package_dir.parent
-    rust_dir = package_root / "rust"
-    rust_target = rust_dir / "target"
-    candidates.append(rust_target / "release")
-    candidates.append(rust_target / "debug")
+    pkg = Path(eyvan.__file__).resolve().parent
+    rust = pkg.parent / "rust"
+    dirs = [pkg / "_bin", rust / "target" / "release", rust / "target" / "debug"]
     for spec in DATA_PLANE_BINARIES:
-        crate_target = rust_dir / "crates" / spec.binary_name / "target"
-        candidates.append(crate_target / "release")
-        candidates.append(crate_target / "debug")
-    seen: list[Path] = []
-    for candidate in candidates:
-        if candidate not in seen:
-            seen.append(candidate)
-    return tuple(seen)
+        t = rust / "crates" / spec.binary_name / "target"
+        dirs.extend((t / "release", t / "debug"))
+    return tuple(dict.fromkeys(dirs))
 
 
 def is_native_executable_file(path: Path) -> bool:
-    """Return whether ``path`` starts with a native ELF, Mach-O, or PE header.
-
-    Distinguishes compiled Rust executables from Python console-script wrappers
-    (which begin with ``#!``) that share the same command name in a virtualenv.
-    """
-
+    """Return whether ``path`` starts with a native ELF, Mach-O, or PE header."""
     try:
         with path.open("rb") as handle:
             header = handle.read(4)
     except OSError:
         return False
-    if not header or header.startswith(b"#!"):
-        return False
-    return any(header.startswith(prefix) for prefix in _NATIVE_MAGIC_PREFIXES)
-
-
-def _is_executable_regular_file(path: Path) -> bool:
-    """Return whether ``path`` is a regular file with execute permission."""
-
-    try:
-        metadata = path.stat()
-    except OSError:
-        return False
-    return stat.S_ISREG(metadata.st_mode) and os.access(path, os.X_OK)
+    return bool(header) and not header.startswith(b"#!") and header.startswith(_NATIVE_MAGIC_PREFIXES)
 
 
 def discover_binary_candidate(
@@ -184,59 +119,37 @@ def discover_binary_candidate(
     search_dirs: tp.Sequence[Path] | None = None,
     which: tp.Callable[[str], str | None] | None = None,
 ) -> tuple[Path | None, bool, bool]:
-    """Locate ``binary_name`` and classify its permissions and binary format.
-
-    Returns:
-        ``(path, executable, is_native)`` prioritizing compiled native binaries
-        in ``search_dirs`` and ``PATH`` ahead of Python console-script fallbacks.
-    """
-
-    directories = tuple(default_binary_search_dirs() if search_dirs is None else search_dirs)
-    which_fn = shutil.which if which is None else which
-    non_executable_native: Path | None = None
-    fallback_script: tuple[Path, bool] | None = None
-
-    for directory in directories:
-        candidate = directory / binary_name
+    """Locate ``binary_name`` and return ``(path, executable, is_native)``."""
+    dirs = default_binary_search_dirs() if search_dirs is None else search_dirs
+    candidates: list[tuple[Path, bool]] = [(d / binary_name, False) for d in dirs]
+    if discovered := (shutil.which if which is None else which)(binary_name):
+        candidates.append((Path(discovered), True))
+    non_exec_native: Path | None = None
+    fallback: tuple[Path, bool] | None = None
+    for candidate, from_which in candidates:
         try:
-            metadata = candidate.stat()
+            is_reg = stat.S_ISREG(candidate.stat().st_mode)
         except OSError:
+            is_reg = False
+        if not is_reg and not from_which:
             continue
-        if not stat.S_ISREG(metadata.st_mode):
-            continue
+        executable = is_reg and os.access(candidate, os.X_OK)
         native = is_native_executable_file(candidate)
-        executable = os.access(candidate, os.X_OK)
         if native and executable:
             return candidate, True, True
-        if native and non_executable_native is None:
-            non_executable_native = candidate
-        elif not native and fallback_script is None:
-            fallback_script = (candidate, executable)
-
-    discovered = which_fn(binary_name)
-    if discovered:
-        resolved = Path(discovered)
-        executable = _is_executable_regular_file(resolved)
-        native = is_native_executable_file(resolved)
-        if native and executable:
-            return resolved, True, True
-        if native and non_executable_native is None:
-            non_executable_native = resolved
-        elif not native and fallback_script is None:
-            fallback_script = (resolved, executable)
-
-    if non_executable_native is not None:
-        return non_executable_native, False, True
-    if fallback_script is not None:
-        return fallback_script[0], fallback_script[1], False
-    return None, False, False
+        if native and non_exec_native is None:
+            non_exec_native = candidate
+        elif not native and fallback is None:
+            fallback = (candidate, executable)
+    if non_exec_native is not None:
+        return non_exec_native, False, True
+    return (*fallback, False) if fallback is not None else (None, False, False)
 
 
 def probe_binary_version(path: Path, *, timeout_s: float = 3.0) -> tuple[bool, str]:
     """Invoke ``<path> --version`` and return ``(succeeded, single_line_summary)``."""
-
     try:
-        completed = subprocess.run(
+        done = subprocess.run(
             (str(path), "--version"),
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -248,25 +161,12 @@ def probe_binary_version(path: Path, *, timeout_s: float = 3.0) -> tuple[bool, s
         return False, f"timed out after {timeout_s:.1f}s running `--version`"
     except OSError as error:
         return False, f"could not execute: {error}"
-
-    combined = (completed.stdout or "").strip() or (completed.stderr or "").strip()
-    first_line = combined.splitlines()[0].strip() if combined else ""
-    if len(first_line) > _MAX_VERSION_LINE_CHARS:
-        first_line = first_line[: _MAX_VERSION_LINE_CHARS - 3] + "..."
-
-    if completed.returncode != 0:
-        detail = first_line or f"exited with status {completed.returncode}"
-        return False, f"`--version` failed (exit {completed.returncode}): {detail}"
-    if not first_line:
-        return False, "`--version` exited 0 with empty output"
-    return True, first_line
-
-
-def _extract_version_token(text: str | None) -> str | None:
-    if not text:
-        return None
-    match = _VERSION_TOKEN_RE.search(text)
-    return match.group(1) if match else None
+    combined = (done.stdout or "").strip() or (done.stderr or "").strip()
+    first = combined.splitlines()[0].strip() if combined else ""
+    first = first[: _MAX_VERSION_LINE_CHARS - 3] + "..." if len(first) > _MAX_VERSION_LINE_CHARS else first
+    if done.returncode != 0:
+        return False, f"`--version` failed (exit {done.returncode}): {first or f'exited with status {done.returncode}'}"
+    return (True, first) if first else (False, "`--version` exited 0 with empty output")
 
 
 def probe_build_endpoint(
@@ -278,115 +178,79 @@ def probe_build_endpoint(
     http_get: tp.Callable[..., httpx.Response] | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[str, dict[str, object] | None, str]:
-    """Query a live component's ``/api/v1/build`` endpoint without leaking tokens.
+    """Query a live component's ``/api/v1/build`` endpoint without leaking tokens."""
+    import httpx
 
-    Returns:
-        ``(outcome, payload, note)`` where ``outcome`` is one of ``"ok"``,
-        ``"auth_required"``, ``"unsupported"``, or ``"error"``.
-    """
+    from eyvan._internal.plane_tls import control_plane_httpx_options
 
-    url = base_url.rstrip("/") + "/" + path.lstrip("/")
-    headers: dict[str, str] = {}
-    if bearer_token:
-        headers["Authorization"] = f"Bearer {bearer_token}"
-
+    url = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
+    headers = {"Authorization": f"Bearer {bearer_token}"} if bearer_token else {}
     try:
         if http_get is not None:
             response = http_get(url, headers=headers, timeout=timeout_s)
         else:
-            client_kwargs: dict[str, tp.Any] = {
-                "timeout": timeout_s,
-                "trust_env": False,
-                "follow_redirects": False,
-                **control_plane_httpx_options(),
-            }
+            kw: dict[str, tp.Any] = {"timeout": timeout_s, "trust_env": False, "follow_redirects": False}
+            kw.update(control_plane_httpx_options())
             if transport is not None:
-                client_kwargs["transport"] = transport
-            with httpx.Client(**client_kwargs) as client:
+                kw["transport"] = transport
+            with httpx.Client(**kw) as client:
                 response = client.get(url, headers=headers)
-    except (httpx.HTTPError, OSError, ValueError) as error:
-        return "error", None, f"{type(error).__name__}: {error}"
-
+    except (httpx.HTTPError, OSError, ValueError) as err:
+        return "error", None, f"{type(err).__name__}: {err}"
     if response.status_code in {401, 403}:
         return "auth_required", None, f"HTTP {response.status_code} (authentication required)"
     if response.status_code == 404:
         return "unsupported", None, "HTTP 404 (/api/v1/build not exposed)"
     if not response.is_success:
         return "error", None, f"HTTP {response.status_code}"
-
     try:
         payload = response.json()
-    except ValueError as error:
-        return "error", None, f"invalid JSON from {path}: {error}"
-    if not isinstance(payload, dict):
-        return "error", None, f"unexpected JSON shape from {path}"
-    return "ok", payload, ""
+    except ValueError as err:
+        return "error", None, f"invalid JSON from {path}: {err}"
+    return ("ok", payload, "") if isinstance(payload, dict) else ("error", None, f"unexpected JSON shape from {path}")
 
 
-def _format_build_summary(payload: tp.Mapping[str, object]) -> str:
-    parts: list[str] = []
-    version = payload.get("version")
-    if isinstance(version, str) and version.strip():
-        parts.append(f"version={version.strip()}")
-    origin = payload.get("origin") or payload.get("runtime")
-    if isinstance(origin, str) and origin.strip():
-        parts.append(f"origin={origin.strip()}")
-    digest = payload.get("source_digest") or payload.get("git_sha")
-    if isinstance(digest, str) and digest.strip():
-        compact = digest.strip()
-        if len(compact) > 19:
-            compact = compact[:19] + "..."
-        parts.append(f"digest={compact}")
-    return ", ".join(parts) if parts else "build identity answered"
-
-
-def _inspect_fallback_report(
+def _attach_build_probe(
     spec: DataPlaneBinarySpec,
-    *,
-    detail: str,
-    path: Path | None,
-    executable: bool,
-    build_endpoint_url: str | None,
-    bearer_token: str | None,
-    build_probe_fn: tp.Callable[..., tuple[str, dict[str, object] | None, str]],
+    base: BinaryHealthReport,
+    url: str | None,
+    token: str | None,
+    probe_fn: tp.Callable[..., tuple[str, dict[str, object] | None, str]],
 ) -> BinaryHealthReport:
-    """Build a fallback report and probe ``/api/v1/build`` when an endpoint is given."""
-
-    build_identity: dict[str, object] | None = None
-    if build_endpoint_url:
-        outcome, payload, note = build_probe_fn(
-            build_endpoint_url,
-            path=spec.build_path,
-            bearer_token=bearer_token,
+    if not url:
+        return base
+    outcome, payload, note = probe_fn(url, path=spec.build_path, bearer_token=token)
+    if outcome == "ok" and payload is not None:
+        fields = (
+            ("version", payload.get("version")),
+            ("origin", payload.get("origin") or payload.get("runtime")),
+            ("digest", payload.get("source_digest") or payload.get("git_sha")),
         )
-        if outcome == "ok" and payload is not None:
-            build_identity = payload
-            detail += f"; live /api/v1/build ({_format_build_summary(payload)})"
-        elif outcome == "error":
-            return BinaryHealthReport(
-                check_name=spec.check_name,
-                component=spec.binary_name,
-                status="warn",
-                mode=BinaryMode.DEGRADED,
-                detail=f"{detail}; live /api/v1/build probe failed: {note}",
-                remedy=f"confirm {spec.binary_name} is healthy at {build_endpoint_url}",
-                path=path,
-                executable=executable,
-                is_native_binary=False,
-            )
-        elif note:
-            detail += f"; live /api/v1/build: {note}"
-    return BinaryHealthReport(
-        check_name=spec.check_name,
-        component=spec.binary_name,
-        status="pass",
-        mode=BinaryMode.PYTHON_FALLBACK,
-        detail=detail,
-        path=path,
-        executable=executable,
-        is_native_binary=False,
-        build_identity=build_identity,
-    )
+        parts = [
+            f"{k}={t[:19] + '...' if k == 'digest' and len(t) > 19 else t}"
+            for k, v in fields
+            if isinstance(v, str) and (t := v.strip())
+        ]
+        summary = ", ".join(parts) if parts else "build identity answered"
+        if base.is_native_binary and base.cli_version is not None:
+            raw_r = payload.get("version")
+            lver = m.group(1) if (m := _VERSION_TOKEN_RE.search(base.cli_version)) else None
+            rver = m.group(1) if isinstance(raw_r, str) and (m := _VERSION_TOKEN_RE.search(raw_r)) else None
+            if lver and rver and lver != rver:
+                msg = (
+                    f"build skew for {spec.binary_name}: local binary {base.path} reports {lver} "
+                    f"but live /api/v1/build reports {rver} ({summary})"
+                )
+                rem = f"restart or redeploy {spec.binary_name} so the running process matches {base.path}"
+                return replace(
+                    base, status="warn", mode=BinaryMode.DEGRADED, detail=msg, remedy=rem, build_identity=payload
+                )
+        return replace(base, detail=f"{base.detail}; live /api/v1/build ({summary})", build_identity=payload)
+    if outcome == "error":
+        rem = f"confirm {spec.binary_name} is {'reachable' if base.is_native_binary else 'healthy'} at {url}"
+        msg = f"{base.detail}; live /api/v1/build probe failed: {note}"
+        return replace(base, status="warn", mode=BinaryMode.DEGRADED, detail=msg, remedy=rem)
+    return replace(base, detail=f"{base.detail}; live /api/v1/build: {note}") if note else base
 
 
 def inspect_data_plane_binary(
@@ -400,144 +264,35 @@ def inspect_data_plane_binary(
     build_probe: tp.Callable[..., tuple[str, dict[str, object] | None, str]] | None = None,
 ) -> BinaryHealthReport:
     """Inspect one Rust data-plane binary's presence, permissions, version, and fallback mode."""
-
-    version_probe_fn = probe_binary_version if version_probe is None else version_probe
-    build_probe_fn = probe_build_endpoint if build_probe is None else build_probe
-    path, executable, is_native = discover_binary_candidate(
-        spec.binary_name,
-        search_dirs=search_dirs,
-        which=which,
-    )
-
-    if path is None:
-        return _inspect_fallback_report(
-            spec,
-            detail=(
-                f"fallback: {spec.fallback_runtime} active; native Rust binary {spec.binary_name!r} is not installed"
-            ),
-            path=None,
-            executable=False,
-            build_endpoint_url=build_endpoint_url,
-            bearer_token=bearer_token,
-            build_probe_fn=build_probe_fn,
-        )
-
-    if is_native and not executable:
-        return BinaryHealthReport(
-            check_name=spec.check_name,
-            component=spec.binary_name,
-            status="warn",
-            mode=BinaryMode.DEGRADED,
-            detail=(f"native Rust binary {path} lacks execute permission; falling back to {spec.fallback_runtime}"),
-            remedy=f"grant execute permission with `chmod +x {path}`",
-            path=path,
-            executable=False,
-            is_native_binary=True,
-        )
-
-    if not is_native:
-        if not executable:
-            return BinaryHealthReport(
-                check_name=spec.check_name,
-                component=spec.binary_name,
-                status="warn",
-                mode=BinaryMode.DEGRADED,
-                detail=f"Python fallback script {path} lacks execute permission",
-                remedy=f"restore execute permission with `chmod +x {path}` or reinstall `eyvan`",
-                path=path,
-                executable=False,
-                is_native_binary=False,
+    probe_fn = probe_build_endpoint if build_probe is None else build_probe
+    path, executable, is_native = discover_binary_candidate(spec.binary_name, search_dirs=search_dirs, which=which)
+    if path is not None and not executable:
+        msg, rem = (
+            (
+                f"native Rust binary {path} lacks execute permission; falling back to {spec.fallback_runtime}",
+                f"grant execute permission with `chmod +x {path}`",
             )
-        return _inspect_fallback_report(
-            spec,
-            detail=(
-                f"fallback: {spec.fallback_runtime} active via Python script {path}; "
-                f"native Rust binary {spec.binary_name!r} is not installed"
-            ),
-            path=path,
-            executable=True,
-            build_endpoint_url=build_endpoint_url,
-            bearer_token=bearer_token,
-            build_probe_fn=build_probe_fn,
+            if is_native
+            else (
+                f"Python fallback script {path} lacks execute permission",
+                f"restore execute permission with `chmod +x {path}` or reinstall `eyvan`",
+            )
         )
-
-    ok, version_line = version_probe_fn(path)
+        return spec.report("warn", BinaryMode.DEGRADED, msg, rem, path=path, is_native_binary=is_native)
+    if path is None or not is_native:
+        via = "" if path is None else f" via Python script {path}"
+        msg = f"fallback: {spec.fallback_runtime} active{via}; native Rust binary {spec.binary_name!r} is not installed"
+        base = spec.report("pass", BinaryMode.PYTHON_FALLBACK, msg, path=path, executable=executable)
+        return _attach_build_probe(spec, base, build_endpoint_url, bearer_token, probe_fn)
+    ok, ver = (probe_binary_version if version_probe is None else version_probe)(path)
+    meta: dict[str, tp.Any] = {"path": path, "executable": True, "is_native_binary": True}
     if not ok:
-        return BinaryHealthReport(
-            check_name=spec.check_name,
-            component=spec.binary_name,
-            status="fail",
-            mode=BinaryMode.DEGRADED,
-            detail=f"native Rust binary {path} is broken: {version_line}",
-            remedy=(
-                f"rebuild {spec.binary_name} for this host platform or remove {path} "
-                f"to fall back to {spec.fallback_runtime}"
-            ),
-            path=path,
-            executable=True,
-            is_native_binary=True,
+        rem = (
+            f"rebuild {spec.binary_name} for this host platform or remove {path} to fall back to {spec.fallback_runtime}"
         )
-
-    detail = f"rust-native: {path} ({version_line})"
-    build_identity = None
-    if build_endpoint_url:
-        outcome, payload, note = build_probe_fn(
-            build_endpoint_url,
-            path=spec.build_path,
-            bearer_token=bearer_token,
-        )
-        if outcome == "ok" and payload is not None:
-            build_identity = payload
-            local_ver = _extract_version_token(version_line)
-            remote_raw = payload.get("version")
-            remote_ver = _extract_version_token(remote_raw) if isinstance(remote_raw, str) else None
-            build_summary = _format_build_summary(payload)
-            if local_ver and remote_ver and local_ver != remote_ver:
-                return BinaryHealthReport(
-                    check_name=spec.check_name,
-                    component=spec.binary_name,
-                    status="warn",
-                    mode=BinaryMode.DEGRADED,
-                    detail=(
-                        f"build skew for {spec.binary_name}: local binary {path} reports {local_ver} "
-                        f"but live /api/v1/build reports {remote_ver} ({build_summary})"
-                    ),
-                    remedy=f"restart or redeploy {spec.binary_name} so the running process matches {path}",
-                    path=path,
-                    executable=True,
-                    is_native_binary=True,
-                    cli_version=version_line,
-                    build_identity=payload,
-                )
-            detail += f"; live /api/v1/build ({build_summary})"
-        elif outcome == "error":
-            return BinaryHealthReport(
-                check_name=spec.check_name,
-                component=spec.binary_name,
-                status="warn",
-                mode=BinaryMode.DEGRADED,
-                detail=f"{detail}; live /api/v1/build probe failed: {note}",
-                remedy=f"confirm {spec.binary_name} is reachable at {build_endpoint_url}",
-                path=path,
-                executable=True,
-                is_native_binary=True,
-                cli_version=version_line,
-            )
-        elif note:
-            detail += f"; live /api/v1/build: {note}"
-
-    return BinaryHealthReport(
-        check_name=spec.check_name,
-        component=spec.binary_name,
-        status="pass",
-        mode=BinaryMode.RUST_NATIVE,
-        detail=detail,
-        path=path,
-        executable=True,
-        is_native_binary=True,
-        cli_version=version_line,
-        build_identity=build_identity,
-    )
+        return spec.report("fail", BinaryMode.DEGRADED, f"native Rust binary {path} is broken: {ver}", rem, **meta)
+    base = spec.report("pass", BinaryMode.RUST_NATIVE, f"rust-native: {path} ({ver})", cli_version=ver, **meta)
+    return _attach_build_probe(spec, base, build_endpoint_url, bearer_token, probe_fn)
 
 
 def inspect_eyvancore_accelerator(
@@ -547,72 +302,36 @@ def inspect_eyvancore_accelerator(
 ) -> BinaryHealthReport:
     """Inspect the optional PyO3 ``eyvancore`` scheduler extension and fallback status."""
 
-    find_spec_fn = importlib.util.find_spec if find_spec is None else find_spec
-    import_module_fn = importlib.import_module if import_module is None else import_module
-    spec = find_spec_fn("eyvancore")
-    if spec is None:
-        return BinaryHealthReport(
-            check_name=EYVANCORE_CHECK_NAME,
-            component="eyvancore",
-            status="pass",
-            mode=BinaryMode.PYTHON_FALLBACK,
-            detail="fallback: pure-Python Scheduler active; optional Rust eyvancore extension is not installed",
-        )
+    def _ev(status: str, mode: BinaryMode, detail: str, remedy: str = "", **kw: tp.Any) -> BinaryHealthReport:
+        return BinaryHealthReport(EYVANCORE_CHECK_NAME, "eyvancore", status, mode, detail, remedy, **kw)
 
+    if (spec := (importlib.util.find_spec if find_spec is None else find_spec)("eyvancore")) is None:
+        msg = "fallback: pure-Python Scheduler active; optional Rust eyvancore extension is not installed"
+        return _ev("pass", BinaryMode.PYTHON_FALLBACK, msg)
     try:
-        module = import_module_fn("eyvancore")
-    except (ImportError, OSError) as error:
-        return BinaryHealthReport(
-            check_name=EYVANCORE_CHECK_NAME,
-            component="eyvancore",
-            status="fail",
-            mode=BinaryMode.DEGRADED,
-            detail=(
-                f"optional Rust extension eyvancore is installed but failed to import: {type(error).__name__}: {error}"
-            ),
-            remedy=(
-                "reinstall a matching eyvancore wheel for this Python/platform, "
-                "or uninstall it to use the pure-Python Scheduler fallback"
-            ),
+        module = (importlib.import_module if import_module is None else import_module)("eyvancore")
+    except (ImportError, OSError) as err:
+        msg = f"optional Rust extension eyvancore is installed but failed to import: {type(err).__name__}: {err}"
+        rem = (
+            "reinstall a matching eyvancore wheel for this Python/platform, "
+            "or uninstall it to use the pure-Python Scheduler fallback"
         )
-
+        return _ev("fail", BinaryMode.DEGRADED, msg, rem)
     version = getattr(module, "__version__", None)
-    origin_raw = getattr(module, "__file__", None) or getattr(spec, "origin", None)
-    origin_path = Path(origin_raw) if isinstance(origin_raw, str) and origin_raw not in {"", "namespace"} else None
-    has_scheduler_symbol = any(
-        hasattr(module, attr)
-        for attr in ("schedule_snapshot", "schedule", "schedule_json", "PyScheduler", "Scheduler", "pick_chips")
-    )
-    if not has_scheduler_symbol:
-        return BinaryHealthReport(
-            check_name=EYVANCORE_CHECK_NAME,
-            component="eyvancore",
-            status="warn",
-            mode=BinaryMode.DEGRADED,
-            detail=(
-                "eyvancore module imported but exposes no recognized scheduler entrypoint; "
-                "falling back to pure-Python Scheduler"
-            ),
-            remedy="verify no empty local `eyvancore` directory shadows the compiled PyO3 extension",
-            path=origin_path,
-            executable=False,
-            is_native_binary=False,
-            cli_version=str(version) if isinstance(version, str) else None,
+    raw = getattr(module, "__file__", None) or getattr(spec, "origin", None)
+    origin = Path(raw) if isinstance(raw, str) and raw not in {"", "namespace"} else None
+    if not any(hasattr(module, attr) for attr in _SCHEDULER_SYMBOLS):
+        msg = (
+            "eyvancore module imported but exposes no recognized scheduler entrypoint; "
+            "falling back to pure-Python Scheduler"
         )
-
-    version_text = str(version) if isinstance(version, str) and version.strip() else "unknown"
-    location = f" ({origin_path})" if origin_path is not None else ""
-    return BinaryHealthReport(
-        check_name=EYVANCORE_CHECK_NAME,
-        component="eyvancore",
-        status="pass",
-        mode=BinaryMode.RUST_PYO3,
-        detail=f"rust-pyo3: eyvancore {version_text} active{location}",
-        path=origin_path,
-        executable=True,
-        is_native_binary=True,
-        cli_version=version_text,
-    )
+        rem = "verify no empty local `eyvancore` directory shadows the compiled PyO3 extension"
+        cv = str(version) if isinstance(version, str) else None
+        return _ev("warn", BinaryMode.DEGRADED, msg, rem, path=origin, cli_version=cv)
+    ver = str(version) if isinstance(version, str) and version.strip() else "unknown"
+    loc = f" ({origin})" if origin is not None else ""
+    kw: dict[str, tp.Any] = {"path": origin, "executable": True, "is_native_binary": True, "cli_version": ver}
+    return _ev("pass", BinaryMode.RUST_PYO3, f"rust-pyo3: eyvancore {ver} active{loc}", **kw)
 
 
 def check_data_plane_binaries(
@@ -627,28 +346,16 @@ def check_data_plane_binaries(
     import_module: tp.Callable[[str], object] | None = None,
 ) -> tuple[BinaryPreflightOutcome, ...]:
     """Run health checks for all Rust data-plane binaries and optional ``eyvancore``."""
-
-    endpoints = endpoint_urls or {}
-    tokens = bearer_tokens or {}
-    reports: list[BinaryHealthReport] = [
-        inspect_data_plane_binary(
-            spec,
-            search_dirs=search_dirs,
-            which=which,
-            version_probe=version_probe,
-            build_endpoint_url=endpoints.get(spec.binary_name),
-            bearer_token=tokens.get(spec.binary_name),
-            build_probe=build_probe,
-        )
-        for spec in DATA_PLANE_BINARIES
+    ep = endpoint_urls or {}
+    tok = bearer_tokens or {}
+    c: dict[str, tp.Any] = {"search_dirs": search_dirs, "which": which}
+    c |= {"version_probe": version_probe, "build_probe": build_probe}
+    reports = [
+        inspect_data_plane_binary(s, build_endpoint_url=ep.get(s.binary_name), bearer_token=tok.get(s.binary_name), **c)
+        for s in DATA_PLANE_BINARIES
     ]
-    reports.append(
-        inspect_eyvancore_accelerator(
-            find_spec=find_spec,
-            import_module=import_module,
-        )
-    )
-    return tuple(report.as_outcome() for report in reports)
+    reports.append(inspect_eyvancore_accelerator(find_spec=find_spec, import_module=import_module))
+    return tuple(r.as_outcome() for r in reports)
 
 
 __all__ = (

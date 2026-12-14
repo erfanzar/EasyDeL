@@ -19,6 +19,14 @@ from eyvan.sdk.client.transport import EyvanUnavailableError, SyncApiTransport
 from eyvan.sdk.client.types import HeaderMap, QueryParams
 
 _MUTATING_METHODS = frozenset({"DELETE", "PATCH", "POST", "PUT"})
+_IDENTITY_HEADERS = (
+    "Authorization",
+    "X-Eyvan-Local-Credential",
+    "X-Eyvan-Org",
+    "X-Eyvan-Project",
+    "X-Eyvan-Roles",
+    "X-Eyvan-User",
+)
 
 
 class EyvanApiError(click.ClickException):
@@ -30,38 +38,14 @@ class EyvanApiError(click.ClickException):
 
 
 class EyvanCliUnavailableError(EyvanUnavailableError, click.ClickException):
-    """An unreachable control plane, carried in the shape Click commands report.
-
-    Subclasses both on purpose. Commands that give an unreachable plane its own
-    diagnosis -- every ``doctor`` check does -- catch ``EyvanUnavailableError``;
-    Click's top-level handling sees a ``ClickException`` and prints one clean
-    ``Error:`` line instead of a traceback. Wrapping the error as a plain
-    ``ClickException`` here used to break the first half of that: the typed
-    handlers could never fire, because the exception arriving at them was not
-    an ``EyvanUnavailableError`` at all.
-    """
+    """An unreachable control plane carried as both ``EyvanUnavailableError`` and ``ClickException``."""
 
     def __init__(self, endpoint: ControlPlaneEndpoint, method: str) -> None:
         EyvanUnavailableError.__init__(self, endpoint, method)
-        # ``ClickException.__init__`` sets the state Click's own reporting
-        # reads (``.message``, ``.show_color``) and the cooperative call above
-        # never reaches it; the message text is already in ``args``.
         click.ClickException.__init__(self, self.args[0])
 
 
 def _name_a_version_skew(status_code: int, detail: object) -> str | None:
-    """Say "your CLI is newer than your plane" when that is what happened.
-
-    FastAPI answers a field it does not know with 422 and
-    ``extra_forbidden``, which is exactly right and completely unhelpful: the
-    operator reads that ``dependencies`` are not permitted, goes looking for the
-    flag they used, and finds it documented and working. The cause is never in
-    the request -- it is that the plane predates the field.
-
-    Only for that one shape. A 422 naming a field the caller really did get
-    wrong must keep saying so, because most of them are.
-    """
-
     if status_code != 422 or not isinstance(detail, list):
         return None
     unknown = [
@@ -85,41 +69,28 @@ class EyvanClient:
 
     def __init__(self, base_url: str, *, headers: HeaderMap):
         endpoint = ControlPlaneEndpoint.parse(base_url)
-        self._transport = SyncApiTransport(
-            endpoint,
-            headers=headers,
-            trust_env=not endpoint.is_loopback,
-        )
+        self._transport = SyncApiTransport(endpoint, headers=headers, trust_env=not endpoint.is_loopback)
 
     @staticmethod
     def _error_detail(response: httpx.Response) -> str:
-        detail = response.text
         try:
             payload = response.json()
         except ValueError:
-            return detail
-        if is_json_object(payload):
-            api_detail = payload.get("detail")
-            if api_detail is not None:
-                return _name_a_version_skew(response.status_code, api_detail) or str(api_detail)
-        return detail
+            return response.text
+        if is_json_object(payload) and (api_detail := payload.get("detail")) is not None:
+            return _name_a_version_skew(response.status_code, api_detail) or str(api_detail)
+        return response.text
 
     @staticmethod
     def _json(response: httpx.Response) -> JsonValue:
         if response.status_code == httpx.codes.NO_CONTENT:
-            # 204 is what a successful DELETE returns, and an empty body is the
-            # whole point of it. Parsing it as JSON reported every successful
-            # deletion as `Error: 204: ... non-JSON response body: ''` and
-            # exited 1 -- so `eyvan quota delete` removed the quota and then
-            # told the operator, and any script wrapping it, that it had failed.
             return None
         try:
             payload = response.json()
         except json.JSONDecodeError as exc:
             excerpt = " ".join(response.text.split())[:200]
             raise EyvanApiError(
-                response.status_code,
-                f"control plane returned a non-JSON response body: {excerpt!r}",
+                response.status_code, f"control plane returned a non-JSON response body: {excerpt!r}"
             ) from exc
         if not is_json_value(payload):
             raise EyvanApiError(response.status_code, "control plane returned a non-JSON response value")
@@ -130,13 +101,13 @@ class EyvanClient:
         method: str,
         path: str,
         *,
-        params: QueryParams | None,
-        json: JsonObject | None,
-        headers: HeaderMap | None,
+        params: QueryParams | None = None,
+        json: JsonObject | None = None,
+        headers: HeaderMap | None = None,
         content: bytes | None = None,
     ) -> httpx.Response:
-        request_headers = dict(headers or {})
-        idempotency_key = request_headers.pop("Idempotency-Key", None)
+        req_headers = dict(headers or {})
+        idempotency_key = req_headers.pop("Idempotency-Key", None)
         try:
             if method.upper() in _MUTATING_METHODS:
                 return self._transport.mutate(
@@ -146,82 +117,28 @@ class EyvanClient:
                     params=params,
                     json=json,
                     content=content,
-                    headers=request_headers,
+                    headers=req_headers,
                 )
-            return self._transport.request_checked(
-                method,
-                path,
-                params=params,
-                json=json,
-                headers=request_headers,
-            )
+            return self._transport.request_checked(method, path, params=params, json=json, headers=req_headers)
         except httpx.HTTPStatusError as exc:
-            response = exc.response
-            raise EyvanApiError(response.status_code, self._error_detail(response)) from exc
+            raise EyvanApiError(exc.response.status_code, self._error_detail(exc.response)) from exc
         except EyvanUnavailableError as exc:
-            # Re-raised as itself-in-subclass-form, not swallowed: the message
-            # Click prints is unchanged, but a command that distinguishes
-            # "the plane is gone" from any other failure can now catch it.
             raise EyvanCliUnavailableError(exc.endpoint, exc.method) from exc
 
-    def request(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: QueryParams | None = None,
-        json: JsonObject | None = None,
-        content: bytes | None = None,
-        headers: HeaderMap | None = None,
-    ) -> JsonValue:
-        """Send one JSON API request through the shared transport.
-
-        ``content`` carries a raw body for the content-addressed artifact routes,
-        which take bytes rather than JSON.
-        """
-
-        return self._json(self._response(method, path, params=params, json=json, content=content, headers=headers))
+    def request(self, method: str, path: str, **kwargs: tp.Any) -> JsonValue:
+        return self._json(self._response(method, path, **kwargs))
 
     def replace_identity_headers(self, headers: HeaderMap) -> None:
-        """Replace only Eyvan authentication headers on the persistent HTTP client."""
-
-        identity_headers = (
-            "Authorization",
-            "X-Eyvan-Local-Credential",
-            "X-Eyvan-Org",
-            "X-Eyvan-Project",
-            "X-Eyvan-Roles",
-            "X-Eyvan-User",
-        )
-        for name in identity_headers:
+        for name in _IDENTITY_HEADERS:
             self._transport.client.headers.pop(name, None)
         self._transport.client.headers.update(headers)
 
-    def request_text(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: QueryParams | None = None,
-        headers: HeaderMap | None = None,
-    ) -> str:
-        """Send one API request and return its response body."""
+    def request_text(self, method: str, path: str, **kwargs: tp.Any) -> str:
+        return self._response(method, path, **kwargs).text
 
-        return self._response(method, path, params=params, json=None, headers=headers).text
-
-    def request_bytes(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: QueryParams | None = None,
-        headers: HeaderMap | None = None,
-    ) -> tuple[bytes, str]:
-        """Send one API request and return its raw body and media type (for blob downloads)."""
-
-        response = self._response(method, path, params=params, json=None, headers=headers)
-        media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        return response.content, media_type
+    def request_bytes(self, method: str, path: str, **kwargs: tp.Any) -> tuple[bytes, str]:
+        response = self._response(method, path, **kwargs)
+        return response.content, response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
 
     def stream_lines(
         self,
@@ -232,24 +149,9 @@ class EyvanClient:
         headers: HeaderMap | None = None,
         json: JsonObject | None = None,
     ) -> tp.Iterator[str]:
-        """Yield response lines as they arrive, for server-sent event and NDJSON streams.
-
-        A generator rather than a callback: the caller decides when to stop, and
-        the ``with`` block closes the connection on the way out however the
-        iteration ended -- including a ``KeyboardInterrupt``, which is how anyone
-        actually exits ``--follow``.
-        """
-
-        client = self._transport.client
-        request_headers = dict(headers or {})
         try:
-            with client.stream(
-                method,
-                path,
-                params=dict(params or {}),
-                headers=request_headers,
-                json=json,
-                timeout=None,
+            with self._transport.client.stream(
+                method, path, params=dict(params or {}), headers=dict(headers or {}), json=json, timeout=None
             ) as response:
                 if response.status_code >= 400:
                     response.read()
