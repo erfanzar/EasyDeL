@@ -27,23 +27,46 @@
 }
 
 /* === Workflow, Evaluation & Inference Styles === */
-:is(.wf-edge-code, .wf-icon-code, .wf-line-code, .wf-marker-code, .wf-node-code, .wf-pill-code) {
+.wf-edge-code,
+.wf-icon-code,
+.wf-line-code,
+.wf-marker-code,
+.wf-node-code,
+.wf-pill-code {
   --wf-c: var(--wf-edge-code);
   --wf-c-soft: var(--wf-edge-code-soft);
 }
-:is(.wf-edge-flow, .wf-icon-flow, .wf-line-flow, .wf-marker-flow, .wf-node-flow, .wf-pill-flow) {
+.wf-edge-flow,
+.wf-icon-flow,
+.wf-line-flow,
+.wf-marker-flow,
+.wf-node-flow,
+.wf-pill-flow {
   --wf-c: var(--wf-edge-flow);
   --wf-c-soft: var(--wf-edge-flow-soft);
 }
-:is(.wf-edge-hook, .wf-icon-hook, .wf-line-hook, .wf-marker-hook, .wf-node-hook, .wf-pill-hook) {
+.wf-edge-hook,
+.wf-icon-hook,
+.wf-line-hook,
+.wf-marker-hook,
+.wf-node-hook,
+.wf-pill-hook {
   --wf-c: var(--wf-edge-hook);
   --wf-c-soft: var(--wf-edge-hook-soft);
 }
-:is(.wf-edge-model, .wf-icon-model, .wf-line-model, .wf-marker-model, .wf-node-model, .wf-pill-model) {
+.wf-edge-model,
+.wf-icon-model,
+.wf-line-model,
+.wf-marker-model,
+.wf-node-model,
+.wf-pill-model {
   --wf-c: var(--wf-edge-model);
   --wf-c-soft: var(--wf-edge-model-soft);
 }
-:is(.wf-marker-code, .wf-marker-flow, .wf-marker-hook, .wf-marker-model) {
+.wf-marker-code,
+.wf-marker-flow,
+.wf-marker-hook,
+.wf-marker-model {
   fill: var(--wf-c);
 }
 .wf-edge-active .wf-edge-label {
@@ -75,16 +98,19 @@
 .wf-lineage-edge {
   stroke-width: 2;
 }
-:is(.wf-item-disabled, .wf-lineage-edge) {
+.wf-item-disabled,
+.wf-lineage-edge {
   opacity: 0.55;
 }
 .wf-lineage-edge-rev {
   stroke: var(--wf-edge-flow);
 }
-:is(.wf-udiff-add, .wf-val-after) {
+.wf-udiff-add,
+.wf-val-after {
   background: var(--wf-diff-add-bg);
 }
-:is(.wf-udiff-del, .wf-val-before) {
+.wf-udiff-del,
+.wf-val-before {
   background: var(--wf-diff-del-bg);
 }
 .wf-val-before {
@@ -96,7 +122,8 @@
 :is(.inf-endpoint-col, .inf-fleet-metric):first-child {
   border-left: 0;
 }
-:is(.inf-endpoint-col, .inf-fleet-metric) {
+.inf-endpoint-col,
+.inf-fleet-metric {
   border-left: 1px solid var(--hairline);
 }
 .inf-endpoint-grid {
@@ -108,25 +135,32 @@
 .inf-fleet-specs {
   gap: 4px 6px;
 }
-:is(.inf-chart-cell, .inf-spec-cell) {
+.inf-chart-cell,
+.inf-spec-cell {
   border-right: 1px solid var(--hairline);
 }
-:is(.inf-chart-empty, .inf-chart-svg) {
+.inf-chart-empty,
+.inf-chart-svg {
   height: 104px;
 }
-:is(.wf-studio-graph, .wf-studio-split) {
+.wf-studio-graph,
+.wf-studio-split {
   grid-template-columns: minmax(0, 1.45fr) minmax(350px, 0.95fr);
 }
 .wf-studio-inspector {
   max-height: 680px;
 }
-:is(.eval-cat-count, .wf-card-archived) {
+.eval-cat-count,
+.wf-card-archived {
   opacity: 0.72;
 }
 .wf-card-grid {
   grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
 }
-:is(.eval-raw-grid, .eval-raw-wrap, .wf-aux-row, .wf-hook-inputs-grid) {
+.eval-raw-grid,
+.eval-raw-wrap,
+.wf-aux-row,
+.wf-hook-inputs-grid {
   padding-top: 6px;
 }
 .wf-aux-row:first-child {
@@ -224,24 +258,36 @@
 .wf-swatch-model {
   background: var(--wf-edge-model);
 }
-:is(.wf-icon-code, .wf-icon-flow, .wf-icon-hook, .wf-icon-model, .wf-pill-code, .wf-pill-flow, .wf-pill-hook),
+.wf-icon-code,
+.wf-icon-flow,
+.wf-icon-hook,
+.wf-icon-model,
+.wf-pill-code,
+.wf-pill-flow,
+.wf-pill-hook,
 .wf-pill-model {
   background: var(--wf-c-soft);
   color: var(--wf-c);
 }
-:is(.wf-pill-code, .wf-pill-model) {
+.wf-pill-code,
+.wf-pill-model {
   border-color: var(--wf-c);
 }
-:is(.wf-line-code, .wf-line-flow, .wf-line-hook, .wf-line-model) {
+.wf-line-code,
+.wf-line-flow,
+.wf-line-hook,
+.wf-line-model {
   color: var(--wf-c);
 }
-:is(.wf-node-health, .wf-node-lines) {
+.wf-node-health,
+.wf-node-lines {
   gap: 4px;
 }
 .wf-node-card {
   display: flex;
 }
-:is(.wf-graph-scroll, .wf-lineage-scroll) {
+.wf-graph-scroll,
+.wf-lineage-scroll {
   background-image: radial-gradient(var(--wf-canvas-dot) 1px, transparent 1px);
   background-size: 18px 18px;
 }
@@ -296,14 +342,19 @@
 .wf-node-selected {
   border-color: var(--accent);
 }
-:is(.wf-node-code, .wf-node-flow, .wf-node-hook, .wf-node-model) {
+.wf-node-code,
+.wf-node-flow,
+.wf-node-hook,
+.wf-node-model {
   border-top-color: var(--wf-c);
 }
 :is(.eval-studio-header, .inf-section-head, .wf-inspector-header, .wf-lineage-header) p {
   color: var(--text-muted);
   font-size: var(--text-xs);
 }
-:is(.eval-step-title p, .wf-inspector-header p, .wf-lineage-header p) {
+.eval-step-title p,
+.wf-inspector-header p,
+.wf-lineage-header p {
   margin-top: 2px;
 }
 .eval-step-title p {
@@ -346,7 +397,8 @@
 
 /* === Responsive & Media Queries === */
 @media (max-width: 900px) {
-  :is(.inf-fleet-metrics, .inf-specs-grid) {
+  .inf-fleet-metrics,
+  .inf-specs-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .inf-charts-grid {
@@ -357,7 +409,9 @@
   }
 }
 @media (max-width: 1120px) {
-  :is(.wf-diff-body, .wf-studio-graph, .wf-studio-split) {
+  .wf-diff-body,
+  .wf-studio-graph,
+  .wf-studio-split {
     grid-template-columns: minmax(0, 1fr);
   }
   .wf-studio-inspector {
