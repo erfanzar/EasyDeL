@@ -68,8 +68,9 @@ jobs:
         run: |
           set -euo pipefail
           export UV_PYTHON_DOWNLOADS=never
+          uv export --locked --no-emit-project --only-group eyvan-build -o /tmp/requirements-build.txt
           uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python --require-hashes -r requirements-build.txt
+          uv pip install --python .venv/bin/python --require-hashes -r /tmp/requirements-build.txt
           VIRTUAL_ENV=.venv PATH="$PWD/.venv/bin:$PATH" \
             uv build --no-build-isolation --wheel --sdist --out-dir dist .
           test "$(find dist -maxdepth 1 -type f \( -name '*.whl' -o -name '*.tar.gz' \) | wc -l)" -eq 2
@@ -79,21 +80,22 @@ jobs:
         run: |
           set -euo pipefail
           export UV_PYTHON_DOWNLOADS=never
+          uv export --locked --no-emit-project --no-dev -o /tmp/requirements-runtime.txt
           uv venv --python 3.12 .smoke
-          uv pip install --python .smoke/bin/python --require-hashes -r requirements-docker.txt
+          uv pip install --python .smoke/bin/python --require-hashes -r /tmp/requirements-runtime.txt
           uv pip install --python .smoke/bin/python --no-deps dist/*.whl
           for entry in eyvan eyvan-server eyvan-agent eyvan-native-worker eyvan-migrate; do
             .smoke/bin/"$entry" --help >/dev/null
           done
 
       - name: SBOM for the shipped dependency set
-        # CycloneDX from the same hashed export the smoke install used, so the
+        # CycloneDX from the same locked hashed export the smoke install used, so the
         # inventory describes exactly what the published artifact installs
         # against. Attached to the release by the OCI workflow family.
         run: |
           set -euo pipefail
           uv tool run --from cyclonedx-bom==7.1.0 cyclonedx-py requirements \
-            requirements-docker.txt -o dist/sbom-cyclonedx.json --of JSON
+            /tmp/requirements-runtime.txt -o dist/sbom-cyclonedx.json --of JSON
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:

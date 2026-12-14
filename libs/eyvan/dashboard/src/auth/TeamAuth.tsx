@@ -4,19 +4,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertTriangle, LoaderCircle, LogIn, UserPlus } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, type FormEvent, type ReactNode } from "react";
 
+import * as U from "../components/ui";
 import { errorMessage } from "../lib/errorDiagnostics";
 import { acceptTeamInvite, previewTeamInvite, teamLogin } from "./oidc";
 
-/** The hash an invite link opens: `#/accept-invite/<token>`. */
 export const ACCEPT_INVITE_PREFIX = "#/accept-invite/";
 
-/**
- * Read an invite token out of the address bar and strip it, so it does not
- * linger in history, a copied URL or a screenshot. Returns undefined when the
- * page was not opened from an invite link.
- */
 export function takeInviteTokenFromLocation(): string | undefined {
   const hash = globalThis.location?.hash ?? "";
   if (!hash.startsWith(ACCEPT_INVITE_PREFIX)) return undefined;
@@ -25,77 +20,68 @@ export function takeInviteTokenFromLocation(): string | undefined {
   return token || undefined;
 }
 
-export function TeamLoginScreen({
-  notice,
-  onOidcSignIn,
-}: {
-  notice?: string | null;
-  /** Set when the plane also names an identity provider: offer it beside the password form. */
-  onOidcSignIn?: () => void;
+export function AuthState(p: {
+  icon: ReactNode;
+  title: string;
+  detail?: string;
+  isError?: boolean;
+  action?: ReactNode;
 }) {
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(notice ?? null);
-
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      await teamLogin(email.trim(), password);
-    } catch (failure) {
-      setError(errorMessage(failure, "Sign-in failed"));
-      setBusy(false);
-    }
-  };
-
   return (
     <main className="auth-screen">
-      <form className="auth-panel team-auth-form" onSubmit={(event) => void submit(event)} aria-label="Sign in">
+      <section className="auth-panel" role={p.isError ? "alert" : "status"}>
+        <span className="brand-mark">{p.icon}</span>
+        <h1>{p.title}</h1>
+        {p.detail && <p>{p.detail}</p>}
+        {p.action}
+      </section>
+    </main>
+  );
+}
+
+export function TeamLoginScreen({ notice, onOidcSignIn }: { notice?: string | null; onOidcSignIn?: () => void }) {
+  const [st, patch] = U.usePatch({ email: "", password: "", busy: false, error: notice ?? null });
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    patch({ busy: true, error: null });
+    try {
+      await teamLogin(st.email.trim(), st.password);
+    } catch (failure) {
+      patch({ error: errorMessage(failure, "Sign-in failed"), busy: false });
+    }
+  };
+  return (
+    <main className="auth-screen">
+      <form className="auth-panel team-auth-form" onSubmit={(e) => void submit(e)} aria-label="Sign in">
         <span className="brand-mark">
           <LogIn size={22} />
         </span>
         <h1>Sign in to Eyvan</h1>
         <p>Use your user name (or the email on your invite) and your password.</p>
-        {error && (
-          <div className="form-error" role="alert">
-            {error}
-          </div>
-        )}
-        <label className="field">
-          <span>User name or email</span>
-          <input
-            type="text"
-            autoCapitalize="none"
-            spellCheck={false}
-            autoComplete="username"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            required
-            disabled={busy}
-          />
-        </label>
-        <label className="field">
-          <span>Password</span>
-          <input
-            type="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            required
-            disabled={busy}
-          />
-        </label>
-        <button className="button button-primary" type="submit" disabled={busy || !email.trim() || !password}>
-          {busy && <LoaderCircle className="spin" size={14} />}Sign in
-        </button>
+        <U.FormError error={st.error} />
+        {U.inp("User name or email", st.email, (email) => patch({ email }), {
+          type: "text",
+          autoCapitalize: "none",
+          spellCheck: false,
+          autoComplete: "username",
+          required: true,
+          disabled: st.busy,
+        })}
+        {U.inp("Password", st.password, (password) => patch({ password }), {
+          type: "password",
+          autoComplete: "current-password",
+          required: true,
+          disabled: st.busy,
+        })}
+        {U.submitBtn("Sign in", st.busy, undefined, {
+          disabled: st.busy || !st.email.trim() || !st.password,
+          busyIcon: LoaderCircle,
+          sz: 14,
+        })}
         {onOidcSignIn && (
           <>
-            <p className="muted">or</p>
-            <button className="button button-secondary" type="button" onClick={onOidcSignIn} disabled={busy}>
-              <LogIn size={17} /> Sign in with OIDC
-            </button>
+            <p className="muted auth-divider">or</p>
+            {U.btn("Sign in with OIDC", onOidcSignIn, { icon: LogIn, size: 17, dis: st.busy })}
           </>
         )}
       </form>
@@ -104,121 +90,86 @@ export function TeamLoginScreen({
 }
 
 export function AcceptInviteScreen({ token, onCancel }: { token: string; onCancel: () => void }) {
-  const [invite, setInvite] = useState<{ email: string; subject: string; expires_at: string } | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [displayName, setDisplayName] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [st, patch] = U.usePatch({
+    invite: null as { email: string; subject: string; expires_at: string } | null,
+    loadError: null as string | null,
+    displayName: "",
+    password: "",
+    confirm: "",
+    busy: false,
+    error: null as string | null,
+  });
 
   useEffect(() => {
     let cancelled = false;
     previewTeamInvite(token)
-      .then((value) => {
-        if (!cancelled) setInvite(value);
-      })
-      .catch((failure: unknown) => {
-        if (!cancelled) setLoadError(errorMessage(failure, "This invite could not be read"));
-      });
+      .then((invite) => !cancelled && patch({ invite }))
+      .catch(
+        (failure: unknown) =>
+          !cancelled && patch({ loadError: errorMessage(failure, "This invite could not be read") }),
+      );
     return () => {
       cancelled = true;
     };
-  }, [token]);
+  }, [patch, token]);
 
-  const mismatch = confirm.length > 0 && confirm !== password;
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (password !== confirm) return;
-    setBusy(true);
-    setError(null);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (st.password !== st.confirm) return;
+    patch({ busy: true, error: null });
     try {
-      await acceptTeamInvite(token, password, displayName.trim());
+      await acceptTeamInvite(token, st.password, st.displayName.trim());
     } catch (failure) {
-      setError(errorMessage(failure, "Could not accept the invite"));
-      setBusy(false);
+      patch({ error: errorMessage(failure, "Could not accept the invite"), busy: false });
     }
   };
 
-  if (loadError) {
+  if (st.loadError || !st.invite) {
     return (
-      <main className="auth-screen">
-        <section className="auth-panel" role="alert">
-          <span className="brand-mark">
-            <AlertTriangle size={22} />
-          </span>
-          <h1>This invite cannot be used</h1>
-          <p>{loadError}. Ask your admin for a new invite link.</p>
-          <button className="button button-secondary" type="button" onClick={onCancel}>
-            Go to sign-in
-          </button>
-        </section>
-      </main>
+      <AuthState
+        icon={st.loadError ? <AlertTriangle size={22} /> : <LoaderCircle className="spin" size={22} />}
+        title={st.loadError ? "This invite cannot be used" : "Reading your invite"}
+        detail={st.loadError ? `${st.loadError}. Ask your admin for a new invite link.` : undefined}
+        isError={Boolean(st.loadError)}
+        action={st.loadError ? U.btn("Go to sign-in", onCancel) : undefined}
+      />
     );
   }
-  if (!invite) {
-    return (
-      <main className="auth-screen">
-        <section className="auth-panel" role="status">
-          <span className="brand-mark">
-            <LoaderCircle className="spin" size={22} />
-          </span>
-          <h1>Reading your invite</h1>
-        </section>
-      </main>
-    );
-  }
+
   return (
     <main className="auth-screen">
-      <form className="auth-panel team-auth-form" onSubmit={(event) => void submit(event)} aria-label="Accept invite">
+      <form className="auth-panel team-auth-form" onSubmit={(e) => void submit(e)} aria-label="Accept invite">
         <span className="brand-mark">
           <UserPlus size={22} />
         </span>
         <h1>Join Eyvan</h1>
         <p>
-          You were invited as <strong>{invite.subject}</strong> ({invite.email}). Choose a password to finish.
+          You were invited as <strong>{st.invite.subject}</strong> ({st.invite.email}). Choose a password to finish.
         </p>
-        {error && (
-          <div className="form-error" role="alert">
-            {error}
-          </div>
-        )}
-        <label className="field">
-          <span>Display name (optional)</span>
-          <input value={displayName} onChange={(event) => setDisplayName(event.target.value)} disabled={busy} />
-        </label>
-        <label className="field">
-          <span>Password</span>
-          <input
-            type="password"
-            autoComplete="new-password"
-            minLength={10}
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            required
-            disabled={busy}
-          />
-        </label>
-        <label className="field">
-          <span>Confirm password</span>
-          <input
-            type="password"
-            autoComplete="new-password"
-            value={confirm}
-            onChange={(event) => setConfirm(event.target.value)}
-            required
-            disabled={busy}
-          />
-        </label>
-        {mismatch && <p className="muted">The passwords do not match.</p>}
+        <U.FormError error={st.error} />
+        {U.inp("Display name (optional)", st.displayName, (displayName) => patch({ displayName }), {
+          disabled: st.busy,
+        })}
+        {U.inp("Password", st.password, (password) => patch({ password }), {
+          type: "password",
+          autoComplete: "new-password",
+          minLength: 10,
+          required: true,
+          disabled: st.busy,
+        })}
+        {U.inp("Confirm password", st.confirm, (confirm) => patch({ confirm }), {
+          type: "password",
+          autoComplete: "new-password",
+          required: true,
+          disabled: st.busy,
+        })}
+        {st.confirm.length > 0 && st.confirm !== st.password && <p className="muted">The passwords do not match.</p>}
         <p className="muted">At least 10 characters.</p>
-        <button
-          className="button button-primary"
-          type="submit"
-          disabled={busy || password.length < 10 || password !== confirm}
-        >
-          {busy && <LoaderCircle className="spin" size={14} />}Create account
-        </button>
+        {U.submitBtn("Create account", st.busy, undefined, {
+          disabled: st.busy || st.password.length < 10 || st.password !== st.confirm,
+          busyIcon: LoaderCircle,
+          sz: 14,
+        })}
       </form>
     </main>
   );

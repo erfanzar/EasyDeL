@@ -173,3 +173,186 @@ jobs:
             unset UV_PUBLISH_TOKEN
             uv publish --trusted-publishing always dist/*
           fi
+
+  # Cross-platform Eyvan Rust data-plane binaries:
+  # - macOS arm64 + Linux musl x86_64/aarch64 for eyvan-gateway and eyvan-tracker
+  # - static Linux musl x86_64/aarch64 for eyvan-native-worker
+  eyvan-rust-binaries:
+    if: ${{ startsWith(github.ref_name, 'eyvan-v') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            bins: "eyvan-gateway eyvan-tracker"
+            static_musl: false
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bins: "eyvan-gateway eyvan-tracker eyvan-native-worker"
+            static_musl: true
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            bins: "eyvan-gateway eyvan-tracker eyvan-native-worker"
+            static_musl: true
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl C toolchain for static Linux builds
+        if: ${{ matrix.static_musl }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build release binaries
+        working-directory: libs/eyvan/rust
+        env:
+          TARGET: ${{ matrix.target }}
+          BINS: ${{ matrix.bins }}
+          STATIC_MUSL: ${{ matrix.static_musl }}
+        run: |
+          set -euo pipefail
+          if [ "${STATIC_MUSL}" = "true" ]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+            case "${TARGET}" in
+              x86_64-unknown-linux-musl)
+                export CC_x86_64_unknown_linux_musl=musl-gcc
+                ;;
+              aarch64-unknown-linux-musl)
+                export CC_aarch64_unknown_linux_musl=musl-gcc
+                ;;
+            esac
+          fi
+          BIN_ARGS=()
+          for bin in ${BINS}; do
+            BIN_ARGS+=(--bin "${bin}")
+          done
+          cargo build --release --locked --target "${TARGET}" "${BIN_ARGS[@]}"
+
+      - name: Verify binaries, package archives, and compute SHA-256 checksums
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BINS: ${{ matrix.bins }}
+          STATIC_MUSL: ${{ matrix.static_musl }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#eyvan-v}"
+          OUT_DIR="dist-rust/${TARGET}"
+          mkdir -p "${OUT_DIR}"
+          CHECKSUM_FILE="${OUT_DIR}/SHA256SUMS-${TARGET}.txt"
+          : > "${CHECKSUM_FILE}"
+          for bin in ${BINS}; do
+            BIN_PATH="libs/eyvan/rust/target/${TARGET}/release/${bin}"
+            test -x "${BIN_PATH}"
+            "${BIN_PATH}" --version
+            if [ "${STATIC_MUSL}" = "true" ]; then
+              LDD_OUT="$(ldd "${BIN_PATH}" 2>&1 || true)"
+              if echo "${LDD_OUT}" | grep -q '=>'; then
+                echo "expected static musl binary for ${bin} (${TARGET}), found dynamic linkage:" >&2
+                echo "${LDD_OUT}" >&2
+                exit 1
+              fi
+            fi
+            ARCHIVE="${bin}-${VERSION}-${TARGET}.tar.gz"
+            tar -C "$(dirname "${BIN_PATH}")" -czf "${OUT_DIR}/${ARCHIVE}" "${bin}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd "${OUT_DIR}" && sha256sum "${ARCHIVE}") >> "${CHECKSUM_FILE}"
+            else
+              (cd "${OUT_DIR}" && shasum -a 256 "${ARCHIVE}") >> "${CHECKSUM_FILE}"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eyvan-rust-binaries-${{ matrix.target }}
+          path: dist-rust/${{ matrix.target }}/*
+
+  eyvan-rust-release:
+    if: ${{ startsWith(github.ref_name, 'eyvan-v') }}
+    needs: [eyvan-publish, eyvan-rust-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: eyvan-rust-binaries-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble and verify unified SHA-256 checksum manifest
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          LC_ALL=C sort SHA256SUMS-*.txt > SHA256SUMS.txt
+          rm -f SHA256SUMS-*.txt
+          sha256sum -c SHA256SUMS.txt
+          python3 - "${TAG}" <<'PY' > eyvan-rust-binaries-manifest.json
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          tag = sys.argv[1]
+          version = tag.removeprefix("eyvan-v")
+          artifacts = []
+          for archive in sorted(pathlib.Path(".").glob("*.tar.gz")):
+              stem = archive.name.removesuffix(".tar.gz")
+              marker = f"-{version}-"
+              binary, target = stem.split(marker, 1)
+              digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+              artifacts.append(
+                  {
+                      "binary": binary,
+                      "filename": archive.name,
+                      "sha256": digest,
+                      "size_bytes": archive.stat().st_size,
+                      "target": target,
+                  }
+              )
+          manifest = {
+              "artifacts": artifacts,
+              "schema_version": "eyvan.rust.binaries.v1",
+              "tag": tag,
+              "version": version,
+          }
+          print(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+          PY
+          sha256sum eyvan-rust-binaries-manifest.json >> SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eyvan-rust-release-bundle
+          path: release-assets/*
+
+      - name: Attest Rust release binary provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt
+            release-assets/eyvan-rust-binaries-manifest.json
+
+      - name: Publish binaries and checksums to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "Eyvan ${TAG#eyvan-v}" \
+              --generate-notes
+          fi

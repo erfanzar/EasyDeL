@@ -21,7 +21,6 @@ from pathlib import Path
 import pytest
 
 from eyvan.records import AuditEvent, Role, RoleGrant, RoleGrantRecord
-from eyvan.server.persistence import local as local_module
 from eyvan.server.persistence.local import LocalJsonRepository, local_control_plane_document
 
 
@@ -102,18 +101,12 @@ async def test_document_encoding_is_unchanged_by_carrying_validated_fields(tmp_p
         for index in range(5):
             await tx.append_event(_event(index))
     state = repository._state
-    carried = local_control_plane_document(state).model_dump(mode="json", by_alias=True)
-
-    def dumped(document: tp.Any) -> dict[str, tp.Any]:
-        return {name: value for name, value in document.model_dump().items() if name != "version"}
-
-    original = local_module._carry
-    local_module._carry = dumped  # type: ignore[assignment]
-    try:
-        reference = local_control_plane_document(state).model_dump(mode="json", by_alias=True)
-    finally:
-        local_module._carry = original
-    assert json.dumps(carried, sort_keys=True) == json.dumps(reference, sort_keys=True)
+    document = local_control_plane_document(state)
+    encoded = document.model_dump(mode="json", by_alias=True)
+    revalidated = (
+        type(document).model_validate(document.model_dump(by_alias=True)).model_dump(mode="json", by_alias=True)
+    )
+    assert json.dumps(encoded, sort_keys=True) == json.dumps(revalidated, sort_keys=True)
     await repository.close()
 
 

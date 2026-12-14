@@ -26,7 +26,7 @@ In scope:
 - The artifact store and capability tokens.
 - Provider drivers (credential handling, IAM bindings they create).
 - The dashboard's handling of operator-visible data.
-- Release integrity: hash-pinned installs (`requirements-*.txt`), lockfile
+- Release integrity: hash-pinned installs exported from `uv.lock`, lockfile
   consistency, and OCI image provenance.
 
 Out of scope:
@@ -44,7 +44,7 @@ releases are not maintained; upgrade rather than backport.
 ## Supply Chain
 
 - Python installs used in CI, Docker, and OCI images are hash-pinned via
-  `requirements-*.txt` exports, which must stay in sync with `uv.lock`.
+  `uv export --locked` directly from `uv.lock`.
 - Never commit real credentials, tokens, or private keys. Tests use
   generated or placeholder material only.
 - Every source file carries the AGPL-3.0-or-later header; keep it that way.

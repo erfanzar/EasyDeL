@@ -12,29 +12,27 @@ import time
 import typing as tp
 
 import httpx
+from pydantic import BaseModel
 
-from eyvan._internal.json_types import JsonObject, model_json
+from eyvan._internal.json_types import model_json
 from eyvan.artifacts import StoredCallableArtifact
 from eyvan.records import (
-    DEFAULT_MAX_RETRIES,
     AuditEvent,
     BudgetRecord,
     CallableExecution,
     CapacityClass,
     CellRecord,
-    CrossRegionTransferPolicy,
     LeaseRecord,
     PolicyRecord,
-    PriorityBand,
-    TpuChipRequest,
     WorkloadEstimate,
     WorkloadProgress,
     WorkloadRecord,
-    WorkloadSetup,
     WorkloadState,
 )
 from eyvan.sdk.client.identity import ClientIdentity
 from eyvan.sdk.client.requests import (
+    UNREACHABLE_GRACE_S,
+    WaitBudget,
     capacity_list_params,
     cell_action_target,
     managed_result_object_id,
@@ -44,14 +42,14 @@ from eyvan.sdk.client.requests import (
     stored_callable_artifact,
     workload_list_params,
 )
-from eyvan.sdk.client.sync import UNREACHABLE_GRACE_S
 from eyvan.sdk.client.transport import AsyncApiTransport, EyvanUnavailableError, read_deadline
-from eyvan.sdk.client.types import HeaderMap, QueryParams
+from eyvan.sdk.client.types import QueryParams
 from eyvan.server.api.schemas import CapacityPoolResponse, WorkloadEstimateRequest, WorkloadSubmitRequest
 from eyvan.server.service.state import TERMINAL_WORKLOAD_STATES
 from eyvan.worker.runtime.callables import CallableArtifact
 
 AsyncWorkloadObserver: tp.TypeAlias = tp.Callable[[WorkloadRecord], tp.Awaitable[None]]
+_ModelT = tp.TypeVar("_ModelT", bound=BaseModel)
 
 
 class AsyncEyvanClient:
@@ -68,53 +66,40 @@ class AsyncEyvanClient:
         self._client = self._transport.client
 
     async def _mutating_request(
-        self,
-        method: str,
-        path: str,
-        *,
-        idempotency_key: str | None,
-        params: QueryParams | None = None,
-        json: JsonObject | None = None,
-        content: bytes | None = None,
-        headers: HeaderMap | None = None,
+        self, method: str, path: str, *, idempotency_key: str | None, **kwargs: tp.Any
     ) -> httpx.Response:
-        """Submit a mutation through the shared retrying transport."""
+        return await self._transport.mutate(method, path, idempotency_key=idempotency_key, **kwargs)
 
-        return await self._transport.mutate(
-            method,
-            path,
-            idempotency_key=idempotency_key,
-            params=params,
-            json=json,
-            content=content,
-            headers=headers,
+    async def _mutate_model(
+        self, method: str, path: str, model: type[_ModelT], *, idempotency_key: str | None, **kwargs: tp.Any
+    ) -> _ModelT:
+        return model.model_validate(
+            (await self._mutating_request(method, path, idempotency_key=idempotency_key, **kwargs)).json()
         )
+
+    async def _get_model(
+        self, method: str, path: str, model: type[_ModelT], *, params: QueryParams | None = None
+    ) -> _ModelT:
+        return model.model_validate((await self._transport.request_checked(method, path, params=params)).json())
+
+    async def _get_list(
+        self, method: str, path: str, model: type[_ModelT], *, params: QueryParams | None = None
+    ) -> list[_ModelT]:
+        return [
+            model.model_validate(item)
+            for item in (await self._transport.request_checked(method, path, params=params)).json()
+        ]
 
     async def submit_workload(
-        self,
-        request: WorkloadSubmitRequest,
-        *,
-        idempotency_key: str | None = None,
+        self, request: WorkloadSubmitRequest, *, idempotency_key: str | None = None
     ) -> WorkloadRecord:
-        """Submit one typed workload definition."""
-
-        response = await self._mutating_request(
-            "POST",
-            "/api/v1/workloads",
-            json=model_json(request),
-            idempotency_key=idempotency_key,
+        return await self._mutate_model(
+            "POST", "/api/v1/workloads", WorkloadRecord, json=model_json(request), idempotency_key=idempotency_key
         )
-        return WorkloadRecord.model_validate(response.json())
 
     async def upload_managed_callable(
-        self,
-        artifact: CallableArtifact,
-        *,
-        org_id: str,
-        project_id: str,
+        self, artifact: CallableArtifact, *, org_id: str, project_id: str
     ) -> StoredCallableArtifact:
-        """Upload one content-addressed callable through Eyvan-managed storage."""
-
         response = await self._mutating_request(
             "PUT",
             f"/api/v1/artifacts/callables/{artifact.sha256}",
@@ -125,16 +110,7 @@ class AsyncEyvanClient:
         )
         return stored_callable_artifact(artifact, str(response.json()["uri"]))
 
-    async def upload_managed_workspace(
-        self,
-        payload: bytes,
-        sha256: str,
-        *,
-        org_id: str,
-        project_id: str,
-    ) -> str:
-        """Upload one content-addressed workspace bundle and return its URI."""
-
+    async def upload_managed_workspace(self, payload: bytes, sha256: str, *, org_id: str, project_id: str) -> str:
         response = await self._mutating_request(
             "PUT",
             f"/api/v1/artifacts/workspaces/{sha256}",
@@ -146,15 +122,13 @@ class AsyncEyvanClient:
         return str(response.json()["uri"])
 
     async def read_managed_artifact(self, uri: str, *, org_id: str, project_id: str) -> bytes:
-        """Read a managed result through the caller's authenticated project scope."""
-
-        object_id = managed_result_object_id(uri)
-        response = await self._transport.request_checked(
-            "GET",
-            f"/api/v1/artifacts/results/{object_id}",
-            params={"org_id": org_id, "project_id": project_id},
-        )
-        return response.content
+        return (
+            await self._transport.request_checked(
+                "GET",
+                f"/api/v1/artifacts/results/{managed_result_object_id(uri)}",
+                params={"org_id": org_id, "project_id": project_id},
+            )
+        ).content
 
     async def run(
         self,
@@ -164,66 +138,17 @@ class AsyncEyvanClient:
         *,
         org_id: str,
         project_id: str,
-        pods: int = 1,
-        zone: str | None = None,
-        name: str | None = None,
-        environment: tp.Mapping[str, str] | None = None,
-        secret_mounts: tp.Mapping[str, str] | None = None,
-        metadata: tp.Mapping[str, str] | None = None,
-        max_retries: int = DEFAULT_MAX_RETRIES,
-        max_failure_retries: int = 0,
-        max_preemption_retries: int = 10,
-        checkpointable: bool = False,
-        checkpoint_hook: str | None = None,
-        checkpoint_output_uri: str | None = None,
-        can_submit_children: bool = False,
-        priority_band: PriorityBand = PriorityBand.INTERACTIVE,
-        intra_band_priority: int = 0,
-        checkpoint_grace_seconds: int = 0,
-        estimated_duration_seconds: int = 3600,
-        named_assets: tuple[str, ...] = (),
-        dependencies: tuple[str, ...] = (),
-        setup: WorkloadSetup | None = None,
-        reclaim_policy: tp.Literal["requeue", "stop"] | None = None,
-        cross_region_transfer_policy: CrossRegionTransferPolicy | None = None,
         idempotency_key: str | None = None,
+        **options: tp.Any,
     ) -> WorkloadRecord:
-        """Queue a command on a configured fleet node type."""
-
-        request = pool_workload_request(
-            org_id=org_id,
-            project_id=project_id,
-            command=command,
-            pods=pods,
-            zone=zone,
-            name=name,
-            environment=environment,
-            secret_mounts=secret_mounts,
-            metadata=metadata,
-            max_retries=max_retries,
-            max_failure_retries=max_failure_retries,
-            max_preemption_retries=max_preemption_retries,
-            checkpointable=checkpointable,
-            checkpoint_hook=checkpoint_hook,
-            checkpoint_output_uri=checkpoint_output_uri,
-            can_submit_children=can_submit_children,
-            priority_band=priority_band,
-            intra_band_priority=intra_band_priority,
-            checkpoint_grace_seconds=checkpoint_grace_seconds,
-            estimated_duration_seconds=estimated_duration_seconds,
-            named_assets=named_assets,
-            dependencies=dependencies,
-            setup=setup,
-            reclaim_policy=reclaim_policy,
-            cross_region_transfer_policy=cross_region_transfer_policy,
-        )
-        response = await self._mutating_request(
+        req = pool_workload_request(org_id=org_id, project_id=project_id, command=command, **options)
+        return await self._mutate_model(
             "POST",
             f"/api/v1/fleets/{fleet_name}/node-types/{node_type}/workloads",
-            json=pool_request_json(request),
+            WorkloadRecord,
+            json=pool_request_json(req),
             idempotency_key=idempotency_key,
         )
-        return WorkloadRecord.model_validate(response.json())
 
     async def submit_pool_callable(
         self,
@@ -235,95 +160,44 @@ class AsyncEyvanClient:
         project_id: str,
         pods: int = 1,
         capacity_class: CapacityClass = CapacityClass.SPOT,
-        name: str | None = None,
-        environment: tp.Mapping[str, str] | None = None,
-        secret_mounts: tp.Mapping[str, str] | None = None,
-        metadata: tp.Mapping[str, str] | None = None,
-        max_retries: int = DEFAULT_MAX_RETRIES,
-        max_failure_retries: int = 0,
-        max_preemption_retries: int = 10,
-        checkpointable: bool = False,
-        checkpoint_hook: str | None = None,
-        checkpoint_output_uri: str | None = None,
-        can_submit_children: bool = False,
-        priority_band: PriorityBand = PriorityBand.INTERACTIVE,
-        intra_band_priority: int = 0,
-        checkpoint_grace_seconds: int = 0,
-        estimated_duration_seconds: int = 3600,
-        named_assets: tuple[str, ...] = (),
-        dependencies: tuple[str, ...] = (),
         atomic: bool = False,
-        tpu_chips: TpuChipRequest | None = None,
-        setup: WorkloadSetup | None = None,
-        reclaim_policy: tp.Literal["requeue", "stop"] | None = None,
-        cross_region_transfer_policy: CrossRegionTransferPolicy | None = None,
         idempotency_key: str | None = None,
+        **options: tp.Any,
     ) -> WorkloadRecord:
-        """Queue a trusted callable on the fleet pool matching an accelerator type."""
-
-        request = pool_callable_request(
+        req = pool_callable_request(
             org_id=org_id,
             project_id=project_id,
             accelerator_type=accelerator_type,
             pods=pods,
             atomic=atomic,
-            tpu_chips=tpu_chips,
             capacity_class=capacity_class,
             execution=execution,
-            name=name,
-            environment=environment,
-            secret_mounts=secret_mounts,
-            metadata=metadata,
-            max_retries=max_retries,
-            max_failure_retries=max_failure_retries,
-            max_preemption_retries=max_preemption_retries,
-            checkpointable=checkpointable,
-            checkpoint_hook=checkpoint_hook,
-            checkpoint_output_uri=checkpoint_output_uri,
-            can_submit_children=can_submit_children,
-            priority_band=priority_band,
-            intra_band_priority=intra_band_priority,
-            checkpoint_grace_seconds=checkpoint_grace_seconds,
-            estimated_duration_seconds=estimated_duration_seconds,
-            named_assets=named_assets,
-            dependencies=dependencies,
-            setup=setup,
-            reclaim_policy=reclaim_policy,
-            cross_region_transfer_policy=cross_region_transfer_policy,
+            **options,
         )
-        response = await self._mutating_request(
+        return await self._mutate_model(
             "POST",
             f"/api/v1/fleets/{fleet_name}/callables",
-            json=pool_request_json(request),
+            WorkloadRecord,
+            json=pool_request_json(req),
             idempotency_key=idempotency_key,
         )
-        return WorkloadRecord.model_validate(response.json())
 
     async def estimate_workload(self, request: WorkloadEstimateRequest) -> WorkloadEstimate:
-        """Ask what a workload would cost, before submitting anything.
-
-        Not a mutating request and no idempotency key: it writes nothing, so a
-        replay is just another read.
-        """
-
-        response = await self._transport.request_checked("POST", "/api/v1/workloads/estimate", json=model_json(request))
-        return WorkloadEstimate.model_validate(response.json())
+        return WorkloadEstimate.model_validate(
+            (
+                await self._transport.request_checked("POST", "/api/v1/workloads/estimate", json=model_json(request))
+            ).json()
+        )
 
     async def list_workloads(
-        self,
-        *,
-        org_id: str,
-        project_id: str,
-        state: WorkloadState | None = None,
+        self, *, org_id: str, project_id: str, state: WorkloadState | None = None
     ) -> list[WorkloadRecord]:
-        """List typed workloads visible in one project."""
-
-        response = await self._transport.request_checked(
+        return await self._get_list(
             "GET",
             "/api/v1/workloads",
+            WorkloadRecord,
             params=workload_list_params(org_id=org_id, project_id=project_id, state=state),
         )
-        return [WorkloadRecord.model_validate(item) for item in response.json()]
 
     async def list_capacity(
         self,
@@ -333,31 +207,19 @@ class AsyncEyvanClient:
         accelerator_type: str | None = None,
         capacity_class: CapacityClass | None = None,
     ) -> list[CapacityPoolResponse]:
-        """List enabled pools available to a workload scope, optionally filtered by accelerator shape."""
-
-        response = await self._transport.request_checked(
-            "GET",
-            "/api/v1/capacity",
-            params=capacity_list_params(
-                org_id=org_id,
-                project_id=project_id,
-                accelerator_type=accelerator_type,
-                capacity_class=capacity_class,
-            ),
+        params = capacity_list_params(
+            org_id=org_id, project_id=project_id, accelerator_type=accelerator_type, capacity_class=capacity_class
         )
-        return [CapacityPoolResponse.model_validate(item) for item in response.json()["pools"]]
+        return [
+            CapacityPoolResponse.model_validate(item)
+            for item in (await self._transport.request_checked("GET", "/api/v1/capacity", params=params)).json()["pools"]
+        ]
 
     async def get_workload(self, workload_id: str) -> WorkloadRecord:
-        """Return one typed workload record."""
-
-        response = await self._transport.request_checked("GET", f"/api/v1/workloads/{workload_id}")
-        return WorkloadRecord.model_validate(response.json())
+        return await self._get_model("GET", f"/api/v1/workloads/{workload_id}", WorkloadRecord)
 
     async def get_workload_progress(self, workload_id: str) -> WorkloadProgress:
-        """Return typed autoscaling and execution progress for one workload."""
-
-        response = await self._transport.request_checked("GET", f"/api/v1/workloads/{workload_id}/progress")
-        return WorkloadProgress.model_validate(response.json())
+        return await self._get_model("GET", f"/api/v1/workloads/{workload_id}/progress", WorkloadProgress)
 
     async def wait_workload(
         self,
@@ -367,77 +229,35 @@ class AsyncEyvanClient:
         poll_interval: float = 1.0,
         on_update: AsyncWorkloadObserver | None = None,
     ) -> WorkloadRecord:
-        """Wait asynchronously until a workload reaches a terminal durable state.
-
-        A control plane that cannot be reached is forgiven for
-        ``UNREACHABLE_GRACE_S`` -- the same grace the synchronous client
-        grants -- so a restart or a rolling deploy does not end the watching
-        while the durable workload keeps running unwatched.
-
-        Args:
-            workload_id: Durable workload identifier.
-            timeout: Maximum number of seconds to wait, or ``None`` to wait indefinitely.
-            poll_interval: Delay between control-plane observations.
-            on_update: Optional async observer invoked with every fetched workload record.
-        """
-
-        if timeout is not None and timeout < 0:
-            raise ValueError("timeout must be non-negative")
-        if poll_interval <= 0:
-            raise ValueError("poll_interval must be positive")
-        deadline = None if timeout is None else time.monotonic() + timeout
-        # Mirrors ``EyvanClient.wait_workload``: the workload is durable across
-        # a plane restart, a proxy hiccup, or a rolling deploy, so one dropped
-        # poll must not kill the watch. Only transport failures are forgiven;
-        # a 404 or a 403 is an answer and is raised at once.
-        unreachable_since: float | None = None
-        with read_deadline(deadline if timeout else None):
+        budget = WaitBudget(workload_id, timeout=timeout, poll_interval=poll_interval, grace_s=UNREACHABLE_GRACE_S)
+        with read_deadline(budget.active_deadline):
             while True:
-                if timeout and deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError(f"workload {workload_id!r} did not finish within {timeout:g} seconds")
+                budget.check_active_timeout()
                 try:
                     workload = await self.get_workload(workload_id)
                 except TimeoutError as exc:
-                    if not timeout or deadline is None or time.monotonic() < deadline:
-                        raise
-                    raise TimeoutError(f"workload {workload_id!r} did not finish within {timeout:g} seconds") from exc
+                    budget.handle_inner_timeout(exc)
+                    raise
                 except EyvanUnavailableError as exc:
-                    now = time.monotonic()
-                    if unreachable_since is None:
-                        unreachable_since = now
-                    elif now - unreachable_since >= UNREACHABLE_GRACE_S:
-                        raise
-                    if deadline is not None and now >= deadline:
-                        raise TimeoutError(
-                            f"workload {workload_id!r} did not finish within {timeout:g} seconds "
-                            "and the control plane is currently unreachable"
-                        ) from exc
-                    await asyncio.sleep(
-                        min(poll_interval, max((deadline - now) if deadline is not None else poll_interval, 0))
-                    )
+                    await asyncio.sleep(budget.record_unreachable(exc))
                     continue
-                unreachable_since = None
-                if timeout and deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError(f"workload {workload_id!r} did not finish within {timeout:g} seconds")
+                budget.unreachable_since = None
+                budget.check_active_timeout()
                 if on_update is not None:
-                    remaining = max(deadline - time.monotonic(), 0) if timeout and deadline is not None else None
+                    remaining = (
+                        max(budget.deadline - time.monotonic(), 0) if budget.active_deadline is not None else None
+                    )
                     try:
                         async with asyncio.timeout(remaining):
                             await on_update(workload)
                     except TimeoutError as exc:
-                        if not timeout or deadline is None or time.monotonic() < deadline:
-                            raise
-                        raise TimeoutError(
-                            f"workload {workload_id!r} did not finish within {timeout:g} seconds"
-                        ) from exc
-                if timeout and deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError(f"workload {workload_id!r} did not finish within {timeout:g} seconds")
+                        budget.handle_inner_timeout(exc)
+                        raise
+                budget.check_active_timeout()
                 if workload.state in TERMINAL_WORKLOAD_STATES:
                     return workload
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError(f"workload {workload_id!r} did not finish within {timeout:g} seconds")
-                delay = poll_interval if deadline is None else min(poll_interval, max(deadline - time.monotonic(), 0))
-                await asyncio.sleep(delay)
+                budget.check_any_timeout()
+                await asyncio.sleep(budget.next_delay())
 
     async def workload_action(
         self,
@@ -446,53 +266,33 @@ class AsyncEyvanClient:
         *,
         idempotency_key: str | None = None,
     ) -> WorkloadRecord:
-        """Apply a durable workload action."""
-
-        response = await self._mutating_request(
-            "POST",
-            f"/api/v1/workloads/{workload_id}/{action}",
-            idempotency_key=idempotency_key,
+        return await self._mutate_model(
+            "POST", f"/api/v1/workloads/{workload_id}/{action}", WorkloadRecord, idempotency_key=idempotency_key
         )
-        return WorkloadRecord.model_validate(response.json())
 
     async def workload_log_page(self, workload_id: str, *, after: str, limit: int) -> dict[str, tp.Any]:
-        """Read one page of a workload's archived output."""
-
-        response = await self._transport.request_checked(
-            "GET",
-            f"/api/v1/workloads/{workload_id}/log-page",
-            params={"after": after, "limit": limit},
-        )
-        return response.json()
+        return (
+            await self._transport.request_checked(
+                "GET", f"/api/v1/workloads/{workload_id}/log-page", params={"after": after, "limit": limit}
+            )
+        ).json()
 
     async def workload_logs(self, workload_id: str) -> str:
-        """Return currently available workload logs."""
-
-        response = await self._transport.request_checked("GET", f"/api/v1/workloads/{workload_id}/logs")
-        return response.text
+        return (await self._transport.request_checked("GET", f"/api/v1/workloads/{workload_id}/logs")).text
 
     async def force_finalize_preemption(
-        self,
-        command_id: str,
-        *,
-        reason: str,
-        idempotency_key: str | None = None,
+        self, command_id: str, *, reason: str, idempotency_key: str | None = None
     ) -> WorkloadRecord:
-        """Force finalization of one preemption command."""
-
-        response = await self._mutating_request(
+        return await self._mutate_model(
             "POST",
             f"/api/v1/preemptions/{command_id}/force-finalize",
+            WorkloadRecord,
             json={"reason": reason},
             idempotency_key=idempotency_key,
         )
-        return WorkloadRecord.model_validate(response.json())
 
     async def list_cells(self) -> list[CellRecord]:
-        """List registered execution cells."""
-
-        response = await self._transport.request_checked("GET", "/api/v1/cells")
-        return [CellRecord.model_validate(item) for item in response.json()]
+        return await self._get_list("GET", "/api/v1/cells", CellRecord)
 
     async def cell_action(
         self,
@@ -502,45 +302,29 @@ class AsyncEyvanClient:
         force: bool = False,
         idempotency_key: str | None = None,
     ) -> CellRecord:
-        """Drain or delete one execution cell."""
-
         method, path = cell_action_target(cell_id, action, force=force)
-        response = await self._mutating_request(method, path, idempotency_key=idempotency_key)
-        return CellRecord.model_validate(response.json())
+        return await self._mutate_model(method, path, CellRecord, idempotency_key=idempotency_key)
 
     async def list_leases(self, *, org_id: str, project_id: str) -> list[LeaseRecord]:
-        """List project capacity leases."""
-
-        response = await self._transport.request_checked(
-            "GET", "/api/v1/leases", params={"org_id": org_id, "project_id": project_id}
+        return await self._get_list(
+            "GET", "/api/v1/leases", LeaseRecord, params={"org_id": org_id, "project_id": project_id}
         )
-        return [LeaseRecord.model_validate(item) for item in response.json()]
 
     async def list_events(self, *, org_id: str, project_id: str, after_sequence: int = 0) -> list[AuditEvent]:
-        """List project audit events after a durable sequence number."""
-
-        response = await self._transport.request_checked(
+        return await self._get_list(
             "GET",
             "/api/v1/events",
+            AuditEvent,
             params={"org_id": org_id, "project_id": project_id, "after_sequence": after_sequence},
         )
-        return [AuditEvent.model_validate(item) for item in response.json()]
 
     async def list_budgets(self, *, org_id: str) -> list[BudgetRecord]:
-        """List organization budgets."""
-
-        response = await self._transport.request_checked("GET", "/api/v1/budgets", params={"org_id": org_id})
-        return [BudgetRecord.model_validate(item) for item in response.json()]
+        return await self._get_list("GET", "/api/v1/budgets", BudgetRecord, params={"org_id": org_id})
 
     async def list_policies(self, *, org_id: str) -> list[PolicyRecord]:
-        """List organization policies."""
-
-        response = await self._transport.request_checked("GET", "/api/v1/policies", params={"org_id": org_id})
-        return [PolicyRecord.model_validate(item) for item in response.json()]
+        return await self._get_list("GET", "/api/v1/policies", PolicyRecord, params={"org_id": org_id})
 
     async def aclose(self) -> None:
-        """Close the underlying asynchronous HTTP connection pool."""
-
         await self._transport.aclose()
 
     async def __aenter__(self) -> AsyncEyvanClient:

@@ -3,75 +3,184 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Shared constants, errors, and value types for the controller mixins."""
+"""Shared constants, errors, concurrency helpers, and value types for controller mixins."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import typing as tp
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 
+from eyvan import capacity as _cap
+from eyvan import records as rec
 from eyvan._internal.compat import StrEnum
-from eyvan.capacity import (
-    DEFINITIVE_CAPACITY_LOSS_STATUSES,
-    PENDING_CAPACITY_STATUSES,
-    QUEUED_CAPACITY_STATUSES,
-    CapacityStatus,
-)
+from eyvan._internal.json_types import JsonObject
 from eyvan.capacity.audit import CapacityReplacementReason
 from eyvan.capacity.drivers.base import ExecutionWorkloadStatus
-from eyvan.capacity.planning import (
-    cell_requires_replacement,
-)
-from eyvan.records import (
-    ACQUISITION_EXHAUSTED_SCHEDULING_REASON,
-    CapacityPoolRecord,
-    CellRecord,
-    CellState,
-    LeaseState,
-    OutboxState,
-    Principal,
-    ResourceHours,
-    Role,
-    RoleGrant,
-    WorkloadState,
-)
+from eyvan.capacity.planning import cell_requires_replacement
+from eyvan.secrets import redact_secret_material
+from eyvan.server.service.state import TERMINAL_WORKLOAD_STATES
 
 logger = logging.getLogger(__name__)
+_CS = rec.CellState
+_LS = rec.LeaseState
+_WS = rec.WorkloadState
+_OS = rec.OutboxState
+_ES = ExecutionWorkloadStatus
 
 _SHARED_TPU_QUOTA_SCHEDULING_REASON = "shared Spot TPU quota cannot fit this job's requested complete worker capacity"
-#: Said when every pool a workload accepts has failed to acquire capacity
-#: ``MAX_CONSECUTIVE_ACQUISITION_FAILURES`` times running. Lives in records so
-#: the progress route can say it too.
-_ACQUISITION_EXHAUSTED_SCHEDULING_REASON = ACQUISITION_EXHAUSTED_SCHEDULING_REASON
+_ACQUISITION_EXHAUSTED_SCHEDULING_REASON = rec.ACQUISITION_EXHAUSTED_SCHEDULING_REASON
+_SECRET_OUTPUT_SUPPRESSED = "output suppressed for secret-bearing execution"
 
-_PREEMPTION_TERMINAL_WORKLOAD_STATUSES = frozenset(
-    {
-        ExecutionWorkloadStatus.STOPPED,
-        ExecutionWorkloadStatus.FAILED,
-        ExecutionWorkloadStatus.SUCCEEDED,
-        ExecutionWorkloadStatus.LOST,
-        ExecutionWorkloadStatus.NOT_FOUND,
-    }
-)
-_RECOVERABLE_WORKLOAD_STATUSES = frozenset({ExecutionWorkloadStatus.PENDING, ExecutionWorkloadStatus.RUNNING})
-_PREEMPTION_OWNED_TERMINAL_WORKLOAD_STATUSES = frozenset(
-    {
-        ExecutionWorkloadStatus.SUCCEEDED,
-        ExecutionWorkloadStatus.FAILED,
-        ExecutionWorkloadStatus.STOPPED,
-        ExecutionWorkloadStatus.LOST,
-        ExecutionWorkloadStatus.NOT_FOUND,
-    }
-)
-_RETRIABLE_OUTBOX_STATES = frozenset({OutboxState.PENDING, OutboxState.PROCESSING, OutboxState.FAILED})
+_PREEMPTION_TERMINAL_WORKLOAD_STATUSES = frozenset({_ES.STOPPED, _ES.FAILED, _ES.SUCCEEDED, _ES.LOST, _ES.NOT_FOUND})
+_PREEMPTION_OWNED_TERMINAL_WORKLOAD_STATUSES = _PREEMPTION_TERMINAL_WORKLOAD_STATUSES
+_RECOVERABLE_WORKLOAD_STATUSES = frozenset({_ES.PENDING, _ES.RUNNING})
+_RETRIABLE_OUTBOX_STATES = frozenset({_OS.PENDING, _OS.PROCESSING, _OS.FAILED})
 _ACTIVE_CAPACITY_APPLY_STATES = _RETRIABLE_OUTBOX_STATES
 _CAPACITY_APPLY_PROVIDER_RPC_STARTED_KEY = "provider_rpc_started"
+
+_LIVE_WORKLOAD_STATES: tp.Final[frozenset[rec.WorkloadState]] = frozenset(
+    {_WS.LEASED, _WS.DISPATCHING, _WS.RUNNING, _WS.CHECKPOINTING, _WS.CANCELLING}
+)
+_NON_DELETED_CELL_STATES: tp.Final[frozenset[rec.CellState]] = frozenset(s for s in _CS if s is not _CS.DELETED)
+_OBSERVABLE_CELL_STATES: tp.Final[frozenset[rec.CellState]] = frozenset({_CS.REGISTERING, _CS.READY, _CS.UNAVAILABLE})
+_NON_TERMINAL_WORKLOAD_STATES: tp.Final[frozenset[rec.WorkloadState]] = frozenset(
+    s for s in _WS if s not in TERMINAL_WORKLOAD_STATES
+)
+_PREEMPT_WL_STATES: tp.Final[frozenset[rec.WorkloadState]] = frozenset({_WS.CHECKPOINTING, _WS.CANCELLING})
+_PREEMPT_LEASE_STATES: tp.Final[frozenset[rec.LeaseState]] = frozenset({_LS.REVOKING, _LS.QUARANTINED})
+_QUARANTINABLE_LEASE_STATES: tp.Final[frozenset[rec.LeaseState]] = frozenset({_LS.PENDING, _LS.ACTIVE, _LS.REVOKING})
+
+_T = tp.TypeVar("_T")
+_R = tp.TypeVar("_R")
+
+
+async def run_bounded(items: tp.Iterable[_T], fn: tp.Callable[[_T], tp.Awaitable[_R]], *, concurrency: int) -> list[_R]:
+    batch = list(items)
+    if not batch:
+        return []
+    if concurrency <= 1 or len(batch) == 1:
+        return [await fn(item) for item in batch]
+    gate = asyncio.Semaphore(concurrency)
+
+    async def _one(item: _T) -> _R:
+        async with gate:
+            return await fn(item)
+
+    return list(await asyncio.gather(*(_one(item) for item in batch)))
+
+
+async def drain_tasks(tasks: tp.Iterable[asyncio.Task[tp.Any]], *, timeout_s: float) -> None:
+    pending = [task for task in tasks if not task.done()]
+    if not pending:
+        return
+    _done, unfinished = await asyncio.wait(pending, timeout=timeout_s)
+    for task in unfinished:
+        task.cancel()
+    if unfinished:
+        await asyncio.gather(*unfinished, return_exceptions=True)
+
+
+async def poll_until(
+    probe: tp.Callable[[], tp.Awaitable[_R]],
+    *,
+    is_done: tp.Callable[[_R], bool],
+    timeout_s: float,
+    poll_s: float,
+    timeout_msg: str | None = None,
+) -> tuple[_R, bool]:
+    loop = asyncio.get_running_loop()
+    if timeout_s <= 0:
+        res = await probe()
+        return res, is_done(res)
+    deadline = loop.time() + timeout_s
+    while True:
+        res = await probe()
+        if is_done(res):
+            return res, True
+        if (remaining := deadline - loop.time()) <= 0:
+            if timeout_msg is not None:
+                raise TimeoutError(timeout_msg)
+            return res, False
+        await asyncio.sleep(min(poll_s, remaining))
+
+
+async def load_missing_records(
+    existing: dict[str, _T], needed_ids: tp.Iterable[str], getter: tp.Callable[[str], tp.Awaitable[_T | None]]
+) -> dict[str, _T]:
+    for item_id in sorted(set(needed_ids) - existing.keys()):
+        if (found := await getter(item_id)) is not None:
+            existing[item_id] = found
+    return existing
+
+
+def redact_for_workload(workload: rec.WorkloadRecord | None, text: str) -> str:
+    return (
+        _SECRET_OUTPUT_SUPPRESSED
+        if workload is not None and workload.spec.secret_mounts
+        else redact_secret_material(text)
+    )
+
+
+def new_audit_event(
+    *,
+    actor: str,
+    org_id: str | None = None,
+    project_id: str | None = None,
+    entity_type: str,
+    entity_id: str,
+    action: str,
+    previous_state: str | None = None,
+    new_state: str | None = None,
+    payload: JsonObject | None = None,
+) -> rec.AuditEvent:
+    return rec.AuditEvent(
+        id=f"evt_{uuid.uuid4().hex}",
+        actor=actor,
+        org_id=org_id,
+        project_id=project_id,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        action=action,
+        previous_state=previous_state,
+        new_state=new_state,
+        payload=payload or {},
+    )
+
+
+class _LeaderCycleCache:
+    """Short-lived per-cycle read cache invalidated on revision bumps or mutations."""
+
+    __slots__ = ("_entries",)
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[int | None, tp.Any]] = {}
+
+    def get(self, key: str, revision: int | None) -> tuple[bool, tp.Any]:
+        if revision is None or (entry := self._entries.get(key)) is None:
+            return False, None
+        cached_rev, value = entry
+        if cached_rev != revision:
+            del self._entries[key]
+            return False, None
+        return True, value
+
+    def set(self, key: str, value: tp.Any, revision: int | None) -> None:
+        if revision is not None:
+            self._entries[key] = (revision, value)
+
+    def invalidate(self, *keys: str) -> None:
+        if not keys:
+            self._entries.clear()
+        else:
+            for key in keys:
+                self._entries.pop(key, None)
 
 
 class _FleetCapacityGate:
@@ -85,21 +194,12 @@ class _FleetCapacityGate:
 
     @asynccontextmanager
     async def operation(self) -> tp.AsyncIterator[None]:
-        """Admit one normal cell operation unless a fleet mutation is closing."""
-
         async with self._condition:
             await self._condition.wait_for(lambda: not self._closing)
         yield
 
     @asynccontextmanager
     async def mutation(self) -> tp.AsyncIterator[None]:
-        """Serialize a short autoscaler state write with fleet configuration changes.
-
-        Provider RPCs use :meth:`operation` so fleet shutdown never waits for
-        a long cloud request. This narrower scope covers only transactional
-        autoscaler writes that must not race a pool-template replacement.
-        """
-
         async with self._condition:
             await self._condition.wait_for(lambda: not self._closing)
             self._active_mutations += 1
@@ -113,14 +213,11 @@ class _FleetCapacityGate:
 
     @asynccontextmanager
     async def closing(self) -> tp.AsyncIterator[None]:
-        """Block new cell work while a fleet mutation is persisted."""
-
         async with self._writer_lock:
             is_closing = False
             try:
                 async with self._condition:
-                    self._closing = True
-                    is_closing = True
+                    self._closing = is_closing = True
                     await self._condition.wait_for(lambda: self._active_mutations == 0)
                 yield
             finally:
@@ -135,8 +232,6 @@ class StaleOutboxCommand(RuntimeError):
 
 
 class CapacityApplySuperseded(StaleOutboxCommand):
-    """A capacity apply no longer has a live desired cell to provision."""
-
     def __init__(self, message: str, *, provider_diagnostic: str | None = None) -> None:
         super().__init__(message)
         self.provider_diagnostic = provider_diagnostic
@@ -147,26 +242,19 @@ class PreemptionCheckpointError(RuntimeError):
 
 
 class _PreemptionVictimOutcome(StrEnum):
-    """Durable settlement result for one preemption victim."""
-
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     PREEMPTED = "preempted"
 
 
 class _ProviderPhaseGroup(StrEnum):
-    """Groups provider phases whose timeout budget must be continuous."""
-
     REQUESTING = "REQUESTING"
     QUEUED = "QUEUED"
     PROVISIONING = "PROVISIONING"
 
 
 class _PreemptionVictim(BaseModel):
-    """Strict durable identity and rollback state for one preemption victim."""
-
     model_config = ConfigDict(extra="forbid", frozen=True)
-
     workload_id: str = Field(min_length=1, max_length=96)
     lease_id: str = Field(min_length=1, max_length=96)
     cell_id: str = Field(min_length=1, max_length=96)
@@ -175,124 +263,65 @@ class _PreemptionVictim(BaseModel):
     grace_period_seconds: int = Field(ge=0, strict=True)
     hook: str | None
     output_uri: str | None
-    workload_state: WorkloadState
-    lease_state: LeaseState
+    workload_state: rec.WorkloadState
+    lease_state: rec.LeaseState
 
     @model_validator(mode="after")
     def validate_restore_states(self) -> _PreemptionVictim:
-        if self.workload_state not in {
-            WorkloadState.LEASED,
-            WorkloadState.DISPATCHING,
-            WorkloadState.RUNNING,
-        }:
+        if self.workload_state not in {_WS.LEASED, _WS.DISPATCHING, _WS.RUNNING}:
             raise ValueError("preemption victim has an invalid workload restore state")
-        if self.lease_state not in {LeaseState.PENDING, LeaseState.ACTIVE, LeaseState.QUARANTINED}:
+        if self.lease_state not in {_LS.PENDING, _LS.ACTIVE, _LS.QUARANTINED}:
             raise ValueError("preemption victim has an invalid lease restore state")
         return self
 
 
 class _DispatchLeaseMembership(BaseModel):
-    """Validated lease membership that a workload-dispatch command may submit."""
-
     model_config = ConfigDict(extra="ignore", frozen=True)
-
     lease_id: str = Field(min_length=1, max_length=96)
     lease_ids: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def validate_membership(self) -> _DispatchLeaseMembership:
-        if not self.lease_ids:
-            return self
-        if len(self.lease_ids) < 2:
-            raise ValueError("dispatch lease_ids must contain a complete group")
-        if len(self.lease_ids) != len(set(self.lease_ids)):
-            raise ValueError("dispatch lease_ids must not contain duplicates")
-        if self.lease_ids[0] != self.lease_id:
-            raise ValueError("dispatch leader lease must be the first group member")
+        if self.lease_ids:
+            if len(self.lease_ids) < 2:
+                raise ValueError("dispatch lease_ids must contain a complete group")
+            if len(self.lease_ids) != len(set(self.lease_ids)):
+                raise ValueError("dispatch lease_ids must not contain duplicates")
+            if self.lease_ids[0] != self.lease_id:
+                raise ValueError("dispatch leader lease must be the first group member")
         return self
 
     @property
     def ids(self) -> tuple[str, ...]:
-        """Return the actual single-cell or group dispatch membership."""
-
         return self.lease_ids or (self.lease_id,)
 
 
 class _PreemptionCheckpointUris(RootModel[dict[str, str | None]]):
-    """Validated durable checkpoint outputs keyed by victim workload ID."""
+    pass
 
 
 class _PreemptionVictimOutcomes(RootModel[dict[str, _PreemptionVictimOutcome]]):
-    """Validated durable terminal outcomes keyed by victim lease ID."""
+    pass
 
 
 class _PreemptionStoppedVictims(RootModel[list[str]]):
-    """Validated durable ordered set of stopped victim lease IDs."""
-
-
-#: Workload states that hold, or are about to hold, real capacity. Shared so the
-#: observation loop and the orphan sweep cannot drift apart -- a state one considers
-#: live and the other does not is a workload nothing ever settles.
-_LIVE_WORKLOAD_STATES: tp.Final[frozenset[WorkloadState]] = frozenset(
-    {
-        WorkloadState.LEASED,
-        WorkloadState.DISPATCHING,
-        WorkloadState.RUNNING,
-        WorkloadState.CHECKPOINTING,
-        WorkloadState.CANCELLING,
-    }
-)
+    pass
 
 
 @dataclass(frozen=True, slots=True)
 class LeaderPhase:
-    """One step of the leader cycle, with the policy it needs to run.
-
-    Interval semantics differ per phase and are therefore declared per phase rather
-    than inferred: a zero ``cell_reconcile_interval_s`` has always meant "every
-    cycle", while a zero ``retention_interval_s`` is documented as "disabled".
-    """
-
     name: str
     run: tp.Callable[[], tp.Awaitable[object]]
-    #: None runs the phase every cycle; a number gives it its own slower cadence.
     interval_s: float | None = None
     zero_interval_disables: bool = False
-    #: Phases this one reads the results of. If any of them failed in this cycle,
-    #: this phase is skipped with that reason rather than run against a view it
-    #: was told not to trust.
-    #:
-    #: Every phase's failure is contained either way. The previous design let a
-    #: phase propagate instead, which stopped the whole rest of the cycle -- and
-    #: since the phases that release capacity and settle billing run in the
-    #: middle of that list, one failure upstream of them meant an accelerator
-    #: nobody stopped paying for. That happened to a live v5p-16 multislice.
-    #:
-    #: The safety the old behaviour bought is kept and made explicit: a phase
-    #: that *commits* work against the plane's view names the observations it
-    #: depends on, and is skipped when they are stale. A phase that gives
-    #: capacity back names nothing, because reclaiming is safe on any view and
-    #: not reclaiming is the expensive mistake.
     requires: tuple[str, ...] = ()
-    #: Run outside the cycle instead of inside it. The cycle starts the phase and
-    #: moves on; a pass still running when the phase is next due is not started
-    #: again. Only for phases no other phase ``requires`` and whose writes are
-    #: safe against the phases that run meanwhile -- the cycle cannot see their
-    #: failures in the pass that caused them.
     background: bool = False
+    invalidates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class _LaunchedCheckpointHook:
-    """A checkpoint hook unit this attempt started and therefore owns.
-
-    In-memory only, and deliberately so: it is scoped to a single execution of
-    the checkpointing phase, which is the only window in which an orphaned hook
-    can exist. A crash mid-phase leaves the plan in ``checkpointing`` for the
-    next leader to re-drive, and the hook's own fence rejects a stale writer.
-    """
-
-    cell: CellRecord
+    cell: rec.CellRecord
     remote_id: str
     lease_id: str
     generation: int
@@ -300,27 +329,11 @@ class _LaunchedCheckpointHook:
 
 
 class LeaderElector(tp.Protocol):
-    """Exclusive ownership for global scheduling decisions."""
-
     async def acquire(self) -> bool: ...
-
     async def release(self) -> None: ...
 
 
 class _UnreachableAgentBackoff:
-    """Space out retries to cell agents that cannot be reached at all.
-
-    An agent that refuses connections answered nothing, so the observation path
-    already writes nothing for it -- but it still asked every
-    ``cell_reconcile_interval_s`` forever and logged twice per ask. Each
-    consecutive failure doubles the wait, up to ``max_s``; one answer clears it.
-
-    Held in memory and keyed by cell *and* generation: a restart or a recreated
-    cell starts from a prompt retry, which can only make the plane notice a
-    recovery sooner. Skipping an observation changes no record, so a dead
-    agent's cell still retires on its provider timeouts exactly as before.
-    """
-
     def __init__(self, *, base_s: float, max_s: float) -> None:
         self._base_s = base_s
         self._max_s = max_s
@@ -330,46 +343,30 @@ class _UnreachableAgentBackoff:
     def enabled(self) -> bool:
         return self._base_s > 0 and self._max_s > 0
 
-    def ready(self, cell: CellRecord, now: datetime) -> bool:
-        """Return whether this cell's agent may be asked again at ``now``."""
-
+    def ready(self, cell: rec.CellRecord, now: datetime) -> bool:
         entry = self._failures.get((cell.id, cell.generation))
         return entry is None or not self.enabled or now >= entry[1]
 
-    def backing_off(self, cell: CellRecord) -> bool:
-        """Return whether the most recent ask of this cell's agent failed to connect."""
-
+    def backing_off(self, cell: rec.CellRecord) -> bool:
         return (cell.id, cell.generation) in self._failures
 
-    def failed(self, cell: CellRecord, now: datetime) -> bool:
-        """Record one unreachable ask; return True only for the first in a streak."""
-
+    def failed(self, cell: rec.CellRecord, now: datetime) -> bool:
         key = (cell.id, cell.generation)
         count = self._failures[key][0] + 1 if key in self._failures else 1
-        # One refused connection is a blip -- an agent restarting -- so the next
-        # ordinary pass still asks. Waiting starts with the second in a row.
-        delay_s = 0.0
-        if self.enabled and count > 1:
-            delay_s = min(self._max_s, self._base_s * 2 ** min(count - 2, 30))
+        delay_s = min(self._max_s, self._base_s * 2 ** min(count - 2, 30)) if self.enabled and count > 1 else 0.0
         self._failures[key] = (count, now + timedelta(seconds=delay_s))
         return count == 1
 
-    def succeeded(self, cell: CellRecord) -> bool:
-        """Clear a streak; return True when the agent had been unreachable."""
-
+    def succeeded(self, cell: rec.CellRecord) -> bool:
         return self._failures.pop((cell.id, cell.generation), None) is not None
 
     def retain(self, keys: tp.Collection[tuple[str, int]]) -> None:
-        """Forget cells that are no longer observed, so the map cannot grow with churn."""
-
-        for key in [key for key in self._failures if key not in keys]:
+        for key in [k for k in self._failures if k not in keys]:
             del self._failures[key]
 
 
 @dataclass(slots=True)
 class _StaleBuildScopeState:
-    """Tracks whether stale-build recycling on one pool or endpoint is converging."""
-
     signature: tuple[str, str]
     first_drain_at: datetime
     drained_cell_ids: set[str]
@@ -378,110 +375,62 @@ class _StaleBuildScopeState:
 
 
 class _StaleBuildRecycleBreaker:
-    """Stop automatic stale-build recycling from entering an infinite churn loop.
-
-    Draining a stale cell only helps when the replacement comes back on the
-    plane's current build. When a persistent cell agent runs an older build (or
-    a pool stages a stale worker wheel), draining cell-0001 causes the
-    autoscaler to create cell-0002 with the exact same stale digest, which
-    immediately drains again -- churning thousands of cells, bloating
-    control-plane state, and starving API reads.
-
-    Recording ``first_drain_at`` per ``(scope, signature)`` distinguishes
-    pre-existing stale siblings (``cell.created_at <= first_drain_at``) from a
-    freshly provisioned replacement (``cell.created_at > first_drain_at``). If
-    a replacement arrives still carrying the same skew signature, automatic
-    recycling pauses with exponential backoff until the skew changes or a
-    healthy cell proves recovery.
-    """
-
     def __init__(self, *, base_s: float = 600.0, max_s: float = 3600.0) -> None:
         self._base_s = base_s
         self._max_s = max_s
         self._scopes: dict[str, _StaleBuildScopeState] = {}
 
     @staticmethod
-    def scope_for(cell: CellRecord) -> str:
-        """Identify the provisioning scope whose replacements share an agent or pool."""
-
-        if cell.pool_id:
-            return f"pool:{cell.pool_id}"
-        if cell.endpoint:
-            return f"endpoint:{cell.endpoint}"
-        return f"cell:{cell.id}"
+    def scope_for(cell: rec.CellRecord) -> str:
+        return (
+            f"pool:{cell.pool_id}"
+            if cell.pool_id
+            else (f"endpoint:{cell.endpoint}" if cell.endpoint else f"cell:{cell.id}")
+        )
 
     @staticmethod
     def _is_agent_only_skew(description: str) -> bool:
         return description.startswith("agent ") and "worker " not in description
 
     def record_healthy_scopes(self, scopes: tp.Iterable[str]) -> None:
-        """Reset breaker state for scopes where all observed ready cells match head."""
-
         for scope in scopes:
             self._scopes.pop(scope, None)
 
     def should_drain(
-        self,
-        cell: CellRecord,
-        *,
-        signature: tuple[str, str],
-        now: datetime,
+        self, cell: rec.CellRecord, *, signature: tuple[str, str], now: datetime
     ) -> tuple[bool, float, bool]:
-        """Return ``(allow_drain, retry_after_s, should_warn)`` for one stale cell."""
-
-        scope = self.scope_for(cell)
-        state = self._scopes.get(scope)
-        if state is None or state.signature != signature:
-            return True, 0.0, False
-        if cell.id in state.drained_cell_ids:
+        state = self._scopes.get(self.scope_for(cell))
+        if state is None or state.signature != signature or cell.id in state.drained_cell_ids:
             return True, 0.0, False
         if cell.created_at <= state.first_drain_at and state.suppressed_until is None:
             return True, 0.0, False
-
-        # A replacement created after our first drain came back with the exact
-        # same stale signature -- recycling this scope is not clearing the skew.
         if state.suppressed_until is not None and now < state.suppressed_until:
             return False, max(0.0, (state.suppressed_until - now).total_seconds()), False
-
-        _head_digest, description = signature
-        if state.suppressed_until is not None and not self._is_agent_only_skew(description):
-            # Backoff elapsed for a worker-build skew: allow one probe recycle
-            # in case a newer worker wheel was staged since the last check.
+        if state.suppressed_until is not None and not self._is_agent_only_skew(signature[1]):
             state.first_drain_at = max(now, cell.created_at)
             state.suppressed_until = None
             return True, 0.0, False
-
         state.suppression_count += 1
         delay_s = min(self._max_s, self._base_s * (2 ** min(state.suppression_count - 1, 10)))
         state.suppressed_until = now + timedelta(seconds=delay_s)
         return False, delay_s, True
 
-    def record_drained(self, cell: CellRecord, *, signature: tuple[str, str], now: datetime) -> None:
-        """Record that ``cell`` was drained for ``signature``."""
-
+    def record_drained(self, cell: rec.CellRecord, *, signature: tuple[str, str], now: datetime) -> None:
         scope = self.scope_for(cell)
         state = self._scopes.get(scope)
         if state is None or state.signature != signature:
-            self._scopes[scope] = _StaleBuildScopeState(
-                signature=signature,
-                first_drain_at=max(now, cell.created_at),
-                drained_cell_ids={cell.id},
-            )
+            self._scopes[scope] = _StaleBuildScopeState(signature, max(now, cell.created_at), {cell.id})
             return
         state.drained_cell_ids.add(cell.id)
         if cell.created_at > state.first_drain_at:
             state.first_drain_at = cell.created_at
 
     def retain_scopes(self, active_scopes: tp.Collection[str]) -> None:
-        """Forget scopes with no live cells so memory stays bounded."""
-
-        for scope in [key for key in self._scopes if key not in active_scopes]:
+        for scope in [k for k in self._scopes if k not in active_scopes]:
             del self._scopes[scope]
 
 
 class SingleProcessLeader:
-    """Leader implementation for the in-memory development repository."""
-
     async def acquire(self) -> bool:
         return True
 
@@ -489,29 +438,27 @@ class SingleProcessLeader:
         return None
 
 
-def _system_principal() -> Principal:
-    return Principal(subject="eyvan-controller", grants=(RoleGrant(role=Role.FLEET_ADMIN),))
+def _system_principal() -> rec.Principal:
+    return rec.Principal(subject="eyvan-controller", grants=(rec.RoleGrant(role=rec.Role.FLEET_ADMIN),))
 
 
-def _api_resources(resources) -> ResourceHours:
+def _api_resources(resources) -> rec.ResourceHours:
     values = {name: float(value) for name, value in resources.items()}
     known = {name: values.pop(name, 0) for name in ("cpu", "memory_gib", "gpu", "tpu")}
-    return ResourceHours(**known, custom=values)
+    return rec.ResourceHours(**known, custom=values)
 
 
-def _provider_phase_group(
-    phase: CapacityStatus | None,
-) -> CapacityStatus | _ProviderPhaseGroup | None:
-    if phase is CapacityStatus.REQUESTING:
+def _provider_phase_group(phase: _cap.CapacityStatus | None) -> _cap.CapacityStatus | _ProviderPhaseGroup | None:
+    if phase is _cap.CapacityStatus.REQUESTING:
         return _ProviderPhaseGroup.REQUESTING
-    if phase in QUEUED_CAPACITY_STATUSES:
+    if phase in _cap.QUEUED_CAPACITY_STATUSES:
         return _ProviderPhaseGroup.QUEUED
-    if phase in PENDING_CAPACITY_STATUSES:
+    if phase in _cap.PENDING_CAPACITY_STATUSES:
         return _ProviderPhaseGroup.PROVISIONING
     return phase
 
 
-def _provider_phase_start(cell: CellRecord, remote_state: CapacityStatus, observed_at: datetime) -> datetime:
+def _provider_phase_start(cell: rec.CellRecord, remote_state: _cap.CapacityStatus, observed_at: datetime) -> datetime:
     if cell.provider_phase_started_at is not None and _provider_phase_group(
         cell.provider_phase
     ) == _provider_phase_group(remote_state):
@@ -519,13 +466,13 @@ def _provider_phase_start(cell: CellRecord, remote_state: CapacityStatus, observ
     return observed_at
 
 
-def _replacement_reason(cell: CellRecord, pool: CapacityPoolRecord) -> CapacityReplacementReason:
-    """Return why a non-supplying cell must be retired before replacement."""
-
-    if cell.provider_phase in DEFINITIVE_CAPACITY_LOSS_STATUSES:
+def _replacement_reason(cell: rec.CellRecord, pool: rec.CapacityPoolRecord) -> CapacityReplacementReason:
+    if cell.provider_phase in _cap.DEFINITIVE_CAPACITY_LOSS_STATUSES:
         return CapacityReplacementReason.PROVIDER_LOST
     if cell_requires_replacement(cell, pool):
         return CapacityReplacementReason.TEMPLATE_CHANGED
-    if cell.state is CellState.REGISTERING:
-        return CapacityReplacementReason.PROVISIONING_TIMEOUT
-    return CapacityReplacementReason.UNHEALTHY
+    return (
+        CapacityReplacementReason.PROVISIONING_TIMEOUT
+        if cell.state is _CS.REGISTERING
+        else CapacityReplacementReason.UNHEALTHY
+    )

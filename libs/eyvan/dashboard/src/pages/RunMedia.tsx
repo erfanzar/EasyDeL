@@ -3,584 +3,396 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Check, ChevronDown, ChevronLeft, ChevronRight, Code2, Copy, Eye, FileText, Search, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Code2, Eye, FileText } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { BlobMedia, type BlobLoader } from "../components/BlobMedia";
-import { EmptyState } from "../components/EmptyState";
-import { LoadingState } from "../components/PageState";
 import { StepPicker } from "../components/StepPicker";
-import { TrackingState } from "../components/TrackingState";
-import { copyTextToClipboard } from "../lib/clipboard";
-import type {
-  BlobRef,
-  RunDetail,
-  RunMediaOptions,
-  RunMediaResponse,
-  RunTable,
-  RunTableKeys,
-  RunTableOptions,
-  RunTableResponse,
-  TableCell,
-} from "../types";
+import type * as T from "../types";
+import * as U from "../components/ui";
 
 export interface MediaLoaders {
-  loadTable: (id: string, options: RunTableOptions, signal: AbortSignal) => Promise<RunTableResponse>;
-  loadMedia: (id: string, options: RunMediaOptions, signal: AbortSignal) => Promise<RunMediaResponse>;
+  loadTable: (id: string, options: T.RunTableOptions, signal: AbortSignal) => Promise<T.RunTableResponse>;
+  loadMedia: (id: string, options: T.RunMediaOptions, signal: AbortSignal) => Promise<T.RunMediaResponse>;
   loadBlob: BlobLoader;
 }
 
-const DEFAULT_PAGE_SIZE = 25;
-const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
-const LONG_CELL_CHAR_THRESHOLD = 120;
-const SHORT_SCALAR_CHAR_THRESHOLD = 60;
-const PREVIEW_MAX_CHARS = 600;
+const PAGE_SIZES = ["25", "50", "100"] as const;
+const isBlob = (v: T.TableCell): v is T.BlobRef => typeof v === "object" && v !== null && "sha256" in v;
+const isLong = (v: T.TableCell) =>
+  v != null &&
+  typeof v !== "number" &&
+  typeof v !== "boolean" &&
+  !isBlob(v) &&
+  (typeof v === "object" || v.length > 120 || /[\r\n]/.test(v));
+const isScalar = (v: T.TableCell) =>
+  v == null ||
+  typeof v === "number" ||
+  typeof v === "boolean" ||
+  (!isBlob(v) && typeof v !== "object" && !/[\r\n]/.test(v) && v.length <= 60);
+const rawOf = (c: T.TableCell) => (c == null ? "—" : typeof c === "object" ? JSON.stringify(c, null, 2) : String(c));
+const searchOf = (c: T.TableCell) =>
+  c == null
+    ? ""
+    : isBlob(c)
+      ? `blob ${c.content_type} ${c.sha256}`
+      : typeof c === "object"
+        ? JSON.stringify(c)
+        : String(c);
+const fmtChars = (n: number) =>
+  n >= 1_000_000
+    ? `${(n / 1_000_000).toFixed(2)}M chars`
+    : n >= 1_000
+      ? `${(n / 1_000).toFixed(1)}k chars`
+      : U.plural(n, "char");
 
-interface IndexedRow {
-  origIndex: number;
-  cells: TableCell[];
-}
-
-function isBlob(value: TableCell): value is BlobRef {
-  return typeof value === "object" && value !== null && "sha256" in value;
-}
-
-function isLongOrMultilineCell(value: TableCell): boolean {
-  if (value === null || value === undefined || typeof value === "number" || typeof value === "boolean") return false;
-  if (isBlob(value)) return false;
-  if (typeof value === "object") return true;
-  return value.length > LONG_CELL_CHAR_THRESHOLD || value.includes("\n") || value.includes("\r");
-}
-
-function isCompactScalarCell(value: TableCell): boolean {
-  if (value === null || value === undefined || typeof value === "number" || typeof value === "boolean") return true;
-  if (isBlob(value) || typeof value === "object") return false;
-  return !value.includes("\n") && !value.includes("\r") && value.length <= SHORT_SCALAR_CHAR_THRESHOLD;
-}
-
-function tryFormatPrettyJson(text: string): { formatted: string; isJson: boolean } {
-  const trimmed = text.trim();
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")))
-  ) {
+function prettyJson(text: string): { formatted: string; isJson: boolean } {
+  const t = text.trim();
+  if (t.length >= 2 && ((t[0] === "{" && t.endsWith("}")) || (t[0] === "[" && t.endsWith("]")))) {
     try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (parsed !== null && typeof parsed === "object") {
-        return { formatted: JSON.stringify(parsed, null, 2), isJson: true };
-      }
+      const p: unknown = JSON.parse(t);
+      if (p !== null && typeof p === "object") return { formatted: JSON.stringify(p, null, 2), isJson: true };
     } catch {
-      // Not valid JSON; render verbatim.
+      /* literal text */
     }
   }
   return { formatted: text, isJson: false };
 }
 
-function cellRawText(cell: TableCell): string {
-  if (cell === null || cell === undefined) return "—";
-  if (typeof cell === "object") return JSON.stringify(cell, null, 2);
-  return String(cell);
-}
-
-function cellSearchText(cell: TableCell): string {
-  if (cell === null || cell === undefined) return "";
-  if (isBlob(cell)) return `blob ${cell.content_type} ${cell.sha256}`;
-  if (typeof cell === "object") return JSON.stringify(cell);
-  return String(cell);
-}
-
-function formatCharCount(length: number): string {
-  if (length >= 1_000_000) return `${(length / 1_000_000).toFixed(2)}M chars`;
-  if (length >= 1_000) return `${(length / 1_000).toFixed(1)}k chars`;
-  return `${length} ${length === 1 ? "char" : "chars"}`;
-}
-
-function formatLineCount(text: string): string {
-  const count = text.split(/\r?\n/).length;
-  return `${count.toLocaleString()} ${count === 1 ? "line" : "lines"}`;
-}
-
-function formatPreviewText(text: string): string {
-  if (text.length <= PREVIEW_MAX_CHARS) return text;
-  return `${text.slice(0, PREVIEW_MAX_CHARS)}…`;
-}
-
-function buildRowJson(columns: string[], cells: TableCell[]): string {
-  const record: Record<string, TableCell> = {};
-  const count = Math.max(columns.length, cells.length);
-  for (let idx = 0; idx < count; idx += 1) {
-    const key = columns[idx] ?? `column_${idx + 1}`;
-    record[key] = idx < cells.length ? cells[idx] : null;
-  }
-  return JSON.stringify(record, null, 2);
-}
-
-function CopyActionButton({
-  text,
-  label,
-  copiedLabel,
-  ariaLabel,
-  className = "parsed-copy-btn",
-}: {
-  text: string;
-  label: string;
-  copiedLabel: string;
-  ariaLabel: string;
-  className?: string;
+function NativeDialog(p: {
+  cls: string;
+  aria: string;
+  onClose: () => void;
+  backdropClose?: boolean;
+  onKeyDown?: (e: KeyboardEvent<HTMLDialogElement>) => void;
+  children: ReactNode;
 }) {
-  const [copied, setCopied] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (timer.current !== null) clearTimeout(timer.current);
-    },
-    [],
-  );
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (el && typeof el.showModal === "function") el.showModal();
+    else el?.setAttribute("open", "");
+    return () => {
+      if (el?.open && typeof el.close === "function") el.close();
+    };
+  }, []);
   return (
-    <button
-      type="button"
-      className={className}
-      aria-label={copied ? copiedLabel : ariaLabel}
-      onClick={(event) => {
-        event.stopPropagation();
-        void copyTextToClipboard(text).then((ok) => {
-          if (!ok) return;
-          setCopied(true);
-          if (timer.current !== null) clearTimeout(timer.current);
-          timer.current = setTimeout(() => setCopied(false), 1600);
-        });
+    <dialog
+      ref={ref}
+      className={p.cls}
+      aria-label={p.aria}
+      onCancel={(e) => {
+        e.preventDefault();
+        p.onClose();
       }}
+      onClick={(e) => {
+        if (p.backdropClose && e.target === ref.current) p.onClose();
+      }}
+      onKeyDown={p.onKeyDown}
     >
-      {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-      <span>{copied ? copiedLabel : label}</span>
-    </button>
+      {p.children}
+    </dialog>
   );
 }
 
-function RowFieldCard({
-  name,
-  cell,
-  rowNumber,
-  onOpenBlob,
-}: {
+function RowFieldCard(p: {
   name: string;
-  cell: TableCell;
-  rowNumber: number;
-  onOpenBlob: (blob: BlobRef, caption: string) => void;
+  cell: T.TableCell;
+  rowNum: number;
+  onBlob: (b: T.BlobRef, c: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(true);
-  const [showRawJson, setShowRawJson] = useState(false);
-
-  if (isBlob(cell)) {
-    return (
-      <section className="tracking-row-field-card">
-        <div className="tracking-row-field-header">
-          <button
-            type="button"
-            className="tracking-row-field-toggle"
-            aria-expanded={expanded}
-            onClick={() => setExpanded((prev) => !prev)}
-          >
-            {expanded ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
-            <h4>{name}</h4>
-          </button>
-          <span className="tracking-row-field-meta">
-            {cell.content_type} · {cell.bytes.toLocaleString()} bytes
-          </span>
-        </div>
-        {expanded && (
-          <div className="tracking-row-field-blob">
-            <button
-              type="button"
-              className="run-tag blob-chip"
-              aria-label={`Inspect blob row ${rowNumber} column ${name}`}
-              onClick={() => onOpenBlob(cell, `${name} · Row #${rowNumber}`)}
-            >
-              blob · {cell.content_type}
-            </button>
-            <span className="tracking-row-field-meta">sha256 {cell.sha256.slice(0, 12)}</span>
-          </div>
-        )}
-      </section>
-    );
-  }
-
-  const rawText = cellRawText(cell);
-  const { formatted, isJson } = tryFormatPrettyJson(rawText);
-  const displayText = isJson && !showRawJson ? formatted : rawText;
+  const [st, patch] = U.usePatch({ open: true, rawMode: false });
+  const blob = isBlob(p.cell) ? p.cell : null,
+    raw = blob ? "" : rawOf(p.cell);
+  const { formatted, isJson } = useMemo(() => (blob ? { formatted: "", isJson: false } : prettyJson(raw)), [blob, raw]);
+  const display = isJson && !st.rawMode ? formatted : raw;
 
   return (
     <section className="tracking-row-field-card">
       <div className="tracking-row-field-header">
-        <button
-          type="button"
-          className="tracking-row-field-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((prev) => !prev)}
-        >
-          {expanded ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
-          <h4>{name}</h4>
-        </button>
-        <div className="tracking-row-field-actions">
+        {U.accordionBtn(st.open, () => patch({ open: !st.open }), <h4>{p.name}</h4>, {
+          cls: "tracking-row-field-toggle",
+          size: 13,
+        })}
+        {blob ? (
           <span className="tracking-row-field-meta">
-            {formatCharCount(rawText.length)} · {formatLineCount(rawText)}
+            {blob.content_type} · {blob.bytes.toLocaleString()} bytes
           </span>
-          {isJson && (
-            <button
-              type="button"
-              className="parsed-copy-btn"
-              onClick={() => setShowRawJson((prev) => !prev)}
-              title={showRawJson ? "Format as pretty JSON" : "Show raw text"}
-            >
-              {showRawJson ? (
-                <>
-                  <FileText size={11} aria-hidden="true" />
-                  <span>JSON</span>
-                </>
-              ) : (
-                <>
-                  <Code2 size={11} aria-hidden="true" />
-                  <span>Raw</span>
-                </>
+        ) : (
+          <div className="tracking-row-field-actions">
+            <span className="tracking-row-field-meta">
+              {fmtChars(raw.length)} · {U.plural(raw.split(/\r?\n/).length, "line")}
+            </span>
+            {isJson &&
+              U.rb(
+                <span>{st.rawMode ? "JSON" : "Raw"}</span>,
+                () => patch({ rawMode: !st.rawMode }),
+                "parsed-copy-btn",
+                {
+                  icon: st.rawMode ? FileText : Code2,
+                  size: 11,
+                  title: st.rawMode ? "Format as pretty JSON" : "Show raw text",
+                },
               )}
-            </button>
-          )}
-          <CopyActionButton text={displayText} label="Copy" copiedLabel="Copied" ariaLabel={`Copy ${name}`} />
-        </div>
+            <U.CopyBtn text={display} aria={`Copy ${p.name}`} size={12} />
+          </div>
+        )}
       </div>
-      {expanded && <pre className="tracking-row-field-pre">{displayText}</pre>}
+      {st.open &&
+        (blob ? (
+          <div className="tracking-row-field-blob">
+            {U.rb(
+              `blob · ${blob.content_type}`,
+              () => p.onBlob(blob, `${p.name} · Row #${p.rowNum}`),
+              "run-tag blob-chip",
+              { aria: `Inspect blob row ${p.rowNum} column ${p.name}` },
+            )}
+            <span className="tracking-row-field-meta">sha256 {blob.sha256.slice(0, 12)}</span>
+          </div>
+        ) : (
+          <pre className="tracking-row-field-pre">{display}</pre>
+        ))}
     </section>
   );
 }
 
-function RowInspectorDialog({
-  tableKey,
-  step,
-  columns,
-  row,
-  rowNumber,
-  position,
-  totalVisible,
-  filtered,
-  canPrev,
-  canNext,
-  onPrev,
-  onNext,
-  onOpenBlob,
-  onClose,
-}: {
+function RowInspectorDialog(p: {
   tableKey: string;
-  step: number | null;
-  columns: string[];
-  row: TableCell[];
-  rowNumber: number;
-  position: number;
-  totalVisible: number;
+  table: T.RunTable;
+  entry: { origIndex: number; cells: T.TableCell[] };
+  pos: number;
+  total: number;
   filtered: boolean;
-  canPrev: boolean;
-  canNext: boolean;
-  onPrev: () => void;
-  onNext: () => void;
-  onOpenBlob: (blob: BlobRef, caption: string) => void;
+  onMove: (d: -1 | 1) => void;
+  onBlob: (b: T.BlobRef, c: string) => void;
   onClose: () => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const element = dialog.current;
-    // Native modal focus containment in browsers; open fallback for jsdom.
-    if (element && typeof element.showModal === "function") element.showModal();
-    else element?.setAttribute("open", "");
-    return () => {
-      if (element?.open && typeof element.close === "function") element.close();
-    };
-  }, []);
-
-  const scalarFields: Array<{ name: string; cell: TableCell; colIndex: number }> = [];
-  const richFields: Array<{ name: string; cell: TableCell; colIndex: number }> = [];
-  const colCount = Math.max(columns.length, row.length);
-  for (let j = 0; j < colCount; j += 1) {
-    const name = columns[j] ?? `column_${j + 1}`;
-    const cell = j < row.length ? row[j] : null;
-    const isStructuredJson = typeof cell === "string" && tryFormatPrettyJson(cell).isJson;
-    if (isBlob(cell) || isLongOrMultilineCell(cell) || isStructuredJson) {
-      richFields.push({ name, cell, colIndex: j });
-    } else if (isCompactScalarCell(cell)) {
-      scalarFields.push({ name, cell, colIndex: j });
-    } else {
-      richFields.push({ name, cell, colIndex: j });
+  const { table, entry, pos, total, onMove, onClose } = p;
+  const rowNum = entry.origIndex + 1,
+    canPrev = pos > 0,
+    canNext = pos + 1 < total;
+  const { scalars, rich, rowJson } = useMemo(() => {
+    const s: Array<[string, string]> = [],
+      r: Array<{ name: string; cell: T.TableCell; idx: number }> = [],
+      rec: Record<string, T.TableCell> = {};
+    for (let j = 0; j < Math.max(table.columns.length, entry.cells.length); j += 1) {
+      const name = table.columns[j] ?? `column_${j + 1}`,
+        cell = j < entry.cells.length ? entry.cells[j] : null;
+      rec[name] = cell;
+      if (isBlob(cell) || isLong(cell) || (typeof cell === "string" && prettyJson(cell).isJson) || !isScalar(cell))
+        r.push({ name, cell, idx: j });
+      else s.push([name, cell === null ? "—" : String(cell)]);
     }
-  }
+    return { scalars: s, rich: r, rowJson: JSON.stringify(rec, null, 2) };
+  }, [table.columns, entry.cells]);
 
-  const rowJson = buildRowJson(columns, row);
+  const onKey = (e: KeyboardEvent<HTMLDialogElement>) => {
+    if (
+      e.altKey ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.shiftKey ||
+      /^(INPUT|TEXTAREA|SELECT)$/.test((e.target as HTMLElement | null)?.tagName ?? "")
+    )
+      return;
+    const d = e.key === "ArrowLeft" && canPrev ? -1 : e.key === "ArrowRight" && canNext ? 1 : 0;
+    if (d) {
+      e.preventDefault();
+      onMove(d);
+    }
+  };
 
   return (
-    <dialog
-      ref={dialog}
-      className="tracking-media-dialog tracking-row-dialog"
-      aria-label={`Row #${rowNumber} inspector`}
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-      onClick={(event) => {
-        if (event.target === dialog.current) onClose();
-      }}
-      onKeyDown={(event) => {
-        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-        const tag = (event.target as HTMLElement | null)?.tagName;
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-        if (event.key === "ArrowLeft" && canPrev) {
-          event.preventDefault();
-          onPrev();
-        } else if (event.key === "ArrowRight" && canNext) {
-          event.preventDefault();
-          onNext();
-        }
-      }}
+    <NativeDialog
+      cls="tracking-media-dialog tracking-row-dialog"
+      aria={`Row #${rowNum} inspector`}
+      onClose={onClose}
+      backdropClose
+      onKeyDown={onKey}
     >
       <div className="tracking-row-dialog-shell">
         <div className="tracking-row-dialog-header">
           <div className="tracking-row-dialog-title">
-            <h2>Row #{rowNumber}</h2>
-            <span className="tracking-row-dialog-badge">Step {step ?? "unknown"}</span>
+            <h2>Row #{rowNum}</h2>
+            <span className="tracking-row-dialog-badge">Step {table.step ?? "unknown"}</span>
             <span className="tracking-row-dialog-meta">
-              {tableKey} · {position + 1} / {totalVisible.toLocaleString()}
-              {filtered ? " matching" : ""}
+              {p.tableKey} · {pos + 1} / {total.toLocaleString()}
+              {p.filtered ? " matching" : ""}
             </span>
           </div>
           <div className="tracking-row-dialog-actions">
-            <button
-              type="button"
-              className="button button-secondary"
-              disabled={!canPrev}
-              onClick={onPrev}
-              aria-label="Previous row"
-            >
-              <ChevronLeft size={13} aria-hidden="true" />
-              <span>Previous row</span>
-            </button>
-            <button
-              type="button"
-              className="button button-secondary"
-              disabled={!canNext}
-              onClick={onNext}
-              aria-label="Next row"
-            >
-              <span>Next row</span>
-              <ChevronRight size={13} aria-hidden="true" />
-            </button>
-            <CopyActionButton
-              text={rowJson}
-              label="Copy JSON"
-              copiedLabel="Copied JSON"
-              ariaLabel="Copy JSON"
-              className="button button-secondary"
-            />
-            <button type="button" className="button button-secondary" onClick={onClose}>
-              Close
-            </button>
+            {U.btn(<span>Previous row</span>, () => onMove(-1), {
+              icon: ChevronLeft,
+              dis: !canPrev,
+              aria: "Previous row",
+              size: 13,
+            })}
+            {U.btn(<span>Next row</span>, () => onMove(1), {
+              iconR: ChevronRight,
+              dis: !canNext,
+              aria: "Next row",
+              size: 13,
+            })}
+            <U.CopyBtn text={rowJson} label="Copy JSON" copied="Copied JSON" aria="Copy JSON" btn size={12} />
+            {U.btn("Close", onClose)}
           </div>
         </div>
         <div className="tracking-row-dialog-body">
-          {scalarFields.length > 0 && (
-            <dl className="tracking-row-meta-grid" aria-label="Row metadata">
-              {scalarFields.map((field) => (
-                <div key={`${field.colIndex}-${field.name}`} className="tracking-row-meta-item">
-                  <dt>{field.name}</dt>
-                  <dd>{field.cell === null ? "—" : String(field.cell)}</dd>
-                </div>
-              ))}
-            </dl>
-          )}
-          {richFields.length > 0 && (
+          {scalars.length > 0 &&
+            U.kvGrid("tracking-row-meta-grid", scalars, { aria: "Row metadata", itemCls: "tracking-row-meta-item" })}
+          {rich.length > 0 && (
             <div className="tracking-row-fields">
-              {richFields.map((field) => (
+              {rich.map((f) => (
                 <RowFieldCard
-                  key={`${rowNumber}-${field.colIndex}-${field.name}`}
-                  name={field.name}
-                  cell={field.cell}
-                  rowNumber={rowNumber}
-                  onOpenBlob={onOpenBlob}
+                  key={`${rowNum}-${f.idx}-${f.name}`}
+                  name={f.name}
+                  cell={f.cell}
+                  rowNum={rowNum}
+                  onBlob={p.onBlob}
                 />
               ))}
             </div>
           )}
         </div>
       </div>
-    </dialog>
+    </NativeDialog>
   );
 }
 
-function MediaViewer({
-  runId,
-  blob,
-  caption,
-  loadBlob,
-  revision,
-  onRetry,
-  onClose,
-}: {
-  runId: string;
-  blob: BlobRef;
-  caption: string;
-  loadBlob: BlobLoader;
-  revision: number;
-  onRetry: () => void;
-  onClose: () => void;
-}) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const element = dialog.current;
-    // Native modal focus containment in browsers; open fallback for jsdom.
-    if (element && typeof element.showModal === "function") element.showModal();
-    else element?.setAttribute("open", "");
-    return () => {
-      if (element?.open && typeof element.close === "function") element.close();
-    };
-  }, []);
-  return (
-    <dialog
-      ref={dialog}
-      className="tracking-media-dialog"
-      aria-label="Media viewer"
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-    >
-      <div className="panel-header">
-        <h2>Media viewer</h2>
-        <button type="button" className="button button-secondary" onClick={onClose}>
-          Close viewer
-        </button>
-      </div>
-      <BlobMedia
-        runId={runId}
-        blob={blob}
-        key={blob.sha256}
-        caption={caption}
-        loadBlob={loadBlob}
-        revision={revision}
-        onRetry={onRetry}
-      />
-    </dialog>
-  );
-}
-
-export function RunMedia({
-  run,
-  loadTable,
-  loadMedia,
-  loadBlob,
-  revision,
-  onRetry,
-}: MediaLoaders & { run: RunDetail; revision: number; onRetry: () => void }) {
-  const [selected, setSelected] = useState(""),
-    [step, setStep] = useState("");
-  const [offset, setOffset] = useState(0),
-    [viewer, setViewer] = useState<{ runId: string; blob: BlobRef; caption: string } | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
-  const [inspectedOrigIndex, setInspectedOrigIndex] = useState<number | null>(null);
-
-  const query = JSON.stringify([run.run_id, offset]);
-  const [result, setResult] = useState<{
-    query: string;
-    media?: RunMediaResponse;
-    keys?: RunTableKeys;
-    error?: Error;
-  } | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    Promise.all([
-      loadMedia(run.run_id, { limit: 100, offset }, controller.signal),
-      loadTable(run.run_id, {}, controller.signal),
-    ])
-      .then(([media, tables]) => {
-        if (!controller.signal.aborted) setResult({ query, media, keys: "keys" in tables ? tables : { keys: [] } });
-      })
-      .catch((reason: unknown) => {
-        if (!controller.signal.aborted)
-          setResult((prev) =>
-            prev?.query === query && prev.media
-              ? prev
-              : { query, error: reason instanceof Error ? reason : new Error("Unable to load media") },
-          );
-      });
-    return () => controller.abort();
-  }, [run.run_id, offset, query, loadMedia, loadTable, revision]);
-  const keys = [
-    ...new Set([
-      ...(run.table_keys ?? []),
-      ...(result?.query === query ? (result.keys?.keys.map((item) => item.key) ?? []) : []),
-    ]),
-  ];
-  const key = keys.includes(selected) ? selected : keys[0];
-  const tableQuery = JSON.stringify([run.run_id, key, step]);
-  const [table, setTable] = useState<{ query: string; data?: RunTable; error?: Error } | null>(null);
-  useEffect(() => {
-    setPage(0);
-    setInspectedOrigIndex(null);
-  }, [tableQuery]);
-  useEffect(() => {
-    const controller = new AbortController();
-    if (key)
-      loadTable(run.run_id, { key, ...(step === "" ? {} : { step: Number(step) }) }, controller.signal)
-        .then((data) => {
-          if (!controller.signal.aborted && "columns" in data) setTable({ query: tableQuery, data });
-        })
-        .catch((reason: unknown) => {
-          if (!controller.signal.aborted)
-            setTable((prev) =>
-              prev?.query === tableQuery && prev.data
-                ? prev
-                : {
-                    query: tableQuery,
-                    error: reason instanceof Error ? reason : new Error("Unable to load table"),
-                  },
-            );
-        });
-    return () => controller.abort();
-  }, [run.run_id, key, step, tableQuery, loadTable, revision]);
-
-  const data = table?.query === tableQuery ? table.data : undefined;
-  const trimmedSearch = searchQuery.trim().toLowerCase();
-
-  const filteredRows = useMemo<IndexedRow[]>(() => {
-    if (!data) return [];
-    const indexed = data.rows.map((cells, origIndex) => ({ origIndex, cells }));
-    if (!trimmedSearch) return indexed;
-    return indexed.filter((entry) =>
-      entry.cells.some((cell) => cellSearchText(cell).toLowerCase().includes(trimmedSearch)),
-    );
-  }, [data, trimmedSearch]);
-
-  if (result?.query !== query) return <LoadingState label="Loading media and tables" />;
-  if (result.error) return <TrackingState error={result.error} onRetry={onRetry} />;
-
-  const totalRows = data?.rows.length ?? 0;
-  const totalFiltered = filteredRows.length;
-  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
-  const safePage = Math.min(page, totalPages - 1);
-  const pageStartIdx = safePage * pageSize;
-  const pageRows = filteredRows.slice(pageStartIdx, pageStartIdx + pageSize);
-  const showingFrom = totalFiltered === 0 ? 0 : pageStartIdx + 1;
-  const showingTo = Math.min(pageStartIdx + pageRows.length, totalFiltered);
-
-  const inspectedPos =
-    inspectedOrigIndex === null ? -1 : filteredRows.findIndex((entry) => entry.origIndex === inspectedOrigIndex);
-  const inspectedEntry = inspectedPos >= 0 ? filteredRows[inspectedPos] : null;
-
-  const media = result.media!;
-  const identities = new Map<string, number>();
-  const cards = media.media.map((item) => {
-    const identity = JSON.stringify([item.key, item.step, item.t, item.blob.sha256]);
-    // Older trackers expose no segment ID. Disambiguate identical metadata
-    // within that identity only, never by position in the whole newest-first list.
-    const occurrence = identities.get(identity) ?? 0;
-    identities.set(identity, occurrence + 1);
-    return { item, key: `${identity}-${occurrence}` };
+export function RunMedia(p: MediaLoaders & U.RunSubProps) {
+  const { run, loadTable, loadMedia, loadBlob, revision, onRetry } = p;
+  const [st, patch] = U.usePatch({
+    sel: "",
+    step: "",
+    q: "",
+    page: 0,
+    size: 25,
+    offset: 0,
+    insp: null as number | null,
   });
+  const [viewer, setViewer] = useState<{ runId: string; blob: T.BlobRef; caption: string } | null>(null);
+
+  const mediaRes = U.useQuery(
+    async (s) => {
+      const [media, tables] = await Promise.all([
+        loadMedia(run.run_id, { limit: 100, offset: st.offset }, s),
+        loadTable(run.run_id, {}, s),
+      ]);
+      return { media, keys: "keys" in tables ? tables.keys.map((k) => k.key) : [] };
+    },
+    [run.run_id, st.offset, loadMedia, loadTable],
+    { rev: revision, keep: false },
+  );
+  const keys = useMemo(
+    () => [...new Set([...(run.table_keys ?? []), ...(mediaRes.data?.keys ?? [])])],
+    [run.table_keys, mediaRes.data?.keys],
+  );
+  const key = keys.includes(st.sel) ? st.sel : keys[0];
+
+  const tableRes = U.useQuery<T.RunTable | undefined>(
+    async (s) => {
+      const res = await loadTable(run.run_id, { key: key!, ...(st.step === "" ? {} : { step: Number(st.step) }) }, s);
+      return "columns" in res ? res : undefined;
+    },
+    [run.run_id, key, st.step, loadTable],
+    { enabled: Boolean(key), rev: revision, keep: false },
+  );
+  useEffect(() => {
+    patch((prev) => (prev.page || prev.insp !== null ? { page: 0, insp: null } : {}));
+  }, [run.run_id, key, st.step, patch]);
+
+  const data = key ? tableRes.data : undefined,
+    trimmed = st.q.trim().toLowerCase();
+  const { filtered, posByOrig } = useMemo(() => {
+    if (!data)
+      return {
+        filtered: [] as Array<{ origIndex: number; cells: T.TableCell[] }>,
+        posByOrig: new Map<number, number>(),
+      };
+    const indexed = data.rows.map((cells, origIndex) => ({ origIndex, cells }));
+    const list = trimmed
+      ? indexed.filter((e) => e.cells.some((c) => searchOf(c).toLowerCase().includes(trimmed)))
+      : indexed;
+    return { filtered: list, posByOrig: new Map(list.map((e, i) => [e.origIndex, i])) };
+  }, [data, trimmed]);
+
+  const cards = useMemo(() => {
+    const seen = new Map<string, number>();
+    return (mediaRes.data?.media.media ?? []).map((item) => {
+      const id = JSON.stringify([item.key, item.step, item.t, item.blob.sha256]),
+        occ = seen.get(id) ?? 0;
+      seen.set(id, occ + 1);
+      return { item, key: `${id}-${occ}` };
+    });
+  }, [mediaRes.data?.media.media]);
+
+  const gate = U.trackingGate(mediaRes, "Loading media and tables", onRetry);
+  if (gate) return gate;
+
+  const media = mediaRes.data!.media,
+    tableGate = key ? U.trackingGate(tableRes, "Loading table", onRetry) : null;
+  const totalRows = data?.rows.length ?? 0,
+    totalFiltered = filtered.length,
+    totalPages = Math.max(1, Math.ceil(totalFiltered / st.size)),
+    safePage = Math.min(st.page, totalPages - 1),
+    startIdx = safePage * st.size,
+    pageRows = filtered.slice(startIdx, startIdx + st.size);
+  const inspPos = st.insp === null ? -1 : (posByOrig.get(st.insp) ?? -1),
+    inspEntry = inspPos >= 0 ? filtered[inspPos] : null;
+  const openBlob = (blob: T.BlobRef, caption: string) => setViewer({ runId: run.run_id, blob, caption });
+  const countText =
+    totalFiltered === 0
+      ? trimmed
+        ? `Showing 0 of ${totalRows.toLocaleString()} rows (0 matching)`
+        : "Showing 0 of 0 rows"
+      : `Showing ${(startIdx + 1).toLocaleString()}–${Math.min(startIdx + pageRows.length, totalFiltered).toLocaleString()} of ${totalFiltered.toLocaleString()} rows${trimmed ? ` (filtered from ${totalRows.toLocaleString()})` : ""}`;
+
+  const renderCell = (cell: T.TableCell, j: number, rowNum: number) => {
+    if (isBlob(cell))
+      return (
+        <td key={j} className="tracking-cell-scalar">
+          {U.rb(
+            `blob · ${cell.content_type}`,
+            (e: MouseEvent) => {
+              e.stopPropagation();
+              openBlob(cell, "Table blob");
+            },
+            "run-tag blob-chip",
+            { aria: `Open blob row ${rowNum} column ${data?.columns[j] ?? `column_${j + 1}`}` },
+          )}
+        </td>
+      );
+    if (cell == null)
+      return (
+        <td key={j} className="tracking-cell-scalar tracking-cell-null">
+          —
+        </td>
+      );
+    if (isLong(cell)) {
+      const raw = rawOf(cell);
+      return (
+        <td key={j} className="tracking-cell-long">
+          <div className="tracking-cell-long-wrap">
+            <div className="tracking-cell-preview">{raw.length <= 600 ? raw : `${raw.slice(0, 600)}…`}</div>
+            <span className="tracking-cell-meta" title={`${raw.length.toLocaleString()} characters`}>
+              {fmtChars(raw.length)}
+            </span>
+          </div>
+        </td>
+      );
+    }
+    return (
+      <td
+        key={j}
+        className={
+          isScalar(cell)
+            ? `tracking-cell-scalar${typeof cell === "number" ? " tracking-cell-numeric" : ""}`
+            : "tracking-cell-medium"
+        }
+      >
+        {String(cell)}
+      </td>
+    );
+  };
 
   return (
     <div className="page-stack">
@@ -591,34 +403,11 @@ export function RunMedia({
       {key ? (
         <section className="run-chart-cell histogram-panel">
           <div className="tracking-toolbar">
-            <label>
-              Table key{" "}
-              <select
-                aria-label="Table key"
-                value={key}
-                onChange={(event) => {
-                  setSelected(event.target.value);
-                  setStep("");
-                  setSearchQuery("");
-                  setPage(0);
-                  setInspectedOrigIndex(null);
-                }}
-              >
-                {keys.map((itemKey) => (
-                  <option key={itemKey} value={itemKey}>
-                    {itemKey}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {U.sel("Table key", key, (sel) => patch({ sel, step: "", q: "", page: 0, insp: null }), keys)}
             <StepPicker
               steps={data?.steps ?? []}
-              value={step}
-              onChange={(next) => {
-                setStep(next);
-                setPage(0);
-                setInspectedOrigIndex(null);
-              }}
+              value={st.step}
+              onChange={(step) => patch({ step, page: 0, insp: null })}
               ariaLabel="Table step"
               emptyLabel="Latest"
             />
@@ -627,294 +416,169 @@ export function RunMedia({
               {data ? ` · ${data.rows.length.toLocaleString()} rows · ${data.columns.length} cols` : ""}
             </span>
           </div>
-          {table?.query !== tableQuery ? (
-            <LoadingState label="Loading table" />
-          ) : table.error ? (
-            <TrackingState error={table.error} onRetry={onRetry} />
-          ) : data ? (
-            <>
-              <div className="tracking-toolbar tracking-table-controls">
-                <div className="tracking-table-search-group">
-                  <label className="search-field tracking-table-search">
-                    <Search size={13} aria-hidden="true" />
-                    <span className="sr-only">Search rows</span>
-                    <input
-                      type="search"
-                      aria-label="Search rows"
-                      placeholder="Search rows…"
-                      value={searchQuery}
-                      onChange={(event) => {
-                        setSearchQuery(event.target.value);
-                        setPage(0);
-                        setInspectedOrigIndex(null);
-                      }}
-                    />
-                    {searchQuery && (
-                      <button
-                        type="button"
-                        className="search-clear"
-                        aria-label="Clear row search"
-                        onClick={() => {
-                          setSearchQuery("");
-                          setPage(0);
-                          setInspectedOrigIndex(null);
-                        }}
-                      >
-                        <X size={12} aria-hidden="true" />
-                      </button>
+          {tableGate ??
+            (data && (
+              <>
+                <div className="tracking-toolbar tracking-table-controls">
+                  <div className="tracking-table-search-group">
+                    {U.searchBox(
+                      st.q,
+                      (q) => patch({ q, page: 0, insp: null }),
+                      "Search rows",
+                      "Search rows…",
+                      "search-field tracking-table-search",
                     )}
-                  </label>
-                  <span className="tracking-table-count">
-                    {totalFiltered === 0
-                      ? trimmedSearch
-                        ? `Showing 0 of ${totalRows.toLocaleString()} rows (0 matching)`
-                        : "Showing 0 of 0 rows"
-                      : `Showing ${showingFrom.toLocaleString()}–${showingTo.toLocaleString()} of ${totalFiltered.toLocaleString()} rows${
-                          trimmedSearch ? ` (filtered from ${totalRows.toLocaleString()})` : ""
-                        }`}
-                  </span>
-                </div>
-                <div className="tracking-table-pagination">
-                  <label className="tracking-page-size">
-                    Rows/page{" "}
-                    <select
-                      aria-label="Rows per page"
-                      value={pageSize}
-                      onChange={(event) => {
-                        setPageSize(Number(event.target.value));
-                        setPage(0);
-                      }}
-                    >
-                      {PAGE_SIZE_OPTIONS.map((size) => (
-                        <option key={size} value={size}>
-                          {size}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <div className="tracking-page-buttons">
-                    <button
-                      type="button"
-                      className="button button-secondary"
-                      aria-label="Previous page"
-                      disabled={safePage <= 0}
-                      onClick={() => setPage((prev) => Math.max(0, prev - 1))}
-                    >
-                      <ChevronLeft size={13} aria-hidden="true" />
-                      <span>Prev</span>
-                    </button>
-                    <span className="tracking-page-indicator">
-                      {safePage + 1} / {totalPages}
-                    </span>
-                    <button
-                      type="button"
-                      className="button button-secondary"
-                      aria-label="Next page"
-                      disabled={safePage + 1 >= totalPages}
-                      onClick={() => setPage((prev) => Math.min(totalPages - 1, prev + 1))}
-                    >
-                      <span>Next</span>
-                      <ChevronRight size={13} aria-hidden="true" />
-                    </button>
+                    <span className="tracking-table-count">{countText}</span>
+                  </div>
+                  <div className="tracking-table-pagination">
+                    {U.sel("Rows/page", String(st.size), (v) => patch({ size: Number(v), page: 0 }), PAGE_SIZES, {
+                      aria: "Rows per page",
+                      cls: "tracking-page-size",
+                    })}
+                    <div className="tracking-page-buttons">
+                      {U.btn(<span>Prev</span>, () => patch({ page: Math.max(0, safePage - 1) }), {
+                        icon: ChevronLeft,
+                        dis: safePage <= 0,
+                        aria: "Previous page",
+                        size: 13,
+                      })}
+                      <span className="tracking-page-indicator">
+                        {safePage + 1} / {totalPages}
+                      </span>
+                      {U.btn(<span>Next</span>, () => patch({ page: Math.min(totalPages - 1, safePage + 1) }), {
+                        iconR: ChevronRight,
+                        dis: safePage + 1 >= totalPages,
+                        aria: "Next page",
+                        size: 13,
+                      })}
+                    </div>
                   </div>
                 </div>
-              </div>
-              <div className="table-scroll tracking-table-scroll">
-                <table className="data-table tracking-table">
-                  <thead>
-                    <tr>
-                      <th className="tracking-col-action">#</th>
-                      {data.columns.map((name) => (
-                        <th key={name}>{name}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pageRows.map(({ origIndex, cells }) => {
-                      const rowNumber = origIndex + 1;
-                      const isActive = inspectedOrigIndex === origIndex;
-                      return (
-                        <tr
-                          key={origIndex}
-                          className={`row-clickable tracking-table-row${isActive ? " tracking-table-row-active" : ""}`}
-                          onClick={() => {
-                            if (globalThis.getSelection?.()?.toString()) return;
-                            setInspectedOrigIndex(origIndex);
-                          }}
-                        >
-                          <td className="tracking-cell-action">
-                            <div className="tracking-row-action-cell">
-                              <span className="tracking-row-index">#{rowNumber}</span>
-                              <button
-                                type="button"
-                                className="tracking-inspect-btn"
-                                aria-label={`Inspect row ${rowNumber}`}
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  setInspectedOrigIndex(origIndex);
-                                }}
-                              >
-                                <Eye size={11} aria-hidden="true" />
-                                <span>Inspect</span>
-                              </button>
-                            </div>
-                          </td>
-                          {cells.map((cell, j) => {
-                            const colName = data.columns[j] ?? `column_${j + 1}`;
-                            if (isBlob(cell)) {
-                              return (
-                                <td key={j} className="tracking-cell-scalar">
-                                  <button
-                                    type="button"
-                                    className="run-tag blob-chip"
-                                    aria-label={`Open blob row ${rowNumber} column ${colName}`}
-                                    onClick={(event) => {
-                                      event.stopPropagation();
-                                      setViewer({ runId: run.run_id, blob: cell, caption: "Table blob" });
-                                    }}
-                                  >
-                                    blob · {cell.content_type}
-                                  </button>
-                                </td>
-                              );
-                            }
-                            if (cell === null || cell === undefined) {
-                              return (
-                                <td key={j} className="tracking-cell-scalar tracking-cell-null">
-                                  —
-                                </td>
-                              );
-                            }
-                            if (isLongOrMultilineCell(cell)) {
-                              const raw = cellRawText(cell);
-                              return (
-                                <td key={j} className="tracking-cell-long">
-                                  <div className="tracking-cell-long-wrap">
-                                    <div className="tracking-cell-preview">{formatPreviewText(raw)}</div>
-                                    <span
-                                      className="tracking-cell-meta"
-                                      title={`${raw.length.toLocaleString()} characters`}
-                                    >
-                                      {formatCharCount(raw.length)}
-                                    </span>
-                                  </div>
-                                </td>
-                              );
-                            }
-                            if (isCompactScalarCell(cell)) {
-                              const numericClass = typeof cell === "number" ? " tracking-cell-numeric" : "";
-                              return (
-                                <td key={j} className={`tracking-cell-scalar${numericClass}`}>
-                                  {String(cell)}
-                                </td>
-                              );
-                            }
-                            return (
-                              <td key={j} className="tracking-cell-medium">
-                                {String(cell)}
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-                {!data.rows.length ? (
-                  <p className="run-panel-empty">No rows in this table snapshot.</p>
-                ) : !totalFiltered ? (
-                  <p className="run-panel-empty">
-                    No rows matched &ldquo;{searchQuery.trim()}&rdquo;.{" "}
-                    <button
-                      type="button"
-                      className="text-button tracking-clear-inline"
-                      onClick={() => {
-                        setSearchQuery("");
-                        setPage(0);
-                      }}
-                    >
-                      Clear search
-                    </button>
-                  </p>
-                ) : null}
-              </div>
-            </>
-          ) : null}
+                <div className="table-scroll tracking-table-scroll">
+                  <table className="data-table tracking-table">
+                    <thead>
+                      <tr>
+                        <th className="tracking-col-action">#</th>
+                        {data.columns.map((n) => (
+                          <th key={n}>{n}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pageRows.map(({ origIndex, cells }) => {
+                        const rowNum = origIndex + 1;
+                        return (
+                          <tr
+                            key={origIndex}
+                            className={`row-clickable tracking-table-row${st.insp === origIndex ? " tracking-table-row-active" : ""}`}
+                            onClick={() => {
+                              if (!globalThis.getSelection?.()?.toString()) patch({ insp: origIndex });
+                            }}
+                          >
+                            <td className="tracking-cell-action">
+                              <div className="tracking-row-action-cell">
+                                <span className="tracking-row-index">#{rowNum}</span>
+                                {U.rb(
+                                  <span>Inspect</span>,
+                                  (e: MouseEvent) => {
+                                    e.stopPropagation();
+                                    patch({ insp: origIndex });
+                                  },
+                                  "tracking-inspect-btn",
+                                  { aria: `Inspect row ${rowNum}`, icon: Eye, size: 11 },
+                                )}
+                              </div>
+                            </td>
+                            {cells.map((c, j) => renderCell(c, j, rowNum))}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                  {!data.rows.length ? (
+                    <p className="run-panel-empty">No rows in this table snapshot.</p>
+                  ) : (
+                    !totalFiltered && (
+                      <p className="run-panel-empty">
+                        No rows matched &ldquo;{st.q.trim()}&rdquo;.{" "}
+                        {U.tb("Clear search", () => patch({ q: "", page: 0 }), "tracking-clear-inline")}
+                      </p>
+                    )
+                  )}
+                </div>
+              </>
+            ))}
         </section>
       ) : (
-        <EmptyState title="No tables yet" detail="Log evaluation cases with run.table()." />
+        U.empty("No tables yet", "Log evaluation cases with run.table().")
       )}
+
       <div className="run-section-header">
         <h3>m.1 · media</h3>
         <span>{media.total} items · authenticated blob reads</span>
       </div>
       {!media.total ? (
-        <EmptyState title="No media yet" detail="Log images, video or audio with run.media()." />
+        U.empty("No media yet", "Log images, video or audio with run.media().")
       ) : (
         <>
           <div className="tracking-media-grid">
-            {cards.map(({ item, key: cardKey }, index) => (
-              <article className="run-chart-cell histogram-panel" key={cardKey}>
-                <div className="chart-cell-heading">
-                  <span className="cell-index">m.{String(index + 1).padStart(2, "0")}</span>
-                  <h4>{item.key}</h4>
-                  <span>step {item.step ?? "unknown"}</span>
-                </div>
-                <button
-                  type="button"
-                  className="button button-secondary"
-                  aria-label={`Open media ${item.caption ?? item.key}`}
-                  onClick={() => setViewer({ runId: run.run_id, blob: item.blob, caption: item.caption ?? item.key })}
-                >
-                  Open media
-                </button>
-                {item.blob.available === false && <p className="run-panel-empty">Media not uploaded · unavailable</p>}
-                {item.caption && <p className="media-caption">{item.caption}</p>}
-                <p className="episode-note">
-                  {item.blob.content_type} · {item.blob.bytes.toLocaleString()} bytes
-                </p>
-              </article>
-            ))}
+            {cards.map(({ item, key: cardKey }, idx) =>
+              U.chartCell(
+                `m.${String(idx + 1).padStart(2, "0")}`,
+                item.key,
+                `step ${item.step ?? "unknown"}`,
+                <>
+                  {U.btn("Open media", () => openBlob(item.blob, item.caption ?? item.key), {
+                    aria: `Open media ${item.caption ?? item.key}`,
+                  })}
+                  {item.blob.available === false && <p className="run-panel-empty">Media not uploaded · unavailable</p>}
+                  {item.caption && <p className="media-caption">{item.caption}</p>}
+                  <p className="episode-note">
+                    {item.blob.content_type} · {item.blob.bytes.toLocaleString()} bytes
+                  </p>
+                </>,
+                { cls: "histogram-panel", key: cardKey },
+              ),
+            )}
           </div>
-          <div className="tracking-toolbar">
-            <button type="button" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 100))}>
-              Previous media
-            </button>
-            <button type="button" disabled={offset + 100 >= media.total} onClick={() => setOffset(offset + 100)}>
-              Next media
-            </button>
-          </div>
+          {U.pager(st.offset, 100, media.total, (offset) => patch({ offset }), { item: "media", raw: true })}
         </>
       )}
-      {data && inspectedEntry && (
+
+      {data && inspEntry && (
         <RowInspectorDialog
           tableKey={key ?? data.key}
-          step={data.step}
-          columns={data.columns}
-          row={inspectedEntry.cells}
-          rowNumber={inspectedEntry.origIndex + 1}
-          position={inspectedPos}
-          totalVisible={totalFiltered}
-          filtered={Boolean(trimmedSearch)}
-          canPrev={inspectedPos > 0}
-          canNext={inspectedPos + 1 < totalFiltered}
-          onPrev={() => setInspectedOrigIndex(filteredRows[inspectedPos - 1].origIndex)}
-          onNext={() => setInspectedOrigIndex(filteredRows[inspectedPos + 1].origIndex)}
-          onOpenBlob={(blob, caption) => setViewer({ runId: run.run_id, blob, caption })}
-          onClose={() => setInspectedOrigIndex(null)}
+          table={data}
+          entry={inspEntry}
+          pos={inspPos}
+          total={totalFiltered}
+          filtered={Boolean(trimmed)}
+          onMove={(d) => patch({ insp: filtered[inspPos + d].origIndex })}
+          onBlob={openBlob}
+          onClose={() => patch({ insp: null })}
         />
       )}
       {viewer?.runId === run.run_id && (
-        <MediaViewer
-          key={JSON.stringify([run.run_id, viewer.blob.sha256])}
-          runId={run.run_id}
-          blob={media.media.find((item) => item.blob.sha256 === viewer.blob.sha256)?.blob ?? viewer.blob}
-          caption={viewer.caption}
-          loadBlob={loadBlob}
-          revision={revision}
-          onRetry={onRetry}
+        <NativeDialog
+          key={`${run.run_id}\0${viewer.blob.sha256}`}
+          cls="tracking-media-dialog"
+          aria="Media viewer"
           onClose={() => setViewer(null)}
-        />
+        >
+          <div className="panel-header">
+            <h2>Media viewer</h2>
+            {U.btn("Close viewer", () => setViewer(null))}
+          </div>
+          <BlobMedia
+            key={viewer.blob.sha256}
+            runId={run.run_id}
+            blob={media.media.find((i) => i.blob.sha256 === viewer.blob.sha256)?.blob ?? viewer.blob}
+            caption={viewer.caption}
+            loadBlob={loadBlob}
+            revision={revision}
+            onRetry={onRetry}
+          />
+        </NativeDialog>
       )}
     </div>
   );

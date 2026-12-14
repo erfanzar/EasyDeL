@@ -1,0 +1,197 @@
+{{- if .Values.gateway.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eyvan-gateway
+  namespace: {{ include "eyvan.namespace" . }}
+  labels:
+    {{- include "eyvan.gatewayLabels" . | nindent 4 }}
+spec:
+{{- if not .Values.gateway.hpa.enabled }}
+  replicas: {{ .Values.gateway.replicas }}
+{{- end }}
+  selector:
+    matchLabels:
+      app: eyvan-gateway
+  template:
+    metadata:
+      labels:
+        {{- include "eyvan.gatewayLabels" . | nindent 8 }}
+        {{ .Values.networkPolicy.apiClientLabel }}: "true"
+    spec:
+      serviceAccountName: eyvan-gateway
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: {{ include "eyvan.gatewayImage" . | quote }}
+          imagePullPolicy: {{ ternary .Values.gatewayImage.pullPolicy .Values.image.pullPolicy (ne .Values.gatewayImage.repository "") }}
+          command: ["eyvan-gateway"]
+          args:
+            - "--listen"
+            - {{ printf "0.0.0.0:%v" .Values.gateway.port | quote }}
+            - "--control-plane-url"
+            - {{ include "eyvan.gatewayControlPlaneUrl" . | quote }}
+            - "--internal-token-file"
+            - "/var/run/eyvan/gateway/internal-auth"
+            - "--snapshot-interval-secs"
+            - {{ .Values.gateway.snapshotPollIntervalSeconds | quote }}
+            - "--activity-flush-interval-secs"
+            - {{ .Values.gateway.activityFlushIntervalSeconds | quote }}
+          {{- range .Values.gateway.extraArgs }}
+            - {{ . | quote }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.gateway.port }}
+          volumeMounts:
+            - name: gateway-auth
+              mountPath: /var/run/eyvan/gateway
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+      volumes:
+        - name: gateway-auth
+          secret:
+            secretName: {{ .Values.existingSecret }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.gateway.internalAuthKey | quote }}
+                path: internal-auth
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: eyvan-gateway
+  namespace: {{ include "eyvan.namespace" . }}
+  labels:
+    {{- include "eyvan.gatewayLabels" . | nindent 4 }}
+spec:
+  selector:
+    app: eyvan-gateway
+  ports:
+    - name: http
+      port: {{ .Values.gateway.servicePort }}
+      targetPort: http
+{{- if .Values.gateway.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: eyvan-gateway
+  namespace: {{ include "eyvan.namespace" . }}
+  labels:
+    {{- include "eyvan.gatewayLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.gateway.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app: eyvan-gateway
+{{- end }}
+{{- if .Values.gateway.hpa.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: eyvan-gateway
+  namespace: {{ include "eyvan.namespace" . }}
+  labels:
+    {{- include "eyvan.gatewayLabels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: eyvan-gateway
+  minReplicas: {{ .Values.gateway.hpa.minReplicas }}
+  maxReplicas: {{ .Values.gateway.hpa.maxReplicas }}
+{{- if or .Values.gateway.hpa.targetCPUUtilizationPercentage .Values.gateway.hpa.targetMemoryUtilizationPercentage }}
+  metrics:
+    {{- if .Values.gateway.hpa.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.gateway.hpa.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if .Values.gateway.hpa.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.gateway.hpa.targetMemoryUtilizationPercentage }}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.gateway.ingress.enabled }}
+{{- if not (hasPrefix "/" .Values.gateway.ingress.path) }}
+{{- fail "gateway.ingress.path must start with '/'" }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: eyvan-gateway
+  namespace: {{ include "eyvan.namespace" . }}
+  labels:
+    {{- include "eyvan.gatewayLabels" . | nindent 4 }}
+{{- with .Values.gateway.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+{{- end }}
+spec:
+{{- if .Values.gateway.ingress.className }}
+  ingressClassName: {{ .Values.gateway.ingress.className | quote }}
+{{- end }}
+{{- if .Values.gateway.ingress.tls.enabled }}
+{{- $tlsSecret := required "gateway.ingress.tls.secretName is required when gateway.ingress.tls.enabled=true" (.Values.gateway.ingress.tls.secretName | trim) }}
+  tls:
+    - secretName: {{ $tlsSecret | quote }}
+    {{- if .Values.gateway.ingress.host }}
+      hosts:
+        - {{ .Values.gateway.ingress.host | quote }}
+    {{- end }}
+{{- end }}
+  rules:
+    - http:
+        paths:
+          - path: {{ .Values.gateway.ingress.path | quote }}
+            pathType: Prefix
+            backend:
+              service:
+                name: eyvan-gateway
+                port:
+                  number: {{ .Values.gateway.servicePort }}
+    {{- if .Values.gateway.ingress.host }}
+      host: {{ .Values.gateway.ingress.host | quote }}
+    {{- end }}
+{{- end }}
+{{- end }}

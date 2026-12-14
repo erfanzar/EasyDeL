@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Prometheus metrics and tracing helpers for Eyvan control-plane boundaries."""
+"""Prometheus metrics and OpenTelemetry tracing helpers for Eyvan control-plane boundaries."""
 
 from __future__ import annotations
 
@@ -45,10 +45,7 @@ class EyvanMetrics:
             registry=registry,
         )
         self.workloads = Gauge(
-            "eyvan_workloads",
-            "Current workload count by durable state.",
-            ("state",),
-            registry=registry,
+            "eyvan_workloads", "Current workload count by durable state.", ("state",), registry=registry
         )
         self.capacity = Gauge(
             "eyvan_capacity_accelerators",
@@ -56,15 +53,6 @@ class EyvanMetrics:
             ("state", "capacity_class", "accelerator_type"),
             registry=registry,
         )
-        #: Violations of each durability invariant, one series per invariant and
-        #: always all of them. I3 names a stuck outbox command, I9 a lease pointing
-        #: at a cell that is gone. Export them so detection does not depend on an
-        #: operator running `eyvan capacity invariants`.
-        #:
-        #: Zero is published for the satisfied ones deliberately. A gauge that
-        #: only appears when something is wrong cannot be alerted on before it
-        #: first breaks, and one left at its last value after a violation clears
-        #: is a false alarm that never ends.
         self.invariant_violations = Gauge(
             "eyvan_invariant_violations",
             "Current violations of each durability invariant.",
@@ -77,15 +65,6 @@ class EyvanMetrics:
             ("org", "project", "kind"),
             registry=registry,
         )
-        # How far each rank says it has got, as a fraction of its own declared
-        # total. Only ``step``/``total`` becomes a series: the free-form metrics
-        # a job reports alongside them are displayed and never exported, because
-        # label names chosen by user code are unbounded cardinality and one
-        # mistyped metric name would be a self-inflicted outage.
-        #
-        # ``workload`` is unbounded over the fleet's lifetime, so the export
-        # phase drops the series of any workload that has reached a terminal
-        # state. Without that this family would grow forever.
         self.workload_progress = Gauge(
             "eyvan_workload_progress_fraction",
             "Self-reported completion fraction by workload and rank.",
@@ -95,8 +74,6 @@ class EyvanMetrics:
 
     @contextlib.contextmanager
     def measure_reconcile(self, operation: str) -> tp.Iterator[None]:
-        """Measure a provider or execution reconciliation operation."""
-
         started = time.perf_counter()
         try:
             yield
@@ -121,8 +98,6 @@ def trace_span(name: str, **attributes: AttributeValue) -> contextlib.AbstractCo
             try:
                 yield active
             except BaseException as error:
-                # Provider exception messages can contain URLs, credentials or
-                # SQL parameters. Keep the failure signal without exporting them.
                 active.set_status(trace.Status(trace.StatusCode.ERROR))
                 active.set_attribute("error.type", type(error).__name__)
                 raise

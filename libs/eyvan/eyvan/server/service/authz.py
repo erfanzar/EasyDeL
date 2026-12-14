@@ -18,22 +18,11 @@ _ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.SUBMIT,
             Permission.OPERATE,
             Permission.MANAGE_PROJECT,
-            # Its own capacity, not the fleet's. Before this, every one of the
-            # cell and pool mutations was MANAGE_FLEET-only, so a tenant could
-            # not resize a pool it paid for without an operator holding rights
-            # over every other tenant's capacity as well.
             Permission.MANAGE_OWN_CAPACITY,
         }
     ),
-    # Deliberately not project roles. Capacity is an organization-level asset:
-    # a pool serves every project in its org, so letting one project's admin
-    # resize it would let them take capacity from a sibling project.
     Role.PROJECT_ADMIN: frozenset({Permission.READ, Permission.SUBMIT, Permission.OPERATE, Permission.MANAGE_PROJECT}),
     Role.PROJECT_OPERATOR: frozenset({Permission.READ, Permission.SUBMIT, Permission.OPERATE}),
-    # Submission without read or lifecycle authority. This is intentionally a
-    # separate kernel role rather than a dashboard-only label: automation can be
-    # allowed to enqueue work without learning what anyone else ran or being able
-    # to cancel it afterwards.
     Role.PROJECT_SUBMITTER: frozenset({Permission.SUBMIT}),
     Role.PROJECT_VIEWER: frozenset({Permission.READ}),
 }
@@ -70,19 +59,9 @@ class Authorizer:
         org_id: str | None = None,
         project_id: str | None = None,
     ) -> tuple[Permission, ...]:
-        """Return the effective permissions at one scope in stable enum order.
+        """Return effective permissions at one scope in stable enum order."""
 
-        This is the same evaluator used by every enforcement point, exposed for
-        authenticated authority introspection. Keeping introspection on this
-        path prevents a dashboard role table from drifting away from the policy
-        the API actually enforces.
-        """
-
-        return tuple(
-            permission
-            for permission in Permission
-            if self.allows(principal, permission, org_id=org_id, project_id=project_id)
-        )
+        return tuple(p for p in Permission if self.allows(principal, p, org_id=org_id, project_id=project_id))
 
     def require(
         self,
@@ -92,7 +71,7 @@ class Authorizer:
         org_id: str | None = None,
         project_id: str | None = None,
     ) -> None:
-        """Raise when the principal lacks a scoped permission."""
+        """Raise :class:`AuthorizationError` when the principal lacks a scoped permission."""
 
         if not self.allows(principal, permission, org_id=org_id, project_id=project_id):
             raise AuthorizationError(

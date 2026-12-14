@@ -7,156 +7,118 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import importlib
+import typing as tp
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import click
-from rich import box
-from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
 
-from eyvan.records import CapacityClass, CapacityPoolRecord, CellRecord, CellState, ResourceLimits
-from eyvan.sdk.terminal import print_block, stream_is_terminal, terminal_console
-from eyvan.server.api.schemas import FleetStatusResponse
+if tp.TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from rich.console import Console
+    from rich.table import Table
+
+    from eyvan import records as _rec
+    from eyvan.server.api.schemas import FleetStatusResponse
 
 _ATTENTION_CELL_LIMIT = 12
+_STATE_STYLES = {
+    "ready": "green",
+    "unavailable": "bold red",
+    "registering": "yellow",
+    "draining": "yellow",
+    "deleting": "yellow",
+}
+_COL_MODES: dict[str, tuple[str, tp.Any]] = {
+    "fold": ("overflow", "fold"),
+    "nowrap": ("no_wrap", True),
+    "right": ("justify", "right"),
+}
+_KV_COLS = (("Field", "bold cyan", "13"), ("Value", "white", "fold"))
+_POOL_COLS = tuple(
+    c.split("|")
+    for c in "Type|bold white|nowrap;Resources / worker||fold;Autoscale||nowrap;Workers||nowrap;State||nowrap".split(";")
+)
+_ATT_COLS = tuple(
+    c.split("|") for c in "Cell|white|fold;Pool||nowrap;Workers||right;State||nowrap;Reason||fold".split(";")
+)
+
+
+def _imp(mod: str, *names: str) -> tp.Any:
+    loaded = importlib.import_module(mod)
+    return getattr(loaded, names[0]) if len(names) == 1 else tuple(getattr(loaded, n) for n in names)
 
 
 def is_interactive_output() -> bool:
     """Return whether stdout is a physical terminal suitable for human output."""
 
-    return stream_is_terminal(click.get_text_stream("stdout"))
+    return bool(_imp("eyvan.sdk.terminal", "stream_is_terminal")(click.get_text_stream("stdout")))
 
 
-def fleet_status_console(
-    *,
-    force_terminal: bool | None = None,
-    environment: Mapping[str, str] | None = None,
-) -> Console:
+def fleet_status_console(*, force_terminal: bool | None = None, environment: Mapping[str, str] | None = None) -> Console:
     """Create a Rich console bound to Click's stdout stream."""
 
-    return terminal_console(
-        click.get_text_stream("stdout"),
-        force_terminal=force_terminal,
-        environment=environment,
-    )
+    term = _imp("eyvan.sdk.terminal", "terminal_console")
+    return term(click.get_text_stream("stdout"), force_terminal=force_terminal, environment=environment)
 
 
-def _quantity(value: float | int) -> str:
-    """Format one non-negative resource quantity without redundant decimals."""
+def _capacity_class(value: str) -> str:
+    return "Spot / preemptible" if value == "spot" else value.replace("_", " ").title()
 
+
+def _qty(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else f"{value:g}"
 
 
-def _resources(resources: ResourceLimits) -> Text:
-    """Render the non-zero resources in one worker shape."""
-
-    values: list[str] = []
-    if resources.tpu:
-        values.append(f"{resources.tpu} TPU")
-    if resources.gpu:
-        values.append(f"{resources.gpu} GPU")
-    if resources.cpu:
-        values.append(f"{_quantity(resources.cpu)} CPU")
-    if resources.memory_gib:
-        values.append(f"{_quantity(resources.memory_gib)} GiB")
-    values.extend(f"{_quantity(amount)} {name}" for name, amount in sorted(resources.custom.items()) if amount)
-    return Text(", ".join(values) or "-")
+def _pool_sort_key(pool: _rec.CapacityPoolRecord) -> tuple[str, int, str]:
+    family, sep, size = pool.node_type.rpartition("-")
+    return (family, int(size), pool.node_type) if sep and size.isdigit() else (pool.node_type, -1, pool.node_type)
 
 
-def _capacity_class(capacity_class: CapacityClass) -> str:
-    """Return the operator-facing capacity-class label."""
-
-    if capacity_class is CapacityClass.SPOT:
-        return "Spot / preemptible"
-    return capacity_class.value.replace("_", " ").title()
-
-
-def _pool_sort_key(pool: CapacityPoolRecord) -> tuple[str, int, str]:
-    """Sort accelerator families by their numeric worker size when present."""
-
-    family, separator, size = pool.node_type.rpartition("-")
-    if separator and size.isdigit():
-        return family, int(size), pool.node_type
-    return pool.node_type, -1, pool.node_type
-
-
-def _cell_state_style(state: CellState) -> str:
-    """Return a Rich style for one durable cell state."""
-
-    if state is CellState.READY:
-        return "green"
-    if state is CellState.UNAVAILABLE:
-        return "bold red"
-    if state in {CellState.REGISTERING, CellState.DRAINING, CellState.DELETING}:
-        return "yellow"
-    return "dim"
+def _pool_stats(cells: tuple[_rec.CellRecord, ...], target: int) -> tuple[int, int, str, str]:
+    counts: dict[str, int] = {}
+    for c in cells:
+        counts[c.state.value] = counts.get(c.state.value, 0) + c.worker_count
+    ready = counts.get("ready", 0)
+    active = sum(w for st, w in counts.items() if st != "deleted")
+    for ok, st, style in (
+        (counts.get("unavailable"), "degraded", "bold red"),
+        (counts.get("draining") or counts.get("deleting"), "draining", "yellow"),
+        (counts.get("registering"), "scaling", "yellow"),
+        (active < target, "under-provisioned", "yellow"),
+        (ready, "ready", "green"),
+    ):
+        if ok:
+            return ready, active, st, style
+    return ready, active, "idle", "dim"
 
 
-@dataclass(frozen=True, slots=True)
-class PoolCellSummary:
-    """Worker counts for cells belonging to one capacity pool."""
+def _rich_table(
+    cols: tp.Sequence[tp.Sequence[str]],
+    *,
+    title: str | None = None,
+    style: str = "",
+    box_name: str | None = "SIMPLE_HEAD",
+    header: bool = True,
+    expand: bool = True,
+    min_widths: bool = False,
+) -> Table:
+    """Build a Rich table from compact ``(header, style, mode)`` tuples."""
 
-    ready: int
-    active: int
-    registering: int
-    draining: int
-    unavailable: int
-
-    @classmethod
-    def from_cells(cls, cells: tuple[CellRecord, ...]) -> PoolCellSummary:
-        """Aggregate physical workers rather than logical cell records."""
-
-        return cls(
-            ready=sum(cell.worker_count for cell in cells if cell.state is CellState.READY),
-            active=sum(cell.worker_count for cell in cells if cell.state is not CellState.DELETED),
-            registering=sum(cell.worker_count for cell in cells if cell.state is CellState.REGISTERING),
-            draining=sum(cell.worker_count for cell in cells if cell.state in {CellState.DRAINING, CellState.DELETING}),
-            unavailable=sum(cell.worker_count for cell in cells if cell.state is CellState.UNAVAILABLE),
-        )
-
-    def label(self, target: int) -> Text:
-        """Return a compact worker-count label."""
-
-        suffix = f" / {target} target" if self.active < target else ""
-        return Text(f"{self.ready} ready / {self.active} active{suffix}")
-
-    def state(self, target: int) -> tuple[str, str]:
-        """Return the pool's operator-facing state and Rich style."""
-
-        if self.unavailable:
-            return "degraded", "bold red"
-        if self.draining:
-            return "draining", "yellow"
-        if self.registering:
-            return "scaling", "yellow"
-        if self.active < target:
-            return "under-provisioned", "yellow"
-        if self.ready:
-            return "ready", "green"
-        return "idle", "dim"
-
-
-@dataclass(frozen=True, slots=True)
-class SharedQuotaSummary:
-    """Usage of one provider quota shared by several worker shapes."""
-
-    generation: str
-    location: str
-    capacity_class: CapacityClass
-    used: int
-    limit: int
-
-    def label(self) -> Text:
-        """Return a compact public quota description."""
-
-        return Text(
-            f"{self.generation} | {_capacity_class(self.capacity_class)} | {self.location}: "
-            f"{self.used} / {self.limit} TPU"
-        )
+    box_val = getattr(_imp("rich", "box"), box_name) if box_name else None
+    tbl = _imp("rich.table", "Table")(
+        title=title, show_header=header, box=box_val, header_style=style, pad_edge=False, expand=expand
+    )
+    for name, cstyle, mode in cols:
+        kw: dict[str, tp.Any] = {"style": cstyle} if cstyle else {}
+        if mode in _COL_MODES:
+            kw[_COL_MODES[mode][0]] = _COL_MODES[mode][1]
+        elif mode.isdigit():
+            kw["min_width" if min_widths else "width"] = int(mode)
+        tbl.add_column(name, **kw)
+    return tbl
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,101 +126,67 @@ class FleetStatusView:
     """Typed, presentation-ready aggregate of one fleet response."""
 
     status: FleetStatusResponse
-    cells_by_pool: dict[str, tuple[CellRecord, ...]]
+    cells_by_pool: dict[str, tuple[_rec.CellRecord, ...]]
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @classmethod
     def build(cls, status: FleetStatusResponse) -> FleetStatusView:
-        """Index cells and capture one timestamp for consistent warm floors."""
+        indexed: dict[str, list[_rec.CellRecord]] = {p.id: [] for p in status.pools}
+        for c in status.cells:
+            if c.pool_id in indexed:
+                indexed[c.pool_id].append(c)
+        return cls(status=status, cells_by_pool={k: tuple(sorted(v, key=lambda c: c.id)) for k, v in indexed.items()})
 
-        indexed: dict[str, list[CellRecord]] = {pool.id: [] for pool in status.pools}
-        for cell in status.cells:
-            if cell.pool_id is not None and cell.pool_id in indexed:
-                indexed[cell.pool_id].append(cell)
-        return cls(
-            status=status,
-            cells_by_pool={
-                pool_id: tuple(sorted(cells, key=lambda cell: cell.id)) for pool_id, cells in indexed.items()
-            },
-        )
-
-    def pool_cells(self, pool: CapacityPoolRecord) -> tuple[CellRecord, ...]:
-        """Return cells owned by ``pool``."""
-
+    def pool_cells(self, pool: _rec.CapacityPoolRecord) -> tuple[_rec.CellRecord, ...]:
         return self.cells_by_pool[pool.id]
 
-    def pool_target(self, pool: CapacityPoolRecord) -> int:
-        """Return the autoscaler's warm or first-apply floor at the view timestamp."""
-
+    def pool_target(self, pool: _rec.CapacityPoolRecord) -> int:
         if not pool.enabled:
             return 0
         return pool.initial_target if pool.initialized_at is None else pool.warm_floor(self.now)
 
     @property
-    def active_cells(self) -> tuple[CellRecord, ...]:
-        """Return non-deleted fleet cells."""
-
-        return tuple(cell for cell in self.status.cells if cell.state is not CellState.DELETED)
+    def active_cells(self) -> tuple[_rec.CellRecord, ...]:
+        return tuple(c for c in self.status.cells if c.state.value != "deleted")
 
     @property
-    def attention_cells(self) -> tuple[CellRecord, ...]:
-        """Return active cells that are not ready for work."""
-
-        return tuple(cell for cell in self.active_cells if cell.state is not CellState.READY)
+    def attention_cells(self) -> tuple[_rec.CellRecord, ...]:
+        return tuple(c for c in self.active_cells if c.state.value != "ready")
 
     @property
     def fleet_state(self) -> tuple[str, str]:
-        """Return the fleet's aggregate state and Rich style."""
-
         active = self.active_cells
-        if any(cell.state is CellState.UNAVAILABLE for cell in active):
+        if any(c.state.value == "unavailable" for c in active):
             return "degraded", "bold red"
-        if any(
-            PoolCellSummary.from_cells(self.pool_cells(pool)).active < self.pool_target(pool)
-            for pool in self.status.pools
-        ):
+        if any(_pool_stats(self.pool_cells(p), self.pool_target(p))[1] < self.pool_target(p) for p in self.status.pools):
             return "under-provisioned", "yellow"
-        if any(cell.state in {CellState.REGISTERING, CellState.DRAINING, CellState.DELETING} for cell in active):
+        if any(c.state.value in {"registering", "draining", "deleting"} for c in active):
             return "changing", "yellow"
-        if active:
-            return "ready", "green"
-        return "idle", "dim"
+        return ("ready", "green") if active else ("idle", "dim")
 
     @property
-    def shared_quotas(self) -> tuple[SharedQuotaSummary, ...]:
-        """Aggregate quota usage without repeating a shared limit per pool."""
-
-        grouped: dict[str, list[CapacityPoolRecord]] = {}
-        for pool in self.status.pools:
-            if pool.quota_group is not None:
-                grouped.setdefault(pool.quota_group, []).append(pool)
-        summaries: list[SharedQuotaSummary] = []
+    def shared_quota_labels(self) -> tuple[str, ...]:
+        grouped: dict[str, list[_rec.CapacityPoolRecord]] = {}
+        for p in self.status.pools:
+            if p.quota_group is not None:
+                grouped.setdefault(p.quota_group, []).append(p)
+        items: list[tuple[str, str, str]] = []
         for pools in grouped.values():
-            first = pools[0]
-            if first.quota_limit is None:
+            if (limit := pools[0].quota_limit) is None:
                 continue
             used = sum(
-                cell.worker_count * pool.quota_units_per_cell
-                for pool in pools
-                if pool.quota_units_per_cell is not None
-                for cell in self.pool_cells(pool)
-                if cell.state is not CellState.DELETED
+                c.worker_count * p.quota_units_per_cell
+                for p in pools
+                if p.quota_units_per_cell is not None
+                for c in self.pool_cells(p)
+                if c.state.value != "deleted"
             )
-            generations = {
-                pool.accelerator_type.partition("-")[0] for pool in pools if pool.accelerator_type is not None
-            }
-            generation = ", ".join(sorted(generations)) or "TPU"
-            locations = {pool.zone or pool.region for pool in pools}
-            summaries.append(
-                SharedQuotaSummary(
-                    generation=generation,
-                    location=", ".join(sorted(locations)),
-                    capacity_class=first.capacity_class,
-                    used=used,
-                    limit=first.quota_limit,
-                )
+            gen = ", ".join(sorted({p.accelerator_type.partition("-")[0] for p in pools if p.accelerator_type})) or "TPU"
+            loc = ", ".join(sorted({p.zone or p.region for p in pools}))
+            items.append(
+                (loc, gen, f"{gen} | {_capacity_class(pools[0].capacity_class.value)} | {loc}: {used} / {limit} TPU")
             )
-        return tuple(sorted(summaries, key=lambda quota: (quota.location, quota.generation)))
+        return tuple(label for _, _, label in sorted(items))
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,118 +198,79 @@ class FleetStatusRenderer:
     def emit(self, status: FleetStatusResponse) -> None:
         """Write one human-oriented fleet status report."""
 
-        view = FleetStatusView.build(status)
-        self._summary(view)
-        self._pools(view)
-        self._quotas(view)
-        self._attention_cells(view)
+        panel_cls = _imp("rich.panel", "Panel")
+        text_cls = _imp("rich.text", "Text")
+        print_block = _imp("eyvan.sdk.terminal", "print_block")
 
-    def _summary(self, view: FleetStatusView) -> None:
+        def add(tbl: Table, *cells: str | tuple[str, str]) -> None:
+            tbl.add_row(*(text_cls(*c) if isinstance(c, tuple) else text_cls(c) for c in cells))
+
+        view = FleetStatusView.build(status)
         pools = view.status.pools
         active = view.active_cells
-        ready_workers = sum(cell.worker_count for cell in active if cell.state is CellState.READY)
-        active_workers = sum(cell.worker_count for cell in active)
-        enabled_pools = sum(pool.enabled for pool in pools)
-        locations = ", ".join(sorted({pool.zone or pool.region for pool in pools}))
-        capacity_classes = ", ".join(sorted({_capacity_class(pool.capacity_class) for pool in pools}))
-        state, state_style = view.fleet_state
+        ready_w = sum(c.worker_count for c in active if c.state.value == "ready")
+        summary = _rich_table(_KV_COLS, box_name=None, header=False)
+        for label, val in (
+            ("Fleet", view.status.name),
+            ("Location", ", ".join(sorted({p.zone or p.region for p in pools})) or "-"),
+            ("Capacity", ", ".join(sorted({_capacity_class(p.capacity_class.value) for p in pools})) or "-"),
+            ("Pools", f"{sum(p.enabled for p in pools)} enabled / {len(pools)} total"),
+            ("Workers", f"{ready_w} ready / {sum(c.worker_count for c in active)} active"),
+            ("State", view.fleet_state),
+        ):
+            summary.add_row(label, text_cls(*val) if isinstance(val, tuple) else text_cls(val))
+        print_block(self.console, panel_cls(summary, title="[bold cyan]Eyvan fleet[/]", border_style="cyan"))
 
-        table = Table(show_header=False, box=None, pad_edge=False, expand=True)
-        table.add_column("Field", style="bold cyan", width=13)
-        table.add_column("Value", style="white", overflow="fold")
-        table.add_row("Fleet", Text(view.status.name))
-        table.add_row("Location", Text(locations or "-"))
-        table.add_row("Capacity", Text(capacity_classes or "-"))
-        table.add_row("Pools", Text(f"{enabled_pools} enabled / {len(pools)} total"))
-        table.add_row("Workers", Text(f"{ready_workers} ready / {active_workers} active"))
-        table.add_row("State", Text(state, style=state_style))
-        print_block(self.console, Panel(table, title="[bold cyan]Eyvan fleet[/]", border_style="cyan"))
-
-    def _pools(self, view: FleetStatusView) -> None:
-        table = Table(
-            title="[bold cyan]Worker pools[/]",
-            box=box.SIMPLE_HEAD,
-            header_style="bold cyan",
-            pad_edge=False,
-            expand=True,
-        )
-        table.add_column("Type", style="bold white", no_wrap=True)
-        table.add_column("Resources / worker", overflow="fold")
-        table.add_column("Autoscale", no_wrap=True)
-        table.add_column("Workers", no_wrap=True)
-        table.add_column("State", no_wrap=True)
-        for pool in sorted(view.status.pools, key=_pool_sort_key):
-            cells = PoolCellSummary.from_cells(view.pool_cells(pool))
+        p_tbl = _rich_table(_POOL_COLS, title="[bold cyan]Worker pools[/]", style="bold cyan")
+        for pool in sorted(pools, key=_pool_sort_key):
             target = view.pool_target(pool)
-            maximum = str(pool.max_cells)
-            state, state_style = cells.state(target) if pool.enabled else ("disabled", "dim")
-            table.add_row(
-                Text(pool.node_type),
-                _resources(pool.capacity),
-                Text(f"{pool.min_cells} .. {maximum}"),
-                cells.label(target),
-                Text(state, style=state_style),
+            ready, act, st, st_style = _pool_stats(view.pool_cells(pool), target)
+            if not pool.enabled:
+                st = "disabled"
+                st_style = "dim"
+            cap = pool.capacity
+            base = ((cap.tpu, "TPU"), (cap.gpu, "GPU"), (cap.cpu, "CPU"), (cap.memory_gib, "GiB"))
+            res = [f"{_qty(v)} {lbl}" for v, lbl in base if v]
+            res.extend(f"{_qty(v)} {k}" for k, v in sorted(cap.custom.items()) if v)
+            workers = f"{ready} ready / {act} active{f' / {target} target' if act < target else ''}"
+            add(
+                p_tbl,
+                pool.node_type,
+                ", ".join(res) or "-",
+                f"{pool.min_cells} .. {pool.max_cells}",
+                workers,
+                (st, st_style),
             )
-        print_block(self.console, table)
+        print_block(self.console, p_tbl)
 
-    def _quotas(self, view: FleetStatusView) -> None:
-        quotas = view.shared_quotas
-        if not quotas:
-            return
-        table = Table(show_header=False, box=None, pad_edge=False, expand=True)
-        table.add_column("Label", style="bold cyan", width=13)
-        table.add_column("Value", overflow="fold")
-        for index, quota in enumerate(quotas):
-            table.add_row("Shared quota" if index == 0 else "", quota.label())
-        print_block(self.console, table)
+        if quotas := view.shared_quota_labels:
+            q_tbl = _rich_table(_KV_COLS, box_name=None, header=False)
+            for idx, label in enumerate(quotas):
+                q_tbl.add_row("Shared quota" if idx == 0 else "", text_cls(label))
+            print_block(self.console, q_tbl)
 
-    def _attention_cells(self, view: FleetStatusView) -> None:
-        attention = view.attention_cells
-        if not attention:
+        if not (attention := view.attention_cells):
             return
-        pool_types = {pool.id: pool.node_type for pool in view.status.pools}
-        table = Table(
-            title="[bold yellow]Cells needing attention[/]",
-            box=box.SIMPLE_HEAD,
-            header_style="bold yellow",
-            pad_edge=False,
-            expand=True,
-        )
-        table.add_column("Cell", style="white", overflow="fold")
-        table.add_column("Pool", no_wrap=True)
-        table.add_column("Workers", justify="right")
-        table.add_column("State", no_wrap=True)
-        table.add_column("Reason", overflow="fold")
+        pool_types = {p.id: p.node_type for p in pools}
+        a_tbl = _rich_table(_ATT_COLS, title="[bold yellow]Cells needing attention[/]", style="bold yellow")
         for cell in attention[:_ATTENTION_CELL_LIMIT]:
-            # The reason code is a closed vocabulary other paths compare; the
-            # detail is the provider's own word for what happened. Both: the
-            # code says what class of problem it is, and without the detail
-            # the operator is back to reading agent storage by hand — which
-            # is the log-diving this table exists to prevent.
             reason = cell.unavailable_reason or "-"
-            if cell.unavailable_detail:
-                detail = cell.unavailable_detail
-                if len(detail) > 160:
-                    detail = detail[:157] + "..."
-                reason = f"{reason}: {detail}"
-            table.add_row(
-                Text(cell.id),
-                Text(pool_types.get(cell.pool_id, "-") if cell.pool_id is not None else "-"),
-                Text(str(cell.worker_count)),
-                Text(cell.state.value, style=_cell_state_style(cell.state)),
-                Text(reason),
+            if detail := cell.unavailable_detail:
+                reason = f"{reason}: {detail[:157] + '...' if len(detail) > 160 else detail}"
+            ptype = pool_types.get(cell.pool_id, "-") if cell.pool_id is not None else "-"
+            add(
+                a_tbl,
+                cell.id,
+                ptype,
+                str(cell.worker_count),
+                (cell.state.value, _STATE_STYLES.get(cell.state.value, "dim")),
+                reason,
             )
-        print_block(self.console, table)
-        remaining = len(attention) - _ATTENTION_CELL_LIMIT
-        if remaining > 0:
+        print_block(self.console, a_tbl)
+        if (rem := len(attention) - _ATTENTION_CELL_LIMIT) > 0:
             self.console.print(
-                Text(f"{remaining} more cells omitted; rerun with --json for the full record.", style="dim")
+                text_cls(f"{rem} more cells omitted; rerun with --json for the full record.", style="dim")
             )
 
 
-__all__ = (
-    "FleetStatusRenderer",
-    "FleetStatusView",
-    "fleet_status_console",
-    "is_interactive_output",
-)
+__all__ = ("FleetStatusRenderer", "FleetStatusView", "fleet_status_console", "is_interactive_output")

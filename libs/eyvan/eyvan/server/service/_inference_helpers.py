@@ -3,71 +3,215 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Pure helper builders for Eyvan managed inference deployments.
-
-Lives outside ``eyvan.server.service._control_plane`` so the transactional
-subsystems stay independent under ``.importlinter`` while sharing command
-generation, multi-zone pool selection, and workload spec templates.
-"""
+"""Pure helper builders for Eyvan managed inference deployments."""
 
 from __future__ import annotations
 
+import collections
 import copy
 import ipaddress
+import itertools
 import shlex
 import typing as tp
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import yaml
 
+from eyvan import records as rec
+from eyvan.assistant_knowledge import validate_elarge_document
 from eyvan.assistant_knowledge.runtime import (
     DEFAULT_LAUNCHER_FILENAME,
     ELARGE_MODULE,
+    build_easydel_setup,
     render_launcher_python,
 )
-from eyvan.records import (
-    POOL_ALTERNATE_TEMPLATES_LABEL,
-    POOL_ALTERNATES_LABEL,
-    POOL_LABEL,
-    POOL_TEMPLATE_LABEL,
-    WORKER_COUNT_LABEL,
-    AuditEvent,
-    CapacityClass,
-    CapacityPoolRecord,
-    CellRecord,
-    CommandExecution,
-    InferenceDeploymentRecord,
-    InferenceEngineKind,
-    InferenceEngineSpec,
-    InferenceReplicaRecord,
-    Permission,
-    Principal,
-    ResourceGang,
-    ResourceVector,
-    WorkloadDefinition,
-    WorkloadSetup,
+from eyvan.assistant_knowledge.security import scan_workflow_secrets
+from eyvan.identity.inference_keys import (
+    generate_inference_api_key,
+    hash_inference_api_key,
+    inference_api_key_prefix,
+    validate_inference_api_key,
 )
-from eyvan.server.service._control_plane.shared import _new_id
+from eyvan.server.service._control_plane.shared import InputError, build_audit_event
+from eyvan.server.service._workflow_helpers import validate_secret_mounts_policy
 from eyvan.server.service.authz import Authorizer
 
-#: Metadata key carried on coordinator & replica workloads (never ``eyvan.service/*``
-#: so legacy ``service_policy`` in ``controller/settlement.py`` never interferes).
 INFERENCE_DEPLOYMENT_ID_META = "eyvan.inference/deployment_id"
 INFERENCE_REVISION_META = "eyvan.inference/revision"
 INFERENCE_ROLE_META = "eyvan.inference/role"
 INFERENCE_REPLICA_IS_SURGE_META = "eyvan.inference/is_surge"
-
-#: Default eLarge YAML filename written inside the replica's private 0700 config dir.
 DEFAULT_INFERENCE_ELARGE_FILENAME = "elarge-serve.yaml"
+LOCAL_CELL_PROVIDERS = frozenset({"local", "fake", "sim", "inprocess"})
+
+_REPLICA_PASSTHROUGH_FIELDS = frozenset(
+    "cell_id zone metrics_url interruption_notice soft_overlap_until drain_started_at "
+    "drain_deadline_at replaced_by_replica_id replacing_replica_id ready_at".split()
+)
+_REPLICA_TYPED_FIELDS: tuple[tuple[str, type[tp.Any]], ...] = (
+    ("state", rec.InferenceReplicaState),
+    ("telemetry", rec.InferenceReplicaTelemetry),
+    ("is_surge", bool),
+)
+_REPLICA_ALLOWED_UPDATE_FIELDS = _REPLICA_PASSTHROUGH_FIELDS | {
+    "state",
+    "workload_generation",
+    "endpoint_url",
+    "telemetry",
+    "is_surge",
+}
 
 
-def _compilation_cache_defaults(engine_spec: InferenceEngineSpec) -> dict[str, str]:
-    """Derive non-overriding JAX compilation cache OS env defaults from ``compilation_cache_uri``."""
+@dataclass(frozen=True, slots=True)
+class _CliSpec:
+    env_key: str
+    module: str
+    model_flag: str
+    flags: tuple[tuple[str, str], ...]
+    extra_base: tuple[str, ...] = ()
+    prefix_on: str | None = None
+    prefix_off: str | None = None
+    tool_auto_flag: str | None = None
 
-    if not engine_spec.compilation_cache_uri:
+
+def _flag_pairs(spec: str) -> tuple[tuple[str, str], ...]:
+    return tuple((a, b) for item in spec.split() for a, b in [item.split(":", 1)])
+
+
+_CLI_ENGINE_SPECS = {
+    rec.InferenceEngineKind.VLLM: _CliSpec(
+        "VLLM_API_KEY",
+        "vllm.entrypoints.openai.api_server",
+        "--model",
+        _flag_pairs(
+            "--served-model-name:served_model_name --max-model-len:max_model_len --max-num-seqs:max_num_seqs "
+            "--max-num-batched-tokens:max_num_batched_tokens --gpu-memory-utilization:hbm_utilization "
+            "--tensor-parallel-size:tensor_parallel_size --reasoning-parser:reasoning_parser"
+        ),
+        prefix_on="--enable-prefix-caching",
+        tool_auto_flag="--enable-auto-tool-choice",
+    ),
+    rec.InferenceEngineKind.SGLANG: _CliSpec(
+        "SGLANG_API_KEY",
+        "sglang.launch_server",
+        "--model-path",
+        _flag_pairs(
+            "--served-model-name:served_model_name --context-length:max_model_len "
+            "--max-running-requests:max_num_seqs --mem-fraction-static:hbm_utilization "
+            "--tp-size:tensor_parallel_size --reasoning-parser:reasoning_parser --tool-call-parser:tool_parser"
+        ),
+        extra_base=("--enable-metrics",),
+        prefix_off="--disable-radix-cache",
+    ),
+}
+
+
+def _copy_submap(mapping: tp.Mapping[str, tp.Any], key: str) -> dict[str, tp.Any]:
+    return dict(val) if isinstance(val := mapping.get(key), tp.Mapping) else {}
+
+
+def prepare_inference_key(api_key: str | None) -> tuple[str, str, str]:
+    try:
+        raw = validate_inference_api_key(api_key) if api_key is not None else generate_inference_api_key()
+    except ValueError as exc:
+        raise InputError(str(exc)) from exc
+    return raw, hash_inference_api_key(raw), inference_api_key_prefix(raw)
+
+
+def require_esurge_key_length(engine: rec.InferenceEngineKind, raw_key: str) -> None:
+    if engine is rec.InferenceEngineKind.ESURGE and len(raw_key) < 16:
+        raise InputError("eSurge inference API keys must be at least 16 characters")
+
+
+def merge_workflow_revision_into_engine_spec(
+    engine_spec: rec.InferenceEngineSpec, rev: rec.WorkflowRevisionRecord, workflow_id: str
+) -> rec.InferenceEngineSpec:
+    merged_secrets = {**rev.secret_mounts, **engine_spec.secret_mounts}
+    merged_env = {k: v for k, v in {**rev.environment, **engine_spec.environment}.items() if k not in merged_secrets}
+    payload = {
+        **engine_spec.model_dump(mode="python"),
+        "workflow_version": rev.version,
+        "environment": merged_env,
+        "secret_mounts": merged_secrets,
+        **({"elarge_config": dict(rev.elarge_config)} if engine_spec.elarge_config is None else {}),
+        **({"easydel_runtime": rev.runtime} if engine_spec.easydel_runtime is None else {}),
+    }
+    try:
+        return rec.InferenceEngineSpec.model_validate(payload)
+    except ValueError as exc:
+        raise InputError(f"invalid engine_spec hydrated from workflow {workflow_id!r}: {exc}") from exc
+
+
+def validate_hydrated_engine_spec(
+    resolved: rec.InferenceEngineSpec, cap: rec.InferenceCapacityPolicy, policy: rec.PolicyRecord | None
+) -> rec.InferenceEngineSpec:
+    if not resolved.model.strip():
+        raise InputError(
+            "inference engine model is required (supply engine_spec.model, "
+            "elarge_config.config.model.name_or_path, or a workflow_id containing a model)"
+        )
+    if resolved.secret_mounts:
+        validate_secret_mounts_policy(resolved.secret_mounts, policy)
+    rt_dict = resolved.easydel_runtime.model_dump(mode="json") if resolved.easydel_runtime is not None else None
+    if findings := scan_workflow_secrets(
+        elarge_config=resolved.elarge_config, environment=resolved.environment, runtime=rt_dict
+    ):
+        raise InputError(
+            f"secret literals detected in inference configuration: {'; '.join(f['message'] for f in findings[:3])}"
+        )
+    if resolved.elarge_config is not None:
+        doc = dict(resolved.elarge_config)
+        if not doc.get("actions"):
+            doc["actions"] = ["serve"]
+        val = validate_elarge_document(
+            doc,
+            runtime=rt_dict,
+            hardware={"shape": cap.shape, "pods": cap.pods},
+            environment=resolved.environment,
+            secret_mounts=resolved.secret_mounts,
+        )
+        if not val["valid"]:
+            msgs = "; ".join(
+                f"{e.get('path') or 'elarge_config'}: {e.get('message', 'invalid')}" for e in val.get("errors", [])[:4]
+            )
+            raise InputError(f"invalid eLarge config: {msgs or 'validation failed'}")
+    return resolved
+
+
+def compute_deployment_scale(
+    cur: rec.InferenceDeploymentRecord, desired: int, min_replicas: int | None, max_replicas: int | None
+) -> tuple[rec.InferenceAutoscalePolicy, rec.InferenceDeploymentState, rec.InferenceDecisionKind]:
+    lo = cur.autoscale_policy.min_replicas if min_replicas is None else min_replicas
+    hi = cur.autoscale_policy.max_replicas if max_replicas is None else max_replicas
+    if desired < 0 or lo < 0 or hi < 1 or lo > hi:
+        raise InputError("invalid inference replica bounds")
+    if not (lo <= desired <= hi):
+        raise InputError(f"desired_replicas={desired} must be within [{lo}, {hi}]")
+    new_auto = cur.autoscale_policy.model_copy(
+        update={"min_replicas": lo, "max_replicas": hi, "target_replicas": desired}
+    )
+    new_state = cur.state
+    if cur.state is rec.InferenceDeploymentState.SCALED_TO_ZERO and desired > 0:
+        new_state = rec.InferenceDeploymentState.ACTIVE
+    elif cur.state is rec.InferenceDeploymentState.ACTIVE and desired == 0:
+        new_state = rec.InferenceDeploymentState.SCALED_TO_ZERO
+    kind = (
+        rec.InferenceDecisionKind.SCALE_TO_ZERO
+        if desired == 0
+        else (
+            rec.InferenceDecisionKind.SCALE_OUT
+            if desired >= cur.desired_replicas
+            else rec.InferenceDecisionKind.SCALE_IN
+        )
+    )
+    return new_auto, new_state, kind
+
+
+def _compilation_cache_defaults(spec: rec.InferenceEngineSpec) -> dict[str, str]:
+    if not spec.compilation_cache_uri:
         return {}
     return {
-        "JAX_COMPILATION_CACHE_DIR": engine_spec.compilation_cache_uri,
+        "JAX_COMPILATION_CACHE_DIR": spec.compilation_cache_uri,
         "JAX_ENABLE_COMPILATION_CACHE": "true",
         "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
         "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
@@ -75,44 +219,27 @@ def _compilation_cache_defaults(engine_spec: InferenceEngineSpec) -> dict[str, s
 
 
 def _normalize_action_entry(item: tp.Any) -> tuple[str | None, dict[str, tp.Any]]:
-    """Extract ``(action_name, params_dict)`` matching ``easydel.scripts.elarge._parse_action``."""
-
     if isinstance(item, str):
         return item.strip().lower(), {}
     if isinstance(item, tp.Mapping):
         if len(item) == 1:
             name, value = next(iter(item.items()))
             if isinstance(name, str):
-                params = copy.deepcopy(dict(value)) if isinstance(value, tp.Mapping) else {}
-                return name.strip().lower(), params
-        none_keys = [key for key, value in item.items() if value is None and isinstance(key, str)]
+                return name.strip().lower(), (copy.deepcopy(dict(value)) if isinstance(value, tp.Mapping) else {})
+        none_keys = [k for k, v in item.items() if v is None and isinstance(k, str)]
         if len(none_keys) == 1:
             name = none_keys[0]
-            params = {str(k): copy.deepcopy(v) for k, v in item.items() if k != name}
-            return name.strip().lower(), params
+            return name.strip().lower(), {str(k): copy.deepcopy(v) for k, v in item.items() if k != name}
     return None, {}
 
 
-def prepare_esurge_elarge_document(
-    engine_spec: InferenceEngineSpec,
-    *,
-    api_key: str,
-) -> dict[str, tp.Any]:
-    """Build or adapt an EasyDeL ``eLarge`` YAML document for managed eSurge serving.
-
-    Preserves every section in ``engine_spec.elarge_config`` (``sharding``,
-    ``quantization``, ``loader``, ``base_config``, ``esurge.cache.max_cache_tokens``,
-    ``esurge.speculative``, ``esurge.vision``, ``serve.replicas``, etc.) while
-    injecting the replica's ``host``, ``port``, ``require_api_key=True``, and
-    shared ``admin_key`` into the ``serve`` action at boot time.
-    """
-
+def prepare_esurge_elarge_document(engine_spec: rec.InferenceEngineSpec, *, api_key: str) -> dict[str, tp.Any]:
     if engine_spec.elarge_config is not None:
         doc: dict[str, tp.Any] = copy.deepcopy(dict(engine_spec.elarge_config))
-        wrapper_key = next((k for k in ("config", "elarge_model", "elm") if isinstance(doc.get(k), tp.Mapping)), None)
-        if wrapper_key is not None:
-            cfg = dict(doc[wrapper_key])
-            doc[wrapper_key] = cfg
+        wrapper = next((k for k in ("config", "elarge_model", "elm") if isinstance(doc.get(k), tp.Mapping)), None)
+        if wrapper is not None:
+            cfg = dict(doc[wrapper])
+            doc[wrapper] = cfg
         else:
             cfg = {k: v for k, v in doc.items() if k != "actions"}
             doc = {"config": cfg, **({"actions": doc["actions"]} if "actions" in doc else {})}
@@ -120,400 +247,247 @@ def prepare_esurge_elarge_document(
         cfg = {}
         doc = {"config": cfg, "actions": []}
 
-    model_block = dict(cfg.get("model")) if isinstance(cfg.get("model"), tp.Mapping) else {}
+    model_block = _copy_submap(cfg, "model")
     if not model_block.get("name_or_path") and engine_spec.model:
         model_block["name_or_path"] = engine_spec.model
     cfg["model"] = model_block
 
     if engine_spec.elarge_config is None:
-        loader_block = dict(cfg.get("loader")) if isinstance(cfg.get("loader"), tp.Mapping) else {}
-        loader_block.setdefault("dtype", engine_spec.dtype)
-        loader_block.setdefault("param_dtype", engine_spec.dtype)
-        cfg["loader"] = loader_block
+        loader = _copy_submap(cfg, "loader")
+        loader.setdefault("dtype", engine_spec.dtype)
+        loader.setdefault("param_dtype", engine_spec.dtype)
+        cfg["loader"] = loader
 
-    esurge_block = dict(cfg.get("esurge")) if isinstance(cfg.get("esurge"), tp.Mapping) else {}
-    runtime_block = dict(esurge_block.get("runtime")) if isinstance(esurge_block.get("runtime"), tp.Mapping) else {}
-    cache_block = dict(esurge_block.get("cache")) if isinstance(esurge_block.get("cache"), tp.Mapping) else {}
-    parsing_block = dict(esurge_block.get("parsing")) if isinstance(esurge_block.get("parsing"), tp.Mapping) else {}
-
-    if (
-        engine_spec.served_model_name
-        and engine_spec.served_model_name != engine_spec.model
-        and "esurge_name" not in runtime_block
-        and "esurge_name" not in esurge_block
+    esurge = _copy_submap(cfg, "esurge")
+    sub = {sec: _copy_submap(esurge, sec) for sec in ("runtime", "cache", "parsing")}
+    alias = engine_spec.served_model_name
+    s = engine_spec
+    for sec, key, val, enabled in (
+        ("runtime", "esurge_name", alias, bool(alias and alias != s.model)),
+        ("runtime", "max_model_len", s.max_model_len, s.max_model_len is not None),
+        ("runtime", "max_num_seqs", s.max_num_seqs, s.max_num_seqs is not None),
+        ("runtime", "max_num_batched_tokens", s.max_num_batched_tokens, s.max_num_batched_tokens is not None),
+        ("cache", "hbm_utilization", s.hbm_utilization, s.hbm_utilization is not None),
+        ("cache", "enable_prefix_caching", s.enable_prefix_caching, True),
+        ("parsing", "reasoning_parser", s.reasoning_parser, bool(s.reasoning_parser)),
+        ("parsing", "tool_parser", s.tool_parser, bool(s.tool_parser)),
     ):
-        runtime_block["esurge_name"] = engine_spec.served_model_name
-
-    if engine_spec.elarge_config is None:
-        if engine_spec.max_model_len is not None:
-            runtime_block["max_model_len"] = engine_spec.max_model_len
-        if engine_spec.max_num_seqs is not None:
-            runtime_block["max_num_seqs"] = engine_spec.max_num_seqs
-        if engine_spec.max_num_batched_tokens is not None:
-            runtime_block["max_num_batched_tokens"] = engine_spec.max_num_batched_tokens
-        if engine_spec.hbm_utilization is not None:
-            cache_block["hbm_utilization"] = engine_spec.hbm_utilization
-        cache_block["enable_prefix_caching"] = engine_spec.enable_prefix_caching
-        if engine_spec.reasoning_parser:
-            parsing_block["reasoning_parser"] = engine_spec.reasoning_parser
-        if engine_spec.tool_parser:
-            parsing_block["tool_parser"] = engine_spec.tool_parser
-    else:
-        # Respect explicit flat or nested values already in the user's eLarge config;
-        # only backfill fields that the user omitted there.
-        if (
-            engine_spec.max_model_len is not None
-            and "max_model_len" not in runtime_block
-            and "max_model_len" not in esurge_block
-        ):
-            runtime_block["max_model_len"] = engine_spec.max_model_len
-        if (
-            engine_spec.max_num_seqs is not None
-            and "max_num_seqs" not in runtime_block
-            and "max_num_seqs" not in esurge_block
-        ):
-            runtime_block["max_num_seqs"] = engine_spec.max_num_seqs
-        if (
-            engine_spec.max_num_batched_tokens is not None
-            and "max_num_batched_tokens" not in runtime_block
-            and "max_num_batched_tokens" not in esurge_block
-        ):
-            runtime_block["max_num_batched_tokens"] = engine_spec.max_num_batched_tokens
-        if (
-            engine_spec.hbm_utilization is not None
-            and "hbm_utilization" not in cache_block
-            and "hbm_utilization" not in esurge_block
-        ):
-            cache_block["hbm_utilization"] = engine_spec.hbm_utilization
-        if "enable_prefix_caching" not in cache_block and "enable_prefix_caching" not in esurge_block:
-            cache_block["enable_prefix_caching"] = engine_spec.enable_prefix_caching
-        if (
-            engine_spec.reasoning_parser
-            and "reasoning_parser" not in parsing_block
-            and "reasoning_parser" not in esurge_block
-        ):
-            parsing_block["reasoning_parser"] = engine_spec.reasoning_parser
-        if engine_spec.tool_parser and "tool_parser" not in parsing_block and "tool_parser" not in esurge_block:
-            parsing_block["tool_parser"] = engine_spec.tool_parser
-
-    if runtime_block:
-        esurge_block["runtime"] = runtime_block
-    if cache_block:
-        esurge_block["cache"] = cache_block
-    if parsing_block:
-        esurge_block["parsing"] = parsing_block
-    if esurge_block:
-        cfg["esurge"] = esurge_block
+        if enabled and key not in sub[sec] and key not in esurge:
+            sub[sec][key] = val
+    esurge.update({sec: block for sec, block in sub.items() if block})
+    if esurge:
+        cfg["esurge"] = esurge
 
     raw_actions = doc.get("actions")
-    if isinstance(raw_actions, list | tuple):
-        actions: list[tp.Any] = list(raw_actions)
-    elif raw_actions is None:
-        actions = []
-    else:
-        actions = [raw_actions]
-
-    serve_injected = False
-    updated_actions: list[tp.Any] = []
+    actions = (
+        list(raw_actions) if isinstance(raw_actions, list | tuple) else ([] if raw_actions is None else [raw_actions])
+    )
+    serve_fields = {"host": "0.0.0.0", "port": s.port, "require_api_key": True, "admin_key": api_key}
+    updated_actions = []
+    injected = False
     for item in actions:
         action_name, params = _normalize_action_entry(item)
         if action_name in {"serve", "server"}:
-            merged_serve = {
-                **params,
-                "host": "0.0.0.0",
-                "port": engine_spec.port,
-                "require_api_key": True,
-                "admin_key": api_key,
-            }
-            updated_actions.append({"serve": merged_serve})
-            serve_injected = True
+            updated_actions.append({"serve": {**params, **serve_fields}})
+            injected = True
         else:
             updated_actions.append(item)
-
-    if not serve_injected:
-        updated_actions.append(
-            {
-                "serve": {
-                    "host": "0.0.0.0",
-                    "port": engine_spec.port,
-                    "require_api_key": True,
-                    "admin_key": api_key,
-                }
-            }
-        )
+    if not injected:
+        updated_actions.append({"serve": serve_fields})
     doc["actions"] = updated_actions
     return doc
 
 
+def _dump_esurge_config(spec: rec.InferenceEngineSpec, api_key: str, files: dict[str, str], env: dict[str, str]) -> str:
+    cfg_file = (
+        spec.easydel_runtime.config_filename if spec.easydel_runtime is not None else DEFAULT_INFERENCE_ELARGE_FILENAME
+    )
+    files[cfg_file] = yaml.safe_dump(
+        prepare_esurge_elarge_document(spec, api_key=api_key),
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+    )
+    env["EYVAN_ELARGE_CONFIG_PATH"] = f"{{config_dir}}/{cfg_file}"
+    env["ESURGE_API_KEY"] = api_key
+    return cfg_file
+
+
 def build_engine_launch_command(
-    engine_spec: InferenceEngineSpec,
-    *,
-    api_key: str,
+    engine_spec: rec.InferenceEngineSpec, *, api_key: str
 ) -> tuple[list[str], dict[str, str], dict[str, str]]:
-    """Build runtime ``(argv, env, private_files)`` for one replica's serving process.
-
-    Called exclusively by the authenticated ``GET .../runtime-config`` route so
-    the plaintext ``api_key`` and rendered eLarge YAML (containing ``admin_key``)
-    are delivered directly to the worker in memory and written only into a
-    ``0700``/``0600`` ephemeral directory, never persisted into durable
-    ``WorkloadDefinition`` specs or audit logs.
-    """
-
-    env: dict[str, str] = {
-        **_compilation_cache_defaults(engine_spec),
-        **engine_spec.environment,
-        "EYVAN_INFERENCE_API_KEY": api_key,
-    }
+    env = {**_compilation_cache_defaults(engine_spec), **engine_spec.environment, "EYVAN_INFERENCE_API_KEY": api_key}
     files: dict[str, str] = {}
-
-    if engine_spec.command_override is not None and engine_spec.command_override.strip():
-        if engine_spec.engine is InferenceEngineKind.ESURGE and engine_spec.elarge_config is not None:
-            elarge_doc = prepare_esurge_elarge_document(engine_spec, api_key=api_key)
-            config_filename = (
-                engine_spec.easydel_runtime.config_filename
-                if engine_spec.easydel_runtime is not None
-                else DEFAULT_INFERENCE_ELARGE_FILENAME
+    if engine_spec.command_override and engine_spec.command_override.strip():
+        if engine_spec.engine is rec.InferenceEngineKind.ESURGE and engine_spec.elarge_config is not None:
+            _dump_esurge_config(engine_spec, api_key, files, env)
+        return shlex.split(engine_spec.command_override), env, files
+    if engine_spec.engine is rec.InferenceEngineKind.ESURGE:
+        cfg_file = _dump_esurge_config(engine_spec, api_key, files, env)
+        rt = engine_spec.easydel_runtime
+        py_exe = rt.python_executable if rt is not None else "python"
+        extra = [*(rt.extra_elarge_args if rt is not None else ()), *engine_spec.extra_args]
+        hooks = [h.model_dump(mode="json") for h in rt.python_hooks if h.enabled] if rt is not None else []
+        imports = list(rt.python_imports) if rt is not None else []
+        if imports or hooks:
+            files[DEFAULT_LAUNCHER_FILENAME] = render_launcher_python(
+                config_filename=cfg_file, python_imports=imports, python_hooks=hooks
             )
-            files[config_filename] = yaml.safe_dump(
-                elarge_doc, sort_keys=False, allow_unicode=True, default_flow_style=False
-            )
-            env["EYVAN_ELARGE_CONFIG_PATH"] = f"{{config_dir}}/{config_filename}"
-            env["ESURGE_API_KEY"] = api_key
-        argv = shlex.split(engine_spec.command_override)
-        return argv, env, files
+            return [py_exe, f"{{config_dir}}/{DEFAULT_LAUNCHER_FILENAME}", *extra], env, files
+        return [py_exe, "-m", ELARGE_MODULE, "--config", f"{{config_dir}}/{cfg_file}", *extra], env, files
+    if (cli := _CLI_ENGINE_SPECS.get(engine_spec.engine)) is None:
+        raise ValueError(f"unsupported inference engine {engine_spec.engine!r}")
+    env[cli.env_key] = api_key
+    argv = [
+        "python",
+        "-m",
+        cli.module,
+        cli.model_flag,
+        engine_spec.model,
+        "--host",
+        "0.0.0.0",
+        "--port",
+        str(engine_spec.port),
+        "--dtype",
+        engine_spec.dtype,
+        "--api-key",
+        api_key,
+        *cli.extra_base,
+    ]
+    for flag, attr in cli.flags:
+        if (val := getattr(engine_spec, attr)) is not None and val != "":
+            argv.extend([flag, str(val)])
+    if engine_spec.enable_prefix_caching and cli.prefix_on:
+        argv.append(cli.prefix_on)
+    elif not engine_spec.enable_prefix_caching and cli.prefix_off:
+        argv.append(cli.prefix_off)
+    if cli.tool_auto_flag and engine_spec.tool_parser:
+        argv.extend([cli.tool_auto_flag, "--tool-call-parser", engine_spec.tool_parser])
+    return [*argv, *engine_spec.extra_args], env, files
 
-    if engine_spec.engine is InferenceEngineKind.ESURGE:
-        env["ESURGE_API_KEY"] = api_key
-        elarge_doc = prepare_esurge_elarge_document(engine_spec, api_key=api_key)
-        runtime = engine_spec.easydel_runtime
-        python_exe = runtime.python_executable if runtime is not None else "python"
-        config_filename = runtime.config_filename if runtime is not None else DEFAULT_INFERENCE_ELARGE_FILENAME
-        yaml_text = yaml.safe_dump(elarge_doc, sort_keys=False, allow_unicode=True, default_flow_style=False)
-        files[config_filename] = yaml_text
-        env["EYVAN_ELARGE_CONFIG_PATH"] = f"{{config_dir}}/{config_filename}"
 
-        extra_elarge_args = list(runtime.extra_elarge_args) if runtime is not None else []
-        enabled_hooks = (
-            [hook.model_dump(mode="json") for hook in runtime.python_hooks if hook.enabled]
-            if runtime is not None
-            else []
-        )
-        python_imports = list(runtime.python_imports) if runtime is not None else []
-
-        if python_imports or enabled_hooks:
-            launcher_code = render_launcher_python(
-                config_filename=config_filename,
-                python_imports=python_imports,
-                python_hooks=enabled_hooks,
-            )
-            files[DEFAULT_LAUNCHER_FILENAME] = launcher_code
-            argv = [
-                python_exe,
-                f"{{config_dir}}/{DEFAULT_LAUNCHER_FILENAME}",
-                *extra_elarge_args,
-                *engine_spec.extra_args,
-            ]
-        else:
-            argv = [
-                python_exe,
-                "-m",
-                ELARGE_MODULE,
-                "--config",
-                f"{{config_dir}}/{config_filename}",
-                *extra_elarge_args,
-                *engine_spec.extra_args,
-            ]
-        return argv, env, files
-
-    if engine_spec.engine is InferenceEngineKind.VLLM:
-        env["VLLM_API_KEY"] = api_key
-        argv = [
-            "python",
-            "-m",
-            "vllm.entrypoints.openai.api_server",
-            "--model",
-            engine_spec.model,
-            "--host",
-            "0.0.0.0",
-            "--port",
-            str(engine_spec.port),
-            "--dtype",
-            engine_spec.dtype,
-            "--api-key",
-            api_key,
-        ]
-        if engine_spec.served_model_name:
-            argv.extend(["--served-model-name", engine_spec.served_model_name])
-        if engine_spec.max_model_len is not None:
-            argv.extend(["--max-model-len", str(engine_spec.max_model_len)])
-        if engine_spec.max_num_seqs is not None:
-            argv.extend(["--max-num-seqs", str(engine_spec.max_num_seqs)])
-        if engine_spec.max_num_batched_tokens is not None:
-            argv.extend(["--max-num-batched-tokens", str(engine_spec.max_num_batched_tokens)])
-        if engine_spec.hbm_utilization is not None:
-            argv.extend(["--gpu-memory-utilization", str(engine_spec.hbm_utilization)])
-        if engine_spec.tensor_parallel_size is not None:
-            argv.extend(["--tensor-parallel-size", str(engine_spec.tensor_parallel_size)])
-        if engine_spec.enable_prefix_caching:
-            argv.append("--enable-prefix-caching")
-        if engine_spec.reasoning_parser:
-            argv.extend(["--reasoning-parser", engine_spec.reasoning_parser])
-        if engine_spec.tool_parser:
-            argv.extend(["--enable-auto-tool-choice", "--tool-call-parser", engine_spec.tool_parser])
-        argv.extend(engine_spec.extra_args)
-        return argv, env, files
-
-    if engine_spec.engine is InferenceEngineKind.SGLANG:
-        env["SGLANG_API_KEY"] = api_key
-        argv = [
-            "python",
-            "-m",
-            "sglang.launch_server",
-            "--model-path",
-            engine_spec.model,
-            "--host",
-            "0.0.0.0",
-            "--port",
-            str(engine_spec.port),
-            "--dtype",
-            engine_spec.dtype,
-            "--api-key",
-            api_key,
-            "--enable-metrics",
-        ]
-        if engine_spec.served_model_name:
-            argv.extend(["--served-model-name", engine_spec.served_model_name])
-        if engine_spec.max_model_len is not None:
-            argv.extend(["--context-length", str(engine_spec.max_model_len)])
-        if engine_spec.max_num_seqs is not None:
-            argv.extend(["--max-running-requests", str(engine_spec.max_num_seqs)])
-        if engine_spec.hbm_utilization is not None:
-            argv.extend(["--mem-fraction-static", str(engine_spec.hbm_utilization)])
-        if engine_spec.tensor_parallel_size is not None:
-            argv.extend(["--tp-size", str(engine_spec.tensor_parallel_size)])
-        if not engine_spec.enable_prefix_caching:
-            argv.append("--disable-radix-cache")
-        if engine_spec.reasoning_parser:
-            argv.extend(["--reasoning-parser", engine_spec.reasoning_parser])
-        if engine_spec.tool_parser:
-            argv.extend(["--tool-call-parser", engine_spec.tool_parser])
-        argv.extend(engine_spec.extra_args)
-        return argv, env, files
-
-    raise ValueError(f"unsupported inference engine {engine_spec.engine!r}")
+def build_replica_runtime_payload(
+    dep: rec.InferenceDeploymentRecord, replica: rec.InferenceReplicaRecord, api_key: str
+) -> dict[str, tp.Any]:
+    command, env, files = build_engine_launch_command(dep.engine_spec, api_key=api_key)
+    spec = dep.engine_spec
+    return {
+        "deployment_id": dep.id,
+        "slug": dep.slug,
+        "replica_id": replica.replica_id,
+        "engine": spec.engine.value,
+        "command": command,
+        "env": env,
+        "files": files,
+        "api_key": api_key,
+        **{k: getattr(spec, k) for k in ("port", "health_path", "metrics_path", "metrics_port")},
+        **({"cwd": "{config_dir}"} if DEFAULT_LAUNCHER_FILENAME in files else {}),
+    }
 
 
 def select_candidate_pools(
-    pools: tp.Sequence[CapacityPoolRecord],
-    deployment: InferenceDeploymentRecord,
-) -> list[CapacityPoolRecord]:
-    """Filter and deterministically order pools matching ``deployment.capacity_policy``."""
-
+    pools: tp.Sequence[rec.CapacityPoolRecord], deployment: rec.InferenceDeploymentRecord
+) -> list[rec.CapacityPoolRecord]:
     policy = deployment.capacity_policy
-    allowed_classes = {policy.capacity_class}
-    if not policy.spot_strict and policy.capacity_class is CapacityClass.SPOT:
-        allowed_classes.add(CapacityClass.ON_DEMAND)
-
-    zone_order = {zone: idx for idx, zone in enumerate(policy.zones)}
-    matched: list[CapacityPoolRecord] = []
-    for pool in pools:
-        if not pool.enabled:
-            continue
-        if policy.fleet and pool.fleet_name != policy.fleet:
-            continue
-        if pool.accelerator_type != policy.shape:
-            continue
-        if pool.capacity_class not in allowed_classes:
-            continue
-        if zone_order and (pool.zone is None or pool.zone not in zone_order):
-            continue
-        matched.append(pool)
-
-    # Prefer declared capacity_class (SPOT first), then explicit zone order, then pool id.
-    # Within each capacity-class tier, round-robin pick one pool per distinct zone before
-    # doubling up on a zone so ``multi_zone_race_width`` fans out across distinct zones first.
-    matched.sort(
-        key=lambda pool: (
-            0 if pool.capacity_class is policy.capacity_class else 1,
-            zone_order.get(pool.zone or "", 9999),
-            pool.id,
-        )
+    allowed = {policy.capacity_class} | (
+        {rec.CapacityClass.ON_DEMAND}
+        if not policy.spot_strict and policy.capacity_class is rec.CapacityClass.SPOT
+        else set()
     )
-    diversified: list[CapacityPoolRecord] = []
-    for preferred_class in (True, False):
-        tier = [pool for pool in matched if (pool.capacity_class is policy.capacity_class) is preferred_class]
-        by_zone: dict[str, list[CapacityPoolRecord]] = {}
-        zone_keys: list[str] = []
-        for pool in tier:
-            zkey = pool.zone or pool.region or pool.id
-            if zkey not in by_zone:
-                by_zone[zkey] = []
-                zone_keys.append(zkey)
-            by_zone[zkey].append(pool)
-        layer = 0
-        while len(diversified) < policy.multi_zone_race_width:
-            added = False
-            for zkey in zone_keys:
-                bucket = by_zone[zkey]
-                if layer < len(bucket):
-                    diversified.append(bucket[layer])
-                    added = True
+    zone_order = {z: i for i, z in enumerate(policy.zones)}
+    matched = sorted(
+        (
+            p
+            for p in pools
+            if p.enabled
+            and (not policy.fleet or p.fleet_name == policy.fleet)
+            and p.accelerator_type == policy.shape
+            and p.capacity_class in allowed
+            and (not zone_order or (p.zone is not None and p.zone in zone_order))
+        ),
+        key=lambda p: (0 if p.capacity_class is policy.capacity_class else 1, zone_order.get(p.zone or "", 9999), p.id),
+    )
+    diversified: list[rec.CapacityPoolRecord] = []
+    for preferred in (True, False):
+        by_zone: dict[str, list[rec.CapacityPoolRecord]] = collections.defaultdict(list)
+        for pool in matched:
+            if (pool.capacity_class is policy.capacity_class) is preferred:
+                by_zone[pool.zone or pool.region or pool.id].append(pool)
+        for layer in itertools.zip_longest(*by_zone.values()):
+            for pool in layer:
+                if pool is not None:
+                    diversified.append(pool)
                     if len(diversified) >= policy.multi_zone_race_width:
-                        break
-            if not added:
-                break
-            layer += 1
+                        return diversified
     return diversified
 
 
+def _bootstrap_workload(
+    name: str,
+    gang: rec.ResourceGang,
+    policy: rec.InferenceCapacityPolicy,
+    model: str,
+    metadata: dict[str, str],
+    **extra: tp.Any,
+) -> rec.WorkloadDefinition:
+    return rec.WorkloadDefinition(
+        name=name,
+        execution=rec.CommandExecution(command="python -m eyvan.worker.runtime.inference_bootstrap"),
+        gang=gang,
+        accelerator_type=policy.shape,
+        capacity_class=policy.capacity_class,
+        metadata=metadata,
+        named_assets=(model,),
+        max_retries=0,
+        max_failure_retries=0,
+        max_preemption_retries=0,
+        **extra,
+    )
+
+
 def build_coordinator_workload_definition(
-    *,
     deployment_id: str,
     slug: str,
-    engine_spec: InferenceEngineSpec,
-    capacity_policy_shape: str,
-    capacity_class: CapacityClass,
+    engine_spec: rec.InferenceEngineSpec,
+    capacity_policy: rec.InferenceCapacityPolicy,
     revision: int = 1,
-) -> WorkloadDefinition:
-    """Build the inert ``CoordinationKind.SERVICE`` parent workload for a deployment.
-
-    Deliberately omits all ``eyvan.service/*`` metadata keys so legacy service
-    reconciliation and settlement treat this coordinator as owned by Eyvan's
-    inference controller instead.
-    """
-
-    return WorkloadDefinition(
-        name=f"inference:{slug}",
-        execution=CommandExecution(command="python -m eyvan.worker.runtime.inference_bootstrap"),
-        gang=ResourceGang(replicas=1, per_replica=ResourceVector(cpu=1, memory_gib=1)),
-        accelerator_type=capacity_policy_shape,
-        capacity_class=capacity_class,
-        metadata={
+) -> rec.WorkloadDefinition:
+    return _bootstrap_workload(
+        f"inference:{slug}",
+        rec.ResourceGang(replicas=1, per_replica=rec.ResourceVector(cpu=1, memory_gib=1)),
+        capacity_policy,
+        engine_spec.model,
+        {
             INFERENCE_DEPLOYMENT_ID_META: deployment_id,
             INFERENCE_REVISION_META: str(revision),
             INFERENCE_ROLE_META: "coordinator",
         },
-        max_retries=0,
-        max_failure_retries=0,
-        max_preemption_retries=0,
-        named_assets=(engine_spec.model,),
     )
 
 
 def build_replica_workload_definition(
-    deployment: InferenceDeploymentRecord,
-    *,
-    candidate_pools: tp.Sequence[CapacityPoolRecord],
+    deployment: rec.InferenceDeploymentRecord,
+    candidate_pools: tp.Sequence[rec.CapacityPoolRecord],
     replica_name: str,
+    *,
     is_surge: bool = False,
-    setup: WorkloadSetup | None = None,
-    extra_dependencies: tp.Sequence[str] = (),
-    workspace: str | None = None,
-) -> WorkloadDefinition:
-    """Build one schedulable child replica workload with zero plaintext secrets."""
-
+) -> rec.WorkloadDefinition:
     policy = deployment.capacity_policy
     engine = deployment.engine_spec
+    setup: rec.WorkloadSetup | None = None
+    extra_deps: tuple[str, ...] = ()
+    workspace: str | None = None
+    if (rt := engine.easydel_runtime) is not None:
+        raw_setup, _ = build_easydel_setup(
+            rt.model_dump(mode="json"),
+            hardware={"shape": policy.shape, "pods": policy.pods},
+            resolve_refs=False,
+            resolve_dns=False,
+        )
+        setup = rec.WorkloadSetup.model_validate(raw_setup) if raw_setup is not None else None
+        extra_deps = rt.extra_dependencies
+        workspace = rt.workspace
+
     metadata: dict[str, str] = {
         INFERENCE_DEPLOYMENT_ID_META: deployment.id,
         INFERENCE_REVISION_META: str(deployment.revision),
@@ -525,43 +499,32 @@ def build_replica_workload_definition(
     if engine.workflow_version is not None:
         metadata["eyvan.workflow_version"] = str(engine.workflow_version)
     required_labels: dict[str, str] = {}
-    additional_classes: tuple[CapacityClass, ...] = ()
-    if not policy.spot_strict and policy.capacity_class is CapacityClass.SPOT:
-        additional_classes = (CapacityClass.ON_DEMAND,)
-
-    gang = ResourceGang(
-        replicas=policy.pods,
-        per_replica=ResourceVector(cpu=1, memory_gib=1),
+    additional = (
+        (rec.CapacityClass.ON_DEMAND,)
+        if not policy.spot_strict and policy.capacity_class is rec.CapacityClass.SPOT
+        else ()
     )
-    provider: str | None = None
-    region: str | None = None
+    gang = rec.ResourceGang(replicas=policy.pods, per_replica=rec.ResourceVector(cpu=1, memory_gib=1))
+    provider = None
+    region = None
     allowed_zones = policy.zones
-
     if candidate_pools:
         primary = candidate_pools[0]
         alternates = candidate_pools[1:]
-        pool_labels: dict[str, str] = {
-            POOL_LABEL: primary.id,
-            POOL_TEMPLATE_LABEL: primary.template_fingerprint,
-        }
+        pool_labels = {rec.POOL_LABEL: primary.id, rec.POOL_TEMPLATE_LABEL: primary.template_fingerprint}
         if alternates:
-            pool_labels[POOL_ALTERNATES_LABEL] = ",".join(pool.id for pool in alternates)
-            pool_labels[POOL_ALTERNATE_TEMPLATES_LABEL] = ",".join(pool.template_fingerprint for pool in alternates)
-        required_labels = {**pool_labels, WORKER_COUNT_LABEL: str(policy.pods)}
+            pool_labels[rec.POOL_ALTERNATES_LABEL] = ",".join(p.id for p in alternates)
+            pool_labels[rec.POOL_ALTERNATE_TEMPLATES_LABEL] = ",".join(p.template_fingerprint for p in alternates)
+        required_labels = {**pool_labels, rec.WORKER_COUNT_LABEL: str(policy.pods)}
         metadata.update(pool_labels)
-        gang = ResourceGang(
-            replicas=policy.pods,
-            per_replica=primary.allocatable,
-            required_topology=primary.topology,
+        gang = rec.ResourceGang(
+            replicas=policy.pods, per_replica=primary.allocatable, required_topology=primary.topology
         )
         provider = primary.provider
         region = primary.region if not alternates else None
         allowed_zones = ()
 
-    # Environment carries only non-secret bootstrap coordinates and OS flags (such as
-    # JAX/eJKernel compilation cache paths); the shared API key is fetched in memory at
-    # boot over X-Eyvan-Workload-Token.
-    bootstrap_env: dict[str, str] = {
+    bootstrap_env = {
         **_compilation_cache_defaults(engine),
         **engine.environment,
         "EYVAN_INFERENCE_DEPLOYMENT_ID": deployment.id,
@@ -570,89 +533,96 @@ def build_replica_workload_definition(
     }
     if engine.metrics_port is not None and engine.metrics_port != engine.port:
         bootstrap_env["EYVAN_INFERENCE_METRICS_PORT"] = str(engine.metrics_port)
-
-    combined_deps: list[str] = list(engine.dependencies)
-    for dep in extra_dependencies:
-        if dep and dep not in combined_deps:
-            combined_deps.append(dep)
-
-    return WorkloadDefinition(
-        name=replica_name,
-        execution=CommandExecution(command="python -m eyvan.worker.runtime.inference_bootstrap"),
-        gang=gang,
+    return _bootstrap_workload(
+        replica_name,
+        gang,
+        policy,
+        engine.model,
+        metadata,
         environment=bootstrap_env,
         secret_mounts=dict(engine.secret_mounts),
-        dependencies=tuple(combined_deps),
+        dependencies=tuple(dict.fromkeys([*engine.dependencies, *(d for d in extra_deps if d)])),
         setup=setup,
         workspace=workspace,
-        metadata=metadata,
         provider=provider,
         region=region,
-        accelerator_type=policy.shape,
-        capacity_class=policy.capacity_class,
-        additional_capacity_classes=additional_classes,
+        additional_capacity_classes=additional,
         allowed_zones=allowed_zones,
         required_labels=required_labels,
-        named_assets=(engine.model,),
-        max_retries=0,
-        max_failure_retries=0,
-        max_preemption_retries=0,
     )
 
 
-def can_view_inference_deployment(
-    authorizer: Authorizer,
-    principal: Principal,
-    deployment: InferenceDeploymentRecord,
+def should_suppress_interruption(
+    existing: rec.HostInterruptionNotice | None, notice: rec.HostInterruptionNotice
 ) -> bool:
-    return (
-        authorizer.allows(principal, Permission.READ, org_id=deployment.org_id, project_id=deployment.project_id)
-        or authorizer.allows(principal, Permission.MANAGE_FLEET)
-        or principal.subject == deployment.owner
+    if existing is None:
+        return False
+    if existing.kind is rec.InterruptionKind.SPOT_PREEMPTION and notice.kind is not rec.InterruptionKind.SPOT_PREEMPTION:
+        return True
+    ex_w = existing.notice_window_s if existing.notice_window_s is not None else 10**9
+    new_w = notice.notice_window_s if notice.notice_window_s is not None else 10**9
+    return new_w >= ex_w and existing.kind is notice.kind
+
+
+def compute_replica_update_fields(
+    cur: rec.InferenceReplicaRecord, dep: rec.InferenceDeploymentRecord | None, raw: tp.Mapping[str, tp.Any]
+) -> dict[str, tp.Any]:
+    if unknown := set(raw) - _REPLICA_ALLOWED_UPDATE_FIELDS:
+        raise TypeError(f"apply_inference_replica_update() got unexpected keyword arguments: {sorted(unknown)}")
+    updates: dict[str, tp.Any] = {k: raw[k] for k in _REPLICA_PASSTHROUGH_FIELDS if k in raw}
+    updates.update({k: raw[k] for k, t in _REPLICA_TYPED_FIELDS if k in raw and isinstance(raw[k], t)})
+    if isinstance(wg := raw.get("workload_generation"), int) and not isinstance(wg, bool):
+        updates["workload_generation"] = wg
+    if "endpoint_url" in raw:
+        ep = updates["endpoint_url"] = raw["endpoint_url"]
+        if "metrics_url" not in raw:
+            if dep is not None and isinstance(ep, str):
+                updates["metrics_url"] = replica_endpoint_for_metrics(
+                    cur.model_copy(update={"endpoint_url": ep, "metrics_url": None}), dep.engine_spec
+                )
+            elif ep is None:
+                updates["metrics_url"] = None
+    return updates
+
+
+def can_view_inference_deployment(
+    authorizer: Authorizer, principal: rec.Principal, dep: rec.InferenceDeploymentRecord
+) -> bool:
+    return bool(
+        authorizer.allows(principal, rec.Permission.READ, org_id=dep.org_id, project_id=dep.project_id)
+        or authorizer.allows(principal, rec.Permission.MANAGE_FLEET)
+        or principal.subject == dep.owner
     )
 
 
 def can_manage_inference_deployment(
-    authorizer: Authorizer,
-    principal: Principal,
-    deployment: InferenceDeploymentRecord,
+    authorizer: Authorizer, principal: rec.Principal, dep: rec.InferenceDeploymentRecord
 ) -> bool:
-    if authorizer.allows(principal, Permission.MANAGE_FLEET):
-        return True
-    if authorizer.allows(
-        principal, Permission.MANAGE_PROJECT, org_id=deployment.org_id, project_id=deployment.project_id
-    ):
-        return True
-    if authorizer.allows(principal, Permission.OPERATE, org_id=deployment.org_id, project_id=deployment.project_id):
-        return True
-    return principal.subject == deployment.owner and authorizer.allows(
-        principal, Permission.SUBMIT, org_id=deployment.org_id, project_id=deployment.project_id
+    o = dep.org_id
+    p = dep.project_id
+    return bool(
+        authorizer.allows(principal, rec.Permission.MANAGE_FLEET)
+        or any(
+            authorizer.allows(principal, perm, org_id=o, project_id=p)
+            for perm in (rec.Permission.MANAGE_PROJECT, rec.Permission.OPERATE)
+        )
+        or (
+            principal.subject == dep.owner
+            and authorizer.allows(principal, rec.Permission.SUBMIT, org_id=o, project_id=p)
+        )
     )
 
 
 def inference_audit_event(
     *,
     actor: str,
-    deployment: InferenceDeploymentRecord,
+    deployment: rec.InferenceDeploymentRecord,
     action: str,
     previous_state: str | None = None,
     new_state: str | None = None,
     payload: tp.Mapping[str, tp.Any] | None = None,
-) -> AuditEvent:
-    """Emit an audit event for an inference deployment (never containing secret key bytes)."""
-
-    body: dict[str, tp.Any] = {
-        "slug": deployment.slug,
-        "model": deployment.engine_spec.model,
-        "engine": deployment.engine_spec.engine.value,
-        "shape": deployment.capacity_policy.shape,
-        "desired_replicas": deployment.desired_replicas,
-        "revision": deployment.revision,
-    }
-    if payload:
-        body.update(payload)
-    return AuditEvent(
-        id=_new_id("evt"),
+) -> rec.AuditEvent:
+    return build_audit_event(
         actor=actor,
         org_id=deployment.org_id,
         project_id=deployment.project_id,
@@ -661,40 +631,35 @@ def inference_audit_event(
         action=action,
         previous_state=previous_state,
         new_state=new_state,
-        payload=body,
+        payload={
+            "slug": deployment.slug,
+            "model": deployment.engine_spec.model,
+            "engine": deployment.engine_spec.engine.value,
+            "shape": deployment.capacity_policy.shape,
+            "desired_replicas": deployment.desired_replicas,
+            "revision": deployment.revision,
+            **(dict(payload) if payload else {}),
+        },
     )
 
 
 def replica_endpoint_for_metrics(
-    replica: InferenceReplicaRecord,
-    engine_spec: InferenceEngineSpec,
+    replica: rec.InferenceReplicaRecord, engine_spec: rec.InferenceEngineSpec
 ) -> str | None:
-    """Resolve the metrics scrape URL for one replica."""
-
     if replica.metrics_url:
         return replica.metrics_url
     if not replica.endpoint_url:
         return None
     base = replica.endpoint_url.rstrip("/")
     if engine_spec.metrics_port is not None and engine_spec.metrics_port != engine_spec.port:
-        # Swap port to dedicated Prometheus port (e.g. eSurgeMonitoringServer).
         scheme, _, rest = base.partition("://")
         host = rest.split("/", 1)[0].rsplit(":", 1)[0]
         return f"{scheme}://{host}:{engine_spec.metrics_port}{engine_spec.metrics_path}"
     return f"{base}{engine_spec.metrics_path}"
 
 
-#: Providers whose cell agent endpoint legitimately lives on loopback alongside workers.
-LOCAL_CELL_PROVIDERS = frozenset({"local", "fake", "sim", "inprocess"})
-
-
 def is_loopback_host(host: str | None) -> bool:
-    """Return whether ``host`` names a loopback address or localhost."""
-
-    if not isinstance(host, str):
-        return False
-    cleaned = host.strip().lower().strip("[]")
-    if not cleaned:
+    if not isinstance(host, str) or not (cleaned := host.strip().lower().strip("[]")):
         return False
     if cleaned in {"localhost", "localhost.localdomain"}:
         return True
@@ -705,25 +670,14 @@ def is_loopback_host(host: str | None) -> bool:
 
 
 def is_loopback_endpoint(url: str | None) -> bool:
-    """Return whether ``url`` targets a loopback host."""
-
-    if not isinstance(url, str) or not url.strip():
-        return False
-    return is_loopback_host(urlsplit(url).hostname)
+    return bool(isinstance(url, str) and url.strip() and is_loopback_host(urlsplit(url).hostname))
 
 
-def resolve_cell_head_ip(cell: CellRecord, *, observed_head_ip: str | None = None) -> str | None:
-    """Resolve a cell's routable worker head IP without confusing a local cell agent with a cloud VM."""
-
-    if isinstance(observed_head_ip, str) and observed_head_ip.strip():
-        return observed_head_ip.strip()
-    opt_ip = cell.provider_options.get("head_ip")
-    if isinstance(opt_ip, str) and opt_ip.strip():
-        return opt_ip.strip()
-    if cell.endpoint:
-        endpoint_host = urlsplit(cell.endpoint).hostname
-        if endpoint_host and (
-            not is_loopback_host(endpoint_host) or cell.provider.strip().lower() in LOCAL_CELL_PROVIDERS
-        ):
-            return endpoint_host.strip()
+def resolve_cell_head_ip(cell: rec.CellRecord, *, observed_head_ip: str | None = None) -> str | None:
+    for candidate in (observed_head_ip, cell.provider_options.get("head_ip")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    if cell.endpoint and (host := urlsplit(cell.endpoint).hostname):
+        if not is_loopback_host(host) or cell.provider.strip().lower() in LOCAL_CELL_PROVIDERS:
+            return host.strip()
     return None

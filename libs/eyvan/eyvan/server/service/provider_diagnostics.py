@@ -15,27 +15,35 @@ from eyvan.capacity.drivers.base import provider_failure_from_diagnostic
 _GCLOUD_MESSAGE = re.compile(r'"message"\s*:\s*"(?P<message>(?:\\.|[^"\\])*)"', re.DOTALL)
 _ANSI_CONTROL_SEQUENCE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _SAFE_DIAGNOSTIC_LIMIT = 500
+_PROVIDER_ERROR_MARKERS = (
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "INVALID_ARGUMENT",
+    "UNAUTHENTICATED",
+)
+_LOWER_MARKERS = (
+    "secretmanager.secrets.",
+    "testiampermissions",
+    "cannot bind native-worker secrets",
+    "spot preemption",
+    "queue admission",
+    "admission denied",
+)
 
 
 def safe_provider_diagnostic(raw: str | None) -> str | None:
-    """Return one bounded operator-safe provider diagnostic.
-
-    Raw command output remains in the durable outbox record. This value is for
-    workload status, CLI progress, and SDK errors.
-    """
+    """Return one bounded operator-safe provider diagnostic line."""
 
     if raw is None:
         return None
-    match = _GCLOUD_MESSAGE.search(raw)
-    if match is not None:
+    if (match := _GCLOUD_MESSAGE.search(raw)) is not None:
         try:
             message = json.loads(f'"{match.group("message")}"')
         except json.JSONDecodeError:
             message = None
-        if isinstance(message, str):
-            compact = _compact_diagnostic(message)
-            if compact is not None:
-                return compact
+        if isinstance(message, str) and (compact := _compact_diagnostic(message)) is not None:
+            return compact
 
     for line in reversed(raw.splitlines()):
         compact = _compact_diagnostic(line)
@@ -45,51 +53,20 @@ def safe_provider_diagnostic(raw: str | None) -> str | None:
 
 
 def _compact_diagnostic(value: str) -> str | None:
-    """Collapse one provider value to a bounded single-line diagnostic."""
-
     without_ansi = _ANSI_CONTROL_SEQUENCE.sub(" ", value)
-    sanitized = "".join(" " if ord(character) < 32 or ord(character) == 127 else character for character in without_ansi)
+    sanitized = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in without_ansi)
     compact = " ".join(sanitized.split())
     return compact[:_SAFE_DIAGNOSTIC_LIMIT] if compact else None
 
 
 def _is_safe_provider_diagnostic(value: str) -> bool:
-    """Return whether one line is an operator diagnostic rather than command noise."""
-
     normalized = value.casefold()
-    # A line the shared classifier reads as a stockout or an exhausted quota is
-    # the provider naming why it said no. Preserve it even when it does not
-    # match the generic diagnostic markers below.
-    if provider_failure_from_diagnostic(value) is not None:
-        return True
-    # Preserve Eyvan's own transport sentence too: an unreachable cell agent
-    # is not a rejection by a provider that may never have been asked.
-    if normalized.startswith("the cell agent could not be reached"):
-        return True
-    # Preserve Eyvan's own IAM / Secret Manager preflight refusal sentences so
-    # operators see the exact missing permission and grant command.
-    if (
-        "secretmanager.secrets." in normalized
-        or "testiampermissions" in normalized
-        or "cannot bind native-worker secrets" in normalized
-        or ("missing:" in normalized and ("grant roles/" in normalized or "--role=roles/" in normalized))
-    ):
-        return True
     return (
-        normalized.startswith("error:")
-        or "spot preemption" in normalized
-        or "queue admission" in normalized
-        or "admission denied" in normalized
-        or any(
-            marker in value
-            for marker in (
-                "PERMISSION_DENIED",
-                "RESOURCE_EXHAUSTED",
-                "FAILED_PRECONDITION",
-                "INVALID_ARGUMENT",
-                "UNAUTHENTICATED",
-            )
-        )
+        provider_failure_from_diagnostic(value) is not None
+        or normalized.startswith(("the cell agent could not be reached", "error:"))
+        or any(marker in normalized for marker in _LOWER_MARKERS)
+        or ("missing:" in normalized and ("grant roles/" in normalized or "--role=roles/" in normalized))
+        or any(marker in value for marker in _PROVIDER_ERROR_MARKERS)
     )
 
 

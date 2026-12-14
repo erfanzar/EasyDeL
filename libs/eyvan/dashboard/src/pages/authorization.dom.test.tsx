@@ -166,7 +166,12 @@ describe("capability-aware actions", () => {
         selectedScope={effectiveScope("project_operator")}
         onScopeChange={() => {}}
       >
-        <span>project content</span>
+        <WorkloadsPage
+          workloads={mockWorkloads}
+          onOpenWorkload={() => {}}
+          onSubmit={() => {}}
+          canSubmit={operator.capabilities.submitWorkloads}
+        />
       </Shell>,
     );
 

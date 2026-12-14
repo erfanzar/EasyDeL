@@ -473,7 +473,7 @@ describe("App composes server session authority", () => {
     expect(screen.queryByRole("button", { name: "Fleet" }) !== null).toBe(canManageFleet);
 
     await showPanel("Workloads");
-    expect(screen.queryByRole("button", { name: "New workload" }) !== null).toBe(canSubmit);
+    expect(screen.queryAllByRole("button", { name: /^(New|Submit) workload$/ })).toHaveLength(canSubmit ? 1 : 0);
 
     if (role !== "project_submitter") {
       await showPanel("Budgets & policies");
@@ -947,6 +947,10 @@ describe("App scope and authority race guards", () => {
 
     await waitFor(() => expect(screen.getByRole("button", { name: "Kick" })).toBeDefined());
     fireEvent.click(screen.getByRole("button", { name: "Kick" }));
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }));
+    expect(calls.workloadAction).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Kick" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Interrupt attempt" }));
 
     await waitFor(() => expect(calls.workloadAction).toHaveBeenCalledTimes(1));
     expect(calls.workloadAction.mock.calls[0]?.[1]).toBe("kick");
@@ -968,6 +972,10 @@ describe("App scope and authority race guards", () => {
 
     await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toBeDefined());
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }));
+    expect(calls.workloadAction).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel workload" }));
 
     await waitFor(() => expect(calls.workloadAction).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull());

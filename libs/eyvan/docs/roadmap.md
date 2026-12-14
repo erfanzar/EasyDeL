@@ -98,6 +98,15 @@ provenance, deployment rehearsals and hardware proofs are separate evidence.
 
 - **[done]** [Scheduler benchmarks](reference/scheduler-benchmarks.md) define
   deterministic scenarios, raw samples and unchanged regression budgets.
+- **[done]** Rust data-plane packaging, Helm deployment (`eyvan-gateway` with
+  optional HPA and `/inference` Ingress, plus configurable `eyvan-tracker`
+  Rust/Python runtime), `eyvan doctor` binary health/fallback checks,
+  multi-stage `Dockerfile.rust-dataplane`, and CI/cross-platform release
+  workflows are documented in [rust-data-plane.md](reference/rust-data-plane.md).
+- **[next]** Complete GCP static-musl Linux VM bootstrap hardware proof for
+  `eyvan-native-worker` and a 24-hour flat-RSS soak qualification (local macOS
+  arm64 benchmark receipts for all five tracks are recorded in
+  [rust-data-plane.md](reference/rust-data-plane.md)).
 - **[next]** Verify the hosted 10k-cell lane and measure full controller/database
   reconciliation latency separately from pure scheduler timings.
 - **[done]** The [HA guide](reference/high-availability.md) documents shared-primary

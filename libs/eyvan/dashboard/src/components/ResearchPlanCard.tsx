@@ -8,137 +8,77 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
 import { formatChipHours, formatDateTime, formatDurationSeconds } from "../lib/format";
-import { useVisibilityPolling } from "../lib/useVisibilityPolling";
+import { useVisibilityPolling } from "../lib/usePolledResource";
 import { routeHash } from "../routing";
 import type { ResearchBudget, ResearchPlanState, ResearchPlanSummary } from "../types";
+import * as U from "./ui";
 
-/*
- * A research plan is approved as a whole, and only by the person who proposed
- * it; the plane then submits its jobs as that person. It is never a workload
- * draft, so nothing here can reach the workload submission path: the only
- * mutations are approve and stop (which withdraws a proposed plan).
- */
-
-/** How often an open view re-reads a plan the plane is still acting on. */
 export const ACTIVE_PLAN_REFRESH_MS = 5_000;
-
-/**
- * The plane's round limit for a plan that sets none (MAX_RESEARCH_ROUNDS in
- * eyvan/records.py; the runner applies `max_rounds or MAX_RESEARCH_ROUNDS`).
- */
 export const DEFAULT_MAX_RESEARCH_ROUNDS = 20;
-
-/** States in which the plane is (or may soon be) running the plan's jobs. */
 export const ACTIVE_PLAN_STATES: ReadonlySet<ResearchPlanState> = new Set(["approved", "running", "stopping"]);
-/** States a Stop is offered in; a `proposed` plan is offered Withdraw (the same request) instead. */
-const STOPPABLE_STATES: ReadonlySet<ResearchPlanState> = new Set(["approved", "running", "stopping"]);
 
-const STATE_TONE: Record<ResearchPlanState, string> = {
-  proposed: "planning",
-  approved: "activating",
-  running: "running",
-  stopping: "draining",
-  finished: "completed",
-  stopped: "cancelled",
-  failed: "failed",
-  over_budget: "expired",
+const STATE_META: Record<ResearchPlanState, { tone: string; label: string }> = {
+  proposed: { tone: "planning", label: "proposed" },
+  approved: { tone: "activating", label: "approved" },
+  running: { tone: "running", label: "running" },
+  stopping: { tone: "draining", label: "stopping" },
+  finished: { tone: "completed", label: "finished" },
+  stopped: { tone: "cancelled", label: "stopped" },
+  failed: { tone: "failed", label: "failed" },
+  over_budget: { tone: "expired", label: "over budget" },
 };
 
-const STATE_LABEL: Record<ResearchPlanState, string> = {
-  proposed: "proposed",
-  approved: "approved",
-  running: "running",
-  stopping: "stopping",
-  finished: "finished",
-  stopped: "stopped",
-  failed: "failed",
-  over_budget: "over budget",
+export const planStateLabel = (state: string): string => STATE_META[state as ResearchPlanState]?.label ?? state;
+
+const STOP_LABELS: Record<string, string> = {
+  failed: "Failed",
+  over_budget: "Over budget",
+  stopping: "Stopping",
 };
+export const stopReasonLabel = (state: string): string => STOP_LABELS[state] ?? "Stopped";
 
-export const planStateLabel = (state: string): string => STATE_LABEL[state as ResearchPlanState] ?? state;
-
-/** What a plan's `stop_reason` explains: why it failed, went over budget, or was stopped. */
-export function stopReasonLabel(state: string): string {
-  switch (state) {
-    case "failed":
-      return "Failed";
-    case "over_budget":
-      return "Over budget";
-    case "stopping":
-      return "Stopping";
-    default:
-      return "Stopped";
-  }
-}
-
-const stamp = (plan: ResearchPlanSummary) => (plan.updated_at ? Date.parse(plan.updated_at) : Number.NaN);
-
-/**
- * True when `next` is an older reading of the plan than `shown`. The plane
- * bumps `updated_at` on every approve, stop and runner step, so a response
- * that started before an action and arrived after it carries the older time.
- */
 export function isOlderReading(next: ResearchPlanSummary, shown: ResearchPlanSummary): boolean {
   if (next.id !== shown.id) return false;
-  const a = stamp(next);
-  const b = stamp(shown);
+  const a = next.updated_at ? Date.parse(next.updated_at) : Number.NaN;
+  const b = shown.updated_at ? Date.parse(shown.updated_at) : Number.NaN;
   return Number.isFinite(a) && Number.isFinite(b) && a < b;
 }
 
-export function ResearchStateBadge({ state }: { state: string }) {
-  const tone = STATE_TONE[state as ResearchPlanState] ?? "unknown";
-  return (
-    <span className={`status-badge status-${tone}`} data-testid="research-state">
-      <span className="status-dot" aria-hidden="true" />
-      {planStateLabel(state)}
-    </span>
-  );
-}
+export const ResearchStateBadge = ({ state }: { state: string }) =>
+  U.statusPill(STATE_META[state as ResearchPlanState]?.tone ?? "unknown", planStateLabel(state), {
+    testId: "research-state",
+  });
 
-export const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
-
-/** "2 jobs · 1 chip-hour · 10 min · 3 rounds": every limit the plane enforces, in one line. */
-export function budgetSummary(budget: ResearchBudget): string {
-  return [
-    plural(budget.max_jobs, "job"),
+export const budgetSummary = (budget: ResearchBudget): string =>
+  [
+    U.plural(budget.max_jobs, "job"),
     formatChipHours(budget.max_chip_hours),
     formatDurationSeconds(budget.max_wall_seconds),
-    budget.max_rounds === null || budget.max_rounds === undefined
+    budget.max_rounds == null
       ? `up to ${DEFAULT_MAX_RESEARCH_ROUNDS} rounds (default)`
-      : plural(budget.max_rounds, "round"),
+      : U.plural(budget.max_rounds, "round"),
   ].join(" · ");
-}
 
 type ActionKind = "approve" | "stop" | "withdraw";
 type ActionStatus = "idle" | `confirm-${ActionKind}` | `pending-${ActionKind}`;
 
-const PENDING_TEXT: Record<ActionKind, string> = { approve: "Approving…", stop: "Stopping…", withdraw: "Withdrawing…" };
-const FAILURE_TEXT: Record<ActionKind, string> = {
-  approve: "The plan was not approved",
-  stop: "The plan was not stopped",
-  withdraw: "The plan was not withdrawn",
+const ACTION_COPY: Record<ActionKind, readonly [string, string, string, string]> = {
+  approve: ["Approving…", "The plan was not approved", "Confirm approve", "button-primary"],
+  stop: ["Stopping…", "The plan was not stopped", "Confirm stop", "button-danger"],
+  withdraw: ["Withdrawing…", "The plan was not withdrawn", "Confirm withdraw", "button-danger"],
 };
 
 export interface PlanActionsProps<T extends ResearchPlanSummary> {
   plan: T;
-  /** Only the plan's owner may approve (or withdraw) it; the plane refuses anyone else. */
   canApprove: boolean;
-  /** The owner or a fleet admin may stop it. */
   canStop: boolean;
   approve: (planId: string) => Promise<T>;
   stop: (planId: string) => Promise<T>;
-  /** The plan as the plane answered after an action. */
   onUpdated: (plan: T) => void;
-  /**
-   * False while the plan's current state is unknown (a saved card whose
-   * reading failed or has not arrived): Approve waits for a fresh reading.
-   */
   stateKnown?: boolean;
-  /** An action is about to change the plan; discard any reading already in flight. */
   onActionStart?: () => void;
 }
 
-/** Approve, Stop and Withdraw, each behind an explicit confirmation, with its pending and failure states. */
 export function PlanActions<T extends ResearchPlanSummary>({
   plan,
   canApprove,
@@ -152,16 +92,8 @@ export function PlanActions<T extends ResearchPlanSummary>({
   const [status, setStatus] = useState<ActionStatus>("idle");
   const [error, setError] = useState<string | null>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
-  const where = `${plan.org_id}/${plan.project_id}`;
   const proposed = plan.state === "proposed";
-  const approvable = canApprove && stateKnown && proposed;
-  // The plane answers a stop on a proposed plan as a withdrawal. Proposed plans
-  // count toward the open-plan limit, so the owner needs this way out.
-  const withdrawable = canApprove && proposed;
-  const stoppable = canStop && STOPPABLE_STATES.has(plan.state);
 
-  // Keep keyboard focus where the decision is: the confirm button replaces the
-  // one that was just pressed, which would otherwise drop focus to the page.
   useEffect(() => {
     if (status.startsWith("confirm-")) confirmRef.current?.focus();
   }, [status]);
@@ -170,34 +102,27 @@ export function PlanActions<T extends ResearchPlanSummary>({
     setError(null);
     setStatus(`confirm-${kind}`);
   };
-
   const run = async (kind: ActionKind) => {
     setStatus(`pending-${kind}`);
     setError(null);
     onActionStart?.();
     try {
-      const updated = await (kind === "approve" ? approve(plan.id) : stop(plan.id));
-      onUpdated(updated);
+      onUpdated(await (kind === "approve" ? approve(plan.id) : stop(plan.id)));
       setStatus("idle");
     } catch (failure) {
       setStatus("idle");
-      setError(errorMessage(failure, FAILURE_TEXT[kind]));
+      setError(errorMessage(failure, ACTION_COPY[kind][1]));
     }
   };
 
-  const confirm = (kind: ActionKind, text: string, label: string, tone: string) => (
-    <>
-      <span className="dock-card-confirm">{text}</span>
-      <button ref={confirmRef} className={`button ${tone}`} type="button" onClick={() => void run(kind)}>
-        {label}
-      </button>
-      <button className="button button-secondary" type="button" onClick={() => setStatus("idle")}>
-        Cancel
-      </button>
-    </>
-  );
-
-  const pendingKind = status.startsWith("pending-") ? (status.slice("pending-".length) as ActionKind) : null;
+  const confirmKind = status.startsWith("confirm-") ? (status.slice(8) as ActionKind) : null;
+  const pendingKind = status.startsWith("pending-") ? (status.slice(8) as ActionKind) : null;
+  const confirmText =
+    confirmKind === "approve"
+      ? `Approve and start it? The plane submits up to ${U.plural(plan.budget.max_jobs, "job")} in ${plan.org_id}/${plan.project_id} under your identity, within this budget.`
+      : confirmKind === "stop"
+        ? "Stop this plan? Its running workloads are cancelled now."
+        : "Withdraw this plan? It never runs, and it no longer counts toward your open plans.";
 
   return (
     <>
@@ -216,53 +141,32 @@ export function PlanActions<T extends ResearchPlanSummary>({
       <div className="dock-card-actions">
         {status === "idle" && (
           <>
-            {approvable && (
-              <button className="button button-primary" type="button" onClick={() => ask("approve")}>
-                Approve
-              </button>
-            )}
-            {withdrawable && (
-              <button className="button button-secondary" type="button" onClick={() => ask("withdraw")}>
-                Withdraw
-              </button>
-            )}
-            {stoppable && (
-              <button className="button button-secondary" type="button" onClick={() => ask("stop")}>
-                Stop
-              </button>
-            )}
+            {canApprove && stateKnown && proposed && U.pb("Approve", () => ask("approve"))}
+            {canApprove && proposed && U.btn("Withdraw", () => ask("withdraw"))}
+            {canStop && ACTIVE_PLAN_STATES.has(plan.state) && U.btn("Stop", () => ask("stop"))}
           </>
         )}
-        {status === "confirm-approve" &&
-          confirm(
-            "approve",
-            `Approve and start it? The plane submits up to ${plural(plan.budget.max_jobs, "job")} in ${where} under your identity, within this budget.`,
-            "Confirm approve",
-            "button-primary",
-          )}
-        {status === "confirm-stop" &&
-          confirm("stop", "Stop this plan? Its running workloads are cancelled now.", "Confirm stop", "button-danger")}
-        {status === "confirm-withdraw" &&
-          confirm(
-            "withdraw",
-            "Withdraw this plan? It never runs, and it no longer counts toward your open plans.",
-            "Confirm withdraw",
-            "button-danger",
-          )}
+        {confirmKind && (
+          <>
+            <span className="dock-card-confirm">{confirmText}</span>
+            <button
+              ref={confirmRef}
+              className={`button ${ACTION_COPY[confirmKind][3]}`}
+              type="button"
+              onClick={() => void run(confirmKind)}
+            >
+              {ACTION_COPY[confirmKind][2]}
+            </button>
+            {U.btn("Cancel", () => setStatus("idle"))}
+          </>
+        )}
         {pendingKind && (
           <>
-            <span role="status">{PENDING_TEXT[pendingKind]}</span>
-            <button
-              className={`button ${pendingKind === "approve" ? "button-primary" : "button-danger"}`}
-              type="button"
-              disabled
-            >
-              {pendingKind === "approve"
-                ? "Confirm approve"
-                : pendingKind === "stop"
-                  ? "Confirm stop"
-                  : "Confirm withdraw"}
-            </button>
+            <span role="status">{ACTION_COPY[pendingKind][0]}</span>
+            {U.btn(ACTION_COPY[pendingKind][2], undefined, {
+              v: pendingKind === "approve" ? "p" : "d",
+              dis: true,
+            })}
           </>
         )}
       </div>
@@ -276,22 +180,65 @@ export interface ResearchPlanCardProps {
   canStop: boolean;
   approve: (planId: string) => Promise<ResearchPlanSummary>;
   stop: (planId: string) => Promise<ResearchPlanSummary>;
-  /** A fresher reading of the plan arrived (an action's answer, or a refresh). */
   onUpdated?: (plan: ResearchPlanSummary) => void;
-  /**
-   * Read the plan's current state from the plane. A card reopened from a saved
-   * chat otherwise shows the plan as it was when proposed, offering Approve on
-   * a plan that already ran.
-   */
   refresh?: (planId: string, signal: AbortSignal) => Promise<ResearchPlanSummary>;
-  /**
-   * The card was restored from a saved conversation, so `plan` is the
-   * proposal-time reading: Approve waits until a refresh confirms the state.
-   */
   saved?: boolean;
 }
 
-/** The assistant dock's card for a proposed research plan. */
+/** Monotonic, abort-safe plan reader with visibility-aware active polling. */
+export function useLivePlan<T extends ResearchPlanSummary>(
+  planId: string,
+  load: ((id: string, signal: AbortSignal) => Promise<T>) | undefined,
+  opts: { initial: T | null; fallbackErr?: string; revision?: number; onFresh?: (next: T) => void },
+) {
+  const [plan, setPlan] = useState<T | null>(opts.initial);
+  const [error, setError] = useState<Error | null>(null);
+  const planRef = useRef<T | null>(opts.initial);
+  const gen = useRef(0);
+  const inFlight = useRef<AbortController | null>(null);
+  const onFreshRef = useRef(opts.onFresh);
+  onFreshRef.current = opts.onFresh;
+  const fallback = opts.fallbackErr ?? "Unable to load the research plan";
+
+  const show = useCallback((next: T, notify = false) => {
+    if (planRef.current && isOlderReading(next, planRef.current)) return;
+    planRef.current = next;
+    setPlan(next);
+    if (notify) onFreshRef.current?.(next);
+  }, []);
+  const invalidate = useCallback(() => {
+    gen.current += 1;
+    inFlight.current?.abort();
+    inFlight.current = null;
+  }, []);
+  const reload = useCallback(() => {
+    if (!load) return;
+    inFlight.current?.abort();
+    const ctrl = new AbortController();
+    inFlight.current = ctrl;
+    const ticket = ++gen.current;
+    const stale = () => ctrl.signal.aborted || ticket !== gen.current;
+    load(planId, ctrl.signal).then(
+      (val) => {
+        if (stale()) return;
+        show(val, true);
+        setError(null);
+      },
+      (err: unknown) => {
+        if (!stale()) setError(err instanceof Error ? err : new Error(fallback));
+      },
+    );
+  }, [fallback, load, planId, show]);
+
+  useEffect(() => {
+    reload();
+    return invalidate;
+  }, [invalidate, opts.revision, reload]);
+  const active = Boolean(load && plan && ACTIVE_PLAN_STATES.has(plan.state));
+  useVisibilityPolling(reload, ACTIVE_PLAN_REFRESH_MS, active);
+  return { plan, error, active, show, invalidate, reload, setError };
+}
+
 export function ResearchPlanCard({
   plan,
   canApprove,
@@ -302,67 +249,20 @@ export function ResearchPlanCard({
   refresh,
   saved = false,
 }: ResearchPlanCardProps) {
-  const [current, setCurrent] = useState(plan);
-  const currentRef = useRef(plan);
-  // A just-streamed proposal is current; a saved one is not until the plane says so.
   const [known, setKnown] = useState(!saved);
-  const [readFailed, setReadFailed] = useState(false);
-  const generation = useRef(0);
-  const inFlight = useRef<AbortController | null>(null);
-  const onUpdatedRef = useRef(onUpdated);
-  useEffect(() => {
-    onUpdatedRef.current = onUpdated;
-  }, [onUpdated]);
-
-  /** Show `next` unless it is older than what is already shown. */
-  const show = useCallback((next: ResearchPlanSummary, notify: boolean) => {
-    if (isOlderReading(next, currentRef.current)) return;
-    currentRef.current = next;
-    setCurrent(next);
-    if (notify) onUpdatedRef.current?.(next);
-  }, []);
-  useEffect(() => {
-    show(plan, false);
-  }, [plan, show]);
-
-  /** Forget any reading in flight: an action's answer supersedes it. */
-  const invalidate = useCallback(() => {
-    generation.current += 1;
-    inFlight.current?.abort();
-    inFlight.current = null;
-  }, []);
-
-  const planId = plan.id;
-  const read = useCallback(() => {
-    if (!refresh) return;
-    inFlight.current?.abort();
-    const controller = new AbortController();
-    inFlight.current = controller;
-    const ticket = ++generation.current;
-    const stale = () => controller.signal.aborted || ticket !== generation.current;
-    refresh(planId, controller.signal).then(
-      (fresh) => {
-        if (stale()) return;
-        show(fresh, true);
-        setKnown(true);
-        setReadFailed(false);
-      },
-      () => {
-        // Keep the reading shown; an action still asks the plane, which refuses a stale one.
-        if (!stale()) setReadFailed(true);
-      },
-    );
-  }, [planId, refresh, show]);
-
-  useEffect(() => {
-    read();
-    return invalidate;
-  }, [read, invalidate]);
-  useVisibilityPolling(read, ACTIVE_PLAN_REFRESH_MS, Boolean(refresh) && ACTIVE_PLAN_STATES.has(current.state));
-
-  const unknown = !known && (readFailed || !refresh);
+  const live = useLivePlan(plan.id, refresh, {
+    initial: plan,
+    onFresh: (fresh) => {
+      setKnown(true);
+      onUpdated?.(fresh);
+    },
+  });
+  useEffect(() => live.show(plan, false), [plan, live.show]);
+  const current = live.plan ?? plan;
+  const unknown = !known && (live.error !== null || !refresh);
   const readAt = current.updated_at ?? current.created_at;
   const settled = !ACTIVE_PLAN_STATES.has(current.state) && current.state !== "proposed";
+
   return (
     <div
       className={`dock-card dock-card-plan dock-card-plan-${current.state}${settled ? " dock-card-plan-settled" : ""}`}
@@ -377,47 +277,29 @@ export function ResearchPlanCard({
         <ResearchStateBadge state={current.state} />
       </div>
       <span className="dock-card-meta">
-        research plan · {plural(current.jobs_planned, "job")} · {current.org_id}/{current.project_id}
+        research plan · {U.plural(current.jobs_planned, "job")} · {current.org_id}/{current.project_id}
       </span>
       {unknown && (
         <p className="research-stale" role="status">
           Couldn't read this plan's current state; showing it as {planStateLabel(current.state)} at{" "}
-          {readAt ? formatDateTime(readAt) : "an unknown time"}.
-          {refresh && (
-            <>
-              {" "}
-              <button className="text-button" type="button" onClick={() => read()}>
-                Retry
-              </button>
-            </>
-          )}
+          {readAt ? formatDateTime(readAt) : "an unknown time"}.{refresh && <> {U.tb("Retry", live.reload)}</>}
         </p>
       )}
-      <dl className="research-card-facts">
-        <div>
-          <dt>Budget</dt>
-          <dd data-testid="plan-budget">{budgetSummary(current.budget)}</dd>
-        </div>
-        <div>
-          <dt>Iterates</dt>
-          <dd>{current.iterate ? "yes — may plan further rounds within the budget" : "no — runs only these jobs"}</dd>
-        </div>
-        {current.state !== "proposed" && (
-          <div>
-            <dt>Progress</dt>
-            <dd>
-              {current.spent.jobs_submitted} / {current.budget.max_jobs} jobs ·{" "}
-              {formatChipHours(current.spent.chip_hours)} · round {current.current_round}
-            </dd>
-          </div>
-        )}
-        {current.stop_reason && (
-          <div>
-            <dt>{stopReasonLabel(current.state)}</dt>
-            <dd>{current.stop_reason}</dd>
-          </div>
-        )}
-      </dl>
+      {U.kvList(
+        [
+          ["Budget", budgetSummary(current.budget), undefined, undefined, "plan-budget"],
+          [
+            "Iterates",
+            current.iterate ? "yes — may plan further rounds within the budget" : "no — runs only these jobs",
+          ],
+          current.state !== "proposed" && [
+            "Progress",
+            `${current.spent.jobs_submitted} / ${current.budget.max_jobs} jobs · ${formatChipHours(current.spent.chip_hours)} · round ${current.current_round}`,
+          ],
+          current.stop_reason ? [stopReasonLabel(current.state), current.stop_reason] : null,
+        ],
+        "research-card-facts",
+      )}
       <PlanActions
         plan={current}
         canApprove={canApprove}
@@ -425,11 +307,11 @@ export function ResearchPlanCard({
         approve={approve}
         stop={stop}
         stateKnown={known}
-        onActionStart={invalidate}
+        onActionStart={live.invalidate}
         onUpdated={(updated) => {
-          show(updated, true);
+          live.show(updated, true);
+          live.setError(null);
           setKnown(true);
-          setReadFailed(false);
         }}
       />
       <a className="text-button research-card-link" href={routeHash({ section: "research", planId: current.id })}>

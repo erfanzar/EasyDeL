@@ -1,0 +1,177 @@
+# Multi-stage Rust + Python data-plane image builds for Eyvan.
+#
+# Use libs/eyvan as the build context:
+#   Standalone: docker buildx build -f Dockerfile.rust-dataplane --target <target> .
+#   Workspace:  docker buildx build -f libs/eyvan/Dockerfile.rust-dataplane --target <target> libs/eyvan
+#
+# Available targets:
+#   - gateway                 minimal Debian slim image serving `eyvan-gateway`
+#   - tracker                 minimal Debian slim image serving `eyvan-tracker`
+#   - native-worker           Python 3.13 slim image serving Rust `eyvan-native-worker`
+#                             with the stdlib Python interpreter available for callable shims
+#   - control-plane-dataplane full control-plane image bundling Python `eyvan-server`,
+#                             built React dashboard, and compiled Rust binaries
+#                             (`eyvan-gateway`, `eyvan-tracker`, `eyvan-native-worker`)
+#
+# Note: The immutable OCI release lane (`oci/release-lock.json`) continues to pin
+# `Dockerfile`, `Dockerfile.agent`, and `Dockerfile.worker` via digest-locked ARGs.
+# See `docs/reference/rust-data-plane.md` for promoting this builder into the OCI lock.
+
+ARG EYVAN_SOURCE="https://github.com/erfanzar/eyvan"
+ARG EYVAN_REVISION="0000000000000000000000000000000000000000"
+ARG EYVAN_VERSION="0.0.4"
+
+# ---------------------------------------------------------------------------
+# Stage 1: Reproducible locked Rust build for all data-plane binaries
+# Match the bookworm Debian baseline used by all runtime stages so glibc ABI
+# stays aligned across builder and runtime layers.
+# ---------------------------------------------------------------------------
+FROM rust:1.93-slim-bookworm AS rust-builder
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential pkg-config && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /src/rust
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/crates ./crates
+RUN cargo build --release --locked \
+      --bin eyvan-gateway \
+      --bin eyvan-tracker \
+      --bin eyvan-native-worker && \
+    install -d -m 0755 /out/bin && \
+    install -m 0755 \
+      target/release/eyvan-gateway \
+      target/release/eyvan-tracker \
+      target/release/eyvan-native-worker \
+      /out/bin/
+
+# ---------------------------------------------------------------------------
+# Stage 2: React dashboard static build (used only by control-plane-dataplane)
+# ---------------------------------------------------------------------------
+FROM node:22-alpine AS dashboard
+WORKDIR /dashboard
+COPY dashboard/package*.json ./
+RUN npm ci
+COPY dashboard/ ./
+# OIDC issuer/client configuration is fetched from /api/v1/dashboard/config at
+# runtime. Never bake a deployment identity into this reusable image.
+RUN npm run build
+
+# ---------------------------------------------------------------------------
+# Stage 3: Pinned uv binary for hash-verified Python installs
+# ---------------------------------------------------------------------------
+FROM ghcr.io/astral-sh/uv:0.9.21 AS uv
+
+# ---------------------------------------------------------------------------
+# Target: gateway (minimal runtime for eyvan-gateway SSE inference proxy)
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS gateway
+ARG EYVAN_SOURCE
+ARG EYVAN_REVISION
+ARG EYVAN_VERSION
+LABEL org.opencontainers.image.source="${EYVAN_SOURCE}" \
+      org.opencontainers.image.revision="${EYVAN_REVISION}" \
+      org.opencontainers.image.version="${EYVAN_VERSION}" \
+      org.opencontainers.image.title="Eyvan inference gateway" \
+      org.opencontainers.image.description="Rust managed-inference HTTP/SSE reverse proxy for Eyvan" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=rust-builder /out/bin/eyvan-gateway /usr/local/bin/eyvan-gateway
+USER 65532:65532
+EXPOSE 8081
+ENTRYPOINT ["eyvan-gateway"]
+CMD ["--listen", "0.0.0.0:8081"]
+
+# ---------------------------------------------------------------------------
+# Target: tracker (minimal runtime for eyvan-tracker experiment server)
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS tracker
+ARG EYVAN_SOURCE
+ARG EYVAN_REVISION
+ARG EYVAN_VERSION
+LABEL org.opencontainers.image.source="${EYVAN_SOURCE}" \
+      org.opencontainers.image.revision="${EYVAN_REVISION}" \
+      org.opencontainers.image.version="${EYVAN_VERSION}" \
+      org.opencontainers.image.title="Eyvan experiment tracker" \
+      org.opencontainers.image.description="Rust SQLite-WAL segment indexer and tracking API server for Eyvan" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    install -d -o 65532 -g 65532 -m 0700 /var/lib/eyvan/tracker
+COPY --from=rust-builder /out/bin/eyvan-tracker /usr/local/bin/eyvan-tracker
+USER 65532:65532
+EXPOSE 8095
+ENTRYPOINT ["eyvan-tracker"]
+CMD ["--host", "0.0.0.0", "--port", "8095", "--db", "/var/lib/eyvan/tracker/index.sqlite3"]
+
+# ---------------------------------------------------------------------------
+# Target: native-worker (Rust host daemon + slim Python for callable shims)
+# ---------------------------------------------------------------------------
+FROM python:3.13-slim-bookworm AS native-worker
+ARG EYVAN_SOURCE
+ARG EYVAN_REVISION
+ARG EYVAN_VERSION
+LABEL org.opencontainers.image.source="${EYVAN_SOURCE}" \
+      org.opencontainers.image.revision="${EYVAN_REVISION}" \
+      org.opencontainers.image.version="${EYVAN_VERSION}" \
+      org.opencontainers.image.title="Eyvan native Rust worker" \
+      org.opencontainers.image.description="Rust host execution daemon with minimal Python runtime for Eyvan cells" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    install -d -o 65532 -g 65532 -m 0700 /var/lib/eyvan/native-worker
+COPY --from=rust-builder /out/bin/eyvan-native-worker /usr/local/bin/eyvan-native-worker
+ENV PYTHONUNBUFFERED=1 \
+    EYVAN_NATIVE_WORKER_STATE_DIR=/var/lib/eyvan/native-worker
+USER 65532:65532
+EXPOSE 8100
+ENTRYPOINT ["eyvan-native-worker"]
+CMD ["--host", "0.0.0.0", "--port", "8100", "--state-dir", "/var/lib/eyvan/native-worker", "--secret-file", "/var/run/eyvan/token"]
+
+# ---------------------------------------------------------------------------
+# Target: control-plane-dataplane (Python control plane + bundled Rust bins)
+# ---------------------------------------------------------------------------
+FROM python:3.13-slim-bookworm AS control-plane-dataplane
+ARG EYVAN_SOURCE
+ARG EYVAN_REVISION
+ARG EYVAN_VERSION
+LABEL org.opencontainers.image.source="${EYVAN_SOURCE}" \
+      org.opencontainers.image.revision="${EYVAN_REVISION}" \
+      org.opencontainers.image.version="${EYVAN_VERSION}" \
+      org.opencontainers.image.title="Eyvan control plane with Rust data plane" \
+      org.opencontainers.image.description="Policy-aware fleet control plane bundled with Rust gateway, tracker, and worker binaries" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=uv /uv /uvx /bin/
+ENV VIRTUAL_ENV=/app/.venv \
+    PATH="/usr/local/bin:/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    EYVAN_DASHBOARD_DIR=/app/dashboard/dist
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv venv --python 3.13 "$VIRTUAL_ENV" && \
+    uv export --locked --no-emit-project --no-dev -o /tmp/requirements-runtime.txt && \
+    uv export --locked --no-emit-project --only-group eyvan-build -o /tmp/requirements-build.txt && \
+    uv pip install --require-hashes -r /tmp/requirements-runtime.txt && \
+    uv pip install --require-hashes -r /tmp/requirements-build.txt && \
+    rm -f /tmp/requirements-runtime.txt /tmp/requirements-build.txt
+COPY README.md LICENSE ./
+COPY eyvan ./eyvan
+RUN uv pip install --no-build-isolation --no-deps . && \
+    uv pip uninstall uv-build
+COPY --from=dashboard /dashboard/dist /app/dashboard/dist
+# Place compiled Rust binaries in /usr/local/bin ahead of /app/.venv/bin so
+# `eyvan-gateway`, `eyvan-tracker`, and `eyvan-native-worker` resolve to the
+# native Rust executables while Python fallback modules remain importable.
+COPY --from=rust-builder /out/bin/eyvan-gateway /usr/local/bin/eyvan-gateway
+COPY --from=rust-builder /out/bin/eyvan-tracker /usr/local/bin/eyvan-tracker
+COPY --from=rust-builder /out/bin/eyvan-native-worker /usr/local/bin/eyvan-native-worker
+USER 65532:65532
+EXPOSE 8080 8081 8095
+ENTRYPOINT ["eyvan-server"]
+CMD ["--host", "0.0.0.0", "--port", "8080"]

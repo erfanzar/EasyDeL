@@ -332,12 +332,12 @@ jobs:
         run: |
           set -euo pipefail
           export UV_PYTHON_DOWNLOADS=never
-          # The standalone repository is its own project root with no uv
-          # workspace or lockfile: the locked build backend comes from the
-          # hash-pinned requirements-build.txt export and the build runs from
-          # the repo-root pyproject.
+          # Export hash-pinned build and runtime requirements directly from the
+          # committed uv.lock so every install enforces --require-hashes.
+          uv export --locked --no-emit-project --only-group eyvan-build -o /tmp/requirements-build.txt
+          uv export --locked --no-emit-project --no-dev -o /tmp/requirements-runtime.txt
           uv venv --python 3.12 .build-venv
-          uv pip install --python .build-venv/bin/python --require-hashes -r requirements-build.txt
+          uv pip install --python .build-venv/bin/python --require-hashes -r /tmp/requirements-build.txt
           VIRTUAL_ENV=.build-venv PATH="$PWD/.build-venv/bin:$PATH" \
             uv build --no-build-isolation --wheel --sdist --out-dir dist .
           test "$(find dist -maxdepth 1 -type f \( -name '*.whl' -o -name '*.tar.gz' \) | wc -l)" -eq 2
@@ -351,7 +351,7 @@ jobs:
             local artifact="$1" venv="$2"
             uv venv --python 3.12 "${venv}"
             uv pip install --python "${venv}/bin/python" \
-              --require-hashes -r requirements-build.txt -r requirements-docker.txt
+              --require-hashes -r /tmp/requirements-build.txt -r /tmp/requirements-runtime.txt
             uv pip install --python "${venv}/bin/python" --no-build-isolation --no-deps "${artifact}"
             uv pip uninstall --python "${venv}/bin/python" uv-build
             mkdir -p .smoke-run

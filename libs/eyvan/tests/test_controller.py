@@ -2563,10 +2563,14 @@ async def test_a_failing_retention_prune_cannot_pin_the_leader_loop() -> None:
         now=100.0,
         due={"observe-cells": 1e9, "retention": 0.0},
     )
+    retention_task = controller._background_phases.get("retention")
+    if retention_task is not None:
+        await retention_task
 
     assert attempts == 1
     # The next attempt is a full interval away despite the failure.
     assert due["retention"] == 100.0 + controller.settings.retention_interval_s
+    await controller.close()
 
 
 @pytest.mark.asyncio

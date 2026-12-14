@@ -16,57 +16,98 @@ import typing as tp
 from contextlib import asynccontextmanager, suppress
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
 
 from eyvan.track._format import validate_run_id
-from eyvan.track._store import TrackingStore
+from eyvan.track._store import TrackingStore, TrackingStoreError
 from eyvan.track.tracker.index import TrackingIndex
-from eyvan.track.tracker.phase3_api import add_routes
+from eyvan.track.tracker.phase3 import BlobIntegrityError
 
 _LOG = logging.getLogger(__name__)
 _BASE = "/api/v1/tracking"
 _RUN_SUBPATH_RE = re.compile(rf"^{re.escape(_BASE)}/runs/([^/]+)(?:/.*)?$")
+_BLOB_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "Cache-Control": "private, max-age=31536000, immutable",
+    "Content-Disposition": "inline",
+}
+Record = dict[str, tp.Any]
+_OptStr = str | None
+_ActorQuery = tp.Annotated[_OptStr, Query(max_length=64)]
+_EnvQuery = tp.Annotated[_OptStr, Query(max_length=128)]
+_RankQuery = tp.Annotated[int | None, Query(ge=0, le=9999)]
+_OffsetQuery = tp.Annotated[int, Query(ge=0)]
+_StepQuery = tp.Annotated[int | None, Query(ge=0)]
+_PositiveInt = tp.Annotated[int, Query(ge=1)]
+_Limit500 = tp.Annotated[int, Query(ge=1, le=500)]
+_Limit1000 = tp.Annotated[int, Query(ge=1, le=1000)]
+_Points2000 = tp.Annotated[int, Query(ge=1, le=2000)]
+_Points5000 = tp.Annotated[int, Query(ge=1, le=5000)]
+_BinsQuery = tp.Annotated[int, Query(ge=1, le=256)]
+_MetricKeys = tp.Annotated[list[str], Query(min_length=1, max_length=32)]
+
+
+def _validate_scope(org_id: str, project_id: str, run_id: _OptStr = None) -> None:
+    try:
+        for v in (org_id, project_id) if run_id is None else (org_id, project_id, run_id):
+            validate_run_id(v)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid organization, project or run id") from None
+
+
+def _run_scope(run_id: str, org_id: str, project_id: str) -> tuple[str, str, str]:
+    _validate_scope(org_id, project_id, run_id)
+    return org_id, project_id, run_id
+
+
+def _page_500(limit: _Limit500 = 50, offset: _OffsetQuery = 0, include_replayed: bool = False) -> tuple[int, int, bool]:
+    return limit, offset, include_replayed
+
+
+def _page_1000(
+    limit: _Limit1000 = 100, offset: _OffsetQuery = 0, include_replayed: bool = False
+) -> tuple[int, int, bool]:
+    return limit, offset, include_replayed
+
+
+_RunScope = tp.Annotated[tuple[str, str, str], Depends(_run_scope)]
+_Page500 = tp.Annotated[tuple[int, int, bool], Depends(_page_500)]
+_Page1000 = tp.Annotated[tuple[int, int, bool], Depends(_page_1000)]
 
 
 def create_tracker_app(
-    store: TrackingStore, index: TrackingIndex, *, token: str | None = None, scan_interval_s: float = 5.0
+    store: TrackingStore, index: TrackingIndex, *, token: _OptStr = None, scan_interval_s: float = 5.0
 ) -> FastAPI:
-    """Create the JSON query and raw-media tracker with optional bearer auth.
-
-    Scans run off the event loop. An initial store outage does not prevent the
-    existing disposable index from being queried; later scans retry it. Error
-    logs deliberately omit exception messages, which may contain store secrets.
-    """
-
+    """Create the JSON query and raw-media tracker with optional bearer auth."""
     if not math.isfinite(scan_interval_s) or scan_interval_s <= 0:
         raise ValueError("scan interval must be finite and positive")
 
-    async def scan_once() -> None:
+    async def _scan() -> None:
         try:
             await asyncio.to_thread(index.scan, store)
         except Exception:
             _LOG.warning("Tracking store scan failed; check store access and tracker configuration")
 
-    async def scan_loop(stop: asyncio.Event) -> None:
-        while not stop.is_set():
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=scan_interval_s)
-            except TimeoutError:
-                await scan_once()
-
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> tp.AsyncIterator[None]:
-        await scan_once()
+    async def lifespan(_app: FastAPI) -> tp.AsyncIterator[None]:
+        await _scan()
         stop = asyncio.Event()
-        task = asyncio.create_task(scan_loop(stop))
+
+        async def loop() -> None:
+            while not stop.is_set():
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=scan_interval_s)
+                    return
+                await _scan()
+
+        task = asyncio.create_task(loop())
         try:
             yield
         finally:
-            # Let any in-flight scan finish before shutting down; cancellation
-            # cannot stop a thread that may still own the index lock.
             stop.set()
             with suppress(asyncio.CancelledError):
                 await task
@@ -76,202 +117,151 @@ def create_tracker_app(
 
     @app.middleware("http")
     async def attach_run_access_headers(request: Request, call_next: tp.Any) -> tp.Any:
-        """Attach lightweight run access metadata headers on every 200 ``/runs/{run_id}*`` response."""
-
-        response = await call_next(request)
-        if response.status_code != 200:
-            return response
-        match = _RUN_SUBPATH_RE.match(request.url.path)
-        if match is None:
-            return response
+        resp = await call_next(request)
+        if resp.status_code != 200 or (m := _RUN_SUBPATH_RE.match(request.url.path)) is None:
+            return resp
         org_id = request.query_params.get("org_id")
         project_id = request.query_params.get("project_id")
-        run_id = match.group(1)
-        if not org_id or not project_id:
-            return response
-        try:
-            meta = await asyncio.to_thread(index.run_access_metadata, org_id, project_id, run_id)
-        except ValueError:
-            return response
-        if meta is not None:
-            response.headers["X-Eyvan-Run-Visibility"] = str(meta.get("visibility") or "team")
-            owner = meta.get("owner")
-            response.headers["X-Eyvan-Run-Owner"] = quote(owner, safe="@._-") if isinstance(owner, str) and owner else ""
-            workload_id = meta.get("workload_id")
-            response.headers["X-Eyvan-Workload-Id"] = (
-                quote(workload_id, safe="@._-") if isinstance(workload_id, str) and workload_id else ""
-            )
-        return response
+        if org_id and project_id:
+            with suppress(ValueError):
+                if (
+                    meta := await asyncio.to_thread(index.run_access_metadata, org_id, project_id, m.group(1))
+                ) is not None:
+                    resp.headers["X-Eyvan-Run-Visibility"] = str(meta.get("visibility") or "team")
+                    for hdr, key in (("X-Eyvan-Run-Owner", "owner"), ("X-Eyvan-Workload-Id", "workload_id")):
+                        val = meta.get(key)
+                        resp.headers[hdr] = quote(val, safe="@._-") if isinstance(val, str) and val else ""
+        return resp
 
     @app.exception_handler(RequestValidationError)
-    async def invalid_query(request: Request, error: RequestValidationError) -> JSONResponse:
+    async def invalid_query(_req: Request, _err: RequestValidationError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": "Invalid tracking request parameters"})
 
-    def authenticate(authorization: str | None = Header(default=None)) -> None:
+    def auth(authorization: _OptStr = Header(default=None)) -> None:
         if not token:
             return
         scheme, _, supplied = (authorization or "").partition(" ")
-        valid = hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8"))
-        if scheme.lower() != "bearer" or not valid:
+        if scheme.lower() != "bearer" or not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Bearer token required", headers={"WWW-Authenticate": "Bearer"})
 
-    def scope(org_id: str, project_id: str, run_id: str | None = None) -> None:
+    def _run_query(
+        scope: tuple[str, str, str], fn: tp.Callable[..., Record | None], *args: tp.Any, bad: str = "", **kw: tp.Any
+    ) -> Record:
         try:
-            validate_run_id(org_id)
-            validate_run_id(project_id)
-            if run_id is not None:
-                validate_run_id(run_id)
+            out = fn(*scope, *args, **kw)
         except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid organization, project or run id") from None
+            raise HTTPException(status_code=400, detail=bad or "Invalid tracking request parameters") from None
+        if out is None:
+            raise HTTPException(status_code=404, detail="Tracking run not found")
+        return out
 
     @app.get(f"{_BASE}/health")
-    def health() -> dict[str, tp.Any]:
+    def health() -> Record:
         return {"status": "ok", "service": "eyvan-tracker", "store": store.root, **index.scan_state()}
 
-    routes = APIRouter(prefix=_BASE, dependencies=[Depends(authenticate)])
+    router = APIRouter(prefix=_BASE, dependencies=[Depends(auth)])
 
-    @routes.get("/runs")
-    def runs(
-        org_id: str, project_id: str, status: str | None = None, limit: int = Query(default=200, ge=1)
-    ) -> dict[str, tp.Any]:
-        scope(org_id, project_id)
-        return {"runs": index.list_runs(org_id, project_id, status=status, limit=limit)}
+    @router.get("/runs")
+    def runs(org_id: str, project_id: str, status: _OptStr = None, limit: _PositiveInt = 200) -> Record:
+        _validate_scope(org_id, project_id)
+        return {"runs": index.list_runs(org_id, project_id, status, limit)}
 
-    @routes.get("/runs/{run_id}")
-    def run(run_id: str, org_id: str, project_id: str) -> dict[str, tp.Any]:
-        scope(org_id, project_id, run_id)
-        detail = index.run_detail(org_id, project_id, run_id)
-        if detail is None:
-            raise HTTPException(status_code=404, detail="Tracking run not found")
-        return detail
+    @router.get("/runs/{run_id}")
+    def run(scope: _RunScope) -> Record:
+        return _run_query(scope, index.run_detail)
 
-    @routes.get("/runs/{run_id}/series")
+    @router.get("/runs/{run_id}/series")
     def series(
-        run_id: str,
-        org_id: str,
-        project_id: str,
-        key: list[str] = Query(min_length=1, max_length=32),
+        scope: _RunScope,
+        key: _MetricKeys,
         x: str = "step",
-        points: int = Query(default=1000, ge=1, le=5000),
-        rank: int | None = Query(default=None, ge=0, le=9999),
+        points: _Points5000 = 1000,
+        rank: _RankQuery = None,
         include_replayed: bool = False,
-    ) -> dict[str, tp.Any]:
-        scope(org_id, project_id, run_id)
-        try:
-            result = index.series(
-                org_id, project_id, run_id, key, x=x, points=points, rank=rank, include_replayed=include_replayed
-            )
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid metric keys, axis or series parameters") from None
-        if result is None:
-            raise HTTPException(status_code=404, detail="Tracking run not found")
-        return result
+    ) -> Record:
+        bad = "Invalid metric keys, axis or series parameters"
+        return _run_query(scope, index.series, key, x, points, rank, include_replayed, bad=bad)
 
-    def phase_two_result(query: tp.Callable[..., dict[str, tp.Any] | None], **parameters: tp.Any) -> dict[str, tp.Any]:
-        try:
-            result = query(**parameters)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid tracking request parameters") from None
-        if result is None:
-            raise HTTPException(status_code=404, detail="Tracking run not found")
-        return result
-
-    @routes.get("/runs/{run_id}/histograms")
+    @router.get("/runs/{run_id}/histograms")
     def histograms(
-        run_id: str,
-        org_id: str,
-        project_id: str,
+        scope: _RunScope,
         key: str,
         x: str = "step",
-        points: int = Query(default=200, ge=1, le=1000),
-        bins: int = Query(default=64, ge=1, le=256),
-        rank: int | None = Query(default=None, ge=0, le=9999),
-    ) -> dict[str, tp.Any]:
-        scope(org_id, project_id, run_id)
-        return phase_two_result(
-            index.histograms,
-            org=org_id,
-            project=project_id,
-            run_id=run_id,
-            key=key,
-            x=x,
-            points=points,
-            bins=bins,
-            rank=rank,
-        )
+        points: _Limit1000 = 200,
+        bins: _BinsQuery = 64,
+        rank: _RankQuery = None,
+    ) -> Record:
+        return _run_query(scope, index.histograms, key, x, points, bins, rank)
 
-    @routes.get("/runs/{run_id}/episodes")
+    @router.get("/runs/{run_id}/episodes")
     def episodes(
-        run_id: str,
-        org_id: str,
-        project_id: str,
-        kind: str | None = None,
-        actor: str | None = Query(default=None, max_length=64),
-        env: str | None = Query(default=None, max_length=128),
-        limit: int = Query(default=100, ge=1, le=1000),
-        offset: int = Query(default=0, ge=0),
-        include_replayed: bool = False,
-    ) -> dict[str, tp.Any]:
-        scope(org_id, project_id, run_id)
-        return phase_two_result(
-            index.episodes,
-            org=org_id,
-            project=project_id,
-            run_id=run_id,
-            kind=kind,
-            actor=actor,
-            env=env,
-            limit=limit,
-            offset=offset,
-            include_replayed=include_replayed,
-        )
+        scope: _RunScope,
+        page: _Page1000,
+        kind: _OptStr = None,
+        actor: _ActorQuery = None,
+        env: _EnvQuery = None,
+    ) -> Record:
+        return _run_query(scope, index.episodes, kind, actor, env, *page)
 
-    @routes.get("/runs/{run_id}/episodes/curve")
-    def episode_curve(
-        run_id: str,
-        org_id: str,
-        project_id: str,
+    @router.get("/runs/{run_id}/episodes/curve")
+    def ep_curve(
+        scope: _RunScope,
         metric: str = "return",
         kind: str = "train",
         x: str = "step",
-        points: int = Query(default=200, ge=1, le=2000),
-        env: str | None = Query(default=None, max_length=128),
-        actor: str | None = Query(default=None, max_length=64),
-    ) -> dict[str, tp.Any]:
-        scope(org_id, project_id, run_id)
-        return phase_two_result(
-            index.episode_curve,
-            org=org_id,
-            project=project_id,
-            run_id=run_id,
-            metric=metric,
-            kind=kind,
-            x=x,
-            points=points,
-            env=env,
-            actor=actor,
-        )
+        points: _Points2000 = 200,
+        env: _EnvQuery = None,
+        actor: _ActorQuery = None,
+    ) -> Record:
+        return _run_query(scope, index.episode_curve, metric, kind, x, points, env, actor)
 
-    @routes.get("/runs/{run_id}/episodes/breakdown")
-    def episode_breakdown(
-        run_id: str,
-        org_id: str,
-        project_id: str,
-        kind: str = "train",
-        last: int = Query(default=200, ge=1, le=5000),
-    ) -> dict[str, tp.Any]:
-        scope(org_id, project_id, run_id)
-        return phase_two_result(
-            index.episode_breakdown,
-            org=org_id,
-            project=project_id,
-            run_id=run_id,
-            kind=kind,
-            last=last,
-        )
+    @router.get("/runs/{run_id}/episodes/breakdown")
+    def ep_breakdown(scope: _RunScope, kind: str = "train", last: _Points5000 = 200) -> Record:
+        return _run_query(scope, index.episode_breakdown, kind, last)
 
-    add_routes(routes, index, store, scope, phase_two_result)
-    app.include_router(routes)
+    @router.get("/runs/{run_id}/rollouts")
+    def rollouts(scope: _RunScope, page: _Page500, kind: _OptStr = None, actor: _ActorQuery = None) -> Record:
+        return _run_query(scope, index.rollouts, kind, actor, *page, store=store)
+
+    @router.get("/runs/{run_id}/rollouts/{rollout_id}")
+    def rollout_detail(scope: _RunScope, rollout_id: str) -> Record:
+        return _run_query(scope, index.rollout_detail, rollout_id, store=store)
+
+    @router.get("/runs/{run_id}/completions")
+    def completions(scope: _RunScope, page: _Page500, step: _StepQuery = None, sort: str = "recent") -> Record:
+        return _run_query(scope, index.completions, step, page[0], page[1], sort, page[2])
+
+    @router.get("/runs/{run_id}/completions/stats")
+    def completion_stats(scope: _RunScope, points: _Points2000 = 200) -> Record:
+        return _run_query(scope, index.completion_stats, points)
+
+    @router.get("/runs/{run_id}/completions/{completion_id}")
+    def completion_detail(scope: _RunScope, completion_id: str) -> Record:
+        return _run_query(scope, index.completion_detail, completion_id)
+
+    @router.get("/runs/{run_id}/tables")
+    def tables(scope: _RunScope, key: _OptStr = None, step: _StepQuery = None) -> Record:
+        return _run_query(scope, index.tables, key, step, store=store)
+
+    @router.get("/runs/{run_id}/media")
+    def media(scope: _RunScope, key: _OptStr = None, limit: _Limit1000 = 100, offset: _OffsetQuery = 0) -> Record:
+        return _run_query(scope, index.media, key, limit, offset, store=store)
+
+    @router.get("/runs/{run_id}/blobs/{sha256}")
+    def blob(scope: _RunScope, sha256: str) -> Response:
+        try:
+            verified = index.blob(*scope, sha256, store=store)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid tracking request parameters") from None
+        except BlobIntegrityError:
+            raise HTTPException(status_code=500, detail="blob integrity check failed") from None
+        except TrackingStoreError:
+            raise HTTPException(status_code=502, detail="Tracking blob store unavailable") from None
+        if verified is None:
+            raise HTTPException(status_code=404, detail="blob not available")
+        return Response(content=verified[0], media_type=verified[1], headers=_BLOB_HEADERS)
+
+    app.include_router(router)
     return app
 
 

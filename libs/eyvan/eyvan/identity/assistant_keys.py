@@ -3,79 +3,96 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Seal assistant provider API keys at rest.
-
-A fleet admin types a provider key into the dashboard once. The plane stores
-only AES-256-GCM ciphertext, under a key derived (HKDF-SHA256) from the plane's
-existing server secret, with the provider id bound as associated data so a
-ciphertext copied onto another provider record does not decrypt. The plaintext
-exists only in memory, only while a chat turn is calling that provider.
-"""
+"""Seal assistant provider API keys at rest with HKDF-SHA256 + AES-256-GCM."""
 
 from __future__ import annotations
 
 import base64
 import secrets
+import typing as tp
 
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+if tp.TYPE_CHECKING:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-_INFO = b"eyvan assistant provider api key v1"
-_PREFIX = "v1:"
-_NONCE_BYTES = 12
-MAX_API_KEY_CHARS = 4096
+_PREFIX, _NONCE_BYTES, MAX_API_KEY_CHARS = "v1:", 12, 4096
+
+
+class _AeadKeySealer:
+    """Base AES-256-GCM sealer that defers ``cryptography`` imports until seal/open."""
+
+    _INFO: tp.ClassVar[bytes]
+    _ERROR_TYPE: tp.ClassVar[type[RuntimeError]]
+    _ERRORS: tp.ClassVar[tuple[str, str, str]]
+
+    def __init__(self, server_secret: bytes) -> None:
+        if len(server_secret) < 16:
+            raise ValueError(self._ERRORS[0])
+        self._secret, self._aead = bytes(server_secret), tp.cast("AESGCM | None", None)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(<redacted>)"
+
+    def _get_aead(self) -> AESGCM:
+        if self._aead is None:
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+            self._aead = AESGCM(HKDF(hashes.SHA256(), 32, None, self._INFO).derive(self._secret))
+        return self._aead
+
+    def _seal(self, aad: str, plaintext: str) -> str:
+        nonce = secrets.token_bytes(_NONCE_BYTES)
+        sealed = self._get_aead().encrypt(nonce, plaintext.encode("utf-8"), aad.encode("utf-8"))
+        return _PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode("ascii")
+
+    def _open(self, aad: str, ciphertext: str) -> str:
+        if not ciphertext.startswith(_PREFIX):
+            raise self._ERROR_TYPE(self._ERRORS[1])
+        from cryptography.exceptions import InvalidTag
+
+        try:
+            raw = base64.urlsafe_b64decode(ciphertext[len(_PREFIX) :].encode("ascii"))
+            if len(raw) <= _NONCE_BYTES:
+                raise ValueError("truncated ciphertext")
+            return self._get_aead().decrypt(raw[:_NONCE_BYTES], raw[_NONCE_BYTES:], aad.encode("utf-8")).decode("utf-8")
+        except (InvalidTag, ValueError):
+            raise self._ERROR_TYPE(self._ERRORS[2]) from None
+
+
+def _validate_token_key(
+    api_key: str, *, label: str, max_chars: int, min_chars: int = 1, space_word: str = "whitespace"
+) -> str:
+    key = api_key.strip()
+    if not key:
+        raise ValueError(f"the {label} is empty")
+    if len(key) < min_chars:
+        raise ValueError(f"the {label} must be at least {min_chars} characters")
+    if len(key) > max_chars or any(ch.isspace() for ch in key):
+        raise ValueError(f"the {label} must be one token without {space_word}, at most {max_chars} characters")
+    return key
 
 
 class AssistantKeyError(RuntimeError):
     """A stored key cannot be opened (the server secret changed, or the record was altered)."""
 
 
-class AssistantKeySealer:
-    """Encrypt and decrypt provider keys with a key derived from one server secret."""
-
-    def __init__(self, server_secret: bytes) -> None:
-        if len(server_secret) < 16:
-            raise ValueError("the server secret is too short to derive an assistant key")
-        derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=_INFO).derive(server_secret)
-        self._aead = AESGCM(derived)
-
-    def __repr__(self) -> str:
-        return "AssistantKeySealer(<redacted>)"
+class AssistantKeySealer(_AeadKeySealer):
+    _INFO = b"eyvan assistant provider api key v1"
+    _ERROR_TYPE = AssistantKeyError
+    _ERRORS = (
+        "the server secret is too short to derive an assistant key",
+        "the stored assistant provider key has an unknown format",
+        "the stored assistant provider key cannot be decrypted; the server secret may have changed, "
+        "so a fleet admin must enter the key again",
+    )
 
     def seal(self, provider_id: str, api_key: str) -> str:
-        """Return the stored form of ``api_key`` for ``provider_id``."""
-
-        nonce = secrets.token_bytes(_NONCE_BYTES)
-        sealed = self._aead.encrypt(nonce, api_key.encode("utf-8"), provider_id.encode("utf-8"))
-        return _PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode("ascii")
+        return self._seal(provider_id, api_key)
 
     def open(self, provider_id: str, ciphertext: str) -> str:
-        """Return the plaintext key; never include it, or the ciphertext, in an error."""
-
-        if not ciphertext.startswith(_PREFIX):
-            raise AssistantKeyError("the stored assistant provider key has an unknown format")
-        try:
-            raw = base64.urlsafe_b64decode(ciphertext[len(_PREFIX) :].encode("ascii"))
-            plain = self._aead.decrypt(raw[:_NONCE_BYTES], raw[_NONCE_BYTES:], provider_id.encode("utf-8"))
-        except (InvalidTag, ValueError):
-            raise AssistantKeyError(
-                "the stored assistant provider key cannot be decrypted; the server secret may have changed, "
-                "so a fleet admin must enter the key again"
-            ) from None
-        return plain.decode("utf-8")
+        return self._open(provider_id, ciphertext)
 
 
 def validate_api_key(api_key: str) -> str:
-    """Trim and check one submitted key without echoing it in the error."""
-
-    key = api_key.strip()
-    if not key:
-        raise ValueError("the API key is empty")
-    if len(key) > MAX_API_KEY_CHARS or any(character.isspace() for character in key):
-        raise ValueError("the API key must be one token without spaces, at most 4096 characters")
-    return key
-
-
-__all__ = ("MAX_API_KEY_CHARS", "AssistantKeyError", "AssistantKeySealer", "validate_api_key")
+    return _validate_token_key(api_key, label="API key", max_chars=MAX_API_KEY_CHARS, space_word="spaces")

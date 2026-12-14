@@ -194,6 +194,39 @@ def test_a_candidate_wheel_migrates_and_preserves_baseline_data(postgres_url, tm
         wheels.append(built[0])
     _run([uv, "pip", "install", "--python", python, "--no-deps", str(wheels[0])], cwd=tmp_path, environment=environment)
     seeded = json.loads(_run([python, "-I", "-c", CHILD, "seed"], cwd=tmp_path, environment=environment))
+    candidate_runtime = tmp_path / "candidate-runtime.txt"
+    candidate_build = tmp_path / "candidate-build.txt"
+    _run(
+        [
+            uv,
+            "export",
+            "--locked",
+            "--package",
+            "eyvan",
+            "--no-emit-workspace",
+            "--no-dev",
+            "-o",
+            str(candidate_runtime),
+        ],
+        cwd=ROOT,
+        environment=environment,
+    )
+    _run(
+        [
+            uv,
+            "export",
+            "--locked",
+            "--package",
+            "eyvan",
+            "--no-emit-workspace",
+            "--only-group",
+            "eyvan-build",
+            "-o",
+            str(candidate_build),
+        ],
+        cwd=ROOT,
+        environment=environment,
+    )
     _run(
         [
             uv,
@@ -203,9 +236,9 @@ def test_a_candidate_wheel_migrates_and_preserves_baseline_data(postgres_url, tm
             python,
             "--require-hashes",
             "-r",
-            str(ROOT / "requirements-docker.txt"),
+            str(candidate_runtime),
             "-r",
-            str(ROOT / "requirements-build.txt"),
+            str(candidate_build),
         ],
         cwd=tmp_path,
         environment=environment,

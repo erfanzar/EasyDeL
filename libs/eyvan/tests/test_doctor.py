@@ -107,6 +107,11 @@ def _isolated_runtime_profile(tmp_path, monkeypatch) -> None:
         "eyvan.sdk.commands.doctor_preflights.DEFAULT_GCP_NATIVE_RUNTIME_PROFILE_PATH",
         tmp_path / "no-runtime-profile.json",
     )
+    # Isolate optional Rust data-plane binary checks from whatever binaries are
+    # built or installed on the developer's machine.
+    monkeypatch.setattr("eyvan.sdk.commands.doctor_binaries.default_binary_search_dirs", lambda: ())
+    monkeypatch.setattr("eyvan.sdk.commands.doctor_binaries.shutil.which", lambda _name: None)
+    monkeypatch.setattr("eyvan.sdk.commands.doctor_binaries.importlib.util.find_spec", lambda _name: None)
 
 
 def test_healthy_control_plane_with_one_fleet_passes_everything() -> None:
@@ -130,6 +135,10 @@ def test_healthy_control_plane_with_one_fleet_passes_everything() -> None:
         "artifact-store": CheckStatus.PASS,
         "runtime-profile": CheckStatus.PASS,
         "control-plane-port": CheckStatus.PASS,
+        "binary-eyvan-gateway": CheckStatus.PASS,
+        "binary-eyvan-tracker": CheckStatus.PASS,
+        "binary-eyvan-native-worker": CheckStatus.PASS,
+        "accelerator-eyvancore": CheckStatus.PASS,
         "control-plane-url": CheckStatus.PASS,
         "control-plane-reachable": CheckStatus.PASS,
         "controller-mode": CheckStatus.PASS,

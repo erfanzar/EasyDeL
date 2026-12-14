@@ -210,6 +210,11 @@ describe("InferencePage", () => {
     // New eSurge Endpoint opens studio on serve mode
     fireEvent.click(screen.getByRole("button", { name: /New eSurge Endpoint/i }));
     expect(onCreateServeWorkflow).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(screen.getByLabelText("Search inference workflows"), { target: { value: "nonexistent-model" } });
+    expect(screen.queryByTestId(`inference-card-${SERVE_WORKFLOW.id}`)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(screen.getByTestId(`inference-card-${SERVE_WORKFLOW.id}`)).toBeTruthy();
   });
 });
 
@@ -253,6 +258,11 @@ describe("EvaluationsPage", () => {
     expect(screen.getByTestId("benchmark-card-lcb_v6")).toBeTruthy();
     expect(screen.getByTestId("benchmark-card-deep_swe_1_1")).toBeTruthy();
     expect(screen.getByTestId("benchmark-card-mmlu")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Search benchmarks"), { target: { value: "nonexistent-benchmark" } });
+    expect(screen.queryByTestId("benchmark-card-aime25")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByTestId("benchmark-card-aime25")).toBeTruthy();
 
     // Harbor settings hidden until an agentic benchmark is selected
     expect(screen.queryByTestId("harbor-agent-settings")).toBeNull();
