@@ -81,7 +81,7 @@ export function WorkflowLineageGraph({
       <div className="wf-lineage-header">
         <div>
           <h3>Revision &amp; Fork Lineage</h3>
-          <p>Click any revision node (or the Fork Parent) to compare versions in the Semantic Diff below.</p>
+          <p>Select a revision or the parent workflow to compare changes below.</p>
         </div>
         <div className="wf-lineage-selection-pill">
           Comparing:{" "}

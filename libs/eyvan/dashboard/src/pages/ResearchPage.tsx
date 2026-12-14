@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { ArrowLeft, ChevronDown, ChevronRight } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, FlaskConical, Sparkles } from "lucide-react";
 import { Fragment, useCallback, useMemo, useState } from "react";
 import {
   ACTIVE_PLAN_REFRESH_MS,
@@ -71,10 +71,12 @@ function keyedNotes(notes: T.ResearchPlanNote[]) {
 export function ResearchPage({
   loadPlans,
   onOpenPlan,
+  onPlanWithAssistant,
   refreshRevision = 0,
 }: {
   loadPlans: (s: AbortSignal) => Promise<T.ResearchPlanSummary[]>;
   onOpenPlan: (id: string) => void;
+  onPlanWithAssistant?: () => void;
   refreshRevision?: number;
 }) {
   const [st, patch] = U.usePatch({ state: "all", q: "", active: false });
@@ -90,7 +92,11 @@ export function ResearchPage({
   );
   const plans = res.data;
   const ordered = useMemo(() => (plans ? [...plans].reverse() : []), [plans]);
-  const stateOpts = useMemo(() => [...new Set(ordered.map((p) => p.state))], [ordered]);
+  const stateOpts = useMemo(() => {
+    const states = new Set(ordered.map((p) => p.state));
+    if (st.state !== "all") states.add(st.state as T.ResearchPlanState);
+    return [...states];
+  }, [ordered, st.state]);
   const filtered = useMemo(() => {
     const q = st.q.trim().toLowerCase();
     return ordered.filter(
@@ -102,16 +108,25 @@ export function ResearchPage({
 
   const columns = useMemo<U.DataColumn<T.ResearchPlanSummary>[]>(
     () => [
-      U.col("state", "State", (p) => <ResearchStateBadge state={p.state} />),
       U.col("plan", "Plan", (p) => (
         <>
-          {U.tb(p.title, () => onOpenPlan(p.id), "run-name")}
+          <button
+            type="button"
+            className="run-name"
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenPlan(p.id);
+            }}
+          >
+            {p.title}
+          </button>
           <small className="run-id">
             {p.id} · {p.org_id}/{p.project_id}
             {p.iterate ? " · iterates" : ""}
           </small>
         </>
       )),
+      U.col("state", "State", (p) => <ResearchStateBadge state={p.state} />),
       U.col("owner", "Owner", (p) => p.subject),
       U.col("jobs", "Jobs", (p) => `${p.spent.jobs_submitted} / ${p.budget.max_jobs}`, "H:numeric"),
       U.col(
@@ -120,52 +135,62 @@ export function ResearchPage({
         (p) => formatChipHoursAgainst(p.spent.chip_hours, p.budget.max_chip_hours).join(" / "),
         "H:numeric",
       ),
-      U.col("round", "Round", (p) => p.current_round, "H:numeric"),
+      ...(ordered.some((p) => p.iterate || p.current_round > 0)
+        ? [U.col<T.ResearchPlanSummary>("round", "Round", (p) => p.current_round, "H:numeric")]
+        : []),
       U.col("upd", "Updated", (p) => when(p.updated_at), "nowrap"),
     ],
-    [onOpenPlan],
+    [onOpenPlan, ordered],
   );
 
   if (res.error && !plans) return <U.ErrorState message={res.error.message} onRetry={res.reload} />;
   if (!plans) return <U.LoadingState label="Loading research plans" />;
 
   return (
-    <div className="page-stack">
-      <div className="tracking-meta">
-        <span>Research</span>
-        <span>{U.plural(plans.length, "plan")}</span>
-        <span>{st.active ? `Refresh · ${ACTIVE_PLAN_REFRESH_MS / 1000}s while active` : "Refresh · on change"}</span>
-      </div>
+    <div className="page-stack research-index">
+      <U.PageHeading
+        title="Research plans"
+        description="Review proposed experiments and track jobs against each plan’s budget."
+        actions={onPlanWithAssistant && U.pb("Plan with assistant", onPlanWithAssistant, { icon: Sparkles })}
+      />
       {res.error &&
         U.refreshWarn(`Refresh failed; showing the last reading. ${res.error.message}`, res.error, res.reload, {
           role: "alert",
         })}
-      <U.Panel
-        title="Research plans"
-        subtitle="Budgeted sets of jobs the assistant proposed. Nothing runs until the owner approves; the plane then submits and iterates them as that owner, within the budget."
-        className="data-panel"
-      >
-        {ordered.length > 0 &&
-          U.filterBar(
-            st.q,
-            (q) => patch({ q }),
-            "Filter research plans",
-            "Filter plan title, ID, owner, or project…",
-            filtered.length,
-            ordered.length,
-            stateOpts.length > 1 &&
-              U.srSel("Filter by plan state", st.state, (state) => patch({ state }), [
-                ["all", "All states"],
-                ...stateOpts.map((s) => [s, s.replace(/_/g, " ")] as const),
-              ]),
-          )}
+      <U.Panel className="data-panel">
+        {ordered.length > 0 && (
+          <U.FilterBar>
+            <div className="filter-group">
+              {U.searchBox(st.q, (q) => patch({ q }), "Filter research plans", "Search plans, owners or projects…")}
+              {(stateOpts.length > 1 || st.state !== "all") &&
+                U.srSel("Filter by plan state", st.state, (state) => patch({ state }), [
+                  ["all", "All states"],
+                  ...stateOpts.map((s): [string, string] => [s, s.replace(/_/g, " ")]),
+                ])}
+              {(st.q || st.state !== "all") && U.btn("Clear filters", () => patch({ q: "", state: "all" }), { v: "g" })}
+            </div>
+            <span className="table-count" role="status">
+              <span>
+                {filtered.length === ordered.length
+                  ? U.plural(ordered.length, "plan")
+                  : `${filtered.length} of ${U.plural(ordered.length, "plan")}`}
+              </span>
+              {st.active && ` · Updates every ${ACTIVE_PLAN_REFRESH_MS / 1000}s`}
+            </span>
+          </U.FilterBar>
+        )}
         {U.tbl(filtered, columns, (p) => p.id, {
           cls: "research-table",
+          rowCls: () => "row-clickable",
+          onClick: (plan) => {
+            if (!globalThis.getSelection()?.toString()) onOpenPlan(plan.id);
+          },
           empty: ordered.length
             ? ["No matching plans", "Clear the search or state filter to see all research plans."]
             : [
                 "No research plans yet",
-                "Ask the assistant to plan a sweep or an experiment; it proposes a budgeted plan for you to approve.",
+                "Ask the assistant to plan a sweep or an experiment. Jobs start after the owner approves the plan.",
+                FlaskConical,
               ],
         })}
       </U.Panel>
@@ -295,7 +320,7 @@ export function ResearchPlanPage(
         {
           aria: "Spend against budget",
           title: "Spend against budget",
-          sub: "The plane's own conservative accounting; it stops the plan when a limit is reached.",
+          sub: "The plan stops when it reaches any budget limit.",
         },
         <div className="research-meters">
           {meters.map(([label, used, limit, detail]) => {
@@ -323,7 +348,7 @@ export function ResearchPlanPage(
           sub: `${plan.jobs.length} planned · ${plan.workload_ids.length} submitted · ${plan.remaining.jobs} more allowed`,
         },
         <div className="table-scroll">
-          <table className="data-table research-jobs-table">
+          <table className="data-table research-jobs-table responsive-table">
             <thead>
               <tr>
                 <th className="numeric">#</th>
@@ -341,8 +366,10 @@ export function ResearchPlanPage(
                 return (
                   <Fragment key={job.index}>
                     <tr data-testid="research-job">
-                      <td className="numeric">{job.index}</td>
-                      <td>
+                      <td data-label="Job number" className="numeric">
+                        {job.index}
+                      </td>
+                      <td data-label="Job">
                         <div className="research-job-cell">
                           <strong>{job.name}</strong>
                           {hasSpec &&
@@ -360,10 +387,16 @@ export function ResearchPlanPage(
                           <small className="research-job-error">{job.error ?? job.failure_reason}</small>
                         )}
                       </td>
-                      <td className="numeric">{job.round}</td>
-                      <td>{U.statusPill(jobTone(job.state), job.state.replace(/_/g, " "))}</td>
-                      <td>{job.workload_id ? U.tb(job.workload_id, () => p.onOpenWorkload(job.workload_id!)) : "—"}</td>
-                      <td className="nowrap">{when(job.submitted_at)}</td>
+                      <td data-label="Round" className="numeric">
+                        {job.round}
+                      </td>
+                      <td data-label="State">{U.statusPill(jobTone(job.state), job.state.replace(/_/g, " "))}</td>
+                      <td data-label="Workload">
+                        {job.workload_id ? U.tb(job.workload_id, () => p.onOpenWorkload(job.workload_id!)) : "—"}
+                      </td>
+                      <td data-label="Submitted" className="nowrap">
+                        {when(job.submitted_at)}
+                      </td>
                     </tr>
                     {hasSpec && open && (
                       <tr className="research-job-spec-row">

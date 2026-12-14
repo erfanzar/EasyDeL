@@ -176,7 +176,7 @@ describe("the quota page", () => {
     const unknownCard = screen.getByText("Zones with unknown usage").closest("article");
     if (!unknownCard) throw new Error("the unknown-usage metric card is missing");
     expect(within(unknownCard).getByText("1")).toBeDefined();
-    expect(screen.getByText("not empty and not full -- nobody could tell")).toBeDefined();
+    expect(screen.getByText("excluded from free capacity")).toBeDefined();
   });
 
   it("answers a fit question without letting an unmeasured zone disappear", async () => {

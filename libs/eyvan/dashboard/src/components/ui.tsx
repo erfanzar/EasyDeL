@@ -17,6 +17,8 @@ import {
   type ReactNode,
 } from "react";
 
+import { createPortal } from "react-dom";
+
 import { ApiError } from "../api/client";
 import { copyTextToClipboard, useCopyFeedback } from "../lib/clipboard";
 import { formatDateTime, formatDurationSeconds, parseCsv, titleCase } from "../lib/format";
@@ -168,6 +170,26 @@ export const UNK = <span className="unknown-value">unknown</span>;
 export const DASH = <span className="muted">—</span>;
 export const csv = (v: unknown) => parseCsv(String(v ?? ""));
 
+export function PageHeading({
+  title,
+  description,
+  actions,
+}: {
+  title: string;
+  description?: ReactNode;
+  actions?: ReactNode;
+}) {
+  return (
+    <header className="index-heading">
+      <div>
+        <h1>{title}</h1>
+        {description && <p className="index-description">{description}</p>}
+      </div>
+      {actions}
+    </header>
+  );
+}
+
 interface PanelProps {
   title?: ReactNode;
   subtitle?: ReactNode;
@@ -188,7 +210,12 @@ export function Panel(p: PanelProps) {
           {(p.title || p.subtitle) && (
             <div>
               {p.title && (typeof p.title === "string" ? <h2>{p.title}</h2> : p.title)}
-              {p.subtitle && (typeof p.subtitle === "string" ? <p>{p.subtitle}</p> : p.subtitle)}
+              {p.subtitle &&
+                (typeof p.subtitle === "string" ? (
+                  <p>{p.subtitle}</p>
+                ) : (
+                  <div className="header-description">{p.subtitle}</div>
+                ))}
             </div>
           )}
           {p.actions}
@@ -288,6 +315,36 @@ export function useTableSort<K extends string>(initialKey: K, initialDir: SortDi
   return useMemo(() => ({ ...st, toggle }), [st, toggle]);
 }
 
+export function CompactSort<K extends string>({
+  label,
+  columns,
+  sort,
+}: {
+  label: string;
+  columns: { label: ReactNode; sortKey?: K; defaultSortDir?: SortDirection }[];
+  sort: TableSortState<K>;
+}) {
+  return (
+    <div className="compact-sort">
+      {srSel(
+        label,
+        sort.key,
+        (key) => {
+          const column = columns.find((c) => c.sortKey === key);
+          if (column?.sortKey) sort.toggle(column.sortKey, column.defaultSortDir);
+        },
+        columns.flatMap((c) => (c.sortKey ? [[c.sortKey, String(c.label)] as const] : [])),
+      )}
+      {btn(null, () => sort.toggle(sort.key), {
+        v: "i",
+        icon: sort.dir === "asc" ? Ic.ArrowUp : Ic.ArrowDown,
+        size: 16,
+        tip: sort.dir === "asc" ? "Sort descending" : "Sort ascending",
+      })}
+    </div>
+  );
+}
+
 export interface DataColumn<R> {
   key: string;
   label: ReactNode;
@@ -369,7 +426,7 @@ export function ModalShell(p: {
       {p.footer && <div className={p.footerClassName ?? "modal-footer"}>{p.footer}</div>}
     </>
   );
-  return (
+  return createPortal(
     <div className="modal-layer" role="presentation">
       <button
         className="modal-scrim"
@@ -391,7 +448,12 @@ export function ModalShell(p: {
         <div className="modal-header">
           <div>
             <h2 id={titleId}>{p.title}</h2>
-            {p.subtitle && (typeof p.subtitle === "string" ? <p>{p.subtitle}</p> : p.subtitle)}
+            {p.subtitle &&
+              (typeof p.subtitle === "string" ? (
+                <p>{p.subtitle}</p>
+              ) : (
+                <div className="header-description">{p.subtitle}</div>
+              ))}
           </div>
           {p.headerExtra}
           {!p.hideCloseButton && (
@@ -409,7 +471,8 @@ export function ModalShell(p: {
         {p.headerAfter}
         {p.onSubmit ? <form onSubmit={p.onSubmit}>{content}</form> : content}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -872,9 +935,9 @@ export function RunVisibilityBadge({
 }
 export const refreshBtn = (aria: string, on: () => void, title?: string) =>
   rb("Refresh", on, "tracking-meta-action", { icon: Ic.RefreshCw, size: 11, aria, title });
-export const empty = (title: string, detail: string) => (
+export const empty = (title: string, detail: string, Icon: Ic.LucideIcon = Ic.SearchX) => (
   <div className="empty-state">
-    <Ic.SearchX size={24} aria-hidden="true" />
+    <Icon size={24} aria-hidden="true" />
     <strong>{title}</strong>
     <span>{detail}</span>
   </div>
@@ -884,7 +947,8 @@ export const emptyOr = <X,>(
   title: string,
   detail: string,
   render: (items: readonly X[]) => ReactNode,
-) => (items.length ? render(items) : empty(title, detail));
+  icon?: Ic.LucideIcon,
+) => (items.length ? render(items) : empty(title, detail, icon));
 export const note = (text: ReactNode, cls = "resource-row-detail") => (
   <div className={cls}>
     <span>{text}</span>
@@ -1156,10 +1220,10 @@ export function tbl<R>(
     cls?: string;
     rawCls?: boolean;
     wrapCls?: string;
-    empty?: readonly [string, string];
+    empty?: readonly [string, string, Ic.LucideIcon?];
   } = {},
 ) {
-  if (rows.length === 0 && o.empty?.[0]) return empty(o.empty[0], o.empty[1] ?? "");
+  if (rows.length === 0 && o.empty?.[0]) return empty(...o.empty);
   return (
     <div className={o.wrapCls ?? "table-scroll"}>
       <table className={o.rawCls ? (o.cls ?? "data-table") : o.cls ? `data-table ${o.cls}` : "data-table"}>
@@ -1173,11 +1237,11 @@ export function tbl<R>(
                   <th
                     key={c.key}
                     aria-sort={active ? (o.sort.dir === "asc" ? "ascending" : "descending") : "none"}
-                    className={c.align === "right" ? "align-right" : undefined}
+                    className={cellCls(c.align, c.headerClassName)}
                   >
                     <button
                       type="button"
-                      className={cx("sort-button", active && "sort-button-active")}
+                      className="sortable-th-btn"
                       onClick={() => o.sort!.toggle(c.sortKey!, c.defaultSortDir)}
                     >
                       <span>{c.label}</span>
@@ -1203,7 +1267,12 @@ export function tbl<R>(
               onClick={o.onClick ? () => o.onClick!(row) : undefined}
             >
               {columns.map((c) => (
-                <td key={c.key} className={cellCls(c.align, c.className)} title={c.title?.(row, index)}>
+                <td
+                  key={c.key}
+                  data-label={typeof c.label === "string" ? c.label : undefined}
+                  className={cellCls(c.align, c.className)}
+                  title={c.title?.(row, index)}
+                >
                   {c.render(row, index)}
                 </td>
               ))}
@@ -1224,7 +1293,7 @@ export const table = <R,>(
   rowTestId?: (r: R) => string | undefined,
 ) =>
   tbl(rows, columns, rowKey, {
-    cls: className,
+    cls: cx(className ?? "data-table", "responsive-table"),
     rawCls: true,
     rowTestId,
     empty: emptyTitle ? [emptyTitle, emptyDetail ?? ""] : undefined,

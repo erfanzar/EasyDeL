@@ -240,25 +240,19 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
 
   return (
     <div className="page-stack">
-      <div className="tracking-meta">
-        <span>Experiments &amp; speedruns</span>
-        <span>{enriched.length} total</span>
-        <span>{speedruns} speedruns</span>
-      </div>
-
+      <U.PageHeading
+        title="Experiments"
+        description={`${U.plural(enriched.length - speedruns, "experiment")} · ${U.plural(speedruns, "speedrun")}`}
+        actions={U.pb("New experiment / speedrun", () => setCreating(true), { icon: Plus })}
+      />
       <div className="experiments-hub-layout">
         <div className="experiments-main-column">
-          <U.Panel
-            title="Experiments & Speedruns"
-            subtitle="Shared research tracks, record leaderboards, and collaborative baselines"
-            className="data-panel"
-            actions={U.pb("New experiment / speedrun", () => setCreating(true), { icon: Plus })}
-          >
+          <U.Panel className="data-panel">
             {U.filterBar(
               f.q,
               (q) => patchF({ q }),
               "Search experiments",
-              "Search name, subject, metric, or owner…",
+              "Search experiments…",
               visible.length,
               enriched.length,
               U.srSel("Filter experiments by visibility", f.vis, (vis) => patchF({ vis }), [

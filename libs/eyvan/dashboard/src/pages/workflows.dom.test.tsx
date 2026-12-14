@@ -17,12 +17,13 @@ import type {
   WorkflowDetailResponse,
   WorkflowDiffResponse,
   WorkflowLaunchRequest,
+  WorkflowListOptions,
   WorkflowRecord,
   WorkflowRevisionRecord,
   WorkflowRevisionSummary,
 } from "../types";
 import { WorkflowDetailPage } from "./WorkflowDetailPage";
-import { WorkflowsPage } from "./WorkflowsPage";
+import { WorkflowsPage, type WorkflowsPageProps } from "./WorkflowsPage";
 
 afterEach(cleanup);
 
@@ -203,6 +204,92 @@ const SHAPES: AvailableShape[] = [
     zone: "us-east5-a",
   },
 ];
+
+function renderIndex(loadWorkflows: WorkflowsPageProps["loadWorkflows"], canSubmit = true) {
+  const create = vi.fn();
+  render(
+    <WorkflowsPage
+      loadWorkflows={loadWorkflows}
+      loadWorkflowDetail={vi.fn()}
+      loadShapes={vi.fn()}
+      onForkWorkflow={vi.fn()}
+      onLaunchWorkflow={vi.fn()}
+      onOpenWorkflow={vi.fn()}
+      onCreateWorkflow={create}
+      onEditWorkflow={vi.fn()}
+      canSubmit={canSubmit}
+    />,
+  );
+  return create;
+}
+
+describe("Workflow index", () => {
+  it("offers creation and archive access when the project has no active workflows", async () => {
+    const create = renderIndex(async ({ include_archived }) =>
+      include_archived ? { items: [{ ...SAMPLE_WORKFLOW, archived: true }], total: 1 } : { items: [], total: 0 },
+    );
+    await screen.findByText("Create a workflow");
+    expect(screen.queryByLabelText("Search workflows")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "New workflow" }));
+    expect(create).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByLabelText("Include archived"));
+    await screen.findByText(SAMPLE_WORKFLOW.name);
+    expect(screen.queryByRole("button", { name: "Rerun" })).toBeNull();
+  });
+
+  it("distinguishes a failed request from a read-only project and supports retry", async () => {
+    let offline = true;
+    renderIndex(async () => {
+      if (offline) throw new Error("Network unreachable");
+      return { items: [], total: 0 };
+    }, false);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.queryByText("No visible workflows")).toBeNull();
+    offline = false;
+    fireEvent.click(retry);
+    await screen.findByText("No visible workflows");
+    expect(screen.queryByRole("button", { name: "New workflow" })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps a selected tag and trainer removable after zero matches and clears the query", async () => {
+    renderIndex(async ({ tag, trainer_type, q }) =>
+      (tag && trainer_type) || q ? { items: [], total: 0 } : { items: [SAMPLE_WORKFLOW], total: 1 },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "#muon" }));
+    await screen.findByText(SAMPLE_WORKFLOW.name);
+    fireEvent.change(screen.getByLabelText("Filter by trainer"), { target: { value: "gspo" } });
+    await screen.findByText("No matching workflows");
+    expect((screen.getByLabelText("Filter by trainer") as HTMLSelectElement).value).toBe("gspo");
+    fireEvent.click(screen.getByRole("button", { name: "Remove tag muon" }));
+    await screen.findByText(SAMPLE_WORKFLOW.name);
+    fireEvent.change(screen.getByLabelText("Search workflows"), { target: { value: "absent" } });
+    await screen.findByText("No matching workflows");
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    await screen.findByText(SAMPLE_WORKFLOW.name);
+    expect((screen.getByLabelText("Filter by trainer") as HTMLSelectElement).value).toBe("");
+    expect((screen.getByLabelText("Search workflows") as HTMLInputElement).value).toBe("");
+  });
+
+  it("uses the server total, navigates both ways and resets the cursor on scope changes", async () => {
+    renderIndex(async ({ cursor, scope }: WorkflowListOptions) => ({
+      items: [
+        { ...SAMPLE_WORKFLOW, name: (scope === "mine" ? "Mine" : "All") + (cursor === "more" ? " second" : " first") },
+      ],
+      total: 101,
+      next_cursor: cursor ? null : "more",
+    }));
+    await screen.findByText("101 workflows");
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await screen.findByText("All second");
+    fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+    await screen.findByText("All first");
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await screen.findByText("All second");
+    fireEvent.click(screen.getByRole("button", { name: "Mine" }));
+    await screen.findByText("Mine first");
+  });
+});
 
 describe("WorkflowsPage, WorkflowDetailPage, Lineage, Diff & Rerun", () => {
   it("renders workflow cards with pipeline pills, custom repo badge, and triggers inspect/fork", async () => {

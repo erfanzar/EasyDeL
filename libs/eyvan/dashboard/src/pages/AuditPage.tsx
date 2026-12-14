@@ -133,20 +133,16 @@ export function AuditPage({
 
   return (
     <div className="page-stack">
-      <section className="audit-integrity-strip">
-        <span className="audit-integrity-icon" aria-hidden="true">
-          {S.ico(Ic.Activity, 16)}
-        </span>
-        <span>
-          <strong>Audit event stream</strong>
-          <small>
-            {latestSequence ? `Latest sequence ${latestSequence.toLocaleString()}` : `${events.length} events returned`}
-            {latestEvent ? ` · latest event ${formatDateTime(latestEvent.timestamp)}` : ""}
-          </small>
-        </span>
-        {S.uiBtn(Ic.Download, "Export CSV", exportCsv, "secondary", !filtered.length)}
-      </section>
-
+      <S.PageHeading
+        title="Audit events"
+        description={
+          <>
+            {latestSequence ? `Latest sequence ${latestSequence.toLocaleString()}` : S.plural(events.length, "event")}
+            {latestEvent ? ` · Last event ${formatDateTime(latestEvent.timestamp)}` : ""}
+          </>
+        }
+        actions={S.uiBtn(Ic.Download, "Export CSV", exportCsv, "secondary", !filtered.length)}
+      />
       <S.Panel className="data-panel">
         <S.FilterBar>
           <div className="filter-group">
@@ -154,7 +150,7 @@ export function AuditPage({
               f.search,
               (search) => patch({ search, limit: PAGE_SIZE }),
               "Search audit events",
-              "Search action, actor, target, detail, or request ID",
+              "Search audit events…",
             )}
             {S.srSel(
               "Filter audit category",
@@ -229,8 +225,8 @@ export function AuditPage({
                           <td>
                             <strong className="monospace action-name">{e.action}</strong>
                           </td>
-                          <td>{e.actor}</td>
-                          <td className="monospace audit-target-cell" title={e.target}>
+                          <td data-label="Actor">{e.actor}</td>
+                          <td data-label="Target" className="monospace audit-target-cell" title={e.target}>
                             {nav ? (
                               <button
                                 type="button"
@@ -283,16 +279,13 @@ export function AuditPage({
           <span>
             Showing {visible.length} of {filtered.length} matching events
           </span>
-          {visible.length < filtered.length ? (
+          {visible.length < filtered.length &&
             S.uiBtn(
               null,
               `Show ${Math.min(PAGE_SIZE, filtered.length - visible.length)} more`,
               () => patch({ limit: f.limit + PAGE_SIZE }),
               "ghost-sm",
-            )
-          ) : (
-            <span>Ordered event history returned by Eyvan</span>
-          )}
+            )}
         </div>
       </S.Panel>
     </div>

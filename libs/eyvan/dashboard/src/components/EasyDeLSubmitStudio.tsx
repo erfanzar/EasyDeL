@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
 import { parseCsv } from "../lib/format";
@@ -108,6 +108,13 @@ export function EasyDeLSubmitStudio({
     savePanelOpen: false,
     saveAndLaunch: false,
   });
+  const panelRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!st.previewOpen && !st.savePanelOpen) return;
+    const panel = panelRef.current;
+    panel?.scrollIntoView?.({ block: "start" });
+    (panel?.querySelector<HTMLInputElement>("input") ?? panel)?.focus({ preventScroll: true });
+  }, [st.previewOpen, st.savePanelOpen, st.saveAndLaunch]);
   const [meta, patchMeta] = U.usePatch(() => ({
     name: editingWorkflow?.workflow.name ?? "",
     description: editingWorkflow?.workflow.description ?? "",
@@ -182,7 +189,7 @@ export function EasyDeLSubmitStudio({
 
   const previewFiles = async () => {
     setError(null);
-    patch({ previewOpen: true, previewLoading: true });
+    patch({ previewOpen: true, previewLoading: true, savePanelOpen: false });
     try {
       const previewData = await renderDraft(false);
       patch({ previewData, previewTab: previewData.launcher_python ? "python" : "yaml" });
@@ -358,7 +365,7 @@ export function EasyDeLSubmitStudio({
           onValidationChange={handleValidationChange}
         />
         {st.previewOpen && (
-          <div className="wf-preview-panel" data-testid="wf-generated-preview">
+          <div ref={panelRef} tabIndex={-1} className="wf-preview-panel" data-testid="wf-generated-preview">
             <div className="wf-section-head-row">
               {U.segmented(
                 "Generated artifact preview",
@@ -390,7 +397,7 @@ export function EasyDeLSubmitStudio({
           </div>
         )}
         {st.savePanelOpen && (
-          <div className="wf-save-panel" data-testid="wf-save-popover">
+          <div ref={panelRef} tabIndex={-1} className="wf-save-panel" data-testid="wf-save-popover">
             <div className="wf-section-head-row">
               <strong>
                 {editingWorkflow
@@ -456,7 +463,7 @@ export function EasyDeLSubmitStudio({
         <div className="wf-modal-footer-right">
           {U.btn("Cancel", onClose, { dis: submitting })}
           {easydelBridge &&
-            U.btn("Save Workflow", () => patch({ saveAndLaunch: false, savePanelOpen: true }), {
+            U.btn("Save Workflow", () => patch({ saveAndLaunch: false, savePanelOpen: true, previewOpen: false }), {
               icon: Ic.Save,
               size: 14,
               dis: submitting || !st.valid,
@@ -467,7 +474,7 @@ export function EasyDeLSubmitStudio({
             dis: submitting || !st.valid || !hasOffers,
           })}
           {easydelBridge &&
-            U.pb("Save & Launch", () => patch({ saveAndLaunch: true, savePanelOpen: true }), {
+            U.pb("Save & Launch", () => patch({ saveAndLaunch: true, savePanelOpen: true, previewOpen: false }), {
               icon: submitting ? Ic.LoaderCircle : Ic.Rocket,
               iconCls: submitting ? "spin" : undefined,
               dis: submitting || !st.valid,

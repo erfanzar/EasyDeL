@@ -40,6 +40,15 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
 
   useEffect(() => {
     if (!st.open) return;
+    const popover = rootRef.current?.querySelector<HTMLElement>(".step-picker-popover");
+    const place = () => {
+      if (!popover) return;
+      popover.style.left = "0px";
+      const rect = popover.getBoundingClientRect();
+      popover.style.left = `${Math.max(12 - rect.left, Math.min(0, window.innerWidth - 12 - rect.right))}px`;
+    };
+    place();
+    window.addEventListener("resize", place);
     searchRef.current?.focus();
     const close = () => patch({ open: false, query: "" });
     const onPointerDown = (e: PointerEvent) => {
@@ -51,6 +60,7 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
     return () => {
+      window.removeEventListener("resize", place);
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };

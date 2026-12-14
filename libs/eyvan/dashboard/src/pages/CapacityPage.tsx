@@ -259,12 +259,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
     const stats: S.StatRow[] = [
       ["Zones with free capacity", String(mZones), "measured balance above zero", mZones ? "positive" : "warning"],
       ["Free chips", freeChips.toLocaleString(), "quota units across measured rows only"],
-      [
-        "Zones with unknown usage",
-        String(uZones),
-        "not empty and not full -- nobody could tell",
-        uZones ? "warning" : "neutral",
-      ],
+      ["Zones with unknown usage", String(uZones), "excluded from free capacity", uZones ? "warning" : "neutral"],
       ["Rows read", entries.length.toLocaleString(), `${spots.toLocaleString()} on preemptible quota`],
     ];
     return {
@@ -494,7 +489,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
               ariaLabel="Zones with no measurable free balance"
               icon={S.ico(Icon.HelpCircle, 16)}
               title="Usage unknown"
-              subtitle="Not empty and not full. These zones were never measured, so they carry no free balance."
+              subtitle="Free capacity excludes zones without a usage reading."
               actions={quotaCount(unmeasured.length)}
             >
               {S.table(unmeasured, UNMEASURED_COLS, quotaKey)}
@@ -507,8 +502,8 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
         <S.RegionPanel
           ariaLabel="Zone capacity history"
           icon={S.ico(Icon.MapPin, 16)}
-          title="What each zone has been doing"
-          subtitle="What the fleet holds, what the planner is not asking, and why"
+          title="Zone activity"
+          subtitle="Held cells, scheduling constraints and recent reclaims"
           actions={
             events &&
             events.length > 12 &&

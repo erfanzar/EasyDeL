@@ -4,19 +4,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { useMemo } from "react";
+import { Fragment, useMemo } from "react";
 
 import { ReclaimBadge } from "../components/ReclaimBanner";
 import * as S from "../components/ui";
 import { getCrossRegionTransferBanReason } from "../lib/crossRegionPolicy";
-import {
-  formatAcceleratorRequest,
-  formatDateTime,
-  formatMoney,
-  formatRelativeTime,
-  percent,
-  titleCase,
-} from "../lib/format";
+import { formatAcceleratorRequest, formatDateTime, formatMoney, percent, titleCase } from "../lib/format";
 import type { WorkloadStatus, WorkloadSummary } from "../types";
 
 const PRIORITY_RANK: Record<string, number> = { production: 0, interactive: 1, batch: 2 };
@@ -73,11 +66,15 @@ function renderState(w: WorkloadSummary) {
           />
         </div>
       )}
-      {note && (
-        <small className="cell-note" title={note}>
-          {note}
-        </small>
-      )}
+      {note &&
+        (note.length > 100 ? (
+          <details className="workload-reason" onClick={(event) => event.stopPropagation()}>
+            <summary>{w.status === "failed" ? "Failure details" : "Queue details"}</summary>
+            {note}
+          </details>
+        ) : (
+          <small className="workload-reason">{note}</small>
+        ))}
     </>
   );
 }
@@ -110,14 +107,24 @@ export function WorkloadsPage({
   const [f, patch] = S.useForm({ search: "", status: "all", priority: "all" });
   const sort = S.useTableSort<string>("submitted", "desc");
 
-  const { counts, hasAnyBudget, chips } = useMemo(() => {
+  const { counts, hasAnyBudget, hasProgress, hasCell, chips } = useMemo(() => {
     const counts: Partial<Record<WorkloadStatus, number>> = {};
-    let hasAnyBudget = false;
+    let hasAnyBudget = false,
+      hasProgress = false,
+      hasCell = false;
     for (const w of workloads) {
       counts[w.status] = (counts[w.status] ?? 0) + 1;
+      if (w.progress !== undefined) hasProgress = true;
+      if (w.cell) hasCell = true;
       if (w.budgetSpent !== undefined && w.budgetLimit !== undefined) hasAnyBudget = true;
     }
-    return { counts, hasAnyBudget, chips: STATUS_ORDER.filter((v) => (counts[v] ?? 0) > 0 || f.status === v) };
+    return {
+      counts,
+      hasAnyBudget,
+      hasProgress,
+      hasCell,
+      chips: STATUS_ORDER.filter((v) => (counts[v] ?? 0) > 0 || f.status === v),
+    };
   }, [f.status, workloads]);
 
   const filtered = useMemo(() => {
@@ -143,26 +150,44 @@ export function WorkloadsPage({
         "name",
         "Workload",
         (w) => (
-          <button
-            className="table-primary-link"
-            type="button"
-            title={w.name}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenWorkload(w.id);
-            }}
-          >
-            <strong title={w.name}>{w.name}</strong>
-            <span title={`${w.id} · ${w.project} · ${w.user}`}>
-              {w.id} · {w.project} · {w.user}
-            </span>
-          </button>
+          <>
+            <button
+              className="table-primary-link"
+              type="button"
+              aria-label={`${w.name} · ${w.id} · ${w.project} · ${w.user}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (!globalThis.getSelection()?.toString()) onOpenWorkload(w.id);
+              }}
+            >
+              <strong>
+                {w.name.split(/(?<=[_./-])/).map((part, i) => (
+                  <Fragment key={i}>
+                    {i > 0 && <wbr />}
+                    {part}
+                  </Fragment>
+                ))}
+              </strong>
+            </button>
+            <div className="workload-meta">
+              <S.CopyBtn
+                cls="workload-id"
+                aria={`Copy workload ID ${w.id}`}
+                title={`Copy ${w.id}`}
+                label={w.id.length > 18 ? `${w.id.slice(0, 9)}…${w.id.slice(-5)}` : w.id}
+                text={w.id}
+              />
+              <span>
+                {w.project} / {w.user}
+              </span>
+            </div>
+          </>
         ),
         "A:",
         true,
       ),
       S.col("status", "State", renderState, "A:", true),
-      S.col("priority", "Priority", (w) => S.badge(w.priority, w.priority, false, false), "A:", true),
+      S.col("priority", "Priority", (w) => titleCase(w.priority), "A:", true),
       S.col("shape", "Shape", ({ resources: r }) =>
         S.resCell(
           r.accelerator ? formatAcceleratorRequest(r.accelerator, r.acceleratorCount, r.replicas) : `${r.cpu} CPU`,
@@ -170,41 +195,49 @@ export function WorkloadsPage({
           true,
         ),
       ),
-      S.col(
-        "cell",
-        "Cell",
-        (w) => (w.cell ? <span title={w.cell}>{w.cell}</span> : <span className="muted">Unassigned</span>),
-        "monospace cell-ellipsis",
-      ),
-      S.col(
-        "progress",
-        "Progress",
-        (w) =>
-          w.progress === undefined ? (
-            S.DASH
-          ) : (
-            <span className="table-progress">
-              {S.progress(w.progress, `${w.name} progress`, w.status === "completed" ? "green" : "accent")}
-              <small>{w.progress}%</small>
-            </span>
-          ),
-        undefined,
-        true,
-      ),
+      ...(hasCell
+        ? [
+            S.col<WorkloadSummary>(
+              "cell",
+              "Cell",
+              (w) => (w.cell ? <span title={w.cell}>{w.cell}</span> : <span className="muted">Unassigned</span>),
+              "workload-cell",
+            ),
+          ]
+        : []),
+      ...(hasProgress
+        ? [
+            S.col<WorkloadSummary>(
+              "progress",
+              "Progress",
+              (w) =>
+                w.progress === undefined ? (
+                  S.DASH
+                ) : (
+                  <span className="table-progress">
+                    {S.progress(w.progress, `${w.name} progress`, w.status === "completed" ? "green" : "accent")}
+                    <small>{w.progress}%</small>
+                  </span>
+                ),
+              undefined,
+              true,
+            ),
+          ]
+        : []),
       ...(hasAnyBudget ? [S.col("budget", "Budget", renderBudget)] : []),
       S.col(
         "submitted",
         "Submitted",
         (w) => (
-          <span className="nowrap" title={formatDateTime(w.submittedAt)}>
-            {formatRelativeTime(w.submittedAt)}
-          </span>
+          <time dateTime={w.submittedAt} title={w.submittedAt}>
+            {formatDateTime(w.submittedAt)}
+          </time>
         ),
         undefined,
         true,
       ),
     ],
-    [hasAnyBudget, onOpenWorkload],
+    [hasAnyBudget, hasCell, hasProgress, onOpenWorkload],
   );
 
   const chipItems: Array<[string, string, number]> = [
@@ -213,37 +246,45 @@ export function WorkloadsPage({
   ];
 
   return (
-    <div className="page-stack">
-      <section className="status-chips" aria-label="Filter by state">
-        {chipItems.map(([v, label, n]) => (
-          <button
-            key={v}
-            className={S.cx("status-chip", f.status === v && "status-chip-active")}
-            type="button"
-            aria-pressed={f.status === v}
-            onClick={() => patch({ status: v })}
-          >
-            {v !== "all" && <span className={`status-chip-dot status-${v}`} aria-hidden="true" />}
-            {label} <span className="status-chip-count">{n}</span>
-          </button>
-        ))}
-      </section>
+    <div className="page-stack workloads-page">
+      <div className="index-heading">
+        <h1>Workloads</h1>
+        {canSubmit && S.uiBtn(Ic.Plus, "Submit workload", onSubmit, "primary")}
+      </div>
+      {workloads.length > 0 && (
+        <section className="status-chips" aria-label="Filter by state">
+          {chipItems.map(([v, label, n]) => (
+            <button
+              key={v}
+              className={S.cx("status-chip", f.status === v && "status-chip-active")}
+              type="button"
+              aria-pressed={f.status === v}
+              onClick={() => patch({ status: v })}
+            >
+              {v !== "all" && <span className={`status-chip-dot status-${v}`} aria-hidden="true" />}
+              {label} <span className="status-chip-count">{n}</span>
+            </button>
+          ))}
+        </section>
+      )}
 
-      <S.Panel className="data-panel">
-        <S.FilterBar>
-          <div className="filter-group">
-            {S.searchBox(
-              f.search,
-              (search) => patch({ search }),
-              "Search workloads",
-              "Search name, ID, cell, accelerator, user, or reason",
-            )}
-            {S.srSel("Filter by priority", f.priority, (priority) => patch({ priority }), PRIORITY_OPTS)}
-            {(f.search || f.status !== "all" || f.priority !== "all") &&
-              S.uiBtn(Ic.FilterX, "Clear", () => patch({ search: "", status: "all", priority: "all" }), "ghost-sm")}
-          </div>
-          {canSubmit && S.uiBtn(Ic.Plus, "New workload", onSubmit)}
-        </S.FilterBar>
+      <S.Panel className="data-panel workload-results">
+        {workloads.length > 0 && (
+          <S.FilterBar>
+            <div className="filter-group">
+              {S.searchBox(f.search, (search) => patch({ search }), "Search workloads", "Search workloads…")}
+              {S.srSel("Filter by priority", f.priority, (priority) => patch({ priority }), PRIORITY_OPTS)}
+              <S.CompactSort label="Sort workloads by" columns={columns} sort={sort} />
+              {(f.search || f.status !== "all" || f.priority !== "all") &&
+                S.uiBtn(Ic.FilterX, "Clear", () => patch({ search: "", status: "all", priority: "all" }), "ghost-sm")}
+            </div>
+            <span className="table-count" role="status">
+              {filtered.length === workloads.length
+                ? S.plural(workloads.length, "workload")
+                : `${filtered.length} of ${workloads.length} workloads`}
+            </span>
+          </S.FilterBar>
+        )}
 
         {S.tbl(filtered, columns, (w) => w.id, {
           sort,
@@ -254,13 +295,14 @@ export function WorkloadsPage({
           },
           empty: workloads.length
             ? ["No workloads match these filters", "Change the search or clear the current filters."]
-            : ["No workloads yet", "Submit your first workload from the button above or with `eyvan run`."],
+            : [
+                "No workloads yet",
+                canSubmit
+                  ? "Choose Submit workload to submit a job to this project."
+                  : "Workloads will appear here when someone submits a job to this project.",
+                Ic.ClipboardList,
+              ],
         })}
-        <div className="table-footer">
-          <span>
-            Showing {filtered.length} of {workloads.length} workloads
-          </span>
-        </div>
       </S.Panel>
     </div>
   );

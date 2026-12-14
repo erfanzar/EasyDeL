@@ -13,6 +13,7 @@ export interface ConfirmDialogProps {
   title: string;
   consequence: ReactNode;
   confirmLabel: string;
+  cancelLabel?: string;
   busy?: boolean;
   error?: string | null;
   destructive?: boolean;
@@ -26,6 +27,7 @@ export function ConfirmDialog({
   title,
   consequence,
   confirmLabel,
+  cancelLabel = "Cancel",
   busy = false,
   error = null,
   destructive = true,
@@ -51,7 +53,7 @@ export function ConfirmDialog({
       scrimLabel={`Close ${title} dialog`}
       footer={
         <>
-          {btn("Cancel", onCancel, { dis: busy })}
+          {btn(cancelLabel, onCancel, { dis: busy })}
           <button
             className={destructive ? "button button-danger" : "button button-primary"}
             type="button"

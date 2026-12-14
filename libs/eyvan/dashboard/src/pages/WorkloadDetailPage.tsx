@@ -6,6 +6,7 @@
 import * as Icon from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { LogViewer } from "../components/LogViewer";
 import { ReclaimBanner, reclaimPolicyLabel } from "../components/ReclaimBanner";
 import { StagePipeline, pipelineCaption, type PipelineVariant } from "../components/StagePipeline";
@@ -169,6 +170,7 @@ function renderSpend(spend: T.WorkloadSpend | null, error: string | null) {
 
 export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
   const { workload: w, onBack, onAction, canOperate, onOpenRun, onOpenWorkflow } = props;
+  const [pendingAction, setPendingAction] = useState<"kick" | "cancel" | null>(null);
   const [tab, setTab] = useState<DetailTab>("overview");
   const [logsMounted, setLogsMounted] = useState(false);
   const [pipe, setPipe] = useState<PipelineVariant>("rail");
@@ -185,6 +187,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
   const log = useLogFollow(w.id, props.followLogs);
 
   useEffect(() => setLogsMounted(false), [w.id]);
+  useEffect(() => setPendingAction(null), [w.id, w.status, canOperate]);
 
   const copyBtn = (key: "id" | "cmd") => {
     const copied = copiedKey === key;
@@ -259,7 +262,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         "Kick",
         Icon.Zap,
         "button-secondary",
-        () => onAction("kick"),
+        () => setPendingAction("kick"),
         "Interrupt this attempt and let the job reschedule elsewhere",
       ],
     canOperate &&
@@ -267,7 +270,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         "Cancel",
         Icon.Ban,
         "button-secondary button-danger-outline",
-        () => onAction("cancel"),
+        () => setPendingAction("cancel"),
       ],
   ];
 
@@ -343,6 +346,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
       "Admission envelope",
       "What this shape occupies on a cell",
       S.kvList(admissionItems, "definition-grid"),
+      "detail-facts",
     ],
     !isTerminal && [
       Icon.Server,
@@ -353,12 +357,14 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         : exp
           ? S.kvList(explainItems, "definition-grid")
           : S.note("Asking the scheduler…"),
+      "detail-facts",
     ],
     [
       Icon.WalletCards,
       "What this run cost",
       "Measured hours, and the on-demand alternative",
       renderSpend(spend, spendErr),
+      budgetTracked ? "detail-section" : "detail-facts",
     ],
     budgetTracked && [
       Icon.WalletCards,
@@ -417,6 +423,29 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
 
   return (
     <div className="page-stack">
+      {pendingAction && canOperate && (
+        <ConfirmDialog
+          open
+          title={pendingAction === "kick" ? "Interrupt this attempt?" : "Cancel this workload?"}
+          consequence={
+            <>
+              <strong>{w.name}</strong> <code>{w.id}</code>
+              <p>
+                {pendingAction === "kick"
+                  ? "The current attempt will stop. Eyvan can reschedule the workload elsewhere."
+                  : "Eyvan will stop the workload and remove it from the queue."}
+              </p>
+            </>
+          }
+          cancelLabel="Go back"
+          confirmLabel={pendingAction === "kick" ? "Interrupt attempt" : "Cancel workload"}
+          onCancel={() => setPendingAction(null)}
+          onConfirm={() => {
+            setPendingAction(null);
+            onAction(pendingAction);
+          }}
+        />
+      )}
       <div className="detail-heading">
         <div className="detail-title-row">
           {S.btn(null, onBack, {
@@ -515,7 +544,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         waitBanner(
           w.status === "failed" || w.status === "preempting",
           "status",
-          `Waiting: ${w.queueReason}`,
+          /^waiting\b/i.test(w.queueReason) ? w.queueReason : `Waiting: ${w.queueReason}`,
           w.submittedAt ? `waited ${formatWaited(w.submittedAt)}` : undefined,
         )}
 
@@ -546,17 +575,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
             if (!c) return null;
             const [Glyph, title, subtitle, body, cls = "detail-section"] = c;
             return (
-              <S.Panel
-                key={title}
-                className={cls}
-                title={
-                  <>
-                    {S.ico(Glyph, 15)}
-                    <h2>{title}</h2>
-                  </>
-                }
-                subtitle={subtitle}
-              >
+              <S.Panel key={title} className={cls} icon={S.ico(Glyph, 16)} title={title} subtitle={subtitle}>
                 {body}
               </S.Panel>
             );

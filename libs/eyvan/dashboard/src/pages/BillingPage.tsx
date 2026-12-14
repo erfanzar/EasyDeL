@@ -98,7 +98,12 @@ export function BillingPage({
     <div className="page-stack">
       {S.statGrid(
         [
-          ["Cell time", hours(billing.billed_seconds), `across ${billing.cells} cell(s)`, "accent"],
+          [
+            "Cell time",
+            hours(billing.billed_seconds),
+            billing.cells == null ? "across the fleet" : `across ${S.plural(billing.cells, "cell")}`,
+            "accent",
+          ],
           ["Idle", hours(billing.idle_seconds), "provisioned, holding no lease", "warning"],
           [
             "Accrued",
@@ -117,21 +122,19 @@ export function BillingPage({
           ariaLabel="Why cost is not reported"
           icon={S.ico(Ic.AlertTriangle, 15, "panel-header-warning")}
           title={everyUnpriced ? "Nothing here is costed" : "Some of this is not costed"}
-          subtitle={`${billing.unpriced_cells} of ${billing.cells} cell(s) belong to a pool that declares no unit price`}
+          subtitle={`Missing unit prices for ${billing.unpriced_cells} of ${S.plural(billing.cells, "cell")}`}
         >
           <p className="panel-note">
-            The hours above are measured and real. The money is not: Eyvan multiplies usage by a price somebody
-            declares, and with none declared every total is structurally zero — which reads exactly like a free fleet.
-            Declare <code>unit_prices</code> on a pool to cost it, including <code>0</code> for capacity you hold under
-            a grant, so this page can say <em>free</em> rather than <em>unknown</em>.
+            Eyvan records usage hours even when a pool has no price. To calculate costs, set <code>unit_prices</code>
+            on the pool. Use <code>0</code> for free capacity.
           </p>
         </S.RegionPanel>
       )}
 
       <S.RegionPanel
         ariaLabel="Usage by person"
-        title="Who used what"
-        subtitle="Settled leases, attributed to whoever submitted the workload"
+        title="Usage by person"
+        subtitle="Settled leases grouped by workload submitter"
       >
         {S.emptyOr(
           usage.subjects,
@@ -139,7 +142,16 @@ export function BillingPage({
           "Usage appears here once a workload settles.",
           () => (
             <div className="table-scroll">
-              <table className="data-table">
+              <S.CompactSort
+                label="Sort usage by"
+                sort={sort}
+                columns={COLS.map(([sortKey, label]) => ({
+                  sortKey,
+                  label,
+                  defaultSortDir: sortKey === "subject" ? "asc" : "desc",
+                }))}
+              />
+              <table className="data-table responsive-table">
                 <thead>
                   <tr>
                     {COLS.map(([key, label, num]) => {
@@ -165,18 +177,22 @@ export function BillingPage({
                 <tbody>
                   {sorted.map((s) => (
                     <tr key={s.subject}>
-                      <td>
+                      <td data-label={COLS[0][1]}>
                         <strong>{s.subject}</strong>
                       </td>
-                      <td className="numeric">
+                      <td data-label={COLS[1][1]} className="numeric">
                         {S.resCell(
                           s.workloads,
                           s.settledWorkloads !== s.workloads ? `${s.settledWorkloads} settled` : undefined,
                         )}
                       </td>
-                      <td className="numeric">{s.acceleratorHours.toFixed(2)}</td>
-                      <td className="numeric">{hours(s.runningSeconds)}</td>
-                      <td className="numeric">
+                      <td data-label={COLS[2][1]} className="numeric">
+                        {s.acceleratorHours.toFixed(2)}
+                      </td>
+                      <td data-label={COLS[3][1]} className="numeric">
+                        {hours(s.runningSeconds)}
+                      </td>
+                      <td data-label={COLS[4][1]} className="numeric">
                         {s.unpricedLeases > 0
                           ? S.resCell(
                               s.settledCost > 0 ? formatSpend(s.settledCost) : "Not costed",
@@ -191,7 +207,7 @@ export function BillingPage({
                   <tfoot>
                     <tr className="table-totals-row">
                       {footer.map((val, i) => (
-                        <td key={COLS[i][0]} className={i > 0 ? "numeric" : undefined}>
+                        <td data-label={COLS[i][1]} key={COLS[i][0]} className={i > 0 ? "numeric" : undefined}>
                           <strong>{val}</strong>
                         </td>
                       ))}

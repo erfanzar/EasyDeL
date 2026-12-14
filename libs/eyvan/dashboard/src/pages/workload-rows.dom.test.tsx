@@ -5,8 +5,8 @@
 
 // @vitest-environment jsdom
 
-import { fireEvent, render } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { WorkloadsPage } from "./WorkloadsPage";
 import type { WorkloadSummary } from "../types";
@@ -16,15 +16,21 @@ const WORKLOAD = {
   name: "trainer",
   status: "running",
   priority: "production",
+  org: "default",
   project: "default",
   user: "erfan",
   submittedAt: "2026-08-18T00:00:00Z",
-  resources: { cpu: 2, memoryGib: 4, replicas: 1, acceleratorCount: 0 },
-} as unknown as WorkloadSummary;
+  resources: { cpu: 2, memoryGb: 4, replicas: 1, acceleratorCount: 0 },
+} satisfies WorkloadSummary;
 
-function renderPage(onOpenWorkload: (id: string) => void) {
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+function renderPage(onOpenWorkload: (id: string) => void, workloads: WorkloadSummary[] = [WORKLOAD]) {
   return render(
-    <WorkloadsPage workloads={[WORKLOAD]} onOpenWorkload={onOpenWorkload} onSubmit={() => {}} canSubmit={false} />,
+    <WorkloadsPage workloads={workloads} onOpenWorkload={onOpenWorkload} onSubmit={() => {}} canSubmit={false} />,
   );
 }
 
@@ -54,5 +60,47 @@ describe("the workloads table", () => {
     const { container } = renderPage(vi.fn());
 
     expect(container.querySelector("tbody tr")?.className).toContain("row-clickable");
+  });
+
+  it("keeps a full ID searchable and copyable and expands long failures without opening the workload", async () => {
+    const opened = vi.fn();
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const id = "wl_123456789012345678901234567890";
+    const failureReason = "Service exited after retries. ".repeat(5);
+    renderPage(opened, [WORKLOAD, { ...WORKLOAD, id, status: "failed", failureReason }]);
+    fireEvent.change(screen.getByLabelText("Search workloads"), { target: { value: id } });
+    expect(screen.getByRole("status").textContent).toBe("1 of 2 workloads");
+    const summary = screen.getByText("Failure details");
+    fireEvent.click(summary);
+    expect(summary.closest("details")?.open).toBe(true);
+    expect(summary.closest("details")?.textContent).toContain(failureReason);
+    fireEvent.click(screen.getByRole("button", { name: "Copy workload ID " + id }));
+    await screen.findByRole("button", { name: "Copied" });
+    expect(writeText).toHaveBeenCalledWith(id);
+    expect(opened).not.toHaveBeenCalled();
+  });
+
+  it("omits empty columns but keeps zero progress and stable columns while filtering", () => {
+    const page = renderPage(vi.fn());
+    expect(screen.queryByRole("columnheader", { name: /Cell|Progress|Budget/ })).toBeNull();
+    page.unmount();
+    renderPage(vi.fn(), [WORKLOAD, { ...WORKLOAD, id: "wl_2", status: "queued", cell: "west", progress: 0 }]);
+    expect(screen.getByText("0%")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Running 1/ }));
+    expect(screen.getByRole("columnheader", { name: "Progress" })).toBeTruthy();
+    expect(screen.getByText("Unassigned")).toBeTruthy();
+    expect(screen.queryByText("west")).toBeNull();
+  });
+
+  it("sorts repeated names by exact submission time in both directions", () => {
+    const newer = "2026-08-18T00:01:00Z";
+    const { container } = renderPage(vi.fn(), [WORKLOAD, { ...WORKLOAD, id: "wl_2", submittedAt: newer }]);
+    const submitted = screen.getByRole("columnheader", { name: "Submitted" });
+    expect(submitted.getAttribute("aria-sort")).toBe("descending");
+    expect(container.querySelector("time")?.dateTime).toBe(newer);
+    fireEvent.click(screen.getByRole("button", { name: "Submitted" }));
+    expect(submitted.getAttribute("aria-sort")).toBe("ascending");
+    expect(container.querySelector("time")?.dateTime).toBe(WORKLOAD.submittedAt);
   });
 });

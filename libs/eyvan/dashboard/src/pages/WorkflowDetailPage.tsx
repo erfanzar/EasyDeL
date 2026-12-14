@@ -444,7 +444,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
             testId: "workflow-launches-panel",
           },
           launches.length ? (
-            U.tbl(launches, launchCols, (i) => i.launch.id, { wrapCls: "" })
+            U.table(launches, launchCols, (i) => i.launch.id)
           ) : (
             <p className="panel-note">No launches yet. Click Rerun to submit this workflow on a fleet pool.</p>
           ),

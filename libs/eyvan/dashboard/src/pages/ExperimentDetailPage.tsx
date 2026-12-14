@@ -207,7 +207,7 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
             {board.target_value !== null ? ` ${goalOp} ${board.target_value}` : ""})
           </span>
         )}
-        <span>{board.entries.length} runs</span>
+        <span>{U.plural(board.entries.length, "run")}</span>
         {U.refreshBtn("Refresh leaderboard", reload)}
       </div>
 

@@ -513,10 +513,10 @@ export function InferencePage(p: InferencePageProps) {
 
   return (
     <div className="page-stack">
-      <section className="panel inf-topbar">
+      <section className="index-heading inf-topbar">
         <div className="inf-topbar-left">
           <div className="inf-topbar-title">
-            <h2>Inference</h2>
+            <h1>Inference</h1>
             <span className="inf-topbar-count tabular">
               {activeCount} active · {S.plural(workflows.length, "serve workflow")}
             </span>
@@ -549,7 +549,7 @@ export function InferencePage(p: InferencePageProps) {
         </div>
       </section>
       {st.createdKey && <S.CopyOnce label={`Shared API Key for ${st.createdKey.slug}`} value={st.createdKey.apiKey} />}
-      {S.errCard(serveRes.errorMessage ?? action.error, "Unable to load inference state")}
+      {S.errCard(action.error, "Unable to complete inference action")}
       {p.loadInferenceDeployments &&
         deployments.length > 0 &&
         S.statGrid(fleetStatRows, "metric-grid metric-grid-four")}
@@ -559,16 +559,18 @@ export function InferencePage(p: InferencePageProps) {
           title="Managed Inference Fleets"
           subtitle="Spot-resilient multi-replica fleets behind prefix-aware /inference/v1 routing"
         >
-          {depRes.loading && deployments.length === 0 ? (
+          {S.errCard(depRes.errorMessage, "Unable to load managed fleets", { retry: depRes.reload })}
+          {depRes.error && !deployments.length ? null : depRes.loading && deployments.length === 0 ? (
             <S.LoadingState label="Loading managed inference fleets" />
           ) : (
             S.emptyOr(
               deployments,
               "No managed inference fleets yet",
               canSubmit
-                ? "Deploy a Spot-resilient multi-replica fleet (e.g. 6–8 × v6e-8) with proactive preemption replacement and one shared API key."
+                ? "Create a managed fleet to route requests across replicas with one shared API key."
                 : "Ask a project submitter to deploy a managed inference fleet.",
               (list) => <div className="inf-fleet-list">{list.map(renderFleetRow)}</div>,
+              Ic.Server,
             )
           )}
         </S.RegionPanel>
@@ -594,7 +596,8 @@ export function InferencePage(p: InferencePageProps) {
           S.searchBox(st.search, setStKey("search"), "Search inference workflows", "Search model, name, parser…")
         }
       >
-        {serveRes.loading && workflows.length === 0 ? (
+        {S.errCard(serveRes.errorMessage, "Unable to load inference workflows", { retry: serveRes.reload })}
+        {serveRes.error && !workflows.length ? null : serveRes.loading && workflows.length === 0 ? (
           <S.LoadingState label="Loading inference workflows" />
         ) : filteredWorkflows.length === 0 ? (
           <div className="inf-quiet-empty">
@@ -603,6 +606,7 @@ export function InferencePage(p: InferencePageProps) {
                 ? "No saved serve workflows in this project scope."
                 : "No inference workflows match your search."}
             </span>
+            {workflows.length > 0 && S.btn("Clear search", () => patchSt({ search: "" }))}
             {canSubmit &&
               workflows.length === 0 &&
               S.uiBtn(Ic.Plus, "Create serve workflow in Studio", p.onCreateServeWorkflow, "text")}

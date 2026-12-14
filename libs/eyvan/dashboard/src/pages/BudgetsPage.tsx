@@ -483,57 +483,28 @@ export function BudgetsPage(props: BudgetsPageProps) {
     <div className="page-stack">
       {S.statGrid(statRows, "metric-grid metric-grid-four", "Budget metrics")}
 
-      <section className="budget-layout">
-        <div className="budget-list-section">
-          <div className="section-toolbar">
-            <div>
-              <h2>Budget scopes</h2>
-              <p>Current spend, forecast, and admission enforcement</p>
-            </div>
-            {canEditBudget &&
-              cfgBtn(budgets.length > 0, "budget", "primary", () =>
-                setModal({ kind: "budget", target: budgets[0] ?? null }),
-              )}
+      <S.Panel
+        className="budget-list-section"
+        title="Budget scopes"
+        subtitle="Current spend, forecast, and admission enforcement"
+        actions={
+          canEditBudget &&
+          cfgBtn(budgets.length > 0, "budget", "primary", () =>
+            setModal({ kind: "budget", target: budgets[0] ?? null }),
+          )
+        }
+      >
+        {budgets.length === 0 ? (
+          S.empty(
+            "No budgets configured for this scope",
+            "Define project or organization budgets to enforce spend limits and alert thresholds.",
+          )
+        ) : (
+          <div className="budget-card-list">
+            {budgets.map((b) => renderBudgetCard(b, canEditBudget, () => setModal({ kind: "budget", target: b })))}
           </div>
-          {budgets.length === 0 ? (
-            <S.Panel>
-              {S.empty(
-                "No budgets configured for this scope",
-                "Define project or organization budgets to enforce spend limits and alert thresholds.",
-              )}
-            </S.Panel>
-          ) : (
-            <div className="budget-card-list">
-              {budgets.map((b) => renderBudgetCard(b, canEditBudget, () => setModal({ kind: "budget", target: b })))}
-            </div>
-          )}
-        </div>
-
-        <S.Panel className="priority-policy-panel" title="Priority bands" subtitle="Admission and preemption order">
-          <ol className="priority-band-list">
-            {BANDS.map(([rank, val, tone, desc, label]) => (
-              <li key={val}>
-                <span className="band-rank">{rank}</span>
-                <span>
-                  {S.badge(val, tone, false, false)}
-                  <small>{desc}</small>
-                </span>
-                <strong>{label}</strong>
-              </li>
-            ))}
-          </ol>
-          {callouts.map(([title, desc, critical]) => (
-            <div key={title} className={S.cx("policy-callout", critical && "policy-callout-critical")}>
-              {S.ico(critical ? Ic.ShieldAlert : Ic.Shield, 17)}
-              <span>
-                <strong>{title}</strong>
-                <small>{desc}</small>
-              </span>
-            </div>
-          ))}
-        </S.Panel>
-      </section>
-
+        )}
+      </S.Panel>
       <S.Panel
         className="data-panel"
         title="Scheduling policies"
@@ -556,6 +527,33 @@ export function BudgetsPage(props: BudgetsPageProps) {
         )}
       </S.Panel>
 
+      <S.Panel className="priority-policy-panel" title="Priority bands" subtitle="Admission and preemption order">
+        <div className="policy-guide">
+          <ol className="priority-band-list">
+            {BANDS.map(([rank, val, tone, desc, label]) => (
+              <li key={val}>
+                <span className="band-rank">{rank}</span>
+                <span>
+                  {S.badge(val, tone, false, false)}
+                  <small>{desc}</small>
+                </span>
+                <strong>{label}</strong>
+              </li>
+            ))}
+          </ol>
+          <div className="policy-notes">
+            {callouts.map(([title, desc, critical]) => (
+              <div key={title} className={S.cx("policy-callout", critical && "policy-callout-critical")}>
+                {S.ico(critical ? Ic.ShieldAlert : Ic.Shield, 17)}
+                <span>
+                  <strong>{title}</strong>
+                  <small>{desc}</small>
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </S.Panel>
       {modalOpen && (
         <ConfigModal
           key={`${modalOpen.kind}-${modalOpen.target?.id ?? "new"}`}

@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertCircle, AlertTriangle, CheckCircle2, Layers, Plus, Sparkles } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type * as T from "../../types";
 import { asObj, Btn, NODE_ICONS, pairs, plural, rows } from "./inspectorFields";
@@ -76,7 +76,8 @@ const MARKER_ATTRS = { viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 6, m
 const SVG_ATTRS = {
   className: "wf-graph-edges",
   viewBox: `0 0 ${CANVAS_W} ${CANVAS_H}`,
-  width: CANVAS_W,
+  width: "100%",
+  preserveAspectRatio: "none",
   height: CANVAS_H,
 };
 
@@ -271,7 +272,12 @@ function renderNode(node: NodeRow, data: CardData, health: [number, number], sel
       ? ["warn", `${w} warning(s)`, AlertTriangle, w]
       : ["ok", "Ready", CheckCircle2, null];
   const className = `wf-node-card ${accent}${selected ? " wf-node-selected" : ""}${inactive ? " wf-node-inactive" : ""}`;
-  const style = { left: `${x}px`, top: `${y}px`, width: `${NODE_W}px`, height: `${NODE_H}px` };
+  const style = {
+    left: `${(x / CANVAS_W) * 100}%`,
+    top: `${y}px`,
+    width: `${(NODE_W / CANVAS_W) * 100}%`,
+    height: `${NODE_H}px`,
+  };
   const bp = { "data-testid": `wf-node-${id}`, "aria-pressed": selected, className, style, onClick: onSelect };
   return (
     <button key={id} type="button" {...bp}>
@@ -318,6 +324,16 @@ export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
     props.onQuickAddStage?.(kind);
   };
   const toggleMenu = () => setStageMenuOpen((o) => !o);
+  const menuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!stageMenuOpen) return;
+    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    const dismiss = (event: PointerEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) setStageMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [stageMenuOpen]);
 
   return (
     <div className="wf-graph-shell" data-testid="easydel-pipeline-graph">
@@ -338,7 +354,32 @@ export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
               <Btn v="quick" icon={Sparkles} onClick={props.onQuickAddHook} label="Add Python Import or Function" />
             )}
             {props.onQuickAddStage && (
-              <div className="wf-stage-menu-wrap">
+              <div
+                className="wf-stage-menu-wrap"
+                ref={menuRef}
+                onBlur={(event) => {
+                  if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget))
+                    setStageMenuOpen(false);
+                }}
+                onKeyDown={(event) => {
+                  if (!stageMenuOpen) return;
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setStageMenuOpen(false);
+                    menuRef.current?.querySelector("button")?.focus();
+                  }
+                  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                    event.preventDefault();
+                    const items = Array.from(
+                      event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+                    );
+                    const index = items.indexOf(event.target as HTMLButtonElement);
+                    const next = event.key === "ArrowDown" ? index + 1 : Math.max(index, 0) - 1;
+                    items[(next + items.length) % items.length]?.focus();
+                  }
+                }}
+              >
                 <Btn v="quick" icon={Layers} expanded={stageMenuOpen} onClick={toggleMenu} label="Add Stage" />
                 {stageMenuOpen && (
                   <div className="wf-stage-popover" role="menu">
@@ -356,7 +397,7 @@ export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
       </div>
 
       <div className="wf-graph-scroll">
-        <div className="wf-graph-canvas" style={{ width: `${CANVAS_W}px`, height: `${CANVAS_H}px` }}>
+        <div className="wf-graph-canvas" style={{ maxWidth: CANVAS_W, height: CANVAS_H }}>
           <svg {...SVG_ATTRS} aria-hidden="true">
             <defs>
               {EDGE_KINDS.map((k) => (
@@ -370,9 +411,12 @@ export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
               return (
                 <g key={e.id} className={`wf-edge wf-edge-${e.kind}${act}`}>
                   <path d={e.d} fill="none" markerEnd={`url(#wf-arrow-${e.kind})`} />
-                  <text x={e.midX} y={e.midY} textAnchor="middle" className="wf-edge-label">
-                    {e.label}
-                  </text>
+                  <title>{e.label}</title>
+                  {COORDS[e.from][0] === COORDS[e.to][0] && (
+                    <text x={e.midX} y={e.midY} textAnchor="middle" className="wf-edge-label">
+                      {e.label}
+                    </text>
+                  )}
                 </g>
               );
             })}

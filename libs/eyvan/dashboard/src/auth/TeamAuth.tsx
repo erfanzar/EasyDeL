@@ -80,7 +80,7 @@ export function TeamLoginScreen({ notice, onOidcSignIn }: { notice?: string | nu
         })}
         {onOidcSignIn && (
           <>
-            <p className="muted">or</p>
+            <p className="muted auth-divider">or</p>
             {U.btn("Sign in with OIDC", onOidcSignIn, { icon: LogIn, size: 17, dis: st.busy })}
           </>
         )}

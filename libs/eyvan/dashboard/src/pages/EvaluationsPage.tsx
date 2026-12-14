@@ -249,7 +249,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     secret: "",
   });
   const [selected, setSelected] = useState(["aime25", "lcb_v6", "gpqa_diamond"]);
-  const [ui, , setU] = S.useForm({ cat: "all", search: "", custom: "" });
+  const [ui, patchUi, setU] = S.useForm({ cat: "all", search: "", custom: "" });
   const [cfg, patchCfg, setC] = S.useForm({
     maxTokens: 262_144 as number | null,
     effort: "",
@@ -290,6 +290,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       ]);
       return {
         catalog: catRes.status === "fulfilled" ? catRes.value : BUILTIN_EASYDEL_CATALOG,
+        workflowError: wfRes.status === "rejected" ? "Could not load saved inference workflows." : null,
         serveWorkflows: wfRes.status === "fulfilled" ? wfRes.value.items : [],
         serveDetails: wfRes.status === "fulfilled" ? wfRes.value.details : {},
         shapes: shapesRes.status === "fulfilled" ? shapesRes.value : [],
@@ -554,14 +555,14 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
 
   return (
     <div className="page-stack">
+      <div className="index-heading">
+        <h1>Evaluations</h1>
+      </div>
       <section className="panel eval-studio" aria-label="Evaluation Kickoff Studio">
         <div className="eval-studio-header">
           <div>
             <h2>Kick Off Evaluation</h2>
-            <p>
-              Bring any saved eSurge inference workflow or running endpoint, attach official benchmarks, and stream live
-              per-benchmark scores via <strong>eyvan-tracker</strong>.
-            </p>
+            <p>Choose a workflow or endpoint and run benchmarks to track live scores.</p>
           </div>
           <div className="eval-flow-strip" aria-label="Evaluation kickoff flow">
             {flowNodes.map(([ready, num, title, sub], i) => (
@@ -586,6 +587,8 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
           src.mode === "workflow" ? (
             studioRes.loading && serveWorkflows.length === 0 ? (
               <S.LoadingState label="Loading saved inference workflows" />
+            ) : studioRes.data?.workflowError ? (
+              S.errCard(studioRes.data.workflowError, "Unable to load inference workflows", { retry: studioRes.reload })
             ) : serveWorkflows.length === 0 ? (
               <div className="eval-empty-inline">
                 <div>
@@ -689,6 +692,12 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
               {S.searchBox(ui.search, setU("search"), "Search benchmarks", "Filter benchmarks…")}
             </div>
             <div className="eval-bench-grid" aria-label="Selectable benchmark catalog">
+              {!filtered.length && (
+                <div className="eval-empty-inline">
+                  <strong>No matching benchmarks</strong>
+                  {S.btn("Clear filters", () => patchUi({ cat: "all", search: "" }))}
+                </div>
+              )}
               {filtered.map((b) => {
                 const checked = selectedSet.has(b.id);
                 const metaStr = [
@@ -913,14 +922,17 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
             {S.uiBtn(Ic.RefreshCw, "Refresh", evalsRes.reload, "sm")}
           </div>
         </div>
-        {S.errCard(evalsRes.errorMessage, "Unable to load live evaluations")}
-        {evalsRes.loading && evaluations.length === 0 ? (
+        {S.errCard(evalsRes.errorMessage, "Unable to load live evaluations", { retry: evalsRes.reload })}
+        {evalsRes.error && !evaluations.length ? null : evalsRes.loading && evaluations.length === 0 ? (
           <S.LoadingState label="Loading evaluation runs and live tracker metrics" />
         ) : evaluations.length === 0 ? (
           <div className="wf-empty-wrap">
             {S.empty(
               "No evaluation runs yet in this project",
-              "Select an Inference workflow or running endpoint above, attach benchmarks, and click Kick Off Evaluation to watch live scores appear here.",
+              canSubmit
+                ? "Choose a workflow or endpoint and run a benchmark to see scores here."
+                : "Scores will appear here when a project member starts an evaluation.",
+              Ic.Target,
             )}
           </div>
         ) : (

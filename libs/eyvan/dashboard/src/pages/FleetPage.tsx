@@ -758,7 +758,7 @@ export function FleetPage(p: FleetPageProps) {
               <p>Backend inventory, topology, and committed resources</p>
             </div>
             <div className="filter-group">
-              {cells.length > 2 && S.searchBox(filters.q, setF("q"), "Filter cells", "Filter cell, zone, or project…")}
+              {cells.length > 2 && S.searchBox(filters.q, setF("q"), "Filter cells", "Search cells…")}
               {S.srSel("Filter by status", filters.status, setF("status"), STATUS_OPTIONS, {
                 aria: "Filter by status",
               })}
@@ -828,8 +828,7 @@ export function FleetPage(p: FleetPageProps) {
           title="TPUs in your Google Cloud"
           subtitle={
             <>
-              Every TPU VM your gcloud account can see, refreshed every 5 minutes. Use a fleet name in{" "}
-              <span className="monospace">init(fleet=…)</span>; an unconnected TPU connects on first use.
+              Refreshes every 5 minutes. Use <code>init(fleet=…)</code> to connect a TPU on first use.
             </>
           }
         >

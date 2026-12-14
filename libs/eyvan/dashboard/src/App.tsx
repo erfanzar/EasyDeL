@@ -1122,6 +1122,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         ) : (
           <ResearchPage
             loadPlans={api.loadResearchPlans}
+            onPlanWithAssistant={dock.open ? undefined : () => dock.setOpen(true)}
             onOpenPlan={(planId) => navigate({ section: "research", planId })}
             refreshRevision={ui.auxRev}
           />
@@ -1280,6 +1281,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             refreshRevision={ui.auxRev}
             onOpenWorkload={openWorkload}
             onShowWorkloads={() => goTo("workloads")}
+            onShowFleet={sectionAvailability.fleet ? () => goTo("fleet") : undefined}
             onShowAudit={sectionAvailability.audit === false ? undefined : () => goTo("audit")}
             fleetAvailable={data.access.fleetInventory}
           />

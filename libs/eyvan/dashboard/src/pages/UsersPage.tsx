@@ -432,10 +432,12 @@ export function UsersPage({
     return (
       <Fragment key={u.subject}>
         <tr>
-          <td className="monospace">{u.subject}</td>
-          <td>{u.email}</td>
-          <td>{u.disabled ? "disabled" : "active"}</td>
-          <td>
+          <td data-label={USER_HEADERS[0]} className="monospace">
+            {u.subject}
+          </td>
+          <td data-label={USER_HEADERS[1]}>{u.email}</td>
+          <td data-label={USER_HEADERS[2]}>{u.disabled ? "disabled" : "active"}</td>
+          <td data-label={USER_HEADERS[3]}>
             <div className="tier-cell">
               {client.setTeamUserTier && u.tier ? (
                 <select
@@ -468,9 +470,11 @@ export function UsersPage({
               )}
             </div>
           </td>
-          <td>{renderUsageCell(u, gov)}</td>
-          <td data-testid={`rules-${u.subject}`}>{rulesSummary(u.rules)}</td>
-          <td>{when(u.created_at)}</td>
+          <td data-label={USER_HEADERS[4]}>{renderUsageCell(u, gov)}</td>
+          <td data-label={USER_HEADERS[5]} data-testid={`rules-${u.subject}`}>
+            {rulesSummary(u.rules)}
+          </td>
+          <td data-label={USER_HEADERS[6]}>{when(u.created_at)}</td>
           <td>
             {client.setTeamUserRules && (
               <>
@@ -641,7 +645,7 @@ export function UsersPage({
             <p className="panel-note">No accounts yet. Invite someone above.</p>
           ) : (
             <div className="table-scroll">
-              <table className="data-table">
+              <table className="data-table responsive-table">
                 <thead>
                   <tr>
                     {USER_HEADERS.map((h) => (

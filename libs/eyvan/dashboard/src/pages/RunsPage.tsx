@@ -184,7 +184,10 @@ export function RunsPage(p: RunsPageProps) {
     return [
       U.col(
         "sel",
-        U.checkBox("Select all visible runs", allSelected, toggleAll),
+        <label className="runs-select-all">
+          {U.checkBox("Select all visible runs", allSelected, toggleAll)}
+          <span>Select all visible runs</span>
+        </label>,
         (r) =>
           U.checkBox(`Select ${r.name} for comparison`, selectedSet.has(r.run_id), () =>
             setSelectedIds((s) => U.toggleList(s, r.run_id)),
@@ -259,15 +262,16 @@ export function RunsPage(p: RunsPageProps) {
     onCompareRuns ? onCompareRuns(selectedIds) : navigate({ section: "runs", compareIds: selectedIds });
 
   return (
-    <div className="page-stack">
-      <div className="tracking-meta">
-        <span>Run tracking</span>
-        <span>{U.plural(runs.length, "run")}</span>
-        {meta.running > 0 && <span className="tracking-live-state tracking-live-active">{meta.running} running</span>}
-        <span>Refresh · 10s</span>
-        <span>Scope · project</span>
-      </div>
-
+    <div className="page-stack runs-index">
+      <U.PageHeading
+        title="Runs"
+        description={
+          <>
+            Select two or more runs to compare.{" "}
+            {meta.running > 0 && <span className="live-summary">{meta.running} running · Updates every 10s</span>}
+          </>
+        }
+      />
       {feed &&
         (feed.active_runs.length > 0 || feed.researchers.length > 0) &&
         U.region(
@@ -337,16 +341,12 @@ export function RunsPage(p: RunsPageProps) {
         </div>
       )}
 
-      <U.Panel
-        title="Runs"
-        subtitle="Training and evaluation, across researchers and attempts. Select 2+ runs to compare."
-        className="data-panel"
-      >
+      <U.Panel className="data-panel">
         {U.filterBar(
           f.q,
           (q) => patchF({ q }),
           "Filter runs",
-          "Filter name, ID, researcher, group, or tag…",
+          "Search runs, researchers or tags…",
           visible.length,
           runs.length,
           <>
@@ -365,6 +365,7 @@ export function RunsPage(p: RunsPageProps) {
                 ["all", "All experiments / groups"],
                 ...meta.groupOpts,
               ])}
+            <U.CompactSort label="Sort runs by" columns={columns} sort={sort} />
           </>,
         )}
         {U.tbl(visible, columns, (r) => r.run_id, {

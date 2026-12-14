@@ -220,14 +220,27 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
     setRawTab(tab);
     if (tab !== "python") setRawText(tab === "json" ? `${JSON.stringify(cfg, null, 2)}\n` : yaml);
   };
-  const openQuick = (node: WorkflowNodeId, kind: "package" | "hook") => {
+  const inspector = useRef<HTMLElement>(null);
+  const selectNode = (node: WorkflowNodeId) => {
     setSelectedNode(node);
+    globalThis.requestAnimationFrame?.(() => {
+      const panel = inspector.current;
+      if (!panel) return;
+      panel.scrollTop = 0;
+      if (globalThis.matchMedia?.("(max-width: 1120px)").matches) {
+        panel.focus({ preventScroll: true });
+        panel.scrollIntoView?.({ block: "start" });
+      }
+    });
+  };
+  const openQuick = (node: WorkflowNodeId, kind: "package" | "hook") => {
+    selectNode(node);
     setQuickAdd((p) => ({ kind, n: (p?.n ?? 0) + 1 }));
   };
   const onAddStage = (kind: "eval" | "serve" | "custom_step") => {
     if (kind === "custom_step") return openQuick("hooks", "hook");
     setPath(["actions"], [...(Array.isArray(cfg.actions) ? cfg.actions : ["validate"]), STAGE_TEMPLATES[kind]]);
-    setSelectedNode("stage2");
+    selectNode("stage2");
   };
 
   const launcher = props.previewLauncherPython ?? buildLocalLauncherPreview(rt);
@@ -239,6 +252,12 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
     ["json", "JSON"],
     ...(launcher ? ([["python", "run_easydel_workflow.py"]] as Array<[RawCodeTab, string]>) : []),
   ];
+  const healthContent = (
+    <>
+      {U.ico(validating ? LoaderCircle : health.Icon, 12, validating ? "spin" : undefined)}
+      {health.text}
+    </>
+  );
   const issueRows = [
     ...errs.map((i) => ["error", i] as const),
     ...(showIssues ? warns.map((i) => ["warn", i] as const) : []),
@@ -247,18 +266,31 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   return (
     <div className="wf-studio" data-testid="easydel-workflow-editor">
       <div className="wf-studio-topbar">
-        {!readOnly && U.segmented("EasyDeL workflow mode preset", mode, applyMode, MODES, MODE_SEG)}
+        {!readOnly && (
+          <>
+            {U.segmented("EasyDeL workflow mode preset", mode, applyMode, MODES, MODE_SEG)}
+            {U.srSel("Workflow preset", mode, (value) => applyMode(value as T.EasyDeLWorkflowMode), MODES, {
+              cls: "wf-mobile-preset",
+            })}
+          </>
+        )}
         <div className="wf-studio-controls">
           {U.segmented("Editor view mode", viewMode, setViewMode, VIEWS)}
-          <button
-            type="button"
-            data-testid="wf-health-pill"
-            className={`wf-health-pill ${health.cls}`}
-            onClick={() => setShowIssues((v) => !v)}
-          >
-            {U.ico(validating ? LoaderCircle : health.Icon, 12, validating ? "spin" : undefined)}
-            {health.text}
-          </button>
+          {warns.length > 0 ? (
+            <button
+              type="button"
+              data-testid="wf-health-pill"
+              className={`wf-health-pill ${health.cls}`}
+              aria-expanded={showIssues}
+              onClick={() => setShowIssues((v) => !v)}
+            >
+              {healthContent}
+            </button>
+          ) : (
+            <span role="status" data-testid="wf-health-pill" className={`wf-health-pill ${health.cls}`}>
+              {healthContent}
+            </span>
+          )}
         </div>
       </div>
 
@@ -270,7 +302,10 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
                 <code className="wf-issue-path">{i.path}</code>
                 <span>{i.message}</span>
               </>,
-              () => setSelectedNode(nodeIdForIssuePath(i.path)),
+              () => {
+                if (viewMode === "raw") setViewMode("graph");
+                selectNode(nodeIdForIssuePath(i.path));
+              },
               `wf-issue-row wf-issue-${kind}`,
               { key: `${kind}-${idx}`, icon: kind === "error" ? AlertCircle : AlertTriangle, size: 13 },
             ),
@@ -286,7 +321,7 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
               runtime={rt}
               {...infra}
               selectedNode={selectedNode}
-              onSelectNode={setSelectedNode}
+              onSelectNode={selectNode}
               errors={errs}
               warnings={warns}
               readOnly={readOnly}
@@ -327,7 +362,7 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
         </div>
 
         {viewMode !== "raw" && (
-          <aside className="wf-studio-inspector" aria-label="Selected node inspector">
+          <aside ref={inspector} tabIndex={-1} className="wf-studio-inspector" aria-label="Selected node inspector">
             {(selectedNode === "code" || selectedNode === "hooks") && (
               <EasyDeLExtensionsInspector
                 key={`${selectedNode}-${quickAdd?.kind ?? "none"}-${quickAdd?.n ?? 0}`}
