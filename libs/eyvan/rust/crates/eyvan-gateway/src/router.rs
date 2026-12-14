@@ -3,16 +3,20 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Pure prefix-cache locality index and composite load/KV-aware replica router.
-//!
-//! Bit-exact port of `eyvan/domain/inference_router.py`.
+//! Pure prefix-cache locality index, streaming request-meta extractor, and composite
+//! load/KV-aware replica router. Bit-exact port of `eyvan/domain/inference_router.py`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::{self, Write as _};
+use std::sync::Arc;
 
 use blake2::digest::consts::{U4, U8};
 use blake2::{Blake2b, Digest};
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use smallvec::SmallVec;
 
 /// Maximum number of prefix chunks hashed per prompt (matches Python `MAX_PREFIX_CHUNKS`).
 pub const MAX_PREFIX_CHUNKS: usize = 512;
@@ -20,192 +24,83 @@ pub const MAX_PREFIX_CHUNKS: usize = 512;
 type Blake2b8 = Blake2b<U8>;
 type Blake2b4 = Blake2b<U4>;
 
-/// Extract text blocks from OpenAI or Anthropic message/system `content` fields.
-fn extract_text_blocks(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => {
-            let mut parts: Vec<&str> = Vec::new();
-            for item in items {
-                match item {
-                    Value::String(s) => parts.push(s.as_str()),
-                    Value::Object(map) => {
-                        if let Some(Value::String(text)) = map.get("text") {
-                            parts.push(text.as_str());
-                        } else if let Some(Value::String(input_text)) = map.get("input_text") {
-                            parts.push(input_text.as_str());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            parts.join("\n")
-        }
-        Value::Object(map) => match map.get("text") {
-            Some(Value::String(text)) => text.clone(),
-            _ => String::new(),
-        },
-        _ => String::new(),
-    }
-}
-
-/// Convert an optional JSON value using Python's `str(val or default)` semantics.
-fn python_str_or_default(val: Option<&Value>, default: &str) -> String {
-    match val {
-        None | Some(Value::Null) => default.to_string(),
-        Some(Value::String(s)) => {
-            if s.is_empty() {
-                default.to_string()
-            } else {
-                s.clone()
-            }
-        }
-        Some(Value::Bool(b)) => {
-            if *b {
-                "True".to_string()
-            } else {
-                default.to_string()
-            }
-        }
-        Some(Value::Number(n)) => {
-            if let Some(i) = n.as_i64() {
-                if i == 0 {
-                    default.to_string()
-                } else {
-                    i.to_string()
-                }
-            } else if let Some(u) = n.as_u64() {
-                if u == 0 {
-                    default.to_string()
-                } else {
-                    u.to_string()
-                }
-            } else if let Some(f) = n.as_f64() {
-                if f == 0.0 {
-                    default.to_string()
-                } else {
-                    format_python_float(f)
-                }
-            } else {
-                n.to_string()
-            }
-        }
-        Some(Value::Array(arr)) => {
-            if arr.is_empty() {
-                default.to_string()
-            } else {
-                val.map_or_else(|| default.to_string(), Value::to_string)
-            }
-        }
-        Some(Value::Object(obj)) => {
-            if obj.is_empty() {
-                default.to_string()
-            } else {
-                val.map_or_else(|| default.to_string(), Value::to_string)
-            }
-        }
-    }
-}
+const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+const NONE: usize = usize::MAX;
 
 /// Format a finite `f64` to match Python's `json.dumps` / `repr(float)` output.
-///
-/// CPython's `PyOS_double_to_string(..., 'r', ...)` uses shortest round-trip digits
-/// and switches to scientific notation iff `0 < |v| < 1e-4` or `|v| >= 1e16`.
 fn format_python_float(v: f64) -> String {
     if !v.is_finite() {
-        return "null".to_string();
+        return "null".into();
     }
     if v == 0.0 {
-        return if v.is_sign_negative() {
-            "-0.0".to_string()
-        } else {
-            "0.0".to_string()
-        };
+        return if v.is_sign_negative() { "-0.0" } else { "0.0" }.into();
     }
-
     let raw = serde_json::to_string(&v).unwrap_or_else(|_| v.to_string());
-    let (neg, unsigned) = match raw.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, raw.as_str()),
-    };
-    let (mantissa, base_exp) = match unsigned.find(['e', 'E']) {
-        Some(idx) => {
-            let exp: i32 = unsigned[idx + 1..].parse().unwrap_or(0);
-            (&unsigned[..idx], exp)
-        }
-        None => (unsigned, 0),
-    };
-
-    let (raw_digits, frac_len): (String, i32) = match mantissa.find('.') {
-        Some(dot) => {
-            let mut s = String::with_capacity(mantissa.len() - 1);
-            s.push_str(&mantissa[..dot]);
-            s.push_str(&mantissa[dot + 1..]);
-            (s, (mantissa.len() - dot - 1) as i32)
-        }
-        None => (mantissa.to_string(), 0),
-    };
-
-    let trimmed_leading = raw_digits.trim_start_matches('0');
-    let sig_digits = trimmed_leading.trim_end_matches('0');
-    if sig_digits.is_empty() {
-        return if neg {
-            "-0.0".to_string()
-        } else {
-            "0.0".to_string()
-        };
+    let (neg, unsigned) = raw
+        .strip_prefix('-')
+        .map_or((false, raw.as_str()), |r| (true, r));
+    let (mantissa, base_exp) = unsigned.find(['e', 'E']).map_or((unsigned, 0), |i| {
+        (&unsigned[..i], unsigned[i + 1..].parse().unwrap_or(0))
+    });
+    let (raw_digits, frac_len) = mantissa.find('.').map_or_else(
+        || (mantissa.to_string(), 0),
+        |d| {
+            (
+                format!("{}{}", &mantissa[..d], &mantissa[d + 1..]),
+                (mantissa.len() - d - 1) as i32,
+            )
+        },
+    );
+    let trimmed = raw_digits.trim_start_matches('0');
+    let sig = trimmed.trim_end_matches('0');
+    if sig.is_empty() {
+        return if neg { "-0.0" } else { "0.0" }.into();
     }
-    let trailing_zeros = (trimmed_leading.len() - sig_digits.len()) as i32;
-    let lowest_digit_exp = base_exp - frac_len + trailing_zeros;
-    let sci_exp = lowest_digit_exp + (sig_digits.len() as i32) - 1;
-
-    let mut out = String::with_capacity(sig_digits.len() + 12);
+    let sci_exp = (base_exp - frac_len + (trimmed.len() - sig.len()) as i32) + sig.len() as i32 - 1;
+    let mut out = String::with_capacity(sig.len() + 12);
     if neg {
         out.push('-');
     }
-
     if !(-4..16).contains(&sci_exp) {
-        let mut chars = sig_digits.chars();
-        if let Some(first) = chars.next() {
-            out.push(first);
-        }
-        let rest = chars.as_str();
+        let (first, rest) = sig.split_at(1);
+        out.push_str(first);
         if !rest.is_empty() {
             out.push('.');
             out.push_str(rest);
         }
-        out.push('e');
-        if sci_exp < 0 {
-            out.push('-');
-        } else {
-            out.push('+');
-        }
-        let abs_exp = sci_exp.unsigned_abs();
-        use std::fmt::Write as _;
-        let _ = write!(out, "{abs_exp:02}");
-        return out;
-    }
-
-    let int_digits = sci_exp + 1;
-    if int_digits <= 0 {
+        let _ = write!(
+            out,
+            "e{}{:02}",
+            if sci_exp < 0 { '-' } else { '+' },
+            sci_exp.unsigned_abs()
+        );
+    } else if sci_exp < 0 {
         out.push_str("0.");
-        for _ in 0..(-int_digits) {
-            out.push('0');
-        }
-        out.push_str(sig_digits);
-    } else if (int_digits as usize) >= sig_digits.len() {
-        out.push_str(sig_digits);
-        for _ in 0..(int_digits as usize - sig_digits.len()) {
-            out.push('0');
-        }
+        out.extend(std::iter::repeat_n('0', (-(sci_exp + 1)) as usize));
+        out.push_str(sig);
+    } else if (sci_exp + 1) as usize >= sig.len() {
+        out.push_str(sig);
+        out.extend(std::iter::repeat_n('0', (sci_exp + 1) as usize - sig.len()));
         out.push_str(".0");
     } else {
-        let split = int_digits as usize;
-        out.push_str(&sig_digits[..split]);
+        let (hi, lo) = sig.split_at((sci_exp + 1) as usize);
+        out.push_str(hi);
         out.push('.');
-        out.push_str(&sig_digits[split..]);
+        out.push_str(lo);
     }
     out
+}
+
+fn format_truthy_number(n: &serde_json::Number) -> Option<String> {
+    if let Some(i) = n.as_i64() {
+        (i != 0).then(|| i.to_string())
+    } else if let Some(u) = n.as_u64() {
+        (u != 0).then(|| u.to_string())
+    } else if let Some(f) = n.as_f64() {
+        (f != 0.0).then(|| format_python_float(f))
+    } else {
+        Some(n.to_string())
+    }
 }
 
 /// Escape a JSON string matching Python's `json.dumps(..., ensure_ascii=True)`.
@@ -221,21 +116,20 @@ fn write_python_json_string(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c if (c as u32) <= 0x7e => out.push(c),
+            c if (c as u32) <= 0xFFFF => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => {
-                use std::fmt::Write as _;
-                let code = c as u32;
-                if code <= 0xFFFF {
-                    let _ = write!(out, "\\u{code:04x}");
-                } else {
-                    let adj = code - 0x10000;
-                    let hi = 0xD800 + (adj >> 10);
-                    let lo = 0xDC00 + (adj & 0x3FF);
-                    let _ = write!(out, "\\u{hi:04x}\\u{lo:04x}");
-                }
+                let adj = c as u32 - 0x10000;
+                let _ = write!(
+                    out,
+                    "\\u{:04x}\\u{:04x}",
+                    0xD800 + (adj >> 10),
+                    0xDC00 + (adj & 0x3FF)
+                );
             }
         }
     }
@@ -249,10 +143,8 @@ fn write_python_json(val: &Value, out: &mut String) {
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                use std::fmt::Write as _;
                 let _ = write!(out, "{i}");
             } else if let Some(u) = n.as_u64() {
-                use std::fmt::Write as _;
                 let _ = write!(out, "{u}");
             } else if let Some(f) = n.as_f64() {
                 out.push_str(&format_python_float(f));
@@ -272,9 +164,6 @@ fn write_python_json(val: &Value, out: &mut String) {
             out.push(']');
         }
         Value::Object(map) => {
-            // `serde_json::Map` without `preserve_order` is a BTreeMap sorted by UTF-8 bytes,
-            // which matches Unicode code-point order (`sort_keys=True` in Python).
-            // Sort explicitly by key slice to stay resilient even if `preserve_order` is ever enabled.
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             entries.sort_by(|a, b| a.0.cmp(b.0));
             out.push('{');
@@ -291,187 +180,540 @@ fn write_python_json(val: &Value, out: &mut String) {
     }
 }
 
-/// Extract a deterministic prompt prefix string from OpenAI or Anthropic payloads.
-///
-/// Exact parity with `eyvan.domain.inference_router.extract_canonical_prefix`.
+// ---------------------------------------------------------------------------
+// Single-source streaming request-meta & canonical-prefix extractor
+// ---------------------------------------------------------------------------
+
+/// Extracted routing metadata from an OpenAI or Anthropic inference request body.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ParsedRequestMeta {
+    pub requested_model: Option<String>,
+    pub wants_stream: bool,
+    pub canonical_prefix: String,
+}
+
+/// Extract a deterministic prompt prefix string from a parsed OpenAI/Anthropic JSON `Value`.
 pub fn extract_canonical_prefix(payload: &Value) -> String {
-    let Some(obj) = payload.as_object() else {
-        return String::new();
+    payload
+        .deserialize_any(RootMetaVisitor)
+        .map_or_else(|_| String::new(), |m| m.canonical_prefix)
+}
+
+/// Parse `model`, `stream`, and `canonical_prefix` directly from raw JSON bytes without
+/// allocating a full `serde_json::Value` DOM tree (unknown keys skipped zero-alloc).
+pub fn parse_request_meta_streaming(
+    body_bytes: &[u8],
+) -> Result<ParsedRequestMeta, serde_json::Error> {
+    if body_bytes.is_empty() {
+        return Ok(ParsedRequestMeta::default());
+    }
+    let mut de = serde_json::Deserializer::from_slice(body_bytes);
+    let meta = de.deserialize_any(RootMetaVisitor)?;
+    de.end()?;
+    Ok(meta)
+}
+
+fn push_seg(buf: &mut String, role: &str, text: &str) {
+    if !buf.is_empty() {
+        buf.push('\x1e');
+    }
+    buf.push_str(role);
+    buf.push('\x1f');
+    buf.push_str(text);
+}
+
+macro_rules! ign {
+    ($d:expr, bool) => {
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($d)
+        }
     };
-    let mut segments: Vec<String> = Vec::new();
+    ($d:expr, num) => {
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($d)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($d)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($d)
+        }
+    };
+    ($d:expr, str) => {
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok($d)
+        }
+    };
+    ($d:expr, unit) => {
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok($d)
+        }
+    };
+    ($d:expr, seq) => {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok($d)
+        }
+    };
+    ($d:expr, map) => {
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok($d)
+        }
+    };
+}
 
-    if let Some(system) = obj.get("system") {
-        if !system.is_null() {
-            let sys_txt = extract_text_blocks(system);
-            if !sys_txt.is_empty() {
-                segments.push(format!("system\x1f{sys_txt}"));
+macro_rules! json_visitor {
+    ($name:ident <$lt:lifetime> ($inner:ty), $default:expr, [$($i:ident),*], { $($methods:item)* }) => {
+        struct $name<$lt>($inner);
+        impl<$lt> Deserialize<$lt> for $name<$lt> {
+            fn deserialize<D: Deserializer<$lt>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<$lt> Visitor<$lt> for V {
+                    type Value = $name<$lt>;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("JSON value")
+                    }
+                    $($methods)*
+                    $(ign!($default, $i);)*
+                }
+                d.deserialize_any(V)
             }
         }
-    }
-
-    if let Some(Value::String(instructions)) = obj.get("instructions") {
-        if !instructions.is_empty() {
-            segments.push(format!("instructions\x1f{instructions}"));
-        }
-    }
-
-    if let Some(tools @ Value::Array(items)) = obj.get("tools") {
-        if !items.is_empty() {
-            let mut dumped = String::from("tools\x1f");
-            write_python_json(tools, &mut dumped);
-            segments.push(dumped);
-        }
-    }
-
-    if let Some(Value::Array(messages)) = obj.get("messages") {
-        for msg in messages {
-            let Some(msg_map) = msg.as_object() else {
-                continue;
-            };
-            let role = python_str_or_default(msg_map.get("role"), "");
-            let text = msg_map
-                .get("content")
-                .map_or_else(String::new, extract_text_blocks);
-            segments.push(format!("{role}\x1f{text}"));
-        }
-    }
-
-    if let Some(prompt) = obj.get("prompt") {
-        match prompt {
-            Value::String(s) if !s.is_empty() => {
-                segments.push(format!("prompt\x1f{s}"));
+    };
+    ($name:ident($inner:ty), $default:expr, [$($i:ident),*], { $($methods:item)* }) => {
+        struct $name($inner);
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("JSON value")
+                    }
+                    $($methods)*
+                    $(ign!($default, $i);)*
+                }
+                d.deserialize_any(V)
             }
-            Value::Array(items) if !items.is_empty() => {
-                if let Value::String(first) = &items[0] {
-                    if !first.is_empty() {
-                        segments.push(format!("prompt\x1f{first}"));
+        }
+    };
+}
+
+json_visitor!(
+    OptStr<'de>(Option<Cow<'de, str>>),
+    OptStr(None),
+    [bool, num, unit, seq, map],
+    {
+        fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(OptStr(Some(Cow::Borrowed(v))))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(OptStr(Some(Cow::Owned(v.to_owned()))))
+        }
+    }
+);
+
+json_visitor!(OptBool(bool), OptBool(false), [num, str, unit, seq, map], {
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(OptBool(v))
+    }
+});
+
+json_visitor!(RoleField<'de>(Option<Cow<'de, str>>), RoleField(None), [unit], {
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(RoleField((!v.is_empty()).then_some(Cow::Borrowed(v))))
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(RoleField((!v.is_empty()).then(|| Cow::Owned(v.to_owned()))))
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(RoleField(v.then_some(Cow::Borrowed("True"))))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(RoleField((v != 0).then(|| Cow::Owned(v.to_string()))))
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(RoleField((v != 0).then(|| Cow::Owned(v.to_string()))))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(RoleField((v != 0.0).then(|| Cow::Owned(format_python_float(v)))))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        let v = Value::deserialize(de::value::SeqAccessDeserializer::new(seq))?;
+        Ok(RoleField(
+            v.as_array()
+                .is_some_and(|a| !a.is_empty())
+                .then(|| Cow::Owned(v.to_string())),
+        ))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        let v = Value::deserialize(de::value::MapAccessDeserializer::new(map))?;
+        Ok(RoleField(match &v {
+            Value::Number(n) => format_truthy_number(n).map(Cow::Owned),
+            Value::Object(m) if !m.is_empty() => Some(Cow::Owned(v.to_string())),
+            _ => None,
+        }))
+    }
+});
+
+json_visitor!(
+    ContentBlock<'de>(Option<Cow<'de, str>>),
+    ContentBlock(None),
+    [bool, num, unit, seq],
+    {
+        fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(ContentBlock(Some(Cow::Borrowed(v))))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(ContentBlock(Some(Cow::Owned(v.to_owned()))))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut text = None;
+            let mut input_text = None;
+            while let Some(key) = map.next_key::<&str>()? {
+                match key {
+                    "text" => text = map.next_value::<OptStr<'de>>()?.0,
+                    "input_text" => input_text = map.next_value::<OptStr<'de>>()?.0,
+                    _ => {
+                        let _ = map.next_value::<IgnoredAny>()?;
                     }
                 }
             }
-            _ => {}
+            Ok(ContentBlock(text.or(input_text)))
         }
     }
+);
 
-    if let Some(inp) = obj.get("input") {
-        if !inp.is_null() {
-            match inp {
-                Value::String(s) if !s.is_empty() => {
-                    segments.push(format!("input\x1f{s}"));
+json_visitor!(
+    TextBlocks<'de>(Cow<'de, str>),
+    TextBlocks(Cow::Borrowed("")),
+    [bool, num, unit],
+    {
+        fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(TextBlocks(Cow::Borrowed(v)))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(TextBlocks(Cow::Owned(v.to_owned())))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = String::new();
+            let mut first = true;
+            while let Some(ContentBlock(item)) = seq.next_element::<ContentBlock<'de>>()? {
+                if let Some(t) = item {
+                    if !first {
+                        out.push('\n');
+                    }
+                    first = false;
+                    out.push_str(&t);
                 }
-                Value::Array(items) => {
-                    for item in items {
-                        match item {
-                            Value::String(s) => {
-                                segments.push(format!("input\x1f{s}"));
-                            }
-                            Value::Object(item_map) => {
-                                let role = python_str_or_default(item_map.get("role"), "input");
-                                let text = item_map
-                                    .get("content")
-                                    .map_or_else(String::new, extract_text_blocks);
-                                if !text.is_empty() {
-                                    segments.push(format!("{role}\x1f{text}"));
-                                }
-                            }
-                            _ => {}
+            }
+            Ok(TextBlocks(Cow::Owned(out)))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut text = Cow::Borrowed("");
+            while let Some(key) = map.next_key::<&str>()? {
+                if key == "text" {
+                    text = map.next_value::<OptStr<'de>>()?.0.unwrap_or(Cow::Borrowed(""));
+                } else {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(TextBlocks(text))
+        }
+    }
+);
+
+json_visitor!(
+    PromptField<'de>(Option<Cow<'de, str>>),
+    PromptField(None),
+    [bool, num, unit, map],
+    {
+        fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(PromptField((!v.is_empty()).then_some(Cow::Borrowed(v))))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(PromptField((!v.is_empty()).then(|| Cow::Owned(v.to_owned()))))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let first = seq
+                .next_element::<OptStr<'de>>()?
+                .and_then(|f| f.0)
+                .filter(|s| !s.is_empty());
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(PromptField(first))
+        }
+    }
+);
+
+/// Unified item visitor for both `messages` (`IS_INPUT = false`) and `input` (`IS_INPUT = true`).
+struct SeqItem<'de, const IS_INPUT: bool>(Option<(Cow<'de, str>, Cow<'de, str>)>);
+impl<'de, const IS_INPUT: bool> Deserialize<'de> for SeqItem<'de, IS_INPUT> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<const IS_INPUT: bool>;
+        impl<'de, const IS_INPUT: bool> Visitor<'de> for V<IS_INPUT> {
+            type Value = SeqItem<'de, IS_INPUT>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("seq item")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(SeqItem(
+                    IS_INPUT.then_some((Cow::Borrowed("input"), Cow::Borrowed(v))),
+                ))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(SeqItem(IS_INPUT.then(|| {
+                    (Cow::Borrowed("input"), Cow::Owned(v.to_owned()))
+                })))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut role = None;
+                let mut text = Cow::Borrowed("");
+                while let Some(key) = map.next_key::<&str>()? {
+                    match key {
+                        NUMBER_TOKEN => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                            return Ok(SeqItem(None));
+                        }
+                        "role" => role = map.next_value::<RoleField<'de>>()?.0,
+                        "content" => text = map.next_value::<TextBlocks<'de>>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
                 }
-                _ => {}
+                if IS_INPUT && text.is_empty() {
+                    return Ok(SeqItem(None));
+                }
+                Ok(SeqItem(Some((
+                    role.unwrap_or(Cow::Borrowed(if IS_INPUT { "input" } else { "" })),
+                    text,
+                ))))
+            }
+            ign!(SeqItem(None), bool);
+            ign!(SeqItem(None), num);
+            ign!(SeqItem(None), unit);
+            ign!(SeqItem(None), seq);
+        }
+        d.deserialize_any(V::<IS_INPUT>)
+    }
+}
+
+/// Unified sequence visitor for both `messages` (`IS_INPUT = false`) and `input` (`IS_INPUT = true`).
+struct SeqField<const IS_INPUT: bool>(String);
+impl<'de, const IS_INPUT: bool> Deserialize<'de> for SeqField<IS_INPUT> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<const IS_INPUT: bool>;
+        impl<'de, const IS_INPUT: bool> Visitor<'de> for V<IS_INPUT> {
+            type Value = SeqField<IS_INPUT>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("seq field")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let mut out = String::new();
+                if IS_INPUT && !v.is_empty() {
+                    push_seg(&mut out, "input", v);
+                }
+                Ok(SeqField(out))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = String::new();
+                while let Some(SeqItem(item)) = seq.next_element::<SeqItem<'de, IS_INPUT>>()? {
+                    if let Some((role, text)) = item {
+                        push_seg(&mut out, &role, &text);
+                    }
+                }
+                Ok(SeqField(out))
+            }
+            ign!(SeqField(String::new()), bool);
+            ign!(SeqField(String::new()), num);
+            ign!(SeqField(String::new()), unit);
+            ign!(SeqField(String::new()), map);
+        }
+        d.deserialize_any(V::<IS_INPUT>)
+    }
+}
+
+struct RootMetaVisitor;
+impl<'de> Visitor<'de> for RootMetaVisitor {
+    type Value = ParsedRequestMeta;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON request body")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut requested_model = None;
+        let mut wants_stream = false;
+        let mut slots: [Option<String>; 6] = Default::default(); // system, instructions, tools, messages, prompt, input
+
+        while let Some(key) = map.next_key::<&str>()? {
+            match key {
+                "model" => {
+                    requested_model = map
+                        .next_value::<OptStr<'de>>()?
+                        .0
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+                "stream" => wants_stream = map.next_value::<OptBool>()?.0,
+                "system" => {
+                    let t = map.next_value::<TextBlocks<'de>>()?.0;
+                    slots[0] = (!t.is_empty()).then(|| format!("system\x1f{t}"));
+                }
+                "instructions" => {
+                    slots[1] = map
+                        .next_value::<OptStr<'de>>()?
+                        .0
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("instructions\x1f{s}"));
+                }
+                "tools" => {
+                    let val: Value = map.next_value()?;
+                    if matches!(&val, Value::Array(items) if !items.is_empty()) {
+                        let mut dumped = String::from("tools\x1f");
+                        write_python_json(&val, &mut dumped);
+                        slots[2] = Some(dumped);
+                    }
+                }
+                "messages" => {
+                    let m = map.next_value::<SeqField<false>>()?.0;
+                    slots[3] = (!m.is_empty()).then_some(m);
+                }
+                "prompt" => {
+                    slots[4] = map
+                        .next_value::<PromptField<'de>>()?
+                        .0
+                        .map(|s| format!("prompt\x1f{s}"));
+                }
+                "input" => {
+                    let i = map.next_value::<SeqField<true>>()?.0;
+                    slots[5] = (!i.is_empty()).then_some(i);
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
             }
         }
-    }
 
-    segments.join("\x1e")
+        let canonical_prefix = if slots[0].is_none()
+            && slots[1].is_none()
+            && slots[2].is_none()
+            && slots[4].is_none()
+            && slots[5].is_none()
+        {
+            slots[3].take().unwrap_or_default()
+        } else {
+            let mut out = String::new();
+            for seg in slots.into_iter().flatten() {
+                if !out.is_empty() {
+                    out.push('\x1e');
+                }
+                out.push_str(&seg);
+            }
+            out
+        };
+
+        Ok(ParsedRequestMeta {
+            requested_model,
+            wants_stream,
+            canonical_prefix,
+        })
+    }
+    ign!(ParsedRequestMeta::default(), bool);
+    ign!(ParsedRequestMeta::default(), num);
+    ign!(ParsedRequestMeta::default(), str);
+    ign!(ParsedRequestMeta::default(), unit);
+    ign!(ParsedRequestMeta::default(), seq);
 }
 
 /// Compute chained 64-bit BLAKE2b chunk hashes over `text` sliced by Unicode scalar count.
-///
-/// Exact parity with `eyvan.domain.inference_router.compute_prefix_chunk_hashes`.
 pub fn compute_prefix_chunk_hashes(
     text: &str,
     chunk_chars: usize,
     max_chunks: usize,
 ) -> Vec<[u8; 8]> {
+    let mut out = Vec::new();
+    hash_prefix_chunks_into(text, chunk_chars, max_chunks, |d| out.push(d));
+    out
+}
+
+pub(crate) fn hash_prefix_chunks_into(
+    text: &str,
+    chunk_chars: usize,
+    max_chunks: usize,
+    mut emit: impl FnMut([u8; 8]),
+) {
     if text.is_empty() || chunk_chars == 0 || max_chunks == 0 {
-        return Vec::new();
+        return;
+    }
+    let mut prev: Option<[u8; 8]> = None;
+    let mut hash_chunk = |chunk_bytes: &[u8]| {
+        let mut h = Blake2b8::new();
+        if let Some(p) = prev {
+            h.update(p);
+        }
+        h.update(chunk_bytes);
+        let digest: [u8; 8] = h.finalize().into();
+        prev = Some(digest);
+        emit(digest);
+    };
+
+    if text.is_ascii() {
+        for chunk in text.as_bytes().chunks(chunk_chars).take(max_chunks) {
+            hash_chunk(chunk);
+        }
+        return;
     }
 
-    let mut hashes: Vec<[u8; 8]> = Vec::new();
-    let mut prev: Option<[u8; 8]> = None;
     let mut chars = text.char_indices().peekable();
-    let mut chunks_emitted = 0usize;
-
-    while chunks_emitted < max_chunks {
-        let Some(&(start_byte, _)) = chars.peek() else {
+    for _ in 0..max_chunks {
+        let Some(&(start, _)) = chars.peek() else {
             break;
         };
-        let mut count = 0usize;
-        let mut end_byte = text.len();
-        while count < chunk_chars {
-            if let Some((idx, ch)) = chars.next() {
-                end_byte = idx + ch.len_utf8();
-                count += 1;
-            } else {
-                break;
+        let mut end = text.len();
+        for _ in 0..chunk_chars {
+            match chars.next() {
+                Some((idx, ch)) => end = idx + ch.len_utf8(),
+                None => break,
             }
         }
-        let chunk_bytes = &text.as_bytes()[start_byte..end_byte];
-        let mut hasher = Blake2b8::new();
-        if let Some(p) = prev {
-            hasher.update(p);
-        }
-        hasher.update(chunk_bytes);
-        let digest_bytes = hasher.finalize();
-        let mut digest = [0u8; 8];
-        digest.copy_from_slice(&digest_bytes);
-        hashes.push(digest);
-        prev = Some(digest);
-        chunks_emitted += 1;
+        hash_chunk(&text.as_bytes()[start..end]);
     }
-
-    hashes
 }
 
 #[derive(Debug)]
 struct PrefixSlot {
     key: [u8; 8],
-    replicas: HashMap<String, f64>,
-    prev: Option<usize>,
-    next: Option<usize>,
+    replicas: HashMap<Arc<str>, f64>,
+    prev: usize,
+    next: usize,
 }
 
 /// Bounded O(1) LRU + TTL prefix-cache index mapping chained prompt chunks to replicas.
-///
-/// Exact parity with `eyvan.domain.inference_router.PrefixLocalityIndex`, backed by a
-/// safe slab doubly-linked list with slot reuse and full cleanup on churn.
 #[derive(Debug)]
 pub struct PrefixLocalityIndex {
     ttl_s: f64,
     max_entries: usize,
     slots: Vec<Option<PrefixSlot>>,
     free_slots: Vec<usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
+    head: usize,
+    tail: usize,
     key_to_slot: HashMap<[u8; 8], usize>,
-    replica_keys: HashMap<String, HashSet<[u8; 8]>>,
+    replica_keys: HashMap<Arc<str>, HashSet<[u8; 8]>>,
 }
 
 impl PrefixLocalityIndex {
-    /// Construct a new bounded prefix index matching Python's floor clamps (`ttl_s >= 1.0`, `max_entries >= 64`).
     pub fn new(ttl_s: f64, max_entries: usize) -> Self {
-        let clamped_ttl = if ttl_s.is_finite() {
-            ttl_s.max(1.0)
-        } else {
-            1.0
-        };
         Self {
-            ttl_s: clamped_ttl,
+            ttl_s: if ttl_s.is_finite() {
+                ttl_s.max(1.0)
+            } else {
+                1.0
+            },
             max_entries: max_entries.max(64),
             slots: Vec::new(),
             free_slots: Vec::new(),
-            head: None,
-            tail: None,
+            head: NONE,
+            tail: NONE,
             key_to_slot: HashMap::new(),
             replica_keys: HashMap::new(),
         }
@@ -480,82 +722,57 @@ impl PrefixLocalityIndex {
     pub fn ttl_s(&self) -> f64 {
         self.ttl_s
     }
-
     pub fn max_entries(&self) -> usize {
         self.max_entries
     }
-
     pub fn len(&self) -> usize {
         self.key_to_slot.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.key_to_slot.is_empty()
     }
 
+    fn slot_mut(&mut self, idx: usize) -> &mut PrefixSlot {
+        self.slots[idx].as_mut().expect("slot must exist")
+    }
+
     fn detach(&mut self, idx: usize) {
         let (prev, next) = {
-            let slot = self.slots[idx].as_ref().expect("slot must exist");
-            (slot.prev, slot.next)
+            let s = self.slot_mut(idx);
+            let p = (s.prev, s.next);
+            s.prev = NONE;
+            s.next = NONE;
+            p
         };
-        if let Some(p) = prev {
-            if let Some(ps) = self.slots[p].as_mut() {
-                ps.next = next;
-            }
+        if prev != NONE {
+            self.slot_mut(prev).next = next;
         } else {
             self.head = next;
         }
-        if let Some(n) = next {
-            if let Some(ns) = self.slots[n].as_mut() {
-                ns.prev = prev;
-            }
+        if next != NONE {
+            self.slot_mut(next).prev = prev;
         } else {
             self.tail = prev;
-        }
-        if let Some(slot) = self.slots[idx].as_mut() {
-            slot.prev = None;
-            slot.next = None;
         }
     }
 
     fn push_back(&mut self, idx: usize) {
         let old_tail = self.tail;
-        if let Some(t) = old_tail {
-            if let Some(ts) = self.slots[t].as_mut() {
-                ts.next = Some(idx);
-            }
+        if old_tail != NONE {
+            self.slot_mut(old_tail).next = idx;
         } else {
-            self.head = Some(idx);
+            self.head = idx;
         }
-        if let Some(slot) = self.slots[idx].as_mut() {
-            slot.prev = old_tail;
-            slot.next = None;
-        }
-        self.tail = Some(idx);
+        let s = self.slot_mut(idx);
+        s.prev = old_tail;
+        s.next = NONE;
+        self.tail = idx;
     }
 
     fn move_to_end(&mut self, idx: usize) {
-        if self.tail == Some(idx) {
-            return;
-        }
-        self.detach(idx);
-        self.push_back(idx);
-    }
-
-    fn alloc_slot(&mut self, key: [u8; 8]) -> usize {
-        let slot = PrefixSlot {
-            key,
-            replicas: HashMap::new(),
-            prev: None,
-            next: None,
-        };
-        if let Some(idx) = self.free_slots.pop() {
-            self.slots[idx] = Some(slot);
-            idx
-        } else {
-            let idx = self.slots.len();
-            self.slots.push(Some(slot));
-            idx
+        if self.tail != idx {
+            self.detach(idx);
+            self.push_back(idx);
         }
     }
 
@@ -565,7 +782,6 @@ impl PrefixLocalityIndex {
         self.key_to_slot.remove(&slot.key);
         self.free_slots.push(idx);
         if self.key_to_slot.is_empty() {
-            // Reclaim slab storage completely once empty so churn never leaks memory.
             self.slots.clear();
             self.slots.shrink_to_fit();
             self.free_slots.clear();
@@ -576,19 +792,11 @@ impl PrefixLocalityIndex {
         slot
     }
 
-    fn evict_if_needed(&mut self) {
-        while self.key_to_slot.len() > self.max_entries {
-            let Some(oldest_idx) = self.head else {
-                break;
-            };
-            let oldest = self.remove_slot(oldest_idx);
-            for replica_id in oldest.replicas.keys() {
-                if let Some(keys) = self.replica_keys.get_mut(replica_id) {
-                    keys.remove(&oldest.key);
-                    if keys.is_empty() {
-                        self.replica_keys.remove(replica_id);
-                    }
-                }
+    fn remove_replica_key(&mut self, rid: &str, key: &[u8; 8]) {
+        if let Some(keys) = self.replica_keys.get_mut(rid) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.replica_keys.remove(rid);
             }
         }
     }
@@ -598,48 +806,69 @@ impl PrefixLocalityIndex {
         if chunk_hashes.is_empty() || replica_id.is_empty() {
             return;
         }
+        let rid: Arc<str> = self
+            .replica_keys
+            .get_key_value(replica_id)
+            .map_or_else(|| Arc::from(replica_id), |(k, _)| Arc::clone(k));
+        let keys_entry = self.replica_keys.entry(Arc::clone(&rid)).or_default();
+        keys_entry.reserve(chunk_hashes.len());
         for &key in chunk_hashes {
-            let idx = if let Some(&existing_idx) = self.key_to_slot.get(&key) {
-                self.move_to_end(existing_idx);
-                existing_idx
+            keys_entry.insert(key);
+        }
+        for &key in chunk_hashes {
+            let idx = if let Some(&existing) = self.key_to_slot.get(&key) {
+                self.move_to_end(existing);
+                existing
             } else {
-                let new_idx = self.alloc_slot(key);
+                let slot = PrefixSlot {
+                    key,
+                    replicas: HashMap::new(),
+                    prev: NONE,
+                    next: NONE,
+                };
+                let new_idx = if let Some(free) = self.free_slots.pop() {
+                    self.slots[free] = Some(slot);
+                    free
+                } else {
+                    self.slots.push(Some(slot));
+                    self.slots.len() - 1
+                };
                 self.key_to_slot.insert(key, new_idx);
                 self.push_back(new_idx);
                 new_idx
             };
-            if let Some(slot) = self.slots[idx].as_mut() {
-                slot.replicas.insert(replica_id.to_string(), now);
-            }
-            self.replica_keys
-                .entry(replica_id.to_string())
-                .or_default()
-                .insert(key);
+            self.slot_mut(idx).replicas.insert(Arc::clone(&rid), now);
         }
-        self.evict_if_needed();
+        while self.key_to_slot.len() > self.max_entries && self.head != NONE {
+            let oldest = self.remove_slot(self.head);
+            for rid in oldest.replicas.keys() {
+                self.remove_replica_key(rid, &oldest.key);
+            }
+        }
     }
 
-    /// Return longest-prefix match fraction in `[0.0, 1.0]` per eligible replica.
-    pub fn match_fractions(
+    /// Zero-allocation prefix-match lookup writing hit fractions directly into `out`.
+    pub fn match_fractions_into(
         &mut self,
         chunk_hashes: &[[u8; 8]],
-        eligible_replicas: &[String],
+        eligible_ids: &[&str],
+        out: &mut [f64],
         now: f64,
-    ) -> HashMap<String, f64> {
+    ) {
+        debug_assert_eq!(eligible_ids.len(), out.len());
+        out.fill(0.0);
         let total = chunk_hashes.len();
-        if total == 0 || eligible_replicas.is_empty() {
-            return eligible_replicas
-                .iter()
-                .map(|rid| (rid.clone(), 0.0))
-                .collect();
+        let n = eligible_ids.len();
+        if total == 0 || n == 0 {
+            return;
         }
 
-        let mut active: HashSet<String> = eligible_replicas.iter().cloned().collect();
-        let mut matched_counts: HashMap<String, usize> =
-            active.iter().map(|rid| (rid.clone(), 0usize)).collect();
+        let mut active: SmallVec<[usize; 32]> = (0..n).collect();
         let cutoff = now - self.ttl_s;
+        let inv_total = 1.0_f64 / (total as f64);
+        let mut expired: SmallVec<[usize; 8]> = SmallVec::new();
 
-        for (idx, &key) in chunk_hashes.iter().enumerate() {
+        for (chunk_idx, &key) in chunk_hashes.iter().enumerate() {
             if active.is_empty() {
                 break;
             }
@@ -647,71 +876,63 @@ impl PrefixLocalityIndex {
                 break;
             };
             self.move_to_end(slot_idx);
-            let mut still_matching: HashSet<String> = HashSet::new();
-            let mut expired: Vec<String> = Vec::new();
+            expired.clear();
+            let mut next_len = 0usize;
             if let Some(slot) = self.slots[slot_idx].as_ref() {
-                for rid in &active {
-                    if let Some(&touched) = slot.replicas.get(rid) {
+                for pos in 0..active.len() {
+                    let r_idx = active[pos];
+                    if let Some(&touched) = slot.replicas.get(eligible_ids[r_idx]) {
                         if touched < cutoff {
-                            expired.push(rid.clone());
+                            expired.push(r_idx);
                         } else {
-                            matched_counts.insert(rid.clone(), idx + 1);
-                            still_matching.insert(rid.clone());
+                            out[r_idx] = ((chunk_idx + 1) as f64) * inv_total;
+                            active[next_len] = r_idx;
+                            next_len += 1;
                         }
                     }
                 }
             }
+            active.truncate(next_len);
             if !expired.is_empty() {
-                if let Some(slot) = self.slots[slot_idx].as_mut() {
-                    for rid in &expired {
-                        slot.replicas.remove(rid);
-                    }
+                let slot = self.slot_mut(slot_idx);
+                for &r_idx in &expired {
+                    slot.replicas.remove(eligible_ids[r_idx]);
                 }
-                for rid in &expired {
-                    let should_remove_replica = if let Some(keys) = self.replica_keys.get_mut(rid) {
-                        keys.remove(&key);
-                        keys.is_empty()
-                    } else {
-                        false
-                    };
-                    if should_remove_replica {
-                        self.replica_keys.remove(rid);
-                    }
+                for &r_idx in &expired {
+                    self.remove_replica_key(eligible_ids[r_idx], &key);
                 }
             }
-            active = still_matching;
         }
+    }
 
-        let inv_total = 1.0_f64 / (total as f64);
+    pub fn match_fractions(
+        &mut self,
+        chunk_hashes: &[[u8; 8]],
+        eligible_replicas: &[String],
+        now: f64,
+    ) -> HashMap<String, f64> {
+        let ids: Vec<&str> = eligible_replicas.iter().map(String::as_str).collect();
+        let mut fracs = vec![0.0_f64; ids.len()];
+        self.match_fractions_into(chunk_hashes, &ids, &mut fracs, now);
         eligible_replicas
             .iter()
-            .map(|rid| {
-                let count = matched_counts.get(rid).copied().unwrap_or(0);
-                (rid.clone(), (count as f64) * inv_total)
-            })
+            .zip(fracs)
+            .map(|(rid, f)| (rid.clone(), f))
             .collect()
     }
 
-    /// Remove every prefix entry held by `replica_id` (called on drain/termination).
     pub fn invalidate_replica(&mut self, replica_id: &str) -> usize {
         let Some(keys) = self.replica_keys.remove(replica_id) else {
             return 0;
         };
-        if keys.is_empty() {
-            return 0;
-        }
         let mut removed = 0usize;
         for key in keys {
             if let Some(&slot_idx) = self.key_to_slot.get(&key) {
-                let should_remove_node = if let Some(slot) = self.slots[slot_idx].as_mut() {
-                    if slot.replicas.remove(replica_id).is_some() {
-                        removed += 1;
-                    }
+                let empty = self.slots[slot_idx].as_mut().is_some_and(|slot| {
+                    removed += usize::from(slot.replicas.remove(replica_id).is_some());
                     slot.replicas.is_empty()
-                } else {
-                    false
-                };
-                if should_remove_node {
+                });
+                if empty {
                     let _ = self.remove_slot(slot_idx);
                 }
             }
@@ -719,13 +940,11 @@ impl PrefixLocalityIndex {
         removed
     }
 
-    /// Return the number of tracked prefix chunks currently associated with `replica_id`.
     pub fn replica_cached_chunks(&self, replica_id: &str) -> usize {
         self.replica_keys.get(replica_id).map_or(0, HashSet::len)
     }
 
-    /// Return all replica IDs currently referenced by this index.
-    pub fn tracked_replicas(&self) -> Vec<String> {
+    pub fn tracked_replicas(&self) -> Vec<Arc<str>> {
         self.replica_keys.keys().cloned().collect()
     }
 }
@@ -757,7 +976,6 @@ impl Default for RouterScoringWeights {
     }
 }
 
-/// Immutable view of one eligible replica for a routing decision.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplicaRoutingCandidate {
     pub replica_id: String,
@@ -782,7 +1000,6 @@ const fn default_capacity_seqs() -> i64 {
     32
 }
 
-/// Scored replica returned in preference order by [`rank_replicas`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RankedReplica {
     pub replica_id: String,
@@ -793,32 +1010,93 @@ pub struct RankedReplica {
     pub kv_pressure: f64,
 }
 
-fn median_f64(mut values: Vec<f64>) -> f64 {
-    values.sort_by(|a, b| a.total_cmp(b));
+pub(crate) fn median_ttft_ref(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 100.0;
+    }
+    values.sort_by(f64::total_cmp);
     let n = values.len();
-    if n % 2 == 1 {
+    let med = if n % 2 == 1 {
         values[n / 2]
     } else {
-        (values[n / 2 - 1] + values[n / 2]) / 2.0
-    }
+        (values[n / 2 - 1] + values[n / 2]) * 0.5
+    };
+    100.0_f64.max(med)
 }
 
-/// Round to 6 decimal places using round-half-to-even (matching Python `round(x, 6)`).
-fn round_half_to_even_6(val: f64) -> f64 {
-    if !val.is_finite() {
-        return val;
-    }
-    let rounded = (val * 1_000_000.0).round_ties_even() / 1_000_000.0;
-    if rounded == 0.0 {
-        0.0
+#[inline]
+pub(crate) fn tie_break_hash(seed: i64, replica_id: &str) -> u32 {
+    let mut buf = itoa::Buffer::new();
+    let mut h = Blake2b4::new();
+    h.update(buf.format(seed).as_bytes());
+    h.update(b":");
+    h.update(replica_id.as_bytes());
+    u32::from_be_bytes(h.finalize().into())
+}
+
+pub(crate) struct ScoreInput<'a> {
+    pub replica_id: &'a str,
+    pub p_hit: f64,
+    pub running: i64,
+    pub waiting: i64,
+    pub inflight_router: i64,
+    pub capacity_seqs: i64,
+    pub kv_util: Option<f64>,
+    pub ttft_ms: Option<f64>,
+    pub is_preemption_warn: bool,
+}
+
+#[inline]
+pub(crate) fn score_replica_metrics(
+    i: &ScoreInput<'_>,
+    ttft_ref: f64,
+    w: RouterScoringWeights,
+    seed: i64,
+) -> (f64, u32, f64, f64, f64) {
+    let p_hit = i.p_hit.clamp(0.0, 1.0);
+    let inflight = i.running.max(i.inflight_router);
+    let load = (((inflight + i.waiting.max(0)) as f64) / (i.capacity_seqs.max(1) as f64)).min(1.5);
+    let kv_raw = i.kv_util.map_or(0.0, |v| v.clamp(0.0, 1.0));
+    let kv_excess = (kv_raw - w.kv_soft_limit).max(0.0);
+    let kv_pen = kv_raw + 2.0 * kv_excess * kv_excess;
+    let ttft_norm = i
+        .ttft_ms
+        .filter(|&v| v > 0.0 && v.is_finite())
+        .map_or(0.0, |v| (v / ttft_ref).min(1.0));
+    let score = w.weight_prefix_hit * p_hit
+        - w.weight_load * load
+        - w.weight_kv_pressure * kv_pen
+        - w.weight_ttft * ttft_norm
+        + if inflight == 0 && i.waiting == 0 {
+            w.idle_bonus
+        } else {
+            0.0
+        }
+        - if i.is_preemption_warn {
+            w.preemption_warn_penalty
+        } else {
+            0.0
+        };
+    let rounded = if score.is_finite() {
+        let r = (score * 1_000_000.0).round_ties_even() / 1_000_000.0;
+        if r == 0.0 {
+            0.0
+        } else {
+            r
+        }
     } else {
-        rounded
-    }
+        score
+    };
+    (
+        rounded,
+        tie_break_hash(seed, i.replica_id),
+        score,
+        load,
+        kv_pen,
+    )
 }
 
 /// Score and rank eligible replicas balancing prefix locality, load, KV pressure, and TTFT.
-///
-/// Exact parity with `eyvan.domain.inference_router.rank_replicas`.
 pub fn rank_replicas(
     candidates: &[ReplicaRoutingCandidate],
     prefix_hits: Option<&HashMap<String, f64>>,
@@ -829,79 +1107,48 @@ pub fn rank_replicas(
         return Vec::new();
     }
     let w = weights.unwrap_or_default();
-
-    let ttft_values: Vec<f64> = candidates
+    let mut ttft_vals: SmallVec<[f64; 16]> = candidates
         .iter()
-        .filter_map(|c| c.ttft_ms_ewma)
-        .filter(|&v| v > 0.0)
+        .filter_map(|c| c.ttft_ms_ewma.filter(|&v| v > 0.0))
         .collect();
-    let ttft_ref = if ttft_values.is_empty() {
-        100.0
-    } else {
-        100.0_f64.max(median_f64(ttft_values))
-    };
+    let ttft_ref = median_ttft_ref(&mut ttft_vals);
 
-    let mut ranked: Vec<(f64, u32, RankedReplica)> = Vec::with_capacity(candidates.len());
-    for c in candidates {
-        let raw_hit = prefix_hits
-            .and_then(|m| m.get(&c.replica_id).copied())
-            .unwrap_or(0.0);
-        let p_hit = raw_hit.clamp(0.0, 1.0);
-        let inflight = c.running_requests.max(c.router_inflight);
-        let cap = c.capacity_seqs.max(1);
-        let load = (((inflight + c.waiting_requests.max(0)) as f64) / (cap as f64)).min(1.5);
-
-        let kv_raw = match c.kv_cache_utilization {
-            None => 0.0,
-            Some(v) => v.clamp(0.0, 1.0),
-        };
-        let kv_excess = (kv_raw - w.kv_soft_limit).max(0.0);
-        let kv_pen = kv_raw + 2.0 * (kv_excess * kv_excess);
-
-        let ttft_norm = match c.ttft_ms_ewma {
-            Some(v) if v > 0.0 && v.is_finite() => (v / ttft_ref).min(1.0),
-            _ => 0.0,
-        };
-
-        let is_idle = inflight == 0 && c.waiting_requests == 0;
-        let score = w.weight_prefix_hit * p_hit
-            - w.weight_load * load
-            - w.weight_kv_pressure * kv_pen
-            - w.weight_ttft * ttft_norm
-            + if is_idle { w.idle_bonus } else { 0.0 }
-            - if c.is_preemption_warn {
-                w.preemption_warn_penalty
-            } else {
-                0.0
+    let mut ranked: Vec<(f64, u32, RankedReplica)> = candidates
+        .iter()
+        .map(|c| {
+            let p_hit = prefix_hits
+                .and_then(|m| m.get(&c.replica_id).copied())
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let input = ScoreInput {
+                replica_id: &c.replica_id,
+                p_hit,
+                running: c.running_requests,
+                waiting: c.waiting_requests,
+                inflight_router: c.router_inflight,
+                capacity_seqs: c.capacity_seqs,
+                kv_util: c.kv_cache_utilization,
+                ttft_ms: c.ttft_ms_ewma,
+                is_preemption_warn: c.is_preemption_warn,
             };
+            let (rounded, tie, score, load, kv_pen) =
+                score_replica_metrics(&input, ttft_ref, w, tie_break_seed);
+            (
+                rounded,
+                tie,
+                RankedReplica {
+                    replica_id: c.replica_id.clone(),
+                    endpoint_url: c.endpoint_url.clone(),
+                    score,
+                    prefix_hit_fraction: p_hit,
+                    effective_load: load,
+                    kv_pressure: kv_pen,
+                },
+            )
+        })
+        .collect();
 
-        let mut tie_hasher = Blake2b4::new();
-        tie_hasher.update(format!("{tie_break_seed}:{}", c.replica_id).as_bytes());
-        let tie_digest = tie_hasher.finalize();
-        let tie = u32::from_be_bytes([tie_digest[0], tie_digest[1], tie_digest[2], tie_digest[3]]);
-
-        ranked.push((
-            round_half_to_even_6(score),
-            tie,
-            RankedReplica {
-                replica_id: c.replica_id.clone(),
-                endpoint_url: c.endpoint_url.clone(),
-                score,
-                prefix_hit_fraction: p_hit,
-                effective_load: load,
-                kv_pressure: kv_pen,
-            },
-        ));
-    }
-
-    ranked.sort_by(|a, b| {
-        let score_ord = (-a.0).total_cmp(&(-b.0));
-        if score_ord != std::cmp::Ordering::Equal {
-            score_ord
-        } else {
-            a.1.cmp(&b.1)
-        }
-    });
+    ranked.sort_by(|a, b| (-a.0).total_cmp(&(-b.0)).then_with(|| a.1.cmp(&b.1)));
     ranked.into_iter().map(|item| item.2).collect()
 }
 
@@ -924,9 +1171,44 @@ mod tests {
         assert!(prefix.starts_with("system\x1fYou are helpful.\x1etools\x1f"));
         assert!(prefix.contains(r#""a":"caf\u00e9","b":1"#));
         assert!(prefix.ends_with("\x1euser\x1fHello\x1eassistant\x1fHi"));
+        assert!(compute_prefix_chunk_hashes(&prefix, 32, MAX_PREFIX_CHUNKS).len() >= 3);
+    }
 
-        let hashes = compute_prefix_chunk_hashes(&prefix, 32, MAX_PREFIX_CHUNKS);
-        assert!(hashes.len() >= 3);
+    #[test]
+    fn streaming_request_meta_matches_value_extraction() {
+        let payloads = [
+            json!({
+                "model": "  qwen3-8b ",
+                "stream": true,
+                "temperature": 0.7,
+                "messages": [
+                    {"role": "system", "content": "Be terse."},
+                    {"role": "user", "content": "Explain Rust."}
+                ]
+            }),
+            json!({
+                "messages": [{"role": 0, "content": {"text": "obj"}}, {"role": true, "content": ["a", {"input_text": "b"}]}, 42, "skip-me", {}],
+                "tools": [{"type": "function", "x": 1e-5, "y": "café"}],
+                "instructions": "follow",
+                "system": [{"text": "sys1"}, {"input_text": "sys2"}],
+                "prompt": ["hello", "ignored"],
+                "input": ["raw", 7, {"role": "developer", "content": "dev"}, {"role": "", "content": "empty-role"}, {"role": "x", "content": ""}]
+            }),
+            json!({"input": "plain-input", "prompt": "plain-prompt", "stream": "not-a-bool", "model": ""}),
+            json!([1, 2, 3]),
+            json!(42),
+            json!(null),
+        ];
+        for p in &payloads {
+            let bytes = serde_json::to_vec(p).unwrap();
+            let streamed = parse_request_meta_streaming(&bytes).unwrap();
+            assert_eq!(streamed.canonical_prefix, extract_canonical_prefix(p));
+        }
+        assert!(parse_request_meta_streaming(b"{bad json").is_err());
+        assert_eq!(
+            parse_request_meta_streaming(b"").unwrap(),
+            ParsedRequestMeta::default()
+        );
     }
 
     #[test]
@@ -937,15 +1219,13 @@ mod tests {
         assert_eq!(idx.len(), 64);
         assert_eq!(idx.replica_cached_chunks("r1"), 64);
 
-        // TTL expiration removes stale hit
         let hits_fresh = idx.match_fractions(&hashes[16..20], &["r1".to_string()], 120.0);
         assert!((hits_fresh["r1"] - 1.0).abs() < 1e-12);
         let hits_stale = idx.match_fractions(&hashes[16..20], &["r1".to_string()], 200.0);
         assert_eq!(hits_stale["r1"], 0.0);
 
-        // Invalidation clears everything
         idx.record_route(&hashes[0..10], "r2", 210.0);
-        assert!(idx.invalidate_replica("r2") == 10);
+        assert_eq!(idx.invalidate_replica("r2"), 10);
         assert_eq!(idx.replica_cached_chunks("r2"), 0);
     }
 
@@ -954,67 +1234,36 @@ mod tests {
         let mut hits = HashMap::new();
         hits.insert("r1".to_string(), 0.9);
         hits.insert("r2".to_string(), 0.0);
-
-        let ranked = rank_replicas(
+        let make = |id: &str, ip: &str, run, wait, kv| ReplicaRoutingCandidate {
+            replica_id: id.to_string(),
+            endpoint_url: format!("http://{ip}:8000"),
+            is_preemption_warn: false,
+            running_requests: run,
+            waiting_requests: wait,
+            router_inflight: 0,
+            capacity_seqs: 32,
+            kv_cache_utilization: Some(kv),
+            ttft_ms_ewma: None,
+        };
+        let r1 = rank_replicas(
             &[
-                ReplicaRoutingCandidate {
-                    replica_id: "r1".to_string(),
-                    endpoint_url: "http://198.51.100.10:8000".to_string(),
-                    is_preemption_warn: false,
-                    running_requests: 4,
-                    waiting_requests: 0,
-                    router_inflight: 0,
-                    capacity_seqs: 32,
-                    kv_cache_utilization: Some(0.40),
-                    ttft_ms_ewma: None,
-                },
-                ReplicaRoutingCandidate {
-                    replica_id: "r2".to_string(),
-                    endpoint_url: "http://198.51.100.11:8000".to_string(),
-                    is_preemption_warn: false,
-                    running_requests: 0,
-                    waiting_requests: 0,
-                    router_inflight: 0,
-                    capacity_seqs: 32,
-                    kv_cache_utilization: Some(0.10),
-                    ttft_ms_ewma: None,
-                },
+                make("r1", "198.51.100.10", 4, 0, 0.40),
+                make("r2", "198.51.100.11", 0, 0, 0.10),
             ],
             Some(&hits),
             None,
             0,
         );
-        assert_eq!(ranked[0].replica_id, "r1");
-
-        let ranked_spill = rank_replicas(
+        assert_eq!(r1[0].replica_id, "r1");
+        let r2 = rank_replicas(
             &[
-                ReplicaRoutingCandidate {
-                    replica_id: "r1".to_string(),
-                    endpoint_url: "http://198.51.100.10:8000".to_string(),
-                    is_preemption_warn: false,
-                    running_requests: 32,
-                    waiting_requests: 16,
-                    router_inflight: 0,
-                    capacity_seqs: 32,
-                    kv_cache_utilization: Some(0.98),
-                    ttft_ms_ewma: None,
-                },
-                ReplicaRoutingCandidate {
-                    replica_id: "r2".to_string(),
-                    endpoint_url: "http://198.51.100.11:8000".to_string(),
-                    is_preemption_warn: false,
-                    running_requests: 0,
-                    waiting_requests: 0,
-                    router_inflight: 0,
-                    capacity_seqs: 32,
-                    kv_cache_utilization: Some(0.10),
-                    ttft_ms_ewma: None,
-                },
+                make("r1", "198.51.100.10", 32, 16, 0.98),
+                make("r2", "198.51.100.11", 0, 0, 0.10),
             ],
             Some(&hits),
             None,
             0,
         );
-        assert_eq!(ranked_spill[0].replica_id, "r2");
+        assert_eq!(r2[0].replica_id, "r2");
     }
 }

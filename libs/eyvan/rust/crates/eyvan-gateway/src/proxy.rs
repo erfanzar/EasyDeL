@@ -9,136 +9,175 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, HOST, RETRY_AFTER};
-use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
+use axum::http::header::{
+    HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, RETRY_AFTER,
+};
+use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
+use eyvan_common::auth::extract_presented_api_key;
 use futures_util::Stream;
 use http_body::Body as HttpBody;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use serde_json::{json, Value};
+use smallvec::SmallVec;
 use tracing::warn;
 
 use crate::router::{
-    compute_prefix_chunk_hashes, extract_canonical_prefix, rank_replicas, RankedReplica,
-    ReplicaRoutingCandidate, MAX_PREFIX_CHUNKS,
+    hash_prefix_chunks_into, median_ttft_ref, parse_request_meta_streaming, score_replica_metrics,
+    ScoreInput, MAX_PREFIX_CHUNKS,
 };
-use crate::ssrf::{validate_and_pin_endpoint, PinnedEndpoint};
-use crate::state::{GatewayState, InflightGuard, SnapshotDeployment};
+use crate::state::{
+    BakedEndpoint, GatewayState, InflightGuard, PreparedDeployment, PreparedReplica,
+};
 use crate::sync::sync_snapshot_once;
 
-const HOP_BY_HOP_HEADERS: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailers",
-    "transfer-encoding",
-    "upgrade",
-    "content-length",
-    "content-encoding",
-];
+const HDR_DEP_ID: HeaderName = HeaderName::from_static("x-eyvan-deployment-id");
+const HDR_DEP_SLUG: HeaderName = HeaderName::from_static("x-eyvan-deployment-slug");
+const HDR_REPLICA_ID: HeaderName = HeaderName::from_static("x-eyvan-replica-id");
+const HDR_PREFIX_HIT: HeaderName = HeaderName::from_static("x-eyvan-prefix-hit");
+const HDR_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
+const HDR_X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+const HDR_ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
+const HDR_ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 
-fn is_hop_by_hop(name: &str) -> bool {
-    HOP_BY_HOP_HEADERS
-        .iter()
-        .any(|h| h.eq_ignore_ascii_case(name))
-}
-
-fn is_retryable_status(status: StatusCode) -> bool {
+fn is_skipped_response_header(name: &str) -> bool {
     matches!(
-        status,
-        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "content-encoding"
+            | "content-type"
     )
 }
+
+const ROUTES: [(&str, &str, usize, &str); 5] = [
+    (
+        "/inference/v1/chat/completions",
+        "/inference/{deployment_ref}/v1/chat/completions",
+        0,
+        "openai",
+    ),
+    (
+        "/inference/v1/completions",
+        "/inference/{deployment_ref}/v1/completions",
+        1,
+        "openai",
+    ),
+    (
+        "/inference/v1/responses",
+        "/inference/{deployment_ref}/v1/responses",
+        2,
+        "openai",
+    ),
+    (
+        "/inference/v1/messages",
+        "/inference/{deployment_ref}/v1/messages",
+        3,
+        "anthropic",
+    ),
+    (
+        "/inference/v1/messages/count_tokens",
+        "/inference/{deployment_ref}/v1/messages/count_tokens",
+        4,
+        "anthropic",
+    ),
+];
 
 /// Build the complete Axum router for `eyvan-gateway`.
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     let max_body = state.config.max_body_bytes;
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/metrics", get(handle_metrics))
-        // 12 exact `/inference/*` routes from `eyvan/server/api/inference_routes.py`
-        .route("/inference/v1/models", get(handle_models_unified))
+        .route(
+            "/inference/v1/models",
+            get(|State(st): State<Arc<GatewayState>>, h: HeaderMap| async move {
+                handle_models(st, h, None).await
+            }),
+        )
         .route(
             "/inference/{deployment_ref}/v1/models",
-            get(handle_models_scoped),
-        )
-        .route(
-            "/inference/v1/chat/completions",
-            post(handle_chat_completions_unified),
-        )
-        .route(
-            "/inference/{deployment_ref}/v1/chat/completions",
-            post(handle_chat_completions_scoped),
-        )
-        .route(
-            "/inference/v1/completions",
-            post(handle_completions_unified),
-        )
-        .route(
-            "/inference/{deployment_ref}/v1/completions",
-            post(handle_completions_scoped),
-        )
-        .route("/inference/v1/responses", post(handle_responses_unified))
-        .route(
-            "/inference/{deployment_ref}/v1/responses",
-            post(handle_responses_scoped),
-        )
-        .route("/inference/v1/messages", post(handle_messages_unified))
-        .route(
-            "/inference/{deployment_ref}/v1/messages",
-            post(handle_messages_scoped),
-        )
-        .route(
-            "/inference/v1/messages/count_tokens",
-            post(handle_count_tokens_unified),
-        )
-        .route(
-            "/inference/{deployment_ref}/v1/messages/count_tokens",
-            post(handle_count_tokens_scoped),
-        )
+            get(|State(st): State<Arc<GatewayState>>, Path(r): Path<String>, h: HeaderMap| async move {
+                handle_models(st, h, Some(&r)).await
+            }),
+        );
+
+    for (unified, scoped, uri_idx, api_format) in ROUTES {
+        router = router
+            .route(
+                unified,
+                post(
+                    move |State(st): State<Arc<GatewayState>>, h: HeaderMap, b: Bytes| async move {
+                        handle_proxy(st, h, b, None, uri_idx, api_format).await
+                    },
+                ),
+            )
+            .route(
+                scoped,
+                post(
+                    move |State(st): State<Arc<GatewayState>>,
+                          Path(r): Path<String>,
+                          h: HeaderMap,
+                          b: Bytes| async move {
+                        handle_proxy(st, h, b, Some(&r), uri_idx, api_format).await
+                    },
+                ),
+            );
+    }
+
+    router
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
 
 async fn handle_healthz(State(state): State<Arc<GatewayState>>) -> Response {
-    let body = json!({
+    axum::Json(json!({
         "status": "ok",
         "service": "eyvan-gateway",
         "version": env!("CARGO_PKG_VERSION"),
         "revision": state.current_revision(),
         "active_streams": state.metrics.active_streams(),
-    });
-    (StatusCode::OK, axum::Json(body)).into_response()
+    }))
+    .into_response()
 }
 
 async fn handle_metrics(State(state): State<Arc<GatewayState>>) -> Response {
-    let text = state.metrics.render_prometheus();
     (
-        StatusCode::OK,
         [(
             CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         )],
-        text,
+        state.metrics.render_prometheus(),
     )
         .into_response()
 }
 
-/// Format an OpenAI or Anthropic error JSON envelope matching `_format_error_response`.
+fn finish_resp(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
+    resp
+}
+
 pub fn format_error_response(
     status: StatusCode,
     message: &str,
@@ -147,53 +186,19 @@ pub fn format_error_response(
     retry_after: Option<&str>,
 ) -> Response {
     let body = if api_format == "anthropic" {
-        json!({
-            "type": "error",
-            "error": {
-                "type": error_type,
-                "message": message,
-            }
-        })
+        json!({ "type": "error", "error": { "type": error_type, "message": message } })
     } else {
-        json!({
-            "error": {
-                "message": message,
-                "type": error_type,
-                "code": error_type,
-            }
-        })
+        json!({ "error": { "message": message, "type": error_type, "code": error_type } })
     };
     let mut resp = (status, axum::Json(body)).into_response();
-    if let Some(ra) = retry_after {
-        if let Ok(hv) = HeaderValue::from_str(ra) {
-            resp.headers_mut().insert(RETRY_AFTER, hv);
-        }
+    if let Some(hv) = retry_after.and_then(|ra| HeaderValue::from_str(ra).ok()) {
+        resp.headers_mut().insert(RETRY_AFTER, hv);
     }
     resp
 }
 
-/// Extract presented API key from `Authorization: Bearer ...` or `x-api-key`.
-fn extract_presented_api_key(headers: &HeaderMap) -> Option<String> {
-    if let Some(auth_val) = headers.get(axum::http::header::AUTHORIZATION) {
-        if let Ok(auth_str) = auth_val.to_str() {
-            let trimmed = auth_str.trim();
-            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-                let token = trimmed[7..].trim();
-                if !token.is_empty() {
-                    return Some(token.to_string());
-                }
-            }
-        }
-    }
-    if let Some(x_key) = headers.get("x-api-key") {
-        if let Ok(key_str) = x_key.to_str() {
-            let trimmed = key_str.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
+fn err_resp(status: StatusCode, message: &str, api_format: &str, kind: &str) -> Response {
+    format_error_response(status, message, api_format, kind, None)
 }
 
 fn authenticate_request(
@@ -202,73 +207,41 @@ fn authenticate_request(
     deployment_ref: Option<&str>,
     requested_model: Option<&str>,
     api_format: &str,
-) -> Result<Arc<SnapshotDeployment>, Response> {
-    let Some(presented_key) = extract_presented_api_key(headers) else {
-        return Err(format_error_response(
+) -> Result<Arc<PreparedDeployment>, Response> {
+    let Some(prep) =
+        extract_presented_api_key(headers).and_then(|k| state.authenticate_prepared(k))
+    else {
+        return Err(err_resp(
             StatusCode::UNAUTHORIZED,
             "invalid or missing API key",
             api_format,
             "authentication_error",
-            None,
         ));
     };
-
-    let Some(dep) = state.authenticate_api_key(&presented_key) else {
-        return Err(format_error_response(
-            StatusCode::UNAUTHORIZED,
-            "invalid or missing API key",
+    if deployment_ref.is_some_and(|r| r != prep.dep.id && r != prep.dep.slug) {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "this API key is scoped to a different inference deployment",
             api_format,
             "authentication_error",
-            None,
         ));
-    };
-
-    if let Some(dref) = deployment_ref {
-        if dref != dep.id && dref != dep.slug {
-            return Err(format_error_response(
-                StatusCode::FORBIDDEN,
-                "this API key is scoped to a different inference deployment",
-                api_format,
-                "authentication_error",
-                None,
-            ));
-        }
     }
-
     if let Some(req_model) = requested_model {
-        if !dep.matches_model(req_model) && req_model != dep.slug {
+        if !prep.dep.matches_model(req_model) && req_model != prep.dep.slug {
             let msg = format!(
-                "model '{}' is not served by deployment '{}' (serves '{}')",
-                req_model,
-                dep.slug,
-                dep.effective_model_name()
+                "model '{req_model}' is not served by deployment '{}' (serves '{}')",
+                prep.dep.slug,
+                prep.dep.effective_model_name()
             );
-            return Err(format_error_response(
+            return Err(err_resp(
                 StatusCode::NOT_FOUND,
                 &msg,
                 api_format,
                 "invalid_request_error",
-                None,
             ));
         }
     }
-
-    Ok(dep)
-}
-
-async fn handle_models_unified(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-) -> Response {
-    handle_models(state, headers, None).await
-}
-
-async fn handle_models_scoped(
-    State(state): State<Arc<GatewayState>>,
-    Path(deployment_ref): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    handle_models(state, headers, Some(deployment_ref.as_str())).await
+    Ok(prep)
 }
 
 async fn handle_models(
@@ -276,225 +249,64 @@ async fn handle_models(
     headers: HeaderMap,
     deployment_ref: Option<&str>,
 ) -> Response {
-    let dep = match authenticate_request(&state, &headers, deployment_ref, None, "openai") {
-        Ok(dep) => dep,
+    let prep = match authenticate_request(&state, &headers, deployment_ref, None, "openai") {
+        Ok(p) => p,
         Err(resp) => return resp,
     };
-
-    let created_fallback = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let created = dep.created_at_epoch.unwrap_or(created_fallback);
+    let dep = &prep.dep;
+    let created = dep.created_at_epoch.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64)
+    });
     let owned_by = format!("eyvan:{}/{}", dep.org_id, dep.project_id);
-
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut models_out: Vec<Value> = Vec::new();
-    let names = std::iter::once(dep.effective_model_name().to_string())
-        .chain(dep.model_aliases.iter().cloned());
-
-    for model_id in names {
-        if model_id.is_empty() || !seen.insert(model_id.clone()) {
-            continue;
-        }
-        models_out.push(json!({
-            "id": model_id,
-            "object": "model",
-            "created": created,
-            "owned_by": owned_by,
-            "eyvan_deployment_id": dep.id,
-            "eyvan_deployment_slug": dep.slug,
-            "eyvan_engine": dep.engine,
-        }));
-    }
-
-    (
-        StatusCode::OK,
-        axum::Json(json!({
-            "object": "list",
-            "data": models_out,
-        })),
-    )
-        .into_response()
+    let mut seen = HashSet::new();
+    let data: Vec<Value> = std::iter::once(dep.effective_model_name())
+        .chain(dep.model_aliases.iter().map(String::as_str))
+        .filter(|m| !m.is_empty() && seen.insert(*m))
+        .map(|model_id| {
+            json!({
+                "id": model_id,
+                "object": "model",
+                "created": created,
+                "owned_by": owned_by,
+                "eyvan_deployment_id": dep.id,
+                "eyvan_deployment_slug": dep.slug,
+                "eyvan_engine": dep.engine,
+            })
+        })
+        .collect();
+    axum::Json(json!({ "object": "list", "data": data })).into_response()
 }
-
-// ------------------------------------------------------------------ 10 POST Proxy Endpoints
-
-async fn handle_chat_completions_unified(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_proxy(state, headers, body, None, "/v1/chat/completions", "openai").await
-}
-
-async fn handle_chat_completions_scoped(
-    State(state): State<Arc<GatewayState>>,
-    Path(deployment_ref): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_proxy(
-        state,
-        headers,
-        body,
-        Some(deployment_ref.as_str()),
-        "/v1/chat/completions",
-        "openai",
-    )
-    .await
-}
-
-async fn handle_completions_unified(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_proxy(state, headers, body, None, "/v1/completions", "openai").await
-}
-
-async fn handle_completions_scoped(
-    State(state): State<Arc<GatewayState>>,
-    Path(deployment_ref): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_proxy(
-        state,
-        headers,
-        body,
-        Some(deployment_ref.as_str()),
-        "/v1/completions",
-        "openai",
-    )
-    .await
-}
-
-async fn handle_responses_unified(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_proxy(state, headers, body, None, "/v1/responses", "openai").await
-}
-
-async fn handle_responses_scoped(
-    State(state): State<Arc<GatewayState>>,
-    Path(deployment_ref): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_proxy(
-        state,
-        headers,
-        body,
-        Some(deployment_ref.as_str()),
-        "/v1/responses",
-        "openai",
-    )
-    .await
-}
-
-async fn handle_messages_unified(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_proxy(state, headers, body, None, "/v1/messages", "anthropic").await
-}
-
-async fn handle_messages_scoped(
-    State(state): State<Arc<GatewayState>>,
-    Path(deployment_ref): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_proxy(
-        state,
-        headers,
-        body,
-        Some(deployment_ref.as_str()),
-        "/v1/messages",
-        "anthropic",
-    )
-    .await
-}
-
-async fn handle_count_tokens_unified(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_proxy(
-        state,
-        headers,
-        body,
-        None,
-        "/v1/messages/count_tokens",
-        "anthropic",
-    )
-    .await
-}
-
-async fn handle_count_tokens_scoped(
-    State(state): State<Arc<GatewayState>>,
-    Path(deployment_ref): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_proxy(
-        state,
-        headers,
-        body,
-        Some(deployment_ref.as_str()),
-        "/v1/messages/count_tokens",
-        "anthropic",
-    )
-    .await
-}
-
-// ------------------------------------------------------------------ Scale-from-zero Hold & Routing
 
 async fn ensure_awake_deployment(
     state: &GatewayState,
-    initial: Arc<SnapshotDeployment>,
-) -> Option<Arc<SnapshotDeployment>> {
-    if initial.has_routable_replica() {
+    initial: Arc<PreparedDeployment>,
+) -> Option<Arc<PreparedDeployment>> {
+    if initial.dep.has_routable_replica() || !initial.dep.is_scaled_to_zero() {
         return Some(initial);
     }
-
-    if !initial.is_scaled_to_zero() {
-        return Some(initial);
-    }
-
     if let Some(ref cp) = state.control_plane {
         state.metrics.inc_scale_from_zero_wake();
-        if let Err(err) = cp.wake_deployment(&initial.id).await {
-            warn!(deployment_id = %initial.id, error = %err, "control-plane wake RPC failed");
+        if let Err(err) = cp.wake_deployment(&initial.dep.id).await {
+            warn!(deployment_id = %initial.dep.id, error = %err, "control-plane wake RPC failed");
         }
         let _ = sync_snapshot_once(state).await;
     }
-
-    let deadline = Instant::now() + Duration::from_secs(initial.cold_start_hold_timeout_s.max(1));
+    let deadline =
+        Instant::now() + Duration::from_secs(initial.dep.cold_start_hold_timeout_s.max(1));
     loop {
-        let latest = state.get_deployment(&initial.id)?;
-        if latest.has_routable_replica() {
-            return Some(latest);
-        }
+        let latest = state.get_prepared_deployment(&initial.dep.id)?;
         let now = Instant::now();
-        if now >= deadline {
+        if latest.dep.has_routable_replica() || now >= deadline {
             return Some(latest);
         }
-        let step = state
-            .config
-            .wake_poll_interval
-            .min(deadline.saturating_duration_since(now));
-        state.wait_for_snapshot_change(step).await;
-        if let Some(cur) = state.get_deployment(&initial.id) {
-            if cur.has_routable_replica() {
-                return Some(cur);
-            }
-        } else {
-            return None;
+        state
+            .wait_for_snapshot_change(state.config.wake_poll_interval.min(deadline - now))
+            .await;
+        let cur = state.get_prepared_deployment(&initial.dep.id)?;
+        if cur.dep.has_routable_replica() {
+            return Some(cur);
         }
         if state.control_plane.is_some() {
             let _ = sync_snapshot_once(state).await;
@@ -502,208 +314,174 @@ async fn ensure_awake_deployment(
     }
 }
 
-struct RankedPinnedCandidate {
-    ranked: RankedReplica,
-    pinned: PinnedEndpoint,
-}
-
-fn rank_pinned_candidates(
+/// Rank pre-validated replicas directly by index (zero heap allocations for `<= 16` replicas).
+fn rank_prepared_indices(
     state: &GatewayState,
-    deployment: &SnapshotDeployment,
+    prep: &PreparedDeployment,
     chunk_hashes: &[[u8; 8]],
     now_mono: f64,
-) -> Vec<RankedPinnedCandidate> {
-    let default_cap = deployment.max_num_seqs.unwrap_or(32).max(1);
-    let mut candidates: Vec<ReplicaRoutingCandidate> = Vec::new();
-    let mut pinned_map: std::collections::HashMap<String, PinnedEndpoint> =
-        std::collections::HashMap::new();
-
-    for replica in &deployment.replicas {
-        if !matches!(replica.state.as_str(), "ready" | "preemption_warn") {
-            continue;
-        }
-        let Some(ref endpoint_url) = replica.endpoint_url else {
-            continue;
-        };
-        if endpoint_url.trim().is_empty() {
-            continue;
-        }
-        let pinned = match validate_and_pin_endpoint(
-            endpoint_url,
-            replica.pinned_cell_ip.as_deref(),
-            state.config.allow_loopback_upstreams,
-        ) {
-            Ok(p) => p,
+) -> SmallVec<[(usize, f64); 16]> {
+    let mut valid: SmallVec<[usize; 16]> = SmallVec::new();
+    for (idx, rep) in prep.prepared_replicas.iter().enumerate() {
+        match &rep.baked {
+            Ok(_) => valid.push(idx),
             Err(err) => {
                 state.metrics.record_upstream_error("ssrf_blocked");
                 warn!(
-                    replica_id = %replica.replica_id,
-                    endpoint_url = %endpoint_url,
-                    pinned_cell_ip = ?replica.pinned_cell_ip,
+                    replica_id = %rep.replica_id,
+                    endpoint_url = %rep.endpoint_url,
+                    pinned_cell_ip = ?rep.pinned_cell_ip,
                     reason = %err,
                     "skipping replica blocked by anti-SSRF pinned-IP validation"
                 );
-                continue;
             }
-        };
-
-        let ttft = state
-            .replica_ttft_ms(&replica.replica_id)
-            .or(replica.telemetry.ttft_ms_ewma);
-        let capacity = replica
-            .telemetry
-            .max_generation_slots
-            .unwrap_or(default_cap)
-            .max(1);
-
-        candidates.push(ReplicaRoutingCandidate {
-            replica_id: replica.replica_id.clone(),
-            endpoint_url: endpoint_url.clone(),
-            is_preemption_warn: replica.state == "preemption_warn",
-            running_requests: replica.telemetry.running_requests,
-            waiting_requests: replica.telemetry.waiting_requests,
-            router_inflight: state.replica_inflight(&replica.replica_id),
-            capacity_seqs: capacity,
-            kv_cache_utilization: replica.telemetry.kv_cache_utilization,
-            ttft_ms_ewma: ttft,
-        });
-        pinned_map.insert(replica.replica_id.clone(), pinned);
+        }
+    }
+    if valid.is_empty() {
+        return SmallVec::new();
     }
 
-    if candidates.is_empty() {
-        return Vec::new();
+    let mut hits: SmallVec<[f64; 16]> = smallvec::smallvec![0.0; valid.len()];
+    if !chunk_hashes.is_empty() {
+        let ids: SmallVec<[&str; 16]> = valid
+            .iter()
+            .map(|&i| prep.prepared_replicas[i].replica_id.as_ref())
+            .collect();
+        prep.prefix_index
+            .lock()
+            .expect("index lock poisoned")
+            .match_fractions_into(chunk_hashes, &ids, &mut hits, now_mono);
     }
 
-    let eligible_ids: Vec<String> = candidates.iter().map(|c| c.replica_id.clone()).collect();
-    let prefix_hits = {
-        let idx_lock = state.prefix_index_for(deployment);
-        let mut idx = idx_lock.lock().expect("per-deployment index lock poisoned");
-        idx.match_fractions(chunk_hashes, &eligible_ids, now_mono)
-    };
-    let weights = deployment.router_policy.scoring_weights();
-    let seed = state.next_tie_break_seed();
-    let ranked = rank_replicas(&candidates, Some(&prefix_hits), Some(weights), seed);
-
-    ranked
-        .into_iter()
-        .filter_map(|r| {
-            pinned_map
-                .remove(&r.replica_id)
-                .map(|pinned| RankedPinnedCandidate { ranked: r, pinned })
+    let mut ttft_vals: SmallVec<[f64; 16]> = valid
+        .iter()
+        .filter_map(|&i| {
+            let r = &prep.prepared_replicas[i];
+            r.runtime
+                .ttft_ms()
+                .or(r.telemetry_ttft_ms)
+                .filter(|&v| v > 0.0)
         })
-        .collect()
-}
+        .collect();
+    let ttft_ref = median_ttft_ref(&mut ttft_vals);
+    let weights = prep.dep.router_policy.scoring_weights();
+    let seed = state.next_tie_break_seed();
 
-fn build_pinned_uri(pinned: &PinnedEndpoint, upstream_path: &str) -> Result<Uri, String> {
-    let authority = match pinned.pinned_ip {
-        IpAddr::V4(v4) => format!("{v4}:{}", pinned.port),
-        IpAddr::V6(v6) => format!("[{v6}]:{}", pinned.port),
-    };
-    let clean_base = pinned.base_path.trim_end_matches('/');
-    let clean_path = upstream_path.trim_start_matches('/');
-    let full_path = if clean_base.is_empty() {
-        format!("/{clean_path}")
-    } else {
-        format!("{clean_base}/{clean_path}")
-    };
-    let uri_str = format!("{}://{}{}", pinned.scheme, authority, full_path);
-    uri_str
-        .parse::<Uri>()
-        .map_err(|e| format!("failed to build upstream URI: {e}"))
+    let mut scored: SmallVec<[(f64, u32, usize, f64); 16]> = valid
+        .iter()
+        .zip(&hits)
+        .map(|(&rep_idx, &p_hit)| {
+            let rep = &prep.prepared_replicas[rep_idx];
+            let input = ScoreInput {
+                replica_id: &rep.replica_id,
+                p_hit,
+                running: rep.running_requests,
+                waiting: rep.waiting_requests,
+                inflight_router: rep.runtime.inflight.load(Ordering::Relaxed).max(0),
+                capacity_seqs: rep.capacity_seqs,
+                kv_util: rep.kv_cache_utilization,
+                ttft_ms: rep.runtime.ttft_ms().or(rep.telemetry_ttft_ms),
+                is_preemption_warn: rep.is_preemption_warn,
+            };
+            let (rounded, tie, ..) = score_replica_metrics(&input, ttft_ref, weights, seed);
+            (rounded, tie, rep_idx, p_hit.clamp(0.0, 1.0))
+        })
+        .collect();
+    scored.sort_by(|a, b| (-a.0).total_cmp(&(-b.0)).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|s| (s.2, s.3)).collect()
 }
 
 fn build_upstream_request(
-    pinned: &PinnedEndpoint,
-    upstream_path: &str,
-    client_headers: &HeaderMap,
-    upstream_api_key: &str,
+    baked: &BakedEndpoint,
+    prep: &PreparedDeployment,
+    uri_idx: usize,
     api_format: &str,
+    client_headers: &HeaderMap,
     body: Bytes,
 ) -> Result<Request<Full<Bytes>>, String> {
-    let uri = build_pinned_uri(pinned, upstream_path)?;
-    let mut builder = Request::builder().method(Method::POST).uri(uri);
-
-    builder = builder.header(HOST, &pinned.host_header);
-
-    let content_type = client_headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json");
-    builder = builder.header(CONTENT_TYPE, content_type);
-    builder = builder.header("Authorization", format!("Bearer {upstream_api_key}"));
-
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri(baked.uris[uri_idx].clone()?);
+    if let Some(ref h) = baked.host_header {
+        b = b.header(HOST, h.clone());
+    }
+    b = b.header(
+        CONTENT_TYPE,
+        client_headers
+            .get(CONTENT_TYPE)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("application/json")),
+    );
+    if let Some(ref auth) = prep.hdr_upstream_auth {
+        b = b.header(AUTHORIZATION, auth.clone());
+    }
     if api_format == "anthropic" {
-        builder = builder.header("x-api-key", upstream_api_key);
-        if let Some(ver) = client_headers.get("anthropic-version") {
-            builder = builder.header("anthropic-version", ver);
+        if let Some(ref key) = prep.hdr_upstream_x_api_key {
+            b = b.header(HDR_X_API_KEY, key.clone());
         }
-        if let Some(beta) = client_headers.get("anthropic-beta") {
-            builder = builder.header("anthropic-beta", beta);
+        for hdr in [HDR_ANTHROPIC_VERSION, HDR_ANTHROPIC_BETA] {
+            if let Some(v) = client_headers.get(&hdr) {
+                b = b.header(hdr, v.clone());
+            }
         }
     }
-
-    if let Some(accept) = client_headers.get("accept") {
-        builder = builder.header("Accept", accept);
+    if let Some(accept) = client_headers.get(ACCEPT) {
+        b = b.header(ACCEPT, accept.clone());
     }
-
-    builder
-        .body(Full::new(body))
+    b.body(Full::new(body))
         .map_err(|e| format!("failed constructing upstream HTTP request: {e}"))
 }
 
 fn build_client_response_headers(
-    upstream_headers: &HeaderMap,
-    deployment: &SnapshotDeployment,
-    chosen: &RankedReplica,
+    upstream: &HeaderMap,
+    prep: &PreparedDeployment,
+    baked: &BakedEndpoint,
+    prefix_hit: f64,
     streaming: bool,
-    default_media_type: &str,
+    default_ct: HeaderValue,
 ) -> HeaderMap {
-    let mut out = HeaderMap::new();
-    for (k, v) in upstream_headers {
-        let name = k.as_str();
-        if !is_hop_by_hop(name) && !name.eq_ignore_ascii_case("content-type") {
+    let mut out = HeaderMap::with_capacity(upstream.len() + 7);
+    for (k, v) in upstream {
+        if !is_skipped_response_header(k.as_str()) {
             out.append(k.clone(), v.clone());
         }
     }
-    let media_type = upstream_headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(default_media_type);
-    if let Ok(hv) = HeaderValue::from_str(media_type) {
-        out.insert(CONTENT_TYPE, hv);
+    out.insert(
+        CONTENT_TYPE,
+        upstream.get(CONTENT_TYPE).cloned().unwrap_or(default_ct),
+    );
+    for (name, val) in [
+        (HDR_DEP_ID, &prep.hdr_dep_id),
+        (HDR_DEP_SLUG, &prep.hdr_dep_slug),
+        (HDR_REPLICA_ID, &baked.replica_id_hdr),
+    ] {
+        if let Some(ref hv) = val {
+            out.insert(name, hv.clone());
+        }
     }
-    if let Ok(hv) = HeaderValue::from_str(&deployment.id) {
-        out.insert(HeaderName::from_static("x-eyvan-deployment-id"), hv);
-    }
-    if let Ok(hv) = HeaderValue::from_str(&deployment.slug) {
-        out.insert(HeaderName::from_static("x-eyvan-deployment-slug"), hv);
-    }
-    if let Ok(hv) = HeaderValue::from_str(&chosen.replica_id) {
-        out.insert(HeaderName::from_static("x-eyvan-replica-id"), hv);
-    }
-    if let Ok(hv) = HeaderValue::from_str(&format!("{:.2}", chosen.prefix_hit_fraction)) {
-        out.insert(HeaderName::from_static("x-eyvan-prefix-hit"), hv);
-    }
+    let h = (prefix_hit.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let buf = [
+        b'0' + (h / 100) as u8,
+        b'.',
+        b'0' + ((h % 100) / 10) as u8,
+        b'0' + (h % 10) as u8,
+    ];
+    out.insert(
+        HDR_PREFIX_HIT,
+        HeaderValue::from_bytes(&buf).expect("ASCII decimal"),
+    );
     if streaming {
         out.insert(
             CACHE_CONTROL,
             HeaderValue::from_static("no-cache, no-transform"),
         );
-        out.insert(
-            HeaderName::from_static("x-accel-buffering"),
-            HeaderValue::from_static("no"),
-        );
+        out.insert(HDR_ACCEL_BUFFERING, HeaderValue::from_static("no"));
     }
     out
 }
 
-/// Pull the first non-empty data chunk from an upstream SSE response BEFORE committing
-/// response headers to the client so pre-first-token failures can fail over transparently.
-async fn pull_first_chunk(
-    incoming: &mut Incoming,
-    read_timeout: Duration,
-) -> Result<Bytes, String> {
-    let fut = async {
+async fn pull_first_chunk(incoming: &mut Incoming, timeout: Duration) -> Result<Bytes, String> {
+    tokio::time::timeout(timeout, async {
         while let Some(frame_res) = incoming.frame().await {
             let frame =
                 frame_res.map_err(|e| format!("upstream stream error before first token: {e}"))?;
@@ -714,14 +492,11 @@ async fn pull_first_chunk(
             }
         }
         Ok(Bytes::new())
-    };
-    tokio::time::timeout(read_timeout, fut)
-        .await
-        .map_err(|_| "upstream timed out before first token".to_string())?
+    })
+    .await
+    .map_err(|_| "upstream timed out before first token".to_string())?
 }
 
-/// Zero-copy SSE byte stream yielding the pre-fetched first chunk followed by all
-/// subsequent Hyper `Incoming` chunks, holding an RAII [`InflightGuard`] until end/drop.
 struct SseProxyStream {
     first_chunk: Option<Bytes>,
     incoming: Incoming,
@@ -730,25 +505,22 @@ struct SseProxyStream {
 
 impl Stream for SseProxyStream {
     type Item = Result<Bytes, io::Error>;
-
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if let Some(first) = this.first_chunk.take() {
-            if !first.is_empty() {
-                return Poll::Ready(Some(Ok(first)));
-            }
+        if let Some(first) = this.first_chunk.take().filter(|b| !b.is_empty()) {
+            return Poll::Ready(Some(Ok(first)));
         }
         loop {
             match Pin::new(&mut this.incoming).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(Err(err))) => {
-                    return Poll::Ready(Some(Err(io::Error::other(err.to_string()))));
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Some(Err(io::Error::other(e.to_string()))))
                 }
-                Poll::Ready(Some(Ok(frame))) => {
-                    if let Ok(data) = frame.into_data() {
-                        if !data.is_empty() {
-                            return Poll::Ready(Some(Ok(data)));
+                Poll::Ready(Some(Ok(f))) => {
+                    if let Ok(d) = f.into_data() {
+                        if !d.is_empty() {
+                            return Poll::Ready(Some(Ok(d)));
                         }
                     }
                 }
@@ -757,41 +529,22 @@ impl Stream for SseProxyStream {
     }
 }
 
-struct ParsedRequestMeta {
-    requested_model: Option<String>,
-    wants_stream: bool,
-    canonical_prefix: String,
-}
-
-fn parse_request_meta(body_bytes: &[u8]) -> Result<ParsedRequestMeta, ()> {
-    if body_bytes.is_empty() {
-        return Ok(ParsedRequestMeta {
-            requested_model: None,
-            wants_stream: false,
-            canonical_prefix: String::new(),
-        });
+fn record_success(
+    state: &GatewayState,
+    prep: &PreparedDeployment,
+    rep: &PreparedReplica,
+    chunk_hashes: &[[u8; 8]],
+    prefix_hit: f64,
+    started: Instant,
+    api_format: &str,
+) {
+    state.record_ttft_runtime(&rep.runtime, started.elapsed().as_secs_f64() * 1000.0);
+    state.metrics.record_prefix_lookup(prefix_hit);
+    if !chunk_hashes.is_empty() {
+        state.record_prefix_route_prepared(prep, chunk_hashes, &rep.runtime);
     }
-    let val = serde_json::from_slice::<Value>(body_bytes).map_err(|_| ())?;
-    if !val.is_object() {
-        return Ok(ParsedRequestMeta {
-            requested_model: None,
-            wants_stream: false,
-            canonical_prefix: String::new(),
-        });
-    }
-    let requested_model = val
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let wants_stream = val.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let canonical_prefix = extract_canonical_prefix(&val);
-    Ok(ParsedRequestMeta {
-        requested_model,
-        wants_stream,
-        canonical_prefix,
-    })
+    state.record_activity_runtime(&prep.runtime, Some(&rep.runtime), prefix_hit, false);
+    state.metrics.record_request(api_format, true);
 }
 
 async fn handle_proxy(
@@ -799,66 +552,60 @@ async fn handle_proxy(
     headers: HeaderMap,
     body_bytes: Bytes,
     deployment_ref: Option<&str>,
-    upstream_path: &str,
-    api_format: &str,
+    uri_idx: usize,
+    api_format: &'static str,
 ) -> Response {
-    // Parse JSON synchronously and drop the DOM tree before any `.await` so
-    // concurrent open SSE streams never hold parsed JSON ASTs across awaits.
-    let parsed_meta = match parse_request_meta(&body_bytes) {
-        Ok(meta) => meta,
-        Err(()) => {
+    let parsed = match parse_request_meta_streaming(&body_bytes) {
+        Ok(m) => m,
+        Err(_) => {
             state.metrics.record_request(api_format, false);
-            return format_error_response(
+            return err_resp(
                 StatusCode::BAD_REQUEST,
                 "request body must be valid JSON",
                 api_format,
                 "invalid_request_error",
-                None,
             );
         }
     };
-
-    let initial_dep = match authenticate_request(
+    let initial = match authenticate_request(
         &state,
         &headers,
         deployment_ref,
-        parsed_meta.requested_model.as_deref(),
+        parsed.requested_model.as_deref(),
         api_format,
     ) {
-        Ok(dep) => dep,
+        Ok(p) => p,
         Err(resp) => {
             state.metrics.record_request(api_format, false);
             return resp;
         }
     };
-    let wants_stream = parsed_meta.wants_stream;
-    let canonical_prefix = parsed_meta.canonical_prefix;
-
-    let Some(dep) = ensure_awake_deployment(&state, initial_dep).await else {
+    let Some(prep) = ensure_awake_deployment(&state, initial).await else {
         state.metrics.record_request(api_format, false);
-        return format_error_response(
+        return err_resp(
             StatusCode::NOT_FOUND,
             "inference deployment is no longer available",
             api_format,
             "not_found_error",
-            None,
         );
     };
 
-    let chunk_hashes = compute_prefix_chunk_hashes(
-        &canonical_prefix,
-        dep.router_policy.prefix_chunk_chars.max(1),
+    let mut chunk_hashes: SmallVec<[[u8; 8]; 8]> = SmallVec::new();
+    hash_prefix_chunks_into(
+        &parsed.canonical_prefix,
+        prep.dep.router_policy.prefix_chunk_chars.max(1),
         MAX_PREFIX_CHUNKS,
+        |d| chunk_hashes.push(d),
     );
-    drop(canonical_prefix);
-    let now_mono = state.now_monotonic_secs();
-    let ranked = rank_pinned_candidates(&state, &dep, &chunk_hashes, now_mono);
+    drop(parsed.canonical_prefix);
+
+    let ranked = rank_prepared_indices(&state, &prep, &chunk_hashes, state.now_monotonic_secs());
     if ranked.is_empty() {
-        state.record_activity(&dep.id, None, 0.0, true);
+        state.record_activity_runtime(&prep.runtime, None, 0.0, true);
         state.metrics.record_request(api_format, false);
         let msg = format!(
             "no ready replicas are currently serving deployment '{}'; warming up or scaling",
-            dep.slug
+            prep.dep.slug
         );
         return format_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -869,223 +616,184 @@ async fn handle_proxy(
         );
     }
 
-    let max_attempts = ranked.len().min(1 + dep.router_policy.max_connect_retries);
+    let max_attempts = ranked
+        .len()
+        .min(1 + prep.dep.router_policy.max_connect_retries);
     let read_timeout =
-        Duration::from_secs_f64(dep.router_policy.request_timeout_s.clamp(5.0, 3600.0));
-    let mut last_error_detail = "upstream replica unavailable".to_string();
+        Duration::from_secs_f64(prep.dep.router_policy.request_timeout_s.clamp(5.0, 3600.0));
+    let mut last_err = "upstream replica unavailable".to_string();
 
-    for (attempt_idx, candidate) in ranked.iter().take(max_attempts).enumerate() {
-        let chosen = &candidate.ranked;
-        let pinned = &candidate.pinned;
-        let mut guard = state.acquire_inflight(chosen.replica_id.clone());
+    for (attempt_idx, &(rep_idx, prefix_hit)) in ranked.iter().take(max_attempts).enumerate() {
+        let rep = &prep.prepared_replicas[rep_idx];
+        let baked = rep.baked.as_ref().expect("pre-filtered valid endpoint");
+        let mut guard = state.acquire_inflight_runtime(Arc::clone(&rep.runtime));
         let started = Instant::now();
+        let has_next = attempt_idx + 1 < max_attempts;
 
-        let upstream_req = match build_upstream_request(
-            pinned,
-            upstream_path,
-            &headers,
-            &dep.upstream_api_key,
-            api_format,
-            body_bytes.clone(),
-        ) {
-            Ok(req) => req,
-            Err(err) => {
-                last_error_detail = err;
-                state.metrics.record_upstream_error("other");
+        macro_rules! retry_or_break {
+            ($kind:literal, $act:expr, $detail:expr) => {{
+                last_err = $detail;
+                state.metrics.record_upstream_error($kind);
+                if $act {
+                    state.record_activity_runtime(&prep.runtime, Some(&rep.runtime), 0.0, true);
+                }
                 guard.release_now();
-                if attempt_idx + 1 < max_attempts {
+                if has_next {
                     state.metrics.inc_failover();
                     continue;
                 }
                 break;
-            }
-        };
+            }};
+        }
 
+        let upstream_req = match build_upstream_request(
+            baked,
+            &prep,
+            uri_idx,
+            api_format,
+            &headers,
+            body_bytes.clone(),
+        ) {
+            Ok(req) => req,
+            Err(err) => retry_or_break!("other", false, err),
+        };
         let upstream_resp =
             match tokio::time::timeout(read_timeout, state.http_client.request(upstream_req)).await
             {
-                Ok(Ok(resp)) => resp,
-                Ok(Err(err)) => {
-                    last_error_detail = format!("replica {} failed: {err}", chosen.replica_id);
-                    state.metrics.record_upstream_error("connect");
-                    state.record_activity(&dep.id, Some(&chosen.replica_id), 0.0, true);
-                    guard.release_now();
-                    if attempt_idx + 1 < max_attempts {
-                        state.metrics.inc_failover();
-                        continue;
-                    }
-                    break;
-                }
-                Err(_) => {
-                    last_error_detail = format!(
-                        "replica {} timed out waiting for headers",
-                        chosen.replica_id
-                    );
-                    state.metrics.record_upstream_error("timeout");
-                    state.record_activity(&dep.id, Some(&chosen.replica_id), 0.0, true);
-                    guard.release_now();
-                    if attempt_idx + 1 < max_attempts {
-                        state.metrics.inc_failover();
-                        continue;
-                    }
-                    break;
-                }
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => retry_or_break!(
+                    "connect",
+                    true,
+                    format!("replica {} failed: {e}", rep.replica_id)
+                ),
+                Err(_) => retry_or_break!(
+                    "timeout",
+                    true,
+                    format!("replica {} timed out waiting for headers", rep.replica_id)
+                ),
             };
 
         let status = upstream_resp.status();
-        if is_retryable_status(status) && attempt_idx + 1 < max_attempts {
-            last_error_detail = format!(
-                "replica {} returned HTTP {}",
-                chosen.replica_id,
-                status.as_u16()
-            );
-            state.metrics.record_upstream_error("status_5xx");
-            state.record_activity(&dep.id, Some(&chosen.replica_id), 0.0, true);
+        if matches!(
+            status,
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        ) && has_next
+        {
             drop(upstream_resp);
-            guard.release_now();
-            state.metrics.inc_failover();
-            continue;
+            retry_or_break!(
+                "status_5xx",
+                true,
+                format!(
+                    "replica {} returned HTTP {}",
+                    rep.replica_id,
+                    status.as_u16()
+                )
+            );
         }
 
-        let upstream_ct = upstream_resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_sse = wants_stream || upstream_ct.contains("text/event-stream");
+        let is_sse = parsed.wants_stream
+            || upstream_resp.headers().get(CONTENT_TYPE).is_some_and(|v| {
+                v.as_bytes()
+                    .windows(17)
+                    .any(|w| w.eq_ignore_ascii_case(b"text/event-stream"))
+            });
         let resp_headers = build_client_response_headers(
             upstream_resp.headers(),
-            &dep,
-            chosen,
-            wants_stream || is_sse,
-            if is_sse {
+            &prep,
+            baked,
+            prefix_hit,
+            parsed.wants_stream || is_sse,
+            HeaderValue::from_static(if is_sse {
                 "text/event-stream"
             } else {
                 "application/json"
-            },
+            }),
         );
         let mut incoming = upstream_resp.into_body();
 
         if is_sse && status.is_success() {
             match pull_first_chunk(&mut incoming, read_timeout).await {
                 Ok(first_chunk) => {
-                    let ttft_ms = started.elapsed().as_secs_f64() * 1000.0;
-                    state.record_ttft(&chosen.replica_id, ttft_ms);
-                    state
-                        .metrics
-                        .record_prefix_lookup(chosen.prefix_hit_fraction);
-                    if !chunk_hashes.is_empty() {
-                        state.record_prefix_route(&dep, &chunk_hashes, &chosen.replica_id);
-                    }
-                    state.record_activity(
-                        &dep.id,
-                        Some(&chosen.replica_id),
-                        chosen.prefix_hit_fraction,
-                        false,
+                    record_success(
+                        &state,
+                        &prep,
+                        rep,
+                        &chunk_hashes,
+                        prefix_hit,
+                        started,
+                        api_format,
                     );
-                    state.metrics.record_request(api_format, true);
-
                     let stream = SseProxyStream {
                         first_chunk: Some(first_chunk),
                         incoming,
                         _guard: guard,
                     };
-                    let mut resp = Response::new(Body::from_stream(stream));
-                    *resp.status_mut() = status;
-                    *resp.headers_mut() = resp_headers;
-                    return resp;
+                    return finish_resp(status, resp_headers, Body::from_stream(stream));
                 }
-                Err(err) => {
-                    last_error_detail = format!("replica {} failed: {err}", chosen.replica_id);
-                    state.metrics.record_upstream_error("pre_first_token");
-                    state.record_activity(&dep.id, Some(&chosen.replica_id), 0.0, true);
+                Err(e) => {
                     drop(incoming);
-                    guard.release_now();
-                    if attempt_idx + 1 < max_attempts {
-                        state.metrics.inc_failover();
-                        continue;
-                    }
-                    break;
+                    retry_or_break!(
+                        "pre_first_token",
+                        true,
+                        format!("replica {} failed: {e}", rep.replica_id)
+                    );
                 }
             }
         }
 
-        // Non-streaming response (or non-2xx error body) — bounded by `max_body_bytes`.
         let limited = Limited::new(incoming, state.config.max_body_bytes);
         let collected = match tokio::time::timeout(read_timeout, limited.collect()).await {
             Ok(Ok(col)) => col.to_bytes(),
-            Ok(Err(err)) => {
-                let too_large = err.is::<LengthLimitError>();
+            Ok(Err(e)) if e.is::<LengthLimitError>() => {
                 guard.release_now();
-                state.record_activity(&dep.id, Some(&chosen.replica_id), 0.0, true);
-                if too_large {
-                    state.metrics.record_upstream_error("other");
-                    state.metrics.record_request(api_format, false);
-                    return format_error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream response body exceeded maximum allowed gateway limit",
-                        api_format,
-                        "server_error",
-                        None,
-                    );
-                }
-                last_error_detail = format!("replica {} read error: {err}", chosen.replica_id);
-                state.metrics.record_upstream_error("pre_first_token");
-                if attempt_idx + 1 < max_attempts {
-                    state.metrics.inc_failover();
-                    continue;
-                }
-                break;
+                state.record_activity_runtime(&prep.runtime, Some(&rep.runtime), 0.0, true);
+                state.metrics.record_upstream_error("other");
+                state.metrics.record_request(api_format, false);
+                return err_resp(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream response body exceeded maximum allowed gateway limit",
+                    api_format,
+                    "server_error",
+                );
             }
-            Err(_) => {
-                last_error_detail = format!("replica {} timed out reading body", chosen.replica_id);
-                state.metrics.record_upstream_error("timeout");
-                state.record_activity(&dep.id, Some(&chosen.replica_id), 0.0, true);
-                guard.release_now();
-                if attempt_idx + 1 < max_attempts {
-                    state.metrics.inc_failover();
-                    continue;
-                }
-                break;
-            }
+            Ok(Err(e)) => retry_or_break!(
+                "pre_first_token",
+                true,
+                format!("replica {} read error: {e}", rep.replica_id)
+            ),
+            Err(_) => retry_or_break!(
+                "timeout",
+                true,
+                format!("replica {} timed out reading body", rep.replica_id)
+            ),
         };
         guard.release_now();
 
         if status.is_success() {
-            let ttft_ms = started.elapsed().as_secs_f64() * 1000.0;
-            state.record_ttft(&chosen.replica_id, ttft_ms);
-            state
-                .metrics
-                .record_prefix_lookup(chosen.prefix_hit_fraction);
-            if !chunk_hashes.is_empty() {
-                state.record_prefix_route(&dep, &chunk_hashes, &chosen.replica_id);
-            }
-            state.record_activity(
-                &dep.id,
-                Some(&chosen.replica_id),
-                chosen.prefix_hit_fraction,
-                false,
+            record_success(
+                &state,
+                &prep,
+                rep,
+                &chunk_hashes,
+                prefix_hit,
+                started,
+                api_format,
             );
-            state.metrics.record_request(api_format, true);
         } else {
             if status.is_server_error() {
                 state.metrics.record_upstream_error("status_5xx");
             }
-            state.record_activity(&dep.id, Some(&chosen.replica_id), 0.0, true);
+            state.record_activity_runtime(&prep.runtime, Some(&rep.runtime), 0.0, true);
             state.metrics.record_request(api_format, false);
         }
 
-        let mut resp = Response::new(Body::from(collected));
-        *resp.status_mut() = status;
-        *resp.headers_mut() = resp_headers;
-        return resp;
+        return finish_resp(status, resp_headers, Body::from(collected));
     }
 
     state.metrics.record_request(api_format, false);
     let msg = format!(
-        "all candidate replicas failed for deployment '{}': {}",
-        dep.slug, last_error_detail
+        "all candidate replicas failed for deployment '{}': {last_err}",
+        prep.dep.slug
     );
     format_error_response(
         StatusCode::SERVICE_UNAVAILABLE,

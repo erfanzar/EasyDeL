@@ -18,6 +18,7 @@ pub mod sync;
 use std::sync::Arc;
 use std::time::Duration;
 
+use eyvan_common::signal::shutdown_signal;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -55,42 +56,16 @@ pub fn build_state_from_args(
     };
 
     let state = Arc::new(GatewayState::new(config, cp_client));
-
     if let Some(ref snap_path) = args.static_snapshot_file {
         let raw = std::fs::read_to_string(snap_path)?;
-        let snap: GatewaySnapshot = serde_json::from_str(&raw)?;
-        state.apply_snapshot(snap);
+        state.apply_snapshot(serde_json::from_str::<GatewaySnapshot>(&raw)?);
     }
-
     Ok(state)
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
 }
 
 /// Run the HTTP/SSE proxy server until SIGINT/SIGTERM, cleanly flushing activity on exit.
 pub async fn run_server(args: GatewayArgs) -> Result<(), Box<dyn std::error::Error>> {
     let state = build_state_from_args(&args)?;
-
-    // Attempt an initial snapshot sync before accepting client traffic.
     if state.control_plane.is_some() {
         if let Err(err) = sync_snapshot_once(&state).await {
             warn!(error = %err, "initial snapshot sync failed; continuing with background polling");
@@ -99,17 +74,16 @@ pub async fn run_server(args: GatewayArgs) -> Result<(), Box<dyn std::error::Err
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let bg_handles = spawn_background_tasks(Arc::clone(&state), shutdown_rx);
-
-    let app = build_router(Arc::clone(&state));
     let listener = TcpListener::bind(args.listen).await?;
-    let bound = listener.local_addr()?;
-    info!(listen = %bound, "eyvan-gateway listening");
+    info!(listen = %listener.local_addr()?, "eyvan-gateway listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
         .await?;
 
-    let _ = shutdown_tx.send(true);
     for handle in bg_handles {
         let _ = handle.await;
     }

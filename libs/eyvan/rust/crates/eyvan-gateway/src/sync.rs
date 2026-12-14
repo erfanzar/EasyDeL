@@ -11,8 +11,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::StatusCode;
-use serde::Deserialize;
+use eyvan_common::http::build_direct_http_client;
+use reqwest::{Method, Response, StatusCode};
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -44,96 +45,92 @@ pub struct ControlPlaneClient {
 
 impl ControlPlaneClient {
     pub fn new(base_url: String, internal_token: String) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .build()?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             internal_token,
-            client,
+            client: build_direct_http_client(
+                Some(Duration::from_secs(5)),
+                Some(Duration::from_secs(15)),
+            )?,
         })
+    }
+
+    async fn send_ok<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        label: &str,
+        allow_304: bool,
+    ) -> Result<Option<Response>, String> {
+        let mut req = self
+            .client
+            .request(method, format!("{}{path}", self.base_url))
+            .bearer_auth(&self.internal_token);
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("{label} failed: {e}"))?;
+        if allow_304 && resp.status() == StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(format!("{label} returned HTTP {}", resp.status().as_u16()));
+        }
+        Ok(Some(resp))
     }
 
     pub async fn fetch_snapshot(
         &self,
         since_revision: Option<u64>,
     ) -> Result<SnapshotPollOutcome, String> {
-        let url = match since_revision {
-            Some(rev) if rev > 0 => format!(
-                "{}/api/v1/internal/gateway/snapshot?since_revision={rev}",
-                self.base_url
-            ),
-            _ => format!("{}/api/v1/internal/gateway/snapshot", self.base_url),
+        let path = match since_revision {
+            Some(rev) if rev > 0 => {
+                format!("/api/v1/internal/gateway/snapshot?since_revision={rev}")
+            }
+            _ => "/api/v1/internal/gateway/snapshot".to_string(),
         };
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&self.internal_token)
-            .send()
-            .await
-            .map_err(|e| format!("snapshot request failed: {e}"))?;
-
-        if resp.status() == StatusCode::NOT_MODIFIED {
+        let Some(resp) = self
+            .send_ok::<()>(Method::GET, &path, None, "snapshot request", true)
+            .await?
+        else {
             return Ok(SnapshotPollOutcome::Unchanged);
-        }
-        if !resp.status().is_success() {
-            return Err(format!(
-                "snapshot endpoint returned HTTP {}",
-                resp.status().as_u16()
-            ));
-        }
+        };
         let snap: GatewaySnapshot = resp
             .json()
             .await
             .map_err(|e| format!("failed decoding snapshot JSON: {e}"))?;
-        if snap.unchanged {
-            return Ok(SnapshotPollOutcome::Unchanged);
-        }
-        Ok(SnapshotPollOutcome::Updated(snap))
+        Ok(if snap.unchanged {
+            SnapshotPollOutcome::Unchanged
+        } else {
+            SnapshotPollOutcome::Updated(snap)
+        })
     }
 
     pub async fn wake_deployment(&self, deployment_id: &str) -> Result<WakeResponse, String> {
-        let url = format!(
-            "{}/api/v1/internal/gateway/deployments/{}/wake",
-            self.base_url, deployment_id
-        );
+        let path = format!("/api/v1/internal/gateway/deployments/{deployment_id}/wake");
         let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.internal_token)
-            .send()
-            .await
-            .map_err(|e| format!("wake RPC failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "wake endpoint returned HTTP {}",
-                resp.status().as_u16()
-            ));
-        }
-        resp.json::<WakeResponse>()
+            .send_ok::<()>(Method::POST, &path, None, "wake RPC", false)
+            .await?
+            .expect("non-304");
+        resp.json()
             .await
             .map_err(|e| format!("failed decoding wake response: {e}"))
     }
 
     pub async fn flush_activity(&self, payload: &ActivityBatchPayload) -> Result<(), String> {
-        let url = format!("{}/api/v1/internal/gateway/activity", self.base_url);
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.internal_token)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| format!("activity flush failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "activity endpoint returned HTTP {}",
-                resp.status().as_u16()
-            ));
-        }
+        let _ = self
+            .send_ok(
+                Method::POST,
+                "/api/v1/internal/gateway/activity",
+                Some(payload),
+                "activity flush",
+                false,
+            )
+            .await?;
         Ok(())
     }
 }
@@ -143,9 +140,8 @@ pub async fn sync_snapshot_once(state: &GatewayState) -> Result<bool, String> {
     let Some(ref cp) = state.control_plane else {
         return Ok(false);
     };
-    let cur_rev = state.current_revision();
-    let since = if cur_rev == 0 { None } else { Some(cur_rev) };
-    match cp.fetch_snapshot(since).await? {
+    let rev = state.current_revision();
+    match cp.fetch_snapshot((rev > 0).then_some(rev)).await? {
         SnapshotPollOutcome::Unchanged => Ok(false),
         SnapshotPollOutcome::Updated(snap) => {
             state.apply_snapshot(snap);
@@ -156,10 +152,7 @@ pub async fn sync_snapshot_once(state: &GatewayState) -> Result<bool, String> {
 
 /// Flush any buffered deployment/replica activity to the control plane.
 pub async fn flush_activity_once(state: &GatewayState) -> Result<bool, String> {
-    let Some(ref cp) = state.control_plane else {
-        return Ok(false);
-    };
-    let Some(batch) = state.take_activity_batch() else {
+    let (Some(ref cp), Some(batch)) = (&state.control_plane, state.take_activity_batch()) else {
         return Ok(false);
     };
     cp.flush_activity(&batch).await?;
@@ -174,71 +167,50 @@ pub fn spawn_background_tasks(
     if state.control_plane.is_none() {
         return Vec::new();
     }
-
-    let mut handles = Vec::with_capacity(2);
-
-    // 1. Background routing snapshot poller.
-    {
-        let st = Arc::clone(&state);
-        let mut rx = shutdown_rx.clone();
-        let interval = st
-            .config
-            .snapshot_poll_interval
-            .max(Duration::from_millis(25));
-        handles.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        match sync_snapshot_once(&st).await {
-                            Ok(true) => debug!(revision = st.current_revision(), "applied gateway routing snapshot"),
-                            Ok(false) => {}
-                            Err(err) => warn!(error = %err, "gateway snapshot poll failed"),
-                        }
-                    }
-                    _ = rx.changed() => {
-                        if *rx.borrow() {
-                            break;
-                        }
-                    }
-                }
+    let st_poll = Arc::clone(&state);
+    let mut rx_poll = shutdown_rx.clone();
+    let poll_iv = st_poll
+        .config
+        .snapshot_poll_interval
+        .max(Duration::from_millis(25));
+    let poll_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(poll_iv);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => match sync_snapshot_once(&st_poll).await {
+                    Ok(true) => debug!(revision = st_poll.current_revision(), "applied gateway routing snapshot"),
+                    Ok(false) => {}
+                    Err(err) => warn!(error = %err, "gateway snapshot poll failed"),
+                },
+                _ = rx_poll.changed() => if *rx_poll.borrow() { break; },
             }
-        }));
-    }
+        }
+    });
 
-    // 2. Background batched activity flusher (every 15-30s + final flush on shutdown).
-    {
-        let st = Arc::clone(&state);
-        let mut rx = shutdown_rx;
-        let interval = st
-            .config
-            .activity_flush_interval
-            .clamp(Duration::from_secs(1), Duration::from_secs(300));
-        handles.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Skip immediate tick at t=0 so the first flush happens after the first window.
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        if let Err(err) = flush_activity_once(&st).await {
-                            warn!(error = %err, "gateway activity flush failed");
-                        }
+    let mut rx_flush = shutdown_rx;
+    let flush_iv = state
+        .config
+        .activity_flush_interval
+        .clamp(Duration::from_secs(1), Duration::from_secs(300));
+    let flush_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(flush_iv);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => if let Err(err) = flush_activity_once(&state).await {
+                    warn!(error = %err, "gateway activity flush failed");
+                },
+                _ = rx_flush.changed() => if *rx_flush.borrow() {
+                    if let Err(err) = flush_activity_once(&state).await {
+                        warn!(error = %err, "final gateway activity flush failed");
                     }
-                    _ = rx.changed() => {
-                        if *rx.borrow() {
-                            if let Err(err) = flush_activity_once(&st).await {
-                                warn!(error = %err, "final gateway activity flush failed");
-                            }
-                            break;
-                        }
-                    }
-                }
+                    break;
+                },
             }
-        }));
-    }
+        }
+    });
 
-    handles
+    vec![poll_handle, flush_handle]
 }

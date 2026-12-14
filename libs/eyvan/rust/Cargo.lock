@@ -348,6 +348,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "eyvan-common"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "eyvan-gateway"
 version = "0.1.0"
 dependencies = [
@@ -355,19 +370,20 @@ dependencies = [
  "blake2",
  "bytes",
  "clap",
+ "eyvan-common",
  "futures-util",
  "http",
  "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "itoa",
  "reqwest",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2",
- "subtle",
+ "smallvec",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -382,8 +398,8 @@ version = "0.0.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "bytes",
  "clap",
+ "eyvan-common",
  "futures-util",
  "getrandom 0.3.4",
  "libc",
@@ -393,7 +409,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "shlex",
- "subtle",
  "thiserror",
  "time",
  "tokio",
@@ -408,6 +423,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "eyvan-common",
  "flate2",
  "form_urlencoded",
  "libc",
@@ -417,7 +433,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "subtle",
  "tokio",
  "tower-http",
  "tower-service",

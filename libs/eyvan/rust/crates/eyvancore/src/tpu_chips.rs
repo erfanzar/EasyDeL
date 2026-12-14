@@ -25,15 +25,14 @@ pub fn allowed_chip_counts(chips_per_host: i64) -> Vec<i64> {
 /// Return every host-local chip set of size `count` one process can hold, best-first.
 fn blocks(count: i64, chips_per_host: i64) -> Vec<Vec<i64>> {
     if count == 1 && chips_per_host >= 1 {
-        return (0..chips_per_host).map(|chip| vec![chip]).collect();
+        (0..chips_per_host).map(|chip| vec![chip]).collect()
+    } else if count == chips_per_host && allowed_chip_counts(chips_per_host).contains(&count) {
+        vec![(0..chips_per_host).collect()]
+    } else if count == 2 && chips_per_host == 4 {
+        RING_PAIRS_4.iter().map(|&(a, b)| vec![a, b]).collect()
+    } else {
+        Vec::new()
     }
-    if count == chips_per_host && allowed_chip_counts(chips_per_host).contains(&count) {
-        return vec![(0..chips_per_host).collect()];
-    }
-    if count == 2 && chips_per_host == 4 {
-        return RING_PAIRS_4.iter().map(|&(a, b)| vec![a, b]).collect();
-    }
-    Vec::new()
 }
 
 /// Return why a chip request cannot be satisfied on this slice shape, or `None`.
@@ -63,29 +62,22 @@ pub fn chip_request_error(
     if indexes.len() as i64 != count {
         return Some("chips must equal the number of chips_indexes".to_string());
     }
-    if let Some(&bad) = indexes
-        .iter()
-        .find(|&&index| index >= total_chips || index < 0)
-    {
+    if let Some(&bad) = indexes.iter().find(|&&i| i >= total_chips || i < 0) {
         return Some(format!(
             "chip index {bad} is outside this slice's chips 0..{}",
             total_chips - 1
         ));
     }
-    let mut hosts = FxHashSet::default();
-    for &index in indexes {
-        hosts.insert(index.div_euclid(chips_per_host));
-    }
-    if hosts.len() != 1 {
+    let host = indexes[0].div_euclid(chips_per_host);
+    if indexes
+        .iter()
+        .any(|&i| i.div_euclid(chips_per_host) != host)
+    {
         return Some(
             "chips_indexes must all be on one host (host = index // chips_per_host)".to_string(),
         );
     }
-    let host = *hosts.iter().next().expect("single host");
-    let mut local: Vec<i64> = indexes
-        .iter()
-        .map(|&index| index - host * chips_per_host)
-        .collect();
+    let mut local: Vec<i64> = indexes.iter().map(|&i| i - host * chips_per_host).collect();
     local.sort_unstable();
     if !blocks(count, chips_per_host).contains(&local) {
         let mut sorted_indexes = indexes.to_vec();
@@ -116,19 +108,14 @@ pub fn pick_chips(
     if let Some(indexes) = indexes {
         let mut wanted = indexes.to_vec();
         wanted.sort_unstable();
-        return if wanted.iter().all(|index| free.contains(index)) {
-            Some(wanted)
-        } else {
-            None
-        };
+        return wanted.iter().all(|i| free.contains(i)).then_some(wanted);
     }
     let candidate_blocks = blocks(count, chips_per_host);
     for host in 0..(total_chips / chips_per_host) {
         let base = host * chips_per_host;
         for block in &candidate_blocks {
-            let chips: Vec<i64> = block.iter().map(|&chip| base + chip).collect();
-            if chips.iter().all(|chip| free.contains(chip)) {
-                return Some(chips);
+            if block.iter().all(|&chip| free.contains(&(base + chip))) {
+                return Some(block.iter().map(|&chip| base + chip).collect());
             }
         }
     }
@@ -164,7 +151,6 @@ mod tests {
         let without_2 = set([0, 1, 3, 4, 5, 6, 7]);
         assert_eq!(pick_chips(&without_2, 2, Some(&[1, 2]), 8, 4), None);
 
-        // Diagonals refused
         assert!(chip_request_error(2, Some(&[0, 2]), 8, 4)
             .unwrap()
             .contains("neighbours"));

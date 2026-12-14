@@ -3,29 +3,44 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Shared routing snapshot store, bounded per-deployment prefix indices, and
-//! runtime activity/in-flight state with strict churn cleanup.
+//! Shared routing snapshot store, pre-baked anti-SSRF endpoints & headers,
+//! bounded per-deployment prefix indices, and lock-free atomic runtime state
+//! with strict churn cleanup.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+pub use eyvan_common::auth::constant_time_eq;
+use eyvan_common::auth::{decode_sha256_hex, sha256_bytes};
+use http::header::HeaderValue;
+use http::Uri;
 use http_body_util::Full;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::sync::Notify;
 
 use crate::metrics::GatewayMetrics;
 use crate::router::{PrefixLocalityIndex, RouterScoringWeights};
-use crate::ssrf::PinnedIpConnector;
+use crate::ssrf::{validate_and_pin_endpoint, PinnedEndpoint, PinnedIpConnector, SsrfError};
 use crate::sync::ControlPlaneClient;
 
-/// Snapshot payload returned by `GET /api/v1/internal/gateway/snapshot`.
+pub const UPSTREAM_PATHS: [&str; 5] = [
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/v1/messages",
+    "/v1/messages/count_tokens",
+];
+
+pub fn sha256_hex(secret: &str) -> String {
+    eyvan_common::auth::sha256_hex(secret.as_bytes())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewaySnapshot {
     pub revision: u64,
@@ -37,7 +52,6 @@ pub struct GatewaySnapshot {
     pub deployments: Vec<SnapshotDeployment>,
 }
 
-/// One routable managed-inference deployment in a control-plane snapshot.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SnapshotDeployment {
     pub id: String,
@@ -48,17 +62,17 @@ pub struct SnapshotDeployment {
     pub org_id: String,
     #[serde(default)]
     pub project_id: String,
-    #[serde(default = "default_active_state")]
+    #[serde(default = "def_active")]
     pub state: String,
     #[serde(default)]
     pub desired_replicas: i64,
-    #[serde(default = "default_one_u64")]
+    #[serde(default = "def_one")]
     pub revision: u64,
     #[serde(default)]
     pub created_at_epoch: Option<i64>,
     pub api_key_sha256: String,
     pub upstream_api_key: String,
-    #[serde(default = "default_engine")]
+    #[serde(default = "def_engine")]
     pub engine: String,
     #[serde(default)]
     pub model: String,
@@ -70,7 +84,7 @@ pub struct SnapshotDeployment {
     pub model_aliases: Vec<String>,
     #[serde(default)]
     pub max_num_seqs: Option<i64>,
-    #[serde(default = "default_cold_start_hold_timeout_s")]
+    #[serde(default = "def_hold")]
     pub cold_start_hold_timeout_s: u64,
     #[serde(default)]
     pub router_policy: SnapshotRouterPolicy,
@@ -78,26 +92,35 @@ pub struct SnapshotDeployment {
     pub replicas: Vec<SnapshotReplica>,
 }
 
+fn def_active() -> String {
+    "active".to_string()
+}
+const fn def_one() -> u64 {
+    1
+}
+fn def_engine() -> String {
+    "esurge".to_string()
+}
+const fn def_hold() -> u64 {
+    300
+}
+
 impl SnapshotDeployment {
     pub fn effective_model_name(&self) -> &str {
         if !self.effective_served_name.is_empty() {
             &self.effective_served_name
-        } else if let Some(ref served) = self.served_model_name {
-            if !served.is_empty() {
-                return served;
-            }
-            &self.model
+        } else if let Some(s) = self.served_model_name.as_deref().filter(|s| !s.is_empty()) {
+            s
         } else {
             &self.model
         }
     }
 
-    /// Exact parity with `InferenceEngineSpec.matches_model(requested_model)`.
-    pub fn matches_model(&self, requested_model: &str) -> bool {
-        let target = requested_model.trim();
-        target == self.effective_model_name()
-            || target == self.model
-            || self.model_aliases.iter().any(|alias| alias == target)
+    pub fn matches_model(&self, requested: &str) -> bool {
+        let t = requested.trim();
+        t == self.effective_model_name()
+            || t == self.model
+            || self.model_aliases.iter().any(|a| a == t)
     }
 
     pub fn has_routable_replica(&self) -> bool {
@@ -130,23 +153,6 @@ impl std::fmt::Debug for SnapshotDeployment {
     }
 }
 
-fn default_active_state() -> String {
-    "active".to_string()
-}
-
-const fn default_one_u64() -> u64 {
-    1
-}
-
-fn default_engine() -> String {
-    "esurge".to_string()
-}
-
-const fn default_cold_start_hold_timeout_s() -> u64 {
-    300
-}
-
-/// Router policy parameters serialized from `InferenceRouterPolicy`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnapshotRouterPolicy {
@@ -165,16 +171,17 @@ pub struct SnapshotRouterPolicy {
 
 impl Default for SnapshotRouterPolicy {
     fn default() -> Self {
+        let w = RouterScoringWeights::default();
         Self {
             prefix_chunk_chars: 256,
             prefix_ttl_s: 300.0,
             prefix_max_entries: 50_000,
-            weight_prefix_hit: 0.45,
-            weight_load: 0.30,
-            weight_kv_pressure: 0.20,
-            weight_ttft: 0.05,
-            kv_soft_limit: 0.85,
-            preemption_warn_penalty: 0.35,
+            weight_prefix_hit: w.weight_prefix_hit,
+            weight_load: w.weight_load,
+            weight_kv_pressure: w.weight_kv_pressure,
+            weight_ttft: w.weight_ttft,
+            kv_soft_limit: w.kv_soft_limit,
+            preemption_warn_penalty: w.preemption_warn_penalty,
             max_connect_retries: 2,
             request_timeout_s: 600.0,
         }
@@ -195,7 +202,6 @@ impl SnapshotRouterPolicy {
     }
 }
 
-/// One replica in a control-plane routing snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotReplica {
     pub replica_id: String,
@@ -210,7 +216,6 @@ pub struct SnapshotReplica {
     pub telemetry: SnapshotReplicaTelemetry,
 }
 
-/// Latest replica telemetry metrics in a control-plane routing snapshot.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnapshotReplicaTelemetry {
@@ -221,7 +226,6 @@ pub struct SnapshotReplicaTelemetry {
     pub max_generation_slots: Option<i64>,
 }
 
-/// Batched activity payload posted to `POST /api/v1/internal/gateway/activity`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityBatchPayload {
     pub gateway_id: String,
@@ -230,7 +234,6 @@ pub struct ActivityBatchPayload {
     pub replicas: Vec<ReplicaActivityItem>,
 }
 
-/// Per-deployment activity rollup for one flush window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeploymentActivityItem {
     pub deployment_id: String,
@@ -240,7 +243,6 @@ pub struct DeploymentActivityItem {
     pub prefix_hit_sum: f64,
 }
 
-/// Per-replica activity rollup for one flush window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplicaActivityItem {
     pub deployment_id: String,
@@ -251,63 +253,175 @@ pub struct ReplicaActivityItem {
     pub error_count: u64,
 }
 
-/// Compute lowercase hex SHA-256 of `secret`.
-pub fn sha256_hex(secret: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(secret.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
+#[inline]
+fn atomic_f64_update(slot: &AtomicU64, mut f: impl FnMut(f64) -> f64) {
+    let mut cur = slot.load(Ordering::Relaxed);
+    while let Err(actual) = slot.compare_exchange_weak(
+        cur,
+        f(f64::from_bits(cur)).to_bits(),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = actual;
     }
-    out
 }
 
-/// Constant-time comparison of two ASCII/UTF-8 byte slices.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+pub(crate) struct DeploymentRuntime {
+    pub deployment_id: Arc<str>,
+    pub is_live: AtomicBool,
+    pub dirty: AtomicBool,
+    pub last_request_epoch_ms: AtomicI64,
+    pub request_count: AtomicU64,
+    pub error_count: AtomicU64,
+    pub prefix_hit_bits: AtomicU64,
+}
+
+impl DeploymentRuntime {
+    fn new(id: &str) -> Self {
+        Self {
+            deployment_id: Arc::from(id),
+            is_live: AtomicBool::new(true),
+            dirty: AtomicBool::new(false),
+            last_request_epoch_ms: AtomicI64::new(0),
+            request_count: AtomicU64::new(0),
+            error_count: AtomicU64::new(0),
+            prefix_hit_bits: AtomicU64::new(0.0_f64.to_bits()),
+        }
     }
-    bool::from(a.ct_eq(b))
+
+    #[inline]
+    pub fn record(&self, now_ms: i64, prefix_hit: f64, is_error: bool) {
+        if !self.is_live.load(Ordering::Acquire) {
+            return;
+        }
+        self.last_request_epoch_ms
+            .fetch_max(now_ms, Ordering::Relaxed);
+        self.request_count.fetch_add(1, Ordering::Relaxed);
+        if is_error {
+            self.error_count.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let d = prefix_hit.clamp(0.0, 1.0);
+            if d > 0.0 && d.is_finite() {
+                atomic_f64_update(&self.prefix_hit_bits, |cur| cur + d);
+            }
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) struct ReplicaRuntime {
+    pub replica_id: Arc<str>,
+    pub deployment_id: RwLock<Arc<str>>,
+    pub is_live: AtomicBool,
+    pub inflight: AtomicI64,
+    pub ttft_bits: AtomicU64,
+    pub dirty: AtomicBool,
+    pub request_count: AtomicU64,
+    pub error_count: AtomicU64,
+}
+
+impl ReplicaRuntime {
+    fn new(replica_id: &str, deployment_id: Arc<str>) -> Self {
+        Self {
+            replica_id: Arc::from(replica_id),
+            deployment_id: RwLock::new(deployment_id),
+            is_live: AtomicBool::new(true),
+            inflight: AtomicI64::new(0),
+            ttft_bits: AtomicU64::new(f64::NAN.to_bits()),
+            dirty: AtomicBool::new(false),
+            request_count: AtomicU64::new(0),
+            error_count: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn ttft_ms(&self) -> Option<f64> {
+        let v = f64::from_bits(self.ttft_bits.load(Ordering::Relaxed));
+        (!v.is_nan()).then_some(v)
+    }
+
+    #[inline]
+    pub fn record_ttft(&self, ttft_ms: f64) {
+        if self.is_live.load(Ordering::Acquire) {
+            atomic_f64_update(&self.ttft_bits, |p| {
+                if p.is_nan() {
+                    ttft_ms
+                } else {
+                    0.3 * ttft_ms + 0.7 * p
+                }
+            });
+        }
+    }
+
+    #[inline]
+    pub fn record_activity(&self, is_error: bool) {
+        if !self.is_live.load(Ordering::Acquire) {
+            return;
+        }
+        self.request_count.fetch_add(1, Ordering::Relaxed);
+        if is_error {
+            self.error_count.fetch_add(1, Ordering::Relaxed);
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) struct BakedEndpoint {
+    pub host_header: Option<HeaderValue>,
+    pub replica_id_hdr: Option<HeaderValue>,
+    pub uris: [Result<Uri, String>; 5],
+}
+
+fn bake_endpoint(pinned: &PinnedEndpoint, replica_id: &str) -> BakedEndpoint {
+    let authority = match pinned.pinned_ip {
+        IpAddr::V4(v4) => format!("{v4}:{}", pinned.port),
+        IpAddr::V6(v6) => format!("[{v6}]:{}", pinned.port),
+    };
+    let base = pinned.base_path.trim_end_matches('/');
+    BakedEndpoint {
+        host_header: HeaderValue::from_str(&pinned.host_header).ok(),
+        replica_id_hdr: HeaderValue::from_str(replica_id).ok(),
+        uris: std::array::from_fn(|i| {
+            let p = UPSTREAM_PATHS[i];
+            format!("{}://{authority}{base}{p}", pinned.scheme)
+                .parse::<Uri>()
+                .map_err(|e| format!("failed to build upstream URI: {e}"))
+        }),
+    }
+}
+
+pub(crate) struct PreparedReplica {
+    pub replica_id: Arc<str>,
+    pub endpoint_url: String,
+    pub pinned_cell_ip: Option<String>,
+    pub is_preemption_warn: bool,
+    pub running_requests: i64,
+    pub waiting_requests: i64,
+    pub capacity_seqs: i64,
+    pub kv_cache_utilization: Option<f64>,
+    pub telemetry_ttft_ms: Option<f64>,
+    pub baked: Result<BakedEndpoint, SsrfError>,
+    pub runtime: Arc<ReplicaRuntime>,
+}
+
+pub(crate) struct PreparedDeployment {
+    pub dep: Arc<SnapshotDeployment>,
+    pub api_key_sha256_bytes: Option<[u8; 32]>,
+    pub runtime: Arc<DeploymentRuntime>,
+    pub prefix_index: Arc<Mutex<PrefixLocalityIndex>>,
+    pub prepared_replicas: Vec<PreparedReplica>,
+    pub hdr_dep_id: Option<HeaderValue>,
+    pub hdr_dep_slug: Option<HeaderValue>,
+    pub hdr_upstream_auth: Option<HeaderValue>,
+    pub hdr_upstream_x_api_key: Option<HeaderValue>,
 }
 
 #[derive(Default)]
 struct SnapshotStore {
-    revision: u64,
-    deployments_by_id: HashMap<String, Arc<SnapshotDeployment>>,
-    /// Map lowercase SHA-256 hex digest -> deployment ID for O(1) lookup,
-    /// followed by constant-time verification against `dep.api_key_sha256`.
-    key_sha_to_id: HashMap<String, String>,
-    /// Track known replica IDs per deployment so vanished replicas are pruned.
-    deployment_replicas: HashMap<String, HashSet<String>>,
-    /// Flattened set of all currently live (non-draining/non-terminated) replica IDs.
-    live_replicas: HashSet<String>,
+    deployments_by_id: HashMap<String, Arc<PreparedDeployment>>,
+    key_sha_to_dep: HashMap<[u8; 32], Arc<PreparedDeployment>>,
 }
 
-#[derive(Default)]
-struct DeploymentActivityAccum {
-    last_request_epoch_ms: i64,
-    request_count: u64,
-    error_count: u64,
-    prefix_hit_sum: f64,
-}
-
-#[derive(Default)]
-struct ReplicaActivityAccum {
-    deployment_id: String,
-    request_count: u64,
-    error_count: u64,
-}
-
-#[derive(Default)]
-struct RuntimeStats {
-    router_ttft_ms: HashMap<String, f64>,
-    pending_deployments: HashMap<String, DeploymentActivityAccum>,
-    pending_replicas: HashMap<String, ReplicaActivityAccum>,
-}
-
-/// Configuration knobs for [`GatewayState`].
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub gateway_id: String,
@@ -325,11 +439,7 @@ pub struct GatewayState {
     pub http_client: Client<PinnedIpConnector, Full<Bytes>>,
     pub control_plane: Option<ControlPlaneClient>,
     snapshot: RwLock<SnapshotStore>,
-    /// Sharded per-deployment prefix locality indices; pruned on deployment removal.
-    prefix_indices: RwLock<HashMap<String, Arc<Mutex<PrefixLocalityIndex>>>>,
-    /// Per-replica lock-free atomic in-flight counters; pruned on replica removal.
-    inflight_counters: RwLock<HashMap<String, Arc<AtomicI64>>>,
-    stats: RwLock<RuntimeStats>,
+    replica_runtimes: RwLock<HashMap<Arc<str>, Arc<ReplicaRuntime>>>,
     snapshot_notify: Notify,
     request_seq: AtomicI64,
     applied_revision: AtomicU64,
@@ -345,16 +455,13 @@ impl GatewayState {
             .pool_max_idle_per_host(512)
             .http1_read_buf_exact_size(4 * 1024)
             .build(connector);
-
         Self {
             config,
             metrics: Arc::new(GatewayMetrics::new()),
             http_client,
             control_plane,
             snapshot: RwLock::new(SnapshotStore::default()),
-            prefix_indices: RwLock::new(HashMap::new()),
-            inflight_counters: RwLock::new(HashMap::new()),
-            stats: RwLock::new(RuntimeStats::default()),
+            replica_runtimes: RwLock::new(HashMap::new()),
             snapshot_notify: Notify::new(),
             request_seq: AtomicI64::new(1),
             applied_revision: AtomicU64::new(0),
@@ -365,547 +472,361 @@ impl GatewayState {
     pub fn now_monotonic_secs(&self) -> f64 {
         self.start_instant.elapsed().as_secs_f64()
     }
-
     pub fn now_epoch_ms() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64)
     }
-
     pub fn next_tie_break_seed(&self) -> i64 {
         self.request_seq.fetch_add(1, Ordering::Relaxed)
     }
-
     pub fn current_revision(&self) -> u64 {
         self.applied_revision.load(Ordering::Acquire)
     }
 
-    /// Authenticate a presented deployment API key using SHA-256 lookup + constant-time verification.
-    pub fn authenticate_api_key(&self, presented_key: &str) -> Option<Arc<SnapshotDeployment>> {
-        if presented_key.is_empty() {
+    pub(crate) fn authenticate_prepared(&self, key: &str) -> Option<Arc<PreparedDeployment>> {
+        if key.is_empty() {
             return None;
         }
-        let presented_digest = sha256_hex(presented_key);
+        let digest = sha256_bytes(key.as_bytes());
         let store = self.snapshot.read().expect("snapshot lock poisoned");
-        let dep_id = store.key_sha_to_id.get(&presented_digest)?;
-        let dep = store.deployments_by_id.get(dep_id)?;
-        if !constant_time_eq(presented_digest.as_bytes(), dep.api_key_sha256.as_bytes()) {
-            return None;
-        }
-        Some(Arc::clone(dep))
+        let prep = store.key_sha_to_dep.get(&digest)?;
+        let expected = prep.api_key_sha256_bytes.as_ref()?;
+        constant_time_eq(&digest, expected).then(|| Arc::clone(prep))
     }
 
-    /// Fetch the latest snapshot view of a deployment by ID.
-    pub fn get_deployment(&self, deployment_id: &str) -> Option<Arc<SnapshotDeployment>> {
-        let store = self.snapshot.read().expect("snapshot lock poisoned");
-        store.deployments_by_id.get(deployment_id).map(Arc::clone)
-    }
-
-    /// Check whether a deployment is currently routable in the active snapshot.
-    pub fn is_deployment_live(&self, deployment_id: &str) -> bool {
+    pub(crate) fn get_prepared_deployment(&self, id: &str) -> Option<Arc<PreparedDeployment>> {
         self.snapshot
             .read()
             .expect("snapshot lock poisoned")
             .deployments_by_id
-            .contains_key(deployment_id)
-    }
-
-    /// Check whether a replica is currently live (not draining/terminated/vanished).
-    pub fn is_replica_live(&self, replica_id: &str) -> bool {
-        self.snapshot
-            .read()
-            .expect("snapshot lock poisoned")
-            .live_replicas
-            .contains(replica_id)
+            .get(id)
+            .map(Arc::clone)
     }
 
     /// Apply a fresh control-plane snapshot, immediately evicting draining/terminated/removed
     /// replicas and deleted deployments from every in-memory map.
-    pub fn apply_snapshot(&self, snap: GatewaySnapshot) {
+    pub fn apply_snapshot(&self, mut snap: GatewaySnapshot) {
         if snap.unchanged {
             return;
         }
 
-        let mut new_deployments: HashMap<String, Arc<SnapshotDeployment>> =
-            HashMap::with_capacity(snap.deployments.len());
-        let mut new_key_map: HashMap<String, String> =
-            HashMap::with_capacity(snap.deployments.len());
-        let mut new_dep_replicas: HashMap<String, HashSet<String>> =
-            HashMap::with_capacity(snap.deployments.len());
-        let mut all_live_replicas: HashSet<String> = HashSet::new();
-
-        // Track replicas that transitioned to non-routable draining/terminated states.
-        let mut evict_replicas_by_dep: Vec<(String, Vec<String>)> = Vec::new();
-
-        for mut dep in snap.deployments {
+        for dep in &mut snap.deployments {
             dep.api_key_sha256 = dep.api_key_sha256.trim().to_ascii_lowercase();
-            let dep_id = dep.id.clone();
-            let mut active_set = HashSet::with_capacity(dep.replicas.len());
-            let mut evict_list = Vec::new();
-            for rep in &dep.replicas {
-                if matches!(rep.state.as_str(), "draining" | "replacing" | "terminated") {
-                    evict_list.push(rep.replica_id.clone());
-                } else {
-                    active_set.insert(rep.replica_id.clone());
-                    all_live_replicas.insert(rep.replica_id.clone());
-                }
-            }
-            if !evict_list.is_empty() {
-                evict_replicas_by_dep.push((dep_id.clone(), evict_list));
-            }
-            new_key_map.insert(dep.api_key_sha256.clone(), dep_id.clone());
-            new_dep_replicas.insert(dep_id.clone(), active_set);
-            new_deployments.insert(dep_id, Arc::new(dep));
         }
+        let all_live: HashSet<&str> = snap
+            .deployments
+            .iter()
+            .flat_map(|d| &d.replicas)
+            .filter(|r| !matches!(r.state.as_str(), "draining" | "replacing" | "terminated"))
+            .map(|r| r.replica_id.as_str())
+            .collect();
 
-        let removed_deployments: Vec<String>;
-        let mut vanished_replicas_by_dep: Vec<(String, Vec<String>)> = Vec::new();
+        let mut live_rt: HashMap<String, Arc<ReplicaRuntime>> = HashMap::new();
         {
-            let mut store = self.snapshot.write().expect("snapshot lock poisoned");
-            removed_deployments = store
-                .deployments_by_id
-                .keys()
-                .filter(|id| !new_deployments.contains_key(*id))
-                .cloned()
-                .collect();
-
-            for (dep_id, old_reps) in &store.deployment_replicas {
-                if let Some(new_reps) = new_dep_replicas.get(dep_id) {
-                    let vanished: Vec<String> = old_reps
-                        .iter()
-                        .filter(|rid| !new_reps.contains(*rid))
-                        .cloned()
-                        .collect();
-                    if !vanished.is_empty() {
-                        vanished_replicas_by_dep.push((dep_id.clone(), vanished));
-                    }
-                }
-            }
-
-            store.revision = snap.revision;
-            store.deployments_by_id = new_deployments.clone();
-            store.key_sha_to_id = new_key_map;
-            store.deployment_replicas = new_dep_replicas;
-            store.live_replicas = all_live_replicas.clone();
-        }
-
-        // Prune PrefixLocalityIndex entries for deleted deployments and draining/vanished replicas.
-        let total_prefix_entries = {
-            let mut indices = self
-                .prefix_indices
+            let mut runtimes = self
+                .replica_runtimes
                 .write()
-                .expect("prefix index lock poisoned");
-            for dep_id in &removed_deployments {
-                indices.remove(dep_id);
-            }
-            indices.retain(|dep_id, _| new_deployments.contains_key(dep_id));
-
-            for (dep_id, rids) in evict_replicas_by_dep
-                .into_iter()
-                .chain(vanished_replicas_by_dep.into_iter())
-            {
-                if let Some(idx_lock) = indices.get(&dep_id) {
-                    let mut idx = idx_lock.lock().expect("per-deployment index lock poisoned");
-                    for rid in rids {
-                        idx.invalidate_replica(&rid);
-                    }
+                .expect("runtimes lock poisoned");
+            runtimes.retain(|rid, rt| {
+                if all_live.contains(rid.as_ref()) {
+                    return true;
                 }
-            }
-
-            // Reconcile policy bounds and prune any stale replica IDs that raced with an earlier snapshot.
-            for (dep_id, dep) in &new_deployments {
-                if let Some(idx_lock) = indices.get(dep_id) {
-                    let mut idx = idx_lock.lock().expect("per-deployment index lock poisoned");
-                    let want_ttl = dep.router_policy.prefix_ttl_s.max(1.0);
-                    let want_max = dep.router_policy.prefix_max_entries.max(64);
-                    if (idx.ttl_s() - want_ttl).abs() > f64::EPSILON
-                        || idx.max_entries() != want_max
-                    {
-                        *idx = PrefixLocalityIndex::new(want_ttl, want_max);
-                    } else {
-                        let stale_rids: Vec<String> = idx
-                            .tracked_replicas()
-                            .into_iter()
-                            .filter(|rid| !all_live_replicas.contains(rid))
-                            .collect();
-                        for rid in stale_rids {
-                            idx.invalidate_replica(&rid);
-                        }
-                    }
-                }
-            }
-
-            let mut total = 0usize;
-            for idx_lock in indices.values() {
-                total += idx_lock
-                    .lock()
-                    .expect("per-deployment index lock poisoned")
-                    .len();
-            }
-            if indices.is_empty() {
-                indices.shrink_to_fit();
-            }
-            total
-        };
-
-        // Pre-populate lock-free inflight counters for active replicas and retain only live or active ones.
-        {
-            let mut counters = self
-                .inflight_counters
-                .write()
-                .expect("inflight lock poisoned");
-            counters
-                .retain(|rid, c| all_live_replicas.contains(rid) || c.load(Ordering::Acquire) > 0);
-            for dep in new_deployments.values() {
-                for rep in &dep.replicas {
-                    if matches!(rep.state.as_str(), "ready" | "preemption_warn") {
-                        counters
-                            .entry(rep.replica_id.clone())
-                            .or_insert_with(|| Arc::new(AtomicI64::new(0)));
-                    }
-                }
-            }
-            if counters.is_empty() {
-                counters.shrink_to_fit();
-            }
-        }
-
-        // Retain only live deployments and live replicas in TTFT & pending activity maps.
-        {
-            let mut stats = self.stats.write().expect("stats lock poisoned");
-            stats
-                .router_ttft_ms
-                .retain(|rid, _| all_live_replicas.contains(rid));
-            stats
-                .pending_deployments
-                .retain(|dep_id, _| new_deployments.contains_key(dep_id));
-            stats.pending_replicas.retain(|rid, v| {
-                all_live_replicas.contains(rid) && new_deployments.contains_key(&v.deployment_id)
+                rt.is_live.store(false, Ordering::Release);
+                rt.ttft_bits.store(f64::NAN.to_bits(), Ordering::Relaxed);
+                rt.dirty.store(false, Ordering::Release);
+                rt.inflight.load(Ordering::Acquire) > 0
             });
-            if stats.router_ttft_ms.is_empty() {
-                stats.router_ttft_ms.shrink_to_fit();
+            for dep in &snap.deployments {
+                let dep_arc: Arc<str> = Arc::from(dep.id.as_str());
+                for rep in dep
+                    .replicas
+                    .iter()
+                    .filter(|r| matches!(r.state.as_str(), "ready" | "preemption_warn"))
+                {
+                    let rt = match runtimes.get(rep.replica_id.as_str()) {
+                        Some(existing) => {
+                            existing.is_live.store(true, Ordering::Release);
+                            *existing.deployment_id.write().expect("dep id lock") =
+                                Arc::clone(&dep_arc);
+                            Arc::clone(existing)
+                        }
+                        None => {
+                            let created = Arc::new(ReplicaRuntime::new(
+                                &rep.replica_id,
+                                Arc::clone(&dep_arc),
+                            ));
+                            runtimes.insert(Arc::clone(&created.replica_id), Arc::clone(&created));
+                            created
+                        }
+                    };
+                    live_rt.insert(rep.replica_id.clone(), rt);
+                }
             }
-            if stats.pending_deployments.is_empty() {
-                stats.pending_deployments.shrink_to_fit();
-            }
-            if stats.pending_replicas.is_empty() {
-                stats.pending_replicas.shrink_to_fit();
+            if runtimes.is_empty() {
+                runtimes.shrink_to_fit();
             }
         }
+        drop(all_live);
+
+        let (dep_count, total_prefix_entries) = {
+            let mut store = self.snapshot.write().expect("snapshot lock poisoned");
+            let mut new_deps = HashMap::with_capacity(snap.deployments.len());
+            let mut new_keys = HashMap::with_capacity(snap.deployments.len());
+
+            for dep in snap.deployments {
+                let dep_id = dep.id.clone();
+                let want_ttl = dep.router_policy.prefix_ttl_s.max(1.0);
+                let want_max = dep.router_policy.prefix_max_entries.max(64);
+                let active_reps: HashSet<&str> = dep
+                    .replicas
+                    .iter()
+                    .filter(|r| {
+                        !matches!(r.state.as_str(), "draining" | "replacing" | "terminated")
+                    })
+                    .map(|r| r.replica_id.as_str())
+                    .collect();
+                let old_prep = store.deployments_by_id.get(&dep_id);
+
+                let runtime = old_prep.map_or_else(
+                    || Arc::new(DeploymentRuntime::new(&dep_id)),
+                    |p| {
+                        p.runtime.is_live.store(true, Ordering::Release);
+                        Arc::clone(&p.runtime)
+                    },
+                );
+                let prefix_index = match old_prep {
+                    Some(prev) => {
+                        let mut idx = prev.prefix_index.lock().expect("index lock poisoned");
+                        if (idx.ttl_s() - want_ttl).abs() > f64::EPSILON
+                            || idx.max_entries() != want_max
+                        {
+                            *idx = PrefixLocalityIndex::new(want_ttl, want_max);
+                        } else {
+                            for rid in idx.tracked_replicas() {
+                                if !active_reps.contains(rid.as_ref()) {
+                                    idx.invalidate_replica(&rid);
+                                }
+                            }
+                        }
+                        drop(idx);
+                        Arc::clone(&prev.prefix_index)
+                    }
+                    None => Arc::new(Mutex::new(PrefixLocalityIndex::new(want_ttl, want_max))),
+                };
+
+                let default_cap = dep.max_num_seqs.unwrap_or(32).max(1);
+                let prepared_replicas = dep
+                    .replicas
+                    .iter()
+                    .filter(|r| matches!(r.state.as_str(), "ready" | "preemption_warn"))
+                    .filter_map(|rep| {
+                        let url = rep
+                            .endpoint_url
+                            .as_deref()
+                            .filter(|u| !u.trim().is_empty())?;
+                        let baked = validate_and_pin_endpoint(
+                            url,
+                            rep.pinned_cell_ip.as_deref(),
+                            self.config.allow_loopback_upstreams,
+                        )
+                        .map(|p| bake_endpoint(&p, &rep.replica_id));
+                        let rt = &live_rt[&rep.replica_id];
+                        Some(PreparedReplica {
+                            replica_id: Arc::clone(&rt.replica_id),
+                            endpoint_url: url.to_string(),
+                            pinned_cell_ip: rep.pinned_cell_ip.clone(),
+                            is_preemption_warn: rep.state == "preemption_warn",
+                            running_requests: rep.telemetry.running_requests,
+                            waiting_requests: rep.telemetry.waiting_requests,
+                            capacity_seqs: rep
+                                .telemetry
+                                .max_generation_slots
+                                .unwrap_or(default_cap)
+                                .max(1),
+                            kv_cache_utilization: rep.telemetry.kv_cache_utilization,
+                            telemetry_ttft_ms: rep.telemetry.ttft_ms_ewma,
+                            baked,
+                            runtime: Arc::clone(rt),
+                        })
+                    })
+                    .collect();
+
+                let sha = decode_sha256_hex(&dep.api_key_sha256);
+                let prep = Arc::new(PreparedDeployment {
+                    hdr_dep_id: HeaderValue::from_str(&dep.id).ok(),
+                    hdr_dep_slug: HeaderValue::from_str(&dep.slug).ok(),
+                    hdr_upstream_auth: HeaderValue::from_str(&format!(
+                        "Bearer {}",
+                        dep.upstream_api_key
+                    ))
+                    .ok(),
+                    hdr_upstream_x_api_key: HeaderValue::from_str(&dep.upstream_api_key).ok(),
+                    dep: Arc::new(dep),
+                    api_key_sha256_bytes: sha,
+                    runtime,
+                    prefix_index,
+                    prepared_replicas,
+                });
+                if let Some(s) = sha {
+                    new_keys.insert(s, Arc::clone(&prep));
+                }
+                new_deps.insert(dep_id, prep);
+            }
+
+            for (old_id, old_prep) in &store.deployments_by_id {
+                if !new_deps.contains_key(old_id) {
+                    old_prep.runtime.is_live.store(false, Ordering::Release);
+                    old_prep.runtime.dirty.store(false, Ordering::Release);
+                }
+            }
+
+            let dep_count = new_deps.len();
+            let total = new_deps
+                .values()
+                .map(|p| p.prefix_index.lock().expect("index lock poisoned").len())
+                .sum();
+            store.deployments_by_id = new_deps;
+            store.key_sha_to_dep = new_keys;
+            if dep_count == 0 {
+                store.deployments_by_id.shrink_to_fit();
+                store.key_sha_to_dep.shrink_to_fit();
+            }
+            (dep_count, total)
+        };
 
         self.applied_revision
             .store(snap.revision, Ordering::Release);
         self.metrics
-            .set_snapshot_stats(snap.revision, new_deployments.len(), total_prefix_entries);
+            .set_snapshot_stats(snap.revision, dep_count, total_prefix_entries);
         self.snapshot_notify.notify_waiters();
     }
 
-    /// Obtain (or lazily create) the sharded prefix index for `deployment`.
-    pub fn prefix_index_for(
+    pub(crate) fn record_prefix_route_prepared(
         &self,
-        deployment: &SnapshotDeployment,
-    ) -> Arc<Mutex<PrefixLocalityIndex>> {
-        let want_ttl = deployment.router_policy.prefix_ttl_s.max(1.0);
-        let want_max = deployment.router_policy.prefix_max_entries.max(64);
-        {
-            let indices = self
-                .prefix_indices
-                .read()
-                .expect("prefix index lock poisoned");
-            if let Some(existing) = indices.get(&deployment.id) {
-                let idx = existing.lock().expect("per-deployment index lock poisoned");
-                if (idx.ttl_s() - want_ttl).abs() <= f64::EPSILON && idx.max_entries() == want_max {
-                    return Arc::clone(existing);
-                }
-            }
-        }
-        let mut indices = self
-            .prefix_indices
-            .write()
-            .expect("prefix index lock poisoned");
-        let entry = indices
-            .entry(deployment.id.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(PrefixLocalityIndex::new(want_ttl, want_max))));
-        {
-            let mut idx = entry.lock().expect("per-deployment index lock poisoned");
-            if (idx.ttl_s() - want_ttl).abs() > f64::EPSILON || idx.max_entries() != want_max {
-                *idx = PrefixLocalityIndex::new(want_ttl, want_max);
-            }
-        }
-        Arc::clone(entry)
-    }
-
-    /// Record routed prefix chunks and update the Prometheus index-size gauge in O(1).
-    /// No-op if the deployment or replica was evicted while the request was in flight.
-    pub fn record_prefix_route(
-        &self,
-        deployment: &SnapshotDeployment,
+        prep: &PreparedDeployment,
         chunk_hashes: &[[u8; 8]],
-        replica_id: &str,
+        rep_rt: &ReplicaRuntime,
     ) {
-        if chunk_hashes.is_empty() {
+        if chunk_hashes.is_empty()
+            || !prep.runtime.is_live.load(Ordering::Acquire)
+            || !rep_rt.is_live.load(Ordering::Acquire)
+        {
             return;
         }
-        {
-            let store = self.snapshot.read().expect("snapshot lock poisoned");
-            let is_live = store
-                .deployment_replicas
-                .get(&deployment.id)
-                .is_some_and(|reps| reps.contains(replica_id));
-            if !is_live {
-                return;
-            }
-        }
-        let idx_lock = self.prefix_index_for(deployment);
-        let delta = {
-            let mut idx = idx_lock.lock().expect("per-deployment index lock poisoned");
-            let before = idx.len() as isize;
-            idx.record_route(chunk_hashes, replica_id, self.now_monotonic_secs());
-            (idx.len() as isize) - before
-        };
-        self.metrics.add_prefix_index_entries(delta);
+        let mut idx = prep.prefix_index.lock().expect("index lock poisoned");
+        let before = idx.len() as isize;
+        idx.record_route(chunk_hashes, &rep_rt.replica_id, self.now_monotonic_secs());
+        self.metrics
+            .add_prefix_index_entries((idx.len() as isize) - before);
     }
 
-    /// Return current number of tracked deployment prefix indices (used in leak tests).
-    pub fn prefix_index_deployment_count(&self) -> usize {
-        self.prefix_indices
-            .read()
-            .expect("prefix index lock poisoned")
-            .len()
-    }
-
-    /// Return total indexed prefix chunk entries across all deployments (used in leak tests).
-    pub fn total_prefix_index_entries(&self) -> usize {
-        let indices = self
-            .prefix_indices
-            .read()
-            .expect("prefix index lock poisoned");
-        indices
-            .values()
-            .map(|l| l.lock().expect("per-deployment index lock poisoned").len())
-            .sum()
-    }
-
-    /// Return current tracked TTFT replica count (used in leak tests).
-    pub fn tracked_ttft_replica_count(&self) -> usize {
-        self.stats
-            .read()
-            .expect("stats lock poisoned")
-            .router_ttft_ms
-            .len()
-    }
-
-    /// Return current number of replicas with non-zero active in-flight requests (used in leak tests).
     pub fn tracked_inflight_replica_count(&self) -> usize {
-        self.inflight_counters
+        self.replica_runtimes
             .read()
-            .expect("inflight lock poisoned")
+            .expect("runtimes lock")
             .values()
-            .filter(|c| c.load(Ordering::Relaxed) > 0)
+            .filter(|rt| rt.inflight.load(Ordering::Relaxed) > 0)
             .count()
     }
 
-    /// Return total map size of `inflight_counters` including zero entries (used in leak tests).
-    pub fn inflight_map_len(&self) -> usize {
-        self.inflight_counters
-            .read()
-            .expect("inflight lock poisoned")
-            .len()
-    }
-
-    /// Return `(pending_deployments_len, pending_replicas_len)` (used in leak tests).
-    pub fn pending_activity_counts(&self) -> (usize, usize) {
-        let stats = self.stats.read().expect("stats lock poisoned");
-        (
-            stats.pending_deployments.len(),
-            stats.pending_replicas.len(),
-        )
-    }
-
-    pub fn replica_inflight(&self, replica_id: &str) -> i64 {
-        self.inflight_counters
-            .read()
-            .expect("inflight lock poisoned")
-            .get(replica_id)
-            .map_or(0, |c| c.load(Ordering::Relaxed).max(0))
-    }
-
-    pub fn replica_ttft_ms(&self, replica_id: &str) -> Option<f64> {
-        self.stats
-            .read()
-            .expect("stats lock poisoned")
-            .router_ttft_ms
-            .get(replica_id)
-            .copied()
-    }
-
-    fn inflight_counter_for(&self, replica_id: &str) -> Arc<AtomicI64> {
-        {
-            let counters = self
-                .inflight_counters
-                .read()
-                .expect("inflight lock poisoned");
-            if let Some(c) = counters.get(replica_id) {
-                return Arc::clone(c);
-            }
-        }
-        let mut counters = self
-            .inflight_counters
-            .write()
-            .expect("inflight lock poisoned");
-        Arc::clone(
-            counters
-                .entry(replica_id.to_string())
-                .or_insert_with(|| Arc::new(AtomicI64::new(0))),
-        )
-    }
-
-    /// Increment in-flight counters lock-free and return an RAII guard that always releases on drop.
-    pub fn acquire_inflight(self: &Arc<Self>, replica_id: String) -> InflightGuard {
+    pub(crate) fn acquire_inflight_runtime(
+        self: &Arc<Self>,
+        runtime: Arc<ReplicaRuntime>,
+    ) -> InflightGuard {
         self.metrics.inc_active_streams();
-        let counter = self.inflight_counter_for(&replica_id);
-        counter.fetch_add(1, Ordering::AcqRel);
+        runtime.inflight.fetch_add(1, Ordering::AcqRel);
         InflightGuard {
             state: Arc::clone(self),
-            replica_id,
-            counter,
+            runtime,
             released: false,
         }
     }
 
-    fn maybe_prune_dead_inflight_counter(&self, replica_id: &str) {
-        if self.is_replica_live(replica_id) {
-            return;
+    fn prune_dead_runtime(&self, replica_id: &str) {
+        let mut map = self.replica_runtimes.write().expect("runtimes lock");
+        if map.get(replica_id).is_some_and(|rt| {
+            !rt.is_live.load(Ordering::Acquire) && rt.inflight.load(Ordering::Acquire) <= 0
+        }) {
+            map.remove(replica_id);
         }
-        let mut counters = self
-            .inflight_counters
-            .write()
-            .expect("inflight lock poisoned");
-        if !self.is_replica_live(replica_id) {
-            if let Some(c) = counters.get(replica_id) {
-                if c.load(Ordering::Acquire) <= 0 {
-                    counters.remove(replica_id);
-                }
-            }
-            if counters.is_empty() {
-                counters.shrink_to_fit();
-            }
+        if map.is_empty() {
+            map.shrink_to_fit();
         }
     }
 
-    /// Update per-replica TTFT EWMA (`0.3 * ttft + 0.7 * prev`, matching Python).
-    /// Skips map insertion if `replica_id` was evicted while the request was in flight.
-    pub fn record_ttft(&self, replica_id: &str, ttft_ms: f64) {
-        if !ttft_ms.is_finite() || ttft_ms < 0.0 {
-            return;
+    pub(crate) fn record_ttft_runtime(&self, runtime: &ReplicaRuntime, ttft_ms: f64) {
+        if ttft_ms.is_finite() && ttft_ms >= 0.0 {
+            self.metrics.record_ttft_ms(ttft_ms);
+            runtime.record_ttft(ttft_ms);
         }
-        self.metrics.record_ttft_ms(ttft_ms);
-        if !self.is_replica_live(replica_id) {
-            return;
-        }
-        let mut stats = self.stats.write().expect("stats lock poisoned");
-        stats
-            .router_ttft_ms
-            .entry(replica_id.to_string())
-            .and_modify(|prev| *prev = 0.3 * ttft_ms + 0.7 * *prev)
-            .or_insert(ttft_ms);
     }
 
-    /// Record batched activity counters for periodic flush to the control plane.
-    /// Skips re-inserting entries for evicted deployments or replicas.
-    pub fn record_activity(
+    pub(crate) fn record_activity_runtime(
         &self,
-        deployment_id: &str,
-        replica_id: Option<&str>,
+        dep_rt: &DeploymentRuntime,
+        rep_rt: Option<&ReplicaRuntime>,
         prefix_hit: f64,
         is_error: bool,
     ) {
-        let (dep_live, rep_live) = {
-            let store = self.snapshot.read().expect("snapshot lock poisoned");
-            let d = store.deployments_by_id.contains_key(deployment_id);
-            let r = replica_id.is_some_and(|rid| store.live_replicas.contains(rid));
-            (d, r)
-        };
-        if !dep_live && !rep_live {
-            return;
-        }
-
-        let now_ms = Self::now_epoch_ms();
-        let mut stats = self.stats.write().expect("stats lock poisoned");
-        if dep_live {
-            let dep_acc = stats
-                .pending_deployments
-                .entry(deployment_id.to_string())
-                .or_default();
-            dep_acc.last_request_epoch_ms = dep_acc.last_request_epoch_ms.max(now_ms);
-            dep_acc.request_count += 1;
-            if is_error {
-                dep_acc.error_count += 1;
-            } else {
-                dep_acc.prefix_hit_sum += prefix_hit.clamp(0.0, 1.0);
-            }
-        }
-
-        if rep_live {
-            if let Some(rid) = replica_id {
-                let rep_acc = stats
-                    .pending_replicas
-                    .entry(rid.to_string())
-                    .or_insert_with(|| ReplicaActivityAccum {
-                        deployment_id: deployment_id.to_string(),
-                        request_count: 0,
-                        error_count: 0,
-                    });
-                rep_acc.deployment_id = deployment_id.to_string();
-                rep_acc.request_count += 1;
-                if is_error {
-                    rep_acc.error_count += 1;
-                }
-            }
+        dep_rt.record(Self::now_epoch_ms(), prefix_hit, is_error);
+        if let Some(rt) = rep_rt {
+            rt.record_activity(is_error);
         }
     }
 
-    /// Drain pending activity into a batch payload for control-plane flushing.
-    /// Returns `None` if there is no pending activity to report.
     pub fn take_activity_batch(&self) -> Option<ActivityBatchPayload> {
-        let mut stats = self.stats.write().expect("stats lock poisoned");
-        if stats.pending_deployments.is_empty() && stats.pending_replicas.is_empty() {
-            return None;
-        }
-        let deployments: Vec<DeploymentActivityItem> = stats
-            .pending_deployments
-            .drain()
-            .map(|(deployment_id, acc)| DeploymentActivityItem {
-                deployment_id,
-                last_request_epoch_ms: acc.last_request_epoch_ms,
-                request_count: acc.request_count,
-                error_count: acc.error_count,
-                prefix_hit_sum: acc.prefix_hit_sum,
-            })
-            .collect();
-
-        let inflight_snap: HashMap<String, i64> = self
-            .inflight_counters
+        let mut deployments = Vec::new();
+        for prep in self
+            .snapshot
             .read()
-            .expect("inflight lock poisoned")
-            .iter()
-            .map(|(k, v)| (k.clone(), v.load(Ordering::Relaxed).max(0)))
-            .collect();
-        let pending_replicas: Vec<(String, ReplicaActivityAccum)> =
-            stats.pending_replicas.drain().collect();
-        let replicas: Vec<ReplicaActivityItem> = pending_replicas
-            .into_iter()
-            .map(|(replica_id, acc)| ReplicaActivityItem {
-                deployment_id: acc.deployment_id,
-                inflight: inflight_snap.get(&replica_id).copied().unwrap_or(0),
-                ttft_ms_ewma: stats.router_ttft_ms.get(&replica_id).copied(),
-                replica_id,
-                request_count: acc.request_count,
-                error_count: acc.error_count,
-            })
-            .collect();
+            .expect("snapshot lock")
+            .deployments_by_id
+            .values()
+        {
+            let rt = &prep.runtime;
+            if rt.is_live.load(Ordering::Acquire) && rt.dirty.swap(false, Ordering::AcqRel) {
+                let reqs = rt.request_count.swap(0, Ordering::Relaxed);
+                let errs = rt.error_count.swap(0, Ordering::Relaxed);
+                let hit_bits = rt
+                    .prefix_hit_bits
+                    .swap(0.0_f64.to_bits(), Ordering::Relaxed);
+                if reqs > 0 || errs > 0 {
+                    deployments.push(DeploymentActivityItem {
+                        deployment_id: rt.deployment_id.to_string(),
+                        last_request_epoch_ms: rt.last_request_epoch_ms.load(Ordering::Relaxed),
+                        request_count: reqs,
+                        error_count: errs,
+                        prefix_hit_sum: f64::from_bits(hit_bits),
+                    });
+                }
+            }
+        }
 
-        Some(ActivityBatchPayload {
+        let mut replicas = Vec::new();
+        for rt in self
+            .replica_runtimes
+            .read()
+            .expect("runtimes lock")
+            .values()
+        {
+            if rt.is_live.load(Ordering::Acquire) && rt.dirty.swap(false, Ordering::AcqRel) {
+                let reqs = rt.request_count.swap(0, Ordering::Relaxed);
+                let errs = rt.error_count.swap(0, Ordering::Relaxed);
+                if reqs > 0 || errs > 0 {
+                    replicas.push(ReplicaActivityItem {
+                        deployment_id: rt.deployment_id.read().expect("dep id lock").to_string(),
+                        replica_id: rt.replica_id.to_string(),
+                        inflight: rt.inflight.load(Ordering::Relaxed).max(0),
+                        ttft_ms_ewma: rt.ttft_ms(),
+                        request_count: reqs,
+                        error_count: errs,
+                    });
+                }
+            }
+        }
+
+        (!deployments.is_empty() || !replicas.is_empty()).then(|| ActivityBatchPayload {
             gateway_id: self.config.gateway_id.clone(),
             reported_at_epoch_ms: Self::now_epoch_ms(),
             deployments,
@@ -913,19 +834,14 @@ impl GatewayState {
         })
     }
 
-    /// Wait until a new snapshot arrives or `timeout` elapses (used by scale-from-zero hold).
     pub async fn wait_for_snapshot_change(&self, timeout: Duration) {
-        let notified = self.snapshot_notify.notified();
-        let _ = tokio::time::timeout(timeout, notified).await;
+        let _ = tokio::time::timeout(timeout, self.snapshot_notify.notified()).await;
     }
 }
 
-/// RAII guard guaranteeing `active_streams` and `router_inflight[replica_id]` are always decremented,
-/// even if a streaming client disconnects mid-response, and pruning zeroed dead replica entries.
 pub struct InflightGuard {
     state: Arc<GatewayState>,
-    replica_id: String,
-    counter: Arc<AtomicI64>,
+    runtime: Arc<ReplicaRuntime>,
     released: bool,
 }
 
@@ -933,11 +849,10 @@ impl InflightGuard {
     pub fn release_now(&mut self) {
         if !self.released {
             self.released = true;
-            let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
+            let prev = self.runtime.inflight.fetch_sub(1, Ordering::AcqRel);
             self.state.metrics.dec_active_streams();
-            if prev <= 1 {
-                self.state
-                    .maybe_prune_dead_inflight_counter(&self.replica_id);
+            if prev <= 1 && !self.runtime.is_live.load(Ordering::Acquire) {
+                self.state.prune_dead_runtime(&self.runtime.replica_id);
             }
         }
     }
@@ -986,20 +901,48 @@ mod tests {
         }
     }
 
+    fn test_config(gateway_id: &str) -> GatewayConfig {
+        GatewayConfig {
+            gateway_id: gateway_id.to_string(),
+            allow_loopback_upstreams: false,
+            wake_poll_interval: Duration::from_millis(20),
+            snapshot_poll_interval: Duration::from_millis(100),
+            activity_flush_interval: Duration::from_secs(15),
+            max_body_bytes: 1024 * 1024,
+        }
+    }
+
+    fn counts(st: &GatewayState) -> (usize, usize, usize, usize, (usize, usize)) {
+        let snap = st.snapshot.read().unwrap();
+        let deps = snap.deployments_by_id.len();
+        let entries = snap
+            .deployments_by_id
+            .values()
+            .map(|p| p.prefix_index.lock().unwrap().len())
+            .sum();
+        let dirty_deps = snap
+            .deployments_by_id
+            .values()
+            .filter(|p| {
+                p.runtime.is_live.load(Ordering::Acquire) && p.runtime.dirty.load(Ordering::Acquire)
+            })
+            .count();
+        drop(snap);
+        let rts = st.replica_runtimes.read().unwrap();
+        let ttfts = rts
+            .values()
+            .filter(|rt| rt.is_live.load(Ordering::Acquire) && rt.ttft_ms().is_some())
+            .count();
+        let dirty_reps = rts
+            .values()
+            .filter(|rt| rt.is_live.load(Ordering::Acquire) && rt.dirty.load(Ordering::Acquire))
+            .count();
+        (deps, entries, ttfts, rts.len(), (dirty_deps, dirty_reps))
+    }
+
     #[test]
     fn snapshot_churn_evicts_draining_replicas_and_deleted_deployments() {
-        let state = Arc::new(GatewayState::new(
-            GatewayConfig {
-                gateway_id: "gw-test".to_string(),
-                allow_loopback_upstreams: false,
-                wake_poll_interval: Duration::from_millis(20),
-                snapshot_poll_interval: Duration::from_millis(100),
-                activity_flush_interval: Duration::from_secs(15),
-                max_body_bytes: 1024 * 1024,
-            },
-            None,
-        ));
-
+        let state = Arc::new(GatewayState::new(test_config("gw-test"), None));
         let dep1 = sample_deployment("d1", "eyv_inf_secret_key_0001", "ready");
         let dep2 = sample_deployment("d2", "eyv_inf_secret_key_0002", "ready");
         state.apply_snapshot(GatewaySnapshot {
@@ -1010,108 +953,78 @@ mod tests {
         });
 
         let hashes = compute_prefix_chunk_hashes("hello world ".repeat(40).as_str(), 32, 64);
-        {
-            let idx1 = state.prefix_index_for(&dep1);
-            idx1.lock().unwrap().record_route(&hashes, "rep-d1", 10.0);
-            let idx2 = state.prefix_index_for(&dep2);
-            idx2.lock().unwrap().record_route(&hashes, "rep-d2", 10.0);
-        }
-        state.record_ttft("rep-d1", 25.0);
-        state.record_ttft("rep-d2", 30.0);
-        assert_eq!(state.prefix_index_deployment_count(), 2);
-        assert!(state.total_prefix_index_entries() > 0);
-        assert_eq!(state.tracked_ttft_replica_count(), 2);
+        let p1 = state.get_prepared_deployment("d1").unwrap();
+        let p2 = state.get_prepared_deployment("d2").unwrap();
+        state.record_prefix_route_prepared(&p1, &hashes, &p1.prepared_replicas[0].runtime);
+        state.record_prefix_route_prepared(&p2, &hashes, &p2.prepared_replicas[0].runtime);
+        state.record_ttft_runtime(&p1.prepared_replicas[0].runtime, 25.0);
+        state.record_ttft_runtime(&p2.prepared_replicas[0].runtime, 30.0);
+        let (deps, entries, ttfts, _, _) = counts(&state);
+        assert_eq!(deps, 2);
+        assert!(entries > 0);
+        assert_eq!(ttfts, 2);
 
-        // Mark rep-d1 draining and delete d2.
-        let dep1_draining = sample_deployment("d1", "eyv_inf_secret_key_0001", "draining");
         state.apply_snapshot(GatewaySnapshot {
             revision: 2,
             unchanged: false,
             generated_at: None,
-            deployments: vec![dep1_draining],
+            deployments: vec![sample_deployment(
+                "d1",
+                "eyv_inf_secret_key_0001",
+                "draining",
+            )],
         });
+        let (deps, entries, ttfts, _, _) = counts(&state);
+        assert_eq!((deps, entries, ttfts), (1, 0, 0));
 
-        assert_eq!(state.prefix_index_deployment_count(), 1);
-        assert_eq!(state.total_prefix_index_entries(), 0);
-        assert_eq!(state.tracked_ttft_replica_count(), 0);
-
-        // Delete remaining deployment -> zero entries left anywhere.
         state.apply_snapshot(GatewaySnapshot {
             revision: 3,
             unchanged: false,
             generated_at: None,
             deployments: vec![],
         });
-        assert_eq!(state.prefix_index_deployment_count(), 0);
-        assert_eq!(state.total_prefix_index_entries(), 0);
-        assert_eq!(state.tracked_ttft_replica_count(), 0);
-        assert_eq!(state.inflight_map_len(), 0);
+        let (deps, entries, ttfts, map_len, _) = counts(&state);
+        assert_eq!((deps, entries, ttfts, map_len), (0, 0, 0, 0));
     }
 
     #[test]
     fn inflight_completion_after_eviction_leaves_zero_leaked_entries() {
-        let state = Arc::new(GatewayState::new(
-            GatewayConfig {
-                gateway_id: "gw-leak-test".to_string(),
-                allow_loopback_upstreams: false,
-                wake_poll_interval: Duration::from_millis(20),
-                snapshot_poll_interval: Duration::from_millis(100),
-                activity_flush_interval: Duration::from_secs(15),
-                max_body_bytes: 1024 * 1024,
-            },
-            None,
-        ));
-
+        let state = Arc::new(GatewayState::new(test_config("gw-leak-test"), None));
         let dep = sample_deployment("d-inflight", "eyv_inf_secret_key_0009", "ready");
         state.apply_snapshot(GatewaySnapshot {
             revision: 1,
             unchanged: false,
             generated_at: None,
-            deployments: vec![dep.clone()],
+            deployments: vec![dep],
         });
 
-        // Start an in-flight stream on rep-d-inflight BEFORE the deployment is removed.
-        let mut guard = state.acquire_inflight("rep-d-inflight".to_string());
-        assert_eq!(state.inflight_map_len(), 1);
+        let prep = state.get_prepared_deployment("d-inflight").unwrap();
+        let rep_rt = Arc::clone(&prep.prepared_replicas[0].runtime);
+        let mut guard = state.acquire_inflight_runtime(Arc::clone(&rep_rt));
+        assert_eq!(counts(&state).3, 1);
         assert_eq!(state.tracked_inflight_replica_count(), 1);
 
-        // Snapshot deletes the deployment while the request is still in flight.
         state.apply_snapshot(GatewaySnapshot {
             revision: 2,
             unchanged: false,
             generated_at: None,
             deployments: vec![],
         });
-        assert_eq!(state.inflight_map_len(), 1); // retained only while > 0
+        assert_eq!(counts(&state).3, 1);
 
-        // Now the in-flight request completes and tries to record TTFT, prefix route, activity, and release!
         let hashes = compute_prefix_chunk_hashes("long prompt ".repeat(40).as_str(), 32, 64);
-        state.record_ttft("rep-d-inflight", 42.0);
-        state.record_prefix_route(&dep, &hashes, "rep-d-inflight");
-        state.record_activity(&dep.id, Some("rep-d-inflight"), 0.75, false);
+        state.record_ttft_runtime(&rep_rt, 42.0);
+        state.record_prefix_route_prepared(&prep, &hashes, &rep_rt);
+        state.record_activity_runtime(&prep.runtime, Some(&rep_rt), 0.75, false);
         guard.release_now();
 
-        assert_eq!(state.inflight_map_len(), 0);
         assert_eq!(state.tracked_inflight_replica_count(), 0);
-        assert_eq!(state.tracked_ttft_replica_count(), 0);
-        assert_eq!(state.prefix_index_deployment_count(), 0);
-        assert_eq!(state.total_prefix_index_entries(), 0);
-        assert_eq!(state.pending_activity_counts(), (0, 0));
+        assert_eq!(counts(&state), (0, 0, 0, 0, (0, 0)));
     }
 
     #[test]
     fn uppercase_api_key_sha256_authenticates_and_debug_redacts_secret() {
-        let state = Arc::new(GatewayState::new(
-            GatewayConfig {
-                gateway_id: "gw-auth-test".to_string(),
-                allow_loopback_upstreams: false,
-                wake_poll_interval: Duration::from_millis(20),
-                snapshot_poll_interval: Duration::from_millis(100),
-                activity_flush_interval: Duration::from_secs(15),
-                max_body_bytes: 1024 * 1024,
-            },
-            None,
-        ));
+        let state = Arc::new(GatewayState::new(test_config("gw-auth-test"), None));
         let secret = "eyv_inf_synthetic_secret_redaction_check_001";
         let mut dep = sample_deployment("d-upper", secret, "ready");
         dep.api_key_sha256 = dep.api_key_sha256.to_uppercase();
@@ -1126,8 +1039,9 @@ mod tests {
             generated_at: None,
             deployments: vec![dep],
         });
-        let authed = state.authenticate_api_key(secret);
-        assert!(authed.is_some());
-        assert_eq!(authed.unwrap().id, "d-upper");
+        assert_eq!(
+            state.authenticate_prepared(secret).unwrap().dep.id,
+            "d-upper"
+        );
     }
 }
