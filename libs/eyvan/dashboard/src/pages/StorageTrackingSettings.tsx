@@ -3,506 +3,365 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Copy,
-  Database,
-  HardDrive,
-  Package,
-  RefreshCw,
-  ShieldCheck,
-  Terminal,
-} from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import * as Ic from "lucide-react";
+import { useCallback, useMemo, useState, type FormEvent } from "react";
 
 import { ApiError } from "../api/client";
 import type { AuthScope } from "../auth/oidc";
-import { ErrorCard } from "../components/ErrorCard";
-import { StatusBadge } from "../components/StatusBadge";
-import { copyTextToClipboard } from "../lib/clipboard";
+import * as S from "../components/ui";
 import { formatDateTime } from "../lib/format";
-import type {
-  ManagedArtifact,
-  RunSummary,
-  StorageRegionCheckInput,
-  StorageRegionCheckResult,
-  StorageStatus,
-} from "../types";
+import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
+import type * as T from "../types";
 
 export interface StorageSettingsClient {
-  getStorageStatus?: (signal?: AbortSignal) => Promise<StorageStatus | null>;
-  listRuns?: (options?: { limit?: number }, scope?: AuthScope, signal?: AbortSignal) => Promise<RunSummary[]>;
-  checkStorageRegion?: (input: StorageRegionCheckInput, signal?: AbortSignal) => Promise<StorageRegionCheckResult>;
-  listManagedArtifacts?: (scope?: AuthScope, signal?: AbortSignal) => Promise<ManagedArtifact[]>;
+  getStorageStatus?: (signal?: AbortSignal) => Promise<T.StorageStatus | null>;
+  listRuns?: (options?: { limit?: number }, scope?: AuthScope, signal?: AbortSignal) => Promise<T.RunSummary[]>;
+  checkStorageRegion?: (input: T.StorageRegionCheckInput, signal?: AbortSignal) => Promise<T.StorageRegionCheckResult>;
+  listManagedArtifacts?: (scope?: AuthScope, signal?: AbortSignal) => Promise<T.ManagedArtifact[]>;
 }
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "—";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  if (bytes < 1024 * 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
-  return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TiB`;
-}
-
-interface StorageTrackingSettingsProps {
-  client: StorageSettingsClient;
-  defaultOrg: string;
-  defaultProject: string;
-  onNotify?: (message: string) => void;
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return i === 0 ? `${v} B` : `${v.toFixed(i >= 3 ? 2 : 1)} ${units[i]}`;
 }
 
 type TrackerHealth =
-  | { state: "idle" }
-  | { state: "checking" }
+  | { state: "idle" | "checking" | "unconfigured" }
   | { state: "ok"; runCount: number }
-  | { state: "unconfigured" }
   | { state: "error"; detail: string };
 
-const CLI_COMMANDS: Array<{ id: string; label: string; description: string; command: string }> = [
-  {
-    id: "storage-init",
-    label: "Initialize storage",
-    description: "Create or link regional (eyvan_<region>) and monitoring GCS buckets",
-    command: "eyvan storage init",
-  },
-  {
-    id: "track-pull",
-    label: "Live-tail remote runs",
-    description: "Sync GCS tracking segments into ~/.eyvan/tracking every 5s",
-    command: "eyvan track pull --watch 5",
-  },
-  {
-    id: "track-up",
-    label: "Local tracker",
-    description: "Run the local experiment tracker bound to ~/.eyvan/tracking",
-    command: "eyvan track up --local",
-  },
-];
+const CLI_COMMANDS = [
+  [
+    "storage-init",
+    "Initialize storage",
+    "Create or link regional (eyvan_<region>) and monitoring GCS buckets",
+    "eyvan storage init",
+  ],
+  [
+    "track-pull",
+    "Live-tail remote runs",
+    "Sync GCS tracking segments into ~/.eyvan/tracking every 5s",
+    "eyvan track pull --watch 5",
+  ],
+  [
+    "track-up",
+    "Local tracker",
+    "Run the local experiment tracker bound to ~/.eyvan/tracking",
+    "eyvan track up --local",
+  ],
+] as const;
+
+const TRACKER_BADGES = {
+  ok: ["tracker_online", "healthy"],
+  unconfigured: ["tracker_offline", "warning"],
+  error: ["tracker_unreachable", "degraded"],
+  checking: ["checking", "starting"],
+} as const;
+
+const TRACKER_TEXT: Record<"ok" | "unconfigured" | "checking" | "idle", string> = {
+  ok: "Connected and serving run streams",
+  unconfigured: "Not configured (HTTP 503) — start with eyvan track up --local",
+  checking: "Checking tracker health…",
+  idle: "—",
+};
+
+const ARTIFACT_COLUMNS = S.cols<T.ManagedArtifact>([
+  ["uri", "URI", (a) => <span title={a.uri}>{a.uri}</span>, "monospace"],
+  ["kind", "Kind", (a) => a.kind],
+  [
+    "state",
+    "State",
+    (a) => (
+      <>
+        {S.badge(
+          a.state,
+          a.state === "active" ? "healthy" : a.state === "deleted" ? "expired" : "warning",
+          false,
+          false,
+        )}
+        {a.quarantine_reason && (
+          <small className="muted" style={{ display: "block", marginTop: 2 }}>
+            {a.quarantine_reason}
+          </small>
+        )}
+      </>
+    ),
+  ],
+  ["size", "Size", (a) => formatBytes(a.size_bytes), "numeric"],
+  ["gen", "Gen", (a) => `v${a.record_generation}`, "numeric"],
+  ["updated", "Updated", (a) => formatDateTime(a.updated_at), "nowrap"],
+]);
 
 export function StorageTrackingSettings({
   client,
   defaultOrg,
   defaultProject,
   onNotify,
-}: StorageTrackingSettingsProps) {
-  const [status, setStatus] = useState<StorageStatus | null>(null);
-  const [unsupported, setUnsupported] = useState(false);
-  const [loading, setLoading] = useState(Boolean(client.getStorageStatus));
-  const [error, setError] = useState<Error | null>(null);
-  const [tracker, setTracker] = useState<TrackerHealth>({ state: "idle" });
+}: {
+  client: StorageSettingsClient;
+  defaultOrg: string;
+  defaultProject: string;
+  onNotify?: (message: string) => void;
+}) {
   const [revision, setRevision] = useState(0);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const timerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
-
-  // Interactive cross-region URI checker state.
-  const [checkUri, setCheckUri] = useState("");
-  const [checkRegion, setCheckRegion] = useState("");
-  const [checkStrict, setCheckStrict] = useState(false);
-  const [checkingRegion, setCheckingRegion] = useState(false);
-  const [checkResult, setCheckResult] = useState<StorageRegionCheckResult | null>(null);
-  const [checkError, setCheckError] = useState<string | null>(null);
-
-  // Collapsible managed artifacts table state.
+  const [copiedId, copy] = S.useCopied(onNotify, 1800);
+  const [check, patchCheckState] = S.useForm({ uri: "", region: "", strict: false });
+  const [checkResult, setCheckResult] = useState<T.StorageRegionCheckResult | null>(null);
+  const checkAction = useAsyncAction();
   const [artifactsOpen, setArtifactsOpen] = useState(false);
-  const [artifacts, setArtifacts] = useState<ManagedArtifact[] | null>(null);
-  const [artifactsLoading, setArtifactsLoading] = useState(false);
-  const [artifactsError, setArtifactsError] = useState<string | null>(null);
 
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) globalThis.clearTimeout(timerRef.current);
+  const scope = useMemo(() => ({ orgId: defaultOrg, projectId: defaultProject }), [defaultOrg, defaultProject]);
+  const mainRes = S.useQuery<{ status: T.StorageStatus | null; tracker: TrackerHealth }>(
+    async (signal) => {
+      const trackerP: Promise<TrackerHealth> = client.listRuns
+        ? client
+            .listRuns({ limit: 1 }, scope, signal)
+            .then((runs): TrackerHealth => ({ state: "ok", runCount: runs.length }))
+            .catch(
+              (f): TrackerHealth =>
+                f instanceof ApiError && f.status === 503
+                  ? { state: "unconfigured" }
+                  : { state: "error", detail: errorMessageOf(f, "Tracker unreachable") },
+            )
+        : Promise.resolve({ state: "idle" });
+      const status = client.getStorageStatus ? await client.getStorageStatus(signal) : null;
+      return { status, tracker: await trackerP };
     },
-    [],
+    [client, scope],
+    { enabled: Boolean(client.getStorageStatus || client.listRuns), rev: revision, keep: false },
+  );
+  const artifactsRes = S.useQuery((s) => client.listManagedArtifacts!(scope, s), [client, scope], {
+    enabled: Boolean(client.listManagedArtifacts) && artifactsOpen,
+    rev: revision,
+  });
+
+  const reloadAll = useCallback(() => {
+    mainRes.setError(null);
+    setRevision((v) => v + 1);
+  }, [mainRes]);
+
+  const copyBtn = useCallback(
+    (
+      id: string,
+      val: string,
+      msg: string,
+      aria: string,
+      style: "ghost-sm" | "icon-sm" | "secondary",
+      showText = false,
+      title?: string,
+    ) => {
+      const copied = copiedId === id;
+      return S.uiBtn(
+        copied ? Ic.Check : Ic.Copy,
+        showText ? (copied ? "Copied" : "Copy") : null,
+        () => copy(id, val, msg),
+        style,
+        { aria, title },
+      );
+    },
+    [copiedId, copy],
   );
 
-  const load = useCallback(() => setRevision((value) => value + 1), []);
-
-  useEffect(() => {
-    if (!client.getStorageStatus) {
-      setLoading(false);
-      setUnsupported(true);
-      return;
-    }
-    const controller = new AbortController();
-    setLoading(true);
-    setError(null);
-    setUnsupported(false);
-    client
-      .getStorageStatus(controller.signal)
-      .then((value) => {
-        if (controller.signal.aborted) return;
-        if (value === null) {
-          setStatus(null);
-          setUnsupported(true);
-        } else {
-          setStatus(value);
-          setUnsupported(false);
-        }
-      })
-      .catch((failure: unknown) => {
-        if (controller.signal.aborted) return;
-        setError(failure instanceof Error ? failure : new Error("Unable to read storage status"));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [client, revision]);
-
-  useEffect(() => {
-    if (!client.listRuns) {
-      setTracker({ state: "idle" });
-      return;
-    }
-    const controller = new AbortController();
-    setTracker({ state: "checking" });
-    client
-      .listRuns({ limit: 1 }, { orgId: defaultOrg, projectId: defaultProject }, controller.signal)
-      .then((runs) => {
-        if (!controller.signal.aborted) setTracker({ state: "ok", runCount: runs.length });
-      })
-      .catch((failure: unknown) => {
-        if (controller.signal.aborted) return;
-        if (failure instanceof ApiError && failure.status === 503) {
-          setTracker({ state: "unconfigured" });
-        } else {
-          setTracker({
-            state: "error",
-            detail: failure instanceof Error ? failure.message : "Tracker unreachable",
-          });
-        }
-      });
-    return () => controller.abort();
-  }, [client, defaultOrg, defaultProject, revision]);
-
-  useEffect(() => {
-    if (!artifactsOpen || !client.listManagedArtifacts) return;
-    const controller = new AbortController();
-    setArtifactsLoading(true);
-    setArtifactsError(null);
-    client
-      .listManagedArtifacts({ orgId: defaultOrg, projectId: defaultProject }, controller.signal)
-      .then((items) => {
-        if (!controller.signal.aborted) setArtifacts(items);
-      })
-      .catch((failure: unknown) => {
-        if (controller.signal.aborted) return;
-        setArtifactsError(failure instanceof Error ? failure.message : "Unable to load managed artifacts");
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setArtifactsLoading(false);
-      });
-    return () => controller.abort();
-  }, [artifactsOpen, client, defaultOrg, defaultProject, revision]);
-
-  const handleCheckRegion = async (event: FormEvent) => {
-    event.preventDefault();
+  const handleCheckRegion = async (e: FormEvent) => {
+    e.preventDefault();
     if (!client.checkStorageRegion) return;
-    const uri = checkUri.trim();
-    if (!uri) {
-      setCheckError("Enter a gs:// URI to check.");
-      return;
-    }
-    setCheckingRegion(true);
-    setCheckError(null);
+    const uri = check.uri.trim();
+    if (!uri) return checkAction.setError("Enter a gs:// URI to check.");
     setCheckResult(null);
-    try {
-      const result = await client.checkStorageRegion({
-        uri,
-        region: checkRegion.trim() || status?.context.region || undefined,
-        strict: checkStrict,
-      });
-      setCheckResult(result);
-    } catch (failure) {
-      setCheckError(failure instanceof Error ? failure.message : "Unable to check storage region locality");
-    } finally {
-      setCheckingRegion(false);
-    }
+    const res = await checkAction.run(
+      () =>
+        client.checkStorageRegion!({
+          uri,
+          region: check.region.trim() || mainRes.data?.status?.context.region || undefined,
+          strict: check.strict,
+        }),
+      "Unable to check storage region locality",
+    );
+    if (res) setCheckResult(res);
   };
 
-  const handleCopy = async (id: string, value: string, message: string) => {
-    const ok = await copyTextToClipboard(value);
-    if (!ok) return;
-    setCopiedId(id);
-    onNotify?.(message);
-    if (timerRef.current !== null) globalThis.clearTimeout(timerRef.current);
-    timerRef.current = globalThis.setTimeout(() => setCopiedId(null), 1800);
+  const patchCheck = (p: Partial<typeof check>) => {
+    patchCheckState(p);
+    setCheckResult(null);
+    checkAction.clearError();
   };
 
-  const regionalEntries = Object.entries(status?.regional ?? {}).sort(([left], [right]) => left.localeCompare(right));
+  const status = mainRes.data?.status ?? null;
+  const tracker: TrackerHealth = !client.listRuns
+    ? { state: "idle" }
+    : mainRes.loading && !mainRes.data
+      ? { state: "checking" }
+      : (mainRes.data?.tracker ?? { state: "idle" });
+  const unsupported = !client.getStorageStatus || (!mainRes.loading && !mainRes.error && mainRes.data?.status === null);
+  const regionalEntries = useMemo(
+    () => Object.entries(status?.regional ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+    [status?.regional],
+  );
+  const regionalColumns = useMemo(
+    () =>
+      S.cols<[string, { bucket: string; uri: string }]>([
+        ["region", "Region", ([r]) => r, "monospace"],
+        ["bucket", "Bucket", ([, e]) => e.bucket, "monospace"],
+        ["uri", "URI", ([, e]) => e.uri, "monospace"],
+        [
+          "copy",
+          S.sr("Copy"),
+          ([r, e]) => copyBtn(`reg-${r}`, e.uri, `Copied ${e.uri}`, `Copy ${r} bucket URI`, "ghost-sm", true),
+          "numeric",
+        ],
+      ]),
+    [copyBtn],
+  );
 
   return (
-    <section className="panel data-panel" aria-label="Storage and experiment tracking">
-      <div className="panel-header">
-        <Database size={16} aria-hidden="true" />
-        <div>
-          <h2>Storage &amp; experiment tracking</h2>
-          <p>Regional GCS buckets (eyvan_&lt;region&gt;), monitoring store, and local tracker status</p>
-        </div>
-        <button className="button button-ghost" type="button" disabled={loading} onClick={load}>
-          <RefreshCw className={loading ? "spin" : undefined} size={14} aria-hidden="true" />
-          {loading ? "Checking" : "Refresh"}
-        </button>
-      </div>
-
-      {error && (
-        <div className="storage-panel-pad">
-          <ErrorCard
-            compact
-            error={error}
-            context={{ fallbackTitle: "Unable to read storage status" }}
-            actions={[{ label: "Retry", onClick: load }]}
-            onCopied={onNotify}
-          />
-        </div>
-      )}
-
-      {!error && loading && !status && (
+    <S.RegionPanel
+      ariaLabel="Storage and experiment tracking"
+      icon={S.ico(Ic.Database, 16)}
+      title="Storage & experiment tracking"
+      subtitle="Regional GCS buckets (eyvan_<region>), monitoring store, and local tracker status"
+      actions={S.spinBtn("Refresh", mainRes.loading, "Checking", reloadAll)}
+    >
+      {S.errCard(mainRes.error, "Unable to read storage status", {
+        wrapCls: "storage-panel-pad",
+        retry: reloadAll,
+        onCopied: onNotify,
+      })}
+      {!mainRes.error && mainRes.loading && !status && (
         <p className="panel-note" role="status">
           Reading storage configuration and GCP context…
         </p>
       )}
-
-      {!error && unsupported && (
+      {!mainRes.error && unsupported && (
         <p className="panel-note">
           This control plane does not expose <code>/api/v1/storage/status</code> yet. Run{" "}
           <code>eyvan storage status</code> in your terminal to inspect configured GCS buckets.
         </p>
       )}
 
-      {!error && status && (
-        <div className="storage-grid">
-          <div className="storage-card">
-            <div className="storage-card-head">
-              <h3>GCS storage config</h3>
-              <StatusBadge
-                value={status.configured ? "configured" : "uninitialized"}
-                tone={status.configured ? "healthy" : "warning"}
-                chip
-              />
+      {!mainRes.error && status && (
+        <>
+          <div className="storage-grid">
+            <div className="storage-card">
+              <div className="storage-card-head">
+                <h3>GCS storage config</h3>
+                {S.badge(
+                  status.configured ? "configured" : "uninitialized",
+                  status.configured ? "healthy" : "warning",
+                  true,
+                )}
+              </div>
+              {S.kvList([
+                ["Config file", status.config_path, true],
+                ["Default project", status.project ?? status.context.project ?? "Not detected", true],
+                [
+                  "Detected region",
+                  `${status.context.region ?? "—"}${status.context.zone ? ` (${status.context.zone})` : ""}`,
+                  true,
+                ],
+                ["Context source", `${status.context.source}${status.context.on_gcp ? " · on GCP" : ""}`, true],
+                ["Auto-create", status.auto_create ? "Enabled" : "Disabled (explicit init)"],
+              ])}
             </div>
-            <dl className="storage-kv">
-              <div>
-                <dt>Config file</dt>
-                <dd className="monospace">{status.config_path}</dd>
-              </div>
-              <div>
-                <dt>Default project</dt>
-                <dd className="monospace">{status.project ?? status.context.project ?? "Not detected"}</dd>
-              </div>
-              <div>
-                <dt>Detected region</dt>
-                <dd className="monospace">
-                  {status.context.region ?? "—"}
-                  {status.context.zone ? ` (${status.context.zone})` : ""}
-                </dd>
-              </div>
-              <div>
-                <dt>Context source</dt>
-                <dd className="monospace">
-                  {status.context.source}
-                  {status.context.on_gcp ? " · on GCP" : ""}
-                </dd>
-              </div>
-              <div>
-                <dt>Auto-create</dt>
-                <dd>{status.auto_create ? "Enabled" : "Disabled (explicit init)"}</dd>
-              </div>
-            </dl>
-          </div>
 
-          <div className="storage-card">
-            <div className="storage-card-head">
-              <h3>Monitoring &amp; tracker</h3>
-              {tracker.state === "ok" && <StatusBadge value="tracker_online" tone="healthy" chip />}
-              {tracker.state === "unconfigured" && <StatusBadge value="tracker_offline" tone="warning" chip />}
-              {tracker.state === "error" && <StatusBadge value="tracker_unreachable" tone="degraded" chip />}
-              {tracker.state === "checking" && <StatusBadge value="checking" tone="starting" chip />}
-            </div>
-            <dl className="storage-kv">
-              <div>
-                <dt>Monitoring bucket</dt>
-                <dd>
-                  {status.monitoring ? (
+            <div className="storage-card">
+              <div className="storage-card-head">
+                <h3>Monitoring &amp; tracker</h3>
+                {tracker.state !== "idle" &&
+                  S.badge(TRACKER_BADGES[tracker.state][0], TRACKER_BADGES[tracker.state][1], true)}
+              </div>
+              {S.kvList([
+                [
+                  "Monitoring bucket",
+                  status.monitoring ? (
                     <span className="storage-uri-row">
                       <code className="monospace" title={status.monitoring.uri}>
                         {status.monitoring.uri}
                       </code>
-                      <button
-                        type="button"
-                        className="icon-button icon-button-small"
-                        aria-label="Copy monitoring bucket URI"
-                        title="Copy URI"
-                        onClick={() =>
-                          void handleCopy("mon-uri", status.monitoring!.uri, "Monitoring URI copied to clipboard")
-                        }
-                      >
-                        {copiedId === "mon-uri" ? <Check size={12} /> : <Copy size={12} />}
-                      </button>
+                      {copyBtn(
+                        "mon-uri",
+                        status.monitoring.uri,
+                        "Monitoring URI copied to clipboard",
+                        "Copy monitoring bucket URI",
+                        "icon-sm",
+                        false,
+                        "Copy URI",
+                      )}
                     </span>
                   ) : (
                     <span className="muted">Not configured — run eyvan storage init</span>
-                  )}
-                </dd>
-              </div>
-              {status.monitoring && (
-                <div>
-                  <dt>Location / prefix</dt>
-                  <dd className="monospace">
-                    {status.monitoring.location} · /{(status.monitoring.prefix || "").replace(/^\/+/, "")}
-                  </dd>
-                </div>
-              )}
-              <div>
-                <dt>Experiment tracker</dt>
-                <dd>
-                  {tracker.state === "ok"
-                    ? "Connected and serving run streams"
-                    : tracker.state === "unconfigured"
-                      ? "Not configured (HTTP 503) — start with eyvan track up --local"
-                      : tracker.state === "error"
-                        ? tracker.detail
-                        : tracker.state === "checking"
-                          ? "Checking tracker health…"
-                          : "—"}
-                </dd>
-              </div>
-            </dl>
-          </div>
-        </div>
-      )}
-
-      {!error && status && (
-        <div className="storage-regional">
-          <div className="storage-subhead">
-            <HardDrive size={13} aria-hidden="true" />
-            <span>Regional storage buckets ({regionalEntries.length})</span>
-          </div>
-          {regionalEntries.length === 0 ? (
-            <p className="panel-note">
-              No regional bucket recorded yet. Run <code>eyvan storage init --region &lt;region&gt;</code> to bind a
-              region-local bucket (<code>eyvan_&lt;region&gt;</code>) for checkpoints and datasets.
-            </p>
-          ) : (
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Region</th>
-                    <th>Bucket</th>
-                    <th>URI</th>
-                    <th aria-label="Copy" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {regionalEntries.map(([region, entry]) => {
-                    const key = `reg-${region}`;
-                    return (
-                      <tr key={region}>
-                        <td className="monospace">{region}</td>
-                        <td className="monospace">{entry.bucket}</td>
-                        <td className="monospace">{entry.uri}</td>
-                        <td className="numeric">
-                          <button
-                            type="button"
-                            className="button button-ghost"
-                            aria-label={`Copy ${region} bucket URI`}
-                            onClick={() => void handleCopy(key, entry.uri, `Copied ${entry.uri}`)}
-                          >
-                            {copiedId === key ? (
-                              <Check size={12} aria-hidden="true" />
-                            ) : (
-                              <Copy size={12} aria-hidden="true" />
-                            )}
-                            {copiedId === key ? "Copied" : "Copy"}
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                  ),
+                ],
+                status.monitoring && [
+                  "Location / prefix",
+                  `${status.monitoring.location} · /${(status.monitoring.prefix || "").replace(/^\/+/, "")}`,
+                  true,
+                ],
+                ["Experiment tracker", tracker.state === "error" ? tracker.detail : TRACKER_TEXT[tracker.state]],
+              ])}
             </div>
-          )}
-        </div>
+          </div>
+
+          <div className="storage-regional">
+            {S.subhead(Ic.HardDrive, `Regional storage buckets (${regionalEntries.length})`)}
+            {!regionalEntries.length ? (
+              <p className="panel-note">
+                No regional bucket recorded yet. Run <code>eyvan storage init --region &lt;region&gt;</code> to bind a
+                region-local bucket (<code>eyvan_&lt;region&gt;</code>) for checkpoints and datasets.
+              </p>
+            ) : (
+              S.table(regionalEntries, regionalColumns, ([r]) => r)
+            )}
+          </div>
+        </>
       )}
 
       {client.checkStorageRegion && (
         <div className="storage-region-checker" aria-label="Cross-region URI checker">
-          <div className="storage-subhead">
-            <ShieldCheck size={13} aria-hidden="true" />
-            <span>Cross-region URI checker</span>
-          </div>
-          <form className="storage-checker-form" onSubmit={(event) => void handleCheckRegion(event)}>
-            <label className="field storage-checker-uri">
-              <span>GCS URI</span>
-              <input
-                type="text"
-                aria-label="GCS URI to check"
-                placeholder="gs://example-bucket/checkpoints"
-                value={checkUri}
-                disabled={checkingRegion}
-                onChange={(event) => {
-                  setCheckUri(event.target.value);
-                  setCheckResult(null);
-                  setCheckError(null);
-                }}
-              />
-            </label>
-            <label className="field storage-checker-region">
-              <span>Target TPU region</span>
-              <input
-                type="text"
-                aria-label="Target TPU region"
-                placeholder={status?.context.region ?? "e.g. europe-west4"}
-                value={checkRegion}
-                disabled={checkingRegion}
-                onChange={(event) => {
-                  setCheckRegion(event.target.value);
-                  setCheckResult(null);
-                  setCheckError(null);
-                }}
-              />
-            </label>
-            <label className="collab-checkbox-field storage-checker-strict">
-              <input
-                type="checkbox"
-                checked={checkStrict}
-                disabled={checkingRegion}
-                onChange={(event) => {
-                  setCheckStrict(event.target.checked);
-                  setCheckResult(null);
-                  setCheckError(null);
-                }}
-              />
-              <span>Strict same-region</span>
-            </label>
-            <button className="button button-primary" type="submit" disabled={checkingRegion}>
-              {checkingRegion ? "Checking…" : "Check region"}
-            </button>
+          {S.subhead(Ic.ShieldCheck, "Cross-region URI checker")}
+          <form className="storage-checker-form" onSubmit={(e) => void handleCheckRegion(e)}>
+            {S.inp("GCS URI", check.uri, (uri) => patchCheck({ uri }), {
+              type: "text",
+              aria: "GCS URI to check",
+              ph: "gs://example-bucket/checkpoints",
+              cls: "field storage-checker-uri",
+              disabled: checkAction.busy,
+            })}
+            {S.inp("Target TPU region", check.region, (region) => patchCheck({ region }), {
+              type: "text",
+              aria: "Target TPU region",
+              ph: status?.context.region ?? "e.g. europe-west4",
+              cls: "field storage-checker-region",
+              disabled: checkAction.busy,
+            })}
+            {S.check("Strict same-region", check.strict, (strict) => patchCheck({ strict }), {
+              cls: "collab-checkbox-field storage-checker-strict",
+              disabled: checkAction.busy,
+            })}
+            {S.submitBtn("Check region", checkAction.busy, "Checking…")}
           </form>
-          {checkError && (
-            <div className="storage-panel-pad">
-              <div className="form-error" role="alert">
-                {checkError}
-              </div>
-            </div>
-          )}
+          <S.FormError error={checkAction.error} pad />
           {checkResult && (
             <div
-              className={`storage-check-verdict ${checkResult.allowed ? "storage-check-allowed" : "storage-check-blocked"}`}
+              className={S.cx(
+                "storage-check-verdict",
+                checkResult.allowed ? "storage-check-allowed" : "storage-check-blocked",
+              )}
               role="status"
             >
               <div className="storage-check-verdict-head">
-                <StatusBadge
-                  value={checkResult.allowed ? "Allowed" : "Blocked"}
-                  tone={checkResult.allowed ? "healthy" : "critical"}
-                  chip
-                />
-                {checkResult.allowlisted && <StatusBadge value="Allowlisted" tone="info" dot={false} chip />}
+                {S.badge(
+                  checkResult.allowed ? "Allowed" : "Blocked",
+                  checkResult.allowed ? "healthy" : "critical",
+                  true,
+                )}
+                {checkResult.allowlisted && S.badge("Allowlisted", "info", true, false)}
                 <span className="monospace">
                   {checkResult.bucket} ({checkResult.bucket_location ?? "unknown"}
                   {checkResult.location_type ? ` · ${checkResult.location_type}` : ""}) → {checkResult.host_region}
@@ -517,119 +376,56 @@ export function StorageTrackingSettings({
       {client.listManagedArtifacts && (
         <div className="storage-artifacts-section" aria-label="Managed artifacts">
           <div className="storage-subhead">
-            <button
-              type="button"
-              className="metric-group-toggle"
-              aria-expanded={artifactsOpen}
-              onClick={() => setArtifactsOpen((open) => !open)}
-            >
-              {artifactsOpen ? (
-                <ChevronDown size={13} aria-hidden="true" />
-              ) : (
-                <ChevronRight size={13} aria-hidden="true" />
-              )}
-              <Package size={13} aria-hidden="true" />
-              <span>Managed artifacts ({artifacts?.length ?? "click to load"})</span>
-            </button>
+            {S.accordionBtn(
+              artifactsOpen,
+              () => setArtifactsOpen((o) => !o),
+              <>
+                {S.ico(Ic.Package, 13)}
+                <span>Managed artifacts ({artifactsRes.data?.length ?? "click to load"})</span>
+              </>,
+              { size: 13 },
+            )}
           </div>
           {artifactsOpen && (
             <div className="storage-artifacts-body">
-              {artifactsLoading && (
+              {artifactsRes.loading && (
                 <p className="panel-note" role="status">
                   Loading managed artifacts…
                 </p>
               )}
-              {artifactsError && (
-                <div className="storage-panel-pad">
-                  <div className="form-error" role="alert">
-                    {artifactsError}
-                  </div>
-                </div>
-              )}
-              {!artifactsLoading && !artifactsError && artifacts && artifacts.length === 0 && (
-                <p className="panel-note">
-                  No managed artifacts recorded for {defaultOrg}/{defaultProject}.
-                </p>
-              )}
-              {!artifactsLoading && !artifactsError && artifacts && artifacts.length > 0 && (
-                <div className="table-scroll">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>URI</th>
-                        <th>Kind</th>
-                        <th>State</th>
-                        <th className="numeric">Size</th>
-                        <th className="numeric">Gen</th>
-                        <th>Updated</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {artifacts.map((art) => (
-                        <tr key={`${art.uri}:${art.record_generation}`}>
-                          <td className="monospace" title={art.uri}>
-                            {art.uri}
-                          </td>
-                          <td>{art.kind}</td>
-                          <td>
-                            <StatusBadge
-                              value={art.state}
-                              tone={
-                                art.state === "active" ? "healthy" : art.state === "deleted" ? "expired" : "warning"
-                              }
-                              dot={false}
-                            />
-                            {art.quarantine_reason && (
-                              <small className="muted" style={{ display: "block", marginTop: 2 }}>
-                                {art.quarantine_reason}
-                              </small>
-                            )}
-                          </td>
-                          <td className="numeric">{formatBytes(art.size_bytes)}</td>
-                          <td className="numeric">v{art.record_generation}</td>
-                          <td className="nowrap">{formatDateTime(art.updated_at)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+              <S.FormError error={artifactsRes.errorMessage} pad />
+              {!artifactsRes.loading &&
+                !artifactsRes.errorMessage &&
+                artifactsRes.data &&
+                (!artifactsRes.data.length ? (
+                  <p className="panel-note">
+                    No managed artifacts recorded for {defaultOrg}/{defaultProject}.
+                  </p>
+                ) : (
+                  S.table(artifactsRes.data, ARTIFACT_COLUMNS, (a) => `${a.uri}:${a.record_generation}`)
+                ))}
             </div>
           )}
         </div>
       )}
 
       <div className="storage-commands">
-        <div className="storage-subhead">
-          <Terminal size={13} aria-hidden="true" />
-          <span>CLI quick commands</span>
-        </div>
+        {S.subhead(Ic.Terminal, "CLI quick commands")}
         <div className="storage-command-list">
-          {CLI_COMMANDS.map((item) => {
-            const copied = copiedId === item.id;
-            return (
-              <div className="storage-command-row" key={item.id}>
-                <div className="storage-command-meta">
-                  <strong>{item.label}</strong>
-                  <small>{item.description}</small>
-                </div>
-                <div className="storage-command-code">
-                  <code className="monospace">{item.command}</code>
-                  <button
-                    type="button"
-                    className="button button-secondary"
-                    aria-label={`Copy ${item.command}`}
-                    onClick={() => void handleCopy(item.id, item.command, `Copied "${item.command}"`)}
-                  >
-                    {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-                    {copied ? "Copied" : "Copy"}
-                  </button>
-                </div>
+          {CLI_COMMANDS.map(([id, label, desc, cmd]) => (
+            <div className="storage-command-row" key={id}>
+              <div className="storage-command-meta">
+                <strong>{label}</strong>
+                <small>{desc}</small>
               </div>
-            );
-          })}
+              <div className="storage-command-code">
+                <code className="monospace">{cmd}</code>
+                {copyBtn(id, cmd, `Copied "${cmd}"`, `Copy ${cmd}`, "secondary", true)}
+              </div>
+            </div>
+          ))}
         </div>
       </div>
-    </section>
+    </S.RegionPanel>
   );
 }

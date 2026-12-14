@@ -3,778 +3,233 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type {
-  AttachmentInput,
-  AttachmentJob,
-  AttachmentPlan,
-  AuditEvent,
-  AvailableShape,
-  Budget,
-  CapacityLease,
-  Cell,
-  CollaborationFeedResponse,
-  CollaborationNote,
-  CollaborationNoteInput,
-  DashboardData,
-  DiscoveredTpus,
-  DurableRoleGrant,
-  ExperimentCreateInput,
-  ExperimentLeaderboardEntry,
-  ExperimentLeaderboardResponse,
-  ExperimentRecord,
-  ExperimentUpdatePatch,
-  LogEntry,
-  ManagedArtifact,
-  ProjectRecord,
-  ProjectRegisterInput,
-  RoleGrantIssueInput,
-  RunCollaborationOverlay,
-  RunCompareInput,
-  RunCompareMetricSummaryRow,
-  RunCompareResponse,
-  RunCompareSeriesData,
-  RunDetail,
-  BlobRef,
-  RunRollout,
-  RunRolloutsOptions,
-  RunRolloutsResponse,
-  RunCompletion,
-  RunCompletionsOptions,
-  RunCompletionsResponse,
-  CompletionStatsResponse,
-  RunSharingPatch,
-  RunTableOptions,
-  RunTableResponse,
-  RunMediaOptions,
-  RunMediaResponse,
-  RunHistogramsOptions,
-  RunHistogramsResponse,
-  RunEpisodesOptions,
-  RunEpisodesResponse,
-  RunEpisode,
-  EpisodeCurveOptions,
-  EpisodeCurveResponse,
-  EpisodeBreakdownOptions,
-  EpisodeBreakdownResponse,
-  RunSeries,
-  RunSeriesResponse,
-  RunSummary,
-  SchedulingPolicy,
-  StorageRegionCheckInput,
-  StorageRegionCheckResult,
-  SubmitWorkloadInput,
-  TimelineEvent,
-  WebhookCreateInput,
-  WebhookSubscription,
-  WorkloadDetail,
-  WorkloadSummary,
-} from "../types";
+import type { AuthScope } from "../auth/oidc";
+import type * as T from "../types";
 
-export function mockAttachmentPlan(input: AttachmentInput): AttachmentPlan {
-  return {
-    dry_run: true,
-    fleet: input.fleet || "tpu-demo",
-    fleet_path: "~/.eyvan/fleets/tpu-demo.yaml",
-    fleet_yaml: "",
-    endpoints: ["http://127.0.0.1:18001", "http://127.0.0.1:18002"],
-    actions: [
-      { step: "install", argv: [], summary: "Install the Eyvan worker on 2 hosts", mutates: true, stdin: true },
-      { step: "apply", argv: [], summary: "Register the existing TPU as a fleet", mutates: true, stdin: false },
-    ],
-    limitations: ["Demo only: no machine is contacted or changed."],
-    summary: { shape: "v5p-8", hosts: 2, capacity_class: "spot", endpoint_mode: "tunnel" },
-  };
-}
+export const cloneMock = <V>(value: V): V => structuredClone(value);
+const isoNow = () => new Date().toISOString();
+const randHex = (n = 8) =>
+  Math.random()
+    .toString(16)
+    .slice(2, 2 + n);
+const T0 = "2026-07-10T";
+const T9 = "2026-07-09T";
+const ts = (v: string) => (v.startsWith("0:") ? `${T0}${v.slice(2)}Z` : v.startsWith("9:") ? `${T9}${v.slice(2)}Z` : v);
+const finiteMean = (v: number[]) => (v.length ? v.reduce((a, b) => a + b, 0) / v.length : null);
+const meanOf = <I>(list: I[], fn: (item: I) => number) => finiteMean(list.map(fn));
+const percentile = (v: number[], p: number): number | null => {
+  if (!v.length) return null;
+  const s = [...v].sort((a, b) => a - b);
+  const idx = p * (s.length - 1);
+  return s[Math.floor(idx)] + (s[Math.ceil(idx)] - s[Math.floor(idx)]) * (idx % 1);
+};
+const groupBy = <Item, Key>(items: Item[], keyOf: (item: Item) => Key): Map<Key, Item[]> => {
+  const m = new Map<Key, Item[]>();
+  for (const item of items) {
+    const k = keyOf(item);
+    let b = m.get(k);
+    if (!b) m.set(k, (b = []));
+    b.push(item);
+  }
+  return m;
+};
+const removeBy = <Item>(list: Item[], pred: (item: Item) => boolean): boolean => {
+  const idx = list.findIndex(pred);
+  if (idx < 0) return false;
+  list.splice(idx, 1);
+  return true;
+};
+const pushClone = <Item>(list: Item[], item: Item): Item => {
+  list.unshift(item);
+  return cloneMock(item);
+};
+const pageSlice = <Item>(list: Item[], o: { offset?: number; limit?: number }, defLimit = 100) => {
+  const offset = o.offset ?? 0;
+  return list.slice(offset, offset + (o.limit ?? defLimit));
+};
+// Spec suffixes: # number, ? omit-when-empty, @ timestamp, ! boolean ("1"), , comma-list.
+const fromTbl = <R>(
+  cols: string,
+  body: string,
+  base: Record<string, unknown> = {},
+  xf?: (row: Record<string, unknown>, raw: string[]) => Record<string, unknown> | void,
+): R[] => {
+  const specs = cols.split("|").map((s) => s.trim());
+  return body
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const cells = line.split("|").map((c) => c.trim());
+      const out: Record<string, unknown> = structuredClone(base);
+      specs.forEach((spec, i) => {
+        if (!spec || spec === "_") return;
+        const v = cells[i] ?? "";
+        const opt = spec.endsWith("?");
+        const raw = opt ? spec.slice(0, -1) : spec;
+        if (opt && !v) return;
+        const kind = raw.slice(-1);
+        const key = "#@!,".includes(kind) ? raw.slice(0, -1) : raw;
+        out[key] =
+          kind === "#"
+            ? +v
+            : kind === "@"
+              ? ts(v)
+              : kind === "!"
+                ? v === "1"
+                : kind === ","
+                  ? v
+                    ? v.split(",")
+                    : []
+                  : v;
+      });
+      return (xf?.(out, cells) ?? out) as R;
+    });
+};
 
-export const mockAttachmentJobs: AttachmentJob[] = [];
+export const mockAttachmentJobs: T.AttachmentJob[] = [];
 
-export const mockDiscoveredTpus: DiscoveredTpus = {
+export const mockAttachmentPlan = (input: T.AttachmentInput): T.AttachmentPlan => ({
+  dry_run: true,
+  fleet: input.fleet || "tpu-demo",
+  fleet_path: "~/.eyvan/fleets/tpu-demo.yaml",
+  fleet_yaml: "",
+  endpoints: ["http://127.0.0.1:18001", "http://127.0.0.1:18002"],
+  actions: fromTbl(
+    "step|summary|mutates!|stdin!",
+    "install|Install the Eyvan worker on 2 hosts|1|1\napply|Register the existing TPU as a fleet|1|0",
+    { argv: [] },
+  ),
+  limitations: ["Demo only: no machine is contacted or changed."],
+  summary: { shape: "v5p-8", hosts: 2, capacity_class: "spot", endpoint_mode: "tunnel" },
+});
+
+export const mockDiscoveredTpus: T.DiscoveredTpus = {
   discovered_at: Date.now() / 1000,
   projects: ["demo-research", "demo-lab"],
-  tpus: [
-    {
-      fleet: "tpu-train-a-1a2b3c4d",
-      project: "demo-research",
-      zone: "us-central1-a",
-      name: "train-a",
-      node_id: "1",
-      accelerator_type: "v5p-8",
-      capacity_class: "on_demand",
-      state: "READY",
-      hosts: 1,
-      connected: true,
-      cell_state: "ready",
-      last_error: null,
-      next_attempt_at: null,
-    },
-    {
-      fleet: "tpu-spot-b-5e6f7a8b",
-      project: "demo-lab",
-      zone: "us-east5-a",
-      name: "spot-b",
-      node_id: "2",
-      accelerator_type: "v6e-16",
-      capacity_class: "spot",
-      state: "READY",
-      hosts: 4,
-      connected: false,
-    },
-  ],
+  tpus: fromTbl(
+    "fleet|project|zone|name|node_id|accelerator_type|capacity_class|hosts#|connected!",
+    `tpu-train-a-1a2b3c4d | demo-research | us-central1-a | train-a | 1 | v5p-8  | on_demand | 1 | 1
+     tpu-spot-b-5e6f7a8b  | demo-lab      | us-east5-a    | spot-b  | 2 | v6e-16 | spot      | 4 | 0`,
+    { state: "READY" },
+    (r) => (r.connected ? { ...r, cell_state: "ready", last_error: null, next_attempt_at: null } : r),
+  ),
   skipped: {},
 };
 
-export function createMockAttachment(input: AttachmentInput): AttachmentJob {
+export function createMockAttachment(input: T.AttachmentInput): T.AttachmentJob {
   const fleet = input.fleet || "tpu-demo";
-  const job: AttachmentJob = {
+  const now = isoNow();
+  return pushClone(mockAttachmentJobs, {
     id: `demo-${Date.now()}`,
     target: input.target,
     status: "succeeded",
     progress: ["Demo: worker installation simulated", "Demo: fleet registration simulated"],
     result: { fleet, ready: true, cells: [], submit: `init(fleet="${fleet}")`, limitations: [] },
     error: null,
-    started_at: new Date().toISOString(),
-    finished_at: new Date().toISOString(),
-  };
-  mockAttachmentJobs.unshift(job);
-  return cloneMock(job);
+    started_at: now,
+    finished_at: now,
+  });
 }
 
-export const mockWorkloads: WorkloadSummary[] = [
-  {
-    id: "wrk-9f31",
-    name: "llama-70b-sft-v4",
-    org: "demo",
-    project: "foundation-models",
-    user: "maya.chen",
-    status: "running",
-    priority: "batch",
-    resources: {
-      cpu: 192,
-      memoryGb: 1536,
-      accelerator: "TPU v5p",
-      acceleratorCount: 64,
-      replicas: 8,
-      topology: "8x NVLink / same region",
-    },
-    cell: "iad-gpu-02",
-    submittedAt: "2026-07-10T05:42:00Z",
-    startedAt: "2026-07-10T06:01:00Z",
-    progress: 68,
-    budgetSpent: 4820,
-    budgetLimit: 9200,
+export const mockWorkloads: T.WorkloadSummary[] = fromTbl(
+  "id|name|project|user|status|priority|_|_|_|_|_|_|submittedAt@|startedAt@?|cell?|progress#?|budgetSpent#|budgetLimit#|queueReason?",
+  `wrk-9f31 | llama-70b-sft-v4     | foundation-models | maya.chen   | running   | batch       | 192 | 1536 | TPU v5p | 64 | 8  | 8x NVLink / same region | 0:05:42:00 | 0:06:01:00 | iad-gpu-02 | 68  | 4820 | 9200 |
+   wrk-a284 | reward-model-sweep   | alignment         | samir.patel | queued    | batch       | 96  | 768  | TPU v6e | 32 | 4  | same zone               | 0:07:15:00 |            |            |     | 0    | 2800 | Waiting for 4 contiguous TPU v6e hosts in us-east
+   wrk-1bd0 | nightly-tokenization | data-platform     | alex.kim    | completed | batch       | 512 | 2048 |         |    | 64 |                         | 9:23:00:00 | 9:23:04:00 | ord-cpu-03 | 100 | 184  | 500  |
+   wrk-57ee | serve-canary-bench   | inference         | liam.jones  | failed    | interactive | 32  | 256  | TPU v5p | 4  | 4  |                         | 0:06:56:00 | 0:06:59:00 | iad-gpu-01 | 24  | 38   | 400  |`,
+  { org: "demo" },
+  (r, c) => {
+    r.resources = {
+      cpu: +c[6],
+      memoryGb: +c[7],
+      ...(c[8] ? { accelerator: c[8] } : {}),
+      ...(c[9] ? { acceleratorCount: +c[9] } : {}),
+      replicas: +c[10],
+      ...(c[11] ? { topology: c[11] } : {}),
+    };
   },
-  {
-    id: "wrk-a284",
-    name: "reward-model-sweep",
-    org: "demo",
-    project: "alignment",
-    user: "samir.patel",
-    status: "queued",
-    priority: "batch",
-    resources: {
-      cpu: 96,
-      memoryGb: 768,
-      accelerator: "TPU v6e",
-      acceleratorCount: 32,
-      replicas: 4,
-      topology: "same zone",
-    },
-    submittedAt: "2026-07-10T07:15:00Z",
-    budgetSpent: 0,
-    budgetLimit: 2800,
-    queueReason: "Waiting for 4 contiguous TPU v6e hosts in us-east",
-  },
-  {
-    id: "wrk-c711",
-    name: "online-policy-eval",
-    org: "demo",
-    project: "evals",
-    user: "nora.haddad",
-    status: "provisioning",
-    priority: "interactive",
-    resources: {
-      cpu: 48,
-      memoryGb: 384,
-      accelerator: "TPU v5e",
-      acceleratorCount: 8,
-      replicas: 8,
-    },
-    cell: "fra-gpu-01",
-    submittedAt: "2026-07-10T08:03:00Z",
-    progress: 18,
-    budgetSpent: 42,
-    budgetLimit: 950,
-  },
-  {
-    id: "wrk-1bd0",
-    name: "nightly-tokenization",
-    org: "demo",
-    project: "data-platform",
-    user: "alex.kim",
-    status: "completed",
-    priority: "batch",
-    resources: { cpu: 512, memoryGb: 2048, replicas: 64 },
-    cell: "ord-cpu-03",
-    submittedAt: "2026-07-09T23:00:00Z",
-    startedAt: "2026-07-09T23:04:00Z",
-    progress: 100,
-    budgetSpent: 184,
-    budgetLimit: 500,
-  },
-  {
-    id: "wrk-834c",
-    name: "vision-pretrain-2b",
-    org: "demo",
-    project: "multimodal",
-    user: "irene.okafor",
-    status: "checkpointing",
-    priority: "batch",
-    resources: {
-      cpu: 128,
-      memoryGb: 1024,
-      accelerator: "TPU v5p",
-      acceleratorCount: 64,
-      replicas: 16,
-      topology: "4x4 slice",
-    },
-    cell: "gcp-uscentral-tpu-01",
-    submittedAt: "2026-07-09T19:32:00Z",
-    startedAt: "2026-07-09T19:46:00Z",
-    progress: 41,
-    budgetSpent: 3390,
-    budgetLimit: 7800,
-  },
-  {
-    id: "wrk-57ee",
-    name: "serve-canary-bench",
-    org: "demo",
-    project: "inference",
-    user: "liam.jones",
-    status: "failed",
-    priority: "interactive",
-    resources: {
-      cpu: 32,
-      memoryGb: 256,
-      accelerator: "TPU v5p",
-      acceleratorCount: 4,
-      replicas: 4,
-    },
-    cell: "iad-gpu-01",
-    submittedAt: "2026-07-10T06:56:00Z",
-    startedAt: "2026-07-10T06:59:00Z",
-    progress: 24,
-    budgetSpent: 38,
-    budgetLimit: 400,
-  },
-  {
-    id: "wrk-2ae1",
-    name: "safety-redteam-live",
-    org: "demo",
-    project: "safety",
-    user: "zoe.martin",
-    status: "running",
-    priority: "production",
-    resources: {
-      cpu: 64,
-      memoryGb: 512,
-      accelerator: "TPU v5p",
-      acceleratorCount: 8,
-      replicas: 8,
-      topology: "single slice",
-    },
-    cell: "iad-gpu-01",
-    submittedAt: "2026-07-10T08:21:00Z",
-    startedAt: "2026-07-10T08:22:00Z",
-    progress: 52,
-    budgetSpent: 622,
-    budgetLimit: 1600,
-  },
-  {
-    id: "wrk-d409",
-    name: "embedding-refresh",
-    org: "demo",
-    project: "retrieval",
-    user: "ravi.singh",
-    status: "planning",
-    priority: "batch",
-    resources: {
-      cpu: 128,
-      memoryGb: 512,
-      accelerator: "TPU v4",
-      acceleratorCount: 16,
-      replicas: 16,
-    },
-    submittedAt: "2026-07-10T08:28:00Z",
-    progress: 5,
-    budgetSpent: 0,
-    budgetLimit: 700,
-  },
-  {
-    id: "wrk-7c92",
-    name: "code-model-distill",
-    org: "demo",
-    project: "foundation-models",
-    user: "maya.chen",
-    status: "preempting",
-    priority: "batch",
-    resources: {
-      cpu: 96,
-      memoryGb: 768,
-      accelerator: "TPU v6e",
-      acceleratorCount: 16,
-      replicas: 4,
-    },
-    cell: "iad-gpu-01",
-    submittedAt: "2026-07-09T14:10:00Z",
-    startedAt: "2026-07-09T14:26:00Z",
-    progress: 77,
-    budgetSpent: 1910,
-    budgetLimit: 2400,
-  },
-  {
-    id: "wrk-316f",
-    name: "dataset-quality-map",
-    org: "demo",
-    project: "data-platform",
-    user: "alex.kim",
-    status: "running",
-    priority: "batch",
-    resources: { cpu: 256, memoryGb: 1024, replicas: 32 },
-    cell: "ord-cpu-03",
-    submittedAt: "2026-07-10T04:10:00Z",
-    startedAt: "2026-07-10T04:12:00Z",
-    progress: 83,
-    budgetSpent: 92,
-    budgetLimit: 250,
-  },
-];
+);
 
-const sharedTimeline: TimelineEvent[] = [
-  {
-    id: "evt-1",
-    timestamp: "2026-07-10T06:01:32Z",
-    title: "Gang committed",
-    detail: "All 8 workers passed the launch barrier in iad-gpu-02.",
-    severity: "success",
-    actor: "cell-scheduler",
-  },
-  {
-    id: "evt-2",
-    timestamp: "2026-07-10T05:59:18Z",
-    title: "Capacity lease activated",
-    detail: "Lease lse-8c14 activated with 64 TPU v5p accelerators.",
-    severity: "info",
-    actor: "capacity-controller",
-  },
-  {
-    id: "evt-3",
-    timestamp: "2026-07-10T05:44:05Z",
-    title: "Placement selected",
-    detail: "iad-gpu-02 won on locality, scarcity, and expected cost.",
-    severity: "info",
-    actor: "global-scheduler",
-  },
-  {
-    id: "evt-4",
-    timestamp: "2026-07-10T05:42:00Z",
-    title: "Workload admitted",
-    detail: "Standard-band admission passed budget and fair-share checks.",
-    severity: "success",
-    actor: "admission-controller",
-  },
-];
+const sharedTimeline: T.TimelineEvent[] = fromTbl(
+  "id|timestamp@|title|detail|severity|actor",
+  `evt-1 | 0:06:01:32 | Gang committed           | All 8 workers passed the launch barrier in iad-gpu-02.       | success | cell-scheduler
+   evt-2 | 0:05:59:18 | Capacity lease activated | Lease lse-8c14 activated with 64 TPU v5p accelerators.       | info    | capacity-controller
+   evt-3 | 0:05:42:00 | Workload admitted        | Standard-band admission passed budget and fair-share checks. | success | admission-controller`,
+);
 
-const sharedLogs: LogEntry[] = [
-  {
-    id: "log-1",
-    timestamp: "2026-07-10T08:35:44.102Z",
-    level: "INFO",
-    source: "trainer",
-    message: "step=4820 loss=1.842 grad_norm=0.918 tokens_per_second=184220",
-  },
-  {
-    id: "log-2",
-    timestamp: "2026-07-10T08:35:32.731Z",
-    level: "INFO",
-    source: "checkpoint",
-    message: "async checkpoint 4800 committed to gs://eyvan-checkpoints/llama-70b-sft-v4",
-  },
-  {
-    id: "log-3",
-    timestamp: "2026-07-10T08:34:51.443Z",
-    level: "WARN",
-    source: "input-pipeline",
-    message: "shard 119 read latency 842ms exceeded 750ms target",
-  },
-  {
-    id: "log-4",
-    timestamp: "2026-07-10T08:34:42.209Z",
-    level: "INFO",
-    source: "trainer",
-    message: "step=4810 loss=1.849 grad_norm=0.925 tokens_per_second=183904",
-  },
-  {
-    id: "log-5",
-    timestamp: "2026-07-10T08:33:59.809Z",
-    level: "DEBUG",
-    source: "scheduler",
-    message: "lease heartbeat accepted generation=12 expires_in=119s",
-  },
-];
+const sharedLogs: T.LogEntry[] = fromTbl(
+  "id|timestamp@|level|source|message",
+  `log-1 | 0:08:35:44.102 | INFO | trainer        | step=4820 loss=1.842 grad_norm=0.918 tokens_per_second=184220
+   log-2 | 0:08:35:32.731 | INFO | checkpoint     | async checkpoint 4800 committed to gs://eyvan-checkpoints/llama-70b-sft-v4
+   log-3 | 0:08:34:51.443 | WARN | input-pipeline | shard 119 read latency 842ms exceeded 750ms target`,
+);
 
-function detailFor(workload: WorkloadSummary): WorkloadDetail {
-  const accelerator = workload.resources.accelerator ?? "CPU";
-  const allocationCount = Math.min(workload.resources.replicas, 8);
+function detailFor(workload: T.WorkloadSummary): T.WorkloadDetail {
+  const acc = workload.resources.accelerator ?? "CPU";
+  const count = Math.min(workload.resources.replicas, 8);
   return {
     ...workload,
     command: "python -m easydel.scripts.elarge --config configs/llama_70b_sft.yaml",
     checkpointUri: "gs://eyvan-checkpoints/llama-70b-sft-v4/step-4800",
     leaseId: workload.cell ? `lse-${workload.id.slice(4)}` : undefined,
-    labels: {
-      environment: "production",
-      cost_center: workload.project,
-      checkpointable: "true",
-    },
-    allocation: Array.from({ length: allocationCount }, (_, index) => ({
-      host: `${workload.cell ?? "pending"}-worker-${String(index + 1).padStart(2, "0")}`,
-      rack: `rack-${Math.floor(index / 4) + 3}`,
-      resource: `${Math.max(1, Math.floor((workload.resources.acceleratorCount ?? 0) / allocationCount))}x ${accelerator}`,
-      state: workload.status === "provisioning" && index > 4 ? "starting" : "ready",
+    labels: { environment: "production", cost_center: workload.project, checkpointable: "true" },
+    allocation: Array.from({ length: count }, (_, i) => ({
+      host: `${workload.cell ?? "pending"}-worker-${String(i + 1).padStart(2, "0")}`,
+      rack: `rack-${Math.floor(i / 4) + 3}`,
+      resource: `${Math.max(1, Math.floor((workload.resources.acceleratorCount ?? 0) / count))}x ${acc}`,
+      state: workload.status === "provisioning" && i > 4 ? "starting" : "ready",
     })),
-    timeline: sharedTimeline.map((event) => ({ ...event, id: `${workload.id}-${event.id}` })),
-    logs: sharedLogs.map((entry) => ({ ...entry, id: `${workload.id}-${entry.id}` })),
+    timeline: sharedTimeline.map((e) => ({ ...e, id: `${workload.id}-${e.id}` })),
+    logs: sharedLogs.map((e) => ({ ...e, id: `${workload.id}-${e.id}` })),
   };
 }
 
-export const mockCells: Cell[] = [
-  {
-    id: "cell-iad-gpu-01",
-    name: "iad-gpu-01",
-    backend: "AWS EC2",
-    region: "us-east",
-    zone: "iad-a",
-    status: "healthy",
-    utilization: 86,
-    activeWorkloads: 12,
-    queuedWorkloads: 3,
-    topology: "8 racks / EFA fabric",
-    resources: [
-      { name: "TPU v5p", used: 112, total: 128 },
-      { name: "TPU v6e", used: 40, total: 64 },
-      { name: "CPU", used: 1830, total: 2304 },
-    ],
-    lastHeartbeat: "2026-07-10T08:36:18Z",
+export const mockCells: T.Cell[] = fromTbl(
+  "id|name|backend|region|zone|status|utilization#|activeWorkloads#|queuedWorkloads#|topology|_|lastHeartbeat@",
+  `cell-iad-gpu-01 | iad-gpu-01 | AWS EC2    | us-east    | iad-a | healthy     | 86 | 12 | 3 | 8 racks / EFA fabric | TPU v5p:112:128,TPU v6e:40:64,CPU:1830:2304 | 0:08:36:18
+   cell-fra-gpu-01 | fra-gpu-01 | Kubernetes | eu-central | fra-b | degraded    | 63 | 6  | 2 | 6 racks / RoCE       | TPU v5e:54:96,CPU:620:1024                  | 0:08:36:02
+   cell-ord-cpu-03 | ord-cpu-03 | Bare metal | us-central | ord-2 | maintenance | 46 | 11 | 0 | 12 racks / 100GbE    | CPU:2040:4608,RAM TB:18:36                  | 0:08:35:58`,
+  {},
+  (r, c) => {
+    r.resources = c[10].split(",").map((s) => {
+      const [name, used, total] = s.split(":");
+      return { name, used: +used, total: +total };
+    });
   },
-  {
-    id: "cell-iad-gpu-02",
-    name: "iad-gpu-02",
-    backend: "Kubernetes",
-    region: "us-east",
-    zone: "iad-c",
-    status: "healthy",
-    utilization: 74,
-    activeWorkloads: 8,
-    queuedWorkloads: 1,
-    topology: "4 TPU islands / NVLink",
-    resources: [
-      { name: "TPU v5p", used: 88, total: 128 },
-      { name: "TPU v5e", used: 28, total: 32 },
-      { name: "CPU", used: 970, total: 1536 },
-    ],
-    lastHeartbeat: "2026-07-10T08:36:17Z",
-  },
-  {
-    id: "cell-fra-gpu-01",
-    name: "fra-gpu-01",
-    backend: "Kubernetes",
-    region: "eu-central",
-    zone: "fra-b",
-    status: "degraded",
-    utilization: 63,
-    activeWorkloads: 6,
-    queuedWorkloads: 2,
-    topology: "6 racks / RoCE",
-    resources: [
-      { name: "TPU v5e", used: 54, total: 96 },
-      { name: "TPU v4", used: 22, total: 32 },
-      { name: "CPU", used: 620, total: 1024 },
-    ],
-    lastHeartbeat: "2026-07-10T08:36:02Z",
-  },
-  {
-    id: "cell-gcp-tpu-01",
-    name: "gcp-uscentral-tpu-01",
-    backend: "GKE / TPU",
-    region: "us-central",
-    zone: "usc1-b",
-    status: "healthy",
-    utilization: 81,
-    activeWorkloads: 5,
-    queuedWorkloads: 1,
-    topology: "v5p slices / 4x4-8x8",
-    resources: [
-      { name: "TPU v5p", used: 192, total: 256 },
-      { name: "CPU", used: 410, total: 512 },
-      { name: "RAM TB", used: 8, total: 12 },
-    ],
-    lastHeartbeat: "2026-07-10T08:36:13Z",
-  },
-  {
-    id: "cell-ord-cpu-03",
-    name: "ord-cpu-03",
-    backend: "Bare metal",
-    region: "us-central",
-    zone: "ord-2",
-    status: "maintenance",
-    utilization: 46,
-    activeWorkloads: 11,
-    queuedWorkloads: 0,
-    topology: "12 racks / 100GbE",
-    resources: [
-      { name: "CPU", used: 2040, total: 4608 },
-      { name: "RAM TB", used: 18, total: 36 },
-      { name: "NVMe TB", used: 220, total: 384 },
-    ],
-    lastHeartbeat: "2026-07-10T08:35:58Z",
-  },
-];
+);
 
-export const mockLeases: CapacityLease[] = [
-  {
-    id: "lse-9f31",
-    workloadId: "wrk-9f31",
-    owner: "foundation-models",
-    cell: "iad-gpu-02",
-    resource: "TPU v5p",
-    amount: "64 accelerators / 8 hosts",
-    class: "reserved",
-    state: "active",
-    expiresAt: "2026-07-10T10:36:00Z",
-    spendPerHour: 724,
-  },
-  {
-    id: "lse-2ae1",
-    workloadId: "wrk-2ae1",
-    owner: "safety",
-    cell: "iad-gpu-01",
-    resource: "TPU v5p",
-    amount: "8 accelerators / 1 host",
-    class: "on_demand",
-    state: "active",
-    expiresAt: "2026-07-10T09:02:00Z",
-    spendPerHour: 91,
-  },
-  {
-    id: "lse-c711",
-    workloadId: "wrk-c711",
-    owner: "evals",
-    cell: "fra-gpu-01",
-    resource: "TPU v5e",
-    amount: "8 accelerators / 8 hosts",
-    class: "spot",
-    state: "activating",
-    expiresAt: "2026-07-10T09:20:00Z",
-    spendPerHour: 38,
-  },
-  {
-    id: "lse-warm-8a",
-    owner: "platform",
-    cell: "iad-gpu-01",
-    resource: "TPU v6e",
-    amount: "16 accelerators / 2 hosts",
-    class: "reserved",
-    state: "revoking",
-    expiresAt: "2026-07-10T08:45:00Z",
-    spendPerHour: 104,
-  },
-];
+export const mockLeases: T.CapacityLease[] = fromTbl(
+  "id|workloadId?|owner|cell|resource|amount|class|state|expiresAt@|spendPerHour#",
+  `lse-9f31    | wrk-9f31 | foundation-models | iad-gpu-02 | TPU v5p | 64 accelerators / 8 hosts | reserved | active     | 0:10:36:00 | 724
+   lse-c711    | wrk-c711 | evals             | fra-gpu-01 | TPU v5e | 8 accelerators / 8 hosts  | spot     | activating | 0:09:20:00 | 38
+   lse-warm-8a |          | platform          | iad-gpu-01 | TPU v6e | 16 accelerators / 2 hosts | reserved | revoking   | 0:08:45:00 | 104`,
+);
 
-export const mockBudgets: Budget[] = [
-  {
-    id: "bdg-org",
-    owner: "Eyvan Research",
-    scope: "organization",
-    spent: 124380,
-    limit: 180000,
-    forecast: 168200,
-    period: "July 2026",
-    enforcement: "soft",
-  },
-  {
-    id: "bdg-foundation",
-    owner: "foundation-models",
-    scope: "project",
-    spent: 52740,
-    limit: 68000,
-    forecast: 73400,
-    period: "July 2026",
-    enforcement: "hard",
-  },
-  {
-    id: "bdg-alignment",
-    owner: "alignment",
-    scope: "project",
-    spent: 21980,
-    limit: 42000,
-    forecast: 36750,
-    period: "July 2026",
-    enforcement: "soft",
-  },
-  {
-    id: "bdg-multimodal",
-    owner: "multimodal",
-    scope: "project",
-    spent: 18640,
-    limit: 30000,
-    forecast: 31500,
-    period: "July 2026",
-    enforcement: "hard",
-  },
-  {
-    id: "bdg-maya",
-    owner: "maya.chen",
-    scope: "user",
-    spent: 11220,
-    limit: 18000,
-    forecast: 16200,
-    period: "July 2026",
-    enforcement: "soft",
-  },
-];
+export const mockBudgets: T.Budget[] = fromTbl(
+  "id|owner|scope|spent#|limit#|forecast#|enforcement",
+  `bdg-org        | Eyvan Research    | organization | 124380 | 180000 | 168200 | soft
+   bdg-foundation | foundation-models | project      | 52740  | 68000  | 73400  | hard
+   bdg-alignment  | alignment         | project      | 21980  | 42000  | 36750  | soft`,
+  { period: "July 2026" },
+);
 
-export const mockPolicies: SchedulingPolicy[] = [
-  {
-    id: "pol-priority",
-    name: "Production priority bands",
-    scope: "all cells",
-    type: "priority",
-    summary: "production > interactive > batch; aging after 4 hours",
-    preemptionEnabled: true,
-    crossRegionTransferPolicy: "allow",
-    crossRegionAllowedBuckets: [],
-    crossRegionAllowMultiregion: true,
-    updatedAt: "2026-07-08T13:40:00Z",
-  },
-  {
-    id: "pol-drf",
-    name: "Hierarchical fair share",
-    scope: "organization / project / user",
-    type: "fairness",
-    summary: "Weighted DRF with revocable borrowing and reservation accounting",
-    preemptionEnabled: true,
-    crossRegionTransferPolicy: "allow",
-    crossRegionAllowedBuckets: [],
-    crossRegionAllowMultiregion: true,
-    updatedAt: "2026-07-07T09:22:00Z",
-  },
-  {
-    id: "pol-preempt",
-    name: "Whole-gang preemption",
-    scope: "TPU and TPU pools",
-    type: "preemption",
-    summary: "Checkpoint grace 180s; max 2 preemptions per workload per hour",
-    preemptionEnabled: true,
-    crossRegionTransferPolicy: "warn",
-    crossRegionAllowedBuckets: [],
-    crossRegionAllowMultiregion: true,
-    updatedAt: "2026-07-09T17:12:00Z",
-  },
-  {
-    id: "pol-locality",
-    name: "Dataset locality preference",
-    scope: "training workloads",
-    type: "placement",
-    summary: "Prefer cached shards when transfer delta exceeds 90 seconds",
-    preemptionEnabled: true,
-    crossRegionTransferPolicy: "ban",
-    crossRegionAllowedBuckets: ["example-shared-datasets"],
-    crossRegionAllowMultiregion: true,
-    updatedAt: "2026-07-06T11:04:00Z",
-  },
-  {
-    id: "pol-carbon",
-    name: "Low-carbon batch placement",
-    scope: "batch band",
-    type: "placement",
-    summary: "Apply regional carbon score after deadline and data constraints",
-    preemptionEnabled: false,
-    crossRegionTransferPolicy: "allow",
-    crossRegionAllowedBuckets: [],
-    crossRegionAllowMultiregion: true,
-    updatedAt: "2026-07-02T08:00:00Z",
-  },
-];
+export const mockPolicies: T.SchedulingPolicy[] = fromTbl(
+  "id|name|scope|type|summary|crossRegionTransferPolicy|crossRegionAllowedBuckets,|updatedAt@",
+  `pol-priority | Production priority bands   | all cells          | priority   | production > interactive > batch; aging after 4 hours          | allow |                         | 2026-07-08T13:40:00Z
+   pol-preempt  | Whole-gang preemption       | TPU pools          | preemption | Checkpoint grace 180s; max 2 preemptions per workload per hour | warn  |                         | 9:17:12:00
+   pol-locality | Dataset locality preference | training workloads | placement  | Prefer cached shards when transfer delta exceeds 90 seconds    | ban   | example-shared-datasets | 2026-07-06T11:04:00Z`,
+  { preemptionEnabled: true, crossRegionAllowMultiregion: true },
+);
 
-export const mockAuditEvents: AuditEvent[] = [
-  {
-    id: "aud-7712",
-    timestamp: "2026-07-10T08:35:12Z",
-    action: "lease.renewed",
-    actor: "cell-scheduler/iad-gpu-02",
-    target: "lse-9f31",
-    category: "capacity",
-    severity: "info",
-    detail: "Lease generation advanced from 11 to 12 for 64 TPU v5p accelerators.",
-    requestId: "req-e8d12c",
-  },
-  {
-    id: "aud-7711",
-    timestamp: "2026-07-10T08:31:40Z",
-    action: "workload.preemption_started",
-    actor: "global-scheduler",
-    target: "wrk-7c92",
-    category: "workload",
-    severity: "warning",
-    detail: "Batch gang selected as a complete victim for production workload wrk-2ae1.",
-    requestId: "req-f9a203",
-  },
-  {
-    id: "aud-7709",
-    timestamp: "2026-07-10T08:28:03Z",
-    action: "workload.submitted",
-    actor: "ravi.singh",
-    target: "wrk-d409",
-    category: "workload",
-    severity: "success",
-    detail: "Embedding refresh admitted to the batch priority band.",
-    requestId: "req-b61dd4",
-  },
-  {
-    id: "aud-7706",
-    timestamp: "2026-07-10T08:12:55Z",
-    action: "cell.degraded",
-    actor: "health-controller",
-    target: "fra-gpu-01",
-    category: "system",
-    severity: "critical",
-    detail: "Provision success for TPU v5e fell below 70% over the last 15 minutes.",
-    requestId: "req-6cd18b",
-  },
-  {
-    id: "aud-7704",
-    timestamp: "2026-07-10T07:58:20Z",
-    action: "budget.threshold_crossed",
-    actor: "budget-controller",
-    target: "foundation-models",
-    category: "budget",
-    severity: "warning",
-    detail: "Monthly forecast reached 108% of the hard project budget.",
-    requestId: "req-52c137",
-  },
-  {
-    id: "aud-7698",
-    timestamp: "2026-07-10T07:40:11Z",
-    action: "policy.updated",
-    actor: "admin@eyvan",
-    target: "pol-preempt",
-    category: "policy",
-    severity: "info",
-    detail: "Checkpoint grace increased from 120 to 180 seconds.",
-    requestId: "req-43ce80",
-  },
-];
+export const mockAuditEvents: T.AuditEvent[] = fromTbl(
+  "id|timestamp@|action|actor|target|category|severity|detail|requestId",
+  `aud-7712 | 0:08:35:12 | lease.renewed               | cell-scheduler/iad-gpu-02 | lse-9f31          | capacity | info     | Lease generation advanced from 11 to 12 for 64 TPU v5p accelerators.       | req-e8d12c
+   aud-7711 | 0:08:31:40 | workload.preemption_started | global-scheduler          | wrk-7c92          | workload | warning  | Batch gang selected as a complete victim for production workload wrk-2ae1. | req-f9a203
+   aud-7706 | 0:08:12:55 | cell.degraded               | health-controller         | fra-gpu-01        | system   | critical | Provision success for TPU v5e fell below 70% over the last 15 minutes.     | req-6cd18b
+   aud-7704 | 0:07:58:20 | budget.threshold_crossed    | budget-controller         | foundation-models | budget   | warning  | Monthly forecast reached 108% of the hard project budget.                  | req-52c137`,
+);
 
-export const mockDashboardData: DashboardData = {
+export const mockDashboardData: T.DashboardData = {
   health: { status: "demo", service: "eyvan" },
   overview: {
     queued: 18,
@@ -783,42 +238,17 @@ export const mockDashboardData: DashboardData = {
     monthlySpend: 124380,
     monthlyBudget: 180000,
     successRate: 97.8,
-    queueTrend: [
-      { label: "02:00", submitted: 7, admitted: 4 },
-      { label: "03:00", submitted: 10, admitted: 6 },
-      { label: "04:00", submitted: 8, admitted: 8 },
-      { label: "05:00", submitted: 14, admitted: 7 },
-      { label: "06:00", submitted: 12, admitted: 9 },
-      { label: "07:00", submitted: 21, admitted: 11 },
-      { label: "08:00", submitted: 18, admitted: 13 },
-    ],
-    priorityQueue: [
-      { priority: "production", count: 1, oldestMinutes: 2 },
-      { priority: "interactive", count: 3, oldestMinutes: 11 },
-      { priority: "batch", count: 14, oldestMinutes: 286 },
-    ],
-    fleetBreakdown: [
-      { resource: "TPU v5p", used: 208, total: 256, pending: 16 },
-      { resource: "TPU v6e", used: 40, total: 64, pending: 32 },
-      { resource: "TPU v4", used: 192, total: 256, pending: 64 },
-      { resource: "CPU cores", used: 5870, total: 9984, pending: 384 },
-    ],
-    alerts: [
-      {
-        id: "alert-fra",
-        severity: "critical",
-        title: "TPU v5e capacity degraded in fra-gpu-01",
-        detail: "Provision success is 64%; new interactive work is preferring us-east.",
-        timestamp: "2026-07-10T08:12:55Z",
-      },
-      {
-        id: "alert-budget",
-        severity: "warning",
-        title: "Foundation models forecast above budget",
-        detail: "Current forecast is $73.4k against a $68k hard limit.",
-        timestamp: "2026-07-10T07:58:20Z",
-      },
-    ],
+    queueTrend: fromTbl("label|submitted#|admitted#", "02:00|7|4\n04:00|8|8\n06:00|12|9\n08:00|18|13"),
+    priorityQueue: fromTbl("priority|count#|oldestMinutes#", "production|1|2\ninteractive|3|11\nbatch|14|286"),
+    fleetBreakdown: fromTbl(
+      "resource|used#|total#|pending#",
+      "TPU v5p|208|256|16\nTPU v6e|40|64|32\nCPU cores|5870|9984|384",
+    ),
+    alerts: fromTbl(
+      "id|severity|title|detail|timestamp@",
+      `alert-fra    | critical | TPU v5e capacity degraded in fra-gpu-01 | Provision success is 64%; new interactive work is preferring us-east. | 0:08:12:55
+       alert-budget | warning  | Foundation models forecast above budget | Current forecast is $73.4k against a $68k hard limit.                 | 0:07:58:20`,
+    ),
   },
   workloads: mockWorkloads,
   cells: mockCells,
@@ -829,52 +259,22 @@ export const mockDashboardData: DashboardData = {
   access: { fleetInventory: true, fleetAudit: true },
 };
 
-export function getMockWorkload(id: string): WorkloadDetail | undefined {
-  const workload = mockWorkloads.find((item) => item.id === id);
+export const getMockWorkload = (id: string): T.WorkloadDetail | undefined => {
+  const workload = mockWorkloads.find((i) => i.id === id);
   return workload ? detailFor(workload) : undefined;
-}
+};
 
-/**
- * Shapes the demo fleet advertises.
- *
- * Two zones of one shape, because that is the case the submit form has to get
- * right: they are alternates, so the zone field offers both and neither is
- * required.
- */
-export const mockAvailableShapes: AvailableShape[] = [
-  {
-    fleet: "research",
-    pool: "research-v6e-8-us-east5-a",
-    shape: "v6e-8",
-    capacityClass: "spot",
-    region: "us-east5",
-    zone: "us-east5-a",
-  },
-  {
-    fleet: "research",
-    pool: "research-v6e-8-us-east5-b",
-    shape: "v6e-8",
-    capacityClass: "spot",
-    region: "us-east5",
-    zone: "us-east5-b",
-  },
-  {
-    fleet: "research",
-    pool: "research-cpu-16",
-    shape: "cpu-16",
-    capacityClass: "on_demand",
-    region: "us-east5",
-    zone: "us-east5-a",
-  },
-];
+export const mockAvailableShapes: T.AvailableShape[] = fromTbl(
+  "pool|shape|capacityClass|zone",
+  `research-v6e-8-us-east5-a | v6e-8  | spot      | us-east5-a
+   research-v6e-8-us-east5-b | v6e-8  | spot      | us-east5-b
+   research-cpu-16           | cpu-16 | on_demand | us-east5-a`,
+  { fleet: "research", region: "us-east5" },
+);
 
-export function createMockWorkload(input: SubmitWorkloadInput): WorkloadDetail {
-  const id = `wrk-${Math.random().toString(16).slice(2, 6)}`;
-  // The pool supplies the infrastructure contract, so the demo cannot know the
-  // per-replica shape a real submission would land on. Stated as what was
-  // asked for -- the shape name and the pod count -- rather than invented.
-  const workload: WorkloadSummary = {
-    id,
+export function createMockWorkload(input: T.SubmitWorkloadInput): T.WorkloadDetail {
+  const workload: T.WorkloadSummary = {
+    id: `wrk-${randHex(4)}`,
     name: input.name ?? `${input.fleet}/${input.shape}`,
     org: "demo",
     project: "demo",
@@ -882,156 +282,63 @@ export function createMockWorkload(input: SubmitWorkloadInput): WorkloadDetail {
     status: "planning",
     priority: input.priority,
     resources: { cpu: 0, memoryGb: 0, replicas: input.pods, accelerator: input.shape },
-    submittedAt: new Date().toISOString(),
+    submittedAt: isoNow(),
     progress: 2,
     budgetSpent: 0,
     budgetLimit: 0,
   };
-  // Register the workload so subsequent detail lookups and actions resolve it.
   mockWorkloads.unshift(workload);
-  const detail = detailFor(workload);
-  detail.command = input.command;
-  detail.labels = input.labels;
-  return detail;
-}
-
-export function cloneMock<T>(value: T): T {
-  return structuredClone(value);
+  return { ...detailFor(workload), command: input.command, labels: input.labels };
 }
 
 const RUN_STARTED = 1792627200;
-export const mockRuns: RunSummary[] = [
-  {
-    run_id: "pong-seed-3",
-    org_id: "demo",
-    project_id: "rl",
-    name: "ppo-atari/pong-s3",
-    group: "sweep-3",
-    tags: ["pong", "seed=3"],
-    status: "running",
+const RUN_EXTRAS: Record<string, Partial<T.RunSummary>> = {
+  "pong-seed-3": {
     workload_id: mockWorkloads[0].id,
-    attempts: 3,
-    started_at: RUN_STARTED,
-    updated_at: RUN_STARTED + 4200,
-    last_step: 330,
-    keys_count: 4,
     summary: { best_return: 21, "loss/policy": 0.031 },
-    owner: "alice",
-    visibility: "team",
-    shared_with: [],
-    experiment_id: "exp-pong-speedrun",
-    experiment: "Atari Pong Speedrun",
-    pinned: true,
-    notes_count: 2,
-    duration_s: 4200,
     latest_metrics: { "loss/policy": 0.031, "reward/mean": 20.4, "system/sps": 9120 },
   },
-  {
-    run_id: "grpo-math",
-    org_id: "demo",
-    project_id: "rl",
-    name: "grpo/math-7b",
-    group: "grpo-math",
-    tags: ["grpo", "math"],
-    status: "running",
-    workload_id: null,
-    attempts: 1,
-    started_at: RUN_STARTED,
-    updated_at: RUN_STARTED + 4200,
-    last_step: 260,
-    keys_count: 4,
+  "grpo-math": {
     summary: { mean_reward: 0.71 },
-    owner: "bob",
-    visibility: "team",
-    shared_with: [],
-    experiment_id: "exp-grpo-math",
-    experiment: "GRPO Math Reasoning",
-    pinned: false,
-    notes_count: 1,
-    duration_s: 4200,
     latest_metrics: { "reward/mean": 0.71, "policy/kl": 0.018 },
   },
-  {
-    run_id: "pong-seed-1",
-    org_id: "demo",
-    project_id: "rl",
-    name: "ppo-atari/pong-s1",
-    group: "sweep-3",
-    tags: ["pong", "seed=1"],
-    status: "finished",
-    workload_id: null,
-    attempts: 1,
-    started_at: RUN_STARTED,
-    updated_at: RUN_STARTED + 3600,
-    last_step: 400,
-    keys_count: 4,
+  "pong-seed-1": {
     summary: { best_return: 21 },
-    owner: "bob",
-    visibility: "shared",
-    shared_with: ["alice"],
-    experiment_id: "exp-pong-speedrun",
-    experiment: "Atari Pong Speedrun",
-    pinned: false,
-    notes_count: 0,
-    duration_s: 3600,
     latest_metrics: { "loss/policy": 0.038, "reward/mean": 21.0, "system/sps": 8940 },
   },
-  {
-    run_id: "diverged",
-    org_id: "demo",
-    project_id: "rl",
-    name: "ppo-atari/lr-1e3",
-    group: "sweep-3",
-    tags: ["lr=1e-3"],
-    status: "failed",
-    workload_id: null,
-    attempts: 1,
-    started_at: RUN_STARTED,
-    updated_at: RUN_STARTED + 2400,
-    last_step: 118,
-    keys_count: 4,
+  diverged: {
     summary: { reason: "KL guard crossed" },
-    owner: "carol",
-    visibility: "team",
-    shared_with: [],
-    experiment_id: "exp-pong-speedrun",
-    experiment: "Atari Pong Speedrun",
-    pinned: false,
-    notes_count: 1,
-    duration_s: 2400,
     latest_metrics: { "loss/policy": 0.89, "reward/mean": -14.2 },
   },
+};
+
+export const mockRuns: T.RunSummary[] = fromTbl(
+  "run_id|name|status|owner|visibility|shared_with,|group?|tags,|attempts#|last_step#?|keys_count#|experiment_id?|experiment?|pinned!|notes_count#|duration_s#",
+  `pong-seed-3  | ppo-atari/pong-s3 | running  | alice | team    |       | sweep-3   | pong,seed=3 | 3 | 330 | 4 | exp-pong-speedrun | Atari Pong Speedrun | 1 | 2 | 4200
+   grpo-math    | grpo/math-7b      | running  | bob   | team    |       | grpo-math | grpo,math   | 1 | 260 | 4 | exp-grpo-math     | GRPO Math Reasoning | 0 | 1 | 4200
+   pong-seed-1  | ppo-atari/pong-s1 | finished | bob   | shared  | alice | sweep-3   | pong,seed=1 | 1 | 400 | 4 | exp-pong-speedrun | Atari Pong Speedrun | 0 | 0 | 3600
+   diverged     | ppo-atari/lr-1e3  | failed   | carol | team    |       | sweep-3   | lr=1e-3     | 1 | 118 | 4 | exp-pong-speedrun | Atari Pong Speedrun | 0 | 1 | 2400
+   offline-eval | offline-eval      | unknown  | alice | private |       |           | offline     | 1 |     | 0 |                   |                     | 0 | 0 | 1200`,
   {
-    run_id: "offline-eval",
     org_id: "demo",
     project_id: "rl",
-    name: "offline-eval",
     group: null,
-    tags: ["offline"],
-    status: "unknown",
     workload_id: null,
-    attempts: 1,
     started_at: RUN_STARTED,
-    updated_at: RUN_STARTED + 1200,
     last_step: null,
-    keys_count: 0,
     summary: {},
-    owner: "alice",
-    visibility: "private",
-    shared_with: [],
     experiment_id: null,
     experiment: null,
-    pinned: false,
-    notes_count: 0,
-    duration_s: 1200,
     latest_metrics: {},
   },
-];
+  (r) => ({ ...r, updated_at: RUN_STARTED + (r.duration_s as number), ...RUN_EXTRAS[r.run_id as string] }),
+);
 
-export function getMockRun(runId: string): RunDetail | undefined {
-  const run = mockRuns.find((candidate) => candidate.run_id === runId);
+export function getMockRun(runId: string): T.RunDetail | undefined {
+  const run = mockRuns.find((c) => c.run_id === runId);
   if (!run) return undefined;
   const grpo = run.run_id === "grpo-math";
+  const k = Boolean(run.keys_count);
   return cloneMock({
     ...run,
     config: grpo
@@ -1039,19 +346,19 @@ export function getMockRun(runId: string): RunDetail | undefined {
       : { algo: "ppo", env: "Pong-v5", seed: 3, learning_rate: 0.00025, num_envs: 64 },
     keys: grpo
       ? ["reward/mean", "groups/zero_variance_frac", "policy/kl", "system/tokens_per_second"]
-      : run.keys_count
+      : k
         ? ["loss/policy", "loss/value", "reward/mean", "system/sps"]
         : [],
     axes: ["env_steps"],
-    hist_keys: run.keys_count ? ["advantages", "policy/logits"] : [],
-    episodes: { train: run.keys_count && !grpo ? 10560 : 0, eval: run.keys_count && !grpo ? 80 : 0 },
+    hist_keys: k ? ["advantages", "policy/logits"] : [],
+    episodes: { train: k && !grpo ? 10560 : 0, eval: k && !grpo ? 80 : 0 },
     episode_axes: ["env_steps"],
-    envs: run.keys_count ? ["Pong-v5"] : [],
-    actors: run.keys_count ? 32 : 0,
+    envs: k ? ["Pong-v5"] : [],
+    actors: k ? 32 : 0,
     rollouts: run.run_id.startsWith("pong") ? 4 : 0,
-    completion_groups: run.run_id === "grpo-math" ? 32 : 0,
-    table_keys: run.keys_count ? ["eval/cases"] : [],
-    media_keys: run.keys_count ? ["eval/frame"] : [],
+    completion_groups: grpo ? 32 : 0,
+    table_keys: k ? ["eval/cases"] : [],
+    media_keys: k ? ["eval/frame"] : [],
     attempt_list: Array.from({ length: run.attempts }, (_, i) => ({
       attempt: i + 1,
       started_at: run.started_at + i * 1400,
@@ -1065,56 +372,53 @@ export function getMockRun(runId: string): RunDetail | undefined {
   });
 }
 
-export function getMockRunSeries(run: RunDetail, keys: string[], x: string, points: number): RunSeriesResponse {
-  const series = keys
-    .filter((key) => run.keys.includes(key))
-    .map((key): RunSeries => {
-      const total = (run.last_step ?? 0) + 1;
-      const n = Math.min(total, Math.max(1, Math.floor(points)));
-      const xFor = (step: number) =>
-        x === "time" ? run.started_at + step * 12 : x === "env_steps" ? step * 8192 : step;
-      return {
-        key,
-        rank: 0,
-        total,
-        downsampled: total > n,
-        nonfinite: 0,
-        points: Array.from({ length: n }, (_, i) => {
-          const step = n === 1 ? 0 : (i * (total - 1)) / (n - 1);
-          const y =
-            key === "system/sps"
-              ? 9000 + Math.sin(step / 13) * 300
-              : key === "reward/mean"
-                ? Math.min(21, -20 + step / 7) + Math.sin(step / 11)
-                : Math.exp(-step / 100) * (key === "loss/value" ? 10 : 0.4) + Math.sin(step / 9) * 0.02;
-          const spread = total > n ? Math.abs(y) * 0.08 : 0;
-          return [xFor(step), y, y - spread, y + spread];
+const trackingX = (run: T.RunDetail, step: number, x: string): number | null =>
+  x === "time" ? run.started_at + step * 12 : x === "env_steps" ? step * 8192 : x === "step" ? step : null;
+
+export function getMockRunSeries(run: T.RunDetail, keys: string[], x: string, points: number): T.RunSeriesResponse {
+  const xFor = (step: number) => trackingX(run, step, x) ?? step;
+  const total = (run.last_step ?? 0) + 1;
+  const n = Math.min(total, Math.max(1, Math.floor(points)));
+  return {
+    run_id: run.run_id,
+    x,
+    series: keys
+      .filter((k) => run.keys.includes(k))
+      .map(
+        (key): T.RunSeries => ({
+          key,
+          rank: 0,
+          total,
+          downsampled: total > n,
+          nonfinite: 0,
+          points: Array.from({ length: n }, (_, i) => {
+            const step = n === 1 ? 0 : (i * (total - 1)) / (n - 1);
+            const y =
+              key === "system/sps"
+                ? 9000 + Math.sin(step / 13) * 300
+                : key === "reward/mean"
+                  ? Math.min(21, -20 + step / 7) + Math.sin(step / 11)
+                  : Math.exp(-step / 100) * (key === "loss/value" ? 10 : 0.4) + Math.sin(step / 9) * 0.02;
+            const spread = total > n ? Math.abs(y) * 0.08 : 0;
+            return [xFor(step), y, y - spread, y + spread];
+          }),
+          attempts: run.attempt_list.map((a) => ({ attempt: a.attempt, first_x: xFor(a.first_step ?? 0) })),
+          replayed: [],
         }),
-        attempts: run.attempt_list.map((attempt) => ({
-          attempt: attempt.attempt,
-          first_x: xFor(attempt.first_step ?? 0),
-        })),
-        replayed: [],
-      };
-    });
-  return { run_id: run.run_id, x, series };
+      ),
+  };
 }
 
-function trackingX(run: RunDetail, step: number, x: string): number | null {
-  return x === "time" ? run.started_at + step * 12 : x === "env_steps" ? step * 8192 : x === "step" ? step : null;
-}
-
-export function getMockRunHistograms(run: RunDetail, options: RunHistogramsOptions): RunHistogramsResponse {
-  const x = options.x ?? "step";
-  const total =
-    run.hist_keys?.includes(options.key) && trackingX(run, 0, x) !== null && (options.rank ?? 0) === 0 ? 67 : 0;
-  const n = Math.min(total, options.points ?? 200);
-  const bins = options.bins ?? 64;
+export function getMockRunHistograms(run: T.RunDetail, o: T.RunHistogramsOptions): T.RunHistogramsResponse {
+  const x = o.x ?? "step";
+  const total = run.hist_keys?.includes(o.key) && trackingX(run, 0, x) !== null && (o.rank ?? 0) === 0 ? 67 : 0;
+  const n = Math.min(total, o.points ?? 200);
+  const bins = o.bins ?? 64;
   const edges = total ? Array.from({ length: bins + 1 }, (_, i) => -4 + (i * 8) / bins) : [];
   return {
     run_id: run.run_id,
-    key: options.key,
-    rank: options.rank ?? 0,
+    key: o.key,
+    rank: o.rank ?? 0,
     x,
     edges,
     total,
@@ -1122,12 +426,10 @@ export function getMockRunHistograms(run: RunDetail, options: RunHistogramsOptio
     columns: Array.from({ length: n }, (_, i) => {
       const p = n === 1 ? 1 : i / (n - 1);
       const step = Math.round(p * (run.last_step ?? 0));
-      const std = (options.key === "advantages" ? 1.4 : 2) * Math.exp(-p * 3) + 0.35;
+      const std = (o.key === "advantages" ? 1.4 : 2) * Math.exp(-p * 3) + 0.35;
       const counts = edges
         .slice(1)
-        .map((right, j) =>
-          Math.round((180 * Math.exp(-(((right + edges[j]) / 2 - 0.05) ** 2) / (2 * std ** 2))) / std),
-        );
+        .map((r, j) => Math.round((180 * Math.exp(-(((r + edges[j]) / 2 - 0.05) ** 2) / (2 * std ** 2))) / std));
       return {
         x: trackingX(run, step, x)!,
         step,
@@ -1146,9 +448,9 @@ export function getMockRunHistograms(run: RunDetail, options: RunHistogramsOptio
   };
 }
 
-function demoEpisodes(run: RunDetail): RunEpisode[] {
+function demoEpisodes(run: T.RunDetail): T.RunEpisode[] {
   if (!run.episodes?.train) return [];
-  const episodes: RunEpisode[] = [];
+  const episodes: T.RunEpisode[] = [];
   const end = run.last_step ?? 330;
   for (let i = 0; i < 80; i++) {
     const p = i / 79;
@@ -1181,61 +483,51 @@ function demoEpisodes(run: RunDetail): RunEpisode[] {
       });
     }
     if (i % 10 === 9) {
-      for (let sample = 0; sample < 10; sample++) {
+      const last = episodes[episodes.length - 1];
+      for (let s = 0; s < 10; s++) {
         episodes.push({
-          ...episodes[episodes.length - 1],
+          ...last,
           kind: "eval",
           actor: null,
           checkpoint: `ckpt-${String(step).padStart(4, "0")}`,
-          ret: Math.min(21, center + 0.5 + Math.sin(sample) * 0.6),
-          t: run.started_at + step * 12 + 1 + sample / 100,
+          ret: Math.min(21, center + 0.5 + Math.sin(s) * 0.6),
+          t: run.started_at + step * 12 + 1 + s / 100,
           rank: 0,
         });
       }
     }
   }
-  if (run.attempts > 1)
-    episodes.push(...episodes.slice(-32).map((episode) => ({ ...episode, attempt: 1, replayed: true })));
+  if (run.attempts > 1) episodes.push(...episodes.slice(-32).map((ep) => ({ ...ep, attempt: 1, replayed: true })));
   return episodes;
 }
 
-export function getMockRunEpisodes(run: RunDetail, options: RunEpisodesOptions = {}): RunEpisodesResponse {
+export function getMockRunEpisodes(run: T.RunDetail, o: T.RunEpisodesOptions = {}): T.RunEpisodesResponse {
   const all = demoEpisodes(run)
     .filter(
-      (episode) =>
-        (!options.kind || episode.kind === options.kind) &&
-        (options.actor === undefined || episode.actor === options.actor) &&
-        (options.env === undefined || episode.env === options.env) &&
-        (options.includeReplayed || !episode.replayed),
+      (ep) =>
+        (!o.kind || ep.kind === o.kind) &&
+        (o.actor === undefined || ep.actor === o.actor) &&
+        (o.env === undefined || ep.env === o.env) &&
+        (o.includeReplayed || !ep.replayed),
     )
     .sort((a, b) => b.t - a.t || b.attempt - a.attempt);
-  const offset = options.offset ?? 0;
-  return { episodes: all.slice(offset, offset + (options.limit ?? 100)), total: all.length };
+  return { episodes: pageSlice(all, o, 100), total: all.length };
 }
 
-function finiteMean(values: number[]): number | null {
-  return values.length ? values.reduce((sum, v) => sum + v, 0) / values.length : null;
-}
-function percentile(values: number[], p: number): number | null {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const index = p * (sorted.length - 1);
-  return sorted[Math.floor(index)] + (sorted[Math.ceil(index)] - sorted[Math.floor(index)]) * (index % 1);
-}
-
-export function getMockEpisodeCurve(run: RunDetail, options: EpisodeCurveOptions = {}): EpisodeCurveResponse {
-  const metric = options.metric ?? "return",
-    kind = options.kind ?? "train",
-    x = options.x ?? "step";
-  const all = demoEpisodes(run).filter(
-    (episode) =>
-      !episode.replayed &&
-      episode.kind === kind &&
-      (options.env === undefined || episode.env === options.env) &&
-      (options.actor === undefined || episode.actor === options.actor),
+export function getMockEpisodeCurve(run: T.RunDetail, o: T.EpisodeCurveOptions = {}): T.EpisodeCurveResponse {
+  const metric = o.metric ?? "return";
+  const kind = o.kind ?? "train";
+  const x = o.x ?? "step";
+  const raw = demoEpisodes(run);
+  const eligible = raw.filter(
+    (ep) =>
+      !ep.replayed &&
+      ep.kind === kind &&
+      (o.env === undefined || ep.env === o.env) &&
+      (o.actor === undefined || ep.actor === o.actor) &&
+      trackingX(run, ep.step!, x) !== null,
   );
-  const eligible = all.filter((episode) => trackingX(run, episode.step!, x) !== null);
-  const n = Math.min(options.points ?? 200, eligible.length);
+  const n = Math.min(o.points ?? 200, eligible.length);
   return {
     run_id: run.run_id,
     metric,
@@ -1243,78 +535,86 @@ export function getMockEpisodeCurve(run: RunDetail, options: EpisodeCurveOptions
     x,
     total: eligible.length,
     nonfinite: 0,
-    replayed_excluded: demoEpisodes(run).filter((episode) => episode.replayed).length,
+    replayed_excluded: raw.filter((ep) => ep.replayed).length,
     buckets: Array.from({ length: n }, (_, i) => {
       const batch = eligible.slice(Math.floor((i * eligible.length) / n), Math.floor(((i + 1) * eligible.length) / n));
-      const values = batch.map((episode) => Number(metric === "return" ? episode.ret : episode.length));
-      const xs = batch.map((episode) => trackingX(run, episode.step!, x)!);
+      const vals = batch.map((ep) => Number(metric === "return" ? ep.ret : ep.length));
+      const xs = batch.map((ep) => trackingX(run, ep.step!, x)!);
       return {
         x: finiteMean(xs)!,
         x_min: Math.min(...xs),
         x_max: Math.max(...xs),
         count: batch.length,
-        mean: finiteMean(values),
-        min: Math.min(...values),
-        max: Math.max(...values),
-        p5: percentile(values, 0.05),
-        p25: percentile(values, 0.25),
-        p50: percentile(values, 0.5),
-        p75: percentile(values, 0.75),
-        p95: percentile(values, 0.95),
-        success_rate: finiteMean(batch.map((episode) => Number(episode.success))),
+        mean: finiteMean(vals),
+        min: Math.min(...vals),
+        max: Math.max(...vals),
+        p5: percentile(vals, 0.05),
+        p25: percentile(vals, 0.25),
+        p50: percentile(vals, 0.5),
+        p75: percentile(vals, 0.75),
+        p95: percentile(vals, 0.95),
+        success_rate: meanOf(batch, (ep) => Number(ep.success)),
       };
     }),
   };
 }
 
 export function getMockEpisodeBreakdown(
-  run: RunDetail,
-  options: EpisodeBreakdownOptions = {},
-): EpisodeBreakdownResponse {
-  const episodes = demoEpisodes(run),
-    kind = options.kind ?? "train";
-  const selected = episodes.filter((episode) => !episode.replayed && episode.kind === kind);
-  const actors = [...new Set(selected.map((episode) => episode.actor))]
-    .sort((a, b) => (a === null ? 1 : b === null ? -1 : Number(a) - Number(b)))
-    .map((actor) => {
-      const all = selected.filter((episode) => episode.actor === actor);
-      const window = all.slice(-(options.last ?? 200));
-      const values = window.map((episode) => Number(episode.ret));
-      const lags = window.map((episode) => episode.learner_version! - episode.policy_version!);
+  run: T.RunDetail,
+  o: T.EpisodeBreakdownOptions = {},
+): T.EpisodeBreakdownResponse {
+  const episodes = demoEpisodes(run);
+  const live = episodes.filter((ep) => !ep.replayed);
+  const selected = live.filter((ep) => ep.kind === (o.kind ?? "train"));
+  const actors = [...groupBy(selected, (ep) => ep.actor).entries()]
+    .sort(([a], [b]) => (a === null ? 1 : b === null ? -1 : Number(a) - Number(b)))
+    .map(([actor, all]) => {
+      const win = all.slice(-(o.last ?? 200));
+      const vals = win.map((ep) => Number(ep.ret));
+      const lags = win.map((ep) => ep.learner_version! - ep.policy_version!);
       return {
         actor,
         count: all.length,
-        window: window.length,
-        mean_return: finiteMean(values),
-        p50_return: percentile(values, 0.5),
-        last_return: values.at(-1) ?? null,
-        mean_length: finiteMean(window.map((episode) => episode.length!)),
-        success_rate: finiteMean(window.map((episode) => Number(episode.success))),
+        window: win.length,
+        mean_return: finiteMean(vals),
+        p50_return: percentile(vals, 0.5),
+        last_return: vals.at(-1) ?? null,
+        mean_length: meanOf(win, (ep) => ep.length!),
+        success_rate: meanOf(win, (ep) => Number(ep.success)),
         mean_lag: finiteMean(lags),
         max_lag: lags.length ? Math.max(...lags) : null,
-        last_t: window.at(-1)!.t,
+        last_t: win.at(-1)!.t,
       };
     });
-  const train = episodes.filter((episode) => !episode.replayed && episode.kind === "train");
-  const lags = train.map((episode) => episode.learner_version! - episode.policy_version!);
-  const evaluations = episodes.filter((episode) => !episode.replayed && episode.kind === "eval");
-  const evals = [...new Set(evaluations.map((episode) => episode.checkpoint))].map((checkpoint) => {
-    const batch = evaluations.filter((episode) => episode.checkpoint === checkpoint),
-      first = batch[0];
-    const values = batch.map((episode) => Number(episode.ret)),
-      mean = finiteMean(values)!;
+  const trainLags = live.filter((ep) => ep.kind === "train").map((ep) => ep.learner_version! - ep.policy_version!);
+  const lagCounts = Array<number>(16).fill(0);
+  let over = 0;
+  let negative = 0;
+  for (const l of trainLags) {
+    if (l < 0) negative += 1;
+    else if (l >= 16) over += 1;
+    else lagCounts[l] += 1;
+  }
+  const evals = [
+    ...groupBy(
+      live.filter((ep) => ep.kind === "eval"),
+      (ep) => ep.checkpoint,
+    ).entries(),
+  ].map(([checkpoint, batch]) => {
+    const vals = batch.map((ep) => Number(ep.ret));
+    const mean = finiteMean(vals)!;
     return {
       checkpoint,
-      policy_version: first.policy_version,
-      step: first.step,
+      policy_version: batch[0].policy_version,
+      step: batch[0].step,
       count: batch.length,
       mean_return: mean,
-      std_return: Math.sqrt(finiteMean(values.map((v) => (v - mean) ** 2))!),
-      min_return: Math.min(...values),
-      max_return: Math.max(...values),
-      success_rate: finiteMean(batch.map((episode) => Number(episode.success))),
-      mean_length: finiteMean(batch.map((episode) => episode.length!)),
-      first_t: first.t,
+      std_return: Math.sqrt(meanOf(vals, (v) => (v - mean) ** 2)!),
+      min_return: Math.min(...vals),
+      max_return: Math.max(...vals),
+      success_rate: meanOf(batch, (ep) => Number(ep.success)),
+      mean_length: meanOf(batch, (ep) => ep.length!),
+      first_t: batch[0].t,
       best: false,
     };
   });
@@ -1327,32 +627,32 @@ export function getMockEpisodeBreakdown(
           {
             env: "Pong-v5",
             count: selected.length,
-            mean_return: finiteMean(selected.map((episode) => Number(episode.ret))),
-            success_rate: finiteMean(selected.map((episode) => Number(episode.success))),
+            mean_return: meanOf(selected, (e) => Number(e.ret)),
+            success_rate: meanOf(selected, (e) => Number(e.success)),
           },
         ]
       : [],
     lag: {
-      counts: Array.from({ length: 16 }, (_, i) => lags.filter((lag) => lag === i).length),
-      over: lags.filter((lag) => lag >= 16).length,
-      negative: lags.filter((lag) => lag < 0).length,
-      count: lags.length,
-      p50: percentile(lags, 0.5),
-      p95: percentile(lags, 0.95),
-      max: lags.length ? Math.max(...lags) : null,
+      counts: lagCounts,
+      over,
+      negative,
+      count: trainLags.length,
+      p50: percentile(trainLags, 0.5),
+      p95: percentile(trainLags, 0.95),
+      max: trainLags.length ? Math.max(...trainLags) : null,
     },
     evals,
-    replayed_excluded: episodes.filter((episode) => episode.replayed).length,
+    replayed_excluded: episodes.length - live.length,
   };
 }
 
-// A valid, one-pixel PNG keeps demo media deterministic and network-free.
 const DEMO_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0ioAAAAASUVORK5CYII=";
-const demoBlob: BlobRef = { sha256: "d".repeat(64), content_type: "image/png", bytes: 68, available: true };
+const demoBlob: T.BlobRef = { sha256: "d".repeat(64), content_type: "image/png", bytes: 68, available: true };
 
-function demoRollouts(run: RunDetail): RunRollout[] {
-  return Array.from({ length: run.rollouts ?? 0 }, (_, i) => {
+const demoRollouts = (run: T.RunDetail): T.RunRollout[] =>
+  Array.from({ length: run.rollouts ?? 0 }, (_, i) => {
     const length = 180 + i * 20;
+    const seq = <V>(fn: (t: number) => V) => Array.from({ length }, (_, t) => fn(t));
     return {
       id: `a1-r0-demo-${i}-0`,
       episode_id: `pong-${812 + i}`,
@@ -1373,43 +673,37 @@ function demoRollouts(run: RunDetail): RunRollout[] {
       fps: 30,
       x: { env_steps: (250 + i) * 8192 },
       action_names: ["NOOP", "FIRE", "RIGHT", "LEFT"],
-      actions: Array.from({ length }, (_, t) => Math.floor(t / 8) % 4),
+      actions: seq((t) => Math.floor(t / 8) % 4),
       tracks: {
-        reward: Array.from({ length }, (_, t) => (t % 31 === 30 ? 1 : t % 57 === 56 ? -1 : 0)),
-        value: Array.from({ length }, (_, t) => 0.6 + Math.sin(t / 18 + i) * 0.3),
-        entropy: Array.from({ length }, (_, t) => 0.7 + Math.cos(t / 23) * 0.2),
-        done: Array.from({ length }, (_, t) => Number(t === length - 1)),
+        reward: seq((t) => (t % 31 === 30 ? 1 : t % 57 === 56 ? -1 : 0)),
+        value: seq((t) => 0.6 + Math.sin(t / 18 + i) * 0.3),
+        entropy: seq((t) => 0.7 + Math.cos(t / 23) * 0.2),
+        done: seq((t) => Number(t === length - 1)),
       },
     };
   });
-}
-export function getMockRunRollouts(run: RunDetail, options: RunRolloutsOptions = {}): RunRolloutsResponse {
+
+export function getMockRunRollouts(run: T.RunDetail, o: T.RunRolloutsOptions = {}): T.RunRolloutsResponse {
   const all = demoRollouts(run)
-    .filter(
-      (item) =>
-        (!options.kind || item.kind === options.kind) && (options.actor === undefined || item.actor === options.actor),
-    )
+    .filter((i) => (!o.kind || i.kind === o.kind) && (o.actor === undefined || i.actor === o.actor))
     .reverse();
   return {
     total: all.length,
-    rollouts: all.slice(options.offset ?? 0, (options.offset ?? 0) + (options.limit ?? 50)).map((item) => {
-      const { tracks, actions, ...summary } = item;
-      void actions;
-      return { ...summary, track_names: Object.keys(tracks) };
-    }),
+    rollouts: pageSlice(all, o, 50).map(({ tracks, actions: _a, ...s }) => ({
+      ...s,
+      track_names: Object.keys(tracks),
+    })),
   };
 }
-export function getMockRunRollout(run: RunDetail, id: string) {
-  return demoRollouts(run).find((item) => item.id === id);
-}
+export const getMockRunRollout = (run: T.RunDetail, id: string) => demoRollouts(run).find((i) => i.id === id);
 
-function demoCompletions(run: RunDetail): RunCompletion[] {
-  return Array.from({ length: run.completion_groups ?? 0 }, (_, i) => {
-    const step = 230 + Math.floor(i / 8) * 10,
-      zero = i % 8 === 7;
+const demoCompletions = (run: T.RunDetail): T.RunCompletion[] =>
+  Array.from({ length: run.completion_groups ?? 0 }, (_, i) => {
+    const step = 230 + Math.floor(i / 8) * 10;
+    const zero = i % 8 === 7;
     const responses = Array.from({ length: 8 }, (_, j) => {
-      const correct = zero ? 0 : Number((i + j) % 3 !== 0),
-        format = zero ? 1 : Number(j !== 2);
+      const correct = zero ? 0 : Number((i + j) % 3 !== 0);
+      const format = zero ? 1 : Number(j !== 2);
       return {
         text:
           j === 0
@@ -1423,11 +717,9 @@ function demoCompletions(run: RunDetail): RunCompletion[] {
         truncated: j === 6,
       };
     });
-    const mean = responses.reduce((sum, item) => sum + item.reward, 0) / 8;
-    const std = Math.sqrt(responses.reduce((sum, item) => sum + (item.reward - mean) ** 2, 0) / 8);
-    responses.forEach((item) => {
-      item.advantage = std < 1e-8 ? 0 : (item.reward - mean) / std;
-    });
+    const mean = meanOf(responses, (r) => r.reward)!;
+    const std = Math.sqrt(meanOf(responses, (r) => (r.reward - mean) ** 2)!);
+    responses.forEach((r) => (r.advantage = std < 1e-8 ? 0 : (r.reward - mean) / std));
     return {
       id: `a1-r0-demo-${i}-0`,
       group: `g-${808 + i}`,
@@ -1440,66 +732,53 @@ function demoCompletions(run: RunDetail): RunCompletion[] {
       k: 8,
       mean_reward: mean,
       std_reward: std,
-      pass_rate: zero ? 1 : responses.filter((item) => item.reward > 0).length / 8,
+      pass_rate: zero ? 1 : responses.filter((r) => r.reward > 0).length / 8,
       zero_variance: zero,
-      mean_tokens: responses.reduce((sum, item) => sum + item.tokens, 0) / 8,
+      mean_tokens: meanOf(responses, (r) => r.tokens)!,
       truncated: 1,
       attempt: 1,
       rank: 0,
       replayed: false,
     };
   });
-}
-export function getMockRunCompletions(run: RunDetail, options: RunCompletionsOptions = {}): RunCompletionsResponse {
+
+export function getMockRunCompletions(run: T.RunDetail, o: T.RunCompletionsOptions = {}): T.RunCompletionsResponse {
   const all = demoCompletions(run);
   const selected = all
-    .filter((item) => options.step === undefined || item.step === options.step)
+    .filter((i) => o.step === undefined || i.step === o.step)
     .sort((a, b) =>
-      options.sort === "zero_variance"
+      o.sort === "zero_variance"
         ? Number(b.zero_variance) - Number(a.zero_variance) || b.t - a.t
-        : options.sort === "reward"
+        : o.sort === "reward"
           ? (b.mean_reward ?? 0) - (a.mean_reward ?? 0) || b.t - a.t
           : b.t - a.t,
     );
   return {
-    groups: selected.slice(options.offset ?? 0, (options.offset ?? 0) + (options.limit ?? 50)).map((item) => {
-      const { responses, answer, policy_version, ...summary } = item;
-      void responses;
-      void answer;
-      void policy_version;
-      return summary;
-    }),
+    groups: pageSlice(selected, o, 50).map(({ responses: _r, answer: _a, policy_version: _p, ...s }) => s),
     total: selected.length,
-    steps: [...new Set(all.map((item) => item.step!))],
+    steps: [...new Set(all.map((i) => i.step!))],
   };
 }
-export function getMockRunCompletion(run: RunDetail, id: string) {
-  return demoCompletions(run).find((item) => item.id === id);
-}
-export function getMockCompletionStats(run: RunDetail, points = 200): CompletionStatsResponse {
-  const all = demoCompletions(run);
+export const getMockRunCompletion = (run: T.RunDetail, id: string) => demoCompletions(run).find((i) => i.id === id);
+
+export const getMockCompletionStats = (run: T.RunDetail, points = 200): T.CompletionStatsResponse => ({
+  steps: [...groupBy(demoCompletions(run), (i) => i.step!).entries()].slice(0, points).map(([step, batch]) => ({
+    step,
+    groups: batch.length,
+    mean_reward: meanOf(batch, (i) => i.mean_reward!),
+    zero_variance_frac: batch.filter((i) => i.zero_variance).length / batch.length,
+    mean_tokens: meanOf(batch, (i) => i.mean_tokens!),
+    truncated_frac: 1 / 8,
+    components: { correct: 0.65, format: 0.175 },
+  })),
+});
+
+export function getMockRunTable(run: T.RunDetail, o: T.RunTableOptions = {}): T.RunTableResponse | undefined {
+  if (!o.key) return { keys: (run.table_keys ?? []).map((key) => ({ key, count: 2, last_step: 260 })) };
+  if (!run.table_keys?.includes(o.key) || (o.step !== undefined && ![250, 260].includes(o.step))) return undefined;
   return {
-    steps: [...new Set(all.map((item) => item.step!))].slice(0, points).map((step) => {
-      const batch = all.filter((item) => item.step === step);
-      return {
-        step,
-        groups: batch.length,
-        mean_reward: finiteMean(batch.map((item) => item.mean_reward!)),
-        zero_variance_frac: batch.filter((item) => item.zero_variance).length / batch.length,
-        mean_tokens: finiteMean(batch.map((item) => item.mean_tokens!)),
-        truncated_frac: 1 / 8,
-        components: { correct: 0.65, format: 0.175 },
-      };
-    }),
-  };
-}
-export function getMockRunTable(run: RunDetail, options: RunTableOptions = {}): RunTableResponse | undefined {
-  if (!options.key) return { keys: (run.table_keys ?? []).map((key) => ({ key, count: 2, last_step: 260 })) };
-  if (!run.table_keys?.includes(options.key) || (options.step !== undefined && ![250, 260].includes(options.step)))
-    return undefined;
-  return {
-    key: options.key,
-    step: options.step ?? 260,
+    key: o.key,
+    step: o.step ?? 260,
     t: run.started_at + 3100,
     steps: [250, 260],
     columns: ["case", "prediction", "passed", "frame"],
@@ -1509,9 +788,10 @@ export function getMockRunTable(run: RunDetail, options: RunTableOptions = {}): 
     ],
   };
 }
-export function getMockRunMedia(run: RunDetail, options: RunMediaOptions = {}): RunMediaResponse {
+
+export function getMockRunMedia(run: T.RunDetail, o: T.RunMediaOptions = {}): T.RunMediaResponse {
   const all = (run.media_keys ?? [])
-    .filter((key) => !options.key || key === options.key)
+    .filter((key) => !o.key || key === o.key)
     .map((key) => ({
       key,
       step: 260,
@@ -1519,234 +799,127 @@ export function getMockRunMedia(run: RunDetail, options: RunMediaOptions = {}): 
       caption: "Demo frame · tiny PNG · no video in demo",
       blob: { ...demoBlob },
     }));
-  return { media: all.slice(options.offset ?? 0, (options.offset ?? 0) + (options.limit ?? 100)), total: all.length };
-}
-export function getMockRunBlob(run: RunDetail, digest: string): Blob | undefined {
-  if (!run.media_keys?.length || digest !== demoBlob.sha256) return undefined;
-  return new Blob([Uint8Array.from(atob(DEMO_PNG), (char) => char.charCodeAt(0))], { type: "image/png" });
+  return { media: pageSlice(all, o, 100), total: all.length };
 }
 
-export const mockExperiments: ExperimentRecord[] = [
-  {
-    id: "exp-pong-speedrun",
-    org_id: "demo",
-    project_id: "rl",
-    name: "Atari Pong Speedrun",
-    subject: "rl-speedrun",
-    kind: "speedrun",
-    description: "Fastest wall-clock and step count to reach mean reward >= 20.0 on Pong-v5.",
-    metric_key: "reward/mean",
-    goal: "max",
-    target_value: 20.0,
-    group_filter: "sweep-3",
-    tag_filter: [],
-    visibility: "team",
-    shared_with: [],
-    owner: "alice",
-    pinned_baseline_run_id: "pong-seed-3",
-    created_at: "2026-07-08T10:00:00Z",
-    updated_at: "2026-07-10T08:30:00Z",
-    notes_count: 2,
-    run_count: 3,
-    running_count: 1,
-    leader_run_id: "pong-seed-1",
-    leader_owner: "bob",
-    leader_value: 21.0,
-  },
-  {
-    id: "exp-grpo-math",
-    org_id: "demo",
-    project_id: "rl",
-    name: "GRPO Math Reasoning",
-    subject: "post-training",
-    kind: "experiment",
-    description: "Reward shaping and KL penalty sweeps for 7B math reasoning checkpoints.",
-    metric_key: "reward/mean",
-    goal: "max",
-    target_value: null,
-    group_filter: "grpo-math",
-    tag_filter: ["grpo"],
-    visibility: "team",
-    shared_with: [],
-    owner: "bob",
-    pinned_baseline_run_id: null,
-    created_at: "2026-07-09T14:20:00Z",
-    updated_at: "2026-07-10T08:10:00Z",
-    notes_count: 1,
-    run_count: 1,
-    running_count: 1,
-    leader_run_id: "grpo-math",
-    leader_owner: "bob",
-    leader_value: 0.71,
-  },
-];
+export const getMockRunBlob = (run: T.RunDetail, digest: string): Blob | undefined =>
+  run.media_keys?.length && digest === demoBlob.sha256
+    ? new Blob([Uint8Array.from(atob(DEMO_PNG), (c) => c.charCodeAt(0))], { type: "image/png" })
+    : undefined;
 
-export const mockNotes: CollaborationNote[] = [
-  {
-    id: "note-1",
-    org_id: "demo",
-    project_id: "rl",
-    target_type: "experiment",
-    target_id: "exp-pong-speedrun",
-    author: "alice",
-    body: "Pinned pong-seed-3 as baseline. Cosine LR decay shaved 180s off time-to-20.",
-    metric_ref: "reward/mean",
-    step_ref: 280,
-    created_at: "2026-07-10T07:55:00Z",
-  },
-  {
-    id: "note-2",
-    org_id: "demo",
-    project_id: "rl",
-    target_type: "run",
-    target_id: "pong-seed-3",
-    author: "bob",
-    body: "Value loss stabilizes cleanly after attempt 2 resume.",
-    metric_ref: "loss/policy",
-    step_ref: 220,
-    created_at: "2026-07-10T08:15:00Z",
-  },
-];
+const EXP_BASE = {
+  org_id: "demo",
+  project_id: "rl",
+  metric_key: "reward/mean",
+  goal: "max",
+  target_value: null,
+  group_filter: null,
+  tag_filter: [],
+  visibility: "team",
+  shared_with: [],
+  pinned_baseline_run_id: null,
+  created_at: "2026-07-08T10:00:00Z",
+  updated_at: `${T0}08:30:00Z`,
+  notes_count: 1,
+  run_count: 1,
+  running_count: 1,
+};
 
-export const mockWebhooks: WebhookSubscription[] = [
-  {
-    id: "whk-demo-1",
-    org_id: "demo",
-    project_id: "rl",
-    url: "https://hooks.example.org/eyvan/events",
-    entity_types: ["workload", "budget"],
-    actions: ["workload.failed", "budget.threshold_crossed"],
-    enabled: true,
-    created_at: "2026-07-08T12:00:00Z",
-    updated_at: "2026-07-08T12:00:00Z",
-  },
-];
+export const mockExperiments: T.ExperimentRecord[] = fromTbl(
+  "id|name|subject|kind|description|target_value#?|group_filter|tag_filter,|owner|pinned_baseline_run_id?|created_at@?|updated_at@?|notes_count#?|run_count#?|leader_run_id|leader_owner|leader_value#",
+  `exp-pong-speedrun | Atari Pong Speedrun | rl-speedrun   | speedrun   | Fastest wall-clock and step count to reach mean reward >= 20.0 on Pong-v5. | 20 | sweep-3   |      | alice | pong-seed-3 |            |            | 2 | 3 | pong-seed-1 | bob | 21
+   exp-grpo-math     | GRPO Math Reasoning | post-training | experiment | Reward shaping and KL penalty sweeps for 7B math reasoning checkpoints.    |    | grpo-math | grpo | bob   |             | 9:14:20:00 | 0:08:10:00 |   |   | grpo-math   | bob | 0.71`,
+  EXP_BASE,
+);
 
-export const mockManagedArtifacts: ManagedArtifact[] = [
-  {
-    uri: "gs://example-bucket/workspaces/sha256-a1b2c3d4.tar.gz",
-    kind: "workspace",
-    org_id: "demo",
-    project_id: "rl",
-    state: "active",
-    record_generation: 1,
-    size_bytes: 18_420_112,
-    sha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
-    object_version: "1720601000000",
-    created_at: "2026-07-10T06:00:00Z",
-    updated_at: "2026-07-10T06:00:00Z",
-  },
-];
+export const mockNotes: T.CollaborationNote[] = fromTbl(
+  "id|target_type|target_id|author|body|metric_ref|step_ref#|created_at@",
+  `note-1 | experiment | exp-pong-speedrun | alice | Pinned pong-seed-3 as baseline. Cosine LR decay shaved 180s off time-to-20. | reward/mean | 280 | 0:07:55:00
+   note-2 | run        | pong-seed-3       | bob   | Value loss stabilizes cleanly after attempt 2 resume.                       | loss/policy | 220 | 0:08:15:00`,
+  { org_id: "demo", project_id: "rl" },
+);
 
-export const mockProjects: ProjectRecord[] = [
-  {
-    org_id: "demo",
-    id: "rl",
-    display_name: "RL Research",
-    owner: "alice",
-    enabled: true,
-    created_at: "2026-07-01T00:00:00Z",
-    updated_at: "2026-07-01T00:00:00Z",
-  },
-  {
-    org_id: "demo",
-    id: "foundation-models",
-    display_name: "Foundation Models",
-    owner: "bob",
-    enabled: true,
-    created_at: "2026-07-02T00:00:00Z",
-    updated_at: "2026-07-02T00:00:00Z",
-  },
-];
+export const mockWebhooks: T.WebhookSubscription[] = fromTbl(
+  "id|url|entity_types,|actions,|created_at|updated_at",
+  "whk-demo-1|https://hooks.example.org/eyvan/events|workload,budget|workload.failed,budget.threshold_crossed|2026-07-08T12:00:00Z|2026-07-08T12:00:00Z",
+  { org_id: "demo", project_id: "rl", enabled: true },
+);
 
-export const mockRoleGrants: DurableRoleGrant[] = [
-  {
-    subject: "alice",
-    grant: { role: "project_admin", org_id: "demo", project_id: "rl" },
-    reason: "Lead researcher",
-    granted_by: "admin",
-    granted_at: "2026-07-01T00:00:00Z",
-  },
-  {
-    subject: "bob",
-    grant: { role: "project_operator", org_id: "demo", project_id: "rl" },
-    reason: "Contributor",
-    granted_by: "alice",
-    granted_at: "2026-07-03T00:00:00Z",
-  },
-];
+export const mockManagedArtifacts: T.ManagedArtifact[] = fromTbl(
+  "uri|kind|state|record_generation#|size_bytes#|sha256|object_version|created_at@|updated_at@",
+  "gs://example-bucket/workspaces/sha256-a1b2c3d4.tar.gz|workspace|active|1|18420112|a1b2c3d4e5f60718293a4b5c6d7e8f90|1720601000000|0:06:00:00|0:06:00:00",
+  { org_id: "demo", project_id: "rl" },
+);
 
-function flattenConfig(input: Record<string, unknown>, prefix = ""): Record<string, unknown> {
+export const mockProjects: T.ProjectRecord[] = fromTbl(
+  "id|display_name|owner|created_at|updated_at",
+  `rl                | RL Research       | alice | 2026-07-01T00:00:00Z | 2026-07-01T00:00:00Z
+   foundation-models | Foundation Models | bob   | 2026-07-02T00:00:00Z | 2026-07-02T00:00:00Z`,
+  { org_id: "demo", enabled: true },
+);
+
+export const mockRoleGrants: T.DurableRoleGrant[] = fromTbl(
+  "subject|_|reason|granted_by|granted_at",
+  `alice | project_admin    | Lead researcher | admin | 2026-07-01T00:00:00Z
+   bob   | project_operator | Contributor     | alice | 2026-07-03T00:00:00Z`,
+  {},
+  (r, c) => {
+    r.grant = { role: c[1], org_id: "demo", project_id: "rl" };
+  },
+);
+
+const flattenConfig = (input: Record<string, unknown>, prefix = ""): Record<string, unknown> => {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(input)) {
     const key = prefix ? `${prefix}.${k}` : k;
-    if (v && typeof v === "object" && !Array.isArray(v)) {
+    if (v && typeof v === "object" && !Array.isArray(v))
       Object.assign(out, flattenConfig(v as Record<string, unknown>, key));
-    } else {
-      out[key] = v;
-    }
+    else out[key] = v;
   }
   return out;
-}
+};
 
-export function getMockCompareRuns(input: RunCompareInput, orgId = "demo", projectId = "rl"): RunCompareResponse {
-  const uniqueIds = [...new Set(input.runIds)];
-  const runs = uniqueIds.map((id) => getMockRun(id)).filter((item): item is RunDetail => Boolean(item));
+export function getMockCompareRuns(input: T.RunCompareInput, orgId = "demo", projectId = "rl"): T.RunCompareResponse {
+  const runs = [...new Set(input.runIds)].map(getMockRun).filter((i): i is T.RunDetail => Boolean(i));
   const x = input.x ?? "step";
   const points = input.points ?? 200;
-  const allKeySet = new Set<string>();
-  for (const run of runs) {
-    for (const k of run.keys) allKeySet.add(k);
-  }
+  const allKeySet = new Set(runs.flatMap((r) => r.keys));
   const allKeys = [...allKeySet].sort();
-  const commonKeys = runs.length ? allKeys.filter((key) => runs.every((run) => run.keys.includes(key))) : [];
+  const commonKeys = runs.length ? allKeys.filter((k) => runs.every((r) => r.keys.includes(k))) : [];
   const selectedKeys = input.keys?.length
-    ? input.keys.filter((key) => allKeySet.has(key))
+    ? input.keys.filter((k) => allKeySet.has(k))
     : (commonKeys.length ? commonKeys : allKeys).slice(0, 12);
-
-  const seriesByKey: Record<string, Record<string, RunCompareSeriesData>> = {};
-  const metricSummary: RunCompareMetricSummaryRow[] = [];
+  const series_by_key: Record<string, Record<string, T.RunCompareSeriesData>> = {};
+  const metric_summary: T.RunCompareMetricSummaryRow[] = [];
   for (const key of selectedKeys) {
-    const perRun: Record<string, RunCompareSeriesData> = {};
-    const summaryValues: RunCompareMetricSummaryRow["values"] = {};
-    for (let idx = 0; idx < runs.length; idx++) {
-      const run = runs[idx];
-      if (!run.keys.includes(key)) continue;
-      const resp = getMockRunSeries(run, [key], x, points);
-      const item = resp.series[0];
-      if (!item) continue;
-      // Slight deterministic offset per run index so overlaid curves remain visually distinct in demo mode.
-      const shift = idx * 0.05;
-      const xs = item.points.map((pt) => pt[0]);
-      const ys = item.points.map((pt) => (pt[1] === null ? null : Number((pt[1] * (1 - shift)).toFixed(4))));
-      perRun[run.run_id] = { x: xs, y: ys };
+    const perRun: Record<string, T.RunCompareSeriesData> = {};
+    const values: T.RunCompareMetricSummaryRow["values"] = {};
+    runs.forEach((run, idx) => {
+      const item = run.keys.includes(key) ? getMockRunSeries(run, [key], x, points).series[0] : undefined;
+      if (!item) return;
+      const ys = item.points.map((pt) => (pt[1] === null ? null : Number((pt[1] * (1 - idx * 0.05)).toFixed(4))));
+      perRun[run.run_id] = { x: item.points.map((pt) => pt[0]), y: ys };
       const finite = ys.filter((v): v is number => v !== null && Number.isFinite(v));
-      summaryValues[run.run_id] = {
-        latest: finite.length ? finite[finite.length - 1] : null,
+      values[run.run_id] = {
+        latest: finite.at(-1) ?? null,
         min: finite.length ? Math.min(...finite) : null,
         max: finite.length ? Math.max(...finite) : null,
         last_step: run.last_step,
       };
-    }
-    seriesByKey[key] = perRun;
-    metricSummary.push({ key, values: summaryValues });
+    });
+    series_by_key[key] = perRun;
+    metric_summary.push({ key, values });
   }
-
-  const flattenedByRun = new Map(runs.map((run) => [run.run_id, flattenConfig(run.config)]));
-  const configKeys = [...new Set(runs.flatMap((run) => Object.keys(flattenedByRun.get(run.run_id) ?? {})))].sort();
-  const configDiff = configKeys
+  const flat = new Map(runs.map((r) => [r.run_id, flattenConfig(r.config)]));
+  const config_diff = [...new Set(runs.flatMap((r) => Object.keys(flat.get(r.run_id) ?? {})))]
+    .sort()
     .map((key) => {
       const values: Record<string, unknown> = {};
-      const serialized = new Set<string>();
-      for (const run of runs) {
-        const val = flattenedByRun.get(run.run_id)?.[key];
-        values[run.run_id] = val;
-        serialized.add(JSON.stringify(val));
-      }
-      return { key, values, differs: serialized.size > 1 };
+      const seen = new Set<string>();
+      for (const r of runs) seen.add(JSON.stringify((values[r.run_id] = flat.get(r.run_id)?.[key])));
+      return { key, values, differs: seen.size > 1 };
     })
     .sort((a, b) => Number(b.differs) - Number(a.differs) || a.key.localeCompare(b.key));
-
   return {
     org_id: orgId,
     project_id: projectId,
@@ -1755,26 +928,25 @@ export function getMockCompareRuns(input: RunCompareInput, orgId = "demo", proje
     common_keys: commonKeys,
     all_keys: allKeys,
     selected_keys: selectedKeys,
-    series_by_key: seriesByKey,
-    config_diff: configDiff,
-    metric_summary: metricSummary,
+    series_by_key,
+    config_diff,
+    metric_summary,
   };
 }
 
 export function updateMockRunSharing(
   runId: string,
-  patch: RunSharingPatch,
+  patch: T.RunSharingPatch,
   orgId = "demo",
   projectId = "rl",
-): RunCollaborationOverlay {
-  const run = mockRuns.find((item) => item.run_id === runId);
+): T.RunCollaborationOverlay {
+  const run = mockRuns.find((i) => i.run_id === runId);
   if (run) {
     if (patch.visibility !== undefined) run.visibility = patch.visibility;
     if (patch.shared_with !== undefined) run.shared_with = [...patch.shared_with];
     if ("experiment_id" in patch) {
       run.experiment_id = patch.experiment_id ?? null;
-      const exp = mockExperiments.find((candidate) => candidate.id === run.experiment_id);
-      run.experiment = exp ? exp.name : null;
+      run.experiment = mockExperiments.find((c) => c.id === run.experiment_id)?.name ?? null;
     }
     if (patch.pinned !== undefined) run.pinned = patch.pinned;
     if (patch.owner !== undefined) run.owner = patch.owner;
@@ -1788,15 +960,20 @@ export function updateMockRunSharing(
     shared_with: [...(run?.shared_with ?? patch.shared_with ?? [])],
     experiment_id: run?.experiment_id ?? patch.experiment_id ?? null,
     pinned: Boolean(run?.pinned ?? patch.pinned),
-    updated_at: new Date().toISOString(),
+    updated_at: isoNow(),
     updated_by: "dashboard-demo",
   };
 }
 
-export function createMockExperiment(input: ExperimentCreateInput, orgId = "demo", projectId = "rl"): ExperimentRecord {
-  const now = new Date().toISOString();
-  const created: ExperimentRecord = {
-    id: `exp-${Math.random().toString(16).slice(2, 10)}`,
+export function createMockExperiment(
+  input: T.ExperimentCreateInput,
+  orgId = "demo",
+  projectId = "rl",
+): T.ExperimentRecord {
+  const now = isoNow();
+  return pushClone(mockExperiments, {
+    ...(EXP_BASE as unknown as T.ExperimentRecord),
+    id: `exp-${randHex()}`,
     org_id: orgId,
     project_id: projectId,
     name: input.name,
@@ -1817,181 +994,129 @@ export function createMockExperiment(input: ExperimentCreateInput, orgId = "demo
     notes_count: 0,
     run_count: 0,
     running_count: 0,
-  };
-  mockExperiments.unshift(created);
-  return cloneMock(created);
-}
-
-export function updateMockExperiment(expId: string, patch: ExperimentUpdatePatch): ExperimentRecord | undefined {
-  const existing = mockExperiments.find((item) => item.id === expId);
-  if (!existing) return undefined;
-  Object.assign(existing, {
-    ...patch,
-    updated_at: new Date().toISOString(),
   });
+}
+
+export const updateMockExperiment = (expId: string, patch: T.ExperimentUpdatePatch): T.ExperimentRecord | undefined => {
+  const existing = mockExperiments.find((i) => i.id === expId);
+  if (!existing) return undefined;
+  Object.assign(existing, { ...patch, updated_at: isoNow() });
   return cloneMock(existing);
-}
+};
+export const deleteMockExperiment = (expId: string): boolean => removeBy(mockExperiments, (i) => i.id === expId);
 
-export function deleteMockExperiment(expId: string): boolean {
-  const index = mockExperiments.findIndex((item) => item.id === expId);
-  if (index === -1) return false;
-  mockExperiments.splice(index, 1);
-  return true;
-}
-
-export function getMockExperimentLeaderboard(expId: string): ExperimentLeaderboardResponse | undefined {
-  const exp = mockExperiments.find((item) => item.id === expId);
+export function getMockExperimentLeaderboard(expId: string): T.ExperimentLeaderboardResponse | undefined {
+  const exp = mockExperiments.find((i) => i.id === expId);
   if (!exp) return undefined;
   const matched = mockRuns.filter(
-    (run) =>
-      run.experiment_id === exp.id ||
-      (exp.group_filter && run.group === exp.group_filter) ||
-      (exp.tag_filter.length > 0 && exp.tag_filter.every((tag) => run.tags.includes(tag))) ||
-      run.experiment === exp.name,
+    (r) =>
+      r.experiment_id === exp.id ||
+      (exp.group_filter && r.group === exp.group_filter) ||
+      (exp.tag_filter.length > 0 && exp.tag_filter.every((tag) => r.tags.includes(tag))) ||
+      r.experiment === exp.name,
   );
-  const metricKey = exp.metric_key;
-  const rawEntries = matched.map((run) => {
-    const val =
-      metricKey && run.latest_metrics && typeof run.latest_metrics[metricKey] === "number"
-        ? run.latest_metrics[metricKey]
-        : metricKey && typeof run.summary[metricKey] === "number"
-          ? (run.summary[metricKey] as number)
-          : null;
-    const reached =
-      val !== null &&
-      exp.target_value !== null &&
-      (exp.goal === "min" ? val <= exp.target_value : val >= exp.target_value);
-    const stepsToTarget = reached && run.last_step !== null ? Math.max(1, Math.round(run.last_step * 0.78)) : null;
-    const timeToTarget = reached && run.duration_s ? Math.round(run.duration_s * 0.72) : null;
-    return {
-      run,
-      best_value: val,
-      latest_value: val,
-      reached_target: reached,
-      steps_to_target: stepsToTarget,
-      time_to_target_s: timeToTarget,
-    };
-  });
-
-  rawEntries.sort((a, b) => {
-    if (exp.target_value !== null && a.reached_target !== b.reached_target) return a.reached_target ? -1 : 1;
-    if (exp.target_value !== null && a.reached_target && b.reached_target) {
-      const ta = a.time_to_target_s ?? Number.POSITIVE_INFINITY;
-      const tb = b.time_to_target_s ?? Number.POSITIVE_INFINITY;
-      if (ta !== tb) return ta - tb;
-    }
-    if (a.best_value === null && b.best_value === null) return b.run.updated_at - a.run.updated_at;
-    if (a.best_value === null) return 1;
-    if (b.best_value === null) return -1;
-    return exp.goal === "min" ? a.best_value - b.best_value : b.best_value - a.best_value;
-  });
-
-  const baselineRunId = exp.pinned_baseline_run_id ?? matched.find((r) => r.pinned)?.run_id ?? null;
-  const baselineEntry = baselineRunId ? rawEntries.find((item) => item.run.run_id === baselineRunId) : undefined;
-  const baselineValue = baselineEntry?.best_value ?? null;
-
-  const entries: ExperimentLeaderboardEntry[] = rawEntries.map((item, idx) => ({
+  const mk = exp.metric_key;
+  const raw = matched
+    .map((run) => {
+      const mVal = mk ? (run.latest_metrics?.[mk] ?? run.summary[mk]) : null;
+      const val = typeof mVal === "number" ? mVal : null;
+      const reached =
+        val !== null &&
+        exp.target_value !== null &&
+        (exp.goal === "min" ? val <= exp.target_value : val >= exp.target_value);
+      return {
+        run,
+        val,
+        reached,
+        steps: reached && run.last_step !== null ? Math.max(1, Math.round(run.last_step * 0.78)) : null,
+        time: reached && run.duration_s ? Math.round(run.duration_s * 0.72) : null,
+      };
+    })
+    .sort((a, b) => {
+      if (exp.target_value !== null && a.reached !== b.reached) return a.reached ? -1 : 1;
+      if (exp.target_value !== null && a.reached && b.reached && a.time !== b.time)
+        return (a.time ?? Infinity) - (b.time ?? Infinity);
+      if (a.val === null && b.val === null) return b.run.updated_at - a.run.updated_at;
+      if (a.val === null) return 1;
+      if (b.val === null) return -1;
+      return exp.goal === "min" ? a.val - b.val : b.val - a.val;
+    });
+  const baseId = exp.pinned_baseline_run_id ?? matched.find((r) => r.pinned)?.run_id ?? null;
+  const baseVal = (baseId ? raw.find((i) => i.run.run_id === baseId)?.val : null) ?? null;
+  const entries: T.ExperimentLeaderboardEntry[] = raw.map(({ run, val, reached, steps, time }, idx) => ({
     rank: idx + 1,
-    run_id: item.run.run_id,
-    name: item.run.name,
-    owner: item.run.owner ?? null,
-    status: item.run.status,
-    visibility: item.run.visibility,
-    pinned: Boolean(item.run.pinned),
-    is_baseline: item.run.run_id === baselineRunId,
-    is_record: idx === 0 && item.best_value !== null,
-    best_value: item.best_value,
-    latest_value: item.latest_value,
-    delta_vs_baseline:
-      item.best_value !== null && baselineValue !== null ? Number((item.best_value - baselineValue).toFixed(4)) : null,
-    reached_target: item.reached_target,
-    steps_to_target: item.steps_to_target,
-    time_to_target_s: item.time_to_target_s,
-    last_step: item.run.last_step,
-    duration_s: item.run.duration_s ?? null,
-    updated_at: item.run.updated_at,
-    tags: item.run.tags,
-    group: item.run.group,
+    run_id: run.run_id,
+    name: run.name,
+    owner: run.owner ?? null,
+    status: run.status,
+    visibility: run.visibility,
+    pinned: Boolean(run.pinned),
+    is_baseline: run.run_id === baseId,
+    is_record: idx === 0 && val !== null,
+    best_value: val,
+    latest_value: val,
+    delta_vs_baseline: val !== null && baseVal !== null ? Number((val - baseVal).toFixed(4)) : null,
+    reached_target: reached,
+    steps_to_target: steps,
+    time_to_target_s: time,
+    last_step: run.last_step,
+    duration_s: run.duration_s ?? null,
+    updated_at: run.updated_at,
+    tags: run.tags,
+    group: run.group,
   }));
-
-  const byOwner = new Map<
-    string,
-    { owner: string; run_count: number; best_value: number | null; reached_target_count: number; running_count: number }
-  >();
-  for (const entry of entries) {
-    const owner = entry.owner ?? "unassigned";
-    const cur = byOwner.get(owner) ?? {
+  const researcher_breakdown = [...groupBy(entries, (e) => e.owner ?? "unassigned").entries()].map(([owner, list]) => {
+    const vals = list.map((e) => e.best_value).filter((v): v is number => v !== null);
+    return {
       owner,
-      run_count: 0,
-      best_value: null,
-      reached_target_count: 0,
-      running_count: 0,
+      run_count: list.length,
+      best_value: vals.length ? (exp.goal === "min" ? Math.min(...vals) : Math.max(...vals)) : null,
+      reached_target_count: list.filter((e) => e.reached_target).length,
+      running_count: list.filter((e) => e.status === "running").length,
     };
-    cur.run_count += 1;
-    if (entry.status === "running") cur.running_count += 1;
-    if (entry.reached_target) cur.reached_target_count += 1;
-    if (entry.best_value !== null) {
-      cur.best_value =
-        cur.best_value === null
-          ? entry.best_value
-          : exp.goal === "min"
-            ? Math.min(cur.best_value, entry.best_value)
-            : Math.max(cur.best_value, entry.best_value);
-    }
-    byOwner.set(owner, cur);
-  }
-
+  });
   return cloneMock({
     experiment: exp,
     metric_key: exp.metric_key,
     goal: exp.goal,
     target_value: exp.target_value,
-    baseline_run_id: baselineRunId,
-    baseline_value: baselineValue,
+    baseline_run_id: baseId,
+    baseline_value: baseVal,
     tracker_available: true,
     entries,
-    researcher_breakdown: [...byOwner.values()],
+    researcher_breakdown,
     notes_count: mockNotes.filter((n) => n.target_type === "experiment" && n.target_id === exp.id).length,
   });
 }
 
-export function getMockCollaborationFeed(limit = 30, orgId = "demo", projectId = "rl"): CollaborationFeedResponse {
+export function getMockCollaborationFeed(limit = 30, orgId = "demo", projectId = "rl"): T.CollaborationFeedResponse {
   const runs = cloneMock(mockRuns).slice(0, limit);
-  const active = runs.filter((run) => run.status === "running");
-  const researchersMap = new Map<
-    string,
-    { owner: string; total_runs: number; running_runs: number; shared_runs: number; last_active_at: number | null }
-  >();
-  for (const run of runs) {
-    const owner = run.owner ?? "unassigned";
-    const cur = researchersMap.get(owner) ?? {
-      owner,
-      total_runs: 0,
-      running_runs: 0,
-      shared_runs: 0,
-      last_active_at: null,
-    };
-    cur.total_runs += 1;
-    if (run.status === "running") cur.running_runs += 1;
-    if (run.visibility === "team" || run.visibility === "shared") cur.shared_runs += 1;
-    if (cur.last_active_at === null || run.updated_at > cur.last_active_at) cur.last_active_at = run.updated_at;
-    researchersMap.set(owner, cur);
-  }
+  const researchers = [...groupBy(runs, (r) => r.owner ?? "unassigned").entries()].map(([owner, list]) => ({
+    owner,
+    total_runs: list.length,
+    running_runs: list.filter((r) => r.status === "running").length,
+    shared_runs: list.filter((r) => r.visibility === "team" || r.visibility === "shared").length,
+    last_active_at: Math.max(...list.map((r) => r.updated_at)),
+  }));
   return {
     org_id: orgId,
     project_id: projectId,
     tracker_available: true,
-    active_runs: active,
+    active_runs: runs.filter((r) => r.status === "running"),
     recent_runs: runs,
     experiments: cloneMock(mockExperiments),
     recent_notes: cloneMock(mockNotes).slice(0, limit),
-    researchers: [...researchersMap.values()],
+    researchers,
   };
 }
 
-export function createMockNote(input: CollaborationNoteInput, orgId = "demo", projectId = "rl"): CollaborationNote {
-  const note: CollaborationNote = {
-    id: `note-${Math.random().toString(16).slice(2, 10)}`,
+export const createMockNote = (
+  input: T.CollaborationNoteInput,
+  orgId = "demo",
+  projectId = "rl",
+): T.CollaborationNote =>
+  pushClone(mockNotes, {
+    id: `note-${randHex()}`,
     org_id: orgId,
     project_id: projectId,
     target_type: input.target_type,
@@ -2000,33 +1125,20 @@ export function createMockNote(input: CollaborationNoteInput, orgId = "demo", pr
     body: input.body,
     metric_ref: input.metric_ref ?? null,
     step_ref: input.step_ref ?? null,
-    created_at: new Date().toISOString(),
-  };
-  mockNotes.unshift(note);
-  return cloneMock(note);
-}
+    created_at: isoNow(),
+  });
+export const deleteMockNote = (noteId: string): boolean => removeBy(mockNotes, (i) => i.id === noteId);
 
-export function deleteMockNote(noteId: string): boolean {
-  const index = mockNotes.findIndex((item) => item.id === noteId);
-  if (index === -1) return false;
-  mockNotes.splice(index, 1);
-  return true;
-}
-
-export function checkMockStorageRegion(input: StorageRegionCheckInput): StorageRegionCheckResult {
-  const match = /^gs:\/\/([^/]+)/i.exec(input.uri.trim());
-  const bucket = match ? match[1] : "";
+export function checkMockStorageRegion(input: T.StorageRegionCheckInput): T.StorageRegionCheckResult {
+  const bucket = /^gs:\/\/([^/]+)/i.exec(input.uri.trim())?.[1] ?? "";
   const hostRegion = input.region?.trim() || "us-central2";
   const allowlisted = Boolean(bucket && input.allowed_buckets?.includes(bucket));
-  const bucketLocation = bucket.includes("eu")
-    ? "europe-west4"
-    : bucket.includes("multi") || bucket.includes("us-multi")
-      ? "us"
-      : "us-central2";
+  const bucketLocation = bucket.includes("eu") ? "europe-west4" : /multi/.test(bucket) ? "us" : "us-central2";
   const locationType = bucketLocation === "us" ? "multi-region" : "region";
-  const isSame =
-    bucketLocation === hostRegion || (!input.strict && locationType === "multi-region" && hostRegion.startsWith("us-"));
-  const allowed = allowlisted || isSame;
+  const allowed =
+    allowlisted ||
+    bucketLocation === hostRegion ||
+    (!input.strict && locationType === "multi-region" && hostRegion.startsWith("us-"));
   return {
     uri: input.uri,
     bucket,
@@ -2043,26 +1155,29 @@ export function checkMockStorageRegion(input: StorageRegionCheckInput): StorageR
   };
 }
 
-export function createMockWebhook(input: WebhookCreateInput, orgId = "demo", projectId = "rl"): WebhookSubscription {
-  const record: WebhookSubscription = {
-    id: `whk-${Math.random().toString(16).slice(2, 8)}`,
+export function createMockWebhook(
+  input: T.WebhookCreateInput,
+  orgId = "demo",
+  projectId = "rl",
+): T.WebhookSubscription {
+  const now = isoNow();
+  return pushClone(mockWebhooks, {
+    id: `whk-${randHex(6)}`,
     org_id: orgId,
     project_id: projectId,
     url: input.url,
     entity_types: [...(input.entity_types ?? [])],
     actions: [...(input.actions ?? [])],
     enabled: true,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  };
-  mockWebhooks.unshift(record);
-  return cloneMock(record);
+    created_at: now,
+    updated_at: now,
+  });
 }
 
-export function registerMockProject(input: ProjectRegisterInput): ProjectRecord {
-  const now = new Date().toISOString();
+export function registerMockProject(input: T.ProjectRegisterInput): T.ProjectRecord {
+  const now = isoNow();
   const existing = mockProjects.find((p) => p.org_id === input.orgId && p.id === input.projectId);
-  const record: ProjectRecord = {
+  const record: T.ProjectRecord = {
     org_id: input.orgId,
     id: input.projectId,
     display_name: input.displayName,
@@ -2078,8 +1193,8 @@ export function registerMockProject(input: ProjectRegisterInput): ProjectRecord 
   return cloneMock(record);
 }
 
-export function issueMockRoleGrant(input: RoleGrantIssueInput): DurableRoleGrant {
-  const grant: DurableRoleGrant = {
+export function issueMockRoleGrant(input: T.RoleGrantIssueInput): T.DurableRoleGrant {
+  const grant: T.DurableRoleGrant = {
     subject: input.subject,
     grant: {
       role: input.role,
@@ -2088,7 +1203,7 @@ export function issueMockRoleGrant(input: RoleGrantIssueInput): DurableRoleGrant
     },
     reason: input.reason ?? "",
     granted_by: "dashboard-demo",
-    granted_at: new Date().toISOString(),
+    granted_at: isoNow(),
   };
   const idx = mockRoleGrants.findIndex(
     (g) =>
@@ -2100,4 +1215,215 @@ export function issueMockRoleGrant(input: RoleGrantIssueInput): DurableRoleGrant
   if (idx >= 0) mockRoleGrants[idx] = grant;
   else mockRoleGrants.unshift(grant);
   return cloneMock(grant);
+}
+
+const FULL_DEMO_PERMS: T.SessionPermission[] = [
+  "read",
+  "submit",
+  "operate",
+  "manage_project",
+  "manage_own_capacity",
+  "manage_fleet",
+];
+
+export const demoSessionAuthority = (s: AuthScope): T.SessionAuthority => ({
+  subject: "dashboard-demo",
+  displayName: "Demo dataset",
+  globalPermissions: [...FULL_DEMO_PERMS],
+  scopes: [
+    {
+      ...s,
+      displayName: "Demo project",
+      registered: true,
+      enabled: true,
+      acceptsNewWork: true,
+      roles: ["fleet_admin"],
+      permissions: [...FULL_DEMO_PERMS],
+    },
+  ],
+});
+
+export const demoStorageStatus = (): T.StorageStatus => ({
+  configured: true,
+  auto_create: false,
+  config_path: "~/.eyvan/storage.json",
+  project: "demo-project",
+  monitoring: {
+    bucket: "eyvan-monitoring-demo",
+    uri: "gs://eyvan-monitoring-demo/tracking",
+    location: "us-central1",
+    prefix: "tracking",
+  },
+  regional: { "us-central2": { bucket: "eyvan_us-central2", uri: "gs://eyvan_us-central2", location: "us-central2" } },
+  context: {
+    on_gcp: false,
+    project: "demo-project",
+    zone: null,
+    region: "us-central2",
+    accelerator_type: null,
+    source: "demo",
+  },
+});
+
+export function putMockBudget(input: T.BudgetPutInput): T.Budget {
+  const id = `${input.orgId}/${input.projectId}`;
+  const idx = mockBudgets.findIndex((b) => b.id === id || b.owner === input.projectId);
+  const existing = idx >= 0 ? mockBudgets[idx] : undefined;
+  const updated: T.Budget = {
+    id,
+    owner: input.projectId,
+    scope: "project",
+    spent: existing?.spent ?? 0,
+    limit: input.limit,
+    forecast: existing?.forecast,
+    period: input.period,
+    enforcement: input.hardLimit ? "hard" : "soft",
+    alertThresholds: input.alertThresholds ? [...input.alertThresholds] : undefined,
+    acceleratorHourLimits: input.acceleratorHourLimits ? { ...input.acceleratorHourLimits } : undefined,
+  };
+  if (idx >= 0) mockBudgets[idx] = updated;
+  else mockBudgets.push(updated);
+  return cloneMock(updated);
+}
+
+export const demoClaudeCodeStatus = (): T.ClaudeCodeStatus => ({
+  installed: false,
+  version: null,
+  logged_in: false,
+  auth_method: null,
+  subscription_type: null,
+  detail: null,
+});
+
+export const demoDiffWorkflow = (o: { from_version?: number; to_version?: number }): T.WorkflowDiffResponse => ({
+  left_label: o.from_version ? `v${o.from_version}` : "parent",
+  right_label: o.to_version ? `v${o.to_version}` : "latest",
+  semantic_changes: [],
+  yaml_unified_diff: "",
+  packages_diff: [],
+  hooks_diff: [],
+});
+
+export const demoEasyDeLCatalog = async (): Promise<T.EasyDeLCatalogResponse> =>
+  cloneMock((await import("../components/easydel/yamlSync")).BUILTIN_EASYDEL_CATALOG);
+
+export async function demoEasyDeLTrainerSchema(trainerId: string): Promise<T.EasyDeLTrainerSchemaResponse> {
+  const { BUILTIN_EASYDEL_CATALOG } = await import("../components/easydel/yamlSync");
+  const s = BUILTIN_EASYDEL_CATALOG.trainers.find((i) => i.id === trainerId);
+  return {
+    id: trainerId,
+    trainer: trainerId,
+    class: s?.class ?? `${trainerId.toUpperCase()}Config`,
+    module: s?.module ?? "easydel.trainers",
+    family: s?.family ?? "custom",
+    summary: s?.summary ?? "EasyDeL Trainer",
+    mro: [s?.class ?? "TrainingArguments", "TrainingArguments"],
+    aliases: [],
+    elarge_trainer_type: s?.elarge_trainer_type ?? trainerId,
+    essential: fromTbl(
+      "field|why",
+      "learning_rate|Optimizer step size.\ntotal_batch_size|Global batch size across devices.\nsave_directory|Durable checkpoint directory.",
+    ),
+    essential_one_of: [{ fields: ["num_train_epochs", "max_training_steps"], why: "Training length." }],
+    launch_inputs: {},
+    elarge_defaults: {},
+    elarge_only_keys: [],
+    elarge_environment_keys: [],
+    constraints: [],
+    total_fields: 5,
+    fields: [
+      { name: "learning_rate", type: "float", default: 2e-5, help: "Peak learning rate." },
+      { name: "total_batch_size", type: "int", default: 32, help: "Global batch size." },
+      { name: "gradient_accumulation_steps", type: "int", default: 1, help: "Micro-steps per update." },
+      { name: "optimizer", type: "str", default: "adamw", choices: ["adamw", "lion", "rmsprop", "adafactor"] },
+      { name: "max_length", type: "int", default: 4096, help: "Maximum sequence length." },
+    ],
+  };
+}
+
+export async function demoValidateEasyDeL(input: T.EasyDeLValidateRequest): Promise<T.EasyDeLValidateResponse> {
+  const y = await import("../components/easydel/yamlSync");
+  const parsed = input.elarge_yaml ? y.parseYamlDocument(input.elarge_yaml) : { value: input.elarge_config ?? {} };
+  const errors = parsed.error
+    ? [{ code: "yaml_syntax", path: `line ${parsed.error.line}`, message: parsed.error.message }]
+    : y.scanClientSecrets(parsed.value, input.environment ?? {}, input.runtime ?? {});
+  return {
+    valid: errors.length === 0,
+    normalized_config: parsed.value,
+    canonical_yaml: parsed.value ? `${y.serializeYaml(parsed.value)}\n` : null,
+    errors,
+    warnings: [],
+    sizing: null,
+  };
+}
+
+export async function demoRenderEasyDeL(input: T.EasyDeLRenderRequest): Promise<T.EasyDeLRenderResponse> {
+  const y = await import("../components/easydel/yamlSync");
+  const yaml =
+    input.elarge_yaml ?? (input.elarge_config ? `${y.serializeYaml(input.elarge_config)}\n` : "actions: [validate]\n");
+  const hasHooks = (input.runtime?.python_imports?.length ?? 0) > 0 || (input.runtime?.python_hooks?.length ?? 0) > 0;
+  return {
+    yaml,
+    launcher_python: hasHooks
+      ? `# Generated EasyDeL workflow launcher\nimport importlib\n# Imports: ${(input.runtime?.python_imports ?? []).join(", ")}\n`
+      : null,
+    command: hasHooks
+      ? "python run_easydel_workflow.py"
+      : "python -m easydel.scripts.elarge --config easydel-workflow.yaml",
+    setup: null,
+    setup_summary: { install_mode: input.runtime?.install_mode ?? "easydel_setup", ref: input.runtime?.ref ?? "main" },
+    dependencies: input.runtime?.extra_dependencies ?? [],
+    tracking_env: {},
+    warnings: [],
+  };
+}
+
+export async function demoCreateWorkflow(
+  input: T.WorkflowCreateRequest,
+  s: AuthScope,
+): Promise<T.WorkflowCreateResponse> {
+  const y = await import("../components/easydel/yamlSync");
+  const now = isoNow();
+  const id = `wf_demo_${Date.now().toString(16)}`;
+  const config = input.elarge_config ?? y.parseYamlDocument(input.elarge_yaml ?? "").value ?? {};
+  return {
+    workflow: {
+      id,
+      org_id: s.orgId,
+      project_id: s.projectId,
+      owner: "demo",
+      name: input.name,
+      description: input.description ?? "",
+      kind: "easydel_elarge",
+      mode: input.mode ?? "sft",
+      trainer_type: (config.trainer as { trainer_type?: string } | undefined)?.trainer_type ?? null,
+      actions: ["validate", "train"],
+      model_name: (config.model as { name_or_path?: string } | undefined)?.name_or_path ?? null,
+      tags: input.tags ?? [],
+      visibility: input.visibility ?? "private",
+      shared_with: input.shared_with ?? [],
+      latest_version: 1,
+      launch_count: 0,
+      fork_count: 0,
+      archived: false,
+      created_at: now,
+      updated_at: now,
+    },
+    revision: {
+      workflow_id: id,
+      version: 1,
+      author: "demo",
+      change_note: input.change_note ?? "Initial revision",
+      elarge_config: config,
+      elarge_yaml_raw: input.elarge_yaml ?? null,
+      runtime: { ...y.createDefaultRuntime(), ...(input.runtime ?? {}) },
+      hardware: { ...y.createDefaultHardware(), ...(input.hardware ?? {}) },
+      tracking: { ...y.createDefaultTracking(), ...(input.tracking ?? {}) },
+      environment: input.environment ?? {},
+      secret_mounts: input.secret_mounts ?? {},
+      labels: input.labels ?? {},
+      content_sha256: "0".repeat(64),
+      created_at: now,
+    },
+  };
 }

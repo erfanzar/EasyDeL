@@ -38,3 +38,36 @@ export function useThemeMode(): ThemeMode {
 
   return theme;
 }
+
+/** Mount a HiDPI canvas that redraws on parent resize, window resize, and theme changes. */
+export function mountResponsiveCanvas(
+  canvas: HTMLCanvasElement,
+  height: number,
+  render: (ctx: CanvasRenderingContext2D, width: number, token: (name: string) => string) => void,
+  minWidth = 220,
+): () => void {
+  const draw = () => {
+    const width = Math.max(minWidth, canvas.parentElement?.clientWidth ?? 0);
+    const ratio = globalThis.devicePixelRatio || 1;
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    const style = getComputedStyle(canvas);
+    render(ctx, width, (name) => style.getPropertyValue(name).trim());
+  };
+  draw();
+  const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(draw);
+  if (canvas.parentElement) observer?.observe(canvas.parentElement);
+  const disconnectTheme = observeThemeMode(draw);
+  globalThis.addEventListener("resize", draw);
+  return () => {
+    observer?.disconnect();
+    disconnectTheme();
+    globalThis.removeEventListener("resize", draw);
+  };
+}

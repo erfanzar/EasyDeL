@@ -5,7 +5,7 @@
 
 import { useEffect, useState } from "react";
 import type { BlobRef } from "../types";
-import { TrackingState } from "./TrackingState";
+import { TrackingState } from "./ui";
 
 export type BlobLoader = (runId: string, digest: string, signal: AbortSignal) => Promise<Blob>;
 

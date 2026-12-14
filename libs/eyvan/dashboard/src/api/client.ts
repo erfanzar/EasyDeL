@@ -4,56 +4,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {
-  checkMockStorageRegion,
-  cloneMock,
-  createMockAttachment,
-  createMockExperiment,
-  createMockNote,
-  createMockWebhook,
-  deleteMockExperiment,
-  deleteMockNote,
-  getMockCollaborationFeed,
-  getMockCompareRuns,
-  getMockExperimentLeaderboard,
-  issueMockRoleGrant,
-  mockAttachmentJobs,
-  mockAttachmentPlan,
-  mockDiscoveredTpus,
-  mockExperiments,
-  mockManagedArtifacts,
-  mockNotes,
-  mockProjects,
-  mockRoleGrants,
-  mockWebhooks,
-  createMockWorkload,
-  getMockWorkload,
-  getMockRun,
-  getMockRunSeries,
-  getMockRunHistograms,
-  getMockRunEpisodes,
-  getMockEpisodeCurve,
-  getMockEpisodeBreakdown,
-  getMockRunRollouts,
-  getMockRunRollout,
-  getMockRunCompletions,
-  getMockRunCompletion,
-  getMockCompletionStats,
-  getMockRunTable,
-  getMockRunMedia,
-  getMockRunBlob,
-  mockRuns,
-  mockAuditEvents,
-  mockBudgets,
-  mockAvailableShapes,
-  mockCells,
-  mockLeases,
-  mockPolicies,
-  mockWorkloads,
-  registerMockProject,
-  updateMockExperiment,
-  updateMockRunSharing,
-} from "./mockData";
-import {
   apiAuthHeaders,
   configuredScope,
   invalidateRefusedLocalCredential,
@@ -63,384 +13,121 @@ import {
 } from "../auth/oidc";
 import { normalizeCrossRegionTransferPolicy } from "../lib/crossRegionPolicy";
 import { EventStreamHttpError, followEventStream, type StreamEvent } from "../lib/eventStream";
-import {
-  BUILTIN_EASYDEL_CATALOG,
-  createDefaultHardware,
-  createDefaultRuntime,
-  createDefaultTracking,
-  parseYamlDocument,
-  scanClientSecrets,
-  serializeYaml,
-} from "../components/easydel/yamlSync";
-import type {
-  ApiPolicyRecord,
-  AttachmentInput,
-  AttachmentJob,
-  AttachmentPlan,
-  AuditEvent,
-  DiscoveredTpus,
-  FleetInitScriptDocument,
-  AssistantChatStreamInput,
-  AssistantConversation,
-  AssistantConversationSummary,
-  AssistantDraft,
-  AssistantMessage,
-  AssistantStreamEvent,
-  ClaudeCodeLoginStart,
-  ClaudeCodeStatus,
-  AssistantModelDiscovery,
-  AssistantModelDiscoveryInput,
-  AssistantPreset,
-  AssistantProvider,
-  AssistantProviderInput,
-  AssistantProviderList,
-  AssistantProviderUpdate,
-  AssistantStatus,
-  AssistantTurn,
-  ResearchPlan,
-  ResearchPlanState,
-  ResearchPlanSummary,
-  OpenRouterSignInInput,
-  OpenRouterSignInStart,
-  TeamRequest,
-  TeamTier,
-  TeamInvite,
-  TeamInviteCreated,
-  TeamInviteInput,
-  TeamToken,
-  TeamTokenCreated,
-  TeamUser,
-  TeamUserRules,
-  GovernanceSummary,
-  ReclaimPolicy,
-  AvailableShape,
-  BillingReport,
-  CapacityPoolSummary,
-  ProjectUsage,
-  Budget,
-  BudgetPutInput,
-  CapacityLease,
-  Cell,
-  CollaborationFeedResponse,
-  CollaborationNote,
-  CollaborationNoteInput,
-  ControlPlaneHealth,
-  DurableRoleGrant,
-  EffectiveProjectScope,
-  ExperimentCreateInput,
-  ExperimentKind,
-  ExperimentLeaderboardResponse,
-  ExperimentRecord,
-  ExperimentUpdatePatch,
-  LaunchLatencyReport,
-  LogEntry,
-  ManagedArtifact,
-  OverviewData,
-  PolicyPutRequest,
-  PolicyUpdatePatch,
-  PriorityBand,
-  ProjectRecord,
-  ProjectRegisterInput,
-  RoleGrantIssueInput,
-  RoleGrantRevokeInput,
-  RunCollaborationOverlay,
-  RunCompareInput,
-  RunCompareResponse,
-  RunDetail,
-  RunRollout,
-  RunRolloutsOptions,
-  RunRolloutsResponse,
-  RunCompletion,
-  RunCompletionsOptions,
-  RunCompletionsResponse,
-  CompletionStatsOptions,
-  CompletionStatsResponse,
-  RunSharingPatch,
-  RunTableOptions,
-  RunTableResponse,
-  RunMediaOptions,
-  RunMediaResponse,
-  RunHistogramsOptions,
-  RunHistogramsResponse,
-  RunEpisodesOptions,
-  RunEpisodesResponse,
-  EpisodeCurveOptions,
-  EpisodeCurveResponse,
-  EpisodeBreakdownOptions,
-  EpisodeBreakdownResponse,
-  RunSeriesOptions,
-  RunSeriesResponse,
-  RunStatus,
-  RunSummary,
-  SchedulingPolicy,
-  SessionAuthority,
-  SessionPermission,
-  StorageRegionCheckInput,
-  StorageRegionCheckResult,
-  StorageStatus,
-  SubmitWorkloadInput,
-  TpuQuotaSnapshot,
-  WarmthReport,
-  WebhookCreateInput,
-  WebhookSubscription,
-  WorkloadExplanation,
-  WorkloadProcessStatus,
-  WorkloadSpend,
-  TimelineEvent,
-  WorkloadDetail,
-  WorkloadStatus,
-  WorkloadSummary,
-  EasyDeLCatalogResponse,
-  EasyDeLRenderRequest,
-  EasyDeLRenderResponse,
-  EasyDeLTrainerSchemaResponse,
-  EasyDeLValidateRequest,
-  EasyDeLValidateResponse,
-  EvalKickoffRequest,
-  EvalKickoffResponse,
-  EvaluationListResponse,
-  InferenceApiKeyResponse,
-  InferenceDeploymentCreateRequest,
-  InferenceDeploymentCreateResponse,
-  InferenceDeploymentDetailResponse,
-  InferenceDeploymentListItem,
-  InferenceDeploymentRecord,
-  InferenceDeploymentScaleRequest,
-  InferenceDeploymentUpdateRequest,
-  InferenceReplicaRecord,
-  WorkflowCreateRequest,
-  WorkflowCreateResponse,
-  WorkflowDeleteResponse,
-  WorkflowDetailResponse,
-  WorkflowDiffResponse,
-  WorkflowForkRequest,
-  WorkflowForkResponse,
-  WorkflowLaunchRequest,
-  WorkflowLaunchResponse,
-  WorkflowLaunchesResponse,
-  WorkflowListOptions,
-  WorkflowListResponse,
-  WorkflowPatchRequest,
-  WorkflowPatchResponse,
-  WorkflowRevisionResponse,
-  WorkflowRevisionsResponse,
-} from "../types";
+import type * as T from "../types";
 
-interface RawResources {
-  cpu: number;
-  memory_gib: number;
-  gpu: number;
-  tpu: number;
-  custom: Record<string, number>;
-}
-
-interface RawWorkload {
-  id: string;
-  org_id: string;
-  project_id: string;
-  state: string;
-  attempt: number;
-  /**
-   * How the plane accounted for every attempt after the first. A spot
-   * reclamation and a capacity loss are charged to different budgets because
-   * they mean opposite things about whether running again can work, and only
-   * one of them is the expected ending of a spot job. Optional: a plane that
-   * predates the split reports neither, and absent must read as unknown rather
-   * than as zero preemptions.
-   */
-  preemption_count?: number;
-  capacity_loss_count?: number;
-  failure_reason?: string | null;
-  lease_id?: string;
-  checkpoint_uri?: string;
-  service_endpoint?: string | null;
-  scheduling_reason?: string;
-  reclaim_deadline_at?: string | null;
-  reclaim_requested_by?: string | null;
-  reclaim_policy?: ReclaimPolicy | null;
-  created_by: string;
-  created_at: string;
-  updated_at: string;
-  spec: {
-    name: string;
-    execution: { kind: "command"; command: string } | { kind: "callable"; artifact_uri: string };
-    gang: { replicas: number; per_replica: RawResources; required_topology: Record<string, string> };
-    metadata: Record<string, string>;
-    accelerator_type?: string;
-    priority_band: PriorityBand;
-    /** Slices allocated together (pods=N). Absent on planes predating multislice. */
-    cell_group_count?: number;
-    worker_count?: number;
-    checkpoint_grace_seconds?: number | null;
-    reclaim_policy?: ReclaimPolicy | null;
+type MockModule = typeof import("./mockData");
+type Sig = AbortSignal;
+type Dict = T.AnyMap;
+type QueryMap = Record<string, string | number | boolean | undefined>;
+type SendOpts = { signal?: Sig; timeoutMs?: number; idempotency?: string | boolean };
+type InfRec = T.InferenceDeploymentRecord;
+type InfKey = T.InferenceApiKeyResponse;
+type RunOptKey = {
+  [K in keyof MockModule]: MockModule[K] extends (r: T.RunDetail, o?: never) => unknown
+    ? NonNullable<Parameters<MockModule[K]>[1]> extends object
+      ? K
+      : never
+    : never;
+}[keyof MockModule];
+type RunItemKey = "getMockRunRollout" | "getMockRunCompletion";
+type RunOpt<K extends RunOptKey> = NonNullable<Parameters<MockModule[K]>[1]>;
+type RunRet<K extends RunOptKey | RunItemKey> = NonNullable<ReturnType<MockModule[K]>>;
+type RawResources = Record<"cpu" | "memory_gib" | "gpu" | "tpu", number> & { custom: Record<string, number> };
+type RawWorkload = T.OrgScope &
+  T.Timestamps &
+  Record<"id" | "state" | "created_by", string> &
+  Partial<Record<"lease_id" | "checkpoint_uri" | "scheduling_reason" | "failure_reason", string | null>> &
+  Partial<Record<"service_endpoint" | "reclaim_deadline_at" | "reclaim_requested_by", string | null>> &
+  Partial<Record<"preemption_count" | "capacity_loss_count", number>> & {
+    attempt: number;
+    reclaim_policy?: T.ReclaimPolicy | null;
+    spec: Partial<Record<"cell_group_count" | "worker_count", number>> & {
+      name: string;
+      execution: { kind: "command"; command: string } | { kind: "callable"; artifact_uri: string };
+      gang: { replicas: number; per_replica: RawResources; required_topology: T.StrMap };
+      metadata: T.StrMap;
+      priority_band: T.PriorityBand;
+      accelerator_type?: string;
+      checkpoint_grace_seconds?: number | null;
+      reclaim_policy?: T.ReclaimPolicy | null;
+    };
   };
-}
-
-interface RawCell {
-  id: string;
-  provider: string;
-  provider_project?: string;
-  provider_account?: string | null;
-  region: string;
-  zone?: string;
-  state: string;
-  capacity: RawResources;
-  allocatable: RawResources;
-  allocated?: RawResources | null;
-  active_workloads?: number | null;
-  active_projects?: string[] | null;
-  accelerator_type?: string;
-  observed_tpu_vms?: number | null;
-  capacity_class?: string;
-  /** Closed code naming why the cell is unavailable; present only then. */
-  unavailable_reason?: string | null;
-  /** The provider's own diagnostic behind `unavailable_reason`. */
-  unavailable_detail?: string | null;
-  labels: Record<string, string>;
-  topology?: Record<string, string>;
-  last_heartbeat_at?: string;
-  availability?: {
-    cooldown_until?: string | null;
-    consecutive_failures?: number;
-    interruptions?: number;
+type RawCell = Record<"id" | "provider" | "region" | "state", string> &
+  Partial<Record<"provider_project" | "zone" | "accelerator_type" | "capacity_class" | "last_heartbeat_at", string>> &
+  Partial<Record<"provider_account" | "unavailable_reason" | "unavailable_detail", string | null>> &
+  Partial<Record<"active_workloads" | "observed_tpu_vms", number | null>> & {
+    capacity: RawResources;
+    allocated?: RawResources | null;
+    active_projects?: string[] | null;
+    topology?: T.StrMap;
+    availability?: { cooldown_until?: string | null; consecutive_failures?: number; interruptions?: number };
   };
-}
-
-/** One advertised pool from `/capacity`, readable with `submit` alone. */
-interface RawAvailablePool {
-  fleet: string;
-  pool: string;
-  accelerator_type: string;
-  capacity_class: string;
-  region: string;
-  zone?: string | null;
-  enabled: boolean;
-}
-
-/** One run's totalled spend, as the workload cost route reports it. */
-interface RawWorkloadSpend {
-  workload_id: string;
-  state: string;
-  accelerator_hours: Record<string, number>;
-  settled: number;
-  priced: boolean;
-  reserved: number;
-  leases: number;
-  shape?: string | null;
-  capacity_class?: string | null;
-  on_demand_hourly?: number | null;
-  on_demand_source: string;
-}
-
-interface RawLease {
-  id: string;
-  workload_id: string;
+type RawLease = Record<"id" | "workload_id" | "project_id" | "cell_id" | "state" | "expires_at", string> & {
   org_id?: string;
-  project_id: string;
-  cell_id: string;
-  state: string;
-  resources: { replicas: number; slices?: number; per_replica: RawResources };
+  resources: { replicas: number; per_replica: RawResources };
   hourly_cost: number;
-  expires_at: string;
-}
-
-interface RawBudget {
-  org_id: string;
-  project_id: string;
-  spent: number;
-  limit: number;
-  period: string;
-  hard_limit: boolean;
-  alert_thresholds?: number[];
-  accelerator_hour_limits: Record<string, number>;
-  accelerator_hours_spent: Record<string, number>;
-  currency: string;
-}
-
-interface RawQueueTrend {
-  observed_at: string;
-  bucket_seconds: number;
-  points: Array<{ started_at: string; submitted: number; admitted: number }>;
-}
-
-interface RawSessionScope {
-  org_id: string;
-  project_id: string;
-  display_name: string;
-  registered: boolean;
-  enabled: boolean;
-  accepts_new_work: boolean;
-  roles: string[];
-  permissions: SessionPermission[];
-}
-
-interface RawSessionAuthority {
-  subject: string;
-  display_name?: string | null;
-  global_permissions: SessionPermission[];
-  scopes: RawSessionScope[];
-}
-
-interface RawBudgetStatus {
-  org_id: string;
-  project_id: string;
-  limit: number;
-  spent: number;
-  forecast: number | null;
-}
-
-type RawPolicy = ApiPolicyRecord;
-
-interface RawEvent {
-  id: string;
+};
+type RawBudget = T.OrgScope &
+  Record<"spent" | "limit", number> & {
+    period: string;
+    hard_limit: boolean;
+    alert_thresholds?: number[];
+    accelerator_hour_limits: Record<string, number>;
+  };
+type RawEvent = Record<"id" | "timestamp" | "actor" | "entity_type" | "entity_id" | "action", string> & {
   sequence: number;
-  timestamp: string;
-  actor: string;
-  entity_type: string;
-  entity_id: string;
-  action: string;
   previous_state?: string;
   new_state?: string;
-  payload: Record<string, unknown>;
-}
+  payload?: Dict;
+};
+type RawLogRecord = { message: string; stream?: string; timestamp?: string | null; rank?: number };
+export type WorkloadFilters = { search?: string; status?: string; priority?: string };
 
-/** Subset of the server WorkloadProgress contract used by the dashboard. */
-interface RawWorkloadProgress {
-  workload_id: string;
-  workload_state: string;
-  phase: string;
-  scheduling_reason?: string | null;
-  failure_reason?: string | null;
-  request: { cells: number; workers_per_cell: number };
-  capacity: { ready_workers: number };
-}
+const enc = encodeURIComponent;
+const fill = (tpl: string, ...a: (string | number)[]) =>
+  a.reduce<string>((s, v) => s.replace("{}", () => enc(String(v))), tpl);
+const toCamel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+const toSnake = (s: string) => s.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+const kv = <V extends string>(s: string) =>
+  Object.fromEntries(s.split(" ").map((p) => p.split(":"))) as Record<string, V>;
+const fromSnake = <R>(src: object, keys: string, fn?: (v: unknown) => unknown): R => {
+  const rec = src as Dict;
+  return Object.fromEntries(keys.split(" ").map((k) => [toCamel(k), fn ? fn(rec[k]) : rec[k]])) as R;
+};
+const optSnake = <R>(src: object, keys: string): R => fromSnake<R>(src, keys, (v) => v ?? undefined);
+const strList = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+const optStr = (v: unknown) => (typeof v === "string" && v ? v : null);
+const nonEmpty = <V extends string[] | undefined>(v: V) => (v?.length ? v : undefined);
+const sumBy = <X>(arr: X[], f: (x: X) => number) => arr.reduce((a, x) => a + f(x), 0);
+const byTimeDesc = (ta: string, tb: string, tie: () => number) => {
+  const d = Date.parse(tb) - Date.parse(ta);
+  return Number.isFinite(d) && d !== 0 ? d : tie();
+};
+const withDef = (o: object, d: QueryMap = {}): QueryMap => {
+  const out: QueryMap = { ...d };
+  for (const [k, v] of Object.entries(o)) if (v !== undefined) out[toSnake(k)] = v as QueryMap[string];
+  return out;
+};
+const spliceOne = <X>(arr: X[], pred: (x: X) => boolean) => {
+  const i = arr.findIndex(pred);
+  return i < 0 ? undefined : arr.splice(i, 1)[0];
+};
+const R50 = { limit: 50, offset: 0, include_replayed: false };
 
-export interface WorkloadFilters {
-  search?: string;
-  status?: string;
-  priority?: string;
-}
-
-/**
- * Render a FastAPI error `detail` as text. Validation failures (422) send a
- * list of `{loc, msg}` objects; interpolating that printed "[object Object]".
- */
 export function formatErrorDetail(detail: unknown): string {
   if (detail === undefined || detail === null || detail === "") return "";
   if (typeof detail === "string") return `: ${detail}`;
-  if (Array.isArray(detail)) {
-    const messages = detail.map((item) => {
-      if (item && typeof item === "object" && "msg" in item) {
-        const msg = String((item as { msg: unknown }).msg).replace(/^Value error, /, "");
-        const loc = (item as { loc?: unknown }).loc;
-        const field = Array.isArray(loc) ? loc.filter((part) => part !== "body").join(".") : "";
-        return field ? `${field}: ${msg}` : msg;
-      }
-      return typeof item === "string" ? item : JSON.stringify(item);
-    });
-    return messages.length ? `: ${messages.join("; ")}` : "";
-  }
-  return `: ${JSON.stringify(detail)}`;
+  if (!Array.isArray(detail)) return `: ${JSON.stringify(detail)}`;
+  const msgs = detail.map((item) => {
+    if (item && typeof item === "object" && "msg" in item) {
+      const msg = String((item as { msg: unknown }).msg).replace(/^Value error, /, "");
+      const loc = (item as { loc?: unknown }).loc;
+      const field = Array.isArray(loc) ? loc.filter((p) => p !== "body").join(".") : "";
+      return field ? `${field}: ${msg}` : msg;
+    }
+    return typeof item === "string" ? item : JSON.stringify(item);
+  });
+  return msgs.length ? `: ${msgs.join("; ")}` : "";
 }
 
 export class ApiError extends Error {
@@ -453,26 +140,17 @@ export class ApiError extends Error {
   }
 }
 
-/**
- * Read a newline-delimited body as it arrives, one complete line at a time.
- * A chunk can end mid-line, or mid-character, so the decoder streams and the
- * unfinished tail waits for the next chunk; a final line without a newline is
- * still delivered when the body ends.
- */
 export async function readNdjsonLines(response: Response, onLine: (line: string) => void): Promise<void> {
   const decoder = new TextDecoder();
-  let buffer = "";
+  let buf = "";
   const emit = (final: boolean) => {
-    const lines = buffer.split("\n");
-    buffer = final ? "" : (lines.pop() ?? "");
-    for (const raw of lines) {
-      const line = raw.trim();
-      if (line) onLine(line);
-    }
+    const lines = buf.split("\n");
+    buf = final ? "" : (lines.pop() ?? "");
+    for (const raw of lines) if (raw.trim()) onLine(raw.trim());
   };
   const reader = response.body?.getReader();
   if (!reader) {
-    buffer = await response.text();
+    buf = await response.text();
     emit(true);
     return;
   }
@@ -480,3383 +158,1498 @@ export async function readNdjsonLines(response: Response, onLine: (line: string)
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      buf += decoder.decode(value, { stream: true });
       emit(false);
     }
-    buffer += decoder.decode();
+    buf += decoder.decode();
     emit(true);
-  } catch (error) {
+  } catch (err) {
     void reader.cancel().catch(() => undefined);
-    throw error;
+    throw err;
   }
 }
 
-/** One NDJSON line of the assistant stream; a line that is not an event object is refused. */
-export function parseAssistantStreamEvent(line: string): AssistantStreamEvent {
-  let parsed: unknown;
+export function parseAssistantStreamEvent(line: string): T.AssistantStreamEvent {
   try {
-    parsed = JSON.parse(line);
+    const p = JSON.parse(line) as { type?: unknown } | null;
+    if (p && typeof p === "object" && typeof p.type === "string") return p as T.AssistantStreamEvent;
   } catch {
-    throw new ApiError("The assistant sent an unreadable update");
+    /* fall through */
   }
-  if (!parsed || typeof parsed !== "object" || typeof (parsed as { type?: unknown }).type !== "string") {
-    throw new ApiError("The assistant sent an unreadable update");
-  }
-  return parsed as AssistantStreamEvent;
+  throw new ApiError("The assistant sent an unreadable update");
 }
 
-export function workloadStatus(value: string): WorkloadStatus {
-  const states: Record<string, WorkloadStatus> = {
-    pending: "queued",
-    admitted: "planning",
-    leased: "provisioning",
-    dispatching: "provisioning",
-    running: "running",
-    checkpointing: "checkpointing",
-    cancelling: "preempting",
-    succeeded: "completed",
-    failed: "failed",
-    // A cancellation is not a failure. Collapsing them told an operator their
-    // job had broken when they had stopped it themselves, and inflated the
-    // Failed tile that is the first thing read on this page.
-    cancelled: "cancelled",
-  };
-  return states[value] ?? "queued";
-}
+const WORKLOAD_STATES = kv<T.WorkloadStatus>(
+  "pending:queued admitted:planning leased:provisioning dispatching:provisioning running:running checkpointing:checkpointing cancelling:preempting succeeded:completed failed:failed cancelled:cancelled",
+);
+const CELL_STATES = kv<T.Cell["status"]>(
+  "ready:healthy registering:starting draining:maintenance deleting:maintenance",
+);
+export const workloadStatus = (value: string): T.WorkloadStatus => WORKLOAD_STATES[value] ?? "queued";
+export const cellStatus = (s: string): T.Cell["status"] => CELL_STATES[s] ?? "degraded";
+const policySummary = (r: string[], c: string[], p: string[], pre: boolean) =>
+  `${[r.join(", ") || "all regions", c.join(", ") || "all capacity classes", p.join(", ") || "all providers"].join("; ")}; preemption ${pre ? "enabled" : "disabled"}`;
 
-function mapWorkload(raw: RawWorkload): WorkloadDetail {
-  const resources = raw.spec.gang.per_replica;
-  const acceleratorKind = resources.tpu ? "tpu" : resources.gpu ? "gpu" : undefined;
-  const accelerator = acceleratorKind ? (raw.spec.accelerator_type ?? acceleratorKind.toUpperCase()) : undefined;
+function mapWorkload(raw: RawWorkload): T.WorkloadDetail {
+  const { spec } = raw;
+  const res = spec.gang.per_replica;
+  const acceleratorKind = res.tpu ? "tpu" : res.gpu ? "gpu" : undefined;
+  const n = (v?: number) => (typeof v === "number" ? v : 1);
   return {
+    ...optSnake<Partial<T.WorkloadDetail>>(
+      raw,
+      "preemption_count capacity_loss_count checkpoint_uri lease_id failure_reason service_endpoint reclaim_deadline_at reclaim_requested_by",
+    ),
     id: raw.id,
-    name: raw.spec.name,
+    name: spec.name,
     org: raw.org_id,
     project: raw.project_id,
     user: raw.created_by,
     status: workloadStatus(raw.state),
-    priority: raw.spec.priority_band,
+    priority: spec.priority_band,
     resources: {
-      cpu: resources.cpu,
-      memoryGb: resources.memory_gib,
-      accelerator,
+      cpu: res.cpu,
+      memoryGb: res.memory_gib,
+      accelerator: acceleratorKind ? (spec.accelerator_type ?? acceleratorKind.toUpperCase()) : undefined,
       acceleratorKind,
-      acceleratorCount: resources.tpu || resources.gpu || undefined,
-      replicas: raw.spec.gang.replicas,
-      // Replicas are the product of both counts: cells × workers-per-cell.
-      // The callable path stores `pods` as worker_count with one cell group,
-      // so reading either field alone reported x1 for every SDK submission.
-      slices:
-        (typeof raw.spec.cell_group_count === "number" ? raw.spec.cell_group_count : 1) *
-        (typeof raw.spec.worker_count === "number" ? raw.spec.worker_count : 1),
-      topology: Object.values(raw.spec.gang.required_topology).join(", ") || undefined,
+      acceleratorCount: res.tpu || res.gpu || undefined,
+      replicas: spec.gang.replicas,
+      slices: n(spec.cell_group_count) * n(spec.worker_count),
+      topology: Object.values(spec.gang.required_topology).join(", ") || undefined,
     },
     submittedAt: raw.created_at,
     startedAt: raw.state === "running" ? raw.updated_at : undefined,
-    queueReason: raw.scheduling_reason,
-    command: raw.spec.execution.kind === "command" ? raw.spec.execution.command : raw.spec.execution.artifact_uri,
+    queueReason: raw.scheduling_reason ?? undefined,
+    command: spec.execution.kind === "command" ? spec.execution.command : spec.execution.artifact_uri,
     attempt: raw.attempt,
-    preemptionCount: raw.preemption_count,
-    capacityLossCount: raw.capacity_loss_count,
-    failureReason: raw.failure_reason ?? undefined,
-    checkpointUri: raw.checkpoint_uri,
-    serviceEndpoint: raw.service_endpoint ?? undefined,
-    leaseId: raw.lease_id,
-    reclaimDeadlineAt: raw.reclaim_deadline_at ?? undefined,
-    reclaimRequestedBy: raw.reclaim_requested_by ?? undefined,
-    reclaimPolicy: raw.reclaim_policy ?? raw.spec.reclaim_policy ?? undefined,
+    reclaimPolicy: raw.reclaim_policy ?? spec.reclaim_policy ?? undefined,
     checkpointGraceSeconds:
-      typeof raw.spec.checkpoint_grace_seconds === "number" ? raw.spec.checkpoint_grace_seconds : undefined,
-    // Populated by getWorkload from this workload's leases; the list view has no
-    // allocation to show.
+      typeof spec.checkpoint_grace_seconds === "number" ? spec.checkpoint_grace_seconds : undefined,
     allocation: [],
     timeline: [],
     logs: [],
-    labels: raw.spec.metadata,
+    labels: spec.metadata,
   };
 }
 
-/** Summarize one lease's per-replica resources for the allocation panel. */
-function describeResources(resources: RawResources, replicas: number): string {
-  const parts: string[] = [];
-  if (resources.tpu) parts.push(`${resources.tpu} TPU`);
-  if (resources.gpu) parts.push(`${resources.gpu} GPU`);
-  if (resources.cpu) parts.push(`${resources.cpu} CPU`);
-  const summary = parts.join(", ") || "no reserved resources";
-  return replicas > 1 ? `${replicas} x ${summary}` : summary;
-}
+const describeResources = (r: RawResources, n: number) => {
+  const txt =
+    [r.tpu && `${r.tpu} TPU`, r.gpu && `${r.gpu} GPU`, r.cpu && `${r.cpu} CPU`].filter(Boolean).join(", ") ||
+    "no reserved resources";
+  return n > 1 ? `${n} x ${txt}` : txt;
+};
+const leaseAllocationState = (s: string): "ready" | "starting" | "draining" =>
+  s === "active" ? "ready" : s === "revoking" || s === "released" || s === "expired" ? "draining" : "starting";
 
-/** Map a durable lease state onto the three states the panel renders. */
-/** Map a durable cell state to how the fleet page should read it.
- *
- * The previous expression was `ready ? healthy : draining ? maintenance :
- * degraded`, which made every other state degraded. Two of them are not:
- * `registering` is the normal state of a cell queued for capacity -- on a Spot
- * TPU that is the majority of its life -- and `deleted` is a cell that no longer
- * exists. Rendering both in red made a healthy fleet waiting on a Spot grant
- * look broken, which is the fastest way to make an operator distrust the page.
- */
-export function cellStatus(state: string): "healthy" | "starting" | "maintenance" | "degraded" {
-  if (state === "ready") return "healthy";
-  if (state === "registering") return "starting";
-  if (state === "draining" || state === "deleting") return "maintenance";
-  return "degraded";
-}
+const RES_FIELDS = [
+  ["CPU", "cpu"],
+  ["Memory GiB", "memory_gib"],
+  ["TPU", "tpu"],
+  ["GPU", "gpu"],
+] as const;
+const resourceRows = (r: RawResources) =>
+  [...RES_FIELDS.map(([n, k]): [string, number] => [n, r[k]]), ...Object.entries(r.custom ?? {})]
+    .filter(([, t]) => t > 0)
+    .map(([name, total]) => ({ name, total }));
+const resourceAmountByName = (r: RawResources, name: string): number => {
+  const f = RES_FIELDS.find(([n]) => n === name);
+  return f ? (r[f[1]] ?? 0) : (r.custom?.[name] ?? 0);
+};
+const describeTopology = (t?: T.StrMap) =>
+  Object.entries(t ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ") || "Unspecified";
 
-function leaseAllocationState(state: string): "ready" | "starting" | "draining" {
-  if (state === "active") return "ready";
-  if (state === "revoking" || state === "released" || state === "expired") return "draining";
-  return "starting";
-}
+const mapPolicy = (p: T.ApiPolicyRecord): T.SchedulingPolicy => ({
+  ...fromSnake<Pick<T.SchedulingPolicy, "preemptionEnabled" | "updatedAt">>(p, "preemption_enabled updated_at"),
+  id: `${p.org_id}/${p.project_id}`,
+  name: `Placement policy (${p.project_id})`,
+  scope: p.project_id,
+  type: "placement",
+  summary: policySummary(p.allowed_regions, p.allowed_capacity_classes, p.allowed_providers, p.preemption_enabled),
+  crossRegionTransferPolicy: normalizeCrossRegionTransferPolicy(p.cross_region_transfer_policy),
+  crossRegionAllowedBuckets: strList(p.cross_region_allowed_buckets),
+  crossRegionAllowMultiregion:
+    typeof p.cross_region_allow_multiregion === "boolean" ? p.cross_region_allow_multiregion : true,
+  configuration: {
+    ...fromSnake<NonNullable<T.SchedulingPolicy["configuration"]>>(
+      p,
+      "allowed_providers allowed_regions allowed_capacity_classes denied_accelerator_types max_priority",
+    ),
+    allowedSecretReferences: strList(p.allowed_secret_references),
+  },
+});
 
-function resourceRows(raw: RawResources): Array<{ name: string; total: number }> {
-  const resources: Array<[string, number]> = [
-    ["CPU", raw.cpu],
-    ["Memory GiB", raw.memory_gib],
-    ["TPU", raw.tpu],
-    ["GPU", raw.gpu],
-    ...Object.entries(raw.custom ?? {}),
-  ];
-  return resources.filter(([, total]) => total > 0).map(([name, total]) => ({ name, total }));
-}
-
-function resourceAmountByName(raw: RawResources, name: string): number {
-  if (name === "CPU") return raw.cpu ?? 0;
-  if (name === "Memory GiB") return raw.memory_gib ?? 0;
-  if (name === "TPU") return raw.tpu ?? 0;
-  if (name === "GPU") return raw.gpu ?? 0;
-  return raw.custom?.[name] ?? 0;
-}
-
-function describeTopology(topology: Record<string, string> | undefined): string {
-  const entries = Object.entries(topology ?? {}).sort(([left], [right]) => left.localeCompare(right));
-  return entries.map(([key, value]) => `${key}=${value}`).join(", ") || "Unspecified";
-}
-
-function mapPolicy(policy: RawPolicy): SchedulingPolicy {
-  const constraints = [
-    policy.allowed_regions.join(", ") || "all regions",
-    policy.allowed_capacity_classes.join(", ") || "all capacity classes",
-    policy.allowed_providers.join(", ") || "all providers",
-  ].join("; ");
-  const crossRegionTransferPolicy = normalizeCrossRegionTransferPolicy(policy.cross_region_transfer_policy);
-  const crossRegionAllowedBuckets = Array.isArray(policy.cross_region_allowed_buckets)
-    ? policy.cross_region_allowed_buckets.filter((bucket): bucket is string => typeof bucket === "string")
-    : [];
-  const crossRegionAllowMultiregion =
-    typeof policy.cross_region_allow_multiregion === "boolean" ? policy.cross_region_allow_multiregion : true;
+const LEASE_STATE = kv<T.CapacityLease["state"]>(
+  "pending:activating released:expired expired:expired quarantined:revoking",
+);
+const mapLease = (l: RawLease, classes: Map<string, T.CapacityLease["class"]>, withOrg: boolean): T.CapacityLease => {
+  const pr = l.resources.per_replica;
   return {
-    id: `${policy.org_id}/${policy.project_id}`,
-    name: `Placement policy (${policy.project_id})`,
-    scope: policy.project_id,
-    type: "placement",
-    summary: `${constraints}; preemption ${policy.preemption_enabled ? "enabled" : "disabled"}`,
-    preemptionEnabled: policy.preemption_enabled,
-    crossRegionTransferPolicy,
-    crossRegionAllowedBuckets,
-    crossRegionAllowMultiregion,
-    updatedAt: policy.updated_at,
-    configuration: {
-      allowedProviders: policy.allowed_providers,
-      allowedRegions: policy.allowed_regions,
-      allowedCapacityClasses: policy.allowed_capacity_classes,
-      deniedAcceleratorTypes: policy.denied_accelerator_types,
-      allowedSecretReferences: Array.isArray(policy.allowed_secret_references)
-        ? policy.allowed_secret_references.filter((reference): reference is string => typeof reference === "string")
-        : [],
-      maxPriority: policy.max_priority,
-    },
+    id: l.id,
+    workloadId: l.workload_id,
+    owner: withOrg && l.org_id ? `${l.org_id}/${l.project_id}` : l.project_id,
+    cell: l.cell_id,
+    resource: pr.tpu ? "TPU" : pr.gpu ? "GPU" : "CPU",
+    amount: `${l.resources.replicas} x ${pr.tpu || pr.gpu || pr.cpu}`,
+    state: LEASE_STATE[l.state] ?? (l.state as T.CapacityLease["state"]),
+    expiresAt: l.expires_at,
+    spendPerHour: l.hourly_cost,
+    resourceTotals: Object.fromEntries(resourceRows(pr).map((r) => [r.name, r.total * l.resources.replicas])),
+    class: classes.get(l.cell_id),
   };
-}
-
-const LOG_LEVELS: Record<string, NonNullable<LogEntry["level"]>> = {
-  TRACE: "DEBUG",
-  DEBUG: "DEBUG",
-  INFO: "INFO",
-  WARN: "WARN",
-  WARNING: "WARN",
-  ERROR: "ERROR",
-  CRITICAL: "ERROR",
-  FATAL: "ERROR",
 };
 
-const ESC_CHAR = String.fromCharCode(27);
-const PARSE_LOG_LEVEL_RE = new RegExp(
-  `^(?:(?:${ESC_CHAR}\\[|\\[)[0-9;]*m)*(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)(?:(?:${ESC_CHAR}\\[|\\[)[0-9;]*m)*[\\s:]+`,
+const mapBudget = (b: RawBudget, forecast?: number): T.Budget => ({
+  ...fromSnake<Pick<T.Budget, "spent" | "limit" | "period">>(b, "spent limit period"),
+  id: `${b.org_id}/${b.project_id}`,
+  owner: b.project_id,
+  scope: "project",
+  ...(forecast !== undefined ? { forecast } : {}),
+  enforcement: b.hard_limit ? "hard" : "soft",
+  alertThresholds: Array.isArray(b.alert_thresholds) ? [...b.alert_thresholds] : undefined,
+  acceleratorHourLimits:
+    b.accelerator_hour_limits && Object.keys(b.accelerator_hour_limits).length
+      ? { ...b.accelerator_hour_limits }
+      : undefined,
+});
+
+const EVENT_CATS = kv<T.AuditEvent["category"]>(
+  "workload:workload cell:capacity lease:capacity policy:policy quota:policy budget:budget",
+);
+const mapAuditEvent = (e: RawEvent, fixedCategory?: T.AuditEvent["category"]): T.AuditEvent => ({
+  ...fromSnake<Pick<T.AuditEvent, "id" | "sequence" | "timestamp" | "action" | "actor">>(
+    e,
+    "id sequence timestamp action actor",
+  ),
+  target: e.entity_id,
+  category: fixedCategory ?? EVENT_CATS[e.entity_type] ?? "system",
+  severity: e.action.includes("failed") ? "critical" : "info",
+  detail: `${e.previous_state ?? "new"} -> ${e.new_state ?? "recorded"}`,
+});
+
+const LOG_LEVELS = kv<NonNullable<T.LogEntry["level"]>>(
+  "TRACE:DEBUG DEBUG:DEBUG INFO:INFO WARN:WARN WARNING:WARN ERROR:ERROR CRITICAL:ERROR FATAL:ERROR",
+);
+const ESC = String.fromCharCode(27);
+const LOG_STAMP_RE = /^\[?(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?)(Z|[+-]\d{2}:?\d{2})?\]?\s+/;
+const LOG_LEVEL_RE = new RegExp(
+  `^(?:(?:${ESC}\\[|\\[)[0-9;]*m)*(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)(?:(?:${ESC}\\[|\\[)[0-9;]*m)*[\\s:]+`,
   "i",
 );
 
-/** Extract timestamp, level, and source from a log line, leaving them unset when absent. */
-function parseLogLine(line: string): Pick<LogEntry, "timestamp" | "level" | "source" | "message"> {
+function parseLogLine(line: string): Pick<T.LogEntry, "timestamp" | "level" | "source" | "message"> {
   let rest = line;
   let timestamp: string | undefined;
-  const bracketStamp = /^\[(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?)(Z|[+-]\d{2}:?\d{2})?\]\s+/.exec(
-    rest,
-  );
-  if (bracketStamp) {
-    timestamp = `${bracketStamp[1]}T${bracketStamp[2].replace(",", ".")}${bracketStamp[3] ?? "Z"}`;
-    rest = rest.slice(bracketStamp[0].length);
-  } else {
-    const stamp = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?)(Z|[+-]\d{2}:?\d{2})?\s+/.exec(rest);
-    if (stamp) {
-      timestamp = `${stamp[1]}T${stamp[2].replace(",", ".")}${stamp[3] ?? "Z"}`;
-      rest = rest.slice(stamp[0].length);
-    }
-  }
   let source: string | undefined;
-  const rankFirst = /^\[(rank\s+\d+)\]\s+/i.exec(rest);
-  if (rankFirst) {
-    source = rankFirst[1];
-    rest = rest.slice(rankFirst[0].length);
-  }
-  let level: LogEntry["level"];
-  const levelMatch = PARSE_LOG_LEVEL_RE.exec(rest);
-  if (levelMatch) {
-    level = LOG_LEVELS[levelMatch[1].toUpperCase()];
-    rest = rest.slice(levelMatch[0].length);
-  }
-  const sourceMatch = /^\[([^\]]+)\]\s+/.exec(rest);
-  if (sourceMatch && !/^\d{4}-\d{2}-\d{2}/.test(sourceMatch[1])) {
-    source = [source, sourceMatch[1]].filter(Boolean).join(" · ");
-    rest = rest.slice(sourceMatch[0].length);
-  }
+  let level: T.LogEntry["level"];
+  const take = (re: RegExp, ok?: (m: RegExpExecArray) => boolean) => {
+    const m = re.exec(rest);
+    if (!m || (ok && !ok(m))) return null;
+    rest = rest.slice(m[0].length);
+    return m;
+  };
+  const stamp = take(LOG_STAMP_RE, (m) => rest.startsWith("[") === m[0].includes("]"));
+  if (stamp) timestamp = `${stamp[1]}T${stamp[2].replace(",", ".")}${stamp[3] ?? "Z"}`;
+  const rank = take(/^\[(rank\s+\d+)\]\s+/i);
+  if (rank) source = rank[1];
+  const lvl = take(LOG_LEVEL_RE);
+  if (lvl) level = LOG_LEVELS[lvl[1].toUpperCase()];
+  const src = take(/^\[([^\]]+)\]\s+/, (m) => !/^\d{4}-\d{2}-\d{2}/.test(m[1]));
+  if (src) source = [source, src[1]].filter(Boolean).join(" · ");
   return { timestamp, level, source, message: rest || line };
 }
 
-/** One structured log record as the follow stream frames it. */
-interface RawLogRecord {
-  message: string;
-  stream?: string;
-  timestamp?: string | null;
-  rank?: number;
-  pid?: number | null;
-}
-
-/**
- * Project one streamed record onto the entry the log view renders.
- *
- * The rank leads the source column because in a gang it is the identity that
- * matters: sixteen hosts printing the same line is normal, and one of them
- * printing something different is the entire diagnosis. A bracketed tag inside
- * the line is kept alongside it rather than instead of it -- the program's own
- * idea of where the line came from does not replace which process said it.
- *
- * The record's capture time is a fallback, not the preference. A line that
- * stamps itself dates the event; the record dates the read, and on a host that
- * has been buffering those differ by however long the buffer held.
- */
-function mapLogRecord(record: RawLogRecord, id: string): LogEntry {
-  const parsed = parseLogLine(record.message);
-  const rank = typeof record.rank === "number" ? `rank ${record.rank}` : undefined;
-  const source = [rank, parsed.source].filter(Boolean).join(" · ") || undefined;
-  const stream = record.stream === "stdout" || record.stream === "stderr" ? record.stream : ("unknown" as const);
+const mapLogRecord = (rec: RawLogRecord, id: string): T.LogEntry => {
+  const p = parseLogLine(rec.message);
   return {
     id,
-    timestamp: parsed.timestamp ?? record.timestamp ?? undefined,
-    level: parsed.level,
-    source,
-    stream,
-    message: parsed.message,
+    timestamp: p.timestamp ?? rec.timestamp ?? undefined,
+    level: p.level,
+    message: p.message,
+    source:
+      [typeof rec.rank === "number" ? `rank ${rec.rank}` : undefined, p.source].filter(Boolean).join(" · ") ||
+      undefined,
+    stream: rec.stream === "stdout" || rec.stream === "stderr" ? rec.stream : "unknown",
   };
-}
+};
 
-/** Derive a capacity-acquisition percentage from the workload progress contract. */
-function mapProgressPercent(progress: RawWorkloadProgress): number | undefined {
-  if (progress.phase === "terminal") {
-    return progress.workload_state === "succeeded" ? 100 : undefined;
-  }
-  const requestedWorkers = progress.request.cells * progress.request.workers_per_cell;
-  if (requestedWorkers <= 0) return undefined;
-  const ready = Math.min(progress.capacity.ready_workers, requestedWorkers);
-  return Math.round((ready / requestedWorkers) * 100);
-}
-
-/** Compute the overview from already-fetched dashboard data so each resource is requested once per refresh. */
 export function computeOverview(
-  workloads: WorkloadSummary[],
-  cells: Cell[],
-  budgets: Budget[],
-  // Passed in rather than derived here: the trend comes from the audit ledger,
-  // which this function does not have and should not fetch.
-  queueTrend: OverviewData["queueTrend"] = [],
-): OverviewData {
-  const queued = workloads.filter((item) => item.status === "queued").length;
-  const running = workloads.filter((item) => item.status === "running").length;
-  const terminal = workloads.filter((item) => ["completed", "failed", "cancelled"].includes(item.status));
-  const resourceBreakdown = new Map<string, { used: number; total: number; pending: number }>();
-  cells
-    .flatMap((cell) => cell.resources)
-    .forEach((resource) => {
-      const current = resourceBreakdown.get(resource.name) ?? { used: 0, total: 0, pending: 0 };
-      current.used += resource.used;
-      current.total += resource.total;
-      resourceBreakdown.set(resource.name, current);
-    });
-  workloads
-    .filter((workload) => ["queued", "planning"].includes(workload.status))
-    .forEach((workload) => {
-      const pendingResources: Array<[string, number]> = [
-        ["CPU", workload.resources.cpu * workload.resources.replicas],
-        ["Memory GiB", workload.resources.memoryGb * workload.resources.replicas],
-        [
-          workload.resources.acceleratorKind === "gpu" ? "GPU" : "TPU",
-          (workload.resources.acceleratorCount ?? 0) * workload.resources.replicas,
-        ],
-      ];
-      pendingResources.forEach(([name, pending]) => {
-        const current = resourceBreakdown.get(name) ?? { used: 0, total: 0, pending: 0 };
-        current.pending += pending;
-        resourceBreakdown.set(name, current);
-      });
-    });
-  const priorityQueue = (["production", "interactive", "batch"] as PriorityBand[]).map((priority) => {
-    const queuedInBand = workloads.filter((item) => item.status === "queued" && item.priority === priority);
-    const oldestSubmittedAt = queuedInBand.reduce(
-      (oldest, item) => Math.min(oldest, Date.parse(item.submittedAt)),
-      Date.now(),
-    );
-    return {
-      priority,
-      count: queuedInBand.length,
-      oldestMinutes: queuedInBand.length ? Math.max(0, Math.floor((Date.now() - oldestSubmittedAt) / 60_000)) : 0,
-    };
-  });
+  workloads: T.WorkloadSummary[],
+  cells: T.Cell[],
+  budgets: T.Budget[],
+  queueTrend: T.OverviewData["queueTrend"] = [],
+): T.OverviewData {
+  let queued = 0;
+  let running = 0;
+  let terminal = 0;
+  let completed = 0;
+  const breakdown = new Map<string, { used: number; total: number; pending: number }>();
+  const bump = (name: string) =>
+    breakdown.get(name) ?? breakdown.set(name, { used: 0, total: 0, pending: 0 }).get(name)!;
+  for (const c of cells)
+    for (const r of c.resources) {
+      const cur = bump(r.name);
+      cur.used += r.used;
+      cur.total += r.total;
+    }
+  const now = Date.now();
+  const prios: T.PriorityBand[] = ["production", "interactive", "batch"];
+  const qByPrio = Object.fromEntries(prios.map((p) => [p, { count: 0, oldest: now }]));
+  for (const { status, priority, submittedAt, resources: r } of workloads) {
+    if (status === "queued") {
+      queued += 1;
+      qByPrio[priority].count += 1;
+      qByPrio[priority].oldest = Math.min(qByPrio[priority].oldest, Date.parse(submittedAt));
+    } else if (status === "running") running += 1;
+    else if (status === "completed" || status === "failed" || status === "cancelled") {
+      terminal += 1;
+      if (status === "completed") completed += 1;
+    }
+    if (status === "queued" || status === "planning") {
+      bump("CPU").pending += r.cpu * r.replicas;
+      bump("Memory GiB").pending += r.memoryGb * r.replicas;
+      bump(r.acceleratorKind === "gpu" ? "GPU" : "TPU").pending += (r.acceleratorCount ?? 0) * r.replicas;
+    }
+  }
   return {
     queued,
     running,
-    fleetUtilization: cells.length
-      ? Math.round(cells.reduce((sum, cell) => sum + cell.utilization, 0) / cells.length)
-      : 0,
-    monthlySpend: budgets.reduce((sum, budget) => sum + budget.spent, 0),
-    monthlyBudget: budgets.reduce((sum, budget) => sum + budget.limit, 0),
-    successRate: terminal.length
-      ? (terminal.filter((item) => item.status === "completed").length / terminal.length) * 100
-      : undefined,
     queueTrend,
-    priorityQueue,
-    fleetBreakdown: [...resourceBreakdown].map(([resource, values]) => ({ resource, ...values })),
+    fleetUtilization: cells.length ? Math.round(sumBy(cells, (c) => c.utilization) / cells.length) : 0,
+    monthlySpend: sumBy(budgets, (b) => b.spent),
+    monthlyBudget: sumBy(budgets, (b) => b.limit),
+    successRate: terminal ? (completed / terminal) * 100 : undefined,
+    priorityQueue: prios.map((priority) => {
+      const { count, oldest } = qByPrio[priority];
+      return { priority, count, oldestMinutes: count ? Math.max(0, Math.floor((now - oldest) / 60_000)) : 0 };
+    }),
+    fleetBreakdown: [...breakdown].map(([resource, values]) => ({ resource, ...values })),
     alerts: budgets
-      .filter((budget) => budget.forecast !== undefined && budget.forecast > budget.limit)
-      .map((budget) => ({
-        id: budget.id,
+      .filter((b) => b.forecast !== undefined && b.forecast > b.limit)
+      .map((b) => ({
+        id: b.id,
         severity: "warning",
         title: "Budget forecast above limit",
-        detail: budget.owner,
+        detail: b.owner,
         timestamp: new Date().toISOString(),
       })),
   };
 }
 
-/** Budget for a control-plane read that is answered from its own store. */
-const CONTROL_PLANE_TIMEOUT_MS = 3_500;
+const TO = { ctrl: 3_500, worker: 5_000, track: 15_000, fanout: 30_000, prov: 45_000, media: 120_000 } as const;
 
-/** Complete authenticated media transfers may contain up to 64 MiB. */
-const MEDIA_TRANSFER_TIMEOUT_MS = 120_000;
-
-/**
- * Budget for a read the control plane forwards to a worker.
- *
- * Logs are fetched from the host that produced them, so the latency is a
- * network round trip to a TPU VM rather than a database read -- 12s is ordinary
- * for a live slice. Sharing the control-plane budget meant the workload detail
- * page timed out on every workload whose logs were remote, which is every
- * workload that has actually run somewhere.
- */
-// Forwarded log reads go browser -> plane -> cell agent. A dead or churning
-// agent used to hold the whole detail page hostage for thirty seconds; the
-// archive serves this attempt's history anyway, so five seconds is plenty
-// before falling back to it.
-const WORKER_FORWARDED_TIMEOUT_MS = 5_000;
-
-/**
- * Budget for tracking read queries proxied through the control plane to the
- * upstream run tracker (run listings, run detail, completions, episodes,
- * rollouts, series, histograms, tables).
- */
-const TRACKING_READ_TIMEOUT_MS = 15_000;
-
-/**
- * Budget for a read the control plane answers by calling the cloud provider.
- *
- * Provider quota discovery lists accelerator types in every quota zone a
- * project can see: `gcloud` calls, not a database read, and the better part of
- * a minute on a cold cache. On the control-plane budget the quota page timed
- * out on every first visit and showed "Eyvan API request timed out" -- the read
- * itself was fine and finishing, and nothing was ever waiting for it.
- *
- * Comfortably above the server's own deadline, which answers with the previous
- * reading or a stated failure rather than hanging. This budget exists to
- * outlast that answer, not to replace it.
- */
-const PROVIDER_READ_TIMEOUT_MS = 45_000;
-
-/** Budget for a GCS bucket region metadata lookup (backend allows 5s + optional gcloud token lookup). */
-const STORAGE_REGION_CHECK_TIMEOUT_MS = 15_000;
-
-/** Budget for multi-run compare and experiment leaderboard reads that fan out across upstream tracker runs. */
-const TRACKING_FANOUT_TIMEOUT_MS = 30_000;
+function appendQuery(path: string, params?: QueryMap): string {
+  if (!params) return path;
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") q.set(k, String(v));
+  const qs = q.toString();
+  return qs ? `${path}${path.includes("?") ? "&" : "?"}${qs}` : path;
+}
 
 export class EyvanApiClient {
-  private activeScope: AuthScope;
-
+  private cur: AuthScope;
   constructor(
     private readonly baseUrl = "/api/v1",
     readonly forceDemo = isDemoMode(),
     initialScope: AuthScope = configuredScope(),
   ) {
-    this.activeScope = { ...initialScope };
+    this.cur = { ...initialScope };
   }
-
-  getScope(): AuthScope {
-    return { ...this.activeScope };
-  }
-
+  getScope = (): AuthScope => ({ ...this.cur });
   setScope(scope: AuthScope): void {
     if (!scope.orgId || !scope.projectId) throw new Error("dashboard scope requires an organization and project");
-    this.activeScope = { ...scope };
+    this.cur = { ...scope };
   }
 
-  private request<T>(path: string, init: RequestInit = {}, timeoutMs = CONTROL_PLANE_TIMEOUT_MS): Promise<T> {
-    return this.requestBody(path, init, timeoutMs, async (response) => (await response.json()) as T);
+  private mock = () => import("./mockData");
+  private demo = async <R>(fn: (m: MockModule) => R): Promise<Awaited<R>> => await fn(await this.mock());
+  private demoClone = <R>(pick: (m: MockModule) => R) => this.demo((m) => m.cloneMock(pick(m)));
+  private async demoOr<R>(nf: string, fn: (m: MockModule) => R | null | undefined, clone = false): Promise<R> {
+    const m = await this.mock();
+    const val = fn(m);
+    if (val == null) throw new ApiError(nf, 404);
+    return clone ? m.cloneMock(val) : val;
   }
-
-  private requestEmpty(path: string, init: RequestInit = {}, timeoutMs = CONTROL_PLANE_TIMEOUT_MS): Promise<void> {
-    return this.requestBody(path, init, timeoutMs, async () => undefined);
+  private async demoRunOr<R>(
+    id: string,
+    fn: (m: MockModule, r: T.RunDetail) => R | null | undefined,
+    nf = "Not found",
+  ) {
+    const [m, run] = await Promise.all([this.mock(), this.demoOr("Run not found", (x) => x.getMockRun(id))]);
+    const val = fn(m, run);
+    if (val == null) throw new ApiError(nf, 404);
+    return val;
   }
-
-  private attachmentRequest<T>(path: string, init: RequestInit = {}, timeoutMs?: number): Promise<T> {
-    // Public literal paths keep the browser route inventory auditable; the
-    // shared requester still applies the configured API base and auth headers.
-    return this.request<T>(path.replace(/^\/api\/v1/, ""), init, timeoutMs);
+  private live = <R>(msg: string, st: number | undefined, fn: () => Promise<R>): Promise<R> =>
+    this.forceDemo ? Promise.reject(new ApiError(msg, st)) : fn();
+  private cleanPath = (p: string) => p.replace(/^\/api\/v1/, "");
+  private snap = (s: AuthScope = this.cur): AuthScope => ({ orgId: s.orgId, projectId: s.projectId });
+  private scope = (p: string, s: AuthScope) =>
+    `${p}${p.includes("?") ? "&" : "?"}org_id=${enc(s.orgId)}&project_id=${enc(s.projectId)}`;
+  private assertScope(raw: T.OrgScope, s: AuthScope, label: string) {
+    if (raw.org_id !== s.orgId || raw.project_id !== s.projectId)
+      throw new ApiError(`${label} mutation returned a resource outside the immutable requested scope`, 409);
   }
-
-  private attachmentRequestEmpty(path: string, init: RequestInit = {}, timeoutMs?: number): Promise<void> {
-    return this.requestEmpty(path.replace(/^\/api\/v1/, ""), init, timeoutMs);
+  private onUnauthorized(d: string) {
+    rejectSession();
+    invalidateRefusedLocalCredential(d);
   }
-
-  async planAttachment(input: AttachmentInput, signal?: AbortSignal): Promise<AttachmentPlan> {
-    if (this.forceDemo) return cloneMock(mockAttachmentPlan(input));
-    return this.attachmentRequest(
-      "/api/v1/attachments/plan",
-      { method: "POST", body: JSON.stringify(input), signal },
-      130_000,
-    );
-  }
-
-  async startAttachment(input: AttachmentInput): Promise<AttachmentJob> {
-    if (this.forceDemo) return createMockAttachment(input);
-    return this.attachmentRequest("/api/v1/attachments", { method: "POST", body: JSON.stringify(input) });
-  }
-
-  async getAttachment(id: string, signal?: AbortSignal): Promise<AttachmentJob> {
-    if (this.forceDemo) {
-      const job = mockAttachmentJobs.find((candidate) => candidate.id === id);
-      if (!job) throw new ApiError("Attachment not found", 404);
-      return cloneMock(job);
-    }
-    return this.attachmentRequest(`/api/v1/attachments/${encodeURIComponent(id)}`, { signal });
-  }
-
-  async listAttachments(signal?: AbortSignal): Promise<AttachmentJob[]> {
-    if (this.forceDemo) return cloneMock(mockAttachmentJobs);
-    const response = await this.attachmentRequest<{ jobs: AttachmentJob[] }>("/api/v1/attachments", { signal });
-    return response.jobs;
-  }
-
-  async listDiscoveredTpus(signal?: AbortSignal): Promise<DiscoveredTpus> {
-    if (this.forceDemo) return cloneMock(mockDiscoveredTpus);
-    return this.attachmentRequest<DiscoveredTpus>("/api/v1/attachments/discovered", { signal });
-  }
-
-  /**
-   * Read non-secret regional & monitoring GCS storage configuration plus detected
-   * GCP context. Returns `null` when speaking to an older control plane that does
-   * not expose `/api/v1/storage/status`.
-   */
-  async getStorageStatus(signal?: AbortSignal): Promise<StorageStatus | null> {
-    if (this.forceDemo) {
-      return {
-        configured: true,
-        auto_create: false,
-        config_path: "~/.eyvan/storage.json",
-        project: "demo-project",
-        monitoring: {
-          bucket: "eyvan-monitoring-demo",
-          uri: "gs://eyvan-monitoring-demo/tracking",
-          location: "us-central1",
-          prefix: "tracking",
-        },
-        regional: {
-          "us-central2": {
-            bucket: "eyvan_us-central2",
-            uri: "gs://eyvan_us-central2",
-            location: "us-central2",
-          },
-        },
-        context: {
-          on_gcp: false,
-          project: "demo-project",
-          zone: null,
-          region: "us-central2",
-          accelerator_type: null,
-          source: "demo",
-        },
-      };
-    }
+  private reachError = (e: unknown) =>
+    new ApiError(e instanceof Error ? `Unable to reach Eyvan API: ${e.message}` : "Unable to reach Eyvan API");
+  private request = <R>(p: string, init: RequestInit = {}, ms: number = TO.ctrl) =>
+    this.requestBody(this.cleanPath(p), init, ms, async (r) => (await r.json()) as R);
+  private requestEmpty = (p: string, init: RequestInit = {}, ms: number = TO.ctrl) =>
+    this.requestBody(this.cleanPath(p), init, ms, async () => undefined);
+  private get = <R>(p: string, signal?: Sig, ms?: number) => this.request<R>(p, { signal }, ms);
+  private liveList = async <R>(p: string, key: string, sig?: Sig): Promise<R[]> =>
+    this.forceDemo ? [] : (await this.get<Record<string, R[]>>(p, sig))[key];
+  private demoGet =
+    <R>(p: string, fn: (m: MockModule) => R, ms?: number) =>
+    (sig?: Sig): Promise<Awaited<R>> =>
+      this.forceDemo ? this.demo(fn) : this.get<Awaited<R>>(p, sig, ms);
+  private async optGet<R>(p: string, ignore: number[], sig?: Sig): Promise<R | null> {
     try {
-      return await this.attachmentRequest<StorageStatus>("/api/v1/storage/status", { signal });
-    } catch (error) {
-      if (error instanceof ApiError && (error.status === 404 || error.status === 405 || error.status === 501)) {
-        return null;
-      }
-      throw error;
+      return await this.get<R>(p, sig);
+    } catch (e) {
+      if (e instanceof ApiError && ignore.includes(e.status ?? 0)) return null;
+      throw e;
     }
   }
-
-  // A fleet's bash init script (fleet admins). Full literal paths, like the
-  // attachment routes, so the browser route inventory stays auditable. Demo
-  // mode has no fleet behind it, so it refuses rather than pretending to save.
-  async getFleetInitScript(fleet: string, signal?: AbortSignal): Promise<FleetInitScriptDocument> {
-    if (this.forceDemo) throw new ApiError("Demo mode has no fleet init script", 400);
-    return this.attachmentRequest<FleetInitScriptDocument>(`/api/v1/fleets/${encodeURIComponent(fleet)}/init-script`, {
-      signal,
-    });
-  }
-
-  async setFleetInitScript(fleet: string, script: string, signal?: AbortSignal): Promise<FleetInitScriptDocument> {
-    if (this.forceDemo) throw new ApiError("Demo mode has no fleet to change", 400);
-    return this.attachmentRequest<FleetInitScriptDocument>(`/api/v1/fleets/${encodeURIComponent(fleet)}/init-script`, {
-      method: "PUT",
-      headers: this.idempotencyHeaders(),
-      body: JSON.stringify({ script }),
-      signal,
-    });
-  }
-
-  // Team accounts. Full literal paths, like the attachment routes, so the
-  // browser route inventory stays auditable. Demo mode has no team accounts.
-
-  async listTeamUsers(signal?: AbortSignal): Promise<TeamUser[]> {
-    if (this.forceDemo) return [];
-    return (await this.attachmentRequest<{ users: TeamUser[] }>("/api/v1/team/users", { signal })).users;
-  }
-
-  /**
-   * Read team governance quota, borrowing, and active-reclaim summary.
-   * Returns `null` on older planes without `/api/v1/governance/summary` or when
-   * the caller lacks fleet governance read access.
-   */
-  async getGovernanceSummary(signal?: AbortSignal): Promise<GovernanceSummary | null> {
-    if (this.forceDemo) return null;
-    try {
-      return await this.attachmentRequest<GovernanceSummary>("/api/v1/governance/summary", { signal });
-    } catch (error) {
-      if (
-        error instanceof ApiError &&
-        (error.status === 404 || error.status === 405 || error.status === 501 || error.status === 403)
-      ) {
-        return null;
-      }
-      throw error;
-    }
-  }
-
-  async setTeamUserDisabled(subject: string, disabled: boolean): Promise<TeamUser> {
-    const name = encodeURIComponent(subject);
-    return this.attachmentRequest<TeamUser>(
-      disabled ? `/api/v1/team/users/${name}/disable` : `/api/v1/team/users/${name}/enable`,
-      { method: "POST" },
-    );
-  }
-
-  /** Update only the supplied rules (fleet admins); null clears that rule. */
-  async setTeamUserRules(subject: string, rules: Partial<TeamUserRules>): Promise<TeamUser> {
-    return this.attachmentRequest<TeamUser>(`/api/v1/team/users/${encodeURIComponent(subject)}/rules`, {
-      method: "PUT",
-      body: JSON.stringify(rules),
-    });
-  }
-
-  /** Move one account to a tier (fleet admins); trusted/user need the project scope to grant roles in. */
-  async setTeamUserTier(
-    subject: string,
-    tier: TeamTier,
-    orgId: string | null,
-    projectId: string | null,
-  ): Promise<TeamUser> {
-    return this.attachmentRequest<TeamUser>(`/api/v1/team/users/${encodeURIComponent(subject)}/tier`, {
-      method: "PUT",
-      body: JSON.stringify({ tier, org_id: orgId, project_id: projectId }),
-    });
-  }
-
-  async listTeamInvites(signal?: AbortSignal): Promise<TeamInvite[]> {
-    if (this.forceDemo) return [];
-    return (await this.attachmentRequest<{ invites: TeamInvite[] }>("/api/v1/team/invites", { signal })).invites;
-  }
-
-  async createTeamInvite(input: TeamInviteInput): Promise<TeamInviteCreated> {
-    const body: Record<string, string> = { email: input.email, subject: input.subject };
-    if (input.role) body.role = input.role;
-    if (input.tier) body.tier = input.tier;
-    if (input.org_id) body.org_id = input.org_id;
-    if (input.project_id) body.project_id = input.project_id;
-    return this.attachmentRequest<TeamInviteCreated>("/api/v1/team/invites", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  }
-
-  async revokeTeamInvite(inviteId: string): Promise<TeamInvite> {
-    return this.attachmentRequest<TeamInvite>(`/api/v1/team/invites/${encodeURIComponent(inviteId)}`, {
-      method: "DELETE",
-    });
-  }
-
-  async listTeamTokens(signal?: AbortSignal): Promise<TeamToken[]> {
-    if (this.forceDemo) return [];
-    return (await this.attachmentRequest<{ tokens: TeamToken[] }>("/api/v1/team/tokens", { signal })).tokens;
-  }
-
-  async createTeamToken(name: string, expiresInDays: number | null): Promise<TeamTokenCreated> {
-    return this.attachmentRequest<TeamTokenCreated>("/api/v1/team/tokens", {
-      method: "POST",
-      body: JSON.stringify(expiresInDays ? { name, expires_in_days: expiresInDays } : { name }),
-    });
-  }
-
-  async revokeTeamToken(tokenId: string): Promise<TeamToken> {
-    return this.attachmentRequest<TeamToken>(`/api/v1/team/tokens/${encodeURIComponent(tokenId)}`, {
-      method: "DELETE",
-    });
-  }
-
-  // Fleet assistant. The plane holds the provider key and runs every tool as
-  // this user; drafts come back unsubmitted.
-
-  async getAssistantStatus(signal?: AbortSignal): Promise<AssistantStatus> {
-    if (this.forceDemo) return { enabled: false, model: null };
-    return this.attachmentRequest<AssistantStatus>("/api/v1/assistant/status", { signal });
-  }
-
-  async listAssistantProviders(signal?: AbortSignal): Promise<AssistantProviderList> {
-    if (this.forceDemo) return { providers: [], can_manage: false };
-    return this.attachmentRequest<AssistantProviderList>("/api/v1/assistant/providers", { signal });
-  }
-
-  async createAssistantProvider(input: AssistantProviderInput): Promise<AssistantProvider> {
-    return this.attachmentRequest<AssistantProvider>("/api/v1/assistant/providers", {
-      method: "POST",
-      body: JSON.stringify(input),
-    });
-  }
-
-  async updateAssistantProvider(id: string, changes: AssistantProviderUpdate): Promise<AssistantProvider> {
-    return this.attachmentRequest<AssistantProvider>(`/api/v1/assistant/providers/${encodeURIComponent(id)}`, {
-      method: "PUT",
-      body: JSON.stringify(changes),
-    });
-  }
-
-  async deleteAssistantProvider(id: string): Promise<{ deleted: string }> {
-    return this.attachmentRequest<{ deleted: string }>(`/api/v1/assistant/providers/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
-  }
-
-  async listAssistantPresets(signal?: AbortSignal): Promise<AssistantPreset[]> {
-    if (this.forceDemo) return [];
-    return (await this.attachmentRequest<{ presets: AssistantPreset[] }>("/api/v1/assistant/presets", { signal }))
-      .presets;
-  }
-
-  /** Ask the provider for its models; a provider failure answers with suggestions, not an error. */
-  async discoverAssistantModels(
-    body: AssistantModelDiscoveryInput,
-    signal?: AbortSignal,
-  ): Promise<AssistantModelDiscovery> {
-    if (this.forceDemo) return { models: [], source: "suggested", detail: null };
-    return this.attachmentRequest<AssistantModelDiscovery>(
-      "/api/v1/assistant/models/discover",
-      { method: "POST", body: JSON.stringify(body), signal },
-      PROVIDER_READ_TIMEOUT_MS,
-    );
-  }
-
-  /** Begin OpenRouter's OAuth flow; the caller sends the browser to `authorize_url`. */
-  async startOpenRouterSignIn(body: OpenRouterSignInInput): Promise<OpenRouterSignInStart> {
-    return this.attachmentRequest<OpenRouterSignInStart>("/api/v1/assistant/oauth/openrouter/start", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  }
-
-  async assistantChat(
-    messages: AssistantMessage[],
-    selection?: { provider_id: string; model: string } | null,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<AssistantTurn> {
-    return this.attachmentRequest<AssistantTurn>(
-      "/api/v1/assistant/chat",
+  private send<R>(method: "POST" | "PUT" | "PATCH" | "DELETE", p: string, body?: unknown, o: SendOpts = {}) {
+    const idemp = o.idempotency;
+    const key = idemp
+      ? (globalThis.crypto?.randomUUID?.() ?? `${typeof idemp === "string" ? idemp : "dashboard"}-${Date.now()}`)
+      : undefined;
+    return this.request<R>(
+      p,
       {
-        method: "POST",
-        body: JSON.stringify({
-          messages,
-          org_id: scope.orgId,
-          project_id: scope.projectId,
-          ...(selection ? { provider_id: selection.provider_id, model: selection.model } : {}),
-        }),
-        signal,
+        method,
+        headers: key ? { "Idempotency-Key": key } : undefined,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        signal: o.signal,
       },
-      150_000,
+      o.timeoutMs,
     );
   }
-
-  /**
-   * One chat turn, streamed. Only the new message is sent; the plane keeps the
-   * conversation and answers with NDJSON events, each handed to `onEvent` as
-   * its line completes. A refusal before streaming starts throws its detail.
-   */
-  async assistantChatStream(
-    body: AssistantChatStreamInput,
-    onEvent: (event: AssistantStreamEvent) => void,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    if (this.forceDemo) throw new ApiError("Demo mode has no assistant", 400);
-    const path = "/api/v1/assistant/chat/stream".replace(/^\/api\/v1/, "");
-    const payload: AssistantChatStreamInput = {
-      ...body,
-      org_id: body.org_id ?? this.activeScope.orgId,
-      project_id: body.project_id ?? this.activeScope.projectId,
+  private post = <R>(p: string, b?: unknown, o?: SendOpts) => this.send<R>("POST", p, b, o);
+  private put = <R>(p: string, b?: unknown, o?: SendOpts) => this.send<R>("PUT", p, b, o);
+  private patch = <R>(p: string, b?: unknown, o?: SendOpts) => this.send<R>("PATCH", p, b, o);
+  private del = <R>(p: string, o?: SendOpts) => this.send<R>("DELETE", p, undefined, o);
+  private scopedSend<R>(m: "POST" | "PATCH", p: string, input: unknown, scope: AuthScope, o?: SendOpts) {
+    const s = this.snap(scope);
+    const b = input as { org_id?: string; project_id?: string } & Dict;
+    return this.send<R>(m, p, { org_id: b.org_id ?? s.orgId, project_id: b.project_id ?? s.projectId, ...b }, o);
+  }
+  private scopedGet = <R>(p: string, s: AuthScope, sig?: Sig, q?: QueryMap, ms?: number) =>
+    this.get<R>(this.scope(appendQuery(p, q), this.snap(s)), sig, ms);
+  private trackGet = <R>(p: string, s: AuthScope, sig?: Sig, q?: QueryMap) => this.scopedGet<R>(p, s, sig, q, TO.track);
+  private scopedDemo =
+    <R>(p: string, pick: (m: MockModule) => R) =>
+    (s = this.cur, sig?: Sig) =>
+      this.forceDemo ? this.demoClone(pick) : this.scopedGet<R>(p, s, sig);
+  private scopedPost =
+    <I, R>(
+      p: string,
+      demoFn: (m: MockModule, i: I, o: string, pr: string) => R,
+      o?: Omit<SendOpts, "signal"> & { body?: (i: I) => unknown },
+    ) =>
+    (i: I, scope = this.cur, signal?: Sig): Promise<Awaited<R>> => {
+      const s = this.snap(scope);
+      return this.forceDemo
+        ? this.demo((m) => demoFn(m, i, s.orgId, s.projectId))
+        : this.scopedSend<Awaited<R>>("POST", p, o?.body ? o.body(i) : i, s, { ...o, signal });
     };
-    let response: Response;
+  private runOp =
+    <K extends RunOptKey>(tpl: string, key: K, def: QueryMap = {}, nf?: string) =>
+    (runId: string, o = {} as RunOpt<K>, s = this.cur, sig?: Sig) =>
+      this.forceDemo
+        ? this.demoRunOr(runId, (m, r) => (m[key] as (r: T.RunDetail, o: unknown) => RunRet<K> | undefined)(r, o), nf)
+        : this.trackGet<RunRet<K>>(fill(tpl, runId), s, sig, withDef(o, def));
+  private runItem =
+    <K extends RunItemKey>(tpl: string, key: K, nf: string) =>
+    (runId: string, id: string, s = this.cur, sig?: Sig) =>
+      this.forceDemo
+        ? this.demoRunOr(runId, (m, r) => m[key](r, id) as RunRet<K> | undefined, nf)
+        : this.trackGet<RunRet<K>>(fill(tpl, runId, id), s, sig);
+  private scopedDel =
+    (tpl: string, nf: string, demoDel: (m: MockModule, id: string) => boolean) =>
+    async (id: string, s = this.cur, signal?: Sig) => {
+      const sn = this.snap(s);
+      if (this.forceDemo) {
+        await this.demoOr(nf, (m) => (demoDel(m, id) ? true : undefined));
+        return;
+      }
+      await this.requestEmpty(this.scope(fill(tpl, id), sn), { method: "DELETE", signal });
+    };
+  private requestHeaders = (extra?: HeadersInit): HeadersInit => ({
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    ...apiAuthHeaders(),
+    ...(extra as T.StrMap | undefined),
+  });
+  private async refusal(path: string, res: Response): Promise<ApiError> {
+    let detail = "";
     try {
-      response = await fetch(`${this.baseUrl}${path}`, {
+      detail = formatErrorDetail(((await res.json()) as { detail?: unknown }).detail);
+    } catch {
+      /* non-JSON */
+    }
+    if (res.status === 401 && path.split("/")[1] !== "tracking") this.onUnauthorized(detail);
+    return new ApiError(`Eyvan API request failed with ${res.status}${detail}`, res.status);
+  }
+  private async requestBody<R>(
+    path: string,
+    init: RequestInit,
+    ms: number,
+    read: (r: Response) => Promise<R>,
+  ): Promise<R> {
+    const ctrl = new AbortController();
+    const ext = init.signal;
+    const cancel = () => ctrl.abort();
+    if (ext?.aborted) cancel();
+    else ext?.addEventListener("abort", cancel, { once: true });
+    const timer = globalThis.setTimeout(cancel, ms);
+    try {
+      const res = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        headers: this.requestHeaders(init.headers),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) throw await this.refusal(path, res);
+      return await read(res);
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      throw ctrl.signal.aborted ? new ApiError("Eyvan API request timed out") : this.reachError(err);
+    } finally {
+      ext?.removeEventListener("abort", cancel);
+      globalThis.clearTimeout(timer);
+    }
+  }
+  private async runEventStream(
+    url: string,
+    signal: Sig,
+    onEvent: (e: StreamEvent) => void,
+    onConnectionChange?: (c: boolean) => void,
+  ) {
+    try {
+      await followEventStream({ url, headers: () => apiAuthHeaders(), signal, onEvent, onConnectionChange });
+    } catch (err) {
+      if (err instanceof EventStreamHttpError) {
+        if (err.status === 401) this.onUnauthorized(err.detail);
+        throw new ApiError(err.message, err.status);
+      }
+      throw err;
+    }
+  }
+
+  // ---- Attachments, storage, fleet init, team, governance ----
+
+  planAttachment = (i: T.AttachmentInput, signal?: Sig) =>
+    this.forceDemo
+      ? this.demo((m) => m.cloneMock(m.mockAttachmentPlan(i)))
+      : this.post<T.AttachmentPlan>("/api/v1/attachments/plan", i, { signal, timeoutMs: 130_000 });
+  startAttachment = (i: T.AttachmentInput) =>
+    this.forceDemo ? this.demo((m) => m.createMockAttachment(i)) : this.post<T.AttachmentJob>("/api/v1/attachments", i);
+  getAttachment = (id: string, sig?: Sig) =>
+    this.forceDemo
+      ? this.demoOr("Attachment not found", (m) => m.mockAttachmentJobs.find((c) => c.id === id), true)
+      : this.get<T.AttachmentJob>(`/api/v1/attachments/${enc(id)}`, sig);
+  listAttachments = (sig?: Sig) =>
+    this.forceDemo
+      ? this.demoClone((m) => m.mockAttachmentJobs)
+      : this.liveList<T.AttachmentJob>("/api/v1/attachments", "jobs", sig);
+  listDiscoveredTpus = this.demoGet("/api/v1/attachments/discovered", (m) => m.cloneMock(m.mockDiscoveredTpus));
+  getStorageStatus = (sig?: Sig) =>
+    this.forceDemo
+      ? this.demo((m) => m.demoStorageStatus())
+      : this.optGet<T.StorageStatus>("/api/v1/storage/status", [404, 405, 501], sig);
+  getFleetInitScript = (fleet: string, sig?: Sig) =>
+    this.live("Demo mode has no fleet init script", 400, () =>
+      this.get<T.FleetInitScriptDocument>(`/api/v1/fleets/${enc(fleet)}/init-script`, sig),
+    );
+  setFleetInitScript = (fleet: string, script: string, signal?: Sig) =>
+    this.live("Demo mode has no fleet to change", 400, () =>
+      this.put<T.FleetInitScriptDocument>(
+        `/api/v1/fleets/${enc(fleet)}/init-script`,
+        { script },
+        { signal, idempotency: true },
+      ),
+    );
+  listTeamUsers = (sig?: Sig) => this.liveList<T.TeamUser>("/api/v1/team/users", "users", sig);
+  getGovernanceSummary = (sig?: Sig): Promise<T.GovernanceSummary | null> =>
+    this.forceDemo ? Promise.resolve(null) : this.optGet("/api/v1/governance/summary", [403, 404, 405, 501], sig);
+  setTeamUserDisabled = (s: string, off: boolean) =>
+    this.post<T.TeamUser>(off ? `/api/v1/team/users/${enc(s)}/disable` : `/api/v1/team/users/${enc(s)}/enable`);
+  setTeamUserRules = (s: string, rules: Partial<T.TeamUserRules>) =>
+    this.put<T.TeamUser>(`/api/v1/team/users/${enc(s)}/rules`, rules);
+  setTeamUserTier = (s: string, tier: T.TeamTier, org_id: string | null, project_id: string | null) =>
+    this.put<T.TeamUser>(`/api/v1/team/users/${enc(s)}/tier`, { tier, org_id, project_id });
+  listTeamInvites = (sig?: Sig) => this.liveList<T.TeamInvite>("/api/v1/team/invites", "invites", sig);
+  createTeamInvite = (i: T.TeamInviteInput) =>
+    this.post<T.TeamInviteCreated>("/api/v1/team/invites", {
+      ...Object.fromEntries(Object.entries(i).map(([k, v]) => [k, v || undefined])),
+      email: i.email,
+      subject: i.subject,
+    });
+  revokeTeamInvite = (id: string) => this.del<T.TeamInvite>(`/api/v1/team/invites/${enc(id)}`);
+  listTeamTokens = (sig?: Sig) => this.liveList<T.TeamToken>("/api/v1/team/tokens", "tokens", sig);
+  createTeamToken = (name: string, expiresInDays: number | null) =>
+    this.post<T.TeamTokenCreated>("/api/v1/team/tokens", { name, expires_in_days: expiresInDays || undefined });
+  revokeTeamToken = (id: string) => this.del<T.TeamToken>(`/api/v1/team/tokens/${enc(id)}`);
+
+  // ---- Assistant & Research ----
+
+  getAssistantStatus = async (sig?: Sig): Promise<T.AssistantStatus> =>
+    this.forceDemo ? { enabled: false, model: null } : this.get("/api/v1/assistant/status", sig);
+  listAssistantProviders = async (sig?: Sig): Promise<T.AssistantProviderList> =>
+    this.forceDemo ? { providers: [], can_manage: false } : this.get("/api/v1/assistant/providers", sig);
+  createAssistantProvider = (i: T.AssistantProviderInput) =>
+    this.post<T.AssistantProvider>("/api/v1/assistant/providers", i);
+  updateAssistantProvider = (id: string, c: T.AssistantProviderUpdate) =>
+    this.put<T.AssistantProvider>(`/api/v1/assistant/providers/${enc(id)}`, c);
+  deleteAssistantProvider = (id: string) => this.del<{ deleted: string }>(`/api/v1/assistant/providers/${enc(id)}`);
+  listAssistantPresets = (sig?: Sig) => this.liveList<T.AssistantPreset>("/api/v1/assistant/presets", "presets", sig);
+  discoverAssistantModels = async (
+    b: T.AssistantModelDiscoveryInput,
+    signal?: Sig,
+  ): Promise<T.AssistantModelDiscovery> =>
+    this.forceDemo
+      ? { models: [], source: "suggested", detail: null }
+      : this.post("/api/v1/assistant/models/discover", b, { signal, timeoutMs: TO.prov });
+  startOpenRouterSignIn = (b: T.OpenRouterSignInInput) =>
+    this.post<T.OpenRouterSignInStart>("/api/v1/assistant/oauth/openrouter/start", b);
+  assistantChat = (
+    messages: T.AssistantMessage[],
+    sel?: { provider_id: string; model: string } | null,
+    s = this.cur,
+    signal?: Sig,
+  ) =>
+    this.post<T.AssistantTurn>(
+      "/api/v1/assistant/chat",
+      { messages, org_id: s.orgId, project_id: s.projectId, provider_id: sel?.provider_id, model: sel?.model },
+      { signal, timeoutMs: 150_000 },
+    );
+  async assistantChatStream(
+    body: T.AssistantChatStreamInput,
+    onEvent: (e: T.AssistantStreamEvent) => void,
+    signal?: Sig,
+  ) {
+    if (this.forceDemo) throw new ApiError("Demo mode has no assistant", 400);
+    const path = this.cleanPath("/api/v1/assistant/chat/stream");
+    const payload = {
+      ...body,
+      org_id: body.org_id ?? this.cur.orgId,
+      project_id: body.project_id ?? this.cur.projectId,
+    };
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
         method: "POST",
         headers: this.requestHeaders({ Accept: "application/x-ndjson" }),
         body: JSON.stringify(payload),
         signal,
       });
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      throw new ApiError(
-        error instanceof Error ? `Unable to reach Eyvan API: ${error.message}` : "Unable to reach Eyvan API",
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      throw this.reachError(e);
+    }
+    if (!res.ok) throw await this.refusal(path, res);
+    try {
+      await readNdjsonLines(res, (line) => onEvent(parseAssistantStreamEvent(line)));
+    } catch (e) {
+      if (signal?.aborted || e instanceof ApiError) throw e;
+      throw new ApiError(`The assistant's answer was interrupted${e instanceof Error ? `: ${e.message}` : ""}`);
+    }
+  }
+  listAssistantConversations = (sig?: Sig) =>
+    this.liveList<T.AssistantConversationSummary>("/api/v1/assistant/conversations", "conversations", sig);
+  getAssistantConversation = (id: string, sig?: Sig) =>
+    this.live("Conversation not found", 404, () =>
+      this.get<T.AssistantConversation>(`/api/v1/assistant/conversations/${enc(id)}`, sig),
+    );
+  renameAssistantConversation = (id: string, title: string) =>
+    this.put<T.AssistantConversationSummary>(`/api/v1/assistant/conversations/${enc(id)}`, { title });
+  deleteAssistantConversation = (id: string) =>
+    this.del<{ deleted: string }>(`/api/v1/assistant/conversations/${enc(id)}`);
+  getClaudeCodeStatus = this.demoGet("/api/v1/assistant/claude-code/status", (m) => m.demoClaudeCodeStatus(), TO.prov);
+  startClaudeCodeLogin = async (): Promise<T.ClaudeCodeLoginStart> =>
+    this.forceDemo
+      ? { started: false, url: null }
+      : this.post("/api/v1/assistant/claude-code/login", undefined, { timeoutMs: TO.prov });
+  submitAssistantDraft = (draft: T.AssistantDraft) =>
+    this.post<{ id: string }>("/api/v1/workloads", draft, { idempotency: "assistant" });
+  listResearchPlans = (state?: T.ResearchPlanState, sig?: Sig) =>
+    this.liveList<T.ResearchPlanSummary>(appendQuery("/api/v1/research/plans", { state }), "plans", sig);
+  getResearchPlan = (id: string, sig?: Sig) =>
+    this.live("Research plan not found", 404, () => this.get<T.ResearchPlan>(`/api/v1/research/plans/${enc(id)}`, sig));
+  approveResearchPlan = (id: string) =>
+    this.live("Demo mode has no research plan to approve", 400, () =>
+      this.post<T.ResearchPlan>(`/api/v1/research/plans/${enc(id)}/approve`),
+    );
+  stopResearchPlan = (id: string, reason = "") =>
+    this.live("Demo mode has no research plan to stop", 400, () =>
+      this.post<T.ResearchPlan>(`/api/v1/research/plans/${enc(id)}/stop`, { reason }),
+    );
+  listTeamRequests = (sig?: Sig) => this.liveList<T.TeamRequest>("/api/v1/team/requests", "requests", sig);
+  fileTeamRequest = (kind: T.TeamRequest["kind"], summary: string, s = this.cur) =>
+    this.post<T.TeamRequest>("/api/v1/team/requests", { kind, summary, org_id: s.orgId, project_id: s.projectId });
+  resolveTeamRequest = (id: string, resolution: "approved" | "declined" | "withdrawn", note = "") =>
+    this.post<T.TeamRequest>(`/api/v1/team/requests/${enc(id)}/resolve`, { resolution, note });
+
+  // ---- Experiment Tracking ----
+
+  async listRuns(o: { status?: T.RunStatus; limit?: number } = {}, scope = this.cur, sig?: Sig) {
+    const s = this.snap(scope);
+    if (this.forceDemo)
+      return this.demo((m) =>
+        m
+          .cloneMock(m.mockRuns)
+          .filter((r) => !o.status || r.status === o.status)
+          .slice(0, o.limit ?? 200)
+          .map((r) => ({ ...r, org_id: s.orgId, project_id: s.projectId })),
       );
-    }
-    if (!response.ok) throw await this.refusal(path, response);
-    try {
-      await readNdjsonLines(response, (line) => onEvent(parseAssistantStreamEvent(line)));
-    } catch (error) {
-      if (signal?.aborted || error instanceof ApiError) throw error;
-      throw new ApiError(
-        error instanceof Error
-          ? `The assistant's answer was interrupted: ${error.message}`
-          : "The assistant's answer was interrupted",
-      );
-    }
+    return (await this.trackGet<{ runs: T.RunSummary[] }>("/tracking/runs", s, sig, o)).runs;
   }
-
-  /** The caller's saved conversations, newest first. */
-  async listAssistantConversations(signal?: AbortSignal): Promise<AssistantConversationSummary[]> {
-    if (this.forceDemo) return [];
-    return (
-      await this.attachmentRequest<{ conversations: AssistantConversationSummary[] }>(
-        "/api/v1/assistant/conversations",
-        { signal },
-      )
-    ).conversations;
-  }
-
-  async getAssistantConversation(id: string, signal?: AbortSignal): Promise<AssistantConversation> {
-    if (this.forceDemo) throw new ApiError("Conversation not found", 404);
-    return this.attachmentRequest<AssistantConversation>(`/api/v1/assistant/conversations/${encodeURIComponent(id)}`, {
-      signal,
-    });
-  }
-
-  async renameAssistantConversation(id: string, title: string): Promise<AssistantConversationSummary> {
-    return this.attachmentRequest<AssistantConversationSummary>(
-      `/api/v1/assistant/conversations/${encodeURIComponent(id)}`,
-      { method: "PUT", body: JSON.stringify({ title }) },
-    );
-  }
-
-  async deleteAssistantConversation(id: string): Promise<{ deleted: string }> {
-    return this.attachmentRequest<{ deleted: string }>(`/api/v1/assistant/conversations/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
-  }
-
-  /** What the plane host's Claude Code CLI says about itself (fleet admins). */
-  async getClaudeCodeStatus(signal?: AbortSignal): Promise<ClaudeCodeStatus> {
-    if (this.forceDemo) {
-      return {
-        installed: false,
-        version: null,
-        logged_in: false,
-        auth_method: null,
-        subscription_type: null,
-        detail: null,
-      };
-    }
-    return this.attachmentRequest<ClaudeCodeStatus>(
-      "/api/v1/assistant/claude-code/status",
-      { signal },
-      PROVIDER_READ_TIMEOUT_MS,
-    );
-  }
-
-  /** Start the CLI's sign-in on the plane host; 409 while one is already running. */
-  async startClaudeCodeLogin(): Promise<ClaudeCodeLoginStart> {
-    if (this.forceDemo) return { started: false, url: null };
-    return this.attachmentRequest<ClaudeCodeLoginStart>(
-      "/api/v1/assistant/claude-code/login",
-      { method: "POST" },
-      PROVIDER_READ_TIMEOUT_MS,
-    );
-  }
-
-  /** Submit a draft the user confirmed: an ordinary submission under their own identity. */
-  async submitAssistantDraft(draft: AssistantDraft): Promise<{ id: string }> {
-    return this.attachmentRequest<{ id: string }>("/api/v1/workloads", {
-      method: "POST",
-      headers: this.idempotencyHeaders("assistant"),
-      body: JSON.stringify(draft),
-    });
-  }
-
-  // Research plans. The assistant only proposes one; its owner approves it
-  // here and the plane then submits the jobs. A plan is never a workload draft.
-
-  /** Your plans (fleet admins see everyone's), oldest first. */
-  async listResearchPlans(state?: ResearchPlanState, signal?: AbortSignal): Promise<ResearchPlanSummary[]> {
-    if (this.forceDemo) return [];
-    const query = state ? `?state=${encodeURIComponent(state)}` : "";
-    return (
-      await this.attachmentRequest<{ plans: ResearchPlanSummary[] }>(`/api/v1/research/plans${query}`, { signal })
-    ).plans;
-  }
-
-  async getResearchPlan(planId: string, signal?: AbortSignal): Promise<ResearchPlan> {
-    if (this.forceDemo) throw new ApiError("Research plan not found", 404);
-    return this.attachmentRequest<ResearchPlan>(`/api/v1/research/plans/${encodeURIComponent(planId)}`, { signal });
-  }
-
-  /** Approve a proposed plan (its owner only); nothing ran before this. */
-  async approveResearchPlan(planId: string): Promise<ResearchPlan> {
-    if (this.forceDemo) throw new ApiError("Demo mode has no research plan to approve", 400);
-    return this.attachmentRequest<ResearchPlan>(`/api/v1/research/plans/${encodeURIComponent(planId)}/approve`, {
-      method: "POST",
-    });
-  }
-
-  /** Stop a plan (owner or fleet admin); the plane cancels its running workloads. */
-  async stopResearchPlan(planId: string, reason = ""): Promise<ResearchPlan> {
-    if (this.forceDemo) throw new ApiError("Demo mode has no research plan to stop", 400);
-    return this.attachmentRequest<ResearchPlan>(`/api/v1/research/plans/${encodeURIComponent(planId)}/stop`, {
-      method: "POST",
-      body: JSON.stringify({ reason }),
-    });
-  }
-
-  async listTeamRequests(signal?: AbortSignal): Promise<TeamRequest[]> {
-    if (this.forceDemo) return [];
-    return (await this.attachmentRequest<{ requests: TeamRequest[] }>("/api/v1/team/requests", { signal })).requests;
-  }
-
-  async fileTeamRequest(
-    kind: TeamRequest["kind"],
-    summary: string,
-    scope: AuthScope = this.activeScope,
-  ): Promise<TeamRequest> {
-    return this.attachmentRequest<TeamRequest>("/api/v1/team/requests", {
-      method: "POST",
-      body: JSON.stringify({ kind, summary, org_id: scope.orgId, project_id: scope.projectId }),
-    });
-  }
-
-  async resolveTeamRequest(
-    requestId: string,
-    resolution: "approved" | "declined" | "withdrawn",
-    note = "",
-  ): Promise<TeamRequest> {
-    return this.attachmentRequest<TeamRequest>(`/api/v1/team/requests/${encodeURIComponent(requestId)}/resolve`, {
-      method: "POST",
-      body: JSON.stringify({ resolution, note }),
-    });
-  }
-
-  private requestBlob(path: string, signal?: AbortSignal): Promise<Blob> {
-    return this.requestBody(path, { signal, headers: { Accept: "*/*" } }, MEDIA_TRANSFER_TIMEOUT_MS, (response) =>
-      response.blob(),
-    );
-  }
-
-  /** Generate a per-request idempotency header for mutating control-plane calls. */
-  private idempotencyHeaders(prefix = "dashboard"): Record<string, string> {
-    return { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `${prefix}-${Date.now()}` };
-  }
-
-  /** The headers every JSON request carries: content negotiation plus this session's credential. */
-  private requestHeaders(extra?: HeadersInit): HeadersInit {
-    return {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      ...apiAuthHeaders(),
-      ...(extra as Record<string, string> | undefined),
-    };
-  }
-
-  /** Turn a non-2xx answer into an ApiError carrying the plane's `detail`, retiring a refused session. */
-  private async refusal(path: string, response: Response): Promise<ApiError> {
-    let detail = "";
-    try {
-      detail = formatErrorDetail(((await response.json()) as { detail?: unknown }).detail);
-    } catch {
-      // The HTTP status remains actionable when an upstream returns a non-JSON error body.
-    }
-    // Tracking has a separate upstream credential. Its refusals belong to
-    // the tracking panel, never the browser's control-plane session.
-    // Compared by first path segment rather than a quoted path prefix: the
-    // route guard in tests/test_dashboard_calls_routes_that_exist.py treats
-    // every quoted absolute path in this file as a request it must serve.
-    const isTrackingRead = path.split("/")[1] === "tracking";
-    if (response.status === 401 && !isTrackingRead) {
-      rejectSession();
-      // A refused loopback credential retires itself here: the gate let
-      // this page through on the value it held, and the plane has just
-      // said that value will never be accepted. Without this, a rotated
-      // or reset credential turns every panel into the same 401 wall the
-      // gate exists to prevent -- the working command one terminal line
-      // away and never named.
-      invalidateRefusedLocalCredential(detail);
-    }
-    return new ApiError(`Eyvan API request failed with ${response.status}${detail}`, response.status);
-  }
-
-  /** JSON, text, and binary reads share authentication, cancellation and refusal handling. */
-  private async requestBody<T>(
-    path: string,
-    init: RequestInit,
-    timeoutMs: number,
-    read: (response: Response) => Promise<T>,
-  ): Promise<T> {
-    const controller = new AbortController();
-    const externalSignal = init.signal;
-    const cancel = () => controller.abort();
-    if (externalSignal?.aborted) cancel();
-    else externalSignal?.addEventListener("abort", cancel, { once: true });
-    const timeout = globalThis.setTimeout(cancel, timeoutMs);
-    try {
-      const response = await fetch(`${this.baseUrl}${path}`, {
-        ...init,
-        headers: this.requestHeaders(init.headers),
-        signal: controller.signal,
-      });
-      if (!response.ok) throw await this.refusal(path, response);
-      return await read(response);
-    } catch (error) {
-      if (error instanceof ApiError) throw error;
-      if (controller.signal.aborted) throw new ApiError("Eyvan API request timed out");
-      throw new ApiError(
-        error instanceof Error ? `Unable to reach Eyvan API: ${error.message}` : "Unable to reach Eyvan API",
-      );
-    } finally {
-      externalSignal?.removeEventListener("abort", cancel);
-      globalThis.clearTimeout(timeout);
-    }
-  }
-
-  private requestText(path: string, timeoutMs = CONTROL_PLANE_TIMEOUT_MS, signal?: AbortSignal): Promise<string> {
-    return this.requestBody(path, { signal, headers: { Accept: "text/plain, */*" } }, timeoutMs, (response) =>
-      response.text(),
-    );
-  }
-
-  private scopeSnapshot(scope: AuthScope = this.activeScope): AuthScope {
-    return { orgId: scope.orgId, projectId: scope.projectId };
-  }
-
-  private scope(path: string, scope: AuthScope): string {
-    const join = path.includes("?") ? "&" : "?";
-    return `${path}${join}org_id=${encodeURIComponent(scope.orgId)}&project_id=${encodeURIComponent(scope.projectId)}`;
-  }
-
-  async listRuns(
-    options: { status?: RunStatus; limit?: number } = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunSummary[]> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      return cloneMock(mockRuns)
-        .filter((run) => !options.status || run.status === options.status)
-        .slice(0, options.limit ?? 200)
-        .map((run) => ({ ...run, org_id: immutableScope.orgId, project_id: immutableScope.projectId }));
-    }
-    const query = new URLSearchParams();
-    if (options.status) query.set("status", options.status);
-    if (options.limit !== undefined) query.set("limit", String(options.limit));
-    const qs = query.toString();
-    const target = qs ? `/tracking/runs?${qs}` : "/tracking/runs";
-    const result = await this.request<{ runs: RunSummary[] }>(
-      this.scope(target, immutableScope),
-      { signal },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-    return result.runs;
-  }
-
-  async getRun(runId: string, scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<RunDetail> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const run = getMockRun(runId);
-      if (!run) throw new ApiError("Run not found", 404);
-      return { ...run, org_id: immutableScope.orgId, project_id: immutableScope.projectId };
-    }
-    return this.request<RunDetail>(
-      this.scope(`/tracking/runs/${encodeURIComponent(runId)}`, immutableScope),
-      { signal },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  /**
-   * Read one tracking resource. Callers pass the full literal path so the
-   * route guard in tests/test_dashboard_calls_routes_that_exist.py can see it.
-   */
-  private trackingRead<T>(
-    path: string,
-    options: Record<string, string | number | boolean | undefined>,
-    scope: AuthScope,
-    signal?: AbortSignal,
-  ): Promise<T> {
-    const query = new URLSearchParams();
-    for (const [key, value] of Object.entries(options)) if (value !== undefined) query.set(key, String(value));
-    const qs = query.toString();
-    const target = qs ? `${path}?${qs}` : path;
-    return this.request<T>(this.scope(target, this.scopeSnapshot(scope)), { signal }, TRACKING_READ_TIMEOUT_MS);
-  }
-
-  private demoRun(runId: string): RunDetail {
-    const run = getMockRun(runId);
-    if (!run) throw new ApiError("Run not found", 404);
-    return run;
-  }
-
-  async listRunRollouts(
-    runId: string,
-    options: RunRolloutsOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunRolloutsResponse> {
-    if (this.forceDemo) return getMockRunRollouts(this.demoRun(runId), options);
-    return this.trackingRead(
-      `/tracking/runs/${encodeURIComponent(runId)}/rollouts`,
-      {
-        kind: options.kind,
-        actor: options.actor,
-        limit: options.limit ?? 50,
-        offset: options.offset ?? 0,
-        include_replayed: options.includeReplayed ?? false,
-      },
-      scope,
-      signal,
-    );
-  }
-
-  async getRunRollout(
-    runId: string,
-    rolloutId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunRollout> {
-    if (this.forceDemo) {
-      const rollout = getMockRunRollout(this.demoRun(runId), rolloutId);
-      if (!rollout) throw new ApiError("Rollout not found", 404);
-      return rollout;
-    }
-    return this.trackingRead(
-      `/tracking/runs/${encodeURIComponent(runId)}/rollouts/${encodeURIComponent(rolloutId)}`,
-      {},
-      scope,
-      signal,
-    );
-  }
-
-  async listRunCompletions(
-    runId: string,
-    options: RunCompletionsOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunCompletionsResponse> {
-    if (this.forceDemo) return getMockRunCompletions(this.demoRun(runId), options);
-    return this.trackingRead(
-      `/tracking/runs/${encodeURIComponent(runId)}/completions`,
-      {
-        step: options.step,
-        limit: options.limit ?? 50,
-        offset: options.offset ?? 0,
-        sort: options.sort ?? "recent",
-        include_replayed: options.includeReplayed ?? false,
-      },
-      scope,
-      signal,
-    );
-  }
-
-  async getRunCompletion(
-    runId: string,
-    completionId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunCompletion> {
-    if (this.forceDemo) {
-      const group = getMockRunCompletion(this.demoRun(runId), completionId);
-      if (!group) throw new ApiError("Completion group not found", 404);
-      return group;
-    }
-    return this.trackingRead(
-      `/tracking/runs/${encodeURIComponent(runId)}/completions/${encodeURIComponent(completionId)}`,
-      {},
-      scope,
-      signal,
-    );
-  }
-
-  async getCompletionStats(
-    runId: string,
-    options: CompletionStatsOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<CompletionStatsResponse> {
-    if (this.forceDemo) return getMockCompletionStats(this.demoRun(runId), options.points ?? 200);
-    return this.trackingRead(
-      `/tracking/runs/${encodeURIComponent(runId)}/completions/stats`,
-      { points: options.points ?? 200 },
-      scope,
-      signal,
-    );
-  }
-
-  async getRunTable(
-    runId: string,
-    options: RunTableOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunTableResponse> {
-    if (this.forceDemo) {
-      const table = getMockRunTable(this.demoRun(runId), options);
-      if (!table) throw new ApiError("Table not found", 404);
-      return table;
-    }
-    return this.trackingRead(`/tracking/runs/${encodeURIComponent(runId)}/tables`, { ...options }, scope, signal);
-  }
-
-  async listRunMedia(
-    runId: string,
-    options: RunMediaOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunMediaResponse> {
-    if (this.forceDemo) return getMockRunMedia(this.demoRun(runId), options);
-    return this.trackingRead(
-      `/tracking/runs/${encodeURIComponent(runId)}/media`,
-      { key: options.key, limit: options.limit ?? 100, offset: options.offset ?? 0 },
-      scope,
-      signal,
-    );
-  }
-
-  async fetchRunBlob(
-    runId: string,
-    digest: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<Blob> {
-    if (this.forceDemo) {
-      const blob = getMockRunBlob(this.demoRun(runId), digest);
-      if (!blob) throw new ApiError("Blob not found", 404);
-      return blob;
-    }
-    return this.requestBlob(
-      this.scope(
-        `/tracking/runs/${encodeURIComponent(runId)}/blobs/${encodeURIComponent(digest)}`,
-        this.scopeSnapshot(scope),
-      ),
-      signal,
-    );
-  }
-
-  async getRunHistograms(
-    runId: string,
-    options: RunHistogramsOptions,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunHistogramsResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const run = getMockRun(runId);
-      if (!run) throw new ApiError("Run not found", 404);
-      return getMockRunHistograms(run, options);
-    }
-    const query = new URLSearchParams({
-      key: options.key,
-      x: options.x ?? "step",
-      points: String(options.points ?? 200),
-      bins: String(options.bins ?? 64),
-    });
-    if (options.rank !== undefined) query.set("rank", String(options.rank));
-    return this.request<RunHistogramsResponse>(
-      this.scope(`/tracking/runs/${encodeURIComponent(runId)}/histograms?${query}`, immutableScope),
-      { signal },
-    );
-  }
-
-  async listRunEpisodes(
-    runId: string,
-    options: RunEpisodesOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunEpisodesResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const run = getMockRun(runId);
-      if (!run) throw new ApiError("Run not found", 404);
-      return getMockRunEpisodes(run, options);
-    }
-    const query = new URLSearchParams({
-      limit: String(options.limit ?? 100),
-      offset: String(options.offset ?? 0),
-      include_replayed: String(options.includeReplayed ?? false),
-    });
-    if (options.kind !== undefined) query.set("kind", options.kind);
-    if (options.actor !== undefined) query.set("actor", options.actor);
-    if (options.env !== undefined) query.set("env", options.env);
-    return this.request<RunEpisodesResponse>(
-      this.scope(`/tracking/runs/${encodeURIComponent(runId)}/episodes?${query}`, immutableScope),
-      { signal },
-    );
-  }
-
-  async getEpisodeCurve(
-    runId: string,
-    options: EpisodeCurveOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<EpisodeCurveResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const run = getMockRun(runId);
-      if (!run) throw new ApiError("Run not found", 404);
-      return getMockEpisodeCurve(run, options);
-    }
-    const query = new URLSearchParams({
-      metric: options.metric ?? "return",
-      kind: options.kind ?? "train",
-      x: options.x ?? "step",
-      points: String(options.points ?? 200),
-    });
-    if (options.env !== undefined) query.set("env", options.env);
-    if (options.actor !== undefined) query.set("actor", options.actor);
-    return this.request<EpisodeCurveResponse>(
-      this.scope(`/tracking/runs/${encodeURIComponent(runId)}/episodes/curve?${query}`, immutableScope),
-      { signal },
-    );
-  }
-
-  async getEpisodeBreakdown(
-    runId: string,
-    options: EpisodeBreakdownOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<EpisodeBreakdownResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const run = getMockRun(runId);
-      if (!run) throw new ApiError("Run not found", 404);
-      return getMockEpisodeBreakdown(run, options);
-    }
-    const query = new URLSearchParams({ kind: options.kind ?? "train", last: String(options.last ?? 200) });
-    return this.request<EpisodeBreakdownResponse>(
-      this.scope(`/tracking/runs/${encodeURIComponent(runId)}/episodes/breakdown?${query}`, immutableScope),
-      { signal },
-    );
-  }
-
-  async getRunSeries(
-    runId: string,
-    options: RunSeriesOptions,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunSeriesResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    const x = options.x ?? "step";
-    const points = options.points ?? 1000;
-    if (options.keys.length > 32) throw new Error("Request at most 32 tracking keys at a time");
-    if (this.forceDemo) {
-      const run = getMockRun(runId);
-      if (!run) throw new ApiError("Run not found", 404);
-      return getMockRunSeries(run, options.keys, x, points);
-    }
-    const query = new URLSearchParams({ x, points: String(points) });
-    for (const key of options.keys) query.append("key", key);
-    if (options.rank !== undefined) query.set("rank", String(options.rank));
-    if (options.includeReplayed !== undefined) query.set("include_replayed", String(options.includeReplayed));
-    return this.request<RunSeriesResponse>(
-      this.scope(`/tracking/runs/${encodeURIComponent(runId)}/series?${query}`, immutableScope),
-      { signal },
-    );
-  }
-
-  async getSessionAuthority(preferred: AuthScope = this.activeScope, signal?: AbortSignal): Promise<SessionAuthority> {
-    const preferredScope = this.scopeSnapshot(preferred);
-    if (this.forceDemo) {
-      const scope: EffectiveProjectScope = {
-        ...preferredScope,
-        displayName: "Demo project",
-        registered: true,
-        enabled: true,
-        acceptsNewWork: true,
-        roles: ["fleet_admin"],
-        permissions: ["read", "submit", "operate", "manage_project", "manage_own_capacity", "manage_fleet"],
-      };
-      return {
-        subject: "dashboard-demo",
-        displayName: "Demo dataset",
-        globalPermissions: ["read", "submit", "operate", "manage_project", "manage_own_capacity", "manage_fleet"],
-        scopes: [scope],
-      };
-    }
-    const raw = await this.request<RawSessionAuthority>(this.scope("/session", preferredScope), {
-      method: "GET",
-      signal,
-    });
-    return {
-      subject: raw.subject,
-      displayName: raw.display_name ?? undefined,
-      globalPermissions: raw.global_permissions,
-      scopes: raw.scopes.map((scope) => ({
-        orgId: scope.org_id,
-        projectId: scope.project_id,
-        displayName: scope.display_name,
-        registered: scope.registered,
-        enabled: scope.enabled,
-        acceptsNewWork: scope.accepts_new_work,
-        roles: scope.roles,
-        permissions: scope.permissions,
-      })),
-    };
-  }
-
-  /**
-   * Follow this tenant's audit stream, calling `onEvent` as changes commit.
-   *
-   * A change *notification*, not a data channel. The stream carries audit
-   * events for one (org, project); the dashboard's own model spans fleet
-   * capacity too, so an event means "refetch", and the slow poll beside it
-   * still covers what this stream cannot see -- another tenant's work landing
-   * on a shared cell, or a cell going unhealthy without an audit event.
-   *
-   * Resolves only when `signal` aborts. In demo mode it resolves immediately:
-   * there is no plane to stream from, and pretending otherwise would show a
-   * "live" indicator over mock data.
-   */
-  async followEvents(
-    onEvent: (event: StreamEvent) => void,
-    signal: AbortSignal,
-    onConnectionChange?: (connected: boolean) => void,
-    scope: AuthScope = this.activeScope,
-  ): Promise<void> {
-    if (this.forceDemo) return;
-    const requestScope = this.scopeSnapshot(scope);
-    try {
-      await followEventStream({
-        url: `${this.baseUrl}${this.scope("/events/stream", requestScope)}`,
-        headers: () => apiAuthHeaders(),
-        signal,
-        onEvent,
-        onConnectionChange,
-      });
-    } catch (streamError) {
-      if (streamError instanceof EventStreamHttpError) {
-        if (streamError.status === 401) {
-          rejectSession();
-          invalidateRefusedLocalCredential(streamError.detail);
+  async getRun(runId: string, scope = this.cur, sig?: Sig) {
+    const s = this.snap(scope);
+    return this.forceDemo
+      ? {
+          ...(await this.demoOr("Run not found", (m) => m.getMockRun(runId))),
+          org_id: s.orgId,
+          project_id: s.projectId,
         }
-        throw new ApiError(streamError.message, streamError.status);
-      }
-      throw streamError;
-    }
+      : this.trackGet<T.RunDetail>(`/tracking/runs/${enc(runId)}`, s, sig);
+  }
+  listRunRollouts = this.runOp("/tracking/runs/{}/rollouts", "getMockRunRollouts", R50);
+  getRunRollout = this.runItem("/tracking/runs/{}/rollouts/{}", "getMockRunRollout", "Rollout not found");
+  listRunCompletions = this.runOp("/tracking/runs/{}/completions", "getMockRunCompletions", { ...R50, sort: "recent" });
+  getRunCompletion = this.runItem(
+    "/tracking/runs/{}/completions/{}",
+    "getMockRunCompletion",
+    "Completion group not found",
+  );
+  getCompletionStats = (id: string, o: T.CompletionStatsOptions = {}, s = this.cur, sig?: Sig) =>
+    this.forceDemo
+      ? this.demoRunOr(id, (m, r) => m.getMockCompletionStats(r, o.points ?? 200))
+      : this.trackGet<T.CompletionStatsResponse>(
+          fill("/tracking/runs/{}/completions/stats", id),
+          s,
+          sig,
+          withDef(o, { points: 200 }),
+        );
+  getRunTable = this.runOp("/tracking/runs/{}/tables", "getMockRunTable", {}, "Table not found");
+  listRunMedia = this.runOp("/tracking/runs/{}/media", "getMockRunMedia", { limit: 100, offset: 0 });
+  fetchRunBlob = (id: string, digest: string, s = this.cur, signal?: Sig) =>
+    this.forceDemo
+      ? this.demoRunOr(id, (m, r) => m.getMockRunBlob(r, digest), "Blob not found")
+      : this.requestBody(
+          this.scope(fill("/tracking/runs/{}/blobs/{}", id, digest), this.snap(s)),
+          { signal, headers: { Accept: "*/*" } },
+          TO.media,
+          (r) => r.blob(),
+        );
+  getRunHistograms = (id: string, o: T.RunHistogramsOptions, s = this.cur, sig?: Sig) =>
+    this.forceDemo
+      ? this.demoRunOr(id, (m, r) => m.getMockRunHistograms(r, o))
+      : this.trackGet<T.RunHistogramsResponse>(
+          fill("/tracking/runs/{}/histograms", id),
+          s,
+          sig,
+          withDef(o, { x: "step", points: 200, bins: 64 }),
+        );
+  listRunEpisodes = this.runOp("/tracking/runs/{}/episodes", "getMockRunEpisodes", { ...R50, limit: 100 });
+  getEpisodeCurve = this.runOp("/tracking/runs/{}/episodes/curve", "getMockEpisodeCurve", {
+    metric: "return",
+    kind: "train",
+    x: "step",
+    points: 200,
+  });
+  getEpisodeBreakdown = this.runOp("/tracking/runs/{}/episodes/breakdown", "getMockEpisodeBreakdown", {
+    kind: "train",
+    last: 200,
+  });
+  async getRunSeries(runId: string, o: T.RunSeriesOptions, s = this.cur, sig?: Sig) {
+    const x = o.x ?? "step";
+    const points = o.points ?? 1000;
+    if (o.keys.length > 32) throw new Error("Request at most 32 tracking keys at a time");
+    if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockRunSeries(r, o.keys, x, points));
+    const q = new URLSearchParams({ x, points: String(points) });
+    for (const key of o.keys) q.append("key", key);
+    if (o.rank !== undefined) q.set("rank", String(o.rank));
+    if (o.includeReplayed !== undefined) q.set("include_replayed", String(o.includeReplayed));
+    return this.get<T.RunSeriesResponse>(this.scope(`/tracking/runs/${enc(runId)}/series?${q}`, this.snap(s)), sig);
   }
 
-  /**
-   * Follow one workload's output as it is produced, record by record.
-   *
-   * A data channel, unlike `followEvents`: these frames carry the lines
-   * themselves, so nothing is refetched and no page read can substitute. That
-   * is why it is a separate stream -- the audit stream is keyed on a global
-   * sequence for one (org, project), while log records are per
-   * (workload, attempt, rank) and have no global order at all.
-   *
-   * `onAttemptChanged` is not a notification the caller may ignore. A retry
-   * replaces the remote execution, so the lines that follow belong to a
-   * different process; appending them to what is already on screen would show
-   * a job that resumed where it left off, which is the one story the reader
-   * must not be told.
-   *
-   * Resolves only when `signal` aborts. In demo mode it resolves immediately:
-   * there is no process to follow, and replaying canned lines under a "live"
-   * indicator is a lie the reader cannot detect.
-   */
+  // ---- Session, Events, Health, Overview ----
+
+  async getSessionAuthority(preferred = this.cur, sig?: Sig): Promise<T.SessionAuthority> {
+    const s = this.snap(preferred);
+    if (this.forceDemo) return this.demo((m) => m.demoSessionAuthority(s));
+    const r = await this.get<Dict>(this.scope("/session", s), sig);
+    return {
+      subject: r.subject as string,
+      displayName: (r.display_name as string | null) ?? undefined,
+      globalPermissions: r.global_permissions as T.SessionPermission[],
+      scopes: (r.scopes as Dict[]).map((sc) =>
+        fromSnake<T.EffectiveProjectScope>(
+          sc,
+          "org_id project_id display_name registered enabled accepts_new_work roles permissions",
+        ),
+      ),
+    };
+  }
+  followEvents = async (onEvent: (e: StreamEvent) => void, sig: Sig, onConn?: (c: boolean) => void, s = this.cur) => {
+    if (!this.forceDemo)
+      await this.runEventStream(`${this.baseUrl}${this.scope("/events/stream", this.snap(s))}`, sig, onEvent, onConn);
+  };
   async followWorkloadLogs(
     id: string,
-    handlers: {
-      onRecord: (entry: LogEntry) => void;
-      onAttemptChanged: (attempt: number) => void;
-      onConnectionChange?: (connected: boolean) => void;
+    h: {
+      onRecord: (e: T.LogEntry) => void;
+      onAttemptChanged: (a: number) => void;
+      onConnectionChange?: (c: boolean) => void;
     },
-    signal: AbortSignal,
-  ): Promise<void> {
+    sig: Sig,
+  ) {
     if (this.forceDemo) return;
-    // Only ever incremented, and never derived from the record's own content:
-    // two ranks emit identical lines at the same millisecond routinely, and a
-    // key collision makes React reuse one row for both.
-    let delivered = 0;
-    try {
-      await followEventStream({
-        url: `${this.baseUrl}/workloads/${encodeURIComponent(id)}/logs/stream`,
-        headers: () => apiAuthHeaders(),
-        signal,
-        onConnectionChange: handlers.onConnectionChange,
-        onEvent: (event) => {
-          if (event.event === "log.attempt_changed") {
-            const attempt = (event.data as { attempt?: number } | null)?.attempt;
-            if (typeof attempt === "number") handlers.onAttemptChanged(attempt);
-            return;
-          }
-          if (event.event !== "log.record") return;
-          const record = event.data as RawLogRecord | null;
-          if (!record || typeof record.message !== "string") return;
-          delivered += 1;
-          handlers.onRecord(mapLogRecord(record, `${id}-stream-${delivered}`));
-        },
-      });
-    } catch (streamError) {
-      if (streamError instanceof EventStreamHttpError) {
-        if (streamError.status === 401) {
-          rejectSession();
-          invalidateRefusedLocalCredential(streamError.detail);
+    let n = 0;
+    await this.runEventStream(
+      `${this.baseUrl}/workloads/${enc(id)}/logs/stream`,
+      sig,
+      (ev) => {
+        if (ev.event === "log.attempt_changed") {
+          const a = (ev.data as { attempt?: number } | null)?.attempt;
+          if (typeof a === "number") h.onAttemptChanged(a);
+        } else if (ev.event === "log.record") {
+          const rec = ev.data as RawLogRecord | null;
+          if (rec && typeof rec.message === "string") h.onRecord(mapLogRecord(rec, `${id}-stream-${++n}`));
         }
-        throw new ApiError(streamError.message, streamError.status);
-      }
-      throw streamError;
-    }
-  }
-
-  async getHealth(signal?: AbortSignal): Promise<ControlPlaneHealth> {
-    if (this.forceDemo) return { status: "demo", service: "eyvan" };
-    return this.request<ControlPlaneHealth>("/health", { signal });
-  }
-
-  async getOverview(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<OverviewData> {
-    const requestScope = this.scopeSnapshot(scope);
-    const [workloads, cells, budgets, queueTrend] = await Promise.all([
-      this.listWorkloads({}, requestScope, signal),
-      this.listCells(undefined, requestScope, signal),
-      this.listBudgets(requestScope, signal),
-      this.getQueueTrend(requestScope, signal),
-    ]);
-    return computeOverview(workloads, cells, budgets, queueTrend);
-  }
-
-  async getQueueTrend(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<OverviewData["queueTrend"]> {
-    if (this.forceDemo) return [];
-    const requestScope = this.scopeSnapshot(scope);
-    // Seven explicit 24-hour buckets match the seven chart columns. These are
-    // submission/admission event counts, not instantaneous queue depth.
-    const raw = await this.request<RawQueueTrend>(
-      this.scope("/capacity/queue-trend?window_s=86400&buckets=7", requestScope),
-      { method: "GET", signal },
+      },
+      h.onConnectionChange,
     );
-    return raw.points.map((point) => ({
-      label: new Date(point.started_at).toISOString().slice(11, 16),
-      submitted: point.submitted,
-      admitted: point.admitted,
+  }
+  getHealth = async (sig?: Sig): Promise<T.ControlPlaneHealth> =>
+    this.forceDemo ? { status: "demo", service: "eyvan" } : this.get("/health", sig);
+  async getOverview(scope = this.cur, sig?: Sig) {
+    const s = this.snap(scope);
+    const [w, c, b, q] = await Promise.all([
+      this.listWorkloads({}, s, sig),
+      this.listCells(undefined, s, sig),
+      this.listBudgets(s, sig),
+      this.getQueueTrend(s, sig),
+    ]);
+    return computeOverview(w, c, b, q);
+  }
+  async getQueueTrend(scope = this.cur, sig?: Sig) {
+    if (this.forceDemo) return [] as T.OverviewData["queueTrend"];
+    const { points } = await this.get<{ points: Array<{ started_at: string; submitted: number; admitted: number }> }>(
+      this.scope("/capacity/queue-trend?window_s=86400&buckets=7", this.snap(scope)),
+      sig,
+    );
+    return points.map((p) => ({
+      label: new Date(p.started_at).toISOString().slice(11, 16),
+      submitted: p.submitted,
+      admitted: p.admitted,
     }));
   }
 
-  async listWorkloads(
-    filters: WorkloadFilters = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkloadSummary[]> {
-    const requestScope = this.scopeSnapshot(scope);
-    const workloads: WorkloadSummary[] = this.forceDemo
-      ? cloneMock(mockWorkloads)
-      : (
-          await this.request<RawWorkload[]>(this.scope("/workloads", requestScope), {
-            method: "GET",
-            signal,
-          })
-        ).map(mapWorkload);
-    const search = filters.search?.toLowerCase();
-    return (
-      workloads
-        .filter(
-          (workload) =>
-            (!search ||
-              workload.name.toLowerCase().includes(search) ||
-              workload.id.toLowerCase().includes(search) ||
-              workload.user.toLowerCase().includes(search)) &&
-            (!filters.status || workload.status === filters.status) &&
-            (!filters.priority || workload.priority === filters.priority),
-        )
-        // Newest first. The control plane returns insertion order, so a fleet that
-        // has run for a while buried the job you just submitted under every job
-        // you had ever submitted -- and the one you want is almost always the last
-        // one. Ties break on id so the order is stable across polls rather than
-        // shuffling under the reader.
-        .sort((left, right) => {
-          const delta = Date.parse(right.submittedAt) - Date.parse(left.submittedAt);
-          return delta !== 0 && Number.isFinite(delta) ? delta : right.id.localeCompare(left.id);
-        })
-    );
-  }
+  // ---- Workloads ----
 
-  async getWorkload(id: string, scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<WorkloadDetail> {
-    // Capture the caller's UI scope before the first await. The resource route
-    // resolves its own immutable scope server-side; the snapshot fences this
-    // composition from a later project-switch mutating the active client.
-    const requestScope = this.scopeSnapshot(scope);
-    void requestScope;
-    if (this.forceDemo) {
-      const mock = getMockWorkload(id);
-      if (!mock) throw new ApiError(`Workload ${id} was not found`, 404);
-      return cloneMock(mock);
-    }
-    const raw = await this.request<RawWorkload>(`/workloads/${encodeURIComponent(id)}`, {
-      method: "GET",
-      signal,
-    });
-    const detail = mapWorkload(raw);
-    const workloadScope = { orgId: raw.org_id, projectId: raw.project_id };
-    const [events, logs, progress, leases] = await Promise.all([
-      // Also best-effort. The timeline is context; losing it should cost the
-      // timeline, not the page.
-      this.request<RawEvent[]>(
-        this.scope(`/events?entity_type=workload&entity_id=${encodeURIComponent(id)}`, workloadScope),
-        {
-          method: "GET",
-          signal,
-        },
-      ).catch((error: unknown) => {
-        if (signal?.aborted) throw error;
-        return [] as RawEvent[];
-      }),
-      // Best-effort, and slow on purpose: this is forwarded to the worker. It
-      // used to share the 3.5s control-plane budget *and* sit in this
-      // `Promise.all` with no fallback, so one slow log fetch blanked a page
-      // whose workload, events and progress had all answered in under half a
-      // second. An empty detail page reads as "this workload does not exist".
-      this.requestText(`/workloads/${encodeURIComponent(id)}/logs`, WORKER_FORWARDED_TIMEOUT_MS, signal).catch(
-        (error: unknown) => {
-          if (signal?.aborted) throw error;
-          return `logs unavailable: ${error instanceof Error ? error.message : "unknown error"}`;
-        },
+  async listWorkloads(f: WorkloadFilters = {}, scope = this.cur, sig?: Sig) {
+    const s = this.snap(scope);
+    const list: T.WorkloadSummary[] = this.forceDemo
+      ? await this.demoClone((m) => m.mockWorkloads)
+      : (await this.get<RawWorkload[]>(this.scope("/workloads", s), sig)).map(mapWorkload);
+    const q = f.search?.toLowerCase();
+    return list
+      .filter(
+        (w) =>
+          (!q || [w.name, w.id, w.user].some((v) => v.toLowerCase().includes(q))) &&
+          (!f.status || w.status === f.status) &&
+          (!f.priority || w.priority === f.priority),
+      )
+      .sort((a, b) => byTimeDesc(a.submittedAt, b.submittedAt, () => b.id.localeCompare(a.id)));
+  }
+  async getWorkload(id: string, scope = this.cur, sig?: Sig): Promise<T.WorkloadDetail> {
+    this.snap(scope);
+    if (this.forceDemo) return this.demoOr(`Workload ${id} was not found`, (m) => m.getMockWorkload(id), true);
+    const raw = await this.get<RawWorkload>(`/workloads/${enc(id)}`, sig);
+    const d = mapWorkload(raw);
+    const ws = { orgId: raw.org_id, projectId: raw.project_id };
+    const soft = <R>(p: Promise<R>, fb: (err: unknown) => R) =>
+      p.catch((e: unknown) => {
+        if (sig?.aborted) throw e;
+        return fb(e);
+      });
+    const [events, logs, prog, leases] = await Promise.all([
+      soft(this.get<RawEvent[]>(this.scope(`/events?entity_type=workload&entity_id=${enc(id)}`, ws), sig), () => []),
+      soft(
+        this.requestBody(
+          `/workloads/${enc(id)}/logs`,
+          { signal: sig, headers: { Accept: "text/plain, */*" } },
+          TO.worker,
+          (r) => r.text(),
+        ),
+        (e) => `logs unavailable: ${e instanceof Error ? e.message : "unknown error"}`,
       ),
-      // Progress is best-effort: an older control plane without the endpoint must not break the detail page.
-      this.request<RawWorkloadProgress>(`/workloads/${encodeURIComponent(id)}/progress`, {
-        method: "GET",
-        signal,
-      }).catch((error: unknown) => {
-        if (signal?.aborted) throw error;
-        return undefined;
-      }),
-      // Allocation comes from this workload's own leases. It used to be hardcoded
-      // to [], so the panel rendered nothing against a live server while the mock
-      // data populated it — the page looked implemented and was not.
-      this.request<RawLease[]>(this.scope(`/leases?workload_id=${encodeURIComponent(id)}`, workloadScope), {
-        method: "GET",
-        signal,
-      }).catch((error: unknown) => {
-        if (signal?.aborted) throw error;
-        return [];
-      }),
+      soft(
+        this.get<
+          Record<"workload_state" | "phase", string> &
+            Partial<Record<"scheduling_reason" | "failure_reason", string | null>> & {
+              request: { cells: number; workers_per_cell: number };
+              capacity: { ready_workers: number };
+            }
+        >(`/workloads/${enc(id)}/progress`, sig),
+        () => undefined,
+      ),
+      soft(this.get<RawLease[]>(this.scope(`/leases?workload_id=${enc(id)}`, ws), sig), () => []),
     ]);
-    detail.allocation = leases.map((lease) => ({
-      host: lease.cell_id,
-      rack: lease.state,
-      resource: describeResources(lease.resources.per_replica, lease.resources.replicas),
-      state: leaseAllocationState(lease.state),
+    d.allocation = leases.map((l) => ({
+      host: l.cell_id,
+      rack: l.state,
+      resource: describeResources(l.resources.per_replica, l.resources.replicas),
+      state: leaseAllocationState(l.state),
     }));
-    if (!detail.cell && leases.length > 0) {
-      const preferredLease =
-        leases.find((lease) => lease.state === "active" || lease.state === "revoking") ?? leases[0];
-      detail.cell = preferredLease.cell_id;
-    }
-    detail.timeline = events.map((event): TimelineEvent => {
-      const payload = (event as { payload?: Record<string, unknown> }).payload ?? {};
-      const elapsed = payload["dispatch_elapsed_s"];
-      const stage = typeof elapsed === "number" ? `dispatch took ${elapsed < 1 ? "<1" : Math.round(elapsed)}s` : "";
-      return {
-        id: event.id,
-        timestamp: event.timestamp,
-        title: event.action,
-        detail: `${event.previous_state ?? "new"} -> ${event.new_state ?? "recorded"}${stage ? ` (${stage})` : ""}`,
-        severity: event.action.includes("failed") ? "critical" : "info",
-        actor: event.actor,
-      };
+    if (!d.cell && leases.length)
+      d.cell = (leases.find((l) => l.state === "active" || l.state === "revoking") ?? leases[0]).cell_id;
+    d.timeline = events.map((ev): T.TimelineEvent => {
+      const { id: eid, timestamp, action: title, detail, severity, actor } = mapAuditEvent(ev);
+      const el = ev.payload?.dispatch_elapsed_s;
+      const stage = typeof el === "number" ? ` (dispatch took ${el < 1 ? "<1" : Math.round(el)}s)` : "";
+      return { id: eid, timestamp, title, detail: `${detail}${stage}`, severity, actor };
     });
-    detail.logs = logs
+    d.logs = logs
       .split("\n")
       .filter(Boolean)
-      .map((line, index): LogEntry => ({ id: `${id}-log-${index}`, ...parseLogLine(line) }));
-    if (progress) {
-      detail.progress = mapProgressPercent(progress);
-      detail.queueReason ??= progress.failure_reason ?? progress.scheduling_reason ?? undefined;
-      detail.phase = progress.phase;
+      .map((line, i): T.LogEntry => ({ id: `${id}-log-${i}`, ...parseLogLine(line) }));
+    if (prog) {
+      const req = prog.request.cells * prog.request.workers_per_cell;
+      d.progress =
+        prog.phase === "terminal"
+          ? prog.workload_state === "succeeded"
+            ? 100
+            : undefined
+          : req > 0
+            ? Math.round((Math.min(prog.capacity.ready_workers, req) / req) * 100)
+            : undefined;
+      d.queueReason ??= prog.failure_reason ?? prog.scheduling_reason ?? undefined;
+      d.phase = prog.phase;
     }
-    return detail;
+    return d;
   }
-
-  /**
-   * Why one workload is or is not currently placeable.
-   *
-   * `scheduling_reason` is one flat sentence, and it is what the dashboard has
-   * always shown. This is the per-cell detail behind it: which cells were
-   * considered, which constraint each failed, and whether any are still being
-   * built -- the difference between "waiting for capacity" and "can never be
-   * placed", which the flat reason cannot express.
-   */
-  async explainWorkload(
-    id: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkloadExplanation> {
-    const requestScope = this.scopeSnapshot(scope);
-    void requestScope;
-    return this.request<WorkloadExplanation>(`/workloads/${encodeURIComponent(id)}/explain`, { signal });
-  }
-
-  /**
-   * What one run used and was charged, totalled by the control plane.
-   *
-   * Computed there rather than here: the honest answer needs pool unit prices,
-   * which are a fleet read, so a browser assembling it would either be wrong or
-   * be limited to fleet administrators. It is authorized as a read of the
-   * workload, which is the permission the question implies.
-   */
-  async getWorkloadCost(id: string, scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<WorkloadSpend> {
-    void this.scopeSnapshot(scope);
-    const raw = await this.request<RawWorkloadSpend>(`/workloads/${encodeURIComponent(id)}/cost`, { signal });
+  explainWorkload = (id: string, s = this.cur, sig?: Sig) => {
+    this.snap(s);
+    return this.get<T.WorkloadExplanation>(`/workloads/${enc(id)}/explain`, sig);
+  };
+  workloadProcessStatus = (id: string, s = this.cur, sig?: Sig) => {
+    this.snap(s);
+    return this.get<T.WorkloadProcessStatus>(`/workloads/${enc(id)}/process-status`, sig);
+  };
+  async getWorkloadCost(id: string, s = this.cur, sig?: Sig): Promise<T.WorkloadSpend> {
+    this.snap(s);
+    const r = await this.get<Dict>(`/workloads/${enc(id)}/cost`, sig);
     return {
-      workloadId: raw.workload_id,
-      state: raw.state,
-      acceleratorHours: raw.accelerator_hours ?? {},
-      settled: raw.settled,
-      priced: raw.priced,
-      reserved: raw.reserved,
-      leases: raw.leases,
-      shape: raw.shape ?? undefined,
-      capacityClass: raw.capacity_class ?? undefined,
-      onDemandHourly: raw.on_demand_hourly ?? undefined,
-      onDemandSource: raw.on_demand_source,
+      ...fromSnake<T.WorkloadSpend>(r, "workload_id state settled priced reserved leases on_demand_source"),
+      ...optSnake<Dict>(r, "shape capacity_class on_demand_hourly"),
+      acceleratorHours: (r.accelerator_hours as Record<string, number>) ?? {},
     };
   }
-
-  /**
-   * Live process detail for a running attempt.
-   *
-   * Answers "it says RUNNING and nothing is happening", which no other view
-   * does: the control group and pids are what a diagnostic needs to attach to.
-   */
-  async workloadProcessStatus(
-    id: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkloadProcessStatus> {
-    const requestScope = this.scopeSnapshot(scope);
-    void requestScope;
-    return this.request<WorkloadProcessStatus>(`/workloads/${encodeURIComponent(id)}/process-status`, { signal });
+  async submitWorkload(i: T.SubmitWorkloadInput, scope = this.cur, signal?: Sig) {
+    if (this.forceDemo) return this.demo((m) => m.createMockWorkload(i));
+    const s = this.snap(scope);
+    const pick = (keys: string, fn?: (v: unknown) => unknown) =>
+      Object.fromEntries(
+        keys.split(" ").map((k) => [toSnake(k), (fn ?? ((v) => v))(i[k as keyof T.SubmitWorkloadInput])]),
+      );
+    const payload = {
+      org_id: s.orgId,
+      project_id: s.projectId,
+      metadata: i.labels,
+      priority_band: i.priority,
+      checkpoint_output_uri: i.checkpointUri,
+      ...pick(
+        "command pods zone name environment estimatedDurationSeconds checkpointable checkpointHook maxRetries maxFailureRetries maxPreemptionRetries checkpointGraceSeconds reclaimPolicy",
+      ),
+      ...pick("setup tpuChips crossRegionTransferPolicy workspace", (v) => v || undefined),
+      secret_mounts: i.secretMounts && Object.keys(i.secretMounts).length ? i.secretMounts : undefined,
+      dependencies: nonEmpty(i.dependencies),
+      named_assets: nonEmpty(i.namedAssets),
+    };
+    return mapWorkload(
+      await this.post<RawWorkload>(`/fleets/${enc(i.fleet)}/node-types/${enc(i.shape)}/workloads`, payload, {
+        signal,
+        idempotency: true,
+      }),
+    );
   }
-
-  /**
-   * Each pool's warm floor and whether it is currently held.
-   *
-   * Read beside billing. Warm capacity is deliberately idle, and without the
-   * pairing the only safe reaction to an unexplained idle figure is to delete
-   * the warm floor -- undoing the fix that put it there.
-   */
-  /** Provisioning latency per pool, from the samples the scheduler ranks on. */
-  async getLaunchLatency(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<LaunchLatencyReport> {
+  async workloadAction(id: string, action: "cancel" | "checkpoint" | "retry" | "kick", scope = this.cur, signal?: Sig) {
+    const s = this.snap(scope);
     if (this.forceDemo) {
-      throw new ApiError("Launch latency is unavailable in demo mode; no live readings are requested.");
+      const w = await this.demoOr(`Workload ${id} was not found`, (m) => m.getMockWorkload(id), true);
+      const st: Record<string, T.WorkloadStatus> = { cancel: "preempting", checkpoint: "checkpointing" };
+      return { ...w, status: st[action] ?? "queued" };
     }
-    const requestScope = this.scopeSnapshot(scope);
-    void requestScope;
-    return this.request<LaunchLatencyReport>("/capacity/launch-latency", { signal });
+    const raw = await this.post<RawWorkload>(`/workloads/${enc(id)}/${action}`, undefined, {
+      signal,
+      idempotency: true,
+    });
+    this.assertScope(raw, s, "Workload");
+    return mapWorkload(raw);
   }
 
-  async getWarmth(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<WarmthReport> {
-    if (this.forceDemo) {
-      throw new ApiError("Warm capacity is unavailable in demo mode; no live readings are requested.");
-    }
-    const requestScope = this.scopeSnapshot(scope);
-    void requestScope;
-    return this.request<WarmthReport>("/capacity/warmth", { signal });
-  }
+  // ---- Capacity, Fleet, Leases, Budgets, Policies, Audit ----
 
-  /** Accrued and idle cell cost across the fleet. */
-  async getBilling(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<BillingReport> {
-    if (this.forceDemo) {
-      throw new ApiError("Fleet billing is unavailable in demo mode; no live readings are requested.");
-    }
-    const requestScope = this.scopeSnapshot(scope);
-    void requestScope;
-    return this.request<BillingReport>("/capacity/billing", { signal });
+  private capGet = <R>(label: string, path: string, s: AuthScope, sig?: Sig, ms?: number) =>
+    this.live(`${label} is unavailable in demo mode; no live readings are requested.`, undefined, () => {
+      this.snap(s);
+      return this.get<R>(path, sig, ms);
+    });
+  private async cellOp(m: "POST" | "DELETE", p: string, msg: string, signal?: Sig) {
+    const { id, state } = await this.live(msg, 400, () =>
+      this.send<RawCell>(m, p, undefined, { signal, idempotency: true }),
+    );
+    return { id, state };
   }
+  getLaunchLatency = (s = this.cur, sig?: Sig) =>
+    this.capGet<T.LaunchLatencyReport>("Launch latency", "/capacity/launch-latency", s, sig);
+  getWarmth = (s = this.cur, sig?: Sig) => this.capGet<T.WarmthReport>("Warm capacity", "/capacity/warmth", s, sig);
+  getBilling = (s = this.cur, sig?: Sig) => this.capGet<T.BillingReport>("Fleet billing", "/capacity/billing", s, sig);
+  getTpuQuota = (s = this.cur, sig?: Sig, o: { project?: string; refresh?: boolean } = {}) =>
+    this.capGet<T.TpuQuotaSnapshot>(
+      "Provider quota",
+      appendQuery("/capacity/quota", { project: o.project, refresh: o.refresh ? "true" : undefined }),
+      s,
+      sig,
+      TO.prov,
+    );
 
-  /**
-   * Provider TPU quota, live usage, and free balance per zone and type.
-   *
-   * The numbers `eyvan autoscale generate` has always read, for the person
-   * choosing where to run. Deliberately not merged into any other panel: a
-   * quota ceiling is a property of the cloud project, not of this fleet's
-   * cells, and the two disagree constantly.
-   *
-   * `refresh` re-reads the provider instead of reusing a cached reading. It is
-   * an explicit action because a read costs a burst of provider calls, and
-   * because the snapshot already states its own age.
-   */
-  async getTpuQuota(
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-    options: { project?: string; refresh?: boolean } = {},
-  ): Promise<TpuQuotaSnapshot> {
-    // Demo data has no provider reading. Refuse instead of mixing live quota
-    // (including an explicit refresh) or fabricated zero usage into the sample.
-    if (this.forceDemo) {
-      throw new ApiError("Provider quota is unavailable in demo mode; no live readings are requested.");
-    }
-    const requestScope = this.scopeSnapshot(scope);
-    void requestScope;
-    const query = new URLSearchParams();
-    if (options.project) query.set("project", options.project);
-    if (options.refresh) query.set("refresh", "true");
-    const suffix = query.size ? `?${query.toString()}` : "";
-    return this.request<TpuQuotaSnapshot>(`/capacity/quota${suffix}`, { signal }, PROVIDER_READ_TIMEOUT_MS);
-  }
-
-  async listCells(
-    knownLeases?: CapacityLease[],
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<Cell[]> {
-    if (this.forceDemo) return cloneMock(mockCells);
-    const requestScope = this.scopeSnapshot(scope);
-    const [raw, leases] = knownLeases
-      ? [await this.request<RawCell[]>("/cells", { method: "GET", signal }), knownLeases]
-      : await Promise.all([
-          this.request<RawCell[]>("/cells", { method: "GET", signal }),
-          this.listLeases(requestScope, signal, true),
-        ]);
-    // A deleted cell is capacity that no longer exists. The control plane keeps
-    // the record for audit and replay, but listing it as fleet inventory means
-    // one churny afternoon leaves a Fleet page that is mostly tombstones -- and
-    // every one of them counted against the health summary.
+  async listCells(knownLeases?: T.CapacityLease[], scope = this.cur, sig?: Sig): Promise<T.Cell[]> {
+    if (this.forceDemo) return this.demoClone((m) => m.mockCells);
+    const s = this.snap(scope);
+    const [raw, leases] = await Promise.all([
+      this.get<RawCell[]>("/cells", sig),
+      knownLeases ? Promise.resolve(knownLeases) : this.listLeases(s, sig, true),
+    ]);
+    const byCell = new Map<string, T.CapacityLease[]>();
+    for (const l of leases)
+      if (l.state === "active" || l.state === "activating" || l.state === "revoking")
+        (byCell.get(l.cell) ?? byCell.set(l.cell, []).get(l.cell)!).push(l);
     return raw
-      .filter((cell) => cell.state !== "deleted")
-      .map((cell) => {
-        const activeLeases = leases.filter(
-          (lease) => lease.cell === cell.id && ["active", "activating", "revoking"].includes(lease.state),
-        );
-        const allocated = cell.allocated ?? null;
-        const resources = resourceRows(cell.capacity).map((item) => ({
+      .filter((c) => c.state !== "deleted")
+      .map((c) => {
+        const active = byCell.get(c.id) ?? [];
+        const alloc = c.allocated ?? null;
+        const resources = resourceRows(c.capacity).map((item) => ({
           ...item,
-          used: allocated
-            ? resourceAmountByName(allocated, item.name)
-            : activeLeases.reduce((sum, lease) => sum + (lease.resourceTotals?.[item.name] ?? 0), 0),
+          used: alloc
+            ? resourceAmountByName(alloc, item.name)
+            : sumBy(active, (l) => l.resourceTotals?.[item.name] ?? 0),
         }));
-        const utilization = Math.round(
-          Math.max(0, ...resources.map((resource) => (resource.total ? (resource.used / resource.total) * 100 : 0))),
-        );
-        const activeWorkloads =
-          typeof cell.active_workloads === "number"
-            ? cell.active_workloads
-            : new Set(activeLeases.map((lease) => lease.workloadId)).size;
-        const activeProjects = Array.isArray(cell.active_projects)
-          ? cell.active_projects
-          : [...new Set(activeLeases.map((lease) => lease.owner).filter(Boolean))];
+        const projects = Array.isArray(c.active_projects)
+          ? c.active_projects
+          : [...new Set(active.map((l) => l.owner).filter(Boolean))];
+        const av = c.availability;
         return {
-          id: cell.id,
-          name: cell.id,
-          capacityClass: cell.capacity_class as Cell["capacityClass"],
-          acceleratorType: cell.accelerator_type || undefined,
+          ...optSnake<Partial<T.Cell>>(c, "capacity_class provider_account unavailable_reason unavailable_detail"),
+          id: c.id,
+          name: c.id,
+          region: c.region,
+          zone: c.zone ?? "-",
+          status: cellStatus(c.state),
+          state: c.state,
+          acceleratorType: c.accelerator_type || undefined,
           observedHosts:
-            typeof cell.observed_tpu_vms === "number" && cell.observed_tpu_vms > 0 ? cell.observed_tpu_vms : undefined,
-          backend: `${cell.provider}${cell.provider_project ? ` / ${cell.provider_project}` : ""}`,
-          providerAccount: cell.provider_account ?? undefined,
-          region: cell.region,
-          zone: cell.zone ?? "-",
-          status: cellStatus(cell.state),
-          state: cell.state,
-          // Surfaced where the fleet page decides something needs attention:
-          // the code names the class of problem, the detail carries the
-          // provider's own words, so the page answers "why" without a log.
-          unavailableReason: cell.unavailable_reason ?? undefined,
-          unavailableDetail: cell.unavailable_detail ?? undefined,
-          availability: cell.availability
+            typeof c.observed_tpu_vms === "number" && c.observed_tpu_vms > 0 ? c.observed_tpu_vms : undefined,
+          backend: `${c.provider}${c.provider_project ? ` / ${c.provider_project}` : ""}`,
+          availability: av
             ? {
-                cooldownUntil: cell.availability.cooldown_until ?? undefined,
-                consecutiveFailures: cell.availability.consecutive_failures ?? 0,
-                interruptions: cell.availability.interruptions ?? 0,
+                cooldownUntil: av.cooldown_until ?? undefined,
+                consecutiveFailures: av.consecutive_failures ?? 0,
+                interruptions: av.interruptions ?? 0,
               }
             : undefined,
-          utilization,
-          activeWorkloads,
-          activeProjects: activeProjects.length ? activeProjects : undefined,
-          occupancyScope: allocated !== null || typeof cell.active_workloads === "number" ? "fleet" : "project",
-          // Topology is the durable placement/failure-domain contract. The
-          // accelerator type is a resource model, not a topology, and presenting
-          // it here made distinct slices look interchangeable.
-          topology: describeTopology(cell.topology),
+          utilization: Math.round(Math.max(0, ...resources.map((r) => (r.total ? (r.used / r.total) * 100 : 0)))),
+          activeWorkloads:
+            typeof c.active_workloads === "number" ? c.active_workloads : new Set(active.map((l) => l.workloadId)).size,
+          activeProjects: nonEmpty(projects),
+          occupancyScope: alloc !== null || typeof c.active_workloads === "number" ? "fleet" : "project",
+          topology: describeTopology(c.topology),
           resources,
-          lastHeartbeat: cell.last_heartbeat_at ?? new Date(0).toISOString(),
+          lastHeartbeat: c.last_heartbeat_at ?? new Date(0).toISOString(),
         };
       });
   }
-
-  /** Fleet-wide leases across every org/project (requires manage_fleet). */
-  async listFleetLeases(signal?: AbortSignal): Promise<CapacityLease[]> {
-    if (this.forceDemo) return cloneMock(mockLeases);
+  private async fetchLeases(p: string, withCells: boolean, withOrg: boolean, sig?: Sig) {
+    if (this.forceDemo) return this.demoClone((m) => m.mockLeases);
     const [raw, cells] = await Promise.all([
-      this.request<RawLease[]>("/leases", { method: "GET", signal }),
-      this.request<RawCell[]>("/cells", { method: "GET", signal }),
+      this.get<RawLease[]>(p, sig),
+      withCells ? this.get<RawCell[]>("/cells", sig) : Promise.resolve([] as RawCell[]),
     ]);
-    const cellClasses = new Map(cells.map((cell) => [cell.id, cell.capacity_class as CapacityLease["class"]]));
-    return raw.map((lease) => ({
-      id: lease.id,
-      workloadId: lease.workload_id,
-      owner: lease.org_id ? `${lease.org_id}/${lease.project_id}` : lease.project_id,
-      cell: lease.cell_id,
-      resource: lease.resources.per_replica.tpu ? "TPU" : lease.resources.per_replica.gpu ? "GPU" : "CPU",
-      amount: `${lease.resources.replicas} x ${lease.resources.per_replica.tpu || lease.resources.per_replica.gpu || lease.resources.per_replica.cpu}`,
-      state:
-        lease.state === "pending"
-          ? "activating"
-          : lease.state === "released" || lease.state === "expired"
-            ? "expired"
-            : lease.state === "quarantined"
-              ? "revoking"
-              : (lease.state as CapacityLease["state"]),
-      expiresAt: lease.expires_at,
-      spendPerHour: lease.hourly_cost,
-      resourceTotals: Object.fromEntries(
-        resourceRows(lease.resources.per_replica).map((resource) => [
-          resource.name,
-          resource.total * lease.resources.replicas,
-        ]),
-      ),
-      class: cellClasses.get(lease.cell_id),
-    }));
+    const classes = new Map(cells.map((c) => [c.id, c.capacity_class as T.CapacityLease["class"]]));
+    return raw.map((l) => mapLease(l, classes, withOrg));
   }
-
-  async listLeases(
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-    includeFleetMetadata = true,
-  ): Promise<CapacityLease[]> {
-    if (this.forceDemo) return cloneMock(mockLeases);
-    const requestScope = this.scopeSnapshot(scope);
-    // Cell metadata is fleet-wide. Project readers must not probe that endpoint
-    // merely to decorate a scoped lease with an optional capacity class.
-    const cellsPromise = includeFleetMetadata
-      ? this.request<RawCell[]>("/cells", { method: "GET", signal })
-      : Promise.resolve([] as RawCell[]);
-    const [raw, cells] = await Promise.all([
-      this.request<RawLease[]>(this.scope("/leases", requestScope), { method: "GET", signal }),
-      cellsPromise,
-    ]);
-    const cellClasses = new Map(cells.map((cell) => [cell.id, cell.capacity_class as CapacityLease["class"]]));
-    return raw.map((lease) => ({
-      id: lease.id,
-      workloadId: lease.workload_id,
-      owner: lease.project_id,
-      cell: lease.cell_id,
-      resource: lease.resources.per_replica.tpu ? "TPU" : lease.resources.per_replica.gpu ? "GPU" : "CPU",
-      amount: `${lease.resources.replicas} x ${lease.resources.per_replica.tpu || lease.resources.per_replica.gpu || lease.resources.per_replica.cpu}`,
-      state:
-        lease.state === "pending"
-          ? "activating"
-          : lease.state === "released" || lease.state === "expired"
-            ? "expired"
-            : lease.state === "quarantined"
-              ? "revoking"
-              : (lease.state as CapacityLease["state"]),
-      expiresAt: lease.expires_at,
-      spendPerHour: lease.hourly_cost,
-      resourceTotals: Object.fromEntries(
-        resourceRows(lease.resources.per_replica).map((resource) => [
-          resource.name,
-          resource.total * lease.resources.replicas,
-        ]),
-      ),
-      class: cellClasses.get(lease.cell_id),
-    }));
+  listFleetLeases = (sig?: Sig) => this.fetchLeases("/leases", true, true, sig);
+  listLeases = (s = this.cur, sig?: Sig, meta = true) =>
+    this.fetchLeases(this.scope("/leases", this.snap(s)), meta, false, sig);
+  async listCapacityEvents(limit = 200, sig?: Sig) {
+    if (this.forceDemo)
+      return this.demo((m) => m.cloneMock(m.mockAuditEvents).filter((e) => e.category === "capacity"));
+    return (await this.get<RawEvent[]>(`/fleet/events?entity_type=cell&limit=${limit}`, sig))
+      .map((e) => mapAuditEvent(e, "capacity"))
+      .sort((a, b) => (b.sequence ?? 0) - (a.sequence ?? 0));
   }
-
-  /**
-   * Recent fleet-wide capacity history, newest first.
-   *
-   * The fleet ledger rather than the project one: a cell's events carry no
-   * org or project, because capacity belongs to the fleet and not to whoever
-   * happens to be running on it. A project-scoped read returns none of them,
-   * which is why this page was previously unable to show what a zone did.
-   */
-  async listCapacityEvents(limit = 200, signal?: AbortSignal): Promise<AuditEvent[]> {
-    if (this.forceDemo) return cloneMock(mockAuditEvents).filter((event) => event.category === "capacity");
-    const raw = await this.request<RawEvent[]>(`/fleet/events?entity_type=cell&limit=${limit}`, { signal });
-    return raw
-      .map((event) => ({
-        id: event.id,
-        sequence: event.sequence,
-        timestamp: event.timestamp,
-        action: event.action,
-        actor: event.actor,
-        target: event.entity_id,
-        category: "capacity" as const,
-        severity: event.action.includes("failed") ? ("critical" as const) : ("info" as const),
-        detail: `${event.previous_state ?? "new"} -> ${event.new_state ?? "recorded"}`,
-      }))
-      .sort((left, right) => (right.sequence ?? 0) - (left.sequence ?? 0));
-  }
-
-  async listBudgets(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<Budget[]> {
-    if (this.forceDemo) return cloneMock(mockBudgets);
-    const requestScope = this.scopeSnapshot(scope);
-    let raw: RawBudget[];
+  async listBudgets(scope = this.cur, sig?: Sig) {
+    if (this.forceDemo) return this.demoClone((m) => m.mockBudgets);
+    const s = this.snap(scope);
+    const b = await this.optGet<RawBudget>(`/budgets/${enc(s.orgId)}/${enc(s.projectId)}`, [404], sig);
+    if (!b) return [];
+    let forecast: number | undefined;
     try {
-      raw = [
-        await this.request<RawBudget>(
-          `/budgets/${encodeURIComponent(requestScope.orgId)}/${encodeURIComponent(requestScope.projectId)}`,
-          { method: "GET", signal },
+      forecast =
+        (await this.get<{ forecast: number | null }>(`/budgets/${enc(b.org_id)}/${enc(b.project_id)}/status`, sig))
+          .forecast ?? undefined;
+    } catch (e) {
+      if (sig?.aborted || (e instanceof ApiError && e.status === 403)) throw e;
+    }
+    return [mapBudget(b, forecast)];
+  }
+  async listPolicies(scope = this.cur, sig?: Sig) {
+    if (this.forceDemo) return this.demoClone((m) => m.mockPolicies);
+    const s = this.snap(scope);
+    const raw = await this.optGet<T.ApiPolicyRecord>(`/policies/${enc(s.orgId)}/${enc(s.projectId)}`, [404], sig);
+    return raw ? [mapPolicy(raw)] : [];
+  }
+  async listAuditEvents(s = this.cur, sig?: Sig) {
+    if (this.forceDemo) return this.demoClone((m) => m.mockAuditEvents);
+    return (await this.get<RawEvent[]>(this.scope("/events?limit=1000", this.snap(s)), sig))
+      .map((e) => mapAuditEvent(e))
+      .sort((a, b) => byTimeDesc(a.timestamp, b.timestamp, () => (b.sequence ?? 0) - (a.sequence ?? 0)));
+  }
+  async listAvailableShapes(s = this.cur, sig?: Sig): Promise<T.AvailableShape[]> {
+    if (this.forceDemo) return this.demoClone((m) => m.mockAvailableShapes);
+    const { pools } = await this.scopedGet<{ pools: Dict[] }>("/capacity", s, sig);
+    return pools
+      .filter((p) => Boolean(p.enabled))
+      .map((p) => ({
+        ...fromSnake<Pick<T.AvailableShape, "fleet" | "pool" | "region" | "capacityClass">>(
+          p,
+          "fleet pool region capacity_class",
         ),
-      ];
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) raw = [];
-      else throw error;
-    }
-    const forecasts = await Promise.all(
-      raw.map(async (budget) => {
-        try {
-          const status = await this.request<RawBudgetStatus>(
-            `/budgets/${encodeURIComponent(budget.org_id)}/${encodeURIComponent(budget.project_id)}/status`,
-            { method: "GET", signal },
-          );
-          return status.forecast ?? undefined;
-        } catch (error) {
-          // A cancellation or authority denial must abort the coherent snapshot;
-          // only a genuinely unavailable forecast is optional decoration.
-          if (signal?.aborted || (error instanceof ApiError && error.status === 403)) throw error;
-          return undefined;
-        }
-      }),
-    );
-    return raw.map((budget, index) => ({
-      id: `${budget.org_id}/${budget.project_id}`,
-      owner: budget.project_id,
-      scope: "project",
-      spent: budget.spent,
-      limit: budget.limit,
-      forecast: forecasts[index],
-      period: budget.period,
-      enforcement: budget.hard_limit ? "hard" : "soft",
-      alertThresholds: Array.isArray(budget.alert_thresholds) ? [...budget.alert_thresholds] : undefined,
-      acceleratorHourLimits:
-        budget.accelerator_hour_limits && Object.keys(budget.accelerator_hour_limits).length
-          ? { ...budget.accelerator_hour_limits }
-          : undefined,
-    }));
-  }
-
-  async listPolicies(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<SchedulingPolicy[]> {
-    if (this.forceDemo) return cloneMock(mockPolicies);
-    const requestScope = this.scopeSnapshot(scope);
-    try {
-      const raw = await this.request<RawPolicy>(
-        `/policies/${encodeURIComponent(requestScope.orgId)}/${encodeURIComponent(requestScope.projectId)}`,
-        { method: "GET", signal },
-      );
-      return [mapPolicy(raw)];
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) return [];
-      throw error;
-    }
-  }
-
-  async listAuditEvents(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<AuditEvent[]> {
-    if (this.forceDemo) return cloneMock(mockAuditEvents);
-    const requestScope = this.scopeSnapshot(scope);
-    // Project audit is a project read. Calling /fleet/events first and degrading
-    // its inevitable 403 made every non-fleet reader generate a forbidden call
-    // and then presented an empty ledger as if the project had no history.
-    const raw = await this.request<RawEvent[]>(this.scope("/events?limit=1000", requestScope), {
-      method: "GET",
-      signal,
-    });
-    return raw
-      .map((event) => ({
-        id: event.id,
-        sequence: event.sequence,
-        timestamp: event.timestamp,
-        action: event.action,
-        actor: event.actor,
-        target: event.entity_id,
-        category: (event.entity_type === "workload"
-          ? "workload"
-          : ["cell", "lease"].includes(event.entity_type)
-            ? "capacity"
-            : ["policy", "quota"].includes(event.entity_type)
-              ? "policy"
-              : event.entity_type === "budget"
-                ? "budget"
-                : "system") as AuditEvent["category"],
-        severity: (event.action.includes("failed") ? "critical" : "info") as AuditEvent["severity"],
-        detail: `${event.previous_state ?? "new"} -> ${event.new_state ?? "recorded"}`,
-      }))
-      .sort((a, b) => {
-        const timeDiff = Date.parse(b.timestamp) - Date.parse(a.timestamp);
-        if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff;
-        return (b.sequence ?? 0) - (a.sequence ?? 0);
-      });
-  }
-
-  /**
-   * Every shape this scope may submit to, across applied fleets.
-   *
-   * Readable with `submit` alone, unlike the pool records behind it, and that
-   * is the point: choosing what to run on should not require permission to
-   * manage the fleet. It is also the only honest source for the form's
-   * choices -- a hard-coded list of accelerator types is a list of shapes some
-   * other fleet had.
-   */
-  async listAvailableShapes(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<AvailableShape[]> {
-    if (this.forceDemo) return cloneMock(mockAvailableShapes);
-    const requestScope = this.scopeSnapshot(scope);
-    const payload = await this.request<{ pools: RawAvailablePool[] }>(this.scope("/capacity", requestScope), {
-      signal,
-    });
-    return payload.pools
-      .filter((pool) => pool.enabled)
-      .map((pool) => ({
-        fleet: pool.fleet,
-        pool: pool.pool,
-        shape: pool.accelerator_type,
-        capacityClass: pool.capacity_class as AvailableShape["capacityClass"],
-        region: pool.region,
-        zone: pool.zone ?? undefined,
+        shape: p.accelerator_type as string,
+        zone: (p.zone as string | null) ?? undefined,
       }));
   }
-
-  /**
-   * Submit one command against a fleet shape, the way `eyvan run` does.
-   *
-   * The pool supplies the infrastructure contract: CPU, memory, accelerator
-   * count, topology and provider all come from the node type this lands on.
-   * This used to build a spec by hand against the advanced `/workloads` route,
-   * which meant the browser inventing every one of those -- it sent
-   * `provider: "gcp"` on every submission, which is a hard constraint that
-   * makes the job unplaceable on any other cloud, and a `required_topology` of
-   * `slice: "single-slice"` whose values no pool declares, so the default
-   * submission was refused with TOPOLOGY_MISMATCH against a value the user
-   * never typed.
-   */
-  async submitWorkload(
-    input: SubmitWorkloadInput,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkloadDetail> {
-    if (this.forceDemo) return createMockWorkload(input);
-    const requestScope = this.scopeSnapshot(scope);
-    const payload = {
-      org_id: requestScope.orgId,
-      project_id: requestScope.projectId,
-      command: input.command,
-      pods: input.pods,
-      zone: input.zone,
-      name: input.name,
-      environment: input.environment,
-      metadata: input.labels,
-      priority_band: input.priority,
-      estimated_duration_seconds: input.estimatedDurationSeconds,
-      checkpointable: input.checkpointable,
-      checkpoint_hook: input.checkpointHook,
-      checkpoint_output_uri: input.checkpointUri,
-      ...(input.secretMounts && Object.keys(input.secretMounts).length > 0
-        ? { secret_mounts: input.secretMounts }
-        : {}),
-      ...(input.setup ? { setup: input.setup } : {}),
-      ...(input.dependencies && input.dependencies.length > 0 ? { dependencies: input.dependencies } : {}),
-      ...(input.maxRetries !== undefined ? { max_retries: input.maxRetries } : {}),
-      ...(input.maxFailureRetries !== undefined ? { max_failure_retries: input.maxFailureRetries } : {}),
-      ...(input.maxPreemptionRetries !== undefined ? { max_preemption_retries: input.maxPreemptionRetries } : {}),
-      ...(input.checkpointGraceSeconds !== undefined ? { checkpoint_grace_seconds: input.checkpointGraceSeconds } : {}),
-      ...(input.reclaimPolicy !== undefined ? { reclaim_policy: input.reclaimPolicy } : {}),
-      ...(input.namedAssets && input.namedAssets.length > 0 ? { named_assets: input.namedAssets } : {}),
-      ...(input.tpuChips ? { tpu_chips: input.tpuChips } : {}),
-      ...(input.crossRegionTransferPolicy ? { cross_region_transfer_policy: input.crossRegionTransferPolicy } : {}),
-      ...(input.workspace ? { workspace: input.workspace } : {}),
-    };
-    const raw = await this.request<RawWorkload>(
-      `/fleets/${encodeURIComponent(input.fleet)}/node-types/${encodeURIComponent(input.shape)}/workloads`,
-      {
-        method: "POST",
-        headers: this.idempotencyHeaders(),
-        body: JSON.stringify(payload),
-        signal,
-      },
+  drainCell = (id: string, sig?: Sig) =>
+    this.cellOp("POST", `/cells/${enc(id)}/drain`, "Demo mode has no fleet to drain", sig);
+  deleteCell = (id: string, sig?: Sig, o: { force?: boolean } = {}) =>
+    this.cellOp(
+      "DELETE",
+      appendQuery(`/cells/${enc(id)}`, { force: o.force ? "true" : undefined }),
+      "Demo mode has no fleet cell to delete",
+      sig,
     );
-    return mapWorkload(raw);
-  }
-
-  async workloadAction(
-    id: string,
-    action: "cancel" | "checkpoint" | "retry" | "kick",
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkloadDetail> {
-    const requestScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const mock = getMockWorkload(id);
-      if (!mock) throw new ApiError(`Workload ${id} was not found`, 404);
-      return {
-        ...cloneMock(mock),
-        // A kick ends this attempt and requeues the job, so it reads as queued
-        // exactly like a retry -- the difference is which budget pays for it,
-        // and that is the control plane's to record rather than the mock's.
-        status: action === "cancel" ? "preempting" : action === "checkpoint" ? "checkpointing" : "queued",
-      };
-    }
-    const raw = await this.request<RawWorkload>(`/workloads/${encodeURIComponent(id)}/${action}`, {
-      method: "POST",
-      headers: this.idempotencyHeaders(),
-      signal,
-    });
-    if (raw.org_id !== requestScope.orgId || raw.project_id !== requestScope.projectId) {
-      throw new ApiError("Workload mutation returned a resource outside the immutable requested scope", 409);
-    }
-    return mapWorkload(raw);
-  }
-
-  /**
-   * Stop new placement on one cell and ask its agent to drain.
-   *
-   * Returns the state the control plane moved it to rather than a remapped
-   * `Cell`: a cell's rendered shape is a join against its active leases, and
-   * rebuilding that from one record would put a figure on the page that the
-   * next refresh disagrees with. The caller refreshes inventory instead.
-   *
-   * Not offered in demo mode. A drain that appears to work against a dataset
-   * with no fleet behind it teaches the gesture without its consequence.
-   */
-  async drainCell(cellId: string, signal?: AbortSignal): Promise<{ id: string; state: string }> {
-    if (this.forceDemo) throw new ApiError("Demo mode has no fleet to drain", 400);
-    const raw = await this.request<RawCell>(`/cells/${encodeURIComponent(cellId)}/drain`, {
-      method: "POST",
-      headers: this.idempotencyHeaders(),
-      signal,
-    });
-    return { id: raw.id, state: raw.state };
-  }
-
-  /**
-   * The pools this project may submit to, as registered rather than as running.
-   *
-   * The fleet page could only ever show cells -- what is provisioned right now
-   * -- so a fleet with twenty pools and nothing running looked like an empty
-   * fleet, and there was no way to see what had been applied at all.
-   */
-  async listCapacityPools(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<CapacityPoolSummary[]> {
+  async listCapacityPools(s = this.cur, sig?: Sig): Promise<T.CapacityPoolSummary[]> {
     if (this.forceDemo) return [];
-    const raw = await this.request<Record<string, unknown>[]>(
-      `/capacity-pools?org_id=${encodeURIComponent(scope.orgId)}&project_id=${encodeURIComponent(scope.projectId)}`,
-      { signal },
+    const raw = await this.scopedGet<Dict[]>("/capacity-pools", s, sig);
+    return (Array.isArray(raw) ? raw : []).map(
+      (p) =>
+        ({
+          ...fromSnake<Dict>(p, "id fleet_name capacity_class", (v) => String(v ?? "")),
+          ...fromSnake<Dict>(p, "accelerator_type zone region", (v) => (v as string | null) ?? null),
+          ...fromSnake<Dict>(p, "max_cells min_cells", (v) => Number(v ?? 0)),
+          ...fromSnake<Dict>(p, "provider provider_project provider_account", optStr),
+          enabled: p.enabled !== false,
+        }) as T.CapacityPoolSummary,
     );
-    return (Array.isArray(raw) ? raw : []).map((pool) => ({
-      id: String(pool.id ?? ""),
-      fleetName: String(pool.fleet_name ?? ""),
-      acceleratorType: (pool.accelerator_type as string | null) ?? null,
-      capacityClass: String(pool.capacity_class ?? ""),
-      zone: (pool.zone as string | null) ?? null,
-      region: (pool.region as string | null) ?? null,
-      maxCells: Number(pool.max_cells ?? 0),
-      minCells: Number(pool.min_cells ?? 0),
-      enabled: pool.enabled !== false,
-      provider: typeof pool.provider === "string" && pool.provider ? pool.provider : null,
-      providerProject:
-        typeof pool.provider_project === "string" && pool.provider_project ? pool.provider_project : null,
-      providerAccount:
-        typeof pool.provider_account === "string" && pool.provider_account ? pool.provider_account : null,
-    }));
   }
-
-  /**
-   * Who in this project used what, and what anybody can say it cost.
-   *
-   * The cost is zero wherever a pool declares no unit price, and the caller has
-   * to be able to tell that from free -- hence `unpricedLeases` travelling
-   * beside it rather than being folded in.
-   */
-  async getProjectUsage(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<ProjectUsage> {
-    // Demo mode is fully self-contained like its sibling reads: no real
-    // network call, an empty (honest) usage answer instead of an error that
-    // blanks the Billing page.
-    if (this.forceDemo) {
-      return { orgId: scope.orgId, projectId: scope.projectId, subjects: [] };
-    }
-    const raw = await this.request<Record<string, unknown>>(
-      `/usage?org_id=${encodeURIComponent(scope.orgId)}&project_id=${encodeURIComponent(scope.projectId)}`,
-      { signal },
-    );
-    const subjects = Array.isArray(raw.subjects) ? (raw.subjects as Record<string, unknown>[]) : [];
+  async getProjectUsage(s = this.cur, sig?: Sig): Promise<T.ProjectUsage> {
+    if (this.forceDemo) return { orgId: s.orgId, projectId: s.projectId, subjects: [] };
+    const raw = await this.scopedGet<Dict>("/usage", s, sig);
+    const list = Array.isArray(raw.subjects) ? (raw.subjects as Dict[]) : [];
     return {
-      orgId: String(raw.org_id ?? scope.orgId),
-      projectId: String(raw.project_id ?? scope.projectId),
-      subjects: subjects.map((entry) => ({
-        subject: String(entry.subject ?? "unknown"),
-        workloads: Number(entry.workloads ?? 0),
-        settledWorkloads: Number(entry.settled_workloads ?? 0),
-        leases: Number(entry.leases ?? 0),
-        acceleratorHours: Number(entry.accelerator_hours ?? 0),
-        runningSeconds: Number(entry.running_seconds ?? 0),
-        settledCost: Number(entry.settled_cost ?? 0),
-        unpricedLeases: Number(entry.unpriced_leases ?? 0),
+      orgId: String(raw.org_id ?? s.orgId),
+      projectId: String(raw.project_id ?? s.projectId),
+      subjects: list.map((e) => ({
+        subject: String(e.subject ?? "unknown"),
+        ...fromSnake<Omit<T.SubjectUsage, "subject">>(
+          e,
+          "workloads settled_workloads leases accelerator_hours running_seconds settled_cost unpriced_leases",
+          (v) => Number(v ?? 0),
+        ),
       })),
     };
   }
-
-  /**
-   * Drain a whole fleet to zero.
-   *
-   * The route is DELETE and its name is "disable": it turns every pool off and
-   * sets its ceiling to zero so the autoscaler releases what is running. The
-   * fleet's definition survives, which is why the UI offers this as stopping a
-   * fleet rather than deleting one -- re-applying the same config brings it
-   * back without re-generating anything.
-   */
-  async disableFleet(fleetName: string, signal?: AbortSignal): Promise<number> {
-    if (this.forceDemo) throw new ApiError("Demo mode has no fleet to stop", 400);
-    const pools = await this.request<unknown[]>(`/fleets/${encodeURIComponent(fleetName)}`, {
-      method: "DELETE",
-      headers: this.idempotencyHeaders(),
-      signal,
-    });
+  async disableFleet(name: string, signal?: Sig) {
+    const pools = await this.live("Demo mode has no fleet to stop", 400, () =>
+      this.del<unknown[]>(`/fleets/${enc(name)}`, { signal, idempotency: true }),
+    );
     return Array.isArray(pools) ? pools.length : 0;
   }
-
   async updatePolicy(
-    policy: SchedulingPolicy,
-    update: boolean | PolicyUpdatePatch,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<SchedulingPolicy> {
-    const patch: PolicyUpdatePatch = typeof update === "boolean" ? { preemptionEnabled: update } : update;
-    const nextPreemptionEnabled = patch.preemptionEnabled ?? policy.preemptionEnabled;
-    const nextCrossRegionTransferPolicy = normalizeCrossRegionTransferPolicy(
-      patch.crossRegionTransferPolicy ?? policy.crossRegionTransferPolicy,
-    );
-    const nextCrossRegionAllowedBuckets = [
-      ...(patch.crossRegionAllowedBuckets ?? policy.crossRegionAllowedBuckets ?? []),
-    ];
-    const nextCrossRegionAllowMultiregion =
-      patch.crossRegionAllowMultiregion ?? policy.crossRegionAllowMultiregion ?? true;
-    const baseConfig = policy.configuration;
-    const nextConfig = baseConfig
-      ? {
-          allowedProviders: patch.allowedProviders ?? baseConfig.allowedProviders,
-          allowedRegions: patch.allowedRegions ?? baseConfig.allowedRegions,
-          allowedCapacityClasses: patch.allowedCapacityClasses ?? baseConfig.allowedCapacityClasses,
-          deniedAcceleratorTypes: patch.deniedAcceleratorTypes ?? baseConfig.deniedAcceleratorTypes,
-          allowedSecretReferences: patch.allowedSecretReferences ?? baseConfig.allowedSecretReferences ?? [],
-          maxPriority: patch.maxPriority ?? baseConfig.maxPriority,
-        }
-      : patch.allowedProviders !== undefined ||
-          patch.allowedRegions !== undefined ||
-          patch.allowedCapacityClasses !== undefined ||
-          patch.deniedAcceleratorTypes !== undefined ||
-          patch.maxPriority !== undefined
-        ? {
-            allowedProviders: patch.allowedProviders ?? [],
-            allowedRegions: patch.allowedRegions ?? [],
-            allowedCapacityClasses: patch.allowedCapacityClasses ?? [],
-            deniedAcceleratorTypes: patch.deniedAcceleratorTypes ?? [],
-            allowedSecretReferences: patch.allowedSecretReferences ?? [],
-            maxPriority: patch.maxPriority ?? 1000,
-          }
-        : undefined;
-    if (this.forceDemo) {
-      const updated: SchedulingPolicy = {
-        ...cloneMock(policy),
-        preemptionEnabled: nextPreemptionEnabled,
-        crossRegionTransferPolicy: nextCrossRegionTransferPolicy,
-        crossRegionAllowedBuckets: nextCrossRegionAllowedBuckets,
-        crossRegionAllowMultiregion: nextCrossRegionAllowMultiregion,
-        updatedAt: new Date().toISOString(),
-        ...(nextConfig ? { configuration: nextConfig } : {}),
-      };
-      if (nextConfig) {
-        const constraints = [
-          nextConfig.allowedRegions.join(", ") || "all regions",
-          nextConfig.allowedCapacityClasses.join(", ") || "all capacity classes",
-          nextConfig.allowedProviders.join(", ") || "all providers",
-        ].join("; ");
-        updated.summary = `${constraints}; preemption ${nextPreemptionEnabled ? "enabled" : "disabled"}`;
-      }
-      return updated;
-    }
-    const requestScope = this.scopeSnapshot(scope);
-    if (!nextConfig) throw new ApiError(`Policy ${policy.id} is missing its editable configuration`);
-    const payload: PolicyPutRequest = {
-      allowed_providers: nextConfig.allowedProviders,
-      allowed_regions: nextConfig.allowedRegions,
-      allowed_capacity_classes: nextConfig.allowedCapacityClasses,
-      denied_accelerator_types: nextConfig.deniedAcceleratorTypes,
-      allowed_secret_references: nextConfig.allowedSecretReferences,
-      max_priority: nextConfig.maxPriority,
-      preemption_enabled: nextPreemptionEnabled,
-      cross_region_transfer_policy: nextCrossRegionTransferPolicy,
-      cross_region_allowed_buckets: nextCrossRegionAllowedBuckets,
-      cross_region_allow_multiregion: nextCrossRegionAllowMultiregion,
+    policy: T.SchedulingPolicy,
+    update: boolean | T.PolicyUpdatePatch,
+    scope = this.cur,
+    signal?: Sig,
+  ) {
+    const p: T.PolicyUpdatePatch = typeof update === "boolean" ? { preemptionEnabled: update } : update;
+    const transfer = {
+      preemptionEnabled: p.preemptionEnabled ?? policy.preemptionEnabled,
+      crossRegionTransferPolicy: normalizeCrossRegionTransferPolicy(
+        p.crossRegionTransferPolicy ?? policy.crossRegionTransferPolicy,
+      ),
+      crossRegionAllowedBuckets: [...(p.crossRegionAllowedBuckets ?? policy.crossRegionAllowedBuckets ?? [])],
+      crossRegionAllowMultiregion: p.crossRegionAllowMultiregion ?? policy.crossRegionAllowMultiregion ?? true,
     };
-    const raw = await this.request<RawPolicy>(
-      `/policies/${encodeURIComponent(requestScope.orgId)}/${encodeURIComponent(requestScope.projectId)}`,
-      {
-        method: "PUT",
-        headers: this.idempotencyHeaders(),
-        body: JSON.stringify(payload),
-        signal,
-      },
-    );
-    if (raw.org_id !== requestScope.orgId || raw.project_id !== requestScope.projectId) {
-      throw new ApiError("Policy mutation returned a resource outside the immutable requested scope", 409);
-    }
+    const base = policy.configuration;
+    type CfgArrKey = Exclude<keyof NonNullable<T.SchedulingPolicy["configuration"]>, "maxPriority">;
+    const keys =
+      "allowedProviders allowedRegions allowedCapacityClasses deniedAcceleratorTypes allowedSecretReferences".split(
+        " ",
+      ) as CfgArrKey[];
+    const cfg =
+      base || keys.slice(0, 4).some((k) => p[k] !== undefined) || p.maxPriority !== undefined
+        ? ({
+            ...Object.fromEntries(keys.map((k) => [k, p[k] ?? base?.[k] ?? []])),
+            maxPriority: p.maxPriority ?? base?.maxPriority ?? 1000,
+          } as NonNullable<T.SchedulingPolicy["configuration"]>)
+        : undefined;
+    if (this.forceDemo)
+      return this.demo((m) => ({
+        ...m.cloneMock(policy),
+        ...transfer,
+        updatedAt: new Date().toISOString(),
+        ...(cfg && {
+          configuration: cfg,
+          summary: policySummary(
+            cfg.allowedRegions,
+            cfg.allowedCapacityClasses,
+            cfg.allowedProviders,
+            transfer.preemptionEnabled,
+          ),
+        }),
+      }));
+    const s = this.snap(scope);
+    if (!cfg) throw new ApiError(`Policy ${policy.id} is missing its editable configuration`);
+    const body = Object.fromEntries(
+      Object.entries({ ...cfg, ...transfer }).map(([k, v]) => [toSnake(k), v]),
+    ) as T.PolicyPutRequest;
+    const raw = await this.put<T.ApiPolicyRecord>(`/policies/${enc(s.orgId)}/${enc(s.projectId)}`, body, {
+      signal,
+      idempotency: true,
+    });
+    this.assertScope(raw, s, "Policy");
     return mapPolicy(raw);
   }
-
-  async putPolicy(
-    policy: SchedulingPolicy,
-    patch: PolicyUpdatePatch,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<SchedulingPolicy> {
-    return this.updatePolicy(policy, patch, scope, signal);
-  }
-
-  async putBudget(input: BudgetPutInput, signal?: AbortSignal): Promise<Budget> {
-    if (this.forceDemo) {
-      const id = `${input.orgId}/${input.projectId}`;
-      const existing = mockBudgets.find((b) => b.id === id || b.owner === input.projectId);
-      const updated: Budget = {
-        id,
-        owner: input.projectId,
-        scope: "project",
-        spent: existing?.spent ?? 0,
-        limit: input.limit,
-        forecast: existing?.forecast,
-        period: input.period,
-        enforcement: input.hardLimit ? "hard" : "soft",
-        alertThresholds: input.alertThresholds ? [...input.alertThresholds] : undefined,
-        acceleratorHourLimits: input.acceleratorHourLimits ? { ...input.acceleratorHourLimits } : undefined,
-      };
-      const idx = mockBudgets.findIndex((b) => b.id === id || b.owner === input.projectId);
-      if (idx >= 0) mockBudgets[idx] = updated;
-      else mockBudgets.push(updated);
-      return cloneMock(updated);
-    }
-    const payload = {
-      limit: input.limit,
-      period: input.period,
-      hard_limit: input.hardLimit,
-      alert_thresholds: input.alertThresholds ?? [],
-      accelerator_hour_limits: input.acceleratorHourLimits ?? {},
-      currency: "USD",
-    };
-    const raw = await this.request<RawBudget>(
-      `/budgets/${encodeURIComponent(input.orgId)}/${encodeURIComponent(input.projectId)}`,
-      {
-        method: "PUT",
-        headers: this.idempotencyHeaders(),
-        body: JSON.stringify(payload),
-        signal,
-      },
-    );
-    return {
-      id: `${raw.org_id}/${raw.project_id}`,
-      owner: raw.project_id,
-      scope: "project",
-      spent: raw.spent,
-      limit: raw.limit,
-      period: raw.period,
-      enforcement: raw.hard_limit ? "hard" : "soft",
-      alertThresholds: Array.isArray(raw.alert_thresholds) ? [...raw.alert_thresholds] : undefined,
-      acceleratorHourLimits:
-        raw.accelerator_hour_limits && Object.keys(raw.accelerator_hour_limits).length
-          ? { ...raw.accelerator_hour_limits }
-          : undefined,
-    };
-  }
-
-  async deleteCell(
-    cellId: string,
-    signal?: AbortSignal,
-    options: { force?: boolean } = {},
-  ): Promise<{ id: string; state: string }> {
-    if (this.forceDemo) throw new ApiError("Demo mode has no fleet cell to delete", 400);
-    const suffix = options.force ? "?force=true" : "";
-    const raw = await this.request<RawCell>(`/cells/${encodeURIComponent(cellId)}${suffix}`, {
-      method: "DELETE",
-      headers: this.idempotencyHeaders(),
-      signal,
-    });
-    return { id: raw.id, state: raw.state };
-  }
-
-  async listWebhooks(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<WebhookSubscription[]> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return cloneMock(mockWebhooks);
-    return this.request<WebhookSubscription[]>(this.scope("/webhooks", immutableScope), { signal });
-  }
-
-  async createWebhook(
-    input: WebhookCreateInput,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WebhookSubscription> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return createMockWebhook(input, immutableScope.orgId, immutableScope.projectId);
-    return this.request<WebhookSubscription>("/webhooks", {
-      method: "POST",
-      body: JSON.stringify({
-        org_id: immutableScope.orgId,
-        project_id: immutableScope.projectId,
-        url: input.url,
-        secret: input.secret,
-        entity_types: input.entity_types ?? [],
-        actions: input.actions ?? [],
-      }),
-      signal,
-    });
-  }
-
-  async deleteWebhook(webhookId: string, signal?: AbortSignal): Promise<WebhookSubscription> {
-    if (this.forceDemo) {
-      const idx = mockWebhooks.findIndex((item) => item.id === webhookId);
-      if (idx === -1) throw new ApiError("Webhook not found", 404);
-      const [removed] = mockWebhooks.splice(idx, 1);
-      return cloneMock(removed);
-    }
-    return this.request<WebhookSubscription>(`/webhooks/${encodeURIComponent(webhookId)}`, {
-      method: "DELETE",
-      signal,
-    });
-  }
-
-  async checkStorageRegion(input: StorageRegionCheckInput, signal?: AbortSignal): Promise<StorageRegionCheckResult> {
-    if (this.forceDemo) return checkMockStorageRegion(input);
-    return this.attachmentRequest<StorageRegionCheckResult>(
-      "/api/v1/storage/check-region",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          uri: input.uri,
-          ...(input.region ? { region: input.region } : {}),
-          strict: Boolean(input.strict),
-          allowed_buckets: input.allowed_buckets ?? [],
-        }),
-        signal,
-      },
-      STORAGE_REGION_CHECK_TIMEOUT_MS,
-    );
-  }
-
-  async listManagedArtifacts(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<ManagedArtifact[]> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return cloneMock(mockManagedArtifacts);
-    return this.request<ManagedArtifact[]>(this.scope("/artifacts", immutableScope), { signal });
-  }
-
-  async listProjects(orgId: string, signal?: AbortSignal): Promise<ProjectRecord[]> {
-    if (this.forceDemo) return cloneMock(mockProjects);
-    return this.request<ProjectRecord[]>(`/organizations/${encodeURIComponent(orgId)}/projects`, { signal });
-  }
-
-  async registerProject(input: ProjectRegisterInput, signal?: AbortSignal): Promise<ProjectRecord> {
-    if (this.forceDemo) return registerMockProject(input);
-    return this.request<ProjectRecord>(
-      `/organizations/${encodeURIComponent(input.orgId)}/projects/${encodeURIComponent(input.projectId)}`,
-      {
-        method: "PUT",
-        headers: this.idempotencyHeaders(),
-        body: JSON.stringify({
-          display_name: input.displayName,
-          owner: input.owner,
-          enabled: input.enabled ?? true,
-          labels: input.labels ?? {},
-        }),
-        signal,
-      },
-    );
-  }
-
-  async listRoleGrants(
-    options: { subject?: string; orgId?: string } = {},
-    signal?: AbortSignal,
-  ): Promise<DurableRoleGrant[]> {
-    if (this.forceDemo) {
-      return cloneMock(mockRoleGrants).filter(
-        (item) =>
-          (!options.subject || item.subject === options.subject) &&
-          (!options.orgId || item.grant.org_id === options.orgId),
-      );
-    }
-    const query = new URLSearchParams();
-    if (options.subject) query.set("subject", options.subject);
-    if (options.orgId) query.set("org_id", options.orgId);
-    const suffix = query.size ? `?${query.toString()}` : "";
-    return this.request<DurableRoleGrant[]>(`/grants${suffix}`, { signal });
-  }
-
-  async issueRoleGrant(input: RoleGrantIssueInput, signal?: AbortSignal): Promise<DurableRoleGrant> {
-    if (this.forceDemo) return issueMockRoleGrant(input);
-    const orgId = input.role === "fleet_admin" ? null : (input.orgId ?? null);
-    const projectId = input.role === "fleet_admin" || input.role === "org_admin" ? null : (input.projectId ?? null);
-    return this.request<DurableRoleGrant>("/grants", {
-      method: "POST",
-      headers: this.idempotencyHeaders(),
-      body: JSON.stringify({
-        subject: input.subject,
-        grant: { role: input.role, org_id: orgId, project_id: projectId },
-        reason: input.reason ?? "",
-      }),
-      signal,
-    });
-  }
-
-  async revokeRoleGrant(input: RoleGrantRevokeInput, signal?: AbortSignal): Promise<void> {
-    if (this.forceDemo) {
-      const idx = mockRoleGrants.findIndex(
-        (item) =>
-          item.subject === input.subject &&
-          item.grant.role === input.role &&
-          (item.grant.org_id ?? "") === (input.orgId ?? "") &&
-          (item.grant.project_id ?? "") === (input.projectId ?? ""),
-      );
-      if (idx >= 0) mockRoleGrants.splice(idx, 1);
-      return;
-    }
-    const query = new URLSearchParams({
-      subject: input.subject,
-      role: input.role,
-      org_id: input.orgId ?? "",
-      project_id: input.projectId ?? "",
-    });
-    await this.requestEmpty(`/grants?${query.toString()}`, { method: "DELETE", signal });
-  }
-
-  // Collaborative runs, multi-run comparison, experiments & speedruns, team notes & feed.
-
-  async compareRuns(
-    input: RunCompareInput,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunCompareResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return getMockCompareRuns(input, immutableScope.orgId, immutableScope.projectId);
-    return this.attachmentRequest<RunCompareResponse>(
-      "/api/v1/tracking/compare",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          org_id: immutableScope.orgId,
-          project_id: immutableScope.projectId,
-          run_ids: input.runIds,
-          keys: input.keys ?? [],
-          x: input.x ?? "step",
-          points: input.points ?? 300,
-        }),
-        signal,
-      },
-      TRACKING_FANOUT_TIMEOUT_MS,
-    );
-  }
-
-  async updateRunSharing(
-    runId: string,
-    patch: RunSharingPatch,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<RunCollaborationOverlay> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return updateMockRunSharing(runId, patch, immutableScope.orgId, immutableScope.projectId);
-    return this.attachmentRequest<RunCollaborationOverlay>(
-      this.scope(`/api/v1/collaboration/runs/${encodeURIComponent(runId)}`, immutableScope),
-      {
-        method: "PATCH",
-        body: JSON.stringify(patch),
-        signal,
-      },
-    );
-  }
-
-  async listExperiments(
-    options: { kind?: ExperimentKind; subject?: string; visibility?: string } = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<ExperimentRecord[]> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      return cloneMock(mockExperiments).filter(
-        (exp) =>
-          (!options.kind || exp.kind === options.kind) &&
-          (!options.subject || exp.subject === options.subject) &&
-          (!options.visibility || exp.visibility === options.visibility),
-      );
-    }
-    const query = new URLSearchParams();
-    if (options.kind) query.set("kind", options.kind);
-    if (options.subject) query.set("subject", options.subject);
-    if (options.visibility) query.set("visibility", options.visibility);
-    const suffix = query.size ? `?${query.toString()}` : "";
-    const resp = await this.attachmentRequest<{ experiments: ExperimentRecord[] }>(
-      this.scope(`/api/v1/collaboration/experiments${suffix}`, immutableScope),
-      { signal },
-    );
-    return resp.experiments;
-  }
-
-  async createExperiment(
-    input: ExperimentCreateInput,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<ExperimentRecord> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return createMockExperiment(input, immutableScope.orgId, immutableScope.projectId);
-    return this.attachmentRequest<ExperimentRecord>("/api/v1/collaboration/experiments", {
-      method: "POST",
-      body: JSON.stringify({
-        org_id: immutableScope.orgId,
-        project_id: immutableScope.projectId,
-        ...input,
-      }),
-      signal,
-    });
-  }
-
-  async updateExperiment(
-    expId: string,
-    patch: ExperimentUpdatePatch,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<ExperimentRecord> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const updated = updateMockExperiment(expId, patch);
-      if (!updated) throw new ApiError("Experiment not found", 404);
-      return updated;
-    }
-    return this.attachmentRequest<ExperimentRecord>(
-      this.scope(`/api/v1/collaboration/experiments/${encodeURIComponent(expId)}`, immutableScope),
-      {
-        method: "PATCH",
-        body: JSON.stringify(patch),
-        signal,
-      },
-    );
-  }
-
-  async deleteExperiment(expId: string, scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<void> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      if (!deleteMockExperiment(expId)) throw new ApiError("Experiment not found", 404);
-      return;
-    }
-    await this.attachmentRequestEmpty(
-      this.scope(`/api/v1/collaboration/experiments/${encodeURIComponent(expId)}`, immutableScope),
-      { method: "DELETE", signal },
-    );
-  }
-
-  async getExperimentLeaderboard(
-    expId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<ExperimentLeaderboardResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const board = getMockExperimentLeaderboard(expId);
-      if (!board) throw new ApiError("Experiment not found", 404);
-      return board;
-    }
-    return this.attachmentRequest<ExperimentLeaderboardResponse>(
-      this.scope(`/api/v1/collaboration/experiments/${encodeURIComponent(expId)}/leaderboard`, immutableScope),
-      { signal },
-      TRACKING_FANOUT_TIMEOUT_MS,
-    );
-  }
-
-  async getCollaborationFeed(
-    limit = 30,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<CollaborationFeedResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return getMockCollaborationFeed(limit, immutableScope.orgId, immutableScope.projectId);
-    const query = new URLSearchParams({ limit: String(limit) });
-    return this.attachmentRequest<CollaborationFeedResponse>(
-      this.scope(`/api/v1/collaboration/feed?${query.toString()}`, immutableScope),
-      { signal },
-    );
-  }
-
-  async listNotes(
-    targetType: "run" | "experiment",
-    targetId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<CollaborationNote[]> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      return cloneMock(mockNotes).filter((note) => note.target_type === targetType && note.target_id === targetId);
-    }
-    const query = new URLSearchParams({ target_type: targetType, target_id: targetId });
-    const resp = await this.attachmentRequest<{ notes: CollaborationNote[] }>(
-      this.scope(`/api/v1/collaboration/notes?${query.toString()}`, immutableScope),
-      { signal },
-    );
-    return resp.notes;
-  }
-
-  async createNote(
-    input: CollaborationNoteInput,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<CollaborationNote> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return createMockNote(input, immutableScope.orgId, immutableScope.projectId);
-    return this.attachmentRequest<CollaborationNote>("/api/v1/collaboration/notes", {
-      method: "POST",
-      body: JSON.stringify({
-        org_id: immutableScope.orgId,
-        project_id: immutableScope.projectId,
-        ...input,
-      }),
-      signal,
-    });
-  }
-
-  async deleteNote(noteId: string, scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<void> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      if (!deleteMockNote(noteId)) throw new ApiError("Note not found", 404);
-      return;
-    }
-    await this.attachmentRequestEmpty(
-      this.scope(`/api/v1/collaboration/notes/${encodeURIComponent(noteId)}`, immutableScope),
-      { method: "DELETE", signal },
-    );
-  }
-
-  // EasyDeL static schema catalog, validation, dry-run render, and Workflows library.
-
-  async getEasyDeLCatalog(signal?: AbortSignal): Promise<EasyDeLCatalogResponse> {
-    if (this.forceDemo) return structuredClone(BUILTIN_EASYDEL_CATALOG);
-    return this.request<EasyDeLCatalogResponse>("/easydel/catalog", { signal }, TRACKING_READ_TIMEOUT_MS);
-  }
-
-  async getEasyDeLTrainerSchema(trainerId: string, signal?: AbortSignal): Promise<EasyDeLTrainerSchemaResponse> {
-    if (this.forceDemo) {
-      const summary = BUILTIN_EASYDEL_CATALOG.trainers.find((item) => item.id === trainerId);
-      return {
-        id: trainerId,
-        trainer: trainerId,
-        class: summary?.class ?? `${trainerId.toUpperCase()}Config`,
-        module: summary?.module ?? "easydel.trainers",
-        family: summary?.family ?? "custom",
-        summary: summary?.summary ?? "EasyDeL Trainer",
-        mro: [summary?.class ?? "TrainingArguments", "TrainingArguments"],
-        aliases: [],
-        elarge_trainer_type: summary?.elarge_trainer_type ?? trainerId,
-        essential: [
-          { field: "learning_rate", why: "Optimizer step size." },
-          { field: "total_batch_size", why: "Global batch size across devices." },
-          { field: "save_directory", why: "Durable checkpoint directory." },
-        ],
-        essential_one_of: [{ fields: ["num_train_epochs", "max_training_steps"], why: "Training length." }],
-        launch_inputs: {},
-        elarge_defaults: {},
-        elarge_only_keys: [],
-        elarge_environment_keys: [],
-        constraints: [],
-        total_fields: 5,
-        fields: [
-          { name: "learning_rate", type: "float", default: 2e-5, help: "Peak learning rate." },
-          { name: "total_batch_size", type: "int", default: 32, help: "Global batch size." },
-          { name: "gradient_accumulation_steps", type: "int", default: 1, help: "Micro-steps per update." },
-          { name: "optimizer", type: "str", default: "adamw", choices: ["adamw", "lion", "rmsprop", "adafactor"] },
-          { name: "max_length", type: "int", default: 4096, help: "Maximum sequence length." },
-        ],
-      };
-    }
-    return this.request<EasyDeLTrainerSchemaResponse>(
-      `/easydel/trainers/${encodeURIComponent(trainerId)}`,
-      { signal },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  async validateEasyDeLWorkflow(
-    input: EasyDeLValidateRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<EasyDeLValidateResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const parsed = input.elarge_yaml ? parseYamlDocument(input.elarge_yaml) : { value: input.elarge_config ?? {} };
-      const errors = parsed.error
-        ? [{ code: "yaml_syntax", path: `line ${parsed.error.line}`, message: parsed.error.message }]
-        : scanClientSecrets(parsed.value, input.environment ?? {}, input.runtime ?? {});
-      return {
-        valid: errors.length === 0,
-        normalized_config: parsed.value,
-        canonical_yaml: parsed.value ? `${serializeYaml(parsed.value)}\n` : null,
-        errors,
-        warnings: [],
-        sizing: null,
-      };
-    }
-    return this.request<EasyDeLValidateResponse>(
-      "/easydel/validate",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          org_id: input.org_id ?? immutableScope.orgId,
-          project_id: input.project_id ?? immutableScope.projectId,
-          ...input,
-        }),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  async renderEasyDeLWorkflow(
-    input: EasyDeLRenderRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<EasyDeLRenderResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const yaml =
-        input.elarge_yaml ??
-        (input.elarge_config ? `${serializeYaml(input.elarge_config)}\n` : "actions: [validate]\n");
-      const hasHooks =
-        (input.runtime?.python_imports?.length ?? 0) > 0 || (input.runtime?.python_hooks?.length ?? 0) > 0;
-      const launcher = hasHooks
-        ? `# Generated EasyDeL workflow launcher\nimport importlib\n# Imports: ${(input.runtime?.python_imports ?? []).join(", ")}\n`
-        : null;
-      return {
-        yaml,
-        launcher_python: launcher,
-        command: hasHooks
-          ? "python run_easydel_workflow.py"
-          : "python -m easydel.scripts.elarge --config easydel-workflow.yaml",
-        setup: null,
-        setup_summary: {
-          install_mode: input.runtime?.install_mode ?? "easydel_setup",
-          ref: input.runtime?.ref ?? "main",
+  putPolicy = (p: T.SchedulingPolicy, patch: T.PolicyUpdatePatch, s = this.cur, sig?: Sig) =>
+    this.updatePolicy(p, patch, s, sig);
+  async putBudget(i: T.BudgetPutInput, signal?: Sig) {
+    if (this.forceDemo) return this.demo((m) => m.putMockBudget(i));
+    return mapBudget(
+      await this.put<RawBudget>(
+        `/budgets/${enc(i.orgId)}/${enc(i.projectId)}`,
+        {
+          limit: i.limit,
+          period: i.period,
+          hard_limit: i.hardLimit,
+          alert_thresholds: i.alertThresholds ?? [],
+          accelerator_hour_limits: i.acceleratorHourLimits ?? {},
+          currency: "USD",
         },
-        dependencies: input.runtime?.extra_dependencies ?? [],
-        tracking_env: {},
-        warnings: [],
-      };
-    }
-    return this.request<EasyDeLRenderResponse>(
-      "/easydel/render",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          org_id: input.org_id ?? immutableScope.orgId,
-          project_id: input.project_id ?? immutableScope.projectId,
-          ...input,
-        }),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  async listWorkflows(
-    options: WorkflowListOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowListResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      return { items: [], total: 0, next_cursor: null };
-    }
-    const query = new URLSearchParams();
-    if (options.scope) query.set("scope", options.scope);
-    if (options.mode) query.set("mode", options.mode);
-    if (options.trainer_type) query.set("trainer_type", options.trainer_type);
-    if (options.tag) query.set("tag", options.tag);
-    if (options.owner) query.set("owner", options.owner);
-    if (options.forked_from_id) query.set("forked_from_id", options.forked_from_id);
-    if (options.include_archived !== undefined) query.set("include_archived", String(options.include_archived));
-    if (options.q) query.set("q", options.q);
-    if (options.limit !== undefined) query.set("limit", String(options.limit));
-    if (options.cursor) query.set("cursor", options.cursor);
-    const qs = query.toString();
-    const target = qs ? `/workflows?${qs}` : "/workflows";
-    return this.request<WorkflowListResponse>(this.scope(target, immutableScope), { signal });
-  }
-
-  async createWorkflow(
-    input: WorkflowCreateRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowCreateResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) {
-      const now = new Date().toISOString();
-      const id = `wf_demo_${Date.now().toString(16)}`;
-      const config = input.elarge_config ?? parseYamlDocument(input.elarge_yaml ?? "").value ?? {};
-      return {
-        workflow: {
-          id,
-          org_id: immutableScope.orgId,
-          project_id: immutableScope.projectId,
-          owner: "demo",
-          name: input.name,
-          description: input.description ?? "",
-          kind: "easydel_elarge",
-          mode: input.mode ?? "sft",
-          trainer_type: (config.trainer as { trainer_type?: string } | undefined)?.trainer_type ?? null,
-          actions: ["validate", "train"],
-          model_name: (config.model as { name_or_path?: string } | undefined)?.name_or_path ?? null,
-          tags: input.tags ?? [],
-          visibility: input.visibility ?? "private",
-          shared_with: input.shared_with ?? [],
-          latest_version: 1,
-          launch_count: 0,
-          fork_count: 0,
-          archived: false,
-          created_at: now,
-          updated_at: now,
-        },
-        revision: {
-          workflow_id: id,
-          version: 1,
-          author: "demo",
-          change_note: input.change_note ?? "Initial revision",
-          elarge_config: config,
-          elarge_yaml_raw: input.elarge_yaml ?? null,
-          runtime: { ...createDefaultRuntime(), ...(input.runtime ?? {}) },
-          hardware: { ...createDefaultHardware(), ...(input.hardware ?? {}) },
-          tracking: { ...createDefaultTracking(), ...(input.tracking ?? {}) },
-          environment: input.environment ?? {},
-          secret_mounts: input.secret_mounts ?? {},
-          labels: input.labels ?? {},
-          content_sha256: "0".repeat(64),
-          created_at: now,
-        },
-      };
-    }
-    return this.request<WorkflowCreateResponse>(
-      "/workflows",
-      {
-        method: "POST",
-        headers: this.idempotencyHeaders("workflow-create"),
-        body: JSON.stringify({
-          org_id: input.org_id ?? immutableScope.orgId,
-          project_id: input.project_id ?? immutableScope.projectId,
-          ...input,
-        }),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  async getWorkflow(
-    workflowId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowDetailResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) throw new ApiError(`Workflow ${workflowId} was not found`, 404);
-    return this.request<WorkflowDetailResponse>(
-      this.scope(`/workflows/${encodeURIComponent(workflowId)}`, immutableScope),
-      { signal },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  async updateWorkflow(
-    workflowId: string,
-    patch: WorkflowPatchRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowPatchResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) throw new ApiError(`Workflow ${workflowId} was not found`, 404);
-    return this.request<WorkflowPatchResponse>(
-      `/workflows/${encodeURIComponent(workflowId)}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({
-          org_id: patch.org_id ?? immutableScope.orgId,
-          project_id: patch.project_id ?? immutableScope.projectId,
-          ...patch,
-        }),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  async deleteWorkflow(
-    workflowId: string,
-    hard = false,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowDeleteResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return { workflow_id: workflowId, archived: !hard, deleted: hard };
-    const target = hard
-      ? `/workflows/${encodeURIComponent(workflowId)}?hard=true`
-      : `/workflows/${encodeURIComponent(workflowId)}`;
-    return this.request<WorkflowDeleteResponse>(this.scope(target, immutableScope), {
-      method: "DELETE",
-      signal,
-    });
-  }
-
-  async listWorkflowRevisions(
-    workflowId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowRevisionsResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return { workflow_id: workflowId, revisions: [] };
-    return this.request<WorkflowRevisionsResponse>(
-      this.scope(`/workflows/${encodeURIComponent(workflowId)}/revisions`, immutableScope),
-      { signal },
-    );
-  }
-
-  async getWorkflowRevision(
-    workflowId: string,
-    version: number,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowRevisionResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) throw new ApiError(`Revision v${version} was not found`, 404);
-    return this.request<WorkflowRevisionResponse>(
-      this.scope(
-        `/workflows/${encodeURIComponent(workflowId)}/revisions/${encodeURIComponent(String(version))}`,
-        immutableScope,
+        { signal, idempotency: true },
       ),
-      { signal },
     );
   }
 
-  async diffWorkflow(
-    workflowId: string,
-    options: { from_version?: number; to_version?: number; against?: "fork_parent" } = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowDiffResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
+  // ---- Webhooks, Storage Region, Artifacts, Projects, Grants ----
+
+  listWebhooks = this.scopedDemo<T.WebhookSubscription[]>("/webhooks", (m) => m.mockWebhooks);
+  listManagedArtifacts = this.scopedDemo<T.ManagedArtifact[]>("/artifacts", (m) => m.mockManagedArtifacts);
+  createWebhook = this.scopedPost("/webhooks", (m, i: T.WebhookCreateInput, o, p) => m.createMockWebhook(i, o, p), {
+    body: (i) => ({ url: i.url, secret: i.secret, entity_types: i.entity_types ?? [], actions: i.actions ?? [] }),
+  });
+  deleteWebhook = (id: string, signal?: Sig) =>
+    this.forceDemo
+      ? this.demoOr("Webhook not found", (m) => spliceOne(m.mockWebhooks, (x) => x.id === id), true)
+      : this.del<T.WebhookSubscription>(`/webhooks/${enc(id)}`, { signal });
+  checkStorageRegion = (i: T.StorageRegionCheckInput, signal?: Sig) =>
+    this.forceDemo
+      ? this.demo((m) => m.checkMockStorageRegion(i))
+      : this.post<T.StorageRegionCheckResult>(
+          "/api/v1/storage/check-region",
+          {
+            uri: i.uri,
+            region: i.region || undefined,
+            strict: Boolean(i.strict),
+            allowed_buckets: i.allowed_buckets ?? [],
+          },
+          { signal, timeoutMs: TO.track },
+        );
+  listProjects = (orgId: string, sig?: Sig) =>
+    this.forceDemo
+      ? this.demoClone((m) => m.mockProjects)
+      : this.get<T.ProjectRecord[]>(`/organizations/${enc(orgId)}/projects`, sig);
+  registerProject = (i: T.ProjectRegisterInput, signal?: Sig) =>
+    this.forceDemo
+      ? this.demo((m) => m.registerMockProject(i))
+      : this.put<T.ProjectRecord>(
+          `/organizations/${enc(i.orgId)}/projects/${enc(i.projectId)}`,
+          { display_name: i.displayName, owner: i.owner, enabled: i.enabled ?? true, labels: i.labels ?? {} },
+          { signal, idempotency: true },
+        );
+  listRoleGrants = (o: { subject?: string; orgId?: string } = {}, sig?: Sig) =>
+    this.forceDemo
+      ? this.demo((m) =>
+          m
+            .cloneMock(m.mockRoleGrants)
+            .filter((i) => (!o.subject || i.subject === o.subject) && (!o.orgId || i.grant.org_id === o.orgId)),
+        )
+      : this.get<T.DurableRoleGrant[]>(appendQuery("/grants", { subject: o.subject, org_id: o.orgId }), sig);
+  issueRoleGrant(i: T.RoleGrantIssueInput, signal?: Sig) {
+    if (this.forceDemo) return this.demo((m) => m.issueMockRoleGrant(i));
+    const org_id = i.role === "fleet_admin" ? null : (i.orgId ?? null);
+    const project_id = i.role === "fleet_admin" || i.role === "org_admin" ? null : (i.projectId ?? null);
+    return this.post<T.DurableRoleGrant>(
+      "/grants",
+      { subject: i.subject, grant: { role: i.role, org_id, project_id }, reason: i.reason ?? "" },
+      { signal, idempotency: true },
+    );
+  }
+  async revokeRoleGrant(i: T.RoleGrantRevokeInput, signal?: Sig) {
     if (this.forceDemo) {
-      return {
-        left_label: options.from_version ? `v${options.from_version}` : "parent",
-        right_label: options.to_version ? `v${options.to_version}` : "latest",
-        semantic_changes: [],
-        yaml_unified_diff: "",
-        packages_diff: [],
-        hooks_diff: [],
-      };
+      await this.demo((m) =>
+        spliceOne(
+          m.mockRoleGrants,
+          (g) =>
+            g.subject === i.subject &&
+            g.grant.role === i.role &&
+            (g.grant.org_id ?? "") === (i.orgId ?? "") &&
+            (g.grant.project_id ?? "") === (i.projectId ?? ""),
+        ),
+      );
+      return;
     }
-    const query = new URLSearchParams();
-    if (options.from_version !== undefined) query.set("from_version", String(options.from_version));
-    if (options.to_version !== undefined) query.set("to_version", String(options.to_version));
-    if (options.against) query.set("against", options.against);
-    const qs = query.toString();
-    const target = qs
-      ? `/workflows/${encodeURIComponent(workflowId)}/diff?${qs}`
-      : `/workflows/${encodeURIComponent(workflowId)}/diff`;
-    return this.request<WorkflowDiffResponse>(this.scope(target, immutableScope), { signal });
+    const q = new URLSearchParams({
+      subject: i.subject,
+      role: i.role,
+      org_id: i.orgId ?? "",
+      project_id: i.projectId ?? "",
+    });
+    await this.requestEmpty(`/grants?${q}`, { method: "DELETE", signal });
   }
 
-  async forkWorkflow(
-    workflowId: string,
-    input: WorkflowForkRequest = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowForkResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) throw new ApiError(`Workflow ${workflowId} was not found`, 404);
-    return this.request<WorkflowForkResponse>(
-      `/workflows/${encodeURIComponent(workflowId)}/fork`,
-      {
-        method: "POST",
-        headers: this.idempotencyHeaders("workflow-fork"),
-        body: JSON.stringify({
-          org_id: input.org_id ?? immutableScope.orgId,
-          project_id: input.project_id ?? immutableScope.projectId,
-          ...input,
-        }),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
+  // ---- Collaboration, Compare, Experiments, Notes ----
+
+  compareRuns = this.scopedPost(
+    "/api/v1/tracking/compare",
+    (m, i: T.RunCompareInput, o, p) => m.getMockCompareRuns(i, o, p),
+    {
+      timeoutMs: TO.fanout,
+      body: (i) => ({ run_ids: i.runIds, keys: i.keys ?? [], x: i.x ?? "step", points: i.points ?? 300 }),
+    },
+  );
+  updateRunSharing = (runId: string, patch: T.RunSharingPatch, scope = this.cur, signal?: Sig) => {
+    const s = this.snap(scope);
+    return this.forceDemo
+      ? this.demo((m) => m.updateMockRunSharing(runId, patch, s.orgId, s.projectId))
+      : this.patch<T.RunCollaborationOverlay>(this.scope(`/api/v1/collaboration/runs/${enc(runId)}`, s), patch, {
+          signal,
+        });
+  };
+  listExperiments = async (
+    o: { kind?: T.ExperimentKind; subject?: string; visibility?: string } = {},
+    s = this.cur,
+    sig?: Sig,
+  ) =>
+    this.forceDemo
+      ? this.demo((m) =>
+          m
+            .cloneMock(m.mockExperiments)
+            .filter((e) => Object.entries(o).every(([k, v]) => !v || e[k as keyof typeof e] === v)),
+        )
+      : (await this.scopedGet<{ experiments: T.ExperimentRecord[] }>("/api/v1/collaboration/experiments", s, sig, o))
+          .experiments;
+  createExperiment = this.scopedPost("/api/v1/collaboration/experiments", (m, i: T.ExperimentCreateInput, o, p) =>
+    m.createMockExperiment(i, o, p),
+  );
+  updateExperiment = (id: string, patch: T.ExperimentUpdatePatch, s = this.cur, signal?: Sig) =>
+    this.forceDemo
+      ? this.demoOr("Experiment not found", (m) => m.updateMockExperiment(id, patch))
+      : this.patch<T.ExperimentRecord>(
+          this.scope(`/api/v1/collaboration/experiments/${enc(id)}`, this.snap(s)),
+          patch,
+          {
+            signal,
+          },
+        );
+  deleteExperiment = this.scopedDel("/api/v1/collaboration/experiments/{}", "Experiment not found", (m, id) =>
+    m.deleteMockExperiment(id),
+  );
+  getExperimentLeaderboard = (id: string, s = this.cur, sig?: Sig) =>
+    this.forceDemo
+      ? this.demoOr("Experiment not found", (m) => m.getMockExperimentLeaderboard(id))
+      : this.scopedGet<T.ExperimentLeaderboardResponse>(
+          `/api/v1/collaboration/experiments/${enc(id)}/leaderboard`,
+          s,
+          sig,
+          undefined,
+          TO.fanout,
+        );
+  getCollaborationFeed = (limit = 30, scope = this.cur, sig?: Sig) => {
+    const s = this.snap(scope);
+    return this.forceDemo
+      ? this.demo((m) => m.getMockCollaborationFeed(limit, s.orgId, s.projectId))
+      : this.scopedGet<T.CollaborationFeedResponse>("/api/v1/collaboration/feed", s, sig, { limit });
+  };
+  listNotes = async (targetType: "run" | "experiment", targetId: string, s = this.cur, sig?: Sig) =>
+    this.forceDemo
+      ? this.demo((m) =>
+          m.cloneMock(m.mockNotes).filter((n) => n.target_type === targetType && n.target_id === targetId),
+        )
+      : (
+          await this.scopedGet<{ notes: T.CollaborationNote[] }>("/api/v1/collaboration/notes", s, sig, {
+            target_type: targetType,
+            target_id: targetId,
+          })
+        ).notes;
+  createNote = this.scopedPost("/api/v1/collaboration/notes", (m, i: T.CollaborationNoteInput, o, p) =>
+    m.createMockNote(i, o, p),
+  );
+  deleteNote = this.scopedDel("/api/v1/collaboration/notes/{}", "Note not found", (m, id) => m.deleteMockNote(id));
+
+  // ---- EasyDeL Workflows, Evaluations & Inference Deployments ----
+
+  private wfSend = <R>(m: "POST" | "PATCH", p: string, b: unknown, s: AuthScope, signal?: Sig, idempotency?: string) =>
+    this.scopedSend<R>(m, p, b, s, { signal, timeoutMs: TO.track, idempotency });
+  private inf = <R>(m: "POST" | "PATCH" | "DELETE", p: string, verb: string, signal?: Sig, b?: unknown) =>
+    this.live(`Demo mode cannot ${verb}`, 400, () => this.send<R>(m, p, b, { signal, timeoutMs: TO.track }));
+
+  getEasyDeLCatalog = this.demoGet("/easydel/catalog", (m) => m.demoEasyDeLCatalog(), TO.track);
+  getEasyDeLTrainerSchema = (id: string, sig?: Sig) =>
+    this.forceDemo
+      ? this.demo((m) => m.demoEasyDeLTrainerSchema(id))
+      : this.get<T.EasyDeLTrainerSchemaResponse>(`/easydel/trainers/${enc(id)}`, sig, TO.track);
+  validateEasyDeLWorkflow = this.scopedPost(
+    "/easydel/validate",
+    (m, i: T.EasyDeLValidateRequest) => m.demoValidateEasyDeL(i),
+    {
+      timeoutMs: TO.track,
+    },
+  );
+  renderEasyDeLWorkflow = this.scopedPost("/easydel/render", (m, i: T.EasyDeLRenderRequest) => m.demoRenderEasyDeL(i), {
+    timeoutMs: TO.track,
+  });
+  listWorkflows = async (o: T.WorkflowListOptions = {}, s = this.cur, sig?: Sig) =>
+    this.forceDemo
+      ? ({ items: [], total: 0, next_cursor: null } as T.WorkflowListResponse)
+      : this.scopedGet<T.WorkflowListResponse>("/workflows", s, sig, { ...o });
+  createWorkflow = this.scopedPost(
+    "/workflows",
+    (m, i: T.WorkflowCreateRequest, orgId, projectId) => m.demoCreateWorkflow(i, { orgId, projectId }),
+    { timeoutMs: TO.track, idempotency: "workflow-create" },
+  );
+  getWorkflow = (id: string, s = this.cur, sig?: Sig) =>
+    this.live(`Workflow ${id} was not found`, 404, () =>
+      this.trackGet<T.WorkflowDetailResponse>(`/workflows/${enc(id)}`, s, sig),
     );
-  }
-
-  async launchWorkflow(
-    workflowId: string,
-    input: WorkflowLaunchRequest = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowLaunchResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) throw new ApiError("Demo mode cannot launch saved workflows", 400);
-    return this.request<WorkflowLaunchResponse>(
-      `/workflows/${encodeURIComponent(workflowId)}/launch`,
-      {
-        method: "POST",
-        headers: this.idempotencyHeaders("workflow-launch"),
-        body: JSON.stringify({
-          org_id: input.org_id ?? immutableScope.orgId,
-          project_id: input.project_id ?? immutableScope.projectId,
-          ...input,
-        }),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
+  updateWorkflow = (id: string, p: T.WorkflowPatchRequest, s = this.cur, sig?: Sig) =>
+    this.live(`Workflow ${id} was not found`, 404, () =>
+      this.wfSend<T.WorkflowPatchResponse>("PATCH", `/workflows/${enc(id)}`, p, s, sig),
     );
-  }
-
-  async listWorkflowLaunches(
-    workflowId: string,
-    limit?: number,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<WorkflowLaunchesResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return { workflow_id: workflowId, launches: [] };
-    const target =
-      limit !== undefined
-        ? `/workflows/${encodeURIComponent(workflowId)}/launches?limit=${encodeURIComponent(String(limit))}`
-        : `/workflows/${encodeURIComponent(workflowId)}/launches`;
-    return this.request<WorkflowLaunchesResponse>(
-      this.scope(target, immutableScope),
-      { signal },
-      TRACKING_READ_TIMEOUT_MS,
+  deleteWorkflow = async (id: string, hard = false, s = this.cur, signal?: Sig) =>
+    this.forceDemo
+      ? ({ workflow_id: id, archived: !hard, deleted: hard } as T.WorkflowDeleteResponse)
+      : this.del<T.WorkflowDeleteResponse>(
+          this.scope(appendQuery(`/workflows/${enc(id)}`, { hard: hard ? "true" : undefined }), this.snap(s)),
+          { signal },
+        );
+  listWorkflowRevisions = async (id: string, s = this.cur, sig?: Sig) =>
+    this.forceDemo
+      ? ({ workflow_id: id, revisions: [] } as T.WorkflowRevisionsResponse)
+      : this.scopedGet<T.WorkflowRevisionsResponse>(`/workflows/${enc(id)}/revisions`, s, sig);
+  getWorkflowRevision = (id: string, v: number, s = this.cur, sig?: Sig) =>
+    this.live(`Revision v${v} was not found`, 404, () =>
+      this.scopedGet<T.WorkflowRevisionResponse>(`/workflows/${enc(id)}/revisions/${enc(String(v))}`, s, sig),
     );
-  }
-
-  async kickoffEvaluation(
-    input: EvalKickoffRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<EvalKickoffResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) throw new ApiError("Demo mode cannot launch evaluation kickoffs", 400);
-    return this.request<EvalKickoffResponse>(
-      "/workflows/eval-kickoff",
-      {
-        method: "POST",
-        headers: this.idempotencyHeaders("eval-kickoff"),
-        body: JSON.stringify({
-          org_id: input.org_id ?? immutableScope.orgId,
-          project_id: input.project_id ?? immutableScope.projectId,
-          ...input,
-        }),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
+  diffWorkflow = (
+    id: string,
+    o: { from_version?: number; to_version?: number; against?: "fork_parent" } = {},
+    s = this.cur,
+    sig?: Sig,
+  ) =>
+    this.forceDemo
+      ? this.demo((m) => m.demoDiffWorkflow(o))
+      : this.scopedGet<T.WorkflowDiffResponse>(`/workflows/${enc(id)}/diff`, s, sig, o);
+  forkWorkflow = (id: string, i: T.WorkflowForkRequest = {}, s = this.cur, sig?: Sig) =>
+    this.live(`Workflow ${id} was not found`, 404, () =>
+      this.wfSend<T.WorkflowForkResponse>("POST", `/workflows/${enc(id)}/fork`, i, s, sig, "workflow-fork"),
     );
-  }
-
-  async listEvaluations(
-    options: { limit?: number } = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<EvaluationListResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) return { items: [], total: 0 };
-    const target =
-      options.limit !== undefined ? `/evaluations?limit=${encodeURIComponent(String(options.limit))}` : "/evaluations";
-    return this.request<EvaluationListResponse>(
-      this.scope(target, immutableScope),
-      { signal },
-      TRACKING_READ_TIMEOUT_MS,
+  launchWorkflow = (id: string, i: T.WorkflowLaunchRequest = {}, s = this.cur, sig?: Sig) =>
+    this.live("Demo mode cannot launch saved workflows", 400, () =>
+      this.wfSend<T.WorkflowLaunchResponse>("POST", `/workflows/${enc(id)}/launch`, i, s, sig, "workflow-launch"),
     );
-  }
-
-  async listInferenceDeployments(
-    scope: AuthScope | null = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<InferenceDeploymentListItem[]> {
-    if (this.forceDemo) return [];
-    const path =
-      scope === null ? "/inference/deployments" : this.scope("/inference/deployments", this.scopeSnapshot(scope));
-    return this.request<InferenceDeploymentListItem[]>(path, { signal }, TRACKING_READ_TIMEOUT_MS);
-  }
-
-  async getInferenceDeployment(
-    deploymentId: string,
-    decisionsLimit = 50,
-    signal?: AbortSignal,
-  ): Promise<InferenceDeploymentDetailResponse> {
-    if (this.forceDemo) throw new ApiError(`Inference deployment ${deploymentId} was not found`, 404);
-    return this.request<InferenceDeploymentDetailResponse>(
-      `/inference/deployments/${encodeURIComponent(deploymentId)}?decisions_limit=${encodeURIComponent(String(decisionsLimit))}`,
-      { signal },
-      TRACKING_READ_TIMEOUT_MS,
+  listWorkflowLaunches = async (id: string, limit?: number, s = this.cur, sig?: Sig) =>
+    this.forceDemo
+      ? ({ workflow_id: id, launches: [] } as T.WorkflowLaunchesResponse)
+      : this.trackGet<T.WorkflowLaunchesResponse>(`/workflows/${enc(id)}/launches`, s, sig, { limit });
+  kickoffEvaluation = (i: T.EvalKickoffRequest, s = this.cur, sig?: Sig) =>
+    this.live("Demo mode cannot launch evaluation kickoffs", 400, () =>
+      this.wfSend<T.EvalKickoffResponse>("POST", "/workflows/eval-kickoff", i, s, sig, "eval-kickoff"),
     );
-  }
-
-  async createInferenceDeployment(
-    input: InferenceDeploymentCreateRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<InferenceDeploymentCreateResponse> {
-    const immutableScope = this.scopeSnapshot(scope);
-    if (this.forceDemo) throw new ApiError("Demo mode cannot create inference deployments", 400);
-    return this.request<InferenceDeploymentCreateResponse>(
-      "/inference/deployments",
-      {
-        method: "POST",
-        headers: this.idempotencyHeaders("inference-create"),
-        body: JSON.stringify({
-          org_id: input.org_id ?? immutableScope.orgId,
-          project_id: input.project_id ?? immutableScope.projectId,
-          ...input,
-        }),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
+  listEvaluations = async (o: { limit?: number } = {}, s = this.cur, sig?: Sig) =>
+    this.forceDemo
+      ? ({ items: [], total: 0 } as T.EvaluationListResponse)
+      : this.trackGet<T.EvaluationListResponse>("/evaluations", s, sig, o);
+  listInferenceDeployments = async (s: AuthScope | null = this.cur, sig?: Sig) =>
+    this.forceDemo
+      ? ([] as T.InferenceDeploymentListItem[])
+      : this.get<T.InferenceDeploymentListItem[]>(
+          s === null ? "/inference/deployments" : this.scope("/inference/deployments", this.snap(s)),
+          sig,
+          TO.track,
+        );
+  getInferenceDeployment = (id: string, decisionsLimit = 50, sig?: Sig) =>
+    this.live(`Inference deployment ${id} was not found`, 404, () =>
+      this.get<T.InferenceDeploymentDetailResponse>(
+        `/inference/deployments/${enc(id)}?decisions_limit=${enc(String(decisionsLimit))}`,
+        sig,
+        TO.track,
+      ),
     );
-  }
-
-  async updateInferenceDeployment(
-    deploymentId: string,
-    patch: InferenceDeploymentUpdateRequest,
-    signal?: AbortSignal,
-  ): Promise<InferenceDeploymentRecord> {
-    if (this.forceDemo) throw new ApiError("Demo mode cannot update inference deployments", 400);
-    return this.request<InferenceDeploymentRecord>(
-      `/inference/deployments/${encodeURIComponent(deploymentId)}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify(patch),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
+  createInferenceDeployment = (i: T.InferenceDeploymentCreateRequest, s = this.cur, sig?: Sig) =>
+    this.live("Demo mode cannot create inference deployments", 400, () =>
+      this.wfSend<T.InferenceDeploymentCreateResponse>("POST", "/inference/deployments", i, s, sig, "inference-create"),
     );
-  }
-
-  async scaleInferenceDeployment(
-    deploymentId: string,
-    input: InferenceDeploymentScaleRequest,
-    signal?: AbortSignal,
-  ): Promise<InferenceDeploymentRecord> {
-    if (this.forceDemo) throw new ApiError("Demo mode cannot scale inference deployments", 400);
-    return this.request<InferenceDeploymentRecord>(
-      `/inference/deployments/${encodeURIComponent(deploymentId)}/scale`,
-      {
-        method: "POST",
-        body: JSON.stringify(input),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
+  updateInferenceDeployment = (id: string, b: T.InferenceDeploymentUpdateRequest, sig?: Sig) =>
+    this.inf<InfRec>("PATCH", `/inference/deployments/${enc(id)}`, "update inference deployments", sig, b);
+  scaleInferenceDeployment = (id: string, b: T.InferenceDeploymentScaleRequest, sig?: Sig) =>
+    this.inf<InfRec>("POST", `/inference/deployments/${enc(id)}/scale`, "scale inference deployments", sig, b);
+  pauseInferenceDeployment = (id: string, sig?: Sig) =>
+    this.inf<InfRec>("POST", `/inference/deployments/${enc(id)}/pause`, "pause inference deployments", sig);
+  resumeInferenceDeployment = (id: string, sig?: Sig) =>
+    this.inf<InfRec>("POST", `/inference/deployments/${enc(id)}/resume`, "resume inference deployments", sig);
+  deleteInferenceDeployment = async (id: string, sig?: Sig): Promise<void> => {
+    await this.inf("DELETE", `/inference/deployments/${enc(id)}`, "delete inference deployments", sig);
+  };
+  revealInferenceApiKey = (id: string, sig?: Sig) =>
+    this.inf<InfKey>("POST", `/inference/deployments/${enc(id)}/api-key/reveal`, "reveal inference API keys", sig);
+  rotateInferenceApiKey = (id: string, apiKey?: string, sig?: Sig) =>
+    this.inf<InfKey>(
+      "POST",
+      `/inference/deployments/${enc(id)}/api-key/rotate`,
+      "rotate inference API keys",
+      sig,
+      apiKey ? { api_key: apiKey } : {},
     );
-  }
-
-  async pauseInferenceDeployment(deploymentId: string, signal?: AbortSignal): Promise<InferenceDeploymentRecord> {
-    if (this.forceDemo) throw new ApiError("Demo mode cannot pause inference deployments", 400);
-    return this.request<InferenceDeploymentRecord>(
-      `/inference/deployments/${encodeURIComponent(deploymentId)}/pause`,
-      { method: "POST", signal },
-      TRACKING_READ_TIMEOUT_MS,
+  drainInferenceReplica = (id: string, replicaId: string, reason = "operator requested graceful drain", sig?: Sig) =>
+    this.inf<T.InferenceReplicaRecord>(
+      "POST",
+      `/inference/deployments/${enc(id)}/replicas/${enc(replicaId)}/drain`,
+      "drain inference replicas",
+      sig,
+      { reason },
     );
-  }
-
-  async resumeInferenceDeployment(deploymentId: string, signal?: AbortSignal): Promise<InferenceDeploymentRecord> {
-    if (this.forceDemo) throw new ApiError("Demo mode cannot resume inference deployments", 400);
-    return this.request<InferenceDeploymentRecord>(
-      `/inference/deployments/${encodeURIComponent(deploymentId)}/resume`,
-      { method: "POST", signal },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  async deleteInferenceDeployment(deploymentId: string, signal?: AbortSignal): Promise<void> {
-    if (this.forceDemo) throw new ApiError("Demo mode cannot delete inference deployments", 400);
-    await this.request<unknown>(
-      `/inference/deployments/${encodeURIComponent(deploymentId)}`,
-      { method: "DELETE", signal },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  async revealInferenceApiKey(deploymentId: string, signal?: AbortSignal): Promise<InferenceApiKeyResponse> {
-    if (this.forceDemo) throw new ApiError("Demo mode cannot reveal inference API keys", 400);
-    return this.request<InferenceApiKeyResponse>(
-      `/inference/deployments/${encodeURIComponent(deploymentId)}/api-key/reveal`,
-      { method: "POST", signal },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  async rotateInferenceApiKey(
-    deploymentId: string,
-    apiKey?: string,
-    signal?: AbortSignal,
-  ): Promise<InferenceApiKeyResponse> {
-    if (this.forceDemo) throw new ApiError("Demo mode cannot rotate inference API keys", 400);
-    return this.request<InferenceApiKeyResponse>(
-      `/inference/deployments/${encodeURIComponent(deploymentId)}/api-key/rotate`,
-      {
-        method: "POST",
-        body: JSON.stringify(apiKey ? { api_key: apiKey } : {}),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
-
-  async drainInferenceReplica(
-    deploymentId: string,
-    replicaId: string,
-    reason = "operator requested graceful drain",
-    signal?: AbortSignal,
-  ): Promise<InferenceReplicaRecord> {
-    if (this.forceDemo) throw new ApiError("Demo mode cannot drain inference replicas", 400);
-    return this.request<InferenceReplicaRecord>(
-      `/inference/deployments/${encodeURIComponent(deploymentId)}/replicas/${encodeURIComponent(replicaId)}/drain`,
-      {
-        method: "POST",
-        body: JSON.stringify({ reason }),
-        signal,
-      },
-      TRACKING_READ_TIMEOUT_MS,
-    );
-  }
 }
 
 export const apiClient = new EyvanApiClient();
