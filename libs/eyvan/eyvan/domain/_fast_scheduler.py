@@ -3,14 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Optional PyO3 ``eyvancore`` accelerator adapter for :class:`eyvan.domain.scheduler.Scheduler`.
-
-When the optional ``eyvancore`` native extension is installed, :class:`FastScheduler`
-dispatches scheduling snapshots once per pass across FFI with the GIL released and
-reconstructs exact Eyvan domain result objects. When ``eyvancore`` is absent (or a
-caller uses a non-default Decimal rounding mode), it falls back transparently to the
-pure-Python reference :class:`~eyvan.domain.scheduler.Scheduler`.
-"""
+"""Optional PyO3 ``eyvancore`` accelerator adapter for :class:`eyvan.domain.scheduler.Scheduler`."""
 
 from __future__ import annotations
 
@@ -41,36 +34,17 @@ from .models import (
 )
 from .scheduler import Scheduler
 
-_RawResources: tp.TypeAlias = list[tuple[str, str]]
-_RawCheckpointPolicy: tp.TypeAlias = tuple[str, int, int | None, bool]
+_RawRes: tp.TypeAlias = list[tuple[str, str]]
+_RawCP: tp.TypeAlias = tuple[str, int, int | None, bool]
 _RawLease: tp.TypeAlias = tuple[
-    str,
-    str,
-    int,
-    tuple[str, str, str],
-    str,
-    _RawResources,
-    int,
-    str,
-    str,
-    _RawResources,
-    _RawCheckpointPolicy,
-    bool,
-    int,
-    tuple[int, ...],
+    str, str, int, tuple[str, str, str], str, _RawRes, int, str, str, _RawRes, _RawCP, bool, int, tuple[int, ...]
 ]
 _RawScore: tp.TypeAlias = tuple[int, int, int, int, int, bool, str, str, str]
 _RawPlacement: tp.TypeAlias = tuple[str, _RawLease, _RawScore, list[_RawLease]]
 _RawVictim: tp.TypeAlias = tuple[str, str, str, int]
 _RawPreemption: tp.TypeAlias = tuple[str, str, list[_RawVictim], _RawLease, _RawScore]
-_RawCellInfeasibility: tp.TypeAlias = tuple[str, str, str]
-_RawInfeasibility: tp.TypeAlias = tuple[str, str, str, list[_RawCellInfeasibility]]
-_RawScheduleResult: tp.TypeAlias = tuple[
-    list[_RawPlacement],
-    list[_RawPreemption],
-    list[_RawInfeasibility],
-    list[str],
-]
+_RawInfeas: tp.TypeAlias = tuple[str, str, str, list[tuple[str, str, str]]]
+_RawResult: tp.TypeAlias = tuple[list[_RawPlacement], list[_RawPreemption], list[_RawInfeas], list[str]]
 
 
 class _EyvanCoreModule(tp.Protocol):
@@ -85,171 +59,87 @@ class _EyvanCoreModule(tp.Protocol):
         quotas: tp.Iterable[Quota] = (),
         budgets: tp.Iterable[Budget] = (),
         prec: int = 28,
-    ) -> _RawScheduleResult: ...
+    ) -> _RawResult: ...
 
 
 def _load_native() -> _EyvanCoreModule | None:
-    """Import ``eyvancore`` if installed, returning ``None`` when unavailable."""
-
     try:
         module = importlib.import_module("eyvancore")
     except ImportError:
         return None
-    if not hasattr(module, "schedule_snapshot"):
-        return None
-    return tp.cast(_EyvanCoreModule, module)
+    return tp.cast(_EyvanCoreModule, module) if hasattr(module, "schedule_snapshot") else None
 
 
 def is_eyvancore_available() -> bool:
     """Return whether the optional native ``eyvancore`` extension is importable."""
-
     return _load_native() is not None
 
 
 def eyvancore_version() -> str | None:
     """Return the loaded ``eyvancore`` version string, or ``None`` if unavailable."""
-
     module = _load_native()
-    if module is None:
-        return None
-    return str(getattr(module, "__version__", ""))
+    return None if module is None else str(getattr(module, "__version__", ""))
 
 
-def _materialize_resources(pairs: _RawResources) -> ResourceVector:
-    if not pairs:
-        return ResourceVector()
-    return ResourceVector((name, Decimal(value)) for name, value in pairs)
+def _res(pairs: _RawRes) -> ResourceVector:
+    return ResourceVector((name, Decimal(val)) for name, val in pairs) if pairs else ResourceVector()
 
 
-def _materialize_lease(raw: _RawLease) -> CapacityLease:
-    (
-        lease_id,
-        workload_id,
-        attempt,
-        (tenant_id, project_id, principal_id),
-        cell_id,
-        resources,
-        priority,
-        hourly_cost,
-        reserved_cost,
-        resource_hours,
-        (cp_mode, cp_grace, cp_interval, cp_forced),
-        revocable,
-        fencing_epoch,
-        tpu_chips,
-    ) = raw
+def _lease(raw: _RawLease) -> CapacityLease:
+    lid, wid, att, ident, cid, res, prio, hourly, reserved, hours, cp, rev, epoch, chips = raw
     return CapacityLease(
-        lease_id=lease_id,
-        workload_id=workload_id,
-        attempt=attempt,
-        identity=WorkloadIdentity(tenant_id, project_id, principal_id),
-        cell_id=cell_id,
-        resources=_materialize_resources(resources),
-        priority=PriorityBand(priority),
-        hourly_cost=Decimal(hourly_cost),
-        reserved_cost=Decimal(reserved_cost),
-        resource_hours_reserved=_materialize_resources(resource_hours),
-        checkpoint_policy=CheckpointPolicy(
-            mode=CheckpointMode(cp_mode),
-            grace_period_seconds=cp_grace,
-            checkpoint_interval_seconds=cp_interval,
-            allow_forced_termination=cp_forced,
-        ),
-        revocable=revocable,
-        fencing_epoch=fencing_epoch,
-        tpu_chips=tpu_chips,
+        lid,
+        wid,
+        att,
+        WorkloadIdentity(*ident),
+        cid,
+        _res(res),
+        PriorityBand(prio),
+        Decimal(hourly),
+        Decimal(reserved),
+        _res(hours),
+        CheckpointPolicy(CheckpointMode(cp[0]), cp[1], cp[2], cp[3]),
+        rev,
+        epoch,
+        chips,
     )
 
 
-def _materialize_score(raw: _RawScore) -> PlacementScore:
-    (
-        preferred_cell_rank,
-        preferred_label_misses,
-        route_priority,
-        capacity_class_rank,
-        startup_latency_seconds,
-        cost_unknown,
-        estimated_cost,
-        fractional_waste,
-        cell_id,
-    ) = raw
-    return PlacementScore(
-        preferred_cell_rank=preferred_cell_rank,
-        preferred_label_misses=preferred_label_misses,
-        route_priority=route_priority,
-        capacity_class_rank=capacity_class_rank,
-        startup_latency_seconds=startup_latency_seconds,
-        cost_unknown=cost_unknown,
-        estimated_cost=Decimal(estimated_cost),
-        fractional_waste=Decimal(fractional_waste),
-        cell_id=cell_id,
-    )
+def _score(raw: _RawScore) -> PlacementScore:
+    return PlacementScore(raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], Decimal(raw[6]), Decimal(raw[7]), raw[8])
 
 
-def _materialize_result(raw: _RawScheduleResult) -> SchedulingResult:
-    raw_placements, raw_preemptions, raw_infeasibilities, considered_order = raw
-    placements = tuple(
-        PlacementDecision(
-            workload_id=workload_id,
-            lease=_materialize_lease(lease),
-            score=_materialize_score(score),
-            member_leases=tuple(_materialize_lease(member) for member in members),
-        )
-        for workload_id, lease, score, members in raw_placements
-    )
-    preemptions = tuple(
-        PreemptionPlan(
-            workload_id=workload_id,
-            cell_id=cell_id,
-            victims=tuple(
-                PreemptionVictim(
-                    lease_id=v_lease_id,
-                    workload_id=v_workload_id,
-                    action=PreemptionActionKind(v_action),
-                    grace_period_seconds=v_grace,
-                )
-                for v_lease_id, v_workload_id, v_action, v_grace in victims
-            ),
-            replacement_lease=_materialize_lease(replacement),
-            score=_materialize_score(score),
-        )
-        for workload_id, cell_id, victims, replacement, score in raw_preemptions
-    )
-    infeasibilities = tuple(
-        Infeasibility(
-            workload_id=workload_id,
-            code=InfeasibilityCode(code),
-            message=message,
-            cells=tuple(
-                CellInfeasibility(
-                    cell_id=c_id,
-                    code=InfeasibilityCode(c_code),
-                    message=c_msg,
-                )
-                for c_id, c_code, c_msg in cells
-            ),
-        )
-        for workload_id, code, message, cells in raw_infeasibilities
-    )
+def _materialize_result(raw: _RawResult) -> SchedulingResult:
+    raw_p, raw_pre, raw_inf, order = raw
     return SchedulingResult(
-        placements=placements,
-        preemptions=preemptions,
-        infeasibilities=infeasibilities,
-        considered_order=tuple(considered_order),
+        tuple(
+            PlacementDecision(wid, _lease(ls), _score(sc), tuple(_lease(m) for m in mem)) for wid, ls, sc, mem in raw_p
+        ),
+        tuple(
+            PreemptionPlan(
+                wid,
+                cid,
+                tuple(PreemptionVictim(lid, vwid, PreemptionActionKind(a), g) for lid, vwid, a, g in victims),
+                _lease(repl),
+                _score(sc),
+            )
+            for wid, cid, victims, repl, sc in raw_pre
+        ),
+        tuple(
+            Infeasibility(
+                wid,
+                InfeasibilityCode(code),
+                msg,
+                tuple(CellInfeasibility(cid, InfeasibilityCode(cc), cm) for cid, cc, cm in cs),
+            )
+            for wid, code, msg, cs in raw_inf
+        ),
+        tuple(order),
     )
 
 
 class FastScheduler(Scheduler):
-    """Drop-in :class:`Scheduler` subclass backed by ``eyvancore`` when installed.
-
-    Args:
-        currency: Currency represented by cell unit prices.
-        use_native: Backend selection policy:
-            - ``None`` (default): automatically use ``eyvancore`` when importable,
-              otherwise fall back to pure-Python :class:`Scheduler`.
-            - ``True``: require ``eyvancore`` (raises :class:`RuntimeError` if absent).
-            - ``False``: force pure-Python :class:`Scheduler`.
-    """
+    """Drop-in :class:`Scheduler` subclass backed by ``eyvancore`` when installed."""
 
     def __init__(self, *, currency: str = "USD", use_native: bool | None = None) -> None:
         super().__init__(currency=currency)
@@ -266,13 +156,11 @@ class FastScheduler(Scheduler):
     @property
     def using_native(self) -> bool:
         """Return whether this scheduler instance dispatches to ``eyvancore``."""
-
         return self._native is not None
 
     @property
     def backend(self) -> tp.Literal["eyvancore", "python"]:
         """Return the active scheduling backend name."""
-
         return "eyvancore" if self._native is not None else "python"
 
     def schedule(
@@ -284,33 +172,12 @@ class FastScheduler(Scheduler):
         quotas: tp.Iterable[Quota] = (),
         budgets: tp.Iterable[Budget] = (),
     ) -> SchedulingResult:
-        if self._native is None:
-            return super().schedule(
-                workloads,
-                cells,
-                leases=leases,
-                quotas=quotas,
-                budgets=budgets,
-            )
-        context = getcontext()
-        if context.rounding != ROUND_HALF_EVEN:
-            return super().schedule(
-                workloads,
-                cells,
-                leases=leases,
-                quotas=quotas,
-                budgets=budgets,
-            )
-        raw = self._native.schedule_snapshot(
-            self._currency,
-            workloads,
-            cells,
-            leases,
-            quotas,
-            budgets,
-            context.prec,
+        ctx = getcontext()
+        if self._native is None or ctx.rounding != ROUND_HALF_EVEN:
+            return super().schedule(workloads, cells, leases=leases, quotas=quotas, budgets=budgets)
+        return _materialize_result(
+            self._native.schedule_snapshot(self._currency, workloads, cells, leases, quotas, budgets, ctx.prec)
         )
-        return _materialize_result(raw)
 
 
 __all__ = ("FastScheduler", "eyvancore_version", "is_eyvancore_available")

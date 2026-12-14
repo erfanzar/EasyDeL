@@ -11,31 +11,25 @@ import hmac
 import json
 import re
 import secrets
+import typing as tp
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from eyvan._internal.json_types import JsonObject, is_json_object
 from eyvan._internal.owner_only_store import OwnerOnlyFileStore
+from eyvan.capacity.providers._common import normalize_content_addressed_gcs_uri, parse_gcs_uri
 from eyvan.capacity.providers.gcp.runtime.binary_bootstrap import (
     NativeWorkerBinaryError,
     normalize_native_worker_binary_uri,
 )
 
 DEFAULT_GCP_NATIVE_RUNTIME_PROFILE_PATH = Path("~/.eyvan/gcp-native-runtime.json")
-#: Where the profile-owned local agent keeps its fleet-state document when the
-#: operator did not name one. A local plane and its local agent are the same
-#: machine, so the document needs no bucket: keeping it on the local filesystem
-#: means a GCS or CLI failure can never stop the agent from recording that
-#: capacity it is already paying for exists. An
-#: explicit ``EYVAN_FLEET_STATE_URI`` still wins.
 DEFAULT_GCP_NATIVE_FLEET_STATE_PATH = Path("~/.eyvan/gcp-native-fleet-state.json")
 GCP_NATIVE_RUNTIME_PROFILE_SCHEMA = "eyvan.gcp-native-runtime-profile"
 GCP_NATIVE_RUNTIME_PROFILE_VERSION = 1
 
 _GCP_PROJECT_ID = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
-_GCS_BUCKET = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{1,61}[a-z0-9])?$")
 _WHEEL_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _WHEEL_FILENAME = re.compile(
     r"^(?P<distribution>[A-Za-z0-9]+(?:[A-Za-z0-9_.]*[A-Za-z0-9])?)-"
@@ -45,6 +39,18 @@ _WHEEL_FILENAME = re.compile(
     r"(?P<abi_tag>[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)-"
     r"(?P<platform_tag>[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)\.whl$"
 )
+_PROFILE_KEYS = frozenset(
+    {
+        "schema",
+        "version",
+        "project_id",
+        "artifact_root_uri",
+        "agent_shared_secret",
+        "native_worker_root_secret",
+        "native_worker_wheel_uri",
+        "native_worker_binary_uri",
+    }
+)
 _MAX_PROFILE_BYTES = 64 * 1024
 _SECRET_BYTES = 32
 
@@ -53,13 +59,21 @@ class GcpNativeRuntimeProfileError(ValueError):
     """A native GCP runtime profile is invalid, unsafe, or cannot be persisted."""
 
 
+def _normalize_profile_uris(
+    project_id: str, artifact_root_uri: str, wheel_uri: str | None, binary_uri: str | None
+) -> tuple[str, str, str | None, str | None]:
+    proj = _validate_project_id(project_id)
+    root = _normalize_artifact_root_uri(artifact_root_uri)
+    wheel = _normalize_native_worker_wheel_uri(wheel_uri, artifact_root_uri=root)
+    try:
+        binary = normalize_native_worker_binary_uri(binary_uri, artifact_root_uri=root)
+    except NativeWorkerBinaryError as exc:
+        raise GcpNativeRuntimeProfileError(str(exc)) from exc
+    return proj, root, wheel, binary
+
+
 @dataclass(frozen=True, slots=True)
 class GcpNativeRuntimeProfile:
-    """One owner's GCP runtime identity and private native-worker bootstrap secrets.
-
-    This document is intentionally separate from public fleet and autoscale YAML.
-    """
-
     project_id: str
     artifact_root_uri: str
     agent_shared_secret: str = field(repr=False)
@@ -69,8 +83,6 @@ class GcpNativeRuntimeProfile:
     version: int = GCP_NATIVE_RUNTIME_PROFILE_VERSION
 
     def __post_init__(self) -> None:
-        """Normalize and validate every persisted runtime profile value."""
-
         if (
             isinstance(self.version, bool)
             or not isinstance(self.version, int)
@@ -79,38 +91,23 @@ class GcpNativeRuntimeProfile:
             raise GcpNativeRuntimeProfileError(
                 f"native GCP runtime profile version must be {GCP_NATIVE_RUNTIME_PROFILE_VERSION}"
             )
-        object.__setattr__(self, "project_id", _validate_project_id(self.project_id))
-        artifact_root_uri = _normalize_artifact_root_uri(self.artifact_root_uri)
-        object.__setattr__(self, "artifact_root_uri", artifact_root_uri)
-        object.__setattr__(
-            self,
-            "agent_shared_secret",
-            _validate_secret(self.agent_shared_secret, "agent shared secret"),
+        proj, root, wheel, binary = _normalize_profile_uris(
+            self.project_id, self.artifact_root_uri, self.native_worker_wheel_uri, self.native_worker_binary_uri
         )
-        object.__setattr__(
-            self,
-            "native_worker_root_secret",
-            _validate_secret(self.native_worker_root_secret, "native worker root secret"),
-        )
-        object.__setattr__(
-            self,
-            "native_worker_wheel_uri",
-            _normalize_native_worker_wheel_uri(self.native_worker_wheel_uri, artifact_root_uri=artifact_root_uri),
-        )
-        try:
-            normalized_binary_uri = normalize_native_worker_binary_uri(
-                self.native_worker_binary_uri, artifact_root_uri=artifact_root_uri
-            )
-        except NativeWorkerBinaryError as exc:
-            raise GcpNativeRuntimeProfileError(str(exc)) from exc
-        object.__setattr__(self, "native_worker_binary_uri", normalized_binary_uri)
+        for attr, val in (
+            ("project_id", proj),
+            ("artifact_root_uri", root),
+            ("agent_shared_secret", _validate_secret(self.agent_shared_secret, "agent shared secret")),
+            ("native_worker_root_secret", _validate_secret(self.native_worker_root_secret, "native worker root secret")),
+            ("native_worker_wheel_uri", wheel),
+            ("native_worker_binary_uri", binary),
+        ):
+            object.__setattr__(self, attr, val)
         if self.agent_shared_secret == self.native_worker_root_secret:
             raise GcpNativeRuntimeProfileError("agent and native worker secrets must be distinct")
 
     def as_document(self) -> JsonObject:
-        """Return the versioned JSON document persisted by the profile store."""
-
-        document: JsonObject = {
+        doc: JsonObject = {
             "schema": GCP_NATIVE_RUNTIME_PROFILE_SCHEMA,
             "version": self.version,
             "project_id": self.project_id,
@@ -120,75 +117,42 @@ class GcpNativeRuntimeProfile:
             "native_worker_wheel_uri": self.native_worker_wheel_uri,
         }
         if self.native_worker_binary_uri is not None:
-            document["native_worker_binary_uri"] = self.native_worker_binary_uri
-        return document
+            doc["native_worker_binary_uri"] = self.native_worker_binary_uri
+        return doc
 
     @property
     def fleet_state_uri(self) -> str:
-        """Return the GCS state document URI derived from this profile's artifact root.
-
-        This remains the right default for a *remote* head whose agent's disk is
-        not durable. The profile-owned local agent defaults to
-        ``DEFAULT_GCP_NATIVE_FLEET_STATE_PATH`` instead (see
-        ``EyvanSettings.from_gcp_native_runtime_profile``).
-        """
-
         return f"{self.artifact_root_uri}/control-plane/fleet-state.json"
 
     @property
     def native_worker_public_ingress_tag(self) -> str:
-        """Return the stable opaque network tag for this profile's public workers.
-
-        The HMAC keeps the durable worker-root secret out of both GCP resource
-        names and logs while ensuring independent local profiles never contend
-        for the same narrow ingress rule.
-        """
-
-        message = f"eyvan-native-worker-ingress:v1:{self.project_id}".encode()
-        digest = hmac.new(self.native_worker_root_secret.encode(), message, sha256).hexdigest()[:24]
-        return f"eyvan-nw-{digest}"
+        msg = f"eyvan-native-worker-ingress:v1:{self.project_id}".encode()
+        return f"eyvan-nw-{hmac.new(self.native_worker_root_secret.encode(), msg, sha256).hexdigest()[:24]}"
 
     @classmethod
     def from_document(cls, document: JsonObject) -> GcpNativeRuntimeProfile:
-        """Validate one strict versioned JSON profile document."""
-
-        expected_keys = {
-            "schema",
-            "version",
-            "project_id",
-            "artifact_root_uri",
-            "agent_shared_secret",
-            "native_worker_root_secret",
-            "native_worker_wheel_uri",
-            "native_worker_binary_uri",
-        }
-        unexpected = sorted(set(document).difference(expected_keys))
-        if unexpected:
+        if unexpected := sorted(set(document) - _PROFILE_KEYS):
             raise GcpNativeRuntimeProfileError(
                 f"native GCP runtime profile contains unsupported field(s): {', '.join(unexpected)}"
             )
-        schema = _required_document_string(document, "schema")
-        if schema != GCP_NATIVE_RUNTIME_PROFILE_SCHEMA:
+        if _doc_str(document, "schema") != GCP_NATIVE_RUNTIME_PROFILE_SCHEMA:
             raise GcpNativeRuntimeProfileError(
                 f"native GCP runtime profile schema must be {GCP_NATIVE_RUNTIME_PROFILE_SCHEMA!r}"
             )
-        version = document.get("version")
-        if isinstance(version, bool) or not isinstance(version, int):
+        if isinstance(ver := document.get("version"), bool) or not isinstance(ver, int):
             raise GcpNativeRuntimeProfileError("native GCP runtime profile version must be an integer")
         return cls(
-            project_id=_required_document_string(document, "project_id"),
-            artifact_root_uri=_required_document_string(document, "artifact_root_uri"),
-            agent_shared_secret=_required_document_string(document, "agent_shared_secret"),
-            native_worker_root_secret=_required_document_string(document, "native_worker_root_secret"),
-            native_worker_wheel_uri=_optional_document_string(document, "native_worker_wheel_uri"),
-            native_worker_binary_uri=_optional_document_string(document, "native_worker_binary_uri"),
-            version=version,
+            project_id=_doc_str(document, "project_id"),
+            artifact_root_uri=_doc_str(document, "artifact_root_uri"),
+            agent_shared_secret=_doc_str(document, "agent_shared_secret"),
+            native_worker_root_secret=_doc_str(document, "native_worker_root_secret"),
+            native_worker_wheel_uri=_doc_str(document, "native_worker_wheel_uri", optional=True),
+            native_worker_binary_uri=_doc_str(document, "native_worker_binary_uri", optional=True),
+            version=ver,
         )
 
 
 class GcpNativeRuntimeProfileStore:
-    """Read and atomically write one owner-only native GCP runtime profile."""
-
     def __init__(self, path: Path | str = DEFAULT_GCP_NATIVE_RUNTIME_PROFILE_PATH):
         self._store = OwnerOnlyFileStore(
             path,
@@ -201,16 +165,8 @@ class GcpNativeRuntimeProfileStore:
         self.path = self._store.path
 
     def load(self) -> GcpNativeRuntimeProfile:
-        """Load a validated profile without creating any local state.
-
-        Raises:
-            FileNotFoundError: The owner has not initialized a native GCP runtime profile.
-            GcpNativeRuntimeProfileError: The profile is unsafe, malformed, or unsupported.
-        """
-
-        payload = self._store.read_bytes()
         try:
-            decoded = json.loads(payload.decode("utf-8"))
+            decoded = json.loads(self._store.read_bytes().decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise GcpNativeRuntimeProfileError(
                 f"could not decode native GCP runtime profile {self.path}: {exc}"
@@ -220,8 +176,6 @@ class GcpNativeRuntimeProfileStore:
         return GcpNativeRuntimeProfile.from_document(decoded)
 
     def save(self, profile: GcpNativeRuntimeProfile) -> Path:
-        """Atomically replace the profile after validating its private storage location."""
-
         if not isinstance(profile, GcpNativeRuntimeProfile):
             raise GcpNativeRuntimeProfileError("native GCP runtime profile store requires a GcpNativeRuntimeProfile")
         self._store.prepare_parent_directory()
@@ -237,23 +191,11 @@ class GcpNativeRuntimeProfileStore:
         native_worker_wheel_uri: str | None = None,
         native_worker_binary_uri: str | None = None,
     ) -> GcpNativeRuntimeProfile:
-        """Create a new profile with two independent cryptographically random secrets.
-
-        The method never overwrites an existing profile, preventing an accidental
-        credential rotation. Use :meth:`save` only for an explicit replacement.
-        """
-
-        agent_shared_secret = _new_secret()
-        native_worker_root_secret = _new_secret()
-        while native_worker_root_secret == agent_shared_secret:
-            native_worker_root_secret = _new_secret()
+        agent_sec = secrets.token_urlsafe(_SECRET_BYTES)
+        while (worker_sec := secrets.token_urlsafe(_SECRET_BYTES)) == agent_sec:
+            pass
         profile = GcpNativeRuntimeProfile(
-            project_id=project_id,
-            artifact_root_uri=artifact_root_uri,
-            agent_shared_secret=agent_shared_secret,
-            native_worker_root_secret=native_worker_root_secret,
-            native_worker_wheel_uri=native_worker_wheel_uri,
-            native_worker_binary_uri=native_worker_binary_uri,
+            project_id, artifact_root_uri, agent_sec, worker_sec, native_worker_wheel_uri, native_worker_binary_uri
         )
         self._store.prepare_parent_directory()
         self._store.create_exclusive(_encode_profile(profile), validate_on_exists=True)
@@ -267,73 +209,39 @@ class GcpNativeRuntimeProfileStore:
         native_worker_wheel_uri: str | None = None,
         native_worker_binary_uri: str | None = None,
     ) -> GcpNativeRuntimeProfile:
-        """Load the stable profile, creating it once when it is absent."""
-
-        normalized_project_id = _validate_project_id(project_id)
-        normalized_artifact_root_uri = _normalize_artifact_root_uri(artifact_root_uri)
-        normalized_native_worker_wheel_uri = _normalize_native_worker_wheel_uri(
-            native_worker_wheel_uri,
-            artifact_root_uri=normalized_artifact_root_uri,
+        norm_proj, norm_root, norm_wheel, norm_bin = _normalize_profile_uris(
+            project_id, artifact_root_uri, native_worker_wheel_uri, native_worker_binary_uri
         )
-        try:
-            normalized_native_worker_binary_uri = normalize_native_worker_binary_uri(
-                native_worker_binary_uri,
-                artifact_root_uri=normalized_artifact_root_uri,
-            )
-        except NativeWorkerBinaryError as exc:
-            raise GcpNativeRuntimeProfileError(str(exc)) from exc
         try:
             existing = self.load()
         except FileNotFoundError:
             try:
                 return self.create(
-                    project_id=normalized_project_id,
-                    artifact_root_uri=normalized_artifact_root_uri,
-                    native_worker_wheel_uri=normalized_native_worker_wheel_uri,
-                    native_worker_binary_uri=normalized_native_worker_binary_uri,
+                    project_id=norm_proj,
+                    artifact_root_uri=norm_root,
+                    native_worker_wheel_uri=norm_wheel,
+                    native_worker_binary_uri=norm_bin,
                 )
             except FileExistsError:
                 existing = self.load()
         if (
-            existing.project_id != normalized_project_id
-            or existing.artifact_root_uri != normalized_artifact_root_uri
-            or (
-                normalized_native_worker_wheel_uri is not None
-                and existing.native_worker_wheel_uri != normalized_native_worker_wheel_uri
-            )
-            or (
-                normalized_native_worker_binary_uri is not None
-                and existing.native_worker_binary_uri != normalized_native_worker_binary_uri
-            )
+            existing.project_id != norm_proj
+            or existing.artifact_root_uri != norm_root
+            or (norm_wheel is not None and existing.native_worker_wheel_uri != norm_wheel)
+            or (norm_bin is not None and existing.native_worker_binary_uri != norm_bin)
         ):
             raise GcpNativeRuntimeProfileError(
-                "existing native GCP runtime profile does not match the requested project, artifact root, "
-                "or worker wheel"
+                "existing native GCP runtime profile does not match the requested project, "
+                "artifact root, or worker wheel"
             )
         return existing
 
 
 def default_artifact_root_uri(project_id: str) -> str:
-    """Return the artifact root Eyvan manages for one project when none is named.
-
-    The bucket name derives entirely from the project ID, which is already
-    globally unique, so two operators of one project converge on the same root
-    and two projects never collide. :func:`GcpRuntimeBootstrap.ensure_artifact_bucket`
-    creates the bucket on first use -- an operator never hand-creates one.
-    """
-
     return f"gs://eyvan-{_validate_project_id(project_id)}"
 
 
-def _new_secret() -> str:
-    """Generate one high-entropy ASCII secret suitable for private profile storage."""
-
-    return secrets.token_urlsafe(_SECRET_BYTES)
-
-
 def _validate_project_id(value: str) -> str:
-    """Validate one canonical GCP project ID rather than a bucket URI or project number."""
-
     if not isinstance(value, str) or not _GCP_PROJECT_ID.fullmatch(value):
         raise GcpNativeRuntimeProfileError(
             "GCP project ID must be 6-30 lowercase letters, digits, or hyphens; it must start with a letter"
@@ -342,8 +250,6 @@ def _validate_project_id(value: str) -> str:
 
 
 def _validate_secret(value: str, name: str) -> str:
-    """Require a long non-empty ASCII secret without exposing its value in errors."""
-
     if not isinstance(value, str) or value != value.strip() or not value.isascii() or "\x00" in value or len(value) < 32:
         raise GcpNativeRuntimeProfileError(
             f"native GCP runtime {name} must be an ASCII secret of at least 32 characters"
@@ -352,106 +258,53 @@ def _validate_secret(value: str, name: str) -> str:
 
 
 def _normalize_artifact_root_uri(value: str) -> str:
-    """Validate and canonicalize a GCS bucket or bucket-prefix URI."""
-
-    bucket, path = _parse_gcs_uri(value, field_name="artifact root")
+    bucket, path = parse_gcs_uri(value, field_name="artifact root", error_cls=GcpNativeRuntimeProfileError)
     return f"gs://{bucket}" if path is None else f"gs://{bucket}/{path}"
 
 
 def validate_native_worker_wheel_filename(value: str) -> str:
-    """Validate one concrete PEP 427 wheel filename without accepting path syntax.
-
-    Native workers install this object directly with ``pip``. The content hash
-    therefore belongs in a parent directory, not in place of the wheel's
-    distribution/version/tag filename.
-    """
-
     if (
         not isinstance(value, str)
         or value != value.strip()
         or not value.isascii()
-        or "\x00" in value
-        or "/" in value
-        or "\\" in value
+        or any(c in value for c in ("\x00", "/", "\\"))
         or _WHEEL_FILENAME.fullmatch(value) is None
     ):
         raise GcpNativeRuntimeProfileError("native worker package must end with a concrete PEP 427 wheel filename")
     return value
 
 
-def _normalize_native_worker_wheel_uri(value: str | None, *, artifact_root_uri: str) -> str | None:
-    """Validate a staged wheel below the profile's immutable content-addressed GCS layout."""
-
-    if value is None:
-        return None
-    bucket, path = _parse_gcs_uri(value, field_name="native worker package")
-    root_bucket, root_path = _parse_gcs_uri(artifact_root_uri, field_name="artifact root")
-    if path is None or bucket != root_bucket:
-        raise GcpNativeRuntimeProfileError(
-            "native worker package must be a content-addressed object below this profile's artifact root"
-        )
-    root_segments = () if root_path is None else tuple(root_path.split("/"))
-    wheel_segments = tuple(path.split("/"))
-    expected_prefix = (*root_segments, "runtime", "wheels")
-    if len(wheel_segments) != len(expected_prefix) + 2 or wheel_segments[: len(expected_prefix)] != expected_prefix:
-        raise GcpNativeRuntimeProfileError(
-            "native worker package must use artifact-root/runtime/wheels/<sha256>/<wheel filename>.whl"
-        )
-    wheel_sha256, wheel_filename = wheel_segments[-2:]
-    if _WHEEL_SHA256.fullmatch(wheel_sha256) is None:
+def _validate_wheel_sha256(value: str) -> str:
+    if _WHEEL_SHA256.fullmatch(value) is None:
         raise GcpNativeRuntimeProfileError("native worker package must use a lowercase SHA-256 directory")
-    validate_native_worker_wheel_filename(wheel_filename)
-    return f"gs://{bucket}/{path}"
-
-
-def _parse_gcs_uri(value: str, *, field_name: str) -> tuple[str, str | None]:
-    """Parse a conservative GCS URI without accepting wildcards or shell-unsafe forms."""
-
-    if not isinstance(value, str) or value != value.strip() or not value or "\x00" in value:
-        raise GcpNativeRuntimeProfileError(f"{field_name} must be a non-empty gs://bucket[/prefix] URI")
-    parsed = urlsplit(value)
-    if parsed.scheme != "gs" or not parsed.netloc or parsed.query or parsed.fragment:
-        raise GcpNativeRuntimeProfileError(f"{field_name} must be a gs://bucket[/prefix] URI without query or fragment")
-    bucket = parsed.netloc
-    if not _GCS_BUCKET.fullmatch(bucket) or ".." in bucket or ".-" in bucket or "-." in bucket:
-        raise GcpNativeRuntimeProfileError(f"{field_name} has an invalid GCS bucket name")
-    raw_path = parsed.path.rstrip("/")
-    if not raw_path:
-        return bucket, None
-    if not raw_path.startswith("/"):
-        raise GcpNativeRuntimeProfileError(f"{field_name} must use a valid GCS object prefix")
-    segments = raw_path[1:].split("/")
-    if any(
-        not segment or segment in {".", ".."} or any(character in segment for character in ("\\", "*", "?", "[", "]"))
-        for segment in segments
-    ):
-        raise GcpNativeRuntimeProfileError(f"{field_name} must use a concrete GCS object prefix without wildcards")
-    return bucket, "/".join(segments)
-
-
-def _required_document_string(document: JsonObject, name: str) -> str:
-    """Read one required string field from an untrusted JSON profile document."""
-
-    value = document.get(name)
-    if not isinstance(value, str):
-        raise GcpNativeRuntimeProfileError(f"native GCP runtime profile field {name!r} must be a string")
     return value
 
 
-def _optional_document_string(document: JsonObject, name: str) -> str | None:
-    """Read one optional nullable string field from an untrusted JSON profile document."""
+def _normalize_native_worker_wheel_uri(value: str | None, *, artifact_root_uri: str) -> str | None:
+    return normalize_content_addressed_gcs_uri(
+        value,
+        artifact_root_uri=artifact_root_uri,
+        subdir="wheels",
+        label="native worker package",
+        layout_hint="artifact-root/runtime/wheels/<sha256>/<wheel filename>.whl",
+        error_cls=GcpNativeRuntimeProfileError,
+        validate_sha256=_validate_wheel_sha256,
+        validate_filename=validate_native_worker_wheel_filename,
+        strict_bucket_dots=True,
+    )
 
-    value = document.get(name)
-    if value is None:
+
+def _doc_str(document: JsonObject, name: str, *, optional: bool = False) -> tp.Any:
+    if (value := document.get(name)) is None and optional:
         return None
     if not isinstance(value, str):
-        raise GcpNativeRuntimeProfileError(f"native GCP runtime profile field {name!r} must be a string or null")
+        raise GcpNativeRuntimeProfileError(
+            f"native GCP runtime profile field {name!r} must be {'a string or null' if optional else 'a string'}"
+        )
     return value
 
 
 def _encode_profile(profile: GcpNativeRuntimeProfile) -> bytes:
-    """Encode a validated profile as deterministic UTF-8 JSON."""
-
     return (json.dumps(profile.as_document(), indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode("utf-8")
 
 
