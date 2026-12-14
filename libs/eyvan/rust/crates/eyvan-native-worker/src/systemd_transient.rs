@@ -28,10 +28,10 @@ use crate::executor::{
     parse_submission_spec, read_checkpoint_receipt_uri, record_bool, record_env_map,
     record_hash_name, record_nonempty_str, record_status, resolve_checkpoint_uri,
     rewrite_workload_entrypoint, sanitize_slug, setsid_pre_exec, supersede_timing,
-    validate_record_fence, validate_strict_env_entry, BoxFuture, DurableStateStore,
-    ExecutionBackend, ExecutorError, FenceInspection, FileLock, CHECKPOINT_RECEIPT_PATH_ENV,
-    CROSS_REGION_TRANSFER_BANNED_EXIT_CODE, CROSS_REGION_TRANSFER_BANNED_REASON,
-    RECLAIM_NOTICE_PATH_ENV,
+    validate_record_fence, validate_strict_env_entry, wrap_reclaim_safe_shell_entrypoint,
+    BoxFuture, DurableStateStore, ExecutionBackend, ExecutorError, FenceInspection, FileLock,
+    CHECKPOINT_RECEIPT_PATH_ENV, CROSS_REGION_TRANSFER_BANNED_EXIT_CODE,
+    CROSS_REGION_TRANSFER_BANNED_REASON, RECLAIM_NOTICE_PATH_ENV,
 };
 use crate::log_records::{parse_journal_json, parse_journal_json_with_host, LogPage};
 use crate::models::{
@@ -1437,10 +1437,11 @@ impl SystemdTransientServiceExecutor {
         if let Some(ref wd) = self.cfg.workload_directory {
             args.push(format!("--property=WorkingDirectory={}", wd.display()));
         }
+        let wrapped_entrypoint = wrap_reclaim_safe_shell_entrypoint(&staged_entrypoint);
         args.extend([
             "/bin/sh".into(),
             "-c".into(),
-            escape_systemd_exec_arg(&staged_entrypoint),
+            escape_systemd_exec_arg(&wrapped_entrypoint),
         ]);
 
         let res = self.runner.run(&args);
@@ -2212,9 +2213,12 @@ mod tests {
         assert_eq!(remote_id, "sd-job-1");
         let unit = systemd_unit_name(&remote_id).unwrap();
 
-        // Verify `$LR` was escaped to `$$LR` in systemd-run argv
+        // Verify `$LR` was escaped to `$$LR` and the shell wraps SIGUSR1 safely in systemd-run argv
         let launch_cmd = fake.commands.lock().unwrap()[0].clone();
-        assert_eq!(launch_cmd.last().unwrap(), "python train.py --lr $$LR");
+        assert_eq!(
+            launch_cmd.last().unwrap(),
+            "trap ':' USR1; python train.py --lr $$LR"
+        );
 
         // Status RUNNING + process_status reports cgroup PIDs
         assert_eq!(

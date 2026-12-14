@@ -38,9 +38,10 @@ use crate::executor::{
     parse_submission_spec, random_token_hex, read_checkpoint_receipt_uri, record_bool,
     record_env_map, record_hash_name, record_nonempty_str, record_status, resolve_checkpoint_uri,
     rewrite_workload_entrypoint, scrubbed_inherited_env, setsid_pre_exec, supersede_timing,
-    validate_record_fence, BoxFuture, DurableStateStore, ExecutionBackend, ExecutorError,
-    FenceInspection, FileLock, CHECKPOINT_RECEIPT_PATH_ENV, CROSS_REGION_TRANSFER_BANNED_EXIT_CODE,
-    CROSS_REGION_TRANSFER_BANNED_REASON, RECLAIM_NOTICE_PATH_ENV,
+    validate_record_fence, wrap_reclaim_safe_shell_entrypoint, BoxFuture, DurableStateStore,
+    ExecutionBackend, ExecutorError, FenceInspection, FileLock, CHECKPOINT_RECEIPT_PATH_ENV,
+    CROSS_REGION_TRANSFER_BANNED_EXIT_CODE, CROSS_REGION_TRANSFER_BANNED_REASON,
+    RECLAIM_NOTICE_PATH_ENV,
 };
 use crate::log_records::{LogPage, LogRecord, LogStream};
 use crate::models::{
@@ -263,8 +264,9 @@ impl LocalProcessExecutor {
         child_env.insert("PYTHONUNBUFFERED".into(), "1".into());
         child_env.extend(parsed.environment);
 
+        let wrapped = wrap_reclaim_safe_shell_entrypoint(&effective);
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", &effective])
+        cmd.args(["-c", &wrapped])
             .env_clear()
             .envs(&child_env)
             .stdin(Stdio::null())
@@ -1413,6 +1415,65 @@ mod tests {
         let captured = read_bounded_pipe(Some(std::io::Cursor::new(data)), 128).await;
         assert_eq!(captured.len(), 128);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn reclaim_sigusr1_lets_child_flush_checkpoint_under_non_exec_shell() {
+        let tmp = std::env::temp_dir().join(format!("eyvan-local-reclaim-{}", random_token_hex(6)));
+        fs::create_dir_all(&tmp).unwrap();
+        let exec = LocalProcessExecutor::new(tmp.clone(), None, None).unwrap();
+
+        let ready = tmp.join("ready.flag");
+        let py_script = format!(
+            "import json, os, signal, time; \
+             from pathlib import Path; \
+             got = False\n\
+             def h(_s, _f):\n    global got\n    got = True\n\
+             signal.signal(signal.SIGUSR1, h)\n\
+             Path({:?}).write_text('ready')\n\
+             deadline = time.monotonic() + 10.0\n\
+             while not got and time.monotonic() < deadline:\n    time.sleep(0.02)\n\
+             assert got\n\
+             time.sleep(0.15)\n\
+             Path(os.environ['EYVAN_CHECKPOINT_RECEIPT_PATH']).write_text(json.dumps({{'checkpoint_uri': 'gs://example-bucket/ckpt-shell-wrap'}}))\n",
+            ready.to_string_lossy()
+        );
+        // Compound command forces `/bin/sh` to remain alive as parent (matching Linux `dash`).
+        let cmd = format!(":; python3 -c '{}'; :", py_script.replace('\'', "'\"'\"'"));
+        let rid = exec
+            .submit(base_spec(&cmd, "job-reclaim-wrap"), ctx("kr-1", 1, "tr-1"))
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "child did not reach ready state");
+
+        let mut notice = Map::new();
+        notice.insert("reason".into(), json!("spot-reclaim"));
+        exec.notify_reclaim(&rid, notice, 30, ctx("kr-notice", 1, "tr-1"))
+            .unwrap();
+
+        let stop_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < stop_deadline {
+            if exec.status(&rid).unwrap().status == ExecutionWorkloadStatus::Stopped {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            exec.status(&rid).unwrap().status,
+            ExecutionWorkloadStatus::Stopped
+        );
+        assert_eq!(
+            exec.read_checkpoint_uri(&rid).as_deref(),
+            Some("gs://example-bucket/ckpt-shell-wrap")
+        );
+
+        exec.shutdown().await;
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -549,6 +549,19 @@ pub fn read_checkpoint_receipt_uri(path: &Path) -> Option<String> {
     (!uri.is_empty()).then(|| uri.to_string())
 }
 
+/// Wrap a `/bin/sh -c` workload entrypoint so the outer POSIX shell catches
+/// `SIGUSR1` with a no-op trap instead of terminating immediately.
+///
+/// Shells that do not implicitly `exec` simple commands (notably Debian/Ubuntu
+/// `dash`) otherwise die on `killpg(pgid, SIGUSR1)` / `systemctl kill --signal=SIGUSR1`
+/// before the foreground workload finishes writing its checkpoint receipt.
+/// Because a caught trap (`:`) is reset to `SIG_DFL` across `exec()`, child
+/// processes without a `SIGUSR1` handler keep normal default termination while
+/// workloads installing a handler receive `SIGUSR1` cleanly.
+pub fn wrap_reclaim_safe_shell_entrypoint(entrypoint: &str) -> String {
+    format!("trap ':' USR1; {entrypoint}")
+}
+
 pub fn resolve_checkpoint_uri(
     record: Option<&Map<String, Value>>,
     default_receipt: PathBuf,
