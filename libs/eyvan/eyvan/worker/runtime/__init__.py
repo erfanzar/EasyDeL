@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import importlib
 import typing as tp
 
 if tp.TYPE_CHECKING:
@@ -26,6 +27,24 @@ if tp.TYPE_CHECKING:
     )
     from eyvan.worker.runtime.systemd_transient import SystemdTransientServiceExecutor
 
+_EXPORTS: dict[str, str] = {
+    "CallableArtifact": "callables",
+    "dump_callable": "callables",
+    "load_callable": "callables",
+    "DockerContainerExecutor": "container",
+    "LocalProcessExecutor": "local_process",
+    "NativeGangExecutor": "native_gang",
+    "NativeGangMember": "native_gang",
+    "NativeRemoteExecutor": "native_remote",
+    "NativeSliceExecutor": "native_slice",
+    "SystemdTransientServiceExecutor": "systemd_transient",
+    "ConfiguredExecutionResolver": "registry",
+    "ExecutionDriverResolver": "registry",
+    "ExecutionRuntimeRegistry": "registry",
+    "available_execution_drivers": "registry",
+    "create_execution_driver": "registry",
+    "create_native_worker_app": "native_worker",
+}
 __all__ = (
     "CallableArtifact",
     "ConfiguredExecutionResolver",
@@ -45,79 +64,14 @@ __all__ = (
     "load_callable",
 )
 
-_Export = tp.TypeVar("_Export")
 
-
-def _cache_export(name: str, value: _Export) -> _Export:
-    """Cache one explicitly imported lazy runtime export."""
-
+def __getattr__(name: str) -> tp.Any:
+    if (module_name := _EXPORTS.get(name)) is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f"{__name__}.{module_name}"), name)
     globals()[name] = value
     return value
 
 
-def __getattr__(name: str):
-    """Load an execution surface only when code explicitly requests it."""
-
-    if name in {"CallableArtifact", "dump_callable", "load_callable"}:
-        import eyvan.worker.runtime.callables as callables
-
-        if name == "CallableArtifact":
-            return _cache_export(name, callables.CallableArtifact)
-        if name == "dump_callable":
-            return _cache_export(name, callables.dump_callable)
-        return _cache_export(name, callables.load_callable)
-    if name == "DockerContainerExecutor":
-        from eyvan.worker.runtime.container import DockerContainerExecutor
-
-        return _cache_export(name, DockerContainerExecutor)
-    if name == "LocalProcessExecutor":
-        from eyvan.worker.runtime.local_process import LocalProcessExecutor
-
-        return _cache_export(name, LocalProcessExecutor)
-    if name in {"NativeGangExecutor", "NativeGangMember"}:
-        import eyvan.worker.runtime.native_gang as native_gang
-
-        if name == "NativeGangExecutor":
-            return _cache_export(name, native_gang.NativeGangExecutor)
-        return _cache_export(name, native_gang.NativeGangMember)
-    if name == "NativeRemoteExecutor":
-        from eyvan.worker.runtime.native_remote import NativeRemoteExecutor
-
-        return _cache_export(name, NativeRemoteExecutor)
-    if name == "NativeSliceExecutor":
-        from eyvan.worker.runtime.native_slice import NativeSliceExecutor
-
-        return _cache_export(name, NativeSliceExecutor)
-    if name == "SystemdTransientServiceExecutor":
-        from eyvan.worker.runtime.systemd_transient import SystemdTransientServiceExecutor
-
-        return _cache_export(name, SystemdTransientServiceExecutor)
-    if name in {
-        "ConfiguredExecutionResolver",
-        "ExecutionDriverResolver",
-        "ExecutionRuntimeRegistry",
-        "available_execution_drivers",
-        "create_execution_driver",
-    }:
-        import eyvan.worker.runtime.registry as registry
-
-        if name == "ConfiguredExecutionResolver":
-            return _cache_export(name, registry.ConfiguredExecutionResolver)
-        if name == "ExecutionDriverResolver":
-            return _cache_export(name, registry.ExecutionDriverResolver)
-        if name == "ExecutionRuntimeRegistry":
-            return _cache_export(name, registry.ExecutionRuntimeRegistry)
-        if name == "available_execution_drivers":
-            return _cache_export(name, registry.available_execution_drivers)
-        return _cache_export(name, registry.create_execution_driver)
-    if name == "create_native_worker_app":
-        from eyvan.worker.runtime.native_worker import create_native_worker_app
-
-        return _cache_export(name, create_native_worker_app)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 def __dir__() -> list[str]:
-    """Expose lazy exports to interactive tooling."""
-
     return sorted({*globals(), *__all__})

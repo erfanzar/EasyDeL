@@ -5,28 +5,24 @@
 
 """Dependency-light protocol shared by native and OCI callable workers.
 
-This module deliberately imports no Eyvan package modules.  The OCI executor
-stages this exact file beside its runner, while the native worker imports it
-through the normal package path.  Keeping the format, integrity checks, rank
-ownership, and URI behavior here prevents the two execution paths from
-drifting.
+Staged standalone beside the OCI runner without installing ``eyvan``, so it only
+imports stdlib, ``cloudpickle``, and its declared staged siblings.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import hmac
-import http.client
 import inspect
 import json
 import os
+import shutil
 import sys
 import tempfile
-import time
 import typing as tp
-import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,32 +31,22 @@ from urllib.parse import unquote, urlsplit
 import cloudpickle
 
 try:  # staged OCI layout: siblings on sys.path, no package
-    # Sibling first, deliberately. This file is also executed as a bare module
-    # staged next to its siblings inside an OCI image, where importing ``eyvan``
-    # is not merely unavailable but forbidden -- the runner must see only the
-    # bridge, not the host environment. A package-first import would reach for
-    # ``eyvan`` on that path, and the fallback would not catch what a blocked
-    # package raises. Nothing can shadow this on a native worker: the module is
-    # already in ``sys.modules`` before any user workspace joins ``sys.path``.
-    from http_retry import HTTP_ATTEMPTS, RETRYABLE_HTTP_STATUS, retry_delay  # type: ignore[import-not-found]
+    from http_retry import urlopen_retry  # type: ignore[import-not-found]
     from plane_tls import control_plane_urlopen_options  # type: ignore[import-not-found]
 except ImportError:
     from eyvan._internal.plane_tls import control_plane_urlopen_options
-    from eyvan.worker.runtime.http_retry import HTTP_ATTEMPTS, RETRYABLE_HTTP_STATUS, retry_delay
+    from eyvan.worker.runtime.http_retry import urlopen_retry
 
 FORMAT_VERSION = 1
-"""Current callable and result artifact wire-format version."""
-
 _RESULT_MAGIC = b"EYVAN-CALLABLE-RESULT\n"
-
+_CACHE_MAX_FILES = 128
+_WORKSPACE_BASE_ANCHOR: Path | None = None
+_ACTIVE_WORKSPACE_PYTHON_PATHS: tuple[str, ...] = ()
 JsonValue: tp.TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
-"""Recursive JSON values accepted as decorated-callable arguments."""
 
 
 @dataclass(frozen=True, slots=True)
 class CallableArtifact:
-    """Serialized callable with compatibility and integrity metadata."""
-
     payload: bytes
     sha256: str
     python: str
@@ -70,34 +56,19 @@ class CallableArtifact:
 
 @dataclass(frozen=True, slots=True)
 class ReplicaContext:
-    """Validated rank metadata for one callable worker process."""
-
     index: int
     count: int
 
     @classmethod
     def from_environment(cls, environment: tp.Mapping[str, str]) -> ReplicaContext:
-        """Read either single-replica or native multihost rank metadata."""
-
         replica = cls._read_pair(environment, "EYVAN_REPLICA_INDEX", "EYVAN_REPLICA_COUNT")
-        distributed = cls._read_pair(
-            environment,
-            "EYVAN_DISTRIBUTED_PROCESS_ID",
-            "EYVAN_DISTRIBUTED_PROCESS_COUNT",
-        )
+        distributed = cls._read_pair(environment, "EYVAN_DISTRIBUTED_PROCESS_ID", "EYVAN_DISTRIBUTED_PROCESS_COUNT")
         if replica is not None and distributed is not None and replica != distributed:
             raise RuntimeError("Eyvan callable replica and distributed process metadata disagree")
-        return distributed or replica or cls(index=0, count=1)
+        return distributed or replica or cls(0, 1)
 
     @classmethod
-    def _read_pair(
-        cls,
-        environment: tp.Mapping[str, str],
-        index_name: str,
-        count_name: str,
-    ) -> ReplicaContext | None:
-        """Parse one paired rank/count environment contract."""
-
+    def _read_pair(cls, environment: tp.Mapping[str, str], index_name: str, count_name: str) -> ReplicaContext | None:
         raw_index = environment.get(index_name)
         raw_count = environment.get(count_name)
         if raw_index is None and raw_count is None:
@@ -111,105 +82,100 @@ class ReplicaContext:
             raise RuntimeError("Eyvan callable has invalid replica metadata") from exc
         if count < 1 or index < 0 or index >= count:
             raise RuntimeError("Eyvan callable has invalid replica metadata")
-        return cls(index=index, count=count)
+        return cls(index, count)
 
     @property
     def owns_result(self) -> bool:
-        """Return whether this replica persists the one durable job result."""
-
         return self.index == 0
 
 
 class GcsObjectTransfer(tp.Protocol):
-    """The small GCS boundary implemented by each execution environment."""
-
-    def read_object(self, bucket_name: str, object_name: str) -> bytes:
-        """Return one GCS object's bytes."""
-
-        ...
-
-    def write_object(self, bucket_name: str, object_name: str, payload: bytes) -> None:
-        """Persist one GCS object's bytes."""
-
-        ...
+    def read_object(self, bucket_name: str, object_name: str) -> bytes: ...
+    def write_object(self, bucket_name: str, object_name: str, payload: bytes) -> None: ...
 
 
 class ArtifactTransfer(tp.Protocol):
-    """Read callable and write result payloads through accepted URI schemes."""
+    def read(self, uri: str, *, token: str | None = None) -> bytes: ...
+    def write(self, uri: str, payload: bytes, *, token: str | None = None) -> None: ...
 
-    def read(self, uri: str, *, token: str | None = None) -> bytes:
-        """Read one payload."""
 
-        ...
+def _py_mm() -> str:
+    return f"{sys.version_info.major}.{sys.version_info.minor}"
 
-    def write(self, uri: str, payload: bytes, *, token: str | None = None) -> None:
-        """Write one payload."""
 
-        ...
+def _sign(payload: bytes, signing_key: bytes | None) -> str | None:
+    return hmac.new(signing_key, payload, hashlib.sha256).hexdigest() if signing_key else None
+
+
+def _verify_integrity(
+    payload: bytes, *, sha256: str, signature: str | None, signing_key: bytes | None, subject: str
+) -> None:
+    if not hmac.compare_digest(hashlib.sha256(payload).hexdigest(), sha256):
+        raise ValueError(f"{subject} digest mismatch")
+    if signing_key is not None:
+        expected = hmac.new(signing_key, payload, hashlib.sha256).hexdigest()
+        if not isinstance(signature, str) or not hmac.compare_digest(expected, signature):
+            raise ValueError(f"{subject} signature mismatch")
+
+
+def _check_header(
+    version: object,
+    python: object,
+    payload: bytes,
+    *,
+    sha256: str,
+    signature: str | None,
+    signing_key: bytes | None,
+    label: str,
+) -> None:
+    if version != FORMAT_VERSION:
+        raise ValueError(f"unsupported {label} format {version!r}")
+    if python != (cur := _py_mm()):
+        raise ValueError(f"{label} requires Python {python}; current runtime is {cur}")
+    _verify_integrity(payload, sha256=sha256, signature=signature, signing_key=signing_key, subject=f"{label} artifact")
 
 
 def dump_callable(fn: tp.Callable[..., object], *, signing_key: bytes | None = None) -> CallableArtifact:
-    """Serialize a callable for a trusted Eyvan project."""
-
     if not callable(fn):
         raise TypeError("callable workloads require a callable object")
     payload = cloudpickle.dumps(fn)
-    digest = hashlib.sha256(payload).hexdigest()
-    signature = hmac.new(signing_key, payload, hashlib.sha256).hexdigest() if signing_key else None
     return CallableArtifact(
-        payload=payload,
-        sha256=digest,
-        python=f"{sys.version_info.major}.{sys.version_info.minor}",
-        signature=signature,
+        payload, hashlib.sha256(payload).hexdigest(), _py_mm(), signature=_sign(payload, signing_key)
     )
 
 
-def load_callable(
-    artifact: CallableArtifact,
-    *,
-    signing_key: bytes | None = None,
-) -> tp.Callable[..., object]:
-    """Validate and deserialize one trusted callable artifact.
-
-    Deserialization executes pickle opcodes. Callers must enforce trusted
-    project policy before invoking this function.
-    """
-
-    if artifact.format_version != FORMAT_VERSION:
-        raise ValueError(f"unsupported callable format {artifact.format_version}")
-    current_python = f"{sys.version_info.major}.{sys.version_info.minor}"
-    if artifact.python != current_python:
-        raise ValueError(f"callable requires Python {artifact.python}; current runtime is {current_python}")
-    digest = hashlib.sha256(artifact.payload).hexdigest()
-    if not hmac.compare_digest(digest, artifact.sha256):
-        raise ValueError("callable artifact digest mismatch")
-    if signing_key is not None:
-        expected = hmac.new(signing_key, artifact.payload, hashlib.sha256).hexdigest()
-        if artifact.signature is None or not hmac.compare_digest(expected, artifact.signature):
-            raise ValueError("callable artifact signature mismatch")
-    loaded = cloudpickle.loads(artifact.payload)
-    if not callable(loaded):
+def load_callable(artifact: CallableArtifact, *, signing_key: bytes | None = None) -> tp.Callable[..., object]:
+    _check_header(
+        artifact.format_version,
+        artifact.python,
+        artifact.payload,
+        sha256=artifact.sha256,
+        signature=artifact.signature,
+        signing_key=signing_key,
+        label="callable",
+    )
+    if not callable(loaded := cloudpickle.loads(artifact.payload)):
         raise ValueError("callable artifact did not deserialize to a callable")
     return tp.cast(tp.Callable[..., object], loaded)
 
 
 def dump_result(value: object, *, signing_key: bytes | None = None) -> bytes:
-    """Serialize one Python result into a self-validating binary artifact."""
-
     payload = cloudpickle.dumps(value)
     header = {
         "format_version": FORMAT_VERSION,
-        "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "python": _py_mm(),
         "sha256": hashlib.sha256(payload).hexdigest(),
-        "signature": hmac.new(signing_key, payload, hashlib.sha256).hexdigest() if signing_key else None,
+        "signature": _sign(payload, signing_key),
     }
-    encoded_header = json.dumps(header, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
-    return _RESULT_MAGIC + encoded_header + b"\n" + payload
+    return (
+        _RESULT_MAGIC
+        + json.dumps(header, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+        + b"\n"
+        + payload
+    )
 
 
 def load_result(artifact: bytes, *, signing_key: bytes | None = None) -> object:
-    """Validate and deserialize one trusted callable result artifact."""
-
     if not artifact.startswith(_RESULT_MAGIC):
         raise ValueError("invalid callable result artifact")
     try:
@@ -217,25 +183,22 @@ def load_result(artifact: bytes, *, signing_key: bytes | None = None) -> object:
         header = json.loads(encoded_header)
     except (ValueError, json.JSONDecodeError) as exc:
         raise ValueError("invalid callable result artifact") from exc
-    if not isinstance(header, dict) or header.get("format_version") != FORMAT_VERSION:
-        raise ValueError(f"unsupported callable result format {header.get('format_version')!r}")
-    current_python = f"{sys.version_info.major}.{sys.version_info.minor}"
-    if header.get("python") != current_python:
-        raise ValueError(f"callable result requires Python {header.get('python')}; current runtime is {current_python}")
-    digest = hashlib.sha256(payload).hexdigest()
-    if not hmac.compare_digest(digest, str(header.get("sha256") or "")):
-        raise ValueError("callable result artifact digest mismatch")
-    if signing_key is not None:
-        expected = hmac.new(signing_key, payload, hashlib.sha256).hexdigest()
-        signature = header.get("signature")
-        if not isinstance(signature, str) or not hmac.compare_digest(expected, signature):
-            raise ValueError("callable result artifact signature mismatch")
+    if not isinstance(header, dict):
+        raise ValueError("unsupported callable result format None")
+    sig = header.get("signature")
+    _check_header(
+        header.get("format_version"),
+        header.get("python"),
+        payload,
+        sha256=str(header.get("sha256") or ""),
+        signature=sig if isinstance(sig, str) else None,
+        signing_key=signing_key,
+        label="callable result",
+    )
     return cloudpickle.loads(payload)
 
 
 def _local_path(uri: str) -> Path:
-    """Return a local path for the local-artifact fallback."""
-
     if not uri.startswith("file://"):
         return Path(uri).expanduser()
     parsed = urlsplit(uri)
@@ -245,18 +208,16 @@ def _local_path(uri: str) -> Path:
 
 
 def _gcs_location(uri: str) -> tuple[str, str]:
-    """Parse one complete ``gs://bucket/object`` URI."""
-
     parsed = urlsplit(uri)
     try:
         port = parsed.port
     except ValueError as exc:
         raise ValueError("GCS callable artifacts must use a complete gs://bucket/object URI") from exc
-    object_name = unquote(parsed.path.lstrip("/"))
+    obj = unquote(parsed.path.lstrip("/"))
     if (
         parsed.scheme != "gs"
         or not parsed.netloc
-        or not object_name
+        or not obj
         or parsed.query
         or parsed.fragment
         or parsed.username
@@ -264,27 +225,25 @@ def _gcs_location(uri: str) -> tuple[str, str]:
         or port is not None
     ):
         raise ValueError("GCS callable artifacts must use a complete gs://bucket/object URI")
-    return parsed.netloc, object_name
+    return parsed.netloc, obj
 
 
 def _request_bytes(request: str | urllib.request.Request) -> bytes:
-    """Read an HTTP artifact with bounded retries."""
+    return urlopen_retry(request, timeout=60, urlopen_options=control_plane_urlopen_options())[1]
 
-    for attempt in range(HTTP_ATTEMPTS):
-        try:
-            with urllib.request.urlopen(request, timeout=60, **control_plane_urlopen_options()) as response:
-                return response.read()
-        except urllib.error.HTTPError as exc:
-            if exc.code not in RETRYABLE_HTTP_STATUS or attempt == HTTP_ATTEMPTS - 1:
-                raise
-            delay = retry_delay(exc, attempt)
-            exc.close()
-        except (urllib.error.URLError, http.client.IncompleteRead, TimeoutError, ConnectionError):
-            if attempt == HTTP_ATTEMPTS - 1:
-                raise
-            delay = retry_delay(None, attempt)
-        time.sleep(delay)
-    raise AssertionError("unreachable")
+
+def _ensure_private_dir(root: Path, *, chmod_existing: bool = True) -> None:
+    missing: list[Path] = []
+    cursor = root
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    for d in reversed(missing):
+        d.mkdir(mode=0o700, exist_ok=True)
+        if chmod_existing and (d.stat().st_mode & 0o777) != 0o700:
+            d.chmod(0o700)
 
 
 class UriArtifactTransfer:
@@ -295,228 +254,108 @@ class UriArtifactTransfer:
         self._environment = environment
 
     def read(self, uri: str, *, token: str | None = None) -> bytes:
-        """Read a callable payload from the requested URI."""
-
         if uri.startswith("gs://"):
-            bucket_name, object_name = _gcs_location(uri)
-            return self._gcs.read_object(bucket_name, object_name)
+            return self._gcs.read_object(*_gcs_location(uri))
         if uri.startswith(("https://", "http://")):
             self._validate_http(uri, "callable artifacts")
-            request: str | urllib.request.Request = uri
-            if token:
-                request = urllib.request.Request(uri, headers={"X-Eyvan-Artifact-Token": token})
-            return _request_bytes(request)
+            return _request_bytes(
+                urllib.request.Request(uri, headers={"X-Eyvan-Artifact-Token": token}) if token else uri
+            )
         return _local_path(uri).read_bytes()
 
     def write(self, uri: str, payload: bytes, *, token: str | None = None) -> None:
-        """Persist a callable result through the requested URI."""
-
         if uri.startswith("gs://"):
-            bucket_name, object_name = _gcs_location(uri)
-            self._gcs.write_object(bucket_name, object_name, payload)
+            self._gcs.write_object(*_gcs_location(uri), payload)
             return
         if uri.startswith(("https://", "http://")):
             self._validate_http(uri, "callable results")
-            headers = {"Content-Type": "application/octet-stream"}
-            if token:
-                headers["X-Eyvan-Artifact-Token"] = token
-            request = urllib.request.Request(uri, data=payload, headers=headers, method="PUT")
-            _request_bytes(request)
+            headers = {
+                "Content-Type": "application/octet-stream",
+                **({"X-Eyvan-Artifact-Token": token} if token else {}),
+            }
+            _request_bytes(urllib.request.Request(uri, data=payload, headers=headers, method="PUT"))
             return
         path = _local_path(uri)
-        # Inlined rather than imported: this module is copied into the OCI
-        # callable runner, which must not import eyvan. mkdir(parents=True)
-        # applies its mode to the leaf only, so each level is made explicitly.
-        _missing: list[Path] = []
-        _current = path.parent
-        while not _current.exists():
-            _missing.append(_current)
-            if _current.parent == _current:
-                break
-            _current = _current.parent
-        for _directory in reversed(_missing):
-            _directory.mkdir(mode=0o700, exist_ok=True)
-        temporary_path: Path | None = None
+        _ensure_private_dir(path.parent, chmod_existing=False)
+        temp_path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile("wb", dir=path.parent, prefix=f".{path.name}.", delete=False) as temporary:
-                temporary_path = Path(temporary.name)
-                temporary.write(payload)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            os.replace(temporary_path, path)
+            with tempfile.NamedTemporaryFile("wb", dir=path.parent, prefix=f".{path.name}.", delete=False) as temp:
+                temp_path = Path(temp.name)
+                temp.write(payload)
+                temp.flush()
+                os.fsync(temp.fileno())
+            os.replace(temp_path, path)
         except BaseException:
-            # The temp file is created with delete=False; a failed write must
-            # not leave it behind, because nothing prunes this directory.
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
             raise
 
     def _validate_http(self, uri: str, subject: str) -> None:
-        if uri.startswith("http://") and self._environment.get("EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP", "").lower() not in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
+        allow = self._environment.get("EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP", "").lower() in {"1", "true", "yes", "on"}
+        if uri.startswith("http://") and not allow:
             raise ValueError(f"HTTP {subject} require EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP=1")
 
 
-async def _resolve_awaitable(awaitable: tp.Awaitable[object]) -> object:
-    """Bridge an arbitrary awaitable through ``asyncio.run`` with exact typing."""
-
-    return await awaitable
-
-
 def _call_arguments(environment: tp.Mapping[str, str]) -> tuple[list[JsonValue], dict[str, JsonValue]]:
-    """Decode and validate the controller's bound callable invocation arguments."""
-
     raw_args = tp.cast(JsonValue, json.loads(environment.get("EYVAN_CALL_ARGS_JSON", "[]")))
     raw_kwargs = tp.cast(JsonValue, json.loads(environment.get("EYVAN_CALL_KWARGS_JSON", "{}")))
     if not isinstance(raw_args, list):
         raise ValueError("EYVAN_CALL_ARGS_JSON must decode to a JSON array")
-    if not isinstance(raw_kwargs, dict) or any(not isinstance(name, str) for name in raw_kwargs):
+    if not isinstance(raw_kwargs, dict) or any(not isinstance(k, str) for k in raw_kwargs):
         raise ValueError("EYVAN_CALL_KWARGS_JSON must decode to a JSON object with string keys")
     return tp.cast(list[JsonValue], raw_args), tp.cast(dict[str, JsonValue], raw_kwargs)
 
 
-def _workspace_helpers() -> tuple[
-    tp.Callable[..., int],
-    tp.Callable[[str | os.PathLike[str]], list[Path]],
-    tp.Callable[[tp.Sequence[str | os.PathLike[str]], str | None], str],
-]:
-    """Return the hardened workspace helpers from whichever context this module runs in.
-
-    This file is executed two ways: as ``eyvan.worker.runtime.callable_protocol`` on a
-    native worker, and as a bare sibling module staged next to ``workspace.py`` inside
-    an OCI image. Checking ``__package__`` keeps native workers safe from a user-shipped
-    ``workspace.py`` and keeps staged OCI workers from touching a blocked ``eyvan``
-    package.
-    """
-
+def _workspace_mod() -> tp.Any:
     if __package__:
-        from eyvan._internal.workspace import (
-            discover_workspace_python_paths,
-            extract_workspace,
-            prepend_pythonpath,
-        )
+        from eyvan._internal import workspace as mod
     else:  # staged OCI layout: siblings on sys.path, no package
-        from workspace import (  # type: ignore[import-not-found,no-redef]
-            discover_workspace_python_paths,
-            extract_workspace,
-            prepend_pythonpath,
-        )
-    return extract_workspace, discover_workspace_python_paths, prepend_pythonpath
+        import workspace as mod  # type: ignore[import-not-found,no-redef]
+    return mod
 
 
-def _workspace_extractor() -> tp.Callable[..., int]:
-    """Return ``extract_workspace`` from whichever context this module runs in."""
-
-    return _workspace_helpers()[0]
-
-
-_WORKSPACE_BASE_ANCHOR: Path | None = None
-_ACTIVE_WORKSPACE_PYTHON_PATHS: tuple[str, ...] = ()
+def _workspace_extractor() -> tp.Any:
+    return _workspace_mod().extract_workspace
 
 
 def _materialize_workspace(
-    payload: bytes,
-    *,
-    sha256: str,
-    signature: str | None,
-    signing_key: bytes | None,
-    environment: tp.Mapping[str, str],
+    payload: bytes, *, sha256: str, signature: str | None, signing_key: bytes | None, environment: tp.Mapping[str, str]
 ) -> Path:
-    """Verify, unpack, and enter a workspace bundle before the callable loads.
-
-    Both checks run *before* extraction, and extraction runs before the
-    workspace is put on ``sys.path``. The ordering is the point: this directory
-    (along with any ``src/`` directory or pure-Python ``uv`` workspace members)
-    becomes the front of ``sys.path`` and ``PYTHONPATH``, and the process cwd,
-    so anything it contains can shadow a module the signed callable resolves by
-    reference. Verifying the bundle after unpacking it would already be too
-    late.
-    """
-
-    digest = hashlib.sha256(payload).hexdigest()
-    if not hmac.compare_digest(digest, sha256):
+    if not hmac.compare_digest(hashlib.sha256(payload).hexdigest(), sha256):
         raise ValueError("workspace bundle does not match its content-addressed digest")
-    if signing_key is not None:
-        expected = hmac.new(signing_key, payload, hashlib.sha256).hexdigest()
-        if signature is None or not hmac.compare_digest(expected, signature):
-            # Without this, signing the callable is decorative whenever a
-            # workspace is attached: cloudpickle resolves imports by reference,
-            # so an unsigned bundle chooses what those references find.
-            raise ValueError("workspace bundle signature mismatch")
-    # The anchor survives os.chdir below: an in-process retry must land in the
-    # same base, not nest a workspace inside the previous one.
+    _verify_integrity(payload, sha256=sha256, signature=signature, signing_key=signing_key, subject="workspace bundle")
     global _ACTIVE_WORKSPACE_PYTHON_PATHS, _WORKSPACE_BASE_ANCHOR
-    explicit = environment.get("EYVAN_WORKSPACE_DIR")
-    if explicit:
+    if explicit := environment.get("EYVAN_WORKSPACE_DIR"):
         base = Path(explicit)
     else:
-        # An explicit directory always wins; the implicit one is anchored so
-        # an in-process retry lands beside the first extraction instead of
-        # nesting inside it.
         if _WORKSPACE_BASE_ANCHOR is None or not _WORKSPACE_BASE_ANCHOR.is_dir():
             _WORKSPACE_BASE_ANCHOR = Path.cwd() / ".eyvan-workspace"
         base = _WORKSPACE_BASE_ANCHOR
-    # Archive bytes can be cached by digest, but execution trees are writable:
-    # an earlier attempt may have changed or removed submitted files. Extract
-    # verified bytes afresh into a private, unique tree for each invocation.
-    # Concurrent invocations never write, reuse, or remove each other's tree.
     _ensure_private_dir(base)
     destination = Path(tempfile.mkdtemp(dir=base, prefix=f"{sha256[:12]}-"))
-    _, discover_workspace_python_paths, prepend_pythonpath = _workspace_helpers()
+    ws = _workspace_mod()
     try:
         _workspace_extractor()(payload, destination)
         (destination / ".eyvan-extraction-complete").write_text(sha256, encoding="utf-8")
     except BaseException:
-        # Only this invocation owns this incomplete tree; it has not been
-        # entered or added to sys.path yet, so removing it is safe.
-        _remove_tree(destination)
+        shutil.rmtree(destination, ignore_errors=True)
         raise
-    # Resolve import paths before chdir in case ``destination`` is relative.
-    python_paths = discover_workspace_python_paths(destination)
-    workspace_entries = [str(path) for path in python_paths]
-    # Completed trees may still be cwd/sys.path of live workloads or children.
-    # Without an execution ownership ledger, never evict a sibling here.
-    # Enter the workspace so relative paths behave as they did for the caller,
-    # and make its modules importable by the unpickling and child processes that
-    # follow. Replace any entries this helper previously injected into sys.path
-    # and PYTHONPATH so an in-process retry cannot leak modules written into an
-    # earlier writable tree.
+    python_paths = ws.discover_workspace_python_paths(destination)
+    ws_entries = [str(p) for p in python_paths]
     os.chdir(destination)
-    stale_entries = set(_ACTIVE_WORKSPACE_PYTHON_PATHS)
-    remaining = [entry for entry in sys.path if entry not in workspace_entries and entry not in stale_entries]
-    sys.path[:] = [*workspace_entries, *remaining]
-    existing_pythonpath = os.environ.get("PYTHONPATH")
-    if existing_pythonpath and stale_entries:
-        cleaned_entries = [
-            entry for entry in existing_pythonpath.split(os.pathsep) if entry and entry not in stale_entries
-        ]
-        existing_pythonpath = os.pathsep.join(cleaned_entries) if cleaned_entries else None
-    os.environ["PYTHONPATH"] = prepend_pythonpath(python_paths, existing_pythonpath)
-    _ACTIVE_WORKSPACE_PYTHON_PATHS = tuple(workspace_entries)
+    stale = set(_ACTIVE_WORKSPACE_PYTHON_PATHS)
+    sys.path[:] = [*ws_entries, *(e for e in sys.path if e not in ws_entries and e not in stale)]
+    existing_pp = os.environ.get("PYTHONPATH")
+    if existing_pp and stale:
+        cleaned = [e for e in existing_pp.split(os.pathsep) if e and e not in stale]
+        existing_pp = os.pathsep.join(cleaned) if cleaned else None
+    os.environ["PYTHONPATH"] = ws.prepend_pythonpath(python_paths, existing_pp)
+    _ACTIVE_WORKSPACE_PYTHON_PATHS = tuple(ws_entries)
     return destination
 
 
-#: Content-addressed read cache for callable and workspace bytes. The digest
-#: IS the validity check -- a file named by sha256 can only be served if it
-#: was written after a byte-for-byte match -- so caching needs no invalidation
-#: logic, and a preemption retry skips the re-download Ray pays every time.
-_CACHE_MAX_FILES = 128
-
-
 def _cache_root(environment: tp.Mapping[str, str]) -> Path | None:
-    """Resolve the cache directory, or ``None`` when caching is unavailable.
-
-    Caching opts in through the native worker's existing state directory: the
-    worker process always knows one, while ad-hoc invocations (and tests that
-    count fetches against a fake origin) stay exactly as they were.
-    """
-
-    base = environment.get("EYVAN_NATIVE_WORKER_STATE_DIR")
-    if not base:
+    if not (base := environment.get("EYVAN_NATIVE_WORKER_STATE_DIR")):
         return None
     root = Path(base) / "callable-cache"
     try:
@@ -526,51 +365,9 @@ def _cache_root(environment: tp.Mapping[str, str]) -> Path | None:
         return None
 
 
-def _remove_tree(root: Path) -> None:
-    """Best-effort recursive removal of an invocation's own incomplete tree."""
-
-    import shutil
-
-    shutil.rmtree(root, ignore_errors=True)
-
-
-def _ensure_private_dir(root: Path) -> None:
-    # Inlined rather than imported: this module is copied into the OCI
-    # callable runner, which must not import eyvan.
-    missing: list[Path] = []
-    cursor = root
-    while not cursor.exists():
-        missing.append(cursor)
-        cursor = cursor.parent
-    for directory in reversed(missing):
-        # Another invocation may create the shared base after our exists check.
-        directory.mkdir(mode=0o700, exist_ok=True)
-        existing_mode = directory.stat().st_mode & 0o777
-        if existing_mode != 0o700:
-            directory.chmod(0o700)
-
-
-def _prune_cache(root: Path) -> None:
-    """Keep the cache bounded; oldest entries go first."""
-
-    entries = sorted(
-        (path for path in root.iterdir() if path.is_file() and path.suffix == ".pkl"),
-        key=lambda path: path.stat().st_mtime,
-    )
-    for path in entries[: max(len(entries) - _CACHE_MAX_FILES, 0)]:
-        path.unlink(missing_ok=True)
-
-
 def _read_cached(
-    transfer: ArtifactTransfer,
-    *,
-    uri: str,
-    token: str | None,
-    expected_sha256: str,
-    cache_root: Path | None,
+    transfer: ArtifactTransfer, *, uri: str, token: str | None, expected_sha256: str, cache_root: Path | None
 ) -> bytes:
-    """Serve content-addressed bytes from the cell's cache, filling on miss."""
-
     if not expected_sha256 or cache_root is None:
         return transfer.read(uri, token=token)
     candidate = cache_root / f"{expected_sha256}.pkl"
@@ -580,148 +377,124 @@ def _read_cached(
         pass
     payload = transfer.read(uri, token=token)
     if hmac.compare_digest(hashlib.sha256(payload).hexdigest(), expected_sha256):
+        tmp = candidate.with_name(f"{candidate.name}.{os.getpid()}.tmp")
         try:
-            temporary = candidate.with_name(f"{candidate.name}.{os.getpid()}.tmp")
-            temporary.write_bytes(payload)
-            os.replace(temporary, candidate)
-            _prune_cache(cache_root)
+            tmp.write_bytes(payload)
+            os.replace(tmp, candidate)
+            entries = sorted(
+                (p for p in cache_root.iterdir() if p.is_file() and p.suffix == ".pkl"), key=lambda p: p.stat().st_mtime
+            )
+            for old in entries[: max(len(entries) - _CACHE_MAX_FILES, 0)]:
+                old.unlink(missing_ok=True)
         except OSError:
-            # Pruning counts only .pkl entries, so remove partial fills when
-            # possible without turning an optional cache failure into a job failure.
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
     return payload
 
 
 def _arm_cross_region_guard_if_configured(environment: tp.Mapping[str, str]) -> None:
-    """Arm the cross-region GCS guard when policy env vars are set.
-
-    Uses ``importlib.import_module`` rather than an explicit ``from eyvan...`` import so
-    the flattened OCI callable runner (which stages only its declared sibling modules)
-    satisfies the stager import boundary. When ``EYVAN_CROSS_REGION_POLICY=ban`` and no
-    guard module can be imported, fails closed rather than running the callable unarmed.
-    """
-
     policy = (environment.get("EYVAN_CROSS_REGION_POLICY") or "").strip().lower()
     if not policy or policy == "allow":
         return
     import importlib
 
-    last_import_error: ImportError | None = None
+    last_error: ImportError | None = None
     for module_name in ("eyvan_region_guard", "eyvan.storage._region_guard"):
         try:
-            guard_module = importlib.import_module(module_name)
+            mod = importlib.import_module(module_name)
         except ImportError as exc:
-            last_import_error = exc
+            last_error = exc
             continue
-        is_active = getattr(guard_module, "is_cross_region_guard_active", None)
-        if callable(is_active) and is_active():
+        if callable(is_active := getattr(mod, "is_cross_region_guard_active", None)) and is_active():
             return
-        arm = getattr(guard_module, "arm_cross_region_guard_from_environment", None)
-        if callable(arm):
+        if callable(arm := getattr(mod, "arm_cross_region_guard_from_environment", None)):
             arm(environment)
             return
-
-    detail = f"cross-region runtime guard module is unavailable while policy is {policy!r}"
-    if last_import_error is not None:
-        detail = f"{detail}: {last_import_error}"
+    detail = f"cross-region runtime guard module is unavailable while policy is {policy!r}" + (
+        f": {last_error}" if last_error else ""
+    )
     if policy == "ban":
         sys.stderr.write(f"EYVAN_CROSS_REGION_TRANSFER_BANNED: {detail}\n")
         sys.stderr.flush()
-        raw_kill = (environment.get("EYVAN_CROSS_REGION_KILL") or "").strip().lower()
-        if raw_kill in {"1", "true", "yes", "on"}:
+        if (environment.get("EYVAN_CROSS_REGION_KILL") or "").strip().lower() in {"1", "true", "yes", "on"}:
             os._exit(95)
-        raise RuntimeError(f"cross-region-transfer-banned: {detail}") from last_import_error
+        raise RuntimeError(f"cross-region-transfer-banned: {detail}") from last_error
     sys.stderr.write(f"eyvan cross-region guard warning: {detail}\n")
     sys.stderr.flush()
 
 
 def execute_callable(
-    argv: tp.Sequence[str] | None,
-    *,
-    transfer: ArtifactTransfer,
-    environment: tp.Mapping[str, str],
+    argv: tp.Sequence[str] | None, *, transfer: ArtifactTransfer, environment: tp.Mapping[str, str]
 ) -> int:
     """Run one signed callable artifact through a concrete URI transfer adapter."""
-
     parser = argparse.ArgumentParser(description="Execute a trusted Eyvan callable artifact")
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--uri")
-    source.add_argument("--uri-env")
-    parser.add_argument("--uri-token-env")
+    for flags, req in (
+        (("--uri", "--uri-env"), True),
+        (("--result-uri", "--result-uri-env"), False),
+        (("--workspace-uri", "--workspace-uri-env"), False),
+    ):
+        g = parser.add_mutually_exclusive_group(required=req)
+        for flag in flags:
+            g.add_argument(flag)
+    for flag in (
+        "--uri-token-env",
+        "--signature",
+        "--result-token-env",
+        "--workspace-token-env",
+        "--workspace-sha256",
+        "--workspace-signature",
+    ):
+        parser.add_argument(flag)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--python", required=True)
     parser.add_argument("--format-version", type=int, default=FORMAT_VERSION)
-    parser.add_argument("--signature")
-    result_target = parser.add_mutually_exclusive_group()
-    result_target.add_argument("--result-uri")
-    result_target.add_argument("--result-uri-env")
-    parser.add_argument("--result-token-env")
-    workspace_target = parser.add_mutually_exclusive_group()
-    workspace_target.add_argument("--workspace-uri")
-    workspace_target.add_argument("--workspace-uri-env")
-    parser.add_argument("--workspace-token-env")
-    parser.add_argument("--workspace-sha256")
-    parser.add_argument("--workspace-signature")
     args = parser.parse_args(None if argv is None else list(argv))
 
     _arm_cross_region_guard_if_configured(environment)
+    signing_key = key.encode() if (key := environment.get("EYVAN_CALLABLE_SIGNING_KEY")) else None
 
-    signing_key_value = environment.get("EYVAN_CALLABLE_SIGNING_KEY")
-    signing_key = signing_key_value.encode() if signing_key_value else None
-    artifact_uri = args.uri or environment.get(args.uri_env or "", "")
-    if not artifact_uri:
+    def tok(name: str | None) -> str | None:
+        return environment.get(name or "") or None
+
+    if not (artifact_uri := args.uri or environment.get(args.uri_env or "", "")):
         raise ValueError("callable artifact URI environment variable is empty")
-    artifact_token = environment.get(args.uri_token_env or "") or None
-    result_uri = args.result_uri or environment.get(args.result_uri_env or "") or None
-    result_token = environment.get(args.result_token_env or "") or None
-
-    workspace_uri = args.workspace_uri or environment.get(args.workspace_uri_env or "") or None
-    if workspace_uri:
+    cache_root = _cache_root(environment)
+    if workspace_uri := (args.workspace_uri or tok(args.workspace_uri_env)):
         if not args.workspace_sha256:
-            # Not optional: the bundle is content-addressed storage's only
-            # integrity claim, and it decides what the callable imports.
             raise ValueError("--workspace-sha256 is required when a workspace bundle is attached")
-        # The workspace lands before the callable is unpickled: unpickling may
-        # import modules that only exist inside the shipped working directory.
+        ws_bytes = _read_cached(
+            transfer,
+            uri=workspace_uri,
+            token=tok(args.workspace_token_env),
+            expected_sha256=args.workspace_sha256,
+            cache_root=cache_root,
+        )
         _materialize_workspace(
-            _read_cached(
-                transfer,
-                uri=workspace_uri,
-                token=environment.get(args.workspace_token_env or "") or None,
-                expected_sha256=args.workspace_sha256,
-                cache_root=_cache_root(environment),
-            ),
+            ws_bytes,
             sha256=args.workspace_sha256,
             signature=args.workspace_signature,
             signing_key=signing_key,
             environment=environment,
         )
-
+    art_bytes = _read_cached(
+        transfer, uri=artifact_uri, token=tok(args.uri_token_env), expected_sha256=args.sha256, cache_root=cache_root
+    )
     fn = load_callable(
-        CallableArtifact(
-            payload=_read_cached(
-                transfer,
-                uri=artifact_uri,
-                token=artifact_token,
-                expected_sha256=args.sha256,
-                cache_root=_cache_root(environment),
-            ),
-            sha256=args.sha256,
-            python=args.python,
-            format_version=args.format_version,
-            signature=args.signature,
-        ),
+        CallableArtifact(art_bytes, args.sha256, args.python, args.format_version, args.signature),
         signing_key=signing_key,
     )
     call_args, call_kwargs = _call_arguments(environment)
     result = fn(*call_args, **call_kwargs)
     if inspect.isawaitable(result):
-        result = asyncio.run(_resolve_awaitable(tp.cast(tp.Awaitable[object], result)))
-    if result_uri and ReplicaContext.from_environment(environment).owns_result:
-        transfer.write(result_uri, dump_result(result, signing_key=signing_key), token=result_token)
+
+        async def _aw() -> object:
+            return await tp.cast(tp.Awaitable[object], result)
+
+        result = asyncio.run(_aw())
+    if (result_uri := args.result_uri or tok(args.result_uri_env)) and ReplicaContext.from_environment(
+        environment
+    ).owns_result:
+        transfer.write(result_uri, dump_result(result, signing_key=signing_key), token=tok(args.result_token_env))
     elif result is not None:
         print(json.dumps(result, default=repr))
     return 0
