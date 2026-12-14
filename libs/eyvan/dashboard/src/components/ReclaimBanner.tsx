@@ -8,6 +8,7 @@ import { useEffect, useState } from "react";
 
 import { formatDateTime } from "../lib/format";
 import type { ReclaimPolicy } from "../types";
+import * as U from "./ui";
 
 const DEFAULT_RECLAIM_GRACE_SECONDS = 600;
 const URGENT_THRESHOLD_SECONDS = 60;
@@ -56,7 +57,9 @@ function useDeadlineState(deadlineAt: string) {
 }
 
 const policyCls = (base: string, policy?: ReclaimPolicy | null) =>
-  `${base}${policy === "stop" ? " reclaim-policy-stop" : " reclaim-policy-requeue"}`;
+  `${base} reclaim-policy-${policy === "stop" ? "stop" : "requeue"}`;
+const reclaimTone = (role: "victim" | "waiting", expired: boolean, urgent: boolean) =>
+  role === "waiting" ? (expired ? "ready" : "waiting") : urgent || expired ? "urgent" : null;
 
 export interface ReclaimBannerProps {
   deadlineAt: string;
@@ -93,14 +96,19 @@ export function ReclaimBanner({
 
   return (
     <div
-      className={`reclaim-banner${isVictim && (urgent || expired) ? " reclaim-banner-urgent" : ""}${role === "waiting" && expired ? " reclaim-banner-ready" : ""}${role === "waiting" ? " reclaim-banner-waiting" : ""}`}
+      className={U.cx(
+        "reclaim-banner",
+        isVictim && (urgent || expired) && "reclaim-banner-urgent",
+        role === "waiting" && expired && "reclaim-banner-ready",
+        role === "waiting" && "reclaim-banner-waiting",
+      )}
       role="status"
       aria-live="off"
       data-testid="reclaim-banner"
     >
       <div className="reclaim-banner-top">
         <span className="reclaim-banner-icon" aria-hidden="true">
-          <Clock size={15} />
+          {U.ico(Clock, 15)}
         </span>
         <div className="reclaim-banner-copy">
           <strong className="reclaim-banner-headline">{headline}</strong>
@@ -116,7 +124,7 @@ export function ReclaimBanner({
         </div>
         {policyText && (
           <span className={policyCls("reclaim-policy-chip", policy)}>
-            {policy === "stop" ? <Square size={11} aria-hidden="true" /> : <RotateCcw size={11} aria-hidden="true" />}
+            {U.ico(policy === "stop" ? Square : RotateCcw, 11)}
             {policyText}
           </span>
         )}
@@ -131,7 +139,7 @@ export function ReclaimBanner({
       >
         {remainingPct > 0 && (
           <span
-            className={`reclaim-progress-fill${isVictim && urgent ? " reclaim-progress-urgent" : ""}`}
+            className={U.cx("reclaim-progress-fill", isVictim && urgent && "reclaim-progress-urgent")}
             style={{ width: `${remainingPct}%` }}
           />
         )}
@@ -140,11 +148,7 @@ export function ReclaimBanner({
   );
 }
 
-export interface ReclaimBadgeProps {
-  deadlineAt: string;
-  requestedBy?: string | null;
-  policy?: ReclaimPolicy | null;
-  role?: "victim" | "waiting";
+export interface ReclaimBadgeProps extends Omit<ReclaimBannerProps, "reason" | "graceSeconds"> {
   showPolicy?: boolean;
 }
 
@@ -159,6 +163,7 @@ export function ReclaimBadge({
   if (!state) return null;
   const { expired, urgent, countdown } = state;
   const policyText = reclaimPolicyLabel(policy);
+  const tone = reclaimTone(role, expired, urgent);
   const label =
     role === "waiting"
       ? expired
@@ -175,19 +180,15 @@ export function ReclaimBadge({
   ]
     .filter(Boolean)
     .join(" · ");
-  const badgeTone =
-    role === "waiting"
-      ? expired
-        ? " reclaim-badge-ready"
-        : " reclaim-badge-waiting"
-      : urgent || expired
-        ? " reclaim-badge-urgent"
-        : "";
 
   return (
     <span className="reclaim-badge-group">
-      <span className={`reclaim-badge${badgeTone}`} title={tooltip} data-testid="reclaim-badge">
-        <Clock size={11} aria-hidden="true" />
+      <span
+        className={U.cx("reclaim-badge", tone && `reclaim-badge-${tone}`)}
+        title={tooltip}
+        data-testid="reclaim-badge"
+      >
+        {U.ico(Clock, 11)}
         <span>{label}</span>
       </span>
       {showPolicy && policyText && <span className={policyCls("reclaim-policy-inline", policy)}>{policyText}</span>}

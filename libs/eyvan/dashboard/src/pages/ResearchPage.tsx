@@ -11,7 +11,6 @@ import {
   PlanActions,
   ResearchStateBadge,
   budgetSummary,
-  plural,
   stopReasonLabel,
   useLivePlan,
 } from "../components/ResearchPlanCard";
@@ -134,7 +133,7 @@ export function ResearchPage({
     <div className="page-stack">
       <div className="tracking-meta">
         <span>Research</span>
-        <span>{plural(plans.length, "plan")}</span>
+        <span>{U.plural(plans.length, "plan")}</span>
         <span>{st.active ? `Refresh · ${ACTIVE_PLAN_REFRESH_MS / 1000}s while active` : "Refresh · on change"}</span>
       </div>
       {res.error &&
@@ -155,7 +154,7 @@ export function ResearchPage({
             filtered.length,
             ordered.length,
             stateOpts.length > 1 &&
-              U.fsel("Filter by plan state", st.state, (state) => patch({ state }), [
+              U.srSel("Filter by plan state", st.state, (state) => patch({ state }), [
                 ["all", "All states"],
                 ...stateOpts.map((s) => [s, s.replace(/_/g, " ")] as const),
               ]),

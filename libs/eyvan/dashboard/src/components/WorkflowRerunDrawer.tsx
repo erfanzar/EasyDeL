@@ -6,8 +6,8 @@
 import * as Ic from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 
-import { errorMessage } from "../lib/errorDiagnostics";
-import { groupShapeOffers } from "../lib/format";
+import { groupShapeOffers, zonesForOffer } from "../lib/format";
+import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 import * as U from "./ui";
 
@@ -87,65 +87,50 @@ export function WorkflowRerunDrawer({
   onClose,
   onLaunch,
 }: WorkflowRerunDrawerProps) {
-  const [st, patch] = U.usePatch({
-    version: revision.version,
-    activeRevision: revision,
-    loadingRevision: false,
-    busy: false,
-    error: null as string | null,
-  });
+  const [version, setVersion] = useState(revision.version);
   const [f, patchF, setF] = U.usePatch(() => initialRerunForm(revision));
-  const [hookInputs, setHookInputs] = useState<Record<string, Record<string, string>>>({});
+  const [hookEdits, setHookEdits] = useState<{ ver: number; vals: Record<string, Record<string, string>> }>({
+    ver: -1,
+    vals: {},
+  });
+  const launchAct = useAsyncAction();
+
+  const needRemoteRev = Boolean(open && loadRevision && version !== revision.version);
+  const revRes = U.useQuery((sig) => loadRevision!(version, sig), [loadRevision, version], {
+    enabled: needRemoteRev,
+  });
+  const activeRevision =
+    version === revision.version ? revision : revRes.data?.revision.version === version ? revRes.data.revision : null;
+  const loadingRevision = needRemoteRev && revRes.loading;
+  const revisionReady = !loadingRevision && activeRevision !== null && activeRevision.version === version;
+  const shownRevision = activeRevision ?? revision;
 
   const offers = useMemo(() => groupShapeOffers(shapes), [shapes]);
-  const zones = [
-    ...new Set(
-      (offers.find(([k]) => k === f.offer)?.[1] ?? []).map((p) => p.zone).filter((z): z is string => Boolean(z)),
-    ),
-  ].sort();
-  const revisionReady = !st.loadingRevision && st.activeRevision.version === st.version;
+  const zones = zonesForOffer(offers.find(([k]) => k === f.offer)?.[1] ?? []);
   const hooksWithSchema = useMemo(
     () =>
-      revisionReady ? st.activeRevision.runtime.python_hooks.filter((h) => h.enabled && h.input_schema.length > 0) : [],
-    [st.activeRevision.runtime.python_hooks, revisionReady],
+      revisionReady ? activeRevision.runtime.python_hooks.filter((h) => h.enabled && h.input_schema.length > 0) : [],
+    [activeRevision, revisionReady],
   );
+  const baseHookInputs = useMemo(
+    () => (revisionReady && activeRevision ? buildInitialHookInputs(activeRevision) : {}),
+    [activeRevision, revisionReady],
+  );
+  const hookInputs = hookEdits.ver === version ? hookEdits.vals : baseHookInputs;
 
   useEffect(() => {
     if (!open) return;
-    patch({ version: revision.version, activeRevision: revision, loadingRevision: false, error: null });
+    setVersion(revision.version);
+    launchAct.clearError();
     setF(initialRerunForm(revision, offers.length === 1 ? offers[0][0] : ""));
-    setHookInputs(buildInitialHookInputs(revision));
-  }, [open, offers, patch, revision, setF]);
-
-  useEffect(() => {
-    if (!open) return;
-    if (st.version === revision.version || !loadRevision) {
-      patch({ activeRevision: revision, loadingRevision: false });
-      setHookInputs(st.version === revision.version ? buildInitialHookInputs(revision) : {});
-      return;
-    }
-    const ctrl = new AbortController();
-    patch({ loadingRevision: true, error: null });
-    loadRevision(st.version, ctrl.signal)
-      .then((res) => {
-        if (ctrl.signal.aborted) return;
-        patch({ activeRevision: res.revision });
-        setHookInputs(buildInitialHookInputs(res.revision));
-      })
-      .catch((err: unknown) => {
-        if (ctrl.signal.aborted) return;
-        setHookInputs({});
-        patch({ error: errorMessage(err, `Unable to load revision v${st.version}.`) });
-      })
-      .finally(() => !ctrl.signal.aborted && patch({ loadingRevision: false }));
-    return () => ctrl.abort();
-  }, [loadRevision, open, patch, revision, st.version]);
+    setHookEdits({ ver: -1, vals: {} });
+  }, [open, offers, revision, setF]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    patch({ error: null });
+    launchAct.clearError();
     const [fleet, shape] = f.offer.split("/", 2);
-    if (!fleet || !shape) return patch({ error: "Choose a fleet and hardware shape to launch on." });
+    if (!fleet || !shape) return launchAct.setError("Choose a fleet and hardware shape to launch on.");
     const configOverrides: Record<string, unknown> = {};
     for (const [raw, key, posInt, msg] of [
       [f.lrOverride, "trainer.learning_rate", false, "Learning rate override must be a valid number."],
@@ -154,7 +139,7 @@ export function WorkflowRerunDrawer({
     ] as const) {
       if (!raw.trim()) continue;
       const n = posInt ? Number.parseInt(raw.trim(), 10) : Number(raw.trim());
-      if (!Number.isFinite(n) || (posInt && n <= 0)) return patch({ error: msg });
+      if (!Number.isFinite(n) || (posInt && n <= 0)) return launchAct.setError(msg);
       configOverrides[key] = n;
     }
     const hookOverrides: Record<string, Record<string, unknown>> = {};
@@ -174,27 +159,24 @@ export function WorkflowRerunDrawer({
       }
       if (Object.keys(typed).length) hookOverrides[hook.id] = typed;
     }
-    patch({ busy: true });
-    try {
-      await onLaunch({
-        version: st.version,
-        fleet,
-        shape,
-        pods: f.pods,
-        zone: f.zone || undefined,
-        name: f.launchName.trim() || undefined,
-        priority_band: f.priority,
-        estimated_duration_seconds: Math.max(60, Math.round(f.hours * 3600)),
-        ...(Object.keys(configOverrides).length ? { config_overrides: configOverrides } : {}),
-        ...(Object.keys(hookOverrides).length ? { hook_inputs_overrides: hookOverrides } : {}),
-        ...(f.refOverride.trim() ? { ref_override: f.refOverride.trim() } : {}),
-      });
-      onClose();
-    } catch (err) {
-      patch({ error: errorMessage(err, "Unable to launch workflow.") });
-    } finally {
-      patch({ busy: false });
-    }
+    const ok = await launchAct.run(
+      () =>
+        onLaunch({
+          version,
+          fleet,
+          shape,
+          pods: f.pods,
+          zone: f.zone || undefined,
+          name: f.launchName.trim() || undefined,
+          priority_band: f.priority,
+          estimated_duration_seconds: Math.max(60, Math.round(f.hours * 3600)),
+          ...(Object.keys(configOverrides).length ? { config_overrides: configOverrides } : {}),
+          ...(Object.keys(hookOverrides).length ? { hook_inputs_overrides: hookOverrides } : {}),
+          ...(f.refOverride.trim() ? { ref_override: f.refOverride.trim() } : {}),
+        }),
+      "Unable to launch workflow.",
+    );
+    if (ok) onClose();
   };
 
   const revOpts: U.SelectOpt[] = revisions.length
@@ -212,7 +194,7 @@ export function WorkflowRerunDrawer({
     <U.ModalShell
       open={open}
       onClose={onClose}
-      busy={st.busy}
+      busy={launchAct.busy}
       testId="workflow-rerun-drawer"
       scrimLabel="Close rerun drawer"
       closeLabel="Close rerun dialog"
@@ -221,43 +203,42 @@ export function WorkflowRerunDrawer({
       onSubmit={(e) => void handleSubmit(e)}
       footer={
         <>
-          {U.btn("Cancel", onClose, { dis: st.busy })}
-          <button type="submit" className="button button-primary" disabled={st.busy || st.loadingRevision || !f.offer}>
-            {st.busy ? <Ic.LoaderCircle size={15} className="spin" /> : U.ico(Ic.Rocket, 15)}
-            {st.busy ? "Launching…" : `Launch v${st.version}`}
-          </button>
+          {U.btn("Cancel", onClose, { dis: launchAct.busy })}
+          {U.submitBtn(`Launch v${version}`, launchAct.busy, "Launching…", {
+            icon: Ic.Rocket,
+            busyIcon: Ic.LoaderCircle,
+            sz: 15,
+            disabled: launchAct.busy || loadingRevision || !f.offer,
+          })}
         </>
       }
     >
-      <U.FormError error={st.error} />
+      <U.FormError error={launchAct.error ?? (needRemoteRev ? revRes.errorMessage : null)} />
       <fieldset>
         <legend>Target &amp; Revision</legend>
         <div className="form-grid form-grid-two">
-          {U.fieldSel("Workflow revision", String(st.version), (v) => patch({ version: Number(v) }), revOpts, {
-            aria: "Launch revision",
-          })}
+          {U.fieldSel(
+            "Workflow revision",
+            String(version),
+            (v) => {
+              setVersion(Number(v));
+              setHookEdits({ ver: -1, vals: {} });
+            },
+            revOpts,
+            {
+              aria: "Launch revision",
+            },
+          )}
           {U.inp("Run name (optional)", f.launchName, (launchName) => patchF({ launchName }), {
             aria: "Launch run name",
-            ph: `${workflow.name}-v${st.version}`,
+            ph: `${workflow.name}-v${version}`,
           })}
-          <U.Field label="Hardware shape" className="field field-wide">
-            <select
-              aria-label="Rerun hardware shape"
-              value={f.offer}
-              onChange={(e) => patchF({ offer: e.target.value, zone: "" })}
-              required
-            >
-              <option value="">Choose hardware</option>
-              {offerOpts.map((o) => {
-                const [v, t] = typeof o === "string" ? [o, o] : o;
-                return (
-                  <option key={v} value={v}>
-                    {t}
-                  </option>
-                );
-              })}
-            </select>
-          </U.Field>
+          {U.fieldSel("Hardware shape", f.offer, (offer) => patchF({ offer, zone: "" }), offerOpts, {
+            cls: "field field-wide",
+            aria: "Rerun hardware shape",
+            empty: "Choose hardware",
+            required: true,
+          })}
           {U.inp("Pods", f.pods, (v) => patchF({ pods: Math.max(1, Number(v) || 1) }), {
             aria: "Rerun pods",
             type: "number",
@@ -283,9 +264,9 @@ export function WorkflowRerunDrawer({
         </div>
       </fieldset>
 
-      {st.loadingRevision && (
+      {loadingRevision && (
         <div className="wf-muted-row">
-          {U.ico(Ic.LoaderCircle, 13, "spin")} Loading revision v{st.version} hooks…
+          {U.ico(Ic.LoaderCircle, 13, "spin")} Loading revision v{version} hooks…
         </div>
       )}
 
@@ -303,7 +284,13 @@ export function WorkflowRerunDrawer({
                 {hook.input_schema.map((field) => {
                   const rawVal = hookInputs[hook.id]?.[field.name] ?? "";
                   const onVal = (v: string) =>
-                    setHookInputs((p) => ({ ...p, [hook.id]: { ...(p[hook.id] ?? {}), [field.name]: v } }));
+                    setHookEdits((p) => {
+                      const cur = p.ver === version ? p.vals : baseHookInputs;
+                      return {
+                        ver: version,
+                        vals: { ...cur, [hook.id]: { ...(cur[hook.id] ?? {}), [field.name]: v } },
+                      };
+                    });
                   return (
                     <U.Field
                       key={field.name}
@@ -353,7 +340,7 @@ export function WorkflowRerunDrawer({
                 "EasyDeL Git ref override",
                 "Override EasyDeL ref",
                 "refOverride",
-                st.activeRevision.runtime.resolved_commit?.slice(0, 10) || st.activeRevision.runtime.ref,
+                shownRevision.runtime.resolved_commit?.slice(0, 10) || shownRevision.runtime.ref,
               ],
             ] as const
           ).map(([label, aria, key, ph]) => U.inp(label, f[key], (v) => patchF({ [key]: v }), { aria, ph }))}

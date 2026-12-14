@@ -73,11 +73,10 @@ export function TeamLoginScreen({ notice, onOidcSignIn }: { notice?: string | nu
           required: true,
           disabled: st.busy,
         })}
-        {U.pb("Sign in", undefined, {
-          type: "submit",
-          dis: st.busy || !st.email.trim() || !st.password,
-          icon: st.busy ? LoaderCircle : undefined,
-          iconCls: st.busy ? "spin" : undefined,
+        {U.submitBtn("Sign in", st.busy, undefined, {
+          disabled: st.busy || !st.email.trim() || !st.password,
+          busyIcon: LoaderCircle,
+          sz: 14,
         })}
         {onOidcSignIn && (
           <>
@@ -166,11 +165,10 @@ export function AcceptInviteScreen({ token, onCancel }: { token: string; onCance
         })}
         {st.confirm.length > 0 && st.confirm !== st.password && <p className="muted">The passwords do not match.</p>}
         <p className="muted">At least 10 characters.</p>
-        {U.pb("Create account", undefined, {
-          type: "submit",
-          dis: st.busy || st.password.length < 10 || st.password !== st.confirm,
-          icon: st.busy ? LoaderCircle : undefined,
-          iconCls: st.busy ? "spin" : undefined,
+        {U.submitBtn("Create account", st.busy, undefined, {
+          disabled: st.busy || st.password.length < 10 || st.password !== st.confirm,
+          busyIcon: LoaderCircle,
+          sz: 14,
         })}
       </form>
     </main>

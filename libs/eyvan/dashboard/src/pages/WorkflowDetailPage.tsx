@@ -17,8 +17,6 @@ import {
 } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 import { workloadStatus } from "../api/client";
-import { ErrorCard } from "../components/ErrorCard";
-import { LoadingState, Panel, StatusBadge, TabBar, type DataColumn } from "../components/ui";
 import { WorkflowDiffView } from "../components/WorkflowDiffView";
 import { WorkflowLineageGraph, type LineageSelection } from "../components/WorkflowLineageGraph";
 import {
@@ -31,11 +29,11 @@ import {
   serializeYaml,
   type WorkflowNodeId,
 } from "../components/easydel";
-import { formatDateTime, formatMoney } from "../lib/format";
+import * as U from "../components/ui";
+import { downloadTextFile, formatDateTime, formatMoney } from "../lib/format";
 import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
 import type { WorkflowDiffQuery, WorkflowTab } from "../routing";
 import type * as T from "../types";
-import * as U from "../components/ui";
 import { WorkflowRerunModal, WorkflowVisibilityPill } from "./WorkflowsPage";
 
 export interface WorkflowDetailPageProps {
@@ -185,7 +183,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
   }, [detail, rendered?.yaml]);
 
   const selSet = useMemo(() => new Set(selectedRuns), [selectedRuns]);
-  const launchCols = useMemo<DataColumn<T.WorkflowLaunchItem>[]>(
+  const launchCols = useMemo<U.DataColumn<T.WorkflowLaunchItem>[]>(
     () => [
       U.col("sel", <span className="sr-only">Select run</span>, (i) =>
         i.tracker_run_id && p.onCompareRuns
@@ -203,7 +201,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
       U.col("wl", "Workload", (i) => (
         <>
           {U.tb(i.launch.workload_id, () => p.onOpenWorkload(i.launch.workload_id), "monospace")}
-          {i.workload_state && <StatusBadge value={i.workload_state} tone={workloadStatus(i.workload_state)} chip />}
+          {i.workload_state && U.badge(i.workload_state, workloadStatus(i.workload_state), true)}
         </>
       )),
       U.col("run", "Tracked Run", (i) =>
@@ -219,9 +217,8 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
     [p.onCompareRuns, p.onOpenRun, p.onOpenWorkload, selSet],
   );
 
-  if (mainRes.errorMessage && !detail)
-    return <ErrorCard error={mainRes.errorMessage} context={{ fallbackTitle: "Unable to load workflow" }} />;
-  if (mainRes.loading && !detail) return <LoadingState label="Loading workflow" />;
+  if (mainRes.errorMessage && !detail) return U.errCard(mainRes.errorMessage, "Unable to load workflow");
+  if (mainRes.loading && !detail) return <U.LoadingState label="Loading workflow" />;
   if (!detail) return null;
 
   const { workflow: wf, latest_revision: rev, can_manage: canManage, fork_parent: forkParent, forks } = detail;
@@ -231,14 +228,12 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
       mainRes.setData((prev) => (prev ? { ...prev, detail: { ...prev.detail, workflow: u.workflow } } : prev));
       p.onNotify?.(msg);
     }, err);
-  const downloadYaml = () => {
-    const url = URL.createObjectURL(new Blob([yamlText], { type: "text/yaml;charset=utf-8" })),
-      a = document.createElement("a");
-    a.href = url;
-    a.download = `${wf.name.replace(/[^a-zA-Z0-9._-]+/g, "-")}-v${wf.latest_version}.yaml`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+  const downloadYaml = () =>
+    downloadTextFile(
+      `${wf.name.replace(/[^a-zA-Z0-9._-]+/g, "-")}-v${wf.latest_version}.yaml`,
+      yamlText,
+      "text/yaml;charset=utf-8",
+    );
 
   return (
     <div className="page-stack" data-testid="workflow-detail-page">
@@ -359,7 +354,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
                 (sharedInput) => patchSt({ sharedInput }),
                 () =>
                   patchMeta(
-                    { visibility: "shared", shared_with: U.splitCsv(st.sharedInput) },
+                    { visibility: "shared", shared_with: U.csv(st.sharedInput) },
                     "Updated shared collaborators",
                     "Unable to update collaborators",
                   ),
@@ -368,20 +363,19 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
           </div>,
         )}
 
-      <TabBar
-        className="tabs"
-        tabClassName=""
-        activeClassName="tab-active"
-        ariaLabel="Workflow detail tabs"
-        active={activeTab}
-        onChange={p.onTabChange}
-        tabs={[
+      {U.segTabs(
+        "Workflow detail tabs",
+        activeTab,
+        p.onTabChange,
+        [
           { id: "graph", label: "Visual Graph" },
           { id: "launches", label: `Launches & Runs (${launches.length})` },
           { id: "lineage", label: `Lineage & Diff (${revisions.length} rev${revisions.length === 1 ? "" : "s"})` },
           { id: "config", label: "Config & Script" },
-        ]}
-      />
+        ],
+        "tabs",
+        "tab-active",
+      )}
 
       {activeTab === "graph" && (
         <div className="wf-studio wf-detail-graph-wrap">
@@ -495,7 +489,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
 
       {activeTab === "config" && (
         <div className="wf-config-grid" data-testid="workflow-config-panel">
-          <Panel
+          <U.Panel
             title={
               <h2>
                 <Workflow size={14} aria-hidden="true" /> easydel-workflow.yaml (v{rev.version})
@@ -505,9 +499,9 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
             actions={<U.CopyBtn text={yamlText} label="Copy YAML" btn size={13} />}
           >
             <pre className="wf-code-preview">{yamlText}</pre>
-          </Panel>
+          </U.Panel>
           {rendered?.launcher_python && (
-            <Panel
+            <U.Panel
               title={
                 <h2>
                   <Code2 size={14} aria-hidden="true" /> Generated run_easydel_workflow.py
@@ -517,9 +511,9 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
               actions={<U.CopyBtn text={rendered.launcher_python} label="Copy Python" btn size={13} />}
             >
               <pre className="wf-code-preview">{rendered.launcher_python}</pre>
-            </Panel>
+            </U.Panel>
           )}
-          <Panel
+          <U.Panel
             title="Runtime Setup & Secret Mounts"
             subtitle="Secret mount references only — secret values are never persisted or displayed."
           >
@@ -533,7 +527,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
               ["Secret Mounts", Object.keys(rev.secret_mounts).join(", ") || "None", "monospace"],
               ["Content SHA-256", rev.content_sha256.slice(0, 16), "monospace"],
             ])}
-          </Panel>
+          </U.Panel>
         </div>
       )}
 

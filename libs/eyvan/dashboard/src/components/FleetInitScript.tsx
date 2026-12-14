@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { AlertTriangle, RefreshCw, SquareTerminal, X } from "lucide-react";
+import { AlertTriangle, SquareTerminal, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
@@ -40,22 +40,39 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
     notice: null as string | null,
   });
 
-  const load = useCallback(() => {
-    loadController.current?.abort();
-    const controller = new AbortController();
-    loadController.current = controller;
-    const ticket = ++sequence.current;
-    patch({ loading: true, loadError: null });
-    client
-      .getFleetInitScript(fleet, controller.signal)
-      .then((next) => ticket === sequence.current && patch({ doc: next, draft: next.script }))
-      .catch(
-        (error: unknown) =>
-          ticket === sequence.current &&
-          patch({ loadError: errorMessage(error, "Could not read this fleet's init script") }),
-      )
-      .finally(() => ticket === sequence.current && patch({ loading: false }));
-  }, [client, fleet, patch]);
+  const runTicket = useCallback(
+    (
+      busyKey: "loading" | "saving",
+      errKey: "loadError" | "saveError",
+      fallback: string,
+      req: (sig: AbortSignal) => Promise<FleetInitScriptDocument>,
+      onOk: (next: FleetInitScriptDocument) => Partial<typeof st>,
+      extraStart?: Partial<typeof st>,
+    ) => {
+      loadController.current?.abort();
+      const ctrl = new AbortController();
+      loadController.current = ctrl;
+      const ticket = ++sequence.current;
+      patch({ [busyKey]: true, [errKey]: null, ...extraStart });
+      req(ctrl.signal)
+        .then((next) => ticket === sequence.current && patch(onOk(next)))
+        .catch((err: unknown) => ticket === sequence.current && patch({ [errKey]: errorMessage(err, fallback) }))
+        .finally(() => ticket === sequence.current && patch({ [busyKey]: false }));
+    },
+    [patch],
+  );
+
+  const load = useCallback(
+    () =>
+      runTicket(
+        "loading",
+        "loadError",
+        "Could not read this fleet's init script",
+        (sig) => client.getFleetInitScript(fleet, sig),
+        (doc) => ({ doc, draft: doc.script }),
+      ),
+    [client, fleet, runTicket],
+  );
 
   useEffect(() => {
     patch({ doc: null, draft: "", notice: null, confirm: null, saveError: null });
@@ -66,32 +83,24 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
     };
   }, [load, patch]);
 
-  const submit = (script: string, kind: "save" | "remove") => {
-    loadController.current?.abort();
-    const ticket = ++sequence.current;
-    patch({ saving: true, saveError: null, notice: null });
-    client
-      .setFleetInitScript(fleet, script)
-      .then((next) => {
-        if (ticket !== sequence.current) return;
-        patch({
-          doc: next,
-          draft: next.script,
-          loading: false,
-          loadError: null,
-          confirm: null,
-          notice:
-            kind === "remove"
-              ? `Removed. New hosts of ${fleet} start without it; existing cells are replaced as they become idle.`
-              : `Saved. New hosts of ${fleet} run this script; existing cells are replaced as they become idle.`,
-        });
-      })
-      .catch(
-        (error: unknown) =>
-          ticket === sequence.current && patch({ saveError: errorMessage(error, "Could not save the init script") }),
-      )
-      .finally(() => ticket === sequence.current && patch({ saving: false }));
-  };
+  const submit = (script: string, kind: "save" | "remove") =>
+    runTicket(
+      "saving",
+      "saveError",
+      "Could not save the init script",
+      () => client.setFleetInitScript(fleet, script),
+      (doc) => ({
+        doc,
+        draft: doc.script,
+        loading: false,
+        loadError: null,
+        confirm: null,
+        notice: `${kind === "remove" ? "Removed" : "Saved"}. New hosts of ${fleet} ${
+          kind === "remove" ? "start without it" : "run this script"
+        }; existing cells are replaced as they become idle.`,
+      }),
+      { notice: null },
+    );
 
   const { doc, draft, loading, saving, confirm } = st;
   const bytes = encoder.encode(draft).length,
@@ -108,10 +117,7 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
       subtitle="Bash run as root on every new host of this fleet, before its worker starts"
       actions={
         <>
-          <button className="button button-ghost" type="button" onClick={load} disabled={loading || saving}>
-            <RefreshCw className={loading ? "spin" : undefined} size={15} aria-hidden="true" />
-            Reload
-          </button>
+          {U.spinBtn("Reload", loading, "Reload", load, { sz: 15, disabled: loading || saving })}
           {onClose && U.btn(null, onClose, { v: "i", icon: X, size: 16, aria: "Close init script" })}
         </>
       }

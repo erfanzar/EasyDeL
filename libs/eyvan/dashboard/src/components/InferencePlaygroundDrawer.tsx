@@ -6,6 +6,7 @@
 import { Play, Square, Terminal } from "lucide-react";
 import { useEffect, useRef } from "react";
 
+import { readNdjsonLines } from "../api/client";
 import type { InferenceDeploymentRecord } from "../types";
 import * as U from "./ui";
 
@@ -113,37 +114,25 @@ export function InferencePlaygroundDrawer({
         const doc = (await resp.json()) as { content?: Array<{ text?: string }> };
         return patch({ output: (doc.content ?? []).map((c) => c.text ?? "").join("") });
       }
-      const reader = resp.body?.getReader();
-      if (!reader) return patch({ output: await resp.text() });
-      const decoder = new TextDecoder();
-      let buffer = "";
       let firstSeen = false;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      await readNdjsonLines(resp, (line) => {
         if (!firstSeen) {
           firstSeen = true;
           patch({ ttftMs: Math.round(performance.now() - started) });
         }
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const raw of lines) {
-          const line = raw.trim();
-          if (!line.startsWith("data:")) continue;
-          const data = line.slice(5).trim();
-          if (!data || data === "[DONE]") continue;
-          try {
-            const d = (
-              JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }> }
-            ).choices?.[0]?.delta;
-            const piece = (d?.reasoning_content ?? "") + (d?.content ?? "");
-            if (piece) patch((p) => ({ output: p.output + piece }));
-          } catch {
-            // Ignore keepalive frames.
-          }
+        if (!line.startsWith("data:")) return;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") return;
+        try {
+          const d = (
+            JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }> }
+          ).choices?.[0]?.delta;
+          const piece = (d?.reasoning_content ?? "") + (d?.content ?? "");
+          if (piece) patch((p) => ({ output: p.output + piece }));
+        } catch {
+          // Ignore keepalive frames.
         }
-      }
+      });
     } catch (err) {
       if ((err as { name?: string })?.name !== "AbortError")
         patch({ error: err instanceof Error ? err.message : "Request failed" });
@@ -163,7 +152,7 @@ export function InferencePlaygroundDrawer({
       closeLabel="Close"
       title={
         <>
-          <Terminal size={16} aria-hidden="true" /> Live Router Playground — {deployment.slug}
+          {U.ico(Terminal, 16)} Live Router Playground — {deployment.slug}
         </>
       }
       subtitle={

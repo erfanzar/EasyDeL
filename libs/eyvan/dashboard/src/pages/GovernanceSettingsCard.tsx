@@ -310,7 +310,7 @@ export function GovernanceSettingsCard({
           {client.createWebhook && (
             <form className="governance-inline-form" onSubmit={(e) => void onCreateWebhook(e)}>
               {S.subhead(Ic.Plus, "Add webhook subscription", 12)}
-              {S.formErr(hookAction.error, true)}
+              <S.FormError error={hookAction.error} pad />
               <div className="governance-form-grid">
                 {renderFields(HOOK_FIELDS, hookForm, patchHook, hookAction.busy)}
               </div>
@@ -334,7 +334,7 @@ export function GovernanceSettingsCard({
           {client.listProjects && (
             <div className="governance-subblock">
               {S.subhead(Ic.FolderPlus, `Projects (${projects.length})`, 12)}
-              {S.formErr(projectsRes.errorMessage, true)}
+              <S.FormError error={projectsRes.errorMessage} pad />
               {projects.length > 0 && S.table(projects, PROJECT_COLUMNS, (p) => `${p.org_id}/${p.id}`)}
               {client.registerProject && (
                 <form className="governance-compact-row" onSubmit={(e) => void onRegisterProject(e)}>
@@ -353,7 +353,7 @@ export function GovernanceSettingsCard({
           {client.listRoleGrants && (
             <div className="governance-subblock">
               {S.subhead(Ic.KeyRound, `Durable role grants (${grants.length})`, 12)}
-              {S.formErr(grantsRes.errorMessage, true)}
+              <S.FormError error={grantsRes.errorMessage} pad />
               {grants.length > 0 && S.table(grants, grantColumns, grantKeyOf)}
               {client.issueRoleGrant && (
                 <form className="governance-compact-row" onSubmit={(e) => void onIssueGrant(e)}>

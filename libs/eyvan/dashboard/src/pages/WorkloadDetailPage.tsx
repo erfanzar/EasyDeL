@@ -153,7 +153,7 @@ function renderSpend(spend: T.WorkloadSpend | null, error: string | null) {
   const cap = spend.shape ? (spend.capacityClass ? `${spend.shape}, ${spend.capacityClass}` : spend.shape) : null;
   return S.kvList(
     [
-      ["Used", `${used} across ${spend.leases} lease${spend.leases === 1 ? "" : "s"}`],
+      ["Used", `${used} across ${S.plural(spend.leases, "lease")}`],
       ["Cost", cost],
       spend.reserved > 0 && ["Reserved", `${formatSpend(spend.reserved)} still held by unsettled leases`],
       [
@@ -244,36 +244,31 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         (exp.message ?? "").toLowerCase().includes("only pending workloads")),
   );
   const active = ACTIVE.has(w.status);
-  const actions: ActionBtn[] = [
-    ...(onOpenRun
-      ? ([
-          [
-            "Open run",
-            Icon.LineChart,
-            "button-secondary",
-            () => onOpenRun(w.id),
-            "Open tracked metrics and completions for this run",
-          ],
-        ] as ActionBtn[])
-      : []),
-    ...(canOperate && w.status === "failed"
-      ? ([["Retry", Icon.RefreshCw, "button-primary", () => onAction("retry")]] as ActionBtn[])
-      : []),
-    ...(canOperate && active
-      ? ([
-          ["Checkpoint", Icon.HardDrive, "button-primary", () => onAction("checkpoint")],
-          [
-            "Kick",
-            Icon.Zap,
-            "button-secondary",
-            () => onAction("kick"),
-            "Interrupt this attempt and let the job reschedule elsewhere",
-          ],
-        ] as ActionBtn[])
-      : []),
-    ...(canOperate && !NO_CANCEL.has(w.status)
-      ? ([["Cancel", Icon.Ban, "button-secondary button-danger-outline", () => onAction("cancel")]] as ActionBtn[])
-      : []),
+  const actions: Array<ActionBtn | false> = [
+    Boolean(onOpenRun) && [
+      "Open run",
+      Icon.LineChart,
+      "button-secondary",
+      () => onOpenRun!(w.id),
+      "Open tracked metrics and completions for this run",
+    ],
+    canOperate && w.status === "failed" && ["Retry", Icon.RefreshCw, "button-primary", () => onAction("retry")],
+    canOperate && active && ["Checkpoint", Icon.HardDrive, "button-primary", () => onAction("checkpoint")],
+    canOperate &&
+      active && [
+        "Kick",
+        Icon.Zap,
+        "button-secondary",
+        () => onAction("kick"),
+        "Interrupt this attempt and let the job reschedule elsewhere",
+      ],
+    canOperate &&
+      !NO_CANCEL.has(w.status) && [
+        "Cancel",
+        Icon.Ban,
+        "button-secondary button-danger-outline",
+        () => onAction("cancel"),
+      ],
   ];
 
   const reqText = `${formatAcceleratorRequest(res.accelerator, res.acceleratorCount, res.replicas)}${sx && !(res.replicas && res.replicas > 1) ? `${sx} slices` : ""}`;
@@ -424,15 +419,13 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
     <div className="page-stack">
       <div className="detail-heading">
         <div className="detail-title-row">
-          <button
-            className="icon-button icon-button-bordered"
-            type="button"
-            onClick={onBack}
-            aria-label="Back to workloads"
-            title="Back to workloads"
-          >
-            <Icon.ArrowLeft size={15} />
-          </button>
+          {S.btn(null, onBack, {
+            v: "i",
+            cls: "icon-button-bordered",
+            icon: Icon.ArrowLeft,
+            size: 15,
+            tip: "Back to workloads",
+          })}
           <div>
             <div className="detail-title-with-status">
               <h2>{w.name}</h2>
@@ -449,12 +442,10 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         </div>
         {(canOperate || onOpenRun) && (
           <div className="detail-actions">
-            {actions.map(([label, Glyph, cls, onClick, title]) => (
-              <button key={label} className={`button ${cls}`} type="button" onClick={onClick} title={title}>
-                {S.ico(Glyph, 14)}
-                {label}
-              </button>
-            ))}
+            {actions.map(
+              (a) =>
+                a && S.btn(a[0], a[3], { v: "r", cls: `button ${a[2]}`, icon: a[1], size: 14, title: a[4], key: a[0] }),
+            )}
           </div>
         )}
       </div>
@@ -532,7 +523,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         className="pipeline-panel"
         title="Dispatch pipeline"
         subtitle={<p className="pipeline-caption">{pipelineCaption(w.status, w.phase)}</p>}
-        actions={S.pressTabs("Pipeline strip treatment", pipe, setPipe, PIPES)}
+        actions={S.segmented("Pipeline strip treatment", pipe, setPipe, PIPES)}
       >
         <StagePipeline status={w.status} phase={w.phase} timeline={w.timeline} variant={pipe} />
       </S.Panel>

@@ -296,7 +296,16 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
           confirmAct,
         );
 
-  const extraKpis = S.stats([
+  const kpiRows: S.StatRow[] = [
+    [
+      "Ready Replicas",
+      `${sm.ready_replicas} / ${dep.desired_replicas}`,
+      `min ${ap.min_replicas} · max ${ap.max_replicas} · ${sm.preemption_warn_replicas} warn · ${sm.draining_replicas} drain`,
+      sm.ready_replicas > 0 ? "positive" : "warning",
+      booting > 0 ? `${booting} booting` : "steady",
+      booting > 0 ? "warning" : "positive",
+      "kpi-replicas",
+    ],
     ["Throughput", `${sm.total_tokens_per_second.toFixed(1)} tok/s`, "aggregate across ready replicas", "accent"],
     [
       "Active / Queued",
@@ -318,7 +327,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
       `soft knee ${S.pct(rp.kv_soft_limit)}`,
       sm.mean_kv_utilization != null && sm.mean_kv_utilization >= rp.kv_soft_limit ? "warning" : "neutral",
     ],
-  ]);
+  ];
   const sparkSpecs: SparkSpec[] = [
     ["Throughput", "tok/s", "--accent", (pt) => pt.total_tokens_per_second, (v) => v.toFixed(1)],
     ["Mean TTFT", "ms", "--violet", (pt) => pt.mean_ttft_ms, fmtInt],
@@ -588,21 +597,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
           <div className="inf-copy-sub">Rotated {formatDateTime(dep.api_key_rotated_at)}</div>
         </div>
       </section>
-      <section className="metric-grid" aria-label="Deployment telemetry summary">
-        <div data-testid="kpi-replicas">
-          <S.MetricCard
-            label="Ready Replicas"
-            value={`${sm.ready_replicas} / ${dep.desired_replicas}`}
-            delta={booting > 0 ? `${booting} booting` : "steady"}
-            deltaTone={booting > 0 ? "warning" : "positive"}
-            detail={`min ${ap.min_replicas} · max ${ap.max_replicas} · ${sm.preemption_warn_replicas} warn · ${sm.draining_replicas} drain`}
-            tone={sm.ready_replicas > 0 ? "positive" : "warning"}
-          />
-        </div>
-        {extraKpis.map((item) => (
-          <S.MetricCard key={item.label} {...item} />
-        ))}
-      </section>
+      {S.statGrid(kpiRows, "metric-grid", "Deployment telemetry summary")}
       <S.RegionPanel
         testId="inference-telemetry-history"
         title="Live Telemetry History"
@@ -633,7 +628,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
       </S.RegionPanel>
       <S.Panel
         className="data-panel"
-        title={S.pressTabs("Deployment sections", st.tab, setSt("tab"), tabs)}
+        title={S.segmented("Deployment sections", st.tab, setSt("tab"), tabs)}
         actions={
           st.tab === "replicas" &&
           terminatedCount > 0 &&

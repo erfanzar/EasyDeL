@@ -307,7 +307,7 @@ export function InferencePage(p: InferencePageProps) {
       [
         "Ready Replicas",
         `${m.ready} / ${m.desired}`,
-        `${deployments.length} managed ${deployments.length === 1 ? "fleet" : "fleets"} active`,
+        `${S.plural(deployments.length, "managed fleet")} active`,
         m.ready > 0 ? "positive" : "warning",
         m.boot > 0 ? `${m.boot} booting` : "converged",
         m.boot > 0 ? "warning" : "positive",
@@ -368,9 +368,7 @@ export function InferencePage(p: InferencePageProps) {
       <article key={dep.id} className="inf-fleet-row" data-testid={`managed-deployment-${dep.id}`}>
         <div className="inf-fleet-row-head">
           <div className="inf-fleet-identity">
-            <button type="button" className="text-button inf-fleet-title" onClick={openDep}>
-              {dep.name}
-            </button>
+            {S.tb(dep.name, openDep, "inf-fleet-title")}
             {S.badge(dep.state, DEPLOY_TONE[dep.state] ?? "cancelled")}
             <span className="inf-fleet-scope">
               {dep.org_id}/{dep.project_id}
@@ -496,9 +494,7 @@ export function InferencePage(p: InferencePageProps) {
             by <strong>{wf.owner}</strong>
           </span>
           <span>·</span>
-          <span>
-            {wf.launch_count} {wf.launch_count === 1 ? "launch" : "launches"}
-          </span>
+          <span>{S.plural(wf.launch_count, "launch", "launches")}</span>
           <span>·</span>
           <span>Updated {formatDateTime(wf.updated_at)}</span>
         </div>
@@ -522,7 +518,7 @@ export function InferencePage(p: InferencePageProps) {
           <div className="inf-topbar-title">
             <h2>Inference</h2>
             <span className="inf-topbar-count tabular">
-              {activeCount} active · {workflows.length} serve {workflows.length === 1 ? "workflow" : "workflows"}
+              {activeCount} active · {S.plural(workflows.length, "serve workflow")}
             </span>
           </div>
           {p.loadInferenceDeployments && (

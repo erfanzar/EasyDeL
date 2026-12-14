@@ -6,14 +6,13 @@
 import { ArrowLeft, Edit3, GitCompareArrows, Star, Trash2, Trophy } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { FormError, LoadingState, Panel, type DataColumn } from "../components/ui";
 import { TeamNotesPanel } from "../components/TeamNotesPanel";
+import * as U from "../components/ui";
 import { formatDurationSeconds } from "../lib/format";
 import { formatChartValue, isTerminalRunStatus } from "../lib/metricGrouping";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 import { ExperimentFormModal, kindBadge } from "./ExperimentsPage";
-import * as U from "../components/ui";
 
 export interface ExperimentDetailPageProps {
   experimentId: string;
@@ -83,7 +82,7 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
     [board, act, onUpdateExperiment, p.onNotify, patchUi, reload],
   );
 
-  const columns = useMemo<DataColumn<T.ExperimentLeaderboardEntry>[]>(() => {
+  const columns = useMemo<U.DataColumn<T.ExperimentLeaderboardEntry>[]>(() => {
     if (!board) return [];
     const targetCell = (e: T.ExperimentLeaderboardEntry) => {
       if (board.target_value === null) return U.DASH;
@@ -184,11 +183,14 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
   }, [board, selectedSet, canEdit, ui.pinningId, p.onOpenRun, pinBaseline]);
 
   if (res.error && !board)
-    return U.errorPanel(res.error, "Unable to load experiment", [
-      { label: "Back to experiments", onClick: p.onBack },
-      { label: "Retry", onClick: reload },
-    ]);
-  if (!board) return <LoadingState label="Loading experiment leaderboard" />;
+    return U.errCard(res.error, "Unable to load experiment", {
+      panel: true,
+      actions: [
+        { label: "Back to experiments", onClick: p.onBack },
+        { label: "Retry", onClick: reload },
+      ],
+    });
+  if (!board) return <U.LoadingState label="Loading experiment leaderboard" />;
 
   const { experiment: exp } = board,
     goalOp = board.goal === "min" ? "≤" : "≥",
@@ -209,7 +211,7 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
         {U.refreshBtn("Refresh leaderboard", reload)}
       </div>
 
-      <Panel className="exp-detail-header">
+      <U.Panel className="exp-detail-header">
         <div className="exp-detail-header-top">
           <div className="exp-detail-title-block">
             {U.tb("All experiments", p.onBack, undefined, { icon: ArrowLeft })}
@@ -239,7 +241,7 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
           </div>
           <div className="exp-detail-actions">
             {canEdit ? (
-              U.csel(
+              U.srSel(
                 "Experiment visibility",
                 exp.visibility,
                 (v) => {
@@ -254,7 +256,7 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
                   }, "Unable to update visibility");
                 },
                 U.VIS_OPTS,
-                act.busy,
+                { cls: "collab-compact-select", disabled: act.busy },
               )
             ) : (
               <U.RunVisibilityBadge visibility={exp.visibility} sharedWith={exp.shared_with} />
@@ -276,8 +278,8 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
             )}
           </div>
         </div>
-        <FormError error={act.error} />
-      </Panel>
+        <U.FormError error={act.error} />
+      </U.Panel>
 
       {!board.tracker_available &&
         U.refreshWarn(

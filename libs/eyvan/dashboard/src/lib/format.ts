@@ -137,6 +137,9 @@ export function groupShapeOffers<T extends { fleet: string; shape: string }>(
   return [...grouped.entries()].sort(([a], [b]) => a.localeCompare(b));
 }
 
+export const zonesForOffer = (pools: ReadonlyArray<{ zone?: string | null }>): string[] =>
+  [...new Set(pools.map((p) => p.zone).filter((z): z is string => Boolean(z)))].sort();
+
 export function summarizeShapes(shapes: readonly string[]): string {
   const grouped = new Map<string, number[]>();
   for (const shape of shapes) {
@@ -160,4 +163,13 @@ export function summarizeShapes(shapes: readonly string[]): string {
           : `${gen} ${Math.min(...sizes)}-${Math.max(...sizes)}`,
     )
     .join(", ");
+}
+
+export function downloadTextFile(filename: string, content: string, mime = "text/plain;charset=utf-8"): void {
+  const url = URL.createObjectURL(new Blob([content], { type: mime }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }

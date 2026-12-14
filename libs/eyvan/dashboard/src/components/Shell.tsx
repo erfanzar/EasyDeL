@@ -188,16 +188,14 @@ export function Shell({
             <Ic.Boxes size={13} strokeWidth={2} />
           </span>
           <span className="brand-name rail-label">Eyvan</span>
-          <button
-            className="icon-button rail-toggle"
-            type="button"
-            aria-label={collapsed ? "Expand navigation" : "Collapse navigation"}
-            aria-pressed={collapsed}
-            title={collapsed ? "Expand navigation" : "Collapse navigation"}
-            onClick={() => setCollapsed((c) => !c)}
-          >
-            <Ic.PanelLeft size={15} strokeWidth={1.6} />
-          </button>
+          {U.btn(null, () => setCollapsed((c) => !c), {
+            v: "i",
+            cls: "rail-toggle",
+            icon: Ic.PanelLeft,
+            size: 15,
+            pressed: collapsed,
+            tip: collapsed ? "Expand navigation" : "Collapse navigation",
+          })}
           {U.btn(null, () => onMobileNavigationChange(false), {
             v: "i",
             cls: "sidebar-close",
@@ -348,18 +346,12 @@ export function Shell({
                 aria: "Refresh",
                 title: "Refresh dashboard",
               })}
-            {identity?.capabilities.submitWorkloads && (
-              <button
-                className="button button-primary"
-                type="button"
-                aria-label="Submit workload"
-                title="Submit workload"
-                onClick={onSubmit}
-              >
-                <Ic.Plus size={14} strokeWidth={2} aria-hidden="true" />
-                <span className="button-label">Submit workload</span>
-              </button>
-            )}
+            {identity?.capabilities.submitWorkloads &&
+              U.pb(<span className="button-label">Submit workload</span>, onSubmit, {
+                icon: Ic.Plus,
+                size: 14,
+                tip: "Submit workload",
+              })}
           </div>
         </header>
         <main className="page-content">{children}</main>

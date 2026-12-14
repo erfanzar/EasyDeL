@@ -8,6 +8,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { ApiError } from "../api/client";
 import { formatDateTime } from "../lib/format";
+import { errorMessageOf } from "../lib/usePolledResource";
 import type { CollaborationNote, CollaborationNoteInput } from "../types";
 import * as U from "./ui";
 
@@ -43,10 +44,7 @@ export function TeamNotesPanel({
   activeKeyRef.current = targetKey;
 
   const [open, setOpen] = useState(defaultOpen);
-  const [notesState, setNotesState] = useState<{ targetKey: string; items: CollaborationNote[] } | null>(null);
   const [st, patch] = U.usePatch({
-    unsupported: false,
-    loadError: null as string | null,
     body: "",
     metricRef: "",
     stepRef: "",
@@ -56,36 +54,49 @@ export function TeamNotesPanel({
   });
 
   useEffect(() => {
-    patch({
-      body: "",
-      metricRef: "",
-      stepRef: "",
-      formError: null,
-      loadError: null,
-      unsupported: false,
-      deletingId: null,
-    });
+    patch({ body: "", metricRef: "", stepRef: "", formError: null, deletingId: null });
   }, [targetKey, patch]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    patch({ unsupported: false, loadError: null });
-    loadNotes(targetType, targetId, controller.signal)
-      .then((items) => !controller.signal.aborted && setNotesState({ targetKey, items }))
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
-        if (error instanceof ApiError && (error.status === 404 || error.status === 405 || error.status === 501)) {
-          patch({ unsupported: true });
-        } else {
-          patch({ loadError: error instanceof Error ? error.message : "Unable to load notes" });
+  const notesRes = U.useQuery(
+    async (s) => {
+      try {
+        return { targetKey, items: await loadNotes(targetType, targetId, s), unsupported: false, loadError: null };
+      } catch (error) {
+        if (error instanceof ApiError && [404, 405, 501].includes(error.status ?? 0)) {
+          return { targetKey, items: [] as CollaborationNote[], unsupported: true, loadError: null };
         }
-        setNotesState({ targetKey, items: [] });
-      });
-    return () => controller.abort();
-  }, [loadNotes, targetType, targetId, targetKey, refreshRevision, patch]);
+        return {
+          targetKey,
+          items: [] as CollaborationNote[],
+          unsupported: false,
+          loadError: errorMessageOf(error, "Unable to load notes"),
+        };
+      }
+    },
+    [loadNotes, targetType, targetId, targetKey],
+    { rev: refreshRevision, keep: false },
+  );
 
-  const notes = notesState?.targetKey === targetKey ? notesState.items : null;
-  if (st.unsupported) return null;
+  const cur = notesRes.data?.targetKey === targetKey ? notesRes.data : null;
+  const notes = cur ? cur.items : null;
+  if (cur?.unsupported) return null;
+
+  const runScoped = async (
+    busyPatch: Partial<typeof st>,
+    donePatch: Partial<typeof st>,
+    fn: () => Promise<void>,
+    fallback: string,
+  ) => {
+    const submittedKey = targetKey;
+    patch({ ...busyPatch, formError: null });
+    try {
+      await fn();
+    } catch (error) {
+      if (activeKeyRef.current === submittedKey) patch({ formError: errorMessageOf(error, fallback) });
+    } finally {
+      if (activeKeyRef.current === submittedKey) patch(donePatch);
+    }
+  };
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -97,49 +108,45 @@ export function TeamNotesPanel({
       return patch({ formError: "Step reference must be a non-negative integer." });
     }
     const submittedKey = targetKey;
-    patch({ submitting: true, formError: null });
-    try {
-      const created = await onCreateNote({
-        target_type: targetType,
-        target_id: targetId,
-        body: trimmed,
-        metric_ref: st.metricRef.trim() || null,
-        step_ref: parsedStep,
-      });
-      if (activeKeyRef.current !== submittedKey) return;
-      setNotesState((prev) => ({
-        targetKey: submittedKey,
-        items: [created, ...(prev?.targetKey === submittedKey ? prev.items : [])],
-      }));
-      patch({ body: "", metricRef: "", stepRef: "" });
-    } catch (error) {
-      if (activeKeyRef.current === submittedKey) {
-        patch({ formError: error instanceof Error ? error.message : "Unable to post note" });
-      }
-    } finally {
-      if (activeKeyRef.current === submittedKey) patch({ submitting: false });
-    }
+    await runScoped(
+      { submitting: true },
+      { submitting: false },
+      async () => {
+        const created = await onCreateNote({
+          target_type: targetType,
+          target_id: targetId,
+          body: trimmed,
+          metric_ref: st.metricRef.trim() || null,
+          step_ref: parsedStep,
+        });
+        if (activeKeyRef.current !== submittedKey) return;
+        notesRes.setData((prev) => ({
+          targetKey: submittedKey,
+          unsupported: false,
+          loadError: null,
+          items: [created, ...(prev?.targetKey === submittedKey ? prev.items : [])],
+        }));
+        patch({ body: "", metricRef: "", stepRef: "" });
+      },
+      "Unable to post note",
+    );
   };
 
-  const handleDelete = async (noteId: string) => {
+  const handleDelete = (noteId: string) => {
     if (!onDeleteNote) return;
     const submittedKey = targetKey;
-    patch({ deletingId: noteId, formError: null });
-    try {
-      await onDeleteNote(noteId);
-      if (activeKeyRef.current !== submittedKey) return;
-      setNotesState((prev) =>
-        prev?.targetKey === submittedKey
-          ? { targetKey: submittedKey, items: prev.items.filter((item) => item.id !== noteId) }
-          : prev,
-      );
-    } catch (error) {
-      if (activeKeyRef.current === submittedKey) {
-        patch({ formError: error instanceof Error ? error.message : "Unable to delete note" });
-      }
-    } finally {
-      if (activeKeyRef.current === submittedKey) patch({ deletingId: null });
-    }
+    void runScoped(
+      { deletingId: noteId },
+      { deletingId: null },
+      async () => {
+        await onDeleteNote(noteId);
+        if (activeKeyRef.current !== submittedKey) return;
+        notesRes.setData((prev) =>
+          prev?.targetKey === submittedKey ? { ...prev, items: prev.items.filter((item) => item.id !== noteId) } : prev,
+        );
+      },
+      "Unable to delete note",
+    );
   };
 
   const count = notes?.length ?? 0;
@@ -174,7 +181,7 @@ export function TeamNotesPanel({
 
       {(!collapsible || open) && (
         <div className="collab-notes-body">
-          <U.FormError error={st.loadError} />
+          <U.FormError error={cur?.loadError} />
           <U.FormError error={st.formError} />
 
           {onCreateNote && (

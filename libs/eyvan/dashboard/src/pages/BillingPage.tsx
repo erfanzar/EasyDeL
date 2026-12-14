@@ -4,13 +4,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { useCallback, useMemo } from "react";
+import { useMemo } from "react";
 
-import { LoadingState, useTableSort } from "../components/ui";
-import { formatSpend } from "../lib/format";
-import { usePolledResource } from "../lib/usePolledResource";
-import type { BillingReport, ProjectUsage } from "../types";
 import * as S from "../components/ui";
+import { formatSpend } from "../lib/format";
+import type { BillingReport, ProjectUsage } from "../types";
 
 type SortKey = "subject" | "workloads" | "acceleratorHours" | "runningSeconds" | "settledCost";
 
@@ -33,12 +31,12 @@ export function BillingPage({
   loadUsage: (signal: AbortSignal) => Promise<ProjectUsage>;
   refreshRevision?: number;
 }) {
-  const loader = useCallback((s: AbortSignal) => Promise.all([loadBilling(s), loadUsage(s)]), [loadBilling, loadUsage]);
-  const { data, errorMessage, reload, setError } = usePolledResource(loader, {
-    refreshRevision,
-    keepPreviousData: false,
-  });
-  const sort = useTableSort<SortKey>("acceleratorHours", "desc");
+  const { data, errorMessage, reload, setError } = S.useQuery(
+    (s) => Promise.all([loadBilling(s), loadUsage(s)]),
+    [loadBilling, loadUsage],
+    { rev: refreshRevision, keep: false },
+  );
+  const sort = S.useTableSort<SortKey>("acceleratorHours", "desc");
   const [billing, usage] = data ?? [];
 
   const { sorted, totals } = useMemo(() => {
@@ -63,14 +61,19 @@ export function BillingPage({
   if (errorMessage) {
     return (
       <div className="page-stack">
-        {S.errCard(errorMessage, "Unable to read billing", { retry: () => (setError(null), reload()) })}
+        {S.errCard(errorMessage, "Unable to read billing", {
+          retry: () => {
+            setError(null);
+            reload();
+          },
+        })}
       </div>
     );
   }
   if (!billing || !usage) {
     return (
       <div className="page-stack">
-        <LoadingState label="Reading what the fleet has run" />
+        <S.LoadingState label="Reading what the fleet has run" />
       </div>
     );
   }

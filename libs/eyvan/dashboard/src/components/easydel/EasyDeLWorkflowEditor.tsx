@@ -7,12 +7,13 @@ import { AlertCircle, AlertTriangle, CheckCircle2, Code2, Columns2, GitFork, Loa
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type * as T from "../../types";
+import * as U from "../ui";
 import { EasyDeLExtensionsInspector } from "./EasyDeLExtensionsInspector";
 import { EasyDeLInfraAndRuntimeInspector } from "./EasyDeLInfraAndRuntimeInspector";
 import { EasyDeLModelAndDataInspector } from "./EasyDeLModelAndDataInspector";
 import { EasyDeLPipelineGraph, nodeIdForIssuePath, type WorkflowNodeId } from "./EasyDeLPipelineGraph";
 import { EasyDeLTrainerInspector } from "./EasyDeLTrainerInspector";
-import { Alert, type Ch, pairs, type Path, plural, Seg } from "./inspectorFields";
+import { Alert, pairs, type Path, plural } from "./inspectorFields";
 import * as Y from "./yamlSync";
 
 export type StudioViewMode = "graph" | "split" | "raw";
@@ -45,11 +46,11 @@ export interface EasyDeLWorkflowEditorProps {
 const MODES = pairs(
   "sft=SFT|preference=Preference|online_rl=Online RL|agent_flow=AgentFlow|distillation=Distillation|reward=Reward|eval=Eval|serve=eSurge Serve|custom=Custom",
 ) as Array<[T.EasyDeLWorkflowMode, string]>;
-const MODE_CLS = ["wf-mode-strip", "wf-mode-pill", "wf-mode-pill-active"] as const;
+const MODE_SEG = { cls: "wf-mode-strip", itemCls: "wf-mode-pill", act: "wf-mode-pill-active" } as const;
 const VIEWS = [
-  ["graph", "Graph", GitFork],
-  ["split", "Split", Columns2],
-  ["raw", "Raw YAML & Python", Code2],
+  ["graph", "Graph", undefined, GitFork],
+  ["split", "Split", undefined, Columns2],
+  ["raw", "Raw YAML & Python", undefined, Code2],
 ] as const;
 const STAGE_TEMPLATES = {
   eval: { eval: { tasks: ["gsm8k"], num_fewshot: 5, output_path: "eval_results.json" } },
@@ -230,71 +231,50 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   };
 
   const launcher = props.previewLauncherPython ?? buildLocalLauncherPreview(rt);
-  const errN = errs.length;
-  const warnN = warns.length;
-  const health = computeHealth(serverVal?.sizing, hw, errN, warnN);
-  const HIcon = validating ? LoaderCircle : health.Icon;
+  const health = computeHealth(serverVal?.sizing, hw, errs.length, warns.length);
   const shared = { config: cfg, catalog, onSetPath: setPath, onDeletePath: delPath, readOnly };
   const infra = { hardware: hw, tracking: draft.tracking, secretMounts: draft.secretMounts };
   const rawTabs: Array<[RawCodeTab, string]> = [
     ["yaml", "eLarge YAML"],
     ["json", "JSON"],
+    ...(launcher ? ([["python", "run_easydel_workflow.py"]] as Array<[RawCodeTab, string]>) : []),
   ];
-  if (launcher) rawTabs.push(["python", "run_easydel_workflow.py"]);
   const issueRows = [
     ...errs.map((i) => ["error", i] as const),
     ...(showIssues ? warns.map((i) => ["warn", i] as const) : []),
   ];
-  const rawHint =
-    rawTab === "python"
-      ? "Auto-generated Python launcher (read-only)"
-      : "Lossless two-way sync · preserves YAML comments & unknown keys";
-  const extKey = `${selectedNode}-${quickAdd?.kind ?? "none"}-${quickAdd?.n ?? 0}`;
-  const onToggle = () => setShowIssues((v) => !v);
-  const onRaw = (e: Ch) => onRawChange(e.target.value);
-  const rawAria = rawTab === "yaml" ? "eLarge YAML editor" : "eLarge JSON editor";
-  const pickOpt = (name: string) => setPath(["trainer", "optimizer"], name);
 
   return (
     <div className="wf-studio" data-testid="easydel-workflow-editor">
       <div className="wf-studio-topbar">
-        {!readOnly && (
-          <Seg
-            aria="EasyDeL workflow mode preset"
-            value={mode}
-            onChange={applyMode}
-            items={MODES}
-            pressed
-            cls={MODE_CLS}
-          />
-        )}
+        {!readOnly && U.segmented("EasyDeL workflow mode preset", mode, applyMode, MODES, MODE_SEG)}
         <div className="wf-studio-controls">
-          <Seg aria="Editor view mode" value={viewMode} onChange={setViewMode} items={VIEWS} pressed />
+          {U.segmented("Editor view mode", viewMode, setViewMode, VIEWS)}
           <button
             type="button"
             data-testid="wf-health-pill"
             className={`wf-health-pill ${health.cls}`}
-            onClick={onToggle}
+            onClick={() => setShowIssues((v) => !v)}
           >
-            <HIcon size={12} className={validating ? "spin" : undefined} aria-hidden="true" />
+            {U.ico(validating ? LoaderCircle : health.Icon, 12, validating ? "spin" : undefined)}
             {health.text}
           </button>
         </div>
       </div>
 
-      {(showIssues || errN > 0) && (errN > 0 || warnN > 0) && (
+      {(showIssues || errs.length > 0) && (errs.length > 0 || warns.length > 0) && (
         <div className="wf-issues-banner" role="region" aria-label="Validation findings">
-          {issueRows.map(([kind, i], idx) => {
-            const Icon = kind === "error" ? AlertCircle : AlertTriangle;
-            const go = () => setSelectedNode(nodeIdForIssuePath(i.path));
-            return (
-              <button key={`${kind}-${idx}`} type="button" className={`wf-issue-row wf-issue-${kind}`} onClick={go}>
-                <Icon size={13} aria-hidden="true" />
+          {issueRows.map(([kind, i], idx) =>
+            U.rb(
+              <>
                 <code className="wf-issue-path">{i.path}</code>
                 <span>{i.message}</span>
-              </button>
-            );
-          })}
+              </>,
+              () => setSelectedNode(nodeIdForIssuePath(i.path)),
+              `wf-issue-row wf-issue-${kind}`,
+              { key: `${kind}-${idx}`, icon: kind === "error" ? AlertCircle : AlertTriangle, size: 13 },
+            ),
+          )}
         </div>
       )}
 
@@ -318,8 +298,12 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
           {viewMode !== "graph" && (
             <div className="wf-raw-pane" data-testid="wf-raw-pane">
               <div className="wf-raw-pane-header">
-                <Seg aria="Raw code format" value={rawTab} onChange={switchTab} items={rawTabs} />
-                <span className="wf-raw-hint">{rawHint}</span>
+                {U.segmented("Raw code format", rawTab, switchTab, rawTabs, { pressed: false })}
+                <span className="wf-raw-hint">
+                  {rawTab === "python"
+                    ? "Auto-generated Python launcher (read-only)"
+                    : "Lossless two-way sync · preserves YAML comments & unknown keys"}
+                </span>
               </div>
               {parseErr && rawTab !== "python" && (
                 <Alert icon={AlertCircle}>
@@ -330,12 +314,12 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
                 <pre className="wf-code-preview">{launcher ?? ""}</pre>
               ) : (
                 <textarea
-                  aria-label={rawAria}
+                  aria-label={rawTab === "yaml" ? "eLarge YAML editor" : "eLarge JSON editor"}
                   className="wf-code-editor monospace"
                   spellCheck={false}
                   readOnly={readOnly}
                   value={rawText}
-                  onChange={onRaw}
+                  onChange={(e) => onRawChange(e.target.value)}
                 />
               )}
             </div>
@@ -346,12 +330,12 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
           <aside className="wf-studio-inspector" aria-label="Selected node inspector">
             {(selectedNode === "code" || selectedNode === "hooks") && (
               <EasyDeLExtensionsInspector
-                key={extKey}
+                key={`${selectedNode}-${quickAdd?.kind ?? "none"}-${quickAdd?.n ?? 0}`}
                 focusSection={selectedNode}
                 runtime={rt}
                 secretMounts={draft.secretMounts}
                 onChangeRuntime={(runtime) => patch({ runtime })}
-                onSelectCustomOptimizerName={pickOpt}
+                onSelectCustomOptimizerName={(name) => setPath(["trainer", "optimizer"], name)}
                 readOnly={readOnly}
                 startAddPackage={selectedNode === "code" && quickAdd?.kind === "package"}
                 startAddHook={selectedNode === "hooks" && quickAdd?.kind === "hook"}

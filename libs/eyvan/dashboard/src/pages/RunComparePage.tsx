@@ -6,12 +6,10 @@
 import { ArrowLeft, Eye, EyeOff, GitCompareArrows, Plus, X } from "lucide-react";
 import { lazy, Suspense, useMemo, useState } from "react";
 import type { CompareChartRun } from "../components/CompareLineChart";
-import { LoadingState, Panel, TrackingState, type DataColumn } from "../components/ui";
+import * as U from "../components/ui";
 import { compareRunColor, formatChartValue, groupMetricKeys, splitMetricKey } from "../lib/metricGrouping";
-import { usePolledResource } from "../lib/usePolledResource";
 import { useThemeMode } from "../lib/useThemeMode";
 import type * as T from "../types";
-import * as U from "../components/ui";
 
 const CompareLineChart = lazy(() =>
   import("../components/CompareLineChart").then((m) => ({ default: m.CompareLineChart })),
@@ -48,7 +46,7 @@ export function RunComparePage(p: RunComparePageProps) {
   const theme = useThemeMode();
 
   const idsSig = runIds.join(",");
-  const allRunsRes = usePolledResource(loadRuns, { refreshRevision });
+  const allRunsRes = U.useQuery((s) => loadRuns(s), [loadRuns], { rev: refreshRevision });
   const cmpRes = U.useQuery(
     (s) => compareRuns({ runIds: idsSig ? idsSig.split(",") : [], x: st.x, points: 300 }, s),
     [idsSig, st.x, compareRuns],
@@ -118,7 +116,7 @@ export function RunComparePage(p: RunComparePageProps) {
     [data?.metric_summary, comparedRuns],
   );
 
-  const summaryCols = useMemo<DataColumn<(typeof summaryRows)[number]>[]>(
+  const summaryCols = useMemo<U.DataColumn<(typeof summaryRows)[number]>[]>(
     () => [
       U.col("key", "Metric", ({ row }) => row.key, "monospace"),
       ...comparedRuns.map((run, idx) =>
@@ -157,7 +155,7 @@ export function RunComparePage(p: RunComparePageProps) {
     [comparedRuns, theme],
   );
 
-  const configCols = useMemo<DataColumn<T.RunCompareResponse["config_diff"][number]>[]>(
+  const configCols = useMemo<U.DataColumn<T.RunCompareResponse["config_diff"][number]>[]>(
     () => [
       U.col(
         "key",
@@ -182,7 +180,7 @@ export function RunComparePage(p: RunComparePageProps) {
     [comparedRuns],
   );
 
-  if (runIds.length > 0 && cmpRes.error) return <TrackingState error={cmpRes.error} onRetry={cmpRes.reload} />;
+  if (runIds.length > 0 && cmpRes.error) return <U.TrackingState error={cmpRes.error} onRetry={cmpRes.reload} />;
 
   return (
     <div className="page-stack">
@@ -199,11 +197,11 @@ export function RunComparePage(p: RunComparePageProps) {
         {U.refreshBtn("Refresh comparison", cmpRes.reload)}
       </div>
 
-      <Panel className="compare-header-panel">
+      <U.Panel className="compare-header-panel">
         <div className="compare-top-row">
           {U.tb("All runs", onBack, undefined, { icon: ArrowLeft })}
           <div className="compare-add-run">
-            {U.fsel(
+            {U.srSel(
               "Add run to comparison",
               st.add,
               (id) => {
@@ -263,17 +261,17 @@ export function RunComparePage(p: RunComparePageProps) {
             </p>
           )}
         </div>
-      </Panel>
+      </U.Panel>
 
       {cmpRes.loading && !data ? (
-        <LoadingState label="Loading comparison" />
+        <U.LoadingState label="Loading comparison" />
       ) : !runIds.length ? (
-        <Panel>
+        <U.Panel>
           {U.empty(
             "No runs selected for comparison",
             "Pick runs from the dropdown above or check multiple rows on the Runs page.",
           )}
-        </Panel>
+        </U.Panel>
       ) : (
         data && (
           <>
@@ -364,12 +362,12 @@ export function RunComparePage(p: RunComparePageProps) {
                 })}
               </div>
             ) : (
-              <Panel>
+              <U.Panel>
                 {U.empty(
                   "No matching metrics to overlay",
                   "Adjust the metric search or group filter to inspect shared series.",
                 )}
-              </Panel>
+              </U.Panel>
             )}
 
             {U.region(

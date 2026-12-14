@@ -5,10 +5,9 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type BlobLoader, useRunBlob } from "../components/BlobMedia";
-import { TrackingState } from "../components/ui";
+import * as U from "../components/ui";
 import { mountResponsiveCanvas } from "../lib/useThemeMode";
 import type * as T from "../types";
-import * as U from "../components/ui";
 
 export interface RolloutLoaders {
   loadRollouts: (id: string, opts: T.RunRolloutsOptions, s: AbortSignal) => Promise<T.RunRolloutsResponse>;
@@ -216,7 +215,7 @@ function RolloutPlayer({
         {!rollout.video || rollout.video.available === false ? (
           <p className="rollout-video-empty">Video not uploaded · no video in demo or this sampled trajectory.</p>
         ) : media?.error ? (
-          <TrackingState
+          <U.TrackingState
             error={media.error}
             onRetry={() => {
               patchPb((prev) => ({ retry: prev.retry + 1 }));

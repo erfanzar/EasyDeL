@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import {
   cleanHeadline,
@@ -36,6 +36,21 @@ const ROLE_LABELS: Record<ChatRole, string> = {
   function: "Function",
 };
 const chev = (open: boolean) => U.ico(open ? Ic.ChevronDown : Ic.ChevronRight, 13);
+const codePre = (text: string, cls?: string) => (
+  <pre className={U.cx("parsed-code-pre", cls)}>
+    <code>{text}</code>
+  </pre>
+);
+const toggleBtn = (open: boolean, onToggle: () => void, content: ReactNode, cls = "parsed-block-toggle") =>
+  U.rb(
+    <>
+      {chev(open)}
+      {content}
+    </>,
+    onToggle,
+    cls,
+    { expanded: open },
+  );
 
 function ThinkingBlock({ text, truncated, defaultOpen }: { text: string; truncated?: boolean; defaultOpen: boolean }) {
   const [localOpen, setLocalOpen] = useState<boolean | null>(null);
@@ -44,9 +59,10 @@ function ThinkingBlock({ text, truncated, defaultOpen }: { text: string; truncat
   const preview = cleanHeadline(text, 120);
   return (
     <div className={U.cx("parsed-block parsed-thinking", truncated && "parsed-thinking-truncated")}>
-      {U.rb(
+      {toggleBtn(
+        open,
+        () => setLocalOpen(!open),
         <>
-          {chev(open)}
           {U.ico(Ic.Brain, 13, "parsed-icon-muted")}
           <span className="parsed-block-title">Thinking</span>
           <span className="parsed-block-meta">
@@ -55,9 +71,6 @@ function ThinkingBlock({ text, truncated, defaultOpen }: { text: string; truncat
           {truncated && <span className="truncated-badge">truncated</span>}
           {!open && preview && <span className="parsed-block-preview">{preview}</span>}
         </>,
-        () => setLocalOpen(!open),
-        "parsed-block-toggle",
-        { expanded: open },
       )}
       {open && (
         <div className="parsed-thinking-body">
@@ -113,17 +126,11 @@ function ToolCallBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_ca
                 <U.CopyBtn text={p.value} />
               </div>
             </div>
-            <pre className="parsed-code-pre">
-              <code>{isLong && !expanded ? lines.slice(0, 14).join("\n") : p.value}</code>
-            </pre>
+            {codePre(isLong && !expanded ? lines.slice(0, 14).join("\n") : p.value)}
           </div>
         );
       })}
-      {block.rawArgs && (
-        <pre className="parsed-code-pre">
-          <code>{block.rawArgs}</code>
-        </pre>
-      )}
+      {block.rawArgs && codePre(block.rawArgs)}
     </div>
   );
 }
@@ -140,9 +147,10 @@ function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "too
   return (
     <div className="parsed-block parsed-tool-response">
       <div className="parsed-tool-head">
-        {U.rb(
+        {toggleBtn(
+          expanded,
+          () => setExpanded((v) => !v),
           <>
-            {chev(expanded)}
             {U.ico(Ic.Terminal, 12, "parsed-icon-muted")}
             <span className="parsed-block-title">{block.toolName ? `${block.toolName} output` : "Tool output"}</span>
             {block.exitCode != null && (
@@ -152,39 +160,23 @@ function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "too
             )}
             <span className="parsed-block-meta">{U.plural(lines.length, "line")}</span>
           </>,
-          () => setExpanded((v) => !v),
           "parsed-block-toggle parsed-tool-resp-toggle",
-          { expanded },
         )}
         {full && <U.CopyBtn text={full} />}
       </div>
       {expanded ? (
         <div className="parsed-tool-resp-body">
-          {block.stdout !== undefined && (
-            <pre className="parsed-code-pre parsed-obs-pre">
-              <code>{block.stdout || "(empty stdout)"}</code>
-            </pre>
-          )}
+          {block.stdout !== undefined && codePre(block.stdout || "(empty stdout)", "parsed-obs-pre")}
           {block.stderr && (
             <div className="parsed-stderr-section">
               <span className="parsed-stderr-label">stderr</span>
-              <pre className="parsed-code-pre parsed-obs-pre parsed-stderr-pre">
-                <code>{block.stderr}</code>
-              </pre>
+              {codePre(block.stderr, "parsed-obs-pre parsed-stderr-pre")}
             </div>
           )}
-          {block.stdout === undefined && !block.stderr && (
-            <pre className="parsed-code-pre parsed-obs-pre">
-              <code>{block.body || "(empty output)"}</code>
-            </pre>
-          )}
+          {block.stdout === undefined && !block.stderr && codePre(block.body || "(empty output)", "parsed-obs-pre")}
         </div>
       ) : (
-        preview && (
-          <pre className="parsed-code-pre parsed-obs-preview">
-            <code>{preview}</code>
-          </pre>
-        )
+        preview && codePre(preview, "parsed-obs-preview")
       )}
     </div>
   );
@@ -310,13 +302,7 @@ export function ParsedResponseView({
 const ToolSchemaList = ({ tools }: { tools: ParsedToolDef[] }) => (
   <div className="parsed-tools-catalog">
     {tools.map((tool) => {
-      const props =
-        tool.parameters &&
-        typeof tool.parameters.properties === "object" &&
-        tool.parameters.properties &&
-        !Array.isArray(tool.parameters.properties)
-          ? Object.keys(tool.parameters.properties as Record<string, unknown>)
-          : [];
+      const props = Object.keys(U.asMap(tool.parameters?.properties));
       const req = new Set(tool.required ?? []);
       return (
         <div key={tool.name} className="parsed-tool-def-card">
@@ -344,15 +330,13 @@ function ContextMessagesDrawer({ messages }: { messages: ParsedMessage[] }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="parsed-context-drawer">
-      {U.rb(
+      {toggleBtn(
+        open,
+        () => setOpen((v) => !v),
         <>
-          {chev(open)}
           {U.ico(Ic.Layers, 12, "parsed-icon-muted")}
           <span className="parsed-block-title">Prior conversation ({U.plural(messages.length, "message")})</span>
         </>,
-        () => setOpen((v) => !v),
-        "parsed-block-toggle",
-        { expanded: open },
       )}
       {open && (
         <div className="parsed-context-list">
@@ -442,9 +426,10 @@ export function ParsedPromptView({
         <div className="parsed-prompt-body">
           {(parsed.systemPrompt || parsed.tools.length > 0) && (
             <div className="parsed-system-drawer">
-              {U.rb(
+              {toggleBtn(
+                sysOpen,
+                () => setSystemOpen((v) => !v),
                 <>
-                  {chev(sysOpen)}
                   <span className="parsed-block-title">System &amp; Tools</span>
                   <span className="parsed-block-meta">
                     {parsed.systemPrompt ? `${parsed.systemPrompt.length.toLocaleString()} chars` : "no instructions"}
@@ -456,9 +441,6 @@ export function ParsedPromptView({
                       : ""}
                   </span>
                 </>,
-                () => setSystemOpen((v) => !v),
-                "parsed-block-toggle",
-                { expanded: sysOpen },
               )}
               {sysOpen && (
                 <div className="parsed-system-body">

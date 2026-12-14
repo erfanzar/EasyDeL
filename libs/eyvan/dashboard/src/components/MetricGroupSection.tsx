@@ -12,7 +12,6 @@ import {
 } from "../lib/metricGrouping";
 import type { RunSeries } from "../types";
 import { LazyLineChart } from "./charts/LazyLineChart";
-import { LoadingState } from "./ui";
 import * as U from "./ui";
 
 export interface MetricGroupSectionProps {
@@ -127,7 +126,7 @@ export function MetricGroupSection({
           )}
 
           {allUnfetchedAndLoading ? (
-            <LoadingState label="Loading metric series" />
+            <U.LoadingState label="Loading metric series" />
           ) : (
             <div className={`run-chart-grid${density === 3 ? " run-chart-grid-dense" : ""}`}>
               {visibleKeys.map((key, idx) => {

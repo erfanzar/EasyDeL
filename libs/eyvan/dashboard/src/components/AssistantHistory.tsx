@@ -4,10 +4,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertTriangle, MessageSquare, Pencil, Trash2 } from "lucide-react";
-import { useCallback, useMemo, type KeyboardEvent } from "react";
+import { useMemo, type KeyboardEvent } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
-import { usePolledResource } from "../lib/usePolledResource";
 import type { AssistantConversationSummary } from "../types";
 import * as U from "./ui";
 
@@ -62,14 +61,11 @@ export function AssistantHistory({
   onOpen: (id: string) => void;
   onDeleted: (id: string) => void;
 }) {
-  const loader = useCallback((sig: AbortSignal) => Promise.resolve(client.listAssistantConversations(sig)), [client]);
   const {
     data: conversations,
     setData: setConversations,
     error: loadError,
-  } = usePolledResource(loader, {
-    refreshRevision: revision,
-  });
+  } = U.useQuery((sig) => Promise.resolve(client.listAssistantConversations(sig)), [client], { rev: revision });
   const [st, patch] = U.usePatch({
     actionError: null as string | null,
     renaming: null as { id: string; title: string } | null,
@@ -86,35 +82,44 @@ export function AssistantHistory({
     })).filter((e) => e.items.length > 0);
   }, [conversations]);
 
-  const rename = async () => {
-    if (!st.renaming) return;
-    const title = st.renaming.title.trim();
-    if (!title) return patch({ renaming: null });
-    patch({ busyId: st.renaming.id, actionError: null });
+  const runOp = async (id: string, fn: () => Promise<void>, fallback: string) => {
+    patch({ busyId: id, actionError: null });
     try {
-      const saved = await client.renameAssistantConversation(st.renaming.id, title);
-      setConversations((cur) => cur?.map((i) => (i.id === saved.id ? { ...i, ...saved } : i)));
-      patch({ renaming: null });
+      await fn();
     } catch (err) {
-      patch({ actionError: errorMessage(err, "The chat was not renamed") });
+      patch({ actionError: errorMessage(err, fallback) });
     } finally {
       patch({ busyId: null });
     }
   };
 
-  const remove = async (id: string) => {
-    patch({ busyId: id, actionError: null });
-    try {
-      await client.deleteAssistantConversation(id);
-      setConversations((cur) => cur?.filter((i) => i.id !== id));
-      patch({ confirming: null });
-      onDeleted(id);
-    } catch (err) {
-      patch({ actionError: errorMessage(err, "The chat was not deleted") });
-    } finally {
-      patch({ busyId: null });
-    }
+  const rename = async () => {
+    if (!st.renaming) return;
+    const title = st.renaming.title.trim();
+    if (!title) return patch({ renaming: null });
+    const { id } = st.renaming;
+    await runOp(
+      id,
+      async () => {
+        const saved = await client.renameAssistantConversation(id, title);
+        setConversations((cur) => cur?.map((i) => (i.id === saved.id ? { ...i, ...saved } : i)));
+        patch({ renaming: null });
+      },
+      "The chat was not renamed",
+    );
   };
+
+  const remove = (id: string) =>
+    runOp(
+      id,
+      async () => {
+        await client.deleteAssistantConversation(id);
+        setConversations((cur) => cur?.filter((i) => i.id !== id));
+        patch({ confirming: null });
+        onDeleted(id);
+      },
+      "The chat was not deleted",
+    );
 
   const now = new Date();
   return (

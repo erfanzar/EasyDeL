@@ -16,8 +16,8 @@ import {
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api/client";
 import { MetricGroupSection, resolveVisibleGroupKeys } from "../components/MetricGroupSection";
-import { FormError, LoadingState, Panel, TrackingState } from "../components/ui";
 import { TeamNotesPanel } from "../components/TeamNotesPanel";
+import * as U from "../components/ui";
 import {
   filterMetricGroups,
   groupMetricKeys,
@@ -33,7 +33,6 @@ import { RunEpisodes, type EpisodeLoaders } from "./RunEpisodes";
 import { RunHistograms, type HistogramLoader } from "./RunHistograms";
 import { RunMedia, type MediaLoaders } from "./RunMedia";
 import { RunRollouts, type RolloutLoaders } from "./RunRollouts";
-import * as U from "../components/ui";
 
 interface RunDetailPageProps
   extends Partial<EpisodeLoaders>,
@@ -96,7 +95,7 @@ function JsonPanel({ title, values }: { title: string; values: Record<string, un
     [entries, q],
   );
   return (
-    <Panel
+    <U.Panel
       title={title}
       className="run-json-panel"
       actions={
@@ -116,7 +115,7 @@ function JsonPanel({ title, values }: { title: string; values: Record<string, un
       ) : (
         <p className="run-panel-empty">{entries.length ? `No matching ${lo} keys.` : "Nothing logged yet."}</p>
       )}
-    </Panel>
+    </U.Panel>
   );
 }
 
@@ -244,8 +243,8 @@ export function RunDetailPage(p: RunDetailPageProps) {
     setRev((r) => ({ ...r, manual: r.manual + 1 }));
     runRes.reload();
   };
-  if (runRes.error && !activeRun) return <TrackingState error={runRes.error} onRetry={retry} />;
-  if (!activeRun) return <LoadingState label="Loading run" />;
+  if (runRes.error && !activeRun) return <U.TrackingState error={runRes.error} onRetry={retry} />;
+  if (!activeRun) return <U.LoadingState label="Loading run" />;
 
   const activeSeries = cache.scopeKey === scopeKey ? cache.seriesByKey : EMPTY_MAP,
     activeFetched = cache.scopeKey === scopeKey ? new Set(cache.fetchedRevByKey.keys()) : EMPTY_SET,
@@ -317,8 +316,8 @@ export function RunDetailPage(p: RunDetailPageProps) {
   );
   const common = { run: activeRun, revision: effectiveRev, onRetry: retry };
   const renderSub = (id: (typeof SUB_TABS)[number]) => {
-    if (id === "episodes")
-      return p.loadEpisodes && p.loadEpisodeCurve && p.loadEpisodeBreakdown ? (
+    if (id === "episodes" && p.loadEpisodes && p.loadEpisodeCurve && p.loadEpisodeBreakdown)
+      return (
         <RunEpisodes
           {...common}
           loadEpisodes={p.loadEpisodes}
@@ -326,17 +325,10 @@ export function RunDetailPage(p: RunDetailPageProps) {
           loadEpisodeBreakdown={p.loadEpisodeBreakdown}
           loadHistograms={p.loadHistograms}
         />
-      ) : (
-        U.empty("No episodes yet", "Log train and eval outcomes with run.episode().")
       );
-    if (id === "histograms")
-      return p.loadHistograms ? (
-        <RunHistograms {...common} loadHistograms={p.loadHistograms} />
-      ) : (
-        U.empty("No histograms yet", "Log distributions with run.histogram().")
-      );
-    if (id === "rollouts")
-      return p.loadRollouts && p.loadRollout && p.loadBlob ? (
+    if (id === "histograms" && p.loadHistograms) return <RunHistograms {...common} loadHistograms={p.loadHistograms} />;
+    if (id === "rollouts" && p.loadRollouts && p.loadRollout && p.loadBlob)
+      return (
         <RunRollouts
           key={activeRun.run_id}
           {...common}
@@ -344,11 +336,9 @@ export function RunDetailPage(p: RunDetailPageProps) {
           loadRollout={p.loadRollout}
           loadBlob={p.loadBlob}
         />
-      ) : (
-        U.empty("No rollouts yet", "Log sampled trajectories with run.rollout().")
       );
-    if (id === "completions")
-      return p.loadCompletions && p.loadCompletion && p.loadCompletionStats ? (
+    if (id === "completions" && p.loadCompletions && p.loadCompletion && p.loadCompletionStats)
+      return (
         <RunCompletions
           key={activeRun.run_id}
           {...common}
@@ -356,20 +346,25 @@ export function RunDetailPage(p: RunDetailPageProps) {
           loadCompletion={p.loadCompletion}
           loadCompletionStats={p.loadCompletionStats}
         />
-      ) : (
-        U.empty("No completion groups yet", "Log prompt groups with run.completions().")
       );
-    return p.loadTable && p.loadMedia && p.loadBlob ? (
-      <RunMedia
-        key={activeRun.run_id}
-        {...common}
-        loadTable={p.loadTable}
-        loadMedia={p.loadMedia}
-        loadBlob={p.loadBlob}
-      />
-    ) : (
-      U.empty("No media yet", "Log tables and media with run.table() and run.media().")
-    );
+    if (id === "media" && p.loadTable && p.loadMedia && p.loadBlob)
+      return (
+        <RunMedia
+          key={activeRun.run_id}
+          {...common}
+          loadTable={p.loadTable}
+          loadMedia={p.loadMedia}
+          loadBlob={p.loadBlob}
+        />
+      );
+    const emptyMsg: Record<(typeof SUB_TABS)[number], [string, string]> = {
+      episodes: ["No episodes yet", "Log train and eval outcomes with run.episode()."],
+      histograms: ["No histograms yet", "Log distributions with run.histogram()."],
+      rollouts: ["No rollouts yet", "Log sampled trajectories with run.rollout()."],
+      completions: ["No completion groups yet", "Log prompt groups with run.completions()."],
+      media: ["No media yet", "Log tables and media with run.table() and run.media()."],
+    };
+    return U.empty(...emptyMsg[id]);
   };
   const onTabKey = (idx: number, key: string, prevent: () => void) => {
     const n: number | undefined = {
@@ -451,7 +446,7 @@ export function RunDetailPage(p: RunDetailPageProps) {
               <div className="collab-sharing-item">
                 <span className="collab-sharing-label">Visibility</span>
                 {canManage ? (
-                  U.csel(
+                  U.srSel(
                     "Run visibility",
                     activeRun.visibility ?? "team",
                     (v) =>
@@ -465,7 +460,7 @@ export function RunDetailPage(p: RunDetailPageProps) {
                         },
                       ),
                     U.VIS_OPTS,
-                    sharing.busy,
+                    { cls: "collab-compact-select", disabled: sharing.busy },
                   )
                 ) : (
                   <U.RunVisibilityBadge visibility={activeRun.visibility} sharedWith={activeRun.shared_with} />
@@ -482,7 +477,7 @@ export function RunDetailPage(p: RunDetailPageProps) {
                   },
                   () =>
                     patchRun(
-                      { visibility: "shared", shared_with: U.splitCsv(ui.sharedInput) },
+                      { visibility: "shared", shared_with: U.csv(ui.sharedInput) },
                       () => "Shared collaborators updated",
                       "Unable to update shared collaborators",
                       (u) => {
@@ -496,7 +491,7 @@ export function RunDetailPage(p: RunDetailPageProps) {
                 <div className="collab-sharing-item">
                   <span className="collab-sharing-label">Experiment</span>
                   {canManage && experiments.length > 0 ? (
-                    U.csel(
+                    U.srSel(
                       "Linked experiment",
                       activeRun.experiment_id ?? "",
                       (v) =>
@@ -510,7 +505,7 @@ export function RunDetailPage(p: RunDetailPageProps) {
                           (u) => ({ experiment: experiments.find((i) => i.id === u.experiment_id)?.name ?? null }),
                         ),
                       [["", "None"], ...experiments.map((e) => [e.id, e.name] as const)],
-                      sharing.busy,
+                      { cls: "collab-compact-select", disabled: sharing.busy },
                     )
                   ) : activeRun.experiment && activeRun.experiment_id && p.onOpenExperiment ? (
                     U.rb(activeRun.experiment, () => p.onOpenExperiment!(activeRun.experiment_id!), "collab-exp-chip")
@@ -545,7 +540,7 @@ export function RunDetailPage(p: RunDetailPageProps) {
                   size: 13,
                 })}
             </div>
-            <FormError error={sharing.error} />
+            <U.FormError error={sharing.error} />
           </>,
         )}
 
@@ -652,7 +647,7 @@ export function RunDetailPage(p: RunDetailPageProps) {
               })}
 
             {hardSeriesErr ? (
-              <TrackingState error={activeSeriesErr!} onRetry={retry} />
+              <U.TrackingState error={activeSeriesErr!} onRetry={retry} />
             ) : totalKeys ? (
               filteredGroups.length ? (
                 <div className="metric-groups-stack">
@@ -713,9 +708,9 @@ export function RunDetailPage(p: RunDetailPageProps) {
                 ]),
               ]),
             )}
-            <Panel title="Attempt history" className="data-panel">
+            <U.Panel title="Attempt history" className="data-panel">
               {U.tbl(activeRun.attempt_list, ATTEMPT_COLS, (a) => String(a.attempt))}
-            </Panel>
+            </U.Panel>
             {activeRun.errors.length > 0 && (
               <section className="panel run-index-errors" role="alert">
                 <h2>Indexing errors</h2>

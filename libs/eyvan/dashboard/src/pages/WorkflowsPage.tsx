@@ -6,13 +6,11 @@
 import { Archive, Code2, Eye, GitFork, Globe, Lock, Pencil, Play, Plus, Users } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { workloadStatus } from "../api/client";
-import { ErrorCard } from "../components/ErrorCard";
-import { LoadingState, Panel, StatusBadge } from "../components/ui";
+import * as U from "../components/ui";
 import { WorkflowRerunDrawer } from "../components/WorkflowRerunDrawer";
 import { formatDateTime } from "../lib/format";
 import { errorMessageOf } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as U from "../components/ui";
 
 export interface WorkflowsPageProps {
   loadWorkflows: (options: T.WorkflowListOptions, signal: AbortSignal) => Promise<T.WorkflowListResponse>;
@@ -225,10 +223,7 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
               [["", "All trainers"], ...allTrainers],
               { sr: true },
             )}
-            <label className="wf-inline-check">
-              <input type="checkbox" checked={f.archived} onChange={(e) => patch({ archived: e.target.checked })} />
-              <span>Archived</span>
-            </label>
+            {U.check("Archived", f.archived, (archived) => patch({ archived }), { cls: "wf-inline-check" })}
           </div>
           {allTags.length > 0 && (
             <div className="wf-chip-row">
@@ -242,21 +237,19 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
         </>,
       )}
 
-      {res.errorMessage && (
-        <ErrorCard error={res.errorMessage} context={{ fallbackTitle: "Unable to load workflows" }} />
-      )}
+      {U.errCard(res.errorMessage, "Unable to load workflows")}
 
       {res.loading && !items.length ? (
-        <LoadingState label="Loading workflows" />
+        <U.LoadingState label="Loading workflows" />
       ) : !items.length ? (
-        <Panel className="data-panel">
+        <U.Panel className="data-panel">
           {U.empty(
             "No EasyDeL workflows match these filters",
             canSubmit
               ? "Click New EasyDeL Workflow above to build a visual pipeline with custom Git repos, Python hooks, and one-click reruns."
               : "No workflows are currently visible in this project scope.",
           )}
-        </Panel>
+        </U.Panel>
       ) : (
         <div className="wf-card-grid">
           {items.map((wf) => {
@@ -283,13 +276,8 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
                       </span>
                     )}
                   </div>
-                  {wf.latest_workload_state && (
-                    <StatusBadge
-                      value={wf.latest_workload_state}
-                      tone={workloadStatus(wf.latest_workload_state)}
-                      chip
-                    />
-                  )}
+                  {wf.latest_workload_state &&
+                    U.badge(wf.latest_workload_state, workloadStatus(wf.latest_workload_state), true)}
                 </div>
                 {wf.description && <p className="wf-card-desc">{wf.description}</p>}
                 <div className="wf-mini-pipeline" aria-label="Pipeline flow summary">

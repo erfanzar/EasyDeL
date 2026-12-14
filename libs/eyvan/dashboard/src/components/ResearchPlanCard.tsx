@@ -44,50 +44,28 @@ export function isOlderReading(next: ResearchPlanSummary, shown: ResearchPlanSum
   return Number.isFinite(a) && Number.isFinite(b) && a < b;
 }
 
-export function ResearchStateBadge({ state }: { state: string }) {
-  const tone = STATE_META[state as ResearchPlanState]?.tone ?? "unknown";
-  return (
-    <span className={`status-badge status-${tone}`} data-testid="research-state">
-      <span className="status-dot" aria-hidden="true" />
-      {planStateLabel(state)}
-    </span>
-  );
-}
-
-export const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
+export const ResearchStateBadge = ({ state }: { state: string }) =>
+  U.statusPill(STATE_META[state as ResearchPlanState]?.tone ?? "unknown", planStateLabel(state), {
+    testId: "research-state",
+  });
 
 export const budgetSummary = (budget: ResearchBudget): string =>
   [
-    plural(budget.max_jobs, "job"),
+    U.plural(budget.max_jobs, "job"),
     formatChipHours(budget.max_chip_hours),
     formatDurationSeconds(budget.max_wall_seconds),
     budget.max_rounds == null
       ? `up to ${DEFAULT_MAX_RESEARCH_ROUNDS} rounds (default)`
-      : plural(budget.max_rounds, "round"),
+      : U.plural(budget.max_rounds, "round"),
   ].join(" · ");
 
 type ActionKind = "approve" | "stop" | "withdraw";
 type ActionStatus = "idle" | `confirm-${ActionKind}` | `pending-${ActionKind}`;
 
-const ACTION_COPY: Record<ActionKind, { pending: string; failure: string; confirmLabel: string; tone: string }> = {
-  approve: {
-    pending: "Approving…",
-    failure: "The plan was not approved",
-    confirmLabel: "Confirm approve",
-    tone: "button-primary",
-  },
-  stop: {
-    pending: "Stopping…",
-    failure: "The plan was not stopped",
-    confirmLabel: "Confirm stop",
-    tone: "button-danger",
-  },
-  withdraw: {
-    pending: "Withdrawing…",
-    failure: "The plan was not withdrawn",
-    confirmLabel: "Confirm withdraw",
-    tone: "button-danger",
-  },
+const ACTION_COPY: Record<ActionKind, readonly [string, string, string, string]> = {
+  approve: ["Approving…", "The plan was not approved", "Confirm approve", "button-primary"],
+  stop: ["Stopping…", "The plan was not stopped", "Confirm stop", "button-danger"],
+  withdraw: ["Withdrawing…", "The plan was not withdrawn", "Confirm withdraw", "button-danger"],
 };
 
 export interface PlanActionsProps<T extends ResearchPlanSummary> {
@@ -133,7 +111,7 @@ export function PlanActions<T extends ResearchPlanSummary>({
       setStatus("idle");
     } catch (failure) {
       setStatus("idle");
-      setError(errorMessage(failure, ACTION_COPY[kind].failure));
+      setError(errorMessage(failure, ACTION_COPY[kind][1]));
     }
   };
 
@@ -141,7 +119,7 @@ export function PlanActions<T extends ResearchPlanSummary>({
   const pendingKind = status.startsWith("pending-") ? (status.slice(8) as ActionKind) : null;
   const confirmText =
     confirmKind === "approve"
-      ? `Approve and start it? The plane submits up to ${plural(plan.budget.max_jobs, "job")} in ${plan.org_id}/${plan.project_id} under your identity, within this budget.`
+      ? `Approve and start it? The plane submits up to ${U.plural(plan.budget.max_jobs, "job")} in ${plan.org_id}/${plan.project_id} under your identity, within this budget.`
       : confirmKind === "stop"
         ? "Stop this plan? Its running workloads are cancelled now."
         : "Withdraw this plan? It never runs, and it no longer counts toward your open plans.";
@@ -173,19 +151,19 @@ export function PlanActions<T extends ResearchPlanSummary>({
             <span className="dock-card-confirm">{confirmText}</span>
             <button
               ref={confirmRef}
-              className={`button ${ACTION_COPY[confirmKind].tone}`}
+              className={`button ${ACTION_COPY[confirmKind][3]}`}
               type="button"
               onClick={() => void run(confirmKind)}
             >
-              {ACTION_COPY[confirmKind].confirmLabel}
+              {ACTION_COPY[confirmKind][2]}
             </button>
             {U.btn("Cancel", () => setStatus("idle"))}
           </>
         )}
         {pendingKind && (
           <>
-            <span role="status">{ACTION_COPY[pendingKind].pending}</span>
-            {U.btn(ACTION_COPY[pendingKind].confirmLabel, undefined, {
+            <span role="status">{ACTION_COPY[pendingKind][0]}</span>
+            {U.btn(ACTION_COPY[pendingKind][2], undefined, {
               v: pendingKind === "approve" ? "p" : "d",
               dis: true,
             })}
@@ -299,7 +277,7 @@ export function ResearchPlanCard({
         <ResearchStateBadge state={current.state} />
       </div>
       <span className="dock-card-meta">
-        research plan · {plural(current.jobs_planned, "job")} · {current.org_id}/{current.project_id}
+        research plan · {U.plural(current.jobs_planned, "job")} · {current.org_id}/{current.project_id}
       </span>
       {unknown && (
         <p className="research-stale" role="status">
@@ -307,31 +285,21 @@ export function ResearchPlanCard({
           {readAt ? formatDateTime(readAt) : "an unknown time"}.{refresh && <> {U.tb("Retry", live.reload)}</>}
         </p>
       )}
-      <dl className="research-card-facts">
-        <div>
-          <dt>Budget</dt>
-          <dd data-testid="plan-budget">{budgetSummary(current.budget)}</dd>
-        </div>
-        <div>
-          <dt>Iterates</dt>
-          <dd>{current.iterate ? "yes — may plan further rounds within the budget" : "no — runs only these jobs"}</dd>
-        </div>
-        {current.state !== "proposed" && (
-          <div>
-            <dt>Progress</dt>
-            <dd>
-              {current.spent.jobs_submitted} / {current.budget.max_jobs} jobs ·{" "}
-              {formatChipHours(current.spent.chip_hours)} · round {current.current_round}
-            </dd>
-          </div>
-        )}
-        {current.stop_reason && (
-          <div>
-            <dt>{stopReasonLabel(current.state)}</dt>
-            <dd>{current.stop_reason}</dd>
-          </div>
-        )}
-      </dl>
+      {U.kvList(
+        [
+          ["Budget", budgetSummary(current.budget), undefined, undefined, "plan-budget"],
+          [
+            "Iterates",
+            current.iterate ? "yes — may plan further rounds within the budget" : "no — runs only these jobs",
+          ],
+          current.state !== "proposed" && [
+            "Progress",
+            `${current.spent.jobs_submitted} / ${current.budget.max_jobs} jobs · ${formatChipHours(current.spent.chip_hours)} · round ${current.current_round}`,
+          ],
+          current.stop_reason ? [stopReasonLabel(current.state), current.stop_reason] : null,
+        ],
+        "research-card-facts",
+      )}
       <PlanActions
         plan={current}
         canApprove={canApprove}

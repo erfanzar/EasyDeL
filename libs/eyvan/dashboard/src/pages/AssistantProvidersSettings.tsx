@@ -89,11 +89,15 @@ function ClaudeCodeCard({
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
 
+  const stopPoll = useCallback(
+    (timedOut = false) => setLogin((c) => (c ? { ...c, until: null, ...(timedOut && { timedOut }) } : c)),
+    [],
+  );
   const res = S.useQuery(
     async (signal) => {
       const value = await client.getClaudeCodeStatus(signal);
       onStatusRef.current(value);
-      if (value.logged_in) setLogin((c) => (c ? { ...c, until: null } : c));
+      if (value.logged_in) stopPoll();
       return value;
     },
     [client],
@@ -103,10 +107,10 @@ function ClaudeCodeCard({
   useEffect(() => {
     if (!login?.until) return;
     const rem = login.until - Date.now();
-    if (rem <= 0) return setLogin((c) => (c ? { ...c, until: null, timedOut: true } : c));
-    const timer = globalThis.setTimeout(() => setLogin((c) => (c ? { ...c, until: null, timedOut: true } : c)), rem);
+    if (rem <= 0) return stopPoll(true);
+    const timer = globalThis.setTimeout(() => stopPoll(true), rem);
     return () => globalThis.clearTimeout(timer);
-  }, [login?.until]);
+  }, [login?.until, stopPoll]);
 
   const signIn = () =>
     void startAction.run(async () => {
@@ -306,22 +310,18 @@ function ProviderForm({
     if (steps !== undefined && (!Number.isInteger(steps) || steps < 1 || steps > 20))
       return submitAction.setError("Max steps must be a whole number from 1 to 20.");
     const trimmedName = form.name.trim();
-    const extra = {
+    const base = {
+      models: checked,
+      default_model: chosenDefault,
       ...(trimmedName && (!editing || trimmedName !== editing.name) ? { name: trimmedName } : {}),
       ...(preset.editable_url && (!editing || url !== (editing.base_url ?? "")) ? { base_url: url } : {}),
       ...(steps !== undefined && (!editing || steps !== editing.max_steps) ? { max_steps: steps } : {}),
       ...(editing && form.clearKey ? { clear_api_key: true as const } : key ? { api_key: key } : {}),
     };
     await submitAction.run(async () => {
-      if (editing)
-        await client.updateAssistantProvider(editing.id, { models: checked, default_model: chosenDefault, ...extra });
-      else
-        await client.createAssistantProvider({
-          preset: preset.id,
-          models: checked,
-          default_model: chosenDefault,
-          ...extra,
-        });
+      await (editing
+        ? client.updateAssistantProvider(editing.id, base)
+        : client.createAssistantProvider({ preset: preset.id, ...base }));
       patch({ apiKey: "" });
       onSaved(editing ? `${trimmedName || editing.name} saved.` : `${trimmedName || preset.label} added.`);
     }, "The assistant provider was not saved");
@@ -604,7 +604,7 @@ export function AssistantProvidersSettings({
                       </span>
                     </span>
                     <span className="provider-row-meta">
-                      {p.models.length} {p.models.length === 1 ? "model" : "models"} · default {p.default_model || "—"}
+                      {S.plural(p.models.length, "model")} · default {p.default_model || "—"}
                     </span>
                   </div>
                   <div className="provider-row-actions">
@@ -652,20 +652,16 @@ export function AssistantProvidersSettings({
             <div className="preset-grid" role="group" aria-label="Provider presets">
               {presets.map((preset) => {
                 const b = presetBadge(preset);
-                return (
-                  <button
-                    key={preset.id}
-                    className="preset-card"
-                    type="button"
-                    aria-label={preset.label}
-                    title={preset.base_url || preset.label}
-                    onClick={() => patchSt({ mode: { kind: "add", preset } })}
-                  >
+                return S.rb(
+                  <>
                     <span>{preset.label}</span>
                     <span className={`badge-tag badge-tag-${b.tone}`} aria-hidden="true">
                       {b.text}
                     </span>
-                  </button>
+                  </>,
+                  () => patchSt({ mode: { kind: "add", preset } }),
+                  "preset-card",
+                  { key: preset.id, aria: preset.label, title: preset.base_url || preset.label },
                 );
               })}
             </div>

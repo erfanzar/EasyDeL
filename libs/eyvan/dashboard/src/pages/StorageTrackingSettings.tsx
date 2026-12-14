@@ -8,11 +8,10 @@ import { useCallback, useMemo, useState, type FormEvent } from "react";
 
 import { ApiError } from "../api/client";
 import type { AuthScope } from "../auth/oidc";
-import { ErrorCard } from "../components/ErrorCard";
-import { formatDateTime } from "../lib/format";
-import { errorMessageOf, useAsyncAction, usePolledResource } from "../lib/usePolledResource";
-import type * as T from "../types";
 import * as S from "../components/ui";
+import { formatDateTime } from "../lib/format";
+import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
+import type * as T from "../types";
 
 export interface StorageSettingsClient {
   getStorageStatus?: (signal?: AbortSignal) => Promise<T.StorageStatus | null>;
@@ -119,8 +118,8 @@ export function StorageTrackingSettings({
   const [artifactsOpen, setArtifactsOpen] = useState(false);
 
   const scope = useMemo(() => ({ orgId: defaultOrg, projectId: defaultProject }), [defaultOrg, defaultProject]);
-  const loadMain = useCallback(
-    async (signal: AbortSignal): Promise<{ status: T.StorageStatus | null; tracker: TrackerHealth }> => {
+  const mainRes = S.useQuery<{ status: T.StorageStatus | null; tracker: TrackerHealth }>(
+    async (signal) => {
       const trackerP: Promise<TrackerHealth> = client.listRuns
         ? client
             .listRuns({ limit: 1 }, scope, signal)
@@ -136,15 +135,11 @@ export function StorageTrackingSettings({
       return { status, tracker: await trackerP };
     },
     [client, scope],
+    { enabled: Boolean(client.getStorageStatus || client.listRuns), rev: revision, keep: false },
   );
-  const mainRes = usePolledResource(client.getStorageStatus || client.listRuns ? loadMain : undefined, {
-    refreshRevision: revision,
-    keepPreviousData: false,
-  });
-  const loadArtifacts = useCallback((s: AbortSignal) => client.listManagedArtifacts!(scope, s), [client, scope]);
-  const artifactsRes = usePolledResource(client.listManagedArtifacts ? loadArtifacts : undefined, {
-    enabled: artifactsOpen,
-    refreshRevision: revision,
+  const artifactsRes = S.useQuery((s) => client.listManagedArtifacts!(scope, s), [client, scope], {
+    enabled: Boolean(client.listManagedArtifacts) && artifactsOpen,
+    rev: revision,
   });
 
   const reloadAll = useCallback(() => {
@@ -233,17 +228,11 @@ export function StorageTrackingSettings({
       subtitle="Regional GCS buckets (eyvan_<region>), monitoring store, and local tracker status"
       actions={S.spinBtn("Refresh", mainRes.loading, "Checking", reloadAll)}
     >
-      {mainRes.error && (
-        <div className="storage-panel-pad">
-          <ErrorCard
-            compact
-            error={mainRes.error}
-            context={{ fallbackTitle: "Unable to read storage status" }}
-            actions={[{ label: "Retry", onClick: reloadAll }]}
-            onCopied={onNotify}
-          />
-        </div>
-      )}
+      {S.errCard(mainRes.error, "Unable to read storage status", {
+        wrapCls: "storage-panel-pad",
+        retry: reloadAll,
+        onCopied: onNotify,
+      })}
       {!mainRes.error && mainRes.loading && !status && (
         <p className="panel-note" role="status">
           Reading storage configuration and GCP context…
@@ -357,7 +346,7 @@ export function StorageTrackingSettings({
             })}
             {S.submitBtn("Check region", checkAction.busy, "Checking…")}
           </form>
-          {S.formErr(checkAction.error, true)}
+          <S.FormError error={checkAction.error} pad />
           {checkResult && (
             <div
               className={S.cx(
@@ -387,16 +376,15 @@ export function StorageTrackingSettings({
       {client.listManagedArtifacts && (
         <div className="storage-artifacts-section" aria-label="Managed artifacts">
           <div className="storage-subhead">
-            <button
-              type="button"
-              className="metric-group-toggle"
-              aria-expanded={artifactsOpen}
-              onClick={() => setArtifactsOpen((o) => !o)}
-            >
-              {S.ico(artifactsOpen ? Ic.ChevronDown : Ic.ChevronRight, 13)}
-              {S.ico(Ic.Package, 13)}
-              <span>Managed artifacts ({artifactsRes.data?.length ?? "click to load"})</span>
-            </button>
+            {S.accordionBtn(
+              artifactsOpen,
+              () => setArtifactsOpen((o) => !o),
+              <>
+                {S.ico(Ic.Package, 13)}
+                <span>Managed artifacts ({artifactsRes.data?.length ?? "click to load"})</span>
+              </>,
+              { size: 13 },
+            )}
           </div>
           {artifactsOpen && (
             <div className="storage-artifacts-body">
@@ -405,7 +393,7 @@ export function StorageTrackingSettings({
                   Loading managed artifacts…
                 </p>
               )}
-              {S.formErr(artifactsRes.errorMessage, true)}
+              <S.FormError error={artifactsRes.errorMessage} pad />
               {!artifactsRes.loading &&
                 !artifactsRes.errorMessage &&
                 artifactsRes.data &&

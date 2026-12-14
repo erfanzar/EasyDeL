@@ -26,56 +26,9 @@ import { usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
 import { ErrorCard } from "./ErrorCard";
 
-export function EmptyState({ title, detail }: { title: string; detail: string }) {
-  return (
-    <div className="empty-state">
-      <Ic.SearchX size={24} aria-hidden="true" />
-      <strong>{title}</strong>
-      <span>{detail}</span>
-    </div>
-  );
-}
-
 type Tone = "neutral" | "positive" | "warning" | "critical" | "accent";
-export function MetricCard({
-  label,
-  value,
-  detail,
-  delta,
-  deltaTone,
-  tone = "neutral",
-}: {
-  label: string;
-  value: string;
-  detail: string;
-  delta?: string;
-  deltaTone?: Tone;
-  tone?: Tone;
-}) {
-  return (
-    <article className={`metric-card metric-${tone}`}>
-      <div className="metric-heading">
-        <span className="metric-dot" aria-hidden="true" />
-        <span>{label}</span>
-      </div>
-      <div className="metric-figure">
-        <strong className="metric-value">{value}</strong>
-        {delta !== undefined && <span className={`metric-delta metric-delta-${deltaTone ?? tone}`}>{delta}</span>}
-      </div>
-      <div className="metric-detail">{detail}</div>
-    </article>
-  );
-}
-
-export function ProgressBar({
-  value,
-  label,
-  tone = "accent",
-}: {
-  value: number | null;
-  label: string;
-  tone?: "accent" | "green" | "blue" | "amber" | "red" | "violet";
-}) {
+type ProgressTone = "accent" | "green" | "blue" | "amber" | "red" | "violet";
+export function progress(value: number | null, label: string, tone: ProgressTone = "accent") {
   const known = typeof value === "number" && Number.isFinite(value);
   const normalized = known ? Math.max(0, Math.min(100, value)) : 0;
   return (
@@ -116,24 +69,17 @@ type BadgeTone =
   | "soft"
   | "standard";
 
-export function StatusBadge({
-  value,
-  tone,
-  dot = true,
-  chip = false,
-}: {
-  value: string;
-  tone?: BadgeTone;
-  dot?: boolean;
-  chip?: boolean;
-}) {
+export function statusPill(tone: string, label = tone, o?: { chip?: boolean; dot?: boolean; testId?: string }) {
   return (
-    <span className={`status-badge${chip ? " status-badge-chip" : ""} status-${tone ?? value.toLowerCase()}`}>
-      {dot && <span className="status-dot" aria-hidden="true" />}
-      {titleCase(value)}
+    <span className={`status-badge${o?.chip ? " status-badge-chip" : ""} status-${tone}`} data-testid={o?.testId}>
+      {o?.dot !== false && <span className="status-dot" aria-hidden="true" />}
+      {label}
     </span>
   );
 }
+
+export const badge = (value: string, tone?: BadgeTone, chip = false, dot = true) =>
+  statusPill(tone ?? value.toLowerCase(), titleCase(value), { chip, dot });
 
 export function LoadingState({
   label = "Loading control-plane state",
@@ -148,31 +94,21 @@ export function LoadingState({
   );
 }
 
-export function ErrorState({
-  message,
-  error,
-  title,
-  onRetry,
-  onCopied,
-}: {
+export const ErrorState = (p: {
   message: string;
   error?: Error;
   title?: string;
   onRetry: () => void;
   onCopied?: (label: string) => void;
-}) {
-  return (
-    <div className="page-state-card">
-      <ErrorCard
-        error={error ?? message}
-        title={title}
-        context={{ fallbackTitle: "Unable to load Eyvan state" }}
-        actions={[{ label: "Retry", onClick: onRetry, variant: "secondary" }]}
-        onCopied={onCopied}
-      />
-    </div>
-  );
-}
+}) => (
+  <div className="page-state-card">
+    {errCard(p.error ?? p.message, "Unable to load Eyvan state", {
+      title: p.title,
+      retry: p.onRetry,
+      onCopied: p.onCopied,
+    })}
+  </div>
+);
 
 export function TrackingState({ error, onRetry }: { error: Error; onRetry: () => void }) {
   if (error instanceof ApiError && error.status === 503) {
@@ -230,7 +166,6 @@ export const asMap = (v: unknown) =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 export const UNK = <span className="unknown-value">unknown</span>;
 export const DASH = <span className="muted">—</span>;
-export const splitCsv = parseCsv;
 export const csv = (v: unknown) => parseCsv(String(v ?? ""));
 
 interface PanelProps {
@@ -275,49 +210,56 @@ export const region = (
   </Panel>
 );
 
-export type StatRow = [string, string, string, Tone?, string?, Tone?];
-export const stats = (rows: StatRow[]) =>
-  rows.map(([label, value, detail, tone = "neutral", delta, deltaTone]) => ({
-    label,
-    value,
-    detail,
-    tone,
-    delta,
-    deltaTone,
-  }));
+export type StatRow = [string, string, string, Tone?, string?, Tone?, string?];
 export const statGrid = (rows: StatRow[], cls = "metric-grid", ariaLabel?: string) => (
   <section className={cls} aria-label={ariaLabel}>
-    {stats(rows).map((m) => (
-      <MetricCard key={m.label} {...m} />
-    ))}
+    {rows.map(([label, value, detail, tone = "neutral", delta, deltaTone, testId]) => {
+      const card = (
+        <article key={testId ? undefined : label} className={`metric-card metric-${tone}`}>
+          <div className="metric-heading">
+            <span className="metric-dot" aria-hidden="true" />
+            <span>{label}</span>
+          </div>
+          <div className="metric-figure">
+            <strong className="metric-value">{value}</strong>
+            {delta !== undefined && <span className={`metric-delta metric-delta-${deltaTone ?? tone}`}>{delta}</span>}
+          </div>
+          <div className="metric-detail">{detail}</div>
+        </article>
+      );
+      return testId ? (
+        <div key={label} data-testid={testId}>
+          {card}
+        </div>
+      ) : (
+        card
+      );
+    })}
   </section>
 );
 
-export function SearchInput(p: {
-  value: string;
-  onChange: (value: string) => void;
-  placeholder?: string;
-  ariaLabel?: string;
-  className?: string;
-  clearLabel?: string;
-  srLabel?: boolean;
-  iconSize?: number;
-}) {
-  const ph = p.placeholder ?? "Filter...";
-  const label = p.ariaLabel ?? ph;
+function renderSearch(
+  value: string,
+  onChange: (value: string) => void,
+  ariaLabel: string,
+  placeholder: string,
+  className = "search-field",
+  clearLabel?: string,
+  iconSize = 15,
+) {
   return (
-    <label className={p.className ?? "search-field"}>
-      {ico(Ic.Search, p.iconSize ?? 15)}
-      {p.srLabel && <span className="sr-only">{label}</span>}
+    <label className={className}>
+      {ico(Ic.Search, iconSize)}
+      {clearLabel && <span className="sr-only">{ariaLabel}</span>}
       <input
         type="search"
-        value={p.value}
-        onChange={(e) => p.onChange(e.target.value)}
-        placeholder={ph}
-        aria-label={label}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
       />
-      {p.clearLabel && p.value && (
-        <button type="button" className="search-clear" aria-label={p.clearLabel} onClick={() => p.onChange("")}>
+      {clearLabel && value && (
+        <button type="button" className="search-clear" aria-label={clearLabel} onClick={() => onChange("")}>
           {ico(Ic.X, 12)}
         </button>
       )}
@@ -354,117 +296,17 @@ export interface DataColumn<R> {
   headerClassName?: string;
   sortKey?: string;
   defaultSortDir?: SortDirection;
+  title?: (row: R, index: number) => string | undefined;
   render: (row: R, index: number) => ReactNode;
 }
 const cellCls = (align?: "left" | "right", extra?: string) =>
   cx(align === "right" && "align-right", extra) || undefined;
-
-export function DataTable<R>(p: {
-  rows: readonly R[];
-  columns: readonly DataColumn<R>[];
-  rowKey: (row: R, index: number) => string;
-  onRowClick?: (row: R) => void;
-  rowClassName?: (row: R) => string | undefined;
-  rowTestId?: (row: R) => string | undefined;
-  sort?: TableSortState<string>;
-  emptyTitle?: string;
-  emptyDetail?: string;
-  className?: string;
-  wrapClassName?: string;
-  caption?: string;
-}) {
-  if (p.rows.length === 0 && p.emptyTitle) return <EmptyState title={p.emptyTitle} detail={p.emptyDetail ?? ""} />;
-  return (
-    <div className={p.wrapClassName ?? "table-wrap"}>
-      <table className={p.className ?? "data-table"}>
-        {p.caption && <caption className="sr-only">{p.caption}</caption>}
-        <thead>
-          <tr>
-            {p.columns.map((c) => {
-              if (c.sortKey && p.sort && typeof c.label === "string") {
-                const active = p.sort.key === c.sortKey;
-                const Icon = active ? (p.sort.dir === "asc" ? Ic.ArrowUp : Ic.ArrowDown) : Ic.ArrowUpDown;
-                return (
-                  <th
-                    key={c.key}
-                    aria-sort={active ? (p.sort.dir === "asc" ? "ascending" : "descending") : "none"}
-                    className={c.align === "right" ? "align-right" : undefined}
-                  >
-                    <button
-                      type="button"
-                      className={cx("sort-button", active && "sort-button-active")}
-                      onClick={() => p.sort!.toggle(c.sortKey!, c.defaultSortDir)}
-                    >
-                      <span>{c.label}</span>
-                      {ico(Icon, 12)}
-                    </button>
-                  </th>
-                );
-              }
-              return (
-                <th key={c.key} className={cellCls(c.align, c.headerClassName)}>
-                  {c.label}
-                </th>
-              );
-            })}
-          </tr>
-        </thead>
-        <tbody>
-          {p.rows.map((row, index) => (
-            <tr
-              key={p.rowKey(row, index)}
-              data-testid={p.rowTestId?.(row)}
-              className={cx(p.onRowClick && "clickable-row", p.rowClassName?.(row)) || undefined}
-              onClick={p.onRowClick ? () => p.onRowClick!(row) : undefined}
-            >
-              {p.columns.map((c) => (
-                <td key={c.key} className={cellCls(c.align, c.className)}>
-                  {c.render(row, index)}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
 
 export interface TabItem<K extends string> {
   id: K;
   label: ReactNode;
   badge?: ReactNode;
   disabled?: boolean;
-}
-export function TabBar<K extends string>(p: {
-  tabs: readonly TabItem<K>[];
-  active: K;
-  onChange: (id: K) => void;
-  ariaLabel: string;
-  className?: string;
-  tabClassName?: string;
-  activeClassName?: string;
-}) {
-  return (
-    <div className={p.className ?? "detail-tabs"} role="tablist" aria-label={p.ariaLabel}>
-      {p.tabs.map((tab) => (
-        <button
-          key={tab.id}
-          type="button"
-          role="tab"
-          aria-selected={p.active === tab.id}
-          disabled={tab.disabled}
-          className={
-            cx(p.tabClassName ?? "tab-button", p.active === tab.id && (p.activeClassName ?? "tab-active")) || undefined
-          }
-          onClick={() => p.onChange(tab.id)}
-        >
-          {tab.label}
-          {tab.badge}
-        </button>
-      ))}
-    </div>
-  );
 }
 
 export function Field(p: { label: ReactNode; hint?: ReactNode; className?: string; children: ReactNode }) {
@@ -485,13 +327,16 @@ export function Field(p: { label: ReactNode; hint?: ReactNode; className?: strin
   );
 }
 
-export const FormError = ({ error }: { error: string | null | undefined }) =>
-  error ? (
+export function FormError({ error, pad }: { error: string | null | undefined; pad?: boolean }) {
+  if (!error) return null;
+  const el = (
     <div className="form-error" role="alert">
       {ico(Ic.AlertCircle, 16)}
       <span>{error}</span>
     </div>
-  ) : null;
+  );
+  return pad ? <div className="storage-panel-pad">{el}</div> : el;
+}
 
 export function ModalShell(p: {
   open: boolean;
@@ -658,20 +503,14 @@ export function col<R>(
   }
   return c;
 }
-type ColDef<R> = [string, ReactNode, (row: R) => ReactNode, string?] | false | null | undefined;
+type ColDef<R> =
+  | [string, ReactNode, (row: R) => ReactNode, string?, ((row: R) => string | undefined)?]
+  | false
+  | null
+  | undefined;
 export const cols = <R,>(defs: ColDef<R>[]): DataColumn<R>[] =>
   defs.flatMap((d) =>
-    d
-      ? [
-          {
-            key: d[0],
-            label: d[1],
-            render: d[2],
-            className: d[3],
-            headerClassName: d[3] === "numeric" ? "numeric" : undefined,
-          },
-        ]
-      : [],
+    d ? [{ ...col(d[0], d[1], d[2], d[3] === "numeric" ? "H:numeric" : d[3]), ...(d[4] ? { title: d[4] } : {}) }] : [],
   );
 
 export const fmtNum = (v: unknown, d = 3, fb = "—") =>
@@ -849,14 +688,22 @@ export const submitBtn = (
   o?:
     | "primary"
     | "secondary"
-    | { kind?: "primary" | "secondary"; icon?: Ic.LucideIcon; sz?: number; disabled?: boolean; form?: string },
+    | {
+        kind?: "primary" | "secondary";
+        icon?: Ic.LucideIcon;
+        busyIcon?: Ic.LucideIcon;
+        sz?: number;
+        disabled?: boolean;
+        form?: string;
+      },
 ) => {
   const cfg = typeof o === "string" ? { kind: o } : (o ?? {});
   return btn(busy && busyLabel ? busyLabel : label, undefined, {
     v: cfg.kind === "secondary" ? "s" : "p",
     type: "submit",
     form: cfg.form,
-    icon: cfg.icon,
+    icon: busy && cfg.busyIcon ? cfg.busyIcon : cfg.icon,
+    iconCls: busy && cfg.busyIcon ? "spin" : undefined,
     size: cfg.sz ?? 16,
     dis: cfg.disabled ?? busy,
   });
@@ -890,26 +737,31 @@ export const sel = (
     </select>
   </label>
 );
-export const fsel = (label: string, val: string, on: (v: string) => void, opts: readonly SelectOpt[], dis?: boolean) =>
-  sel(label, val, on, opts, { cls: "select-field", sr: true, dis });
-export const csel = (label: string, val: string, on: (v: string) => void, opts: readonly SelectOpt[], dis?: boolean) =>
-  sel(label, val, on, opts, { cls: "select-field collab-compact-select", sr: true, dis });
 export const srSel = (
   label: string,
   val: string,
   on: (v: string) => void,
   opts: readonly SelectOpt[],
-  o: { aria?: string; disabled?: boolean; cls?: string } = {},
-) => sel(label, val, on, opts, { cls: cx("select-field", o.cls), sr: true, dis: o.disabled, aria: o.aria });
+  o?: boolean | { aria?: string; disabled?: boolean; cls?: string },
+) => {
+  const cfg = typeof o === "boolean" ? { disabled: o } : (o ?? {});
+  return sel(label, val, on, opts, { cls: cx("select-field", cfg.cls), sr: true, dis: cfg.disabled, aria: cfg.aria });
+};
 export const fieldSel = (
   label: string,
   val: string,
   on: (v: string) => void,
   opts: readonly SelectOpt[],
-  o: { aria?: string; empty?: string; disabled?: boolean; hint?: ReactNode } = {},
+  o: { aria?: string; empty?: string; disabled?: boolean; hint?: ReactNode; cls?: string; required?: boolean } = {},
 ) => (
-  <Field label={label} hint={o.hint}>
-    <select aria-label={o.aria} value={val} disabled={o.disabled} onChange={(e) => on(e.target.value)}>
+  <Field label={label} hint={o.hint} className={o.cls}>
+    <select
+      aria-label={o.aria}
+      value={val}
+      disabled={o.disabled}
+      required={o.required}
+      onChange={(e) => on(e.target.value)}
+    >
       {renderOpts(opts, o.empty)}
     </select>
   </Field>
@@ -966,9 +818,8 @@ export const check = (
   </label>
 );
 
-export const searchBox = (val: string, on: (v: string) => void, aria: string, ph: string, cls?: string) => (
-  <SearchInput value={val} onChange={on} ariaLabel={aria} placeholder={ph} className={cls} />
-);
+export const searchBox = (val: string, on: (v: string) => void, aria: string, ph: string, cls?: string) =>
+  renderSearch(val, on, aria, ph, cls);
 export const clearSearch = (
   val: string,
   on: (v: string) => void,
@@ -976,18 +827,8 @@ export const clearSearch = (
   clear: string,
   ph: string,
   cls = "search-field",
-) => (
-  <SearchInput
-    value={val}
-    onChange={on}
-    ariaLabel={aria}
-    placeholder={ph}
-    className={cls}
-    clearLabel={clear}
-    srLabel
-    iconSize={13}
-  />
-);
+  iconSize = 13,
+) => renderSearch(val, on, aria, ph, cls, clear, iconSize);
 export const emaRange = (val: number, on: (n: number) => void, aria = "EMA smoothing") => (
   <label>
     EMA smoothing{" "}
@@ -1007,21 +848,6 @@ export const checkBox = (aria: string, checked: boolean, on: () => void) => (
   <input type="checkbox" aria-label={aria} checked={checked} onChange={on} />
 );
 export const ownerPill = (owner?: string | null) => (owner ? <span className="collab-owner-pill">{owner}</span> : DASH);
-export const statusPill = (tone: string, label = tone) => (
-  <span className={`status-badge status-${tone}`}>
-    <span className="status-dot" aria-hidden="true" />
-    {label}
-  </span>
-);
-export const badge = (
-  value: string,
-  tone?: Parameters<typeof StatusBadge>[0]["tone"],
-  chip?: boolean,
-  dot?: boolean,
-) => <StatusBadge value={value} tone={tone} chip={chip} dot={dot} />;
-export const progress = (value: number | null, label: string, tone?: Parameters<typeof ProgressBar>[0]["tone"]) => (
-  <ProgressBar value={value} label={label} tone={tone} />
-);
 export const RunStatusBadge = ({ status }: { status: string }) => statusPill(status);
 export function RunVisibilityBadge({
   visibility = "team",
@@ -1046,7 +872,13 @@ export function RunVisibilityBadge({
 }
 export const refreshBtn = (aria: string, on: () => void, title?: string) =>
   rb("Refresh", on, "tracking-meta-action", { icon: Ic.RefreshCw, size: 11, aria, title });
-export const empty = (title: string, detail: string) => <EmptyState title={title} detail={detail} />;
+export const empty = (title: string, detail: string) => (
+  <div className="empty-state">
+    <Ic.SearchX size={24} aria-hidden="true" />
+    <strong>{title}</strong>
+    <span>{detail}</span>
+  </div>
+);
 export const emptyOr = <X,>(
   items: readonly X[],
   title: string,
@@ -1086,42 +918,43 @@ export const segTabs = <V extends string>(
   tabs: readonly TabItem<V>[],
   cls = "segmented",
   activeCls = "segment-active",
+  tabCls = "",
 ) => (
-  <TabBar
-    className={cls}
-    tabClassName=""
-    activeClassName={activeCls}
-    ariaLabel={ariaLabel}
-    active={active}
-    onChange={onChange}
-    tabs={tabs}
-  />
+  <div className={cls} role="tablist" aria-label={ariaLabel}>
+    {tabs.map((tab) => (
+      <button
+        key={tab.id}
+        type="button"
+        role="tab"
+        aria-selected={active === tab.id}
+        disabled={tab.disabled}
+        className={cx(tabCls, active === tab.id && activeCls) || undefined}
+        onClick={() => onChange(tab.id)}
+      >
+        {tab.label}
+        {tab.badge}
+      </button>
+    ))}
+  </div>
 );
 export const segmented = <V extends string>(
   aria: string,
   val: V,
   on: (v: V) => void,
-  opts: ReadonlyArray<readonly [V, ReactNode, string?]>,
-  o: { cls?: string; itemCls?: string; act?: string } = {},
+  opts: ReadonlyArray<readonly [V, ReactNode, (string | undefined)?, Ic.LucideIcon?]>,
+  o: { cls?: string; itemCls?: string; act?: string; pressed?: boolean } = {},
 ) => (
   <div className={o.cls ?? "segmented"} role="group" aria-label={aria}>
-    {opts.map(([opt, lbl, title]) =>
+    {opts.map(([opt, lbl, title, icon]) =>
       rb(lbl, () => on(opt), cx(o.itemCls, val === opt && (o.act ?? "segment-active")), {
         key: opt,
-        pressed: val === opt,
+        icon,
+        pressed: o.pressed === false ? undefined : val === opt,
         title,
       }),
     )}
   </div>
 );
-export const pressTabs = <V extends string>(
-  aria: string,
-  active: V,
-  onChange: (v: V) => void,
-  items: ReadonlyArray<readonly [V, string, string?]>,
-  cls = "segmented",
-  act = "segment-active",
-) => segmented(aria, active, onChange, items, { cls, act });
 
 export function chartCell(
   idx: string,
@@ -1150,7 +983,7 @@ export function chartCell(
   );
 }
 
-export type KvRow = readonly [string, ReactNode, (boolean | string)?, string?] | false | null | undefined;
+export type KvRow = readonly [string, ReactNode, (boolean | string)?, string?, string?] | false | null | undefined;
 export const kvList = (
   rows: readonly KvRow[],
   cls = "storage-kv",
@@ -1163,7 +996,9 @@ export const kvList = (
           <dt className={r[3]} title={o?.tip ? r[0] : undefined}>
             {r[0]}
           </dt>
-          <dd className={typeof r[2] === "string" ? r[2] : r[2] ? "monospace" : undefined}>{r[1]}</dd>
+          <dd className={typeof r[2] === "string" ? r[2] : r[2] ? "monospace" : undefined} data-testid={r[4]}>
+            {r[1]}
+          </dd>
         </div>
       ) : null,
     )}
@@ -1309,7 +1144,7 @@ export const filterBar = (
   </FilterBar>
 );
 
-export const tbl = <R,>(
+export function tbl<R>(
   rows: readonly R[],
   columns: readonly DataColumn<R>[],
   rowKey: (r: R, i: number) => string,
@@ -1323,21 +1158,62 @@ export const tbl = <R,>(
     wrapCls?: string;
     empty?: readonly [string, string];
   } = {},
-) => (
-  <DataTable
-    rows={rows}
-    columns={columns}
-    rowKey={rowKey}
-    rowClassName={o.rowCls}
-    rowTestId={o.rowTestId}
-    sort={o.sort}
-    onRowClick={o.onClick}
-    className={o.rawCls ? o.cls : o.cls ? `data-table ${o.cls}` : "data-table"}
-    wrapClassName={o.wrapCls ?? "table-scroll"}
-    emptyTitle={o.empty?.[0]}
-    emptyDetail={o.empty?.[1]}
-  />
-);
+) {
+  if (rows.length === 0 && o.empty?.[0]) return empty(o.empty[0], o.empty[1] ?? "");
+  return (
+    <div className={o.wrapCls ?? "table-scroll"}>
+      <table className={o.rawCls ? (o.cls ?? "data-table") : o.cls ? `data-table ${o.cls}` : "data-table"}>
+        <thead>
+          <tr>
+            {columns.map((c) => {
+              if (c.sortKey && o.sort && typeof c.label === "string") {
+                const active = o.sort.key === c.sortKey;
+                const Icon = active ? (o.sort.dir === "asc" ? Ic.ArrowUp : Ic.ArrowDown) : Ic.ArrowUpDown;
+                return (
+                  <th
+                    key={c.key}
+                    aria-sort={active ? (o.sort.dir === "asc" ? "ascending" : "descending") : "none"}
+                    className={c.align === "right" ? "align-right" : undefined}
+                  >
+                    <button
+                      type="button"
+                      className={cx("sort-button", active && "sort-button-active")}
+                      onClick={() => o.sort!.toggle(c.sortKey!, c.defaultSortDir)}
+                    >
+                      <span>{c.label}</span>
+                      {ico(Icon, 12)}
+                    </button>
+                  </th>
+                );
+              }
+              return (
+                <th key={c.key} className={cellCls(c.align, c.headerClassName)}>
+                  {c.label}
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, index) => (
+            <tr
+              key={rowKey(row, index)}
+              data-testid={o.rowTestId?.(row)}
+              className={cx(o.onClick && "clickable-row", o.rowCls?.(row)) || undefined}
+              onClick={o.onClick ? () => o.onClick!(row) : undefined}
+            >
+              {columns.map((c) => (
+                <td key={c.key} className={cellCls(c.align, c.className)} title={c.title?.(row, index)}>
+                  {c.render(row, index)}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 export const table = <R,>(
   rows: readonly R[],
   columns: readonly DataColumn<R>[],
@@ -1354,32 +1230,43 @@ export const table = <R,>(
     empty: emptyTitle ? [emptyTitle, emptyDetail ?? ""] : undefined,
   });
 
-export const formErr = (error?: string | null, pad?: boolean) =>
-  error ? (
-    pad ? (
-      <div className="storage-panel-pad">
-        <FormError error={error} />
-      </div>
-    ) : (
-      <FormError error={error} />
-    )
-  ) : null;
 export const errCard = (
-  error: string | null | undefined,
+  error: string | Error | null | undefined,
   fallbackTitle: string,
-  o?: { compact?: boolean; wrap?: boolean; retry?: () => void; retryLabel?: string; onDismiss?: () => void },
+  o?: {
+    title?: string;
+    compact?: boolean;
+    wrap?: boolean;
+    wrapCls?: string;
+    panel?: boolean;
+    retry?: () => void;
+    retryLabel?: string;
+    actions?: Array<{ label: string; onClick: () => void }>;
+    onDismiss?: () => void;
+    onCopied?: (label: string) => void;
+  },
 ) => {
   if (!error) return null;
   const card = (
     <ErrorCard
-      compact={o?.compact ?? o?.wrap}
+      compact={o?.compact ?? Boolean(o?.wrap || o?.wrapCls)}
       error={error}
+      title={o?.title}
       context={{ fallbackTitle }}
-      actions={o?.retry ? [{ label: o.retryLabel ?? "Retry", onClick: o.retry }] : undefined}
+      actions={o?.actions ?? (o?.retry ? [{ label: o.retryLabel ?? "Retry", onClick: o.retry }] : undefined)}
       onDismiss={o?.onDismiss}
+      onCopied={o?.onCopied}
     />
   );
-  return o?.wrap ? <div className="panel-alert-wrap">{card}</div> : card;
+  if (o?.panel)
+    return (
+      <div className="page-stack">
+        <Panel>
+          <div className="panel-alert-wrap">{card}</div>
+        </Panel>
+      </div>
+    );
+  return o?.wrap || o?.wrapCls ? <div className={o.wrapCls ?? "panel-alert-wrap"}>{card}</div> : card;
 };
 export const refreshWarn = (
   summary: string,
@@ -1396,15 +1283,6 @@ export const refreshWarn = (
     error={error}
     actions={[{ label: "Retry", onClick: onRetry }]}
   />
-);
-export const errorPanel = (error: Error, title: string, actions: Array<{ label: string; onClick: () => void }>) => (
-  <div className="page-stack">
-    <Panel>
-      <div className="panel-alert-wrap">
-        <ErrorCard error={error} context={{ fallbackTitle: title }} actions={actions} />
-      </div>
-    </Panel>
-  </div>
 );
 export const trackingGate = (
   res: { data: unknown; loading: boolean; error: Error | null },

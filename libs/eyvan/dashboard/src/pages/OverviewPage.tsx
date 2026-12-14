@@ -55,20 +55,15 @@ function mergeReclaims(workloads: T.WorkloadSummary[], extra: T.ActiveReclaim[])
   for (const r of extra) {
     if (!r.deadline_at) continue;
     const prev = byId.get(r.workload_id);
-    byId.set(
-      r.workload_id,
-      prev
-        ? { ...prev, requestedBy: prev.requestedBy ?? r.requested_by ?? null, policy: prev.policy ?? r.policy ?? null }
-        : {
-            workloadId: r.workload_id,
-            label: r.workload_id,
-            owner: r.owner,
-            requestedBy: r.requested_by ?? null,
-            deadlineAt: r.deadline_at,
-            policy: r.policy ?? null,
-            role: r.state === "pending" || r.state === "admitted" ? "waiting" : "victim",
-          },
-    );
+    byId.set(r.workload_id, {
+      workloadId: r.workload_id,
+      label: prev?.label ?? r.workload_id,
+      owner: prev?.owner ?? r.owner,
+      requestedBy: prev?.requestedBy ?? r.requested_by ?? null,
+      deadlineAt: prev?.deadlineAt ?? r.deadline_at,
+      policy: prev?.policy ?? r.policy ?? null,
+      role: prev?.role ?? (r.state === "pending" || r.state === "admitted" ? "waiting" : "victim"),
+    });
   }
   return [...byId.values()].sort((a, b) => Date.parse(a.deadlineAt) - Date.parse(b.deadlineAt));
 }
@@ -169,36 +164,36 @@ export function OverviewPage({
           actions={<span className="alert-count">{mergedReclaims.length}</span>}
         >
           <div className="reclaim-strip-list">
-            {mergedReclaims.map((r) => (
-              <button
-                type="button"
-                className="reclaim-overview-row"
-                key={r.workloadId}
-                onClick={() => onOpenWorkload(r.workloadId)}
-              >
-                <span className="reclaim-strip-identity">
-                  <strong>{r.label}</strong>
-                  <small>
-                    <span className="monospace">{r.workloadId}</span> · owner{" "}
-                    <span className="monospace">{r.owner}</span>
-                    {r.requestedBy && (
-                      <>
-                        {" "}
-                        · requested by <span className="monospace">{r.requestedBy}</span>
-                      </>
-                    )}
-                  </small>
-                </span>
-                <ReclaimBadge
-                  deadlineAt={r.deadlineAt}
-                  requestedBy={r.requestedBy}
-                  policy={r.policy}
-                  role={r.role}
-                  showPolicy
-                />
-                {S.ico(Ic.ArrowRight, 15)}
-              </button>
-            ))}
+            {mergedReclaims.map((r) =>
+              S.rb(
+                <>
+                  <span className="reclaim-strip-identity">
+                    <strong>{r.label}</strong>
+                    <small>
+                      <span className="monospace">{r.workloadId}</span> · owner{" "}
+                      <span className="monospace">{r.owner}</span>
+                      {r.requestedBy && (
+                        <>
+                          {" "}
+                          · requested by <span className="monospace">{r.requestedBy}</span>
+                        </>
+                      )}
+                    </small>
+                  </span>
+                  <ReclaimBadge
+                    deadlineAt={r.deadlineAt}
+                    requestedBy={r.requestedBy}
+                    policy={r.policy}
+                    role={r.role}
+                    showPolicy
+                  />
+                  {S.ico(Ic.ArrowRight, 15)}
+                </>,
+                () => onOpenWorkload(r.workloadId),
+                "reclaim-overview-row",
+                { key: r.workloadId },
+              ),
+            )}
           </div>
         </S.RegionPanel>
       )}
@@ -424,28 +419,33 @@ export function OverviewPage({
           "No workload in this scope is currently progressing.",
           (items) => (
             <div className="compact-workload-list">
-              {items.map((w) => (
-                <button className="compact-workload" type="button" key={w.id} onClick={() => onOpenWorkload(w.id)}>
-                  <span className="workload-primary">
-                    <strong>{w.name}</strong>
-                    <small>
-                      {w.project} · {w.cell ?? "placement pending"}
-                    </small>
-                  </span>
-                  {S.badge(w.status, w.status)}
-                  <span className="mini-progress">
-                    {w.progress === undefined ? (
-                      <small className="muted">—</small>
-                    ) : (
-                      <>
-                        {S.progress(w.progress, `${w.name} progress`, "accent")}
-                        <small>{w.progress}%</small>
-                      </>
-                    )}
-                  </span>
-                  {S.ico(Ic.ArrowRight, 15)}
-                </button>
-              ))}
+              {items.map((w) =>
+                S.rb(
+                  <>
+                    <span className="workload-primary">
+                      <strong>{w.name}</strong>
+                      <small>
+                        {w.project} · {w.cell ?? "placement pending"}
+                      </small>
+                    </span>
+                    {S.badge(w.status, w.status)}
+                    <span className="mini-progress">
+                      {w.progress === undefined ? (
+                        S.DASH
+                      ) : (
+                        <>
+                          {S.progress(w.progress, `${w.name} progress`, "accent")}
+                          <small>{w.progress}%</small>
+                        </>
+                      )}
+                    </span>
+                    {S.ico(Ic.ArrowRight, 15)}
+                  </>,
+                  () => onOpenWorkload(w.id),
+                  "compact-workload",
+                  { key: w.id },
+                ),
+              )}
             </div>
           ),
         )}

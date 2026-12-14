@@ -259,7 +259,7 @@ function RulesEditor(p: {
           {S.submitBtn("Save rules", saveOp.busy)} {S.uiBtn(null, "Cancel", p.onCancel)}
         </div>
       </div>
-      {S.formErr(saveOp.error)}
+      <S.FormError error={saveOp.error} />
     </form>
   );
 }

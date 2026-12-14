@@ -6,7 +6,6 @@
 import { Plug } from "lucide-react";
 import { useState, type FormEvent } from "react";
 
-import { CopyOnce } from "../components/ui";
 import * as S from "../components/ui";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type { TeamTokenCreated } from "../types";
@@ -82,7 +81,7 @@ export function ConnectAgentPanel({
           <p className="panel-note">
             {config.target}. Token expires: {shown?.days == null ? "never" : `in ${shown.days} days`}.
           </p>
-          <CopyOnce label="Config" value={config.text} block />
+          <S.CopyOnce label="Config" value={config.text} block />
           <p className="panel-note">
             Or on a machine where you are signed in: <code className="monospace">{config.cli}</code>
           </p>

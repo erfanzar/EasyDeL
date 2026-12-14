@@ -7,19 +7,9 @@ import { GitCompareArrows, Star } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { ApiError } from "../api/client";
-import {
-  LoadingState,
-  Panel,
-  RunStatusBadge,
-  RunVisibilityBadge,
-  TrackingState,
-  type DataColumn,
-  useTableSort,
-} from "../components/ui";
 import * as U from "../components/ui";
 import { formatDateTime } from "../lib/format";
 import { formatChartValue } from "../lib/metricGrouping";
-import { usePolledResource } from "../lib/usePolledResource";
 import { navigate } from "../routing";
 import type * as T from "../types";
 
@@ -96,10 +86,14 @@ export function RunsPage(p: RunsPageProps) {
   const { loadRuns, onOpenRun, onCompareRuns, loadFeed, onOpenExperiment, currentSubject, refreshRevision = 0 } = p;
   const [f, patchF] = U.usePatch({ q: "", status: "all", researcher: "all", visibility: "all", group: "all" });
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const sort = useTableSort<string>("updated", "desc");
+  const sort = U.useTableSort<string>("updated", "desc");
 
-  const runsRes = usePolledResource(loadRuns, { refreshRevision, pollMs: 10_000 });
-  const feedRes = usePolledResource(loadFeed, { enabled: Boolean(loadFeed), refreshRevision, pollMs: 10_000 });
+  const runsRes = U.useQuery((s) => loadRuns(s), [loadRuns], { rev: refreshRevision, pollMs: 10_000 });
+  const feedRes = U.useQuery((s) => loadFeed!(s), [loadFeed], {
+    enabled: Boolean(loadFeed),
+    rev: refreshRevision,
+    pollMs: 10_000,
+  });
   const runs = runsRes.data,
     feed = feedRes.error ? null : (feedRes.data ?? null);
 
@@ -182,7 +176,7 @@ export function RunsPage(p: RunsPageProps) {
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const allSelected = visible.length > 0 && visible.every((r) => selectedSet.has(r.run_id));
 
-  const columns = useMemo<DataColumn<T.RunSummary>[]>(() => {
+  const columns = useMemo<U.DataColumn<T.RunSummary>[]>(() => {
     const toggleAll = () => {
       const ids = new Set(visible.map((r) => r.run_id));
       setSelectedIds((prev) => (allSelected ? prev.filter((id) => !ids.has(id)) : [...new Set([...prev, ...ids])]));
@@ -197,7 +191,7 @@ export function RunsPage(p: RunsPageProps) {
           ),
         "H:runs-select-col",
       ),
-      U.col("status", "Status", (r) => <RunStatusBadge status={r.status} />, "A:", true),
+      U.col("status", "Status", (r) => <U.RunStatusBadge status={r.status} />, "A:", true),
       U.col(
         "name",
         "Name",
@@ -228,7 +222,7 @@ export function RunsPage(p: RunsPageProps) {
         true,
       ),
       ...(meta.hasOwner ? [U.col<T.RunSummary>("owner", "Researcher", (r) => U.ownerPill(r.owner))] : []),
-      U.col("vis", "Visibility", (r) => <RunVisibilityBadge visibility={r.visibility} sharedWith={r.shared_with} />),
+      U.col("vis", "Visibility", (r) => <U.RunVisibilityBadge visibility={r.visibility} sharedWith={r.shared_with} />),
       U.col("last_step", "Last step", (r) => r.last_step?.toLocaleString() ?? U.UNK, "R:numeric", true),
       U.col("duration", "Duration", (r) => U.fmtDur(r.duration_s), "R:numeric nowrap", true),
       ...topMetrics.map((k) =>
@@ -253,8 +247,8 @@ export function RunsPage(p: RunsPageProps) {
 
   const err = runsRes.error;
   if (err && (!runs || (err instanceof ApiError && err.status !== undefined && [401, 403, 503].includes(err.status))))
-    return <TrackingState error={err} onRetry={runsRes.reload} />;
-  if (!runs) return <LoadingState label="Loading runs" />;
+    return <U.TrackingState error={err} onRetry={runsRes.reload} />;
+  if (!runs) return <U.LoadingState label="Loading runs" />;
 
   const visOpts: U.SelectOpt[] = [
     ["all", "All visibility"],
@@ -343,7 +337,7 @@ export function RunsPage(p: RunsPageProps) {
         </div>
       )}
 
-      <Panel
+      <U.Panel
         title="Runs"
         subtitle="Training and evaluation, across researchers and attempts. Select 2+ runs to compare."
         className="data-panel"
@@ -356,18 +350,18 @@ export function RunsPage(p: RunsPageProps) {
           visible.length,
           runs.length,
           <>
-            {U.fsel("Run status", f.status, (status) => patchF({ status }), [
+            {U.srSel("Run status", f.status, (status) => patchF({ status }), [
               ["all", "All statuses"],
               ...meta.statusOpts,
             ])}
             {meta.ownerOpts.length > 0 &&
-              U.fsel("Filter by researcher", f.researcher, (researcher) => patchF({ researcher }), [
+              U.srSel("Filter by researcher", f.researcher, (researcher) => patchF({ researcher }), [
                 ["all", "All researchers"],
                 ...meta.ownerOpts,
               ])}
-            {U.fsel("Filter by visibility", f.visibility, (visibility) => patchF({ visibility }), visOpts)}
+            {U.srSel("Filter by visibility", f.visibility, (visibility) => patchF({ visibility }), visOpts)}
             {meta.groupOpts.length > 0 &&
-              U.fsel("Filter by experiment or group", f.group, (group) => patchF({ group }), [
+              U.srSel("Filter by experiment or group", f.group, (group) => patchF({ group }), [
                 ["all", "All experiments / groups"],
                 ...meta.groupOpts,
               ])}
@@ -381,7 +375,7 @@ export function RunsPage(p: RunsPageProps) {
             ? ["No runs match", "Change the filters to find another run."]
             : ["No runs yet", "Log your first run with eyvan.track.start() from a training or evaluation process."],
         })}
-      </Panel>
+      </U.Panel>
     </div>
   );
 }

@@ -7,10 +7,9 @@ import * as Ic from "lucide-react";
 import { Suspense, useEffect, useMemo, type ComponentType, type FormEvent } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
-import { groupShapeOffers } from "../lib/format";
+import { groupShapeOffers, zonesForOffer } from "../lib/format";
 import type * as T from "../types";
 import type { EasyDeLSubmitStudioProps } from "./EasyDeLSubmitStudio";
-import { LoadingState } from "./ui";
 import * as U from "./ui";
 
 export interface EasyDeLSubmitBridge {
@@ -105,7 +104,7 @@ export function SubmitWorkloadModalCore({
 
   const offers = useMemo(() => groupShapeOffers(shapes), [shapes]);
   const chosen = offers.find(([k]) => k === st.selected)?.[1] ?? [];
-  const zones = [...new Set(chosen.map((p) => p.zone).filter((z): z is string => Boolean(z)))].sort();
+  const zones = zonesForOffer(chosen);
   const classes = [...new Set(chosen.map((p) => p.capacityClass))].sort();
 
   useEffect(() => {
@@ -174,28 +173,34 @@ export function SubmitWorkloadModalCore({
           ? "Visual EasyDeL pipeline graph synced losslessly with eLarge YAML, custom repos@hash, and Python hooks."
           : "The pool supplies CPU, memory, accelerators and topology. Name the hardware and the command."
       }
-      headerAfter={
-        <div className="wf-modal-tabbar" role="tablist" aria-label="Submission mode">
-          {(
-            [
-              ["command", "Command", Ic.Terminal],
-              ["easydel", "EasyDeL", Ic.Workflow],
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={st.activeTab === id}
-              className={U.cx("wf-modal-tab", st.activeTab === id && "wf-modal-tab-active")}
-              onClick={() => patch({ activeTab: id, error: null })}
-            >
-              {U.ico(Icon, 13)}
-              {label}
-            </button>
-          ))}
-        </div>
-      }
+      headerAfter={U.segTabs(
+        "Submission mode",
+        st.activeTab,
+        (activeTab) => patch({ activeTab, error: null }),
+        [
+          {
+            id: "command",
+            label: (
+              <>
+                {U.ico(Ic.Terminal, 13)}
+                Command
+              </>
+            ),
+          },
+          {
+            id: "easydel",
+            label: (
+              <>
+                {U.ico(Ic.Workflow, 13)}
+                EasyDeL
+              </>
+            ),
+          },
+        ],
+        "wf-modal-tabbar",
+        "wf-modal-tab-active",
+        "wf-modal-tab",
+      )}
       rawBody
     >
       {st.activeTab === "command" ? (
@@ -212,24 +217,21 @@ export function SubmitWorkloadModalCore({
             <fieldset>
               <legend>Hardware</legend>
               <div className="form-grid form-grid-two">
-                <U.Field label="Shape" className="field field-wide">
-                  <select
-                    value={st.selected}
-                    onChange={(e) => {
-                      patch({ selected: e.target.value });
-                      patchF({ zone: "" });
-                    }}
-                    disabled={loadingShapes}
-                    required
-                  >
-                    <option value="">{loadingShapes ? "Reading the fleet…" : "Choose hardware"}</option>
-                    {offers.map(([key, pools]) => (
-                      <option key={key} value={key}>
-                        {key} · {U.plural(pools.length, "pool")}
-                      </option>
-                    ))}
-                  </select>
-                </U.Field>
+                {U.fieldSel(
+                  "Shape",
+                  st.selected,
+                  (selected) => {
+                    patch({ selected });
+                    patchF({ zone: "" });
+                  },
+                  offers.map(([key, pools]) => [key, `${key} · ${U.plural(pools.length, "pool")}`]),
+                  {
+                    cls: "field field-wide",
+                    disabled: loadingShapes,
+                    required: true,
+                    empty: loadingShapes ? "Reading the fleet…" : "Choose hardware",
+                  },
+                )}
                 {U.inp("Pods", form.pods, (v) => patchF({ pods: Number(v) }), {
                   type: "number",
                   min: 1,
@@ -332,17 +334,18 @@ export function SubmitWorkloadModalCore({
           </div>
           <div className="modal-footer">
             {U.btn("Cancel", onClose, { dis: st.submitting })}
-            <button className="button button-primary" type="submit" disabled={st.submitting || offers.length === 0}>
-              {st.submitting ? <Ic.LoaderCircle className="spin" size={16} /> : <Ic.Plus size={16} />}
-              {st.submitting ? "Submitting" : "Run"}
-            </button>
+            {U.submitBtn("Run", st.submitting, "Submitting", {
+              icon: Ic.Plus,
+              busyIcon: Ic.LoaderCircle,
+              disabled: st.submitting || offers.length === 0,
+            })}
           </div>
         </form>
       ) : (
         <Suspense
           fallback={
             <div className="modal-body">
-              <LoadingState label="Loading EasyDeL Studio" />
+              <U.LoadingState label="Loading EasyDeL Studio" />
             </div>
           }
         >

@@ -6,11 +6,10 @@
 import * as Ic from "lucide-react";
 import { Fragment, useMemo, useState } from "react";
 
-import { FilterBar, Panel } from "../components/ui";
-import { formatDateTime, titleCase } from "../lib/format";
+import * as S from "../components/ui";
+import { downloadTextFile, formatDateTime, titleCase } from "../lib/format";
 import type { Section } from "../routing";
 import type { AuditEvent } from "../types";
-import * as S from "../components/ui";
 
 const PAGE_SIZE = 100;
 const TIME_FMT = new Intl.DateTimeFormat("en-US", {
@@ -106,9 +105,7 @@ export function AuditPage({
       e.detail,
     ]);
     const csv = [CSV_COLS, ...rows].map((r) => r.map((v) => `"${v.replaceAll('"', '""')}"`).join(",")).join("\n");
-    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-    Object.assign(document.createElement("a"), { href: url, download: "eyvan-audit-events.csv" }).click();
-    URL.revokeObjectURL(url);
+    downloadTextFile("eyvan-audit-events.csv", csv, "text/csv");
     onAction(`Exported ${filtered.length} audit events`);
   };
 
@@ -150,8 +147,8 @@ export function AuditPage({
         {S.uiBtn(Ic.Download, "Export CSV", exportCsv, "secondary", !filtered.length)}
       </section>
 
-      <Panel className="data-panel">
-        <FilterBar>
+      <S.Panel className="data-panel">
+        <S.FilterBar>
           <div className="filter-group">
             {S.searchBox(
               f.search,
@@ -182,7 +179,7 @@ export function AuditPage({
           <span className="table-count">
             {filtered.length} of {events.length}
           </span>
-        </FilterBar>
+        </S.FilterBar>
 
         {S.emptyOr(
           filtered,
@@ -297,7 +294,7 @@ export function AuditPage({
             <span>Ordered event history returned by Eyvan</span>
           )}
         </div>
-      </Panel>
+      </S.Panel>
     </div>
   );
 }

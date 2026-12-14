@@ -8,14 +8,16 @@ import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import {
   applyEma,
-  buildUPlotAxes,
+  arrEq,
   computeIntegerStepSplits,
   computeXRange,
   computeYRange,
   formatAxisX,
   formatHoverX,
   mountResponsiveUPlot,
+  setHoverBadge,
   singlePointMarker,
+  uplotBaseOpts,
 } from "./charts/uplotShared";
 import { formatChartValue } from "../lib/metricGrouping";
 import type { EpisodeBucket, RunSeries } from "../types";
@@ -29,9 +31,6 @@ export interface LineChartProps {
   percentiles?: EpisodeBucket[];
   dots?: Array<[number, number]>;
 }
-
-const arrEq = <T,>(a: readonly T[] | undefined, b: readonly T[] | undefined, eq: (x: T, y: T) => boolean): boolean =>
-  a === b || (Boolean(a && b) && a!.length === b!.length && a!.every((v, i) => eq(v, b![i])));
 
 const seriesEqual = (a: RunSeries, b: RunSeries) =>
   a === b ||
@@ -74,13 +73,7 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
     const finiteCount = values.reduce<number>((n, v) => (v !== null && Number.isFinite(v) ? n + 1 : n), 0);
 
     const updateHover = (idx: number | null | undefined) => {
-      const badge = hoverRef.current;
-      if (!badge) return;
-      if (idx == null || idx < 0 || idx >= points.length) {
-        badge.textContent = "";
-        badge.hidden = true;
-        return;
-      }
+      if (idx == null || idx < 0 || idx >= points.length) return setHoverBadge(hoverRef.current, null);
       const xVal = xs[idx];
       const raw = rawValues[idx];
       const smoothed = values[idx];
@@ -98,8 +91,7 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
       if (series.downsampled && mins[idx] !== null && maxs[idx] !== null && mins[idx] !== maxs[idx]) {
         parts.push(`[${formatChartValue(mins[idx], true)}..${formatChartValue(maxs[idx], true)}]`);
       }
-      badge.textContent = parts.join(" · ");
-      badge.hidden = false;
+      setHoverBadge(hoverRef.current, parts.join(" · "));
     };
 
     return mountResponsiveUPlot(
@@ -109,26 +101,16 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
         const accent = token("--accent");
         return new uPlot(
           {
-            width,
-            height: 210,
-            scales: {
-              x: { time: x === "time", range: (_s, min, max) => computeXRange(min, max, x) },
-              y: {
-                range: (_s, dataMin, dataMax) => {
-                  let lo = Number.isFinite(dataMin) ? dataMin : null;
-                  let hi = Number.isFinite(dataMax) ? dataMax : null;
-                  for (const [, dotY] of dots ?? []) {
-                    if (!Number.isFinite(dotY)) continue;
-                    lo = lo === null ? dotY : Math.min(lo, dotY);
-                    hi = hi === null ? dotY : Math.max(hi, dotY);
-                  }
-                  return computeYRange(lo, hi);
-                },
-              },
-            },
-            axes: buildUPlotAxes(x, token),
-            legend: { show: false },
-            cursor: { drag: { x: true, y: false } },
+            ...uplotBaseOpts(width, 210, x, token, (_s, dataMin, dataMax) => {
+              let lo = Number.isFinite(dataMin) ? dataMin : null;
+              let hi = Number.isFinite(dataMax) ? dataMax : null;
+              for (const [, dotY] of dots ?? []) {
+                if (!Number.isFinite(dotY)) continue;
+                lo = lo === null ? dotY : Math.min(lo, dotY);
+                hi = hi === null ? dotY : Math.max(hi, dotY);
+              }
+              return computeYRange(lo, hi);
+            }),
             series: [
               {},
               HIDDEN_SERIES("Max"),

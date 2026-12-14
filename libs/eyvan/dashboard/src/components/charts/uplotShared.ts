@@ -120,6 +120,36 @@ export function buildUPlotAxes(x: string, token: (name: string) => string): [uPl
   return [xAxis, yAxis];
 }
 
+export const arrEq = <T>(
+  a: readonly T[] | undefined,
+  b: readonly T[] | undefined,
+  eq: (x: T, y: T) => boolean = (x, y) => x === y,
+): boolean => a === b || (Boolean(a && b) && a!.length === b!.length && a!.every((v, i) => eq(v, b![i])));
+
+export function setHoverBadge(badge: HTMLDivElement | null, text: string | null) {
+  if (!badge) return;
+  badge.textContent = text ?? "";
+  badge.hidden = text === null;
+}
+
+export const uplotBaseOpts = (
+  width: number,
+  height: number,
+  x: string,
+  token: (name: string) => string,
+  yRange: uPlot.Scale.Range,
+): Pick<uPlot.Options, "width" | "height" | "scales" | "axes" | "legend" | "cursor"> => ({
+  width,
+  height,
+  scales: {
+    x: { time: x === "time", range: (_s, min, max) => computeXRange(min, max, x) },
+    y: { range: yRange },
+  },
+  axes: buildUPlotAxes(x, token),
+  legend: { show: false },
+  cursor: { drag: { x: true, y: false } },
+});
+
 export function mountResponsiveUPlot(
   element: HTMLElement,
   height: number,

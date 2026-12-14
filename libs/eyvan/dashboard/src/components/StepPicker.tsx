@@ -80,15 +80,7 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
     const parsed = Number(trimmed);
     if (!Number.isFinite(parsed)) return;
     if (!sortedAsc.length) return onChange(String(Math.round(parsed)));
-    let nearest = sortedAsc[0],
-      bestDist = Math.abs(nearest - parsed);
-    for (const c of sortedAsc) {
-      const dist = Math.abs(c - parsed);
-      if (dist < bestDist) {
-        bestDist = dist;
-        nearest = c;
-      }
-    }
+    const nearest = sortedAsc.reduce((best, c) => (Math.abs(c - parsed) < Math.abs(best - parsed) ? c : best));
     onChange(String(nearest));
   };
   const commitScrub = () => {
@@ -97,8 +89,19 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
 
   const displayValue = st.draft ?? (st.scrubIndex !== null ? String(sortedAsc[st.scrubIndex] ?? value) : value);
   const sliderIndex = st.scrubIndex ?? (currentIdx >= 0 ? currentIdx : Math.max(0, sortedAsc.length - 1));
-  const canStepPrev = sortedAsc.length > 0 && (currentIdx === -1 || currentIdx > 0);
-  const canStepNext = sortedAsc.length > 0 && (currentIdx === -1 || currentIdx < sortedAsc.length - 1);
+  const arrow = (delta: -1 | 1) => {
+    const prev = delta < 0;
+    const ok =
+      sortedAsc.length > 0 && (currentIdx === -1 || (prev ? currentIdx > 0 : currentIdx < sortedAsc.length - 1));
+    const target = sortedAsc[currentIdx === -1 ? (prev ? sortedAsc.length - 1 : 0) : currentIdx + delta];
+    return U.rb(null, () => stepBy(delta), "step-picker-arrow", {
+      icon: prev ? ChevronLeft : ChevronRight,
+      size: 13,
+      dis: !ok,
+      aria: prev ? "Previous logged step" : "Next logged step",
+      title: ok ? `Step ${target}` : prev ? "At earliest step" : "At latest step",
+    });
+  };
 
   return (
     <div className="step-picker" ref={rootRef}>
@@ -109,15 +112,7 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
       })}
 
       <div className="step-picker-stepper">
-        {U.rb(null, () => stepBy(-1), "step-picker-arrow", {
-          icon: ChevronLeft,
-          size: 13,
-          dis: !canStepPrev,
-          aria: "Previous logged step",
-          title: canStepPrev
-            ? `Step ${sortedAsc[currentIdx === -1 ? sortedAsc.length - 1 : currentIdx - 1]}`
-            : "At earliest step",
-        })}
+        {arrow(-1)}
 
         <div className={`step-picker-combo${st.open ? " step-picker-combo-open" : ""}`}>
           <input
@@ -149,12 +144,9 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
                 e.preventDefault();
                 commitTyped(st.draft ?? value);
                 patch({ open: false });
-              } else if (e.key === "ArrowDown" && !st.open) {
+              } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !st.open) {
                 e.preventDefault();
-                stepBy(-1);
-              } else if (e.key === "ArrowUp" && !st.open) {
-                e.preventDefault();
-                stepBy(1);
+                stepBy(e.key === "ArrowDown" ? -1 : 1);
               }
             }}
           />
@@ -166,13 +158,7 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
           })}
         </div>
 
-        {U.rb(null, () => stepBy(1), "step-picker-arrow", {
-          icon: ChevronRight,
-          size: 13,
-          dis: !canStepNext,
-          aria: "Next logged step",
-          title: canStepNext ? `Step ${sortedAsc[currentIdx === -1 ? 0 : currentIdx + 1]}` : "At latest step",
-        })}
+        {arrow(1)}
       </div>
 
       {sortedAsc.length >= 2 && (
@@ -224,17 +210,19 @@ export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "Al
                 })}
             </label>
             <div className="step-picker-quick-row">
-              {[
-                { val: "", label: emptyLabel },
-                { val: String(sortedDesc[0]), label: `Latest (${sortedDesc[0]})` },
-                ...(sortedAsc.length > 1 ? [{ val: String(sortedAsc[0]), label: `First (${sortedAsc[0]})` }] : []),
-              ].map((q) =>
+              {(
+                [
+                  ["", emptyLabel],
+                  [String(sortedDesc[0]), `Latest (${sortedDesc[0]})`],
+                  ...(sortedAsc.length > 1 ? [[String(sortedAsc[0]), `First (${sortedAsc[0]})`]] : []),
+                ] as Array<[string, string]>
+              ).map(([val, lbl]) =>
                 U.rb(
-                  q.label,
-                  () => selectStep(q.val),
-                  `step-picker-quick${value === q.val ? " step-picker-quick-active" : ""}`,
+                  lbl,
+                  () => selectStep(val),
+                  U.cx("step-picker-quick", value === val && "step-picker-quick-active"),
                   {
-                    key: q.label,
+                    key: lbl,
                   },
                 ),
               )}

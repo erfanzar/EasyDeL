@@ -22,33 +22,22 @@ export const PIPELINE_STAGES = [
 export type PipelineVariant = "rail" | "bar" | "ledger";
 
 const HEAVY_STAGE_SECONDS = 600;
-const PHASE_TO_STAGE: Record<string, string> = {
-  waiting_for_autoscaler: "capacity",
-  requesting_capacity: "capacity",
-  waiting_for_capacity: "capacity",
-  provider_failure: "capacity",
-  provisioning: "provision",
-  capacity_allocated: "dispatch",
-  waiting_for_scheduler: "dispatch",
-  waiting_for_dispatch: "dispatch",
-  ready_for_dispatch: "dispatch",
-  native_workers_connecting: "workers",
-};
-const STATE_TO_STAGE: Record<WorkloadStatus, string> & Record<string, string> = {
-  pending: "admitted",
-  queued: "admitted",
-  planning: "admitted",
-  provisioning: "provision",
-  leased: "capacity",
-  dispatching: "dispatch",
-  running: "running",
-  checkpointing: "running",
-  preempting: "running",
-  completed: "settled",
-  succeeded: "settled",
-  failed: "settled",
-  cancelled: "settled",
-};
+const expandMap = (groups: Record<string, string>) =>
+  Object.fromEntries(Object.entries(groups).flatMap(([stage, list]) => list.split(",").map((k) => [k, stage])));
+const PHASE_TO_STAGE = expandMap({
+  capacity: "waiting_for_autoscaler,requesting_capacity,waiting_for_capacity,provider_failure",
+  provision: "provisioning",
+  dispatch: "capacity_allocated,waiting_for_scheduler,waiting_for_dispatch,ready_for_dispatch",
+  workers: "native_workers_connecting",
+});
+const STATE_TO_STAGE = expandMap({
+  admitted: "pending,queued,planning",
+  provision: "provisioning",
+  capacity: "leased",
+  dispatch: "dispatching",
+  running: "running,checkpointing,preempting",
+  settled: "completed,succeeded,failed,cancelled",
+}) as Record<WorkloadStatus, string> & Record<string, string>;
 const STAGE_TRANSITIONS: Record<string, string[]> = {
   submit: ["submitted"],
   admitted: ["admitted", "queue admission denied"],
@@ -59,6 +48,7 @@ const STAGE_TRANSITIONS: Record<string, string[]> = {
   running: ["workload.started", "running", "checkpoint_saved"],
   settled: ["failed", "succeeded", "cancelled", "settled"],
 };
+const isHeavy = (s: StageReading) => (s.duration ?? 0) > HEAVY_STAGE_SECONDS;
 
 interface StageReading {
   key: string;
@@ -165,12 +155,11 @@ function StageBar({ stages }: { stages: StageReading[] }) {
       <div className="stage-bar" aria-label="Stage durations to scale">
         {stages.map((s) => {
           const isM = (s.done || s.current) && s.duration !== undefined;
-          const heavy = (s.duration ?? 0) > HEAVY_STAGE_SECONDS;
           return (
             <span
               key={s.key}
               title={`${s.label} — ${isM ? `${fmt(s.duration ?? 0)} (${Math.round(((s.duration ?? 0) / total) * 1000) / 10}%)` : s.done ? "unmeasured" : "not reached"}`}
-              style={{ flexGrow: isM ? Math.max(s.duration ?? 0, total * 0.006) : 0, ...toneStyle(s, isM, heavy) }}
+              style={{ flexGrow: isM ? Math.max(s.duration ?? 0, total * 0.006) : 0, ...toneStyle(s, isM, isHeavy(s)) }}
             />
           );
         })}
@@ -178,7 +167,7 @@ function StageBar({ stages }: { stages: StageReading[] }) {
       <div className="stage-bar-legend">
         {stages.map((s) => {
           const reached = s.done || s.current,
-            heavy = (s.duration ?? 0) > HEAVY_STAGE_SECONDS;
+            heavy = isHeavy(s);
           return (
             <span key={s.key}>
               <span
@@ -251,10 +240,7 @@ export function StagePipeline({
             </div>
           ) : (
             notable.map((s) => (
-              <div
-                key={s.key}
-                className={U.cx("stage-notable", (s.duration ?? 0) > HEAVY_STAGE_SECONDS && "stage-notable-heavy")}
-              >
+              <div key={s.key} className={U.cx("stage-notable", isHeavy(s) && "stage-notable-heavy")}>
                 <span aria-hidden />
                 <span>Held at {s.label}</span>
                 <span>{fmt(s.duration ?? 0)}</span>
@@ -289,7 +275,7 @@ export function StagePipeline({
           <span className="stage-label" title={s.label}>
             {s.label}
           </span>
-          <span className={U.cx("stage-duration", (s.duration ?? 0) > HEAVY_STAGE_SECONDS && "stage-duration-heavy")}>
+          <span className={U.cx("stage-duration", isHeavy(s) && "stage-duration-heavy")}>
             {s.duration !== undefined && s.duration > 0 && <span>+{fmt(s.duration)}</span>}
           </span>
         </li>

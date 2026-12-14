@@ -775,16 +775,8 @@ export function AssistantDock({
           {U.btn(null, close, { v: "i", icon: Ic.X, size: 15, aria: "Close assistant", title: "Close (Esc)" })}
         </span>
       </header>
-      {teamMode && (
-        <U.TabBar
-          tabs={DOCK_TABS}
-          active={st.tab}
-          onChange={(tab) => patch({ tab })}
-          ariaLabel="Assistant views"
-          className="tabs dock-tabs"
-          tabClassName=""
-        />
-      )}
+      {teamMode &&
+        U.segTabs("Assistant views", st.tab, (tab) => patch({ tab }), DOCK_TABS, "tabs dock-tabs", "tab-active")}
       {st.tab === "requests" && teamMode ? (
         <RequestsPanel client={client} canAdminister={canAdminister} revision={st.requestsRevision} />
       ) : showingHistory ? (

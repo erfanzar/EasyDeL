@@ -39,7 +39,6 @@ type QState = {
 const UNKNOWN = "unknown";
 const INIT_F = { q: "", cls: "all", gen: "all", free: false, sort: "free" as SortKey, fit: "any", n: 1 };
 const SWITCH_CODES = new Set(["permission_denied", "project_not_found", "api_disabled"]);
-const HIST_ERR_CTX = { fallbackTitle: "Unable to read capacity history" };
 const LOAD_DETAIL =
   "Listing accelerator types in every quota zone this project can see. The first read takes up to a minute; later ones are served from a two-minute cache.";
 const CLASS_OPTS: Opt[] = [
@@ -79,11 +78,7 @@ type QuotaRow = ReturnType<typeof groupQuotaRows>[number];
 type ZoneRow = { zone: string; held: number; cooling: number; interruptions: number; until?: string };
 
 const quotaKey = (r: QuotaRow) => `${r.entry.zone}:${r.entry.generation}:${r.entry.capacity_class}`;
-const quotaCount = (n: number) => (
-  <span className="table-count">
-    {n} {n === 1 ? "quota" : "quotas"}
-  </span>
-);
+const quotaCount = (n: number) => <span className="table-count">{S.plural(n, "quota")}</span>;
 const BASE_COLS = S.cols<QuotaRow>([
   ["zone", "Zone", ({ entry: e }) => S.resCell(e.zone, e.region, true)],
   [
@@ -348,18 +343,14 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
             <div className="quota-project-pills">
               {availableProjects.map((name) => {
                 const cur = name === activeProject;
-                return (
-                  <button
-                    key={name}
-                    type="button"
-                    className={S.cx("project-pill", cur && "project-pill-active")}
-                    aria-pressed={cur}
-                    disabled={busy && !cur}
-                    onClick={() => selectProject(name)}
-                  >
+                return S.rb(
+                  <>
                     {switching === name && S.ico(Icon.LoaderCircle, 12, "spin")}
                     <span className="monospace">{name}</span>
-                  </button>
+                  </>,
+                  () => selectProject(name),
+                  S.cx("project-pill", cur && "project-pill-active"),
+                  { key: name, pressed: cur, dis: busy && !cur },
                 );
               })}
               {ui.customOpen ? (
@@ -379,14 +370,9 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
                   {S.uiBtn(null, "Cancel", () => patchUi({ customOpen: false, customInput: "" }), "ghost")}
                 </form>
               ) : (
-                <button
-                  type="button"
-                  className="project-pill project-pill-custom"
-                  disabled={busy}
-                  onClick={() => setUi("customOpen")(true)}
-                >
-                  + Other project
-                </button>
+                S.rb("+ Other project", () => setUi("customOpen")(true), "project-pill project-pill-custom", {
+                  dis: busy,
+                })
               )}
             </div>
           </div>
@@ -534,11 +520,10 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
             )
           }
         >
-          {historyError && (
-            <div className="quota-alerts-stack">
-              <ErrorCard compact error={historyError} context={HIST_ERR_CTX} onCopied={onNotify} />
-            </div>
-          )}
+          {S.errCard(historyError, "Unable to read capacity history", {
+            wrapCls: "quota-alerts-stack",
+            onCopied: onNotify,
+          })}
           {zones.length > 0 && S.table(zones, ZONE_COLS, (r) => r.zone)}
           {shownEvents.length > 0 && (
             <ol className="timeline-list">

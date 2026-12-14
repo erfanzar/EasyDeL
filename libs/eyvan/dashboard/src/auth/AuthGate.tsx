@@ -151,12 +151,11 @@ function LocalCredentialUnlockForm() {
         ph: "http://127.0.0.1:8080/#eyvan-local-credential=... or token",
         disabled: st.busy,
       })}
-      {U.pb(" Unlock dashboard", undefined, {
-        type: "submit",
-        dis: st.busy || !st.input.trim(),
-        icon: st.busy ? LoaderCircle : KeyRound,
-        iconCls: st.busy ? "spin" : undefined,
-        size: st.busy ? 14 : 15,
+      {U.submitBtn(" Unlock dashboard", st.busy, undefined, {
+        disabled: st.busy || !st.input.trim(),
+        icon: KeyRound,
+        busyIcon: LoaderCircle,
+        sz: st.busy ? 14 : 15,
       })}
     </form>
   );

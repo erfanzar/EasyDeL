@@ -251,7 +251,7 @@ export function FleetPage(p: FleetPageProps) {
     const lRows: S.KvRow[] | null = latency
       ? latency.pools.map((pl) => [
           pl.pool_id,
-          `${pl.samples === 0 ? "never provisioned - no measurement" : `p95 ${Math.round(pl.p95_seconds ?? 0)}s over ${pl.samples} provision${pl.samples === 1 ? "" : "s"}`}${pl.cells_in_cooldown > 0 ? `, ${pl.cells_in_cooldown} in cooldown` : ""}`,
+          `${pl.samples === 0 ? "never provisioned - no measurement" : `p95 ${Math.round(pl.p95_seconds ?? 0)}s over ${S.plural(pl.samples, "provision")}`}${pl.cells_in_cooldown > 0 ? `, ${pl.cells_in_cooldown} in cooldown` : ""}`,
           undefined,
           "monospace",
         ])
@@ -365,7 +365,7 @@ export function FleetPage(p: FleetPageProps) {
   const discoveredColumns = useMemo(
     () =>
       S.cols<T.DiscoveredTpus["tpus"][number]>([
-        ["fleet", "Fleet", (t) => <span title={t.fleet}>{t.fleet}</span>, "monospace discovered-fleet"],
+        ["fleet", "Fleet", (t) => t.fleet, "monospace discovered-fleet", (t) => t.fleet],
         ["project", "Project", (t) => t.project],
         ["zone", "Zone", (t) => t.zone, "monospace"],
         ["tpu", "TPU", (t) => t.name],
@@ -458,14 +458,14 @@ export function FleetPage(p: FleetPageProps) {
       };
     }
     const c = cf.cell;
+    const base = { busy: dialogAct.busy, error: dialogAct.error };
     if (cf.kind === "drain") {
       const fl = c.occupancyScope === "fleet";
       return {
+        ...base,
         title: `Drain ${c.name}`,
         confirmLabel: "Drain cell",
         confirmPhrase: c.name,
-        busy: dialogAct.busy,
-        error: dialogAct.error,
         consequence: (
           <>
             <p>
@@ -484,11 +484,10 @@ export function FleetPage(p: FleetPageProps) {
     }
     const force = c.state === "deleting";
     return {
+      ...base,
       title: force ? `Force delete cell ${c.name}?` : `Delete cell ${c.name}?`,
       confirmLabel: force ? "Force delete" : "Delete cell",
       destructive: true,
-      busy: dialogAct.busy,
-      error: dialogAct.error,
       consequence: (
         <p>
           {force ? (
@@ -591,9 +590,10 @@ export function FleetPage(p: FleetPageProps) {
         </div>
         {(cell.unavailableReason || cell.unavailableDetail) &&
           (longOrNoisy ? (
-            <div className="cell-card-error-wrap">
-              <ErrorCard compact error={detail} title={cell.unavailableReason ?? "Cell unavailable"} />
-            </div>
+            S.errCard(detail, "Cell unavailable", {
+              wrapCls: "cell-card-error-wrap",
+              title: cell.unavailableReason ?? "Cell unavailable",
+            })
           ) : (
             <p className="cell-card-error" role="alert">
               {S.ico(Ic.AlertTriangle, 14)}
@@ -643,7 +643,7 @@ export function FleetPage(p: FleetPageProps) {
   const emptyCount = discoveredSummary ? discoveredSummary.counts.length - discoveredSummary.withTpus.length : 0;
   const scopeDetail = discoveredSummary
     ? discoveredSummary.compact
-      ? `${discoveredSummary.withTpus.length > 0 ? `: ${fmtProjCounts(discoveredSummary.withTpus)}` : ""}${emptyCount > 0 ? `${discoveredSummary.withTpus.length > 0 ? " · " : ": "}${emptyCount} empty project${emptyCount === 1 ? "" : "s"}` : ""}.`
+      ? `${discoveredSummary.withTpus.length > 0 ? `: ${fmtProjCounts(discoveredSummary.withTpus)}` : ""}${emptyCount > 0 ? `${discoveredSummary.withTpus.length > 0 ? " · " : ": "}${S.plural(emptyCount, "empty project")}` : ""}.`
       : `: ${fmtProjCounts(discoveredSummary.counts)}.`
     : "";
   const billSpans = billing
@@ -709,30 +709,28 @@ export function FleetPage(p: FleetPageProps) {
                 <div className="topology-region-label">
                   {S.ico(Ic.MapPin, 15)}
                   <strong>{regionName}</strong>
-                  <span>
-                    {rCells.length} {rCells.length === 1 ? "cell" : "cells"}
-                  </span>
+                  <span>{S.plural(rCells.length, "cell")}</span>
                 </div>
                 <div className="topology-cell-row">
-                  {rCells.map((c) => (
-                    <button
-                      className="topology-node"
-                      type="button"
-                      key={c.id}
-                      onClick={() => {
+                  {rCells.map((c) =>
+                    S.rb(
+                      <>
+                        <span className={`topology-node-state topology-${c.status}`} aria-hidden="true" />
+                        <span>
+                          <strong>{c.name}</strong>
+                          <small>
+                            {c.backend} · {c.utilization}%
+                          </small>
+                        </span>
+                      </>,
+                      () => {
                         setF("region")(regionName);
                         setU("tab")("cells");
-                      }}
-                    >
-                      <span className={`topology-node-state topology-${c.status}`} aria-hidden="true" />
-                      <span>
-                        <strong>{c.name}</strong>
-                        <small>
-                          {c.backend} · {c.utilization}%
-                        </small>
-                      </span>
-                    </button>
-                  ))}
+                      },
+                      "topology-node",
+                      { key: c.id },
+                    ),
+                  )}
                 </div>
               </div>
             );
@@ -853,7 +851,7 @@ export function FleetPage(p: FleetPageProps) {
                 ) : (
                   "Listed across "
                 )}
-                {discovered.projects.length} project{discovered.projects.length === 1 ? "" : "s"}
+                {S.plural(discovered.projects.length, "project")}
                 {scopeDetail}
               </p>
               {discoveredSummary.compact && (
@@ -919,9 +917,7 @@ export function FleetPage(p: FleetPageProps) {
                 {poolCredentials.map((c) => (
                   <span className="pool-credential-pill monospace" key={c.key}>
                     {credLabel(c)}
-                    <span className="pool-credential-count">
-                      {c.poolCount} {c.poolCount === 1 ? "pool" : "pools"}
-                    </span>
+                    <span className="pool-credential-count">{S.plural(c.poolCount, "pool")}</span>
                   </span>
                 ))}
               </div>

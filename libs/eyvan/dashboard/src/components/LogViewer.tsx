@@ -20,9 +20,9 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useCopyFeedback } from "../lib/clipboard";
+import { downloadTextFile } from "../lib/format";
 import { enrichLogEntry, parseAnsiSegments, processLogEntries, type ProcessedLogRow } from "../lib/logFormat";
 import type { LogEntry } from "../types";
-import { ErrorCard } from "./ErrorCard";
 import * as U from "./ui";
 
 const LOG_LEVELS = ["all", "DEBUG", "INFO", "WARN", "ERROR"] as const;
@@ -173,16 +173,8 @@ export function LogViewer({
   }, [visibleRows, following]);
 
   const toggleExpand = (id: string) => setExpandedRowIds((prev) => U.toggleSet(prev, id));
-  const downloadVisibleLogs = () => {
-    const url = URL.createObjectURL(
-      new Blob([visibleRows.map(formatRowPlainText).join("\n")], { type: "text/plain;charset=utf-8" }),
-    );
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${workloadId}-logs.log`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+  const downloadVisibleLogs = () =>
+    downloadTextFile(`${workloadId}-logs.log`, visibleRows.map(formatRowPlainText).join("\n"));
 
   const toggles = [
     ["dedupe", st.dedupe, Layers, "Dedupe", "Merge identical lines across ranks and consecutive repeats"],
@@ -201,16 +193,15 @@ export function LogViewer({
   return (
     <section className="panel logs-panel">
       <div className="table-toolbar log-toolbar">
-        <U.SearchInput
-          className="search-field log-search-field"
-          value={st.q}
-          onChange={(q) => patch({ q })}
-          ariaLabel="Search logs"
-          placeholder="Search log output, component, or rank…"
-          clearLabel="Clear log search"
-          srLabel
-          iconSize={14}
-        />
+        {U.clearSearch(
+          st.q,
+          (q) => patch({ q }),
+          "Search logs",
+          "Clear log search",
+          "Search log output, component, or rank…",
+          "search-field log-search-field",
+          14,
+        )}
 
         {U.segmented(
           "Filter log level",
@@ -290,11 +281,7 @@ export function LogViewer({
         </div>
       </div>
 
-      {followError && (
-        <div className="panel-alert-wrap">
-          <ErrorCard compact error={followError} context={{ fallbackTitle: "Log stream interrupted" }} />
-        </div>
-      )}
+      {U.errCard(followError, "Log stream interrupted", { wrap: true })}
       {attemptNotice && (
         <div className="log-notice">
           <AlertTriangle size={14} aria-hidden="true" />

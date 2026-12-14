@@ -7,7 +7,7 @@ import * as Ic from "lucide-react";
 import { useMemo } from "react";
 
 import { ReclaimBadge } from "../components/ReclaimBanner";
-import { DataTable, FilterBar, Panel, useTableSort, type DataColumn } from "../components/ui";
+import * as S from "../components/ui";
 import { getCrossRegionTransferBanReason } from "../lib/crossRegionPolicy";
 import {
   formatAcceleratorRequest,
@@ -18,7 +18,6 @@ import {
   titleCase,
 } from "../lib/format";
 import type { WorkloadStatus, WorkloadSummary } from "../types";
-import * as S from "../components/ui";
 
 const PRIORITY_RANK: Record<string, number> = { production: 0, interactive: 1, batch: 2 };
 const STATUS_ORDER: WorkloadStatus[] = [
@@ -109,7 +108,7 @@ export function WorkloadsPage({
   canSubmit: boolean;
 }) {
   const [f, patch] = S.useForm({ search: "", status: "all", priority: "all" });
-  const sort = useTableSort<string>("submitted", "desc");
+  const sort = S.useTableSort<string>("submitted", "desc");
 
   const { counts, hasAnyBudget, chips } = useMemo(() => {
     const counts: Partial<Record<WorkloadStatus, number>> = {};
@@ -138,14 +137,12 @@ export function WorkloadsPage({
       .sort((a, b) => cmp(a, b) * dir);
   }, [f.priority, f.search, f.status, sort.dir, sort.key, workloads]);
 
-  const columns = useMemo<DataColumn<WorkloadSummary>[]>(
+  const columns = useMemo<S.DataColumn<WorkloadSummary>[]>(
     () => [
-      {
-        key: "name",
-        label: "Workload",
-        sortKey: "name",
-        defaultSortDir: "asc",
-        render: (w) => (
+      S.col(
+        "name",
+        "Workload",
+        (w) => (
           <button
             className="table-primary-link"
             type="button"
@@ -161,37 +158,28 @@ export function WorkloadsPage({
             </span>
           </button>
         ),
-      },
-      { key: "status", label: "State", sortKey: "status", defaultSortDir: "asc", render: renderState },
-      {
-        key: "priority",
-        label: "Priority",
-        sortKey: "priority",
-        defaultSortDir: "asc",
-        render: (w) => S.badge(w.priority, w.priority, false, false),
-      },
-      {
-        key: "shape",
-        label: "Shape",
-        render: ({ resources: r }) =>
-          S.resCell(
-            r.accelerator ? formatAcceleratorRequest(r.accelerator, r.acceleratorCount, r.replicas) : `${r.cpu} CPU`,
-            `${r.replicas} ${r.replicas === 1 ? "replica" : "replicas"}${r.memoryGb > 0 ? ` · ${r.memoryGb} GB` : ""}`,
-            true,
-          ),
-      },
-      {
-        key: "cell",
-        label: "Cell",
-        className: "monospace cell-ellipsis",
-        render: (w) => (w.cell ? <span title={w.cell}>{w.cell}</span> : <span className="muted">Unassigned</span>),
-      },
-      {
-        key: "progress",
-        label: "Progress",
-        sortKey: "progress",
-        defaultSortDir: "desc",
-        render: (w) =>
+        "A:",
+        true,
+      ),
+      S.col("status", "State", renderState, "A:", true),
+      S.col("priority", "Priority", (w) => S.badge(w.priority, w.priority, false, false), "A:", true),
+      S.col("shape", "Shape", ({ resources: r }) =>
+        S.resCell(
+          r.accelerator ? formatAcceleratorRequest(r.accelerator, r.acceleratorCount, r.replicas) : `${r.cpu} CPU`,
+          `${r.replicas} ${r.replicas === 1 ? "replica" : "replicas"}${r.memoryGb > 0 ? ` · ${r.memoryGb} GB` : ""}`,
+          true,
+        ),
+      ),
+      S.col(
+        "cell",
+        "Cell",
+        (w) => (w.cell ? <span title={w.cell}>{w.cell}</span> : <span className="muted">Unassigned</span>),
+        "monospace cell-ellipsis",
+      ),
+      S.col(
+        "progress",
+        "Progress",
+        (w) =>
           w.progress === undefined ? (
             S.DASH
           ) : (
@@ -200,19 +188,21 @@ export function WorkloadsPage({
               <small>{w.progress}%</small>
             </span>
           ),
-      },
-      ...(hasAnyBudget ? [{ key: "budget", label: "Budget", render: renderBudget }] : []),
-      {
-        key: "submitted",
-        label: "Submitted",
-        sortKey: "submitted",
-        defaultSortDir: "desc",
-        render: (w) => (
+        undefined,
+        true,
+      ),
+      ...(hasAnyBudget ? [S.col("budget", "Budget", renderBudget)] : []),
+      S.col(
+        "submitted",
+        "Submitted",
+        (w) => (
           <span className="nowrap" title={formatDateTime(w.submittedAt)}>
             {formatRelativeTime(w.submittedAt)}
           </span>
         ),
-      },
+        undefined,
+        true,
+      ),
     ],
     [hasAnyBudget, onOpenWorkload],
   );
@@ -239,8 +229,8 @@ export function WorkloadsPage({
         ))}
       </section>
 
-      <Panel className="data-panel">
-        <FilterBar>
+      <S.Panel className="data-panel">
+        <S.FilterBar>
           <div className="filter-group">
             {S.searchBox(
               f.search,
@@ -253,32 +243,25 @@ export function WorkloadsPage({
               S.uiBtn(Ic.FilterX, "Clear", () => patch({ search: "", status: "all", priority: "all" }), "ghost-sm")}
           </div>
           {canSubmit && S.uiBtn(Ic.Plus, "New workload", onSubmit)}
-        </FilterBar>
+        </S.FilterBar>
 
-        <DataTable
-          rows={filtered}
-          columns={columns}
-          rowKey={(w) => w.id}
-          sort={sort}
-          className="data-table workloads-table"
-          wrapClassName="table-scroll"
-          rowClassName={() => "row-clickable"}
-          onRowClick={(w) => {
+        {S.tbl(filtered, columns, (w) => w.id, {
+          sort,
+          cls: "workloads-table",
+          rowCls: () => "row-clickable",
+          onClick: (w) => {
             if (!globalThis.getSelection()?.toString()) onOpenWorkload(w.id);
-          }}
-          emptyTitle={workloads.length ? "No workloads match these filters" : "No workloads yet"}
-          emptyDetail={
-            workloads.length
-              ? "Change the search or clear the current filters."
-              : "Submit your first workload from the button above or with `eyvan run`."
-          }
-        />
+          },
+          empty: workloads.length
+            ? ["No workloads match these filters", "Change the search or clear the current filters."]
+            : ["No workloads yet", "Submit your first workload from the button above or with `eyvan run`."],
+        })}
         <div className="table-footer">
           <span>
             Showing {filtered.length} of {workloads.length} workloads
           </span>
         </div>
-      </Panel>
+      </S.Panel>
     </div>
   );
 }

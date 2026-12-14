@@ -22,7 +22,7 @@ import { ApiError, apiClient, computeOverview, type EyvanApiClient } from "./api
 import * as Oidc from "./auth/oidc";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ErrorCard } from "./components/ErrorCard";
-import { ErrorState, LoadingState, usePatch } from "./components/ui";
+import * as U from "./components/ui";
 import { Shell } from "./components/Shell";
 import {
   SubmitWorkloadModalCore,
@@ -231,7 +231,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const dock = useAssistantDockState();
   const [route, setRoute] = useState<Route>(() => parseRoute());
   const [snapshot, setSnapshot] = useState<AppSnapshot>({ authority: null, selectedScope: null, data: null });
-  const [ui, patchUi] = usePatch(() => ({
+  const [ui, patchUi] = U.usePatch(() => ({
     auxRev: 0,
     providersRev: 0,
     selectedWorkload: null as T.WorkloadDetail | null,
@@ -993,12 +993,12 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
 
   const renderRouteContent = (): ReactNode => {
     if (ui.error)
-      return <ErrorState message={ui.error} onRetry={() => void refreshDashboard(desiredScopeRef.current)} />;
-    if (!data) return <LoadingState />;
+      return <U.ErrorState message={ui.error} onRetry={() => void refreshDashboard(desiredScopeRef.current)} />;
+    if (!data) return <U.LoadingState />;
     if ("workloadId" in activeRoute) {
       if (ui.detailFailure?.workloadId === activeRoute.workloadId) {
         return (
-          <ErrorState
+          <U.ErrorState
             message={ui.detailFailure.error.message}
             onRetry={() => {
               patchUi({ selectedWorkload: null });
@@ -1007,7 +1007,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           />
         );
       }
-      if (ui.loadingDetail || ui.selectedWorkload?.id !== activeRoute.workloadId) return <LoadingState />;
+      if (ui.loadingDetail || ui.selectedWorkload?.id !== activeRoute.workloadId) return <U.LoadingState />;
       return (
         <WorkloadDetailPage
           workload={ui.selectedWorkload}
@@ -1245,9 +1245,9 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           <BudgetsPage
             budgets={data.budgets}
             policies={data.policies}
-            onPolicyToggle={(p, enabled) => updatePolicy(p, enabled)}
+            onPolicyToggle={updatePolicy}
             onCrossRegionPolicyChange={(p, crossRegionTransferPolicy) => updatePolicy(p, { crossRegionTransferPolicy })}
-            onPolicyUpdate={(p, patch) => updatePolicy(p, patch)}
+            onPolicyUpdate={updatePolicy}
             onSaveBudget={saveBudget}
             orgId={fleetOrg}
             projectId={fleetProject}
@@ -1298,7 +1298,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
               aria-label="Assistant panel"
               style={{ width: dock.width }}
             >
-              <LoadingState label="Loading assistant" />
+              <U.LoadingState label="Loading assistant" />
             </aside>
           ) : null
         }
@@ -1368,20 +1368,19 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           )}
           {ui.submissionAck && (
             <div className="submission-acknowledgement" role="status" aria-live="polite">
-              <CheckCircle2 size={18} aria-hidden="true" />
+              {U.ico(CheckCircle2, 18)}
               <span>
                 <strong>Workload submitted</strong>
                 {ui.submissionAck.name} ({ui.submissionAck.id}) was accepted for {ui.submissionAck.orgId}/
                 {ui.submissionAck.projectId}. This role cannot read workload detail.
               </span>
-              <button
-                className="icon-button icon-button-small"
-                type="button"
-                aria-label="Dismiss submission acknowledgement"
-                onClick={() => patchUi({ submissionAck: null })}
-              >
-                <X size={15} />
-              </button>
+              {U.btn(null, () => patchUi({ submissionAck: null }), {
+                v: "i",
+                cls: "icon-button-small",
+                icon: X,
+                size: 15,
+                aria: "Dismiss submission acknowledgement",
+              })}
             </div>
           )}
           <ErrorBoundary
@@ -1389,7 +1388,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             onGoHome={() => goTo("overview")}
             onReload={() => void refreshDashboard(desiredScopeRef.current)}
           >
-            <Suspense fallback={<LoadingState />}>{renderRouteContent()}</Suspense>
+            <Suspense fallback={<U.LoadingState />}>{renderRouteContent()}</Suspense>
           </ErrorBoundary>
         </Fragment>
       </Shell>
@@ -1425,21 +1424,16 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         )}
       {ui.toast && (
         <div className={`toast ${ui.toast.error ? "toast-error" : ""}`} role={ui.toast.error ? "alert" : "status"}>
-          {ui.toast.error ? (
-            <AlertTriangle size={17} aria-hidden="true" />
-          ) : (
-            <CheckCircle2 size={17} aria-hidden="true" />
-          )}
+          {U.ico(ui.toast.error ? AlertTriangle : CheckCircle2, 17)}
           <span>{ui.toast.message}</span>
-          <button
-            className="icon-button icon-button-small"
-            type="button"
-            aria-label="Dismiss notification"
-            title="Dismiss"
-            onClick={() => patchUi({ toast: null })}
-          >
-            <X size={15} />
-          </button>
+          {U.btn(null, () => patchUi({ toast: null }), {
+            v: "i",
+            cls: "icon-button-small",
+            icon: X,
+            size: 15,
+            aria: "Dismiss notification",
+            title: "Dismiss",
+          })}
         </div>
       )}
     </>

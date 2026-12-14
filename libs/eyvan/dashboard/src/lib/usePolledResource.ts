@@ -140,6 +140,12 @@ export function usePolledResource<T>(
   useVisibilityPolling(() => run(true), pollMs ?? 30_000, Boolean(pollMs && pollMs > 0 && enabled && loader));
 
   const reload = useCallback(() => setManualTick((tick) => tick + 1), []);
+  const setDataSafe: Dispatch<SetStateAction<T | undefined>> = useCallback((value) => {
+    requestIdRef.current += 1;
+    abortRef.current?.abort();
+    setLoading(false);
+    setData(value);
+  }, []);
 
   return {
     data,
@@ -147,7 +153,7 @@ export function usePolledResource<T>(
     error,
     errorMessage: error ? error.message : null,
     reload,
-    setData,
+    setData: setDataSafe,
     setError,
   };
 }

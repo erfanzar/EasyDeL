@@ -88,7 +88,8 @@ type CardData = [title: string, lines: CardLine[], footer?: string, inactive?: b
 const ln = (text: string, hl?: EdgeKind, label?: string): CardLine => ({ text, hl, label });
 
 function bezierPath(fromId: WorkflowNodeId, toId: WorkflowNodeId) {
-  const [[fx, fy], [tx, ty]] = [COORDS[fromId], COORDS[toId]];
+  const [fx, fy] = COORDS[fromId];
+  const [tx, ty] = COORDS[toId];
   if (fx === tx) {
     const x = fx + NODE_W / 2;
     const y1 = fy + NODE_H;
@@ -260,7 +261,9 @@ function buildGraphModel(p: EasyDeLPipelineGraphProps) {
 }
 
 function renderNode(node: NodeRow, data: CardData, health: [number, number], selected: boolean, onSelect: () => void) {
-  const [[id, x, y, eyebrow, accent], [title, lines, footer, inactive], [e, w]] = [node, data, health];
+  const [id, x, y, eyebrow, accent] = node;
+  const [title, lines, footer, inactive] = data;
+  const [e, w] = health;
   const Icon = NODE_ICONS[id];
   const [hCls, hTitle, HIcon, hCount] = e
     ? ["error", `${e} error(s)`, AlertCircle, e]

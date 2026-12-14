@@ -91,14 +91,24 @@ function scanUnquoted(text: string, onChar?: (ch: string, i: number, depth: numb
 
 function splitComment(text: string): [string, string] {
   let idx = -1;
-  scanUnquoted(text, (ch, i) => (ch === "#" && (i === 0 || /\s/.test(text[i - 1])) ? ((idx = i), true) : undefined));
+  scanUnquoted(text, (ch, i) => {
+    if (ch === "#" && (i === 0 || /\s/.test(text[i - 1]))) {
+      idx = i;
+      return true;
+    }
+  });
   return idx >= 0 ? [text.slice(0, idx).trimEnd(), text.slice(idx)] : [text.trimEnd(), ""];
 }
 
 function findColon(text: string, compact = false): number {
   let found = -1;
   const ok = (c: string | undefined) => compact || !c || c === " " || c === "\t";
-  scanUnquoted(text, (ch, i, d) => (ch === ":" && d <= 0 && ok(text[i + 1]) ? ((found = i), true) : undefined));
+  scanUnquoted(text, (ch, i, d) => {
+    if (ch === ":" && d <= 0 && ok(text[i + 1])) {
+      found = i;
+      return true;
+    }
+  });
   return found;
 }
 

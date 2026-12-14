@@ -7,6 +7,7 @@ import { type LucideIcon, PackagePlus, Plus, Sparkles } from "lucide-react";
 import { type ChangeEvent, type ReactNode, useState } from "react";
 
 import type * as T from "../../types";
+import * as U from "../ui";
 import * as F from "./inspectorFields";
 
 export interface EasyDeLExtensionsInspectorProps {
@@ -247,7 +248,7 @@ function CodeSection(p: EasyDeLExtensionsInspectorProps) {
       ref: g(tr(pkg.ref) || "main"),
       resolved_commit: null,
       subdirectory: g(tr(pkg.subdir) || null),
-      extras: F.splitCsv(pkg.extras ?? ""),
+      extras: U.csv(pkg.extras),
       package_spec: isGit ? null : spec,
       no_deps: pkg.noDeps,
       editable: isGit ? pkg.editable : false,
@@ -311,7 +312,7 @@ function CodeSection(p: EasyDeLExtensionsInspectorProps) {
 
   const pkgForm = (
     <>
-      <F.Seg aria="Package source kind" value={pkg.kind} onChange={(kind) => patchPkg({ kind })} items={PKG_KINDS} />
+      {U.segmented("Package source kind", pkg.kind, (kind) => patchPkg({ kind }), PKG_KINDS, { pressed: false })}
       <F.FieldGrid specs={pkgSpecs} bind={F.objBinding(pkg, patchPkg)} />
     </>
   );
@@ -434,11 +435,10 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
             )}
           </div>
         )}
-        {it.target === "register_optimizer" && pickOpt && !readOnly && (
-          <button type="button" className="text-button wf-use-opt-btn" onClick={() => pickOpt(F.slugify(it.label))}>
-            Use as trainer optimizer →
-          </button>
-        )}
+        {it.target === "register_optimizer" &&
+          pickOpt &&
+          !readOnly &&
+          U.tb("Use as trainer optimizer →", () => pickOpt(F.slugify(it.label)), "wf-use-opt-btn")}
       </ItemCard>
     );
   });

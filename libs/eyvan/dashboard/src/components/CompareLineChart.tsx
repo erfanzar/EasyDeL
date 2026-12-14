@@ -8,12 +8,13 @@ import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import {
   applyEma,
-  buildUPlotAxes,
-  computeXRange,
+  arrEq,
   computeYRange,
   formatHoverX,
   mountResponsiveUPlot,
+  setHoverBadge,
   singlePointMarker,
+  uplotBaseOpts,
 } from "./charts/uplotShared";
 import {
   COMPARE_RUN_PALETTE_DARK,
@@ -41,21 +42,18 @@ export interface CompareLineChartProps {
   smoothing: number;
 }
 
-const numsEq = (a: readonly (number | null)[], b: readonly (number | null)[]) =>
-  a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
-
 const compareRunsEqual = (a: CompareChartRun[], b: CompareChartRun[]) =>
-  a === b ||
-  (a.length === b.length &&
-    a.every(
-      (r, i) =>
-        r.runId === b[i].runId &&
-        r.label === b[i].label &&
-        r.colorIndex === b[i].colorIndex &&
-        r.visible === b[i].visible &&
-        numsEq(r.series.x, b[i].series.x) &&
-        numsEq(r.series.y, b[i].series.y),
-    ));
+  arrEq(
+    a,
+    b,
+    (r, o) =>
+      r.runId === o.runId &&
+      r.label === o.label &&
+      r.colorIndex === o.colorIndex &&
+      r.visible === o.visible &&
+      arrEq(r.series.x, o.series.x) &&
+      arrEq(r.series.y, o.series.y),
+  );
 
 function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineChartProps) {
   const target = useRef<HTMLDivElement>(null);
@@ -84,20 +82,13 @@ function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineCha
     const data: uPlot.AlignedData = [xs, ...alignedSeries];
 
     const updateHover = (idx: number | null | undefined) => {
-      const badge = hoverRef.current;
-      if (!badge) return;
-      if (idx == null || idx < 0 || idx >= xs.length) {
-        badge.textContent = "";
-        badge.hidden = true;
-        return;
-      }
+      if (idx == null || idx < 0 || idx >= xs.length) return setHoverBadge(hoverRef.current, null);
       const parts = [formatHoverX(xs[idx], x)];
       for (let i = 0; i < activeRuns.length; i++) {
         const val = alignedSeries[i][idx];
         if (val !== null && Number.isFinite(val)) parts.push(`${activeRuns[i].label}: ${formatChartValue(val)}`);
       }
-      badge.textContent = parts.join(" · ");
-      badge.hidden = false;
+      setHoverBadge(hoverRef.current, parts.join(" · "));
     };
 
     return mountResponsiveUPlot(
@@ -108,17 +99,9 @@ function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineCha
         const bg = token("--bg");
         return new uPlot(
           {
-            width,
-            height: 220,
-            scales: {
-              x: { time: x === "time", range: (_s, min, max) => computeXRange(min, max, x) },
-              y: {
-                range: (_s, lo, hi) => computeYRange(Number.isFinite(lo) ? lo : null, Number.isFinite(hi) ? hi : null),
-              },
-            },
-            axes: buildUPlotAxes(x, token),
-            legend: { show: false },
-            cursor: { drag: { x: true, y: false } },
+            ...uplotBaseOpts(width, 220, x, token, (_s, lo, hi) =>
+              computeYRange(Number.isFinite(lo) ? lo : null, Number.isFinite(hi) ? hi : null),
+            ),
             series: [
               {},
               ...activeRuns.map((run, idx) => {

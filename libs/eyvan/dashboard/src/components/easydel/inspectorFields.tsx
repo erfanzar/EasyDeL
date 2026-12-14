@@ -36,12 +36,11 @@ export type ParamRowItem = Partial<Record<"type" | "help", string> & Record<"cho
 };
 
 export const asObj = U.asMap;
-export const splitCsv = parseCsv;
+export const plural = U.plural;
 export const strVal = (v: unknown, fb = "") => (typeof v === "string" ? v : v == null ? fb : String(v));
 export const numStr = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? String(v) : "");
 export const rows = (s: string) => s.split("\n").flatMap((l) => (l.trim() ? [l.trim().split("|")] : []));
 export const pairs = (s: string) => s.split("|").map((x) => x.split("=") as [string, string]);
-export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 export const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9_]+/g, "_");
 export const groupBy = <T,>(items: ReadonlyArray<T>, key: (x: T) => string) => {
   const m = new Map<string, T[]>();
@@ -304,28 +303,6 @@ export const Btn = (p: {
     expanded: p.expanded,
   });
 
-export function Seg<T extends string>(p: {
-  aria: string;
-  value: T;
-  onChange: (v: T) => void;
-  items: ReadonlyArray<readonly [T, string, Ic.LucideIcon?]>;
-  pressed?: boolean;
-  cls?: readonly [string, string, string];
-}) {
-  const [wrap, base, active] = p.cls ?? ["segmented", "", "segment-active"];
-  return (
-    <div className={wrap} role="group" aria-label={p.aria}>
-      {p.items.map(([id, label, Icon]) =>
-        U.rb(label, () => p.onChange(id), U.cx(base, p.value === id && active), {
-          key: id,
-          icon: Icon,
-          pressed: p.pressed ? p.value === id : undefined,
-        }),
-      )}
-    </div>
-  );
-}
-
 export const RemoveBtn = (p: { label: string; onClick: () => void; size?: number }) =>
   U.btn(null, p.onClick, { v: "i", cls: "icon-button-small", icon: Ic.Trash2, size: p.size ?? 13, aria: p.label });
 
@@ -338,11 +315,7 @@ export const ChipList = (p: {
     {p.items.map(([k, lbl, aria, onRm]) => (
       <span key={k} className={`wf-pill ${p.pillClass}`}>
         {lbl}
-        {!p.readOnly && onRm && (
-          <button type="button" className="wf-chip-x" aria-label={aria} onClick={onRm}>
-            ×
-          </button>
-        )}
+        {!p.readOnly && onRm && U.rb("×", onRm, "wf-chip-x", { aria })}
       </span>
     ))}
   </div>
@@ -490,18 +463,15 @@ export function ParamDrawer(p: {
   const vis = p.items?.filter((i) => !needle || `${i.label} ${i.help ?? ""}`.toLowerCase().includes(needle)) ?? null;
   return (
     <div className="wf-section-card">
-      <button
-        type="button"
-        className="wf-drawer-toggle"
-        aria-expanded={open}
-        onClick={() => {
+      {U.rb(
+        typeof p.title === "function" ? p.title(vis?.length ?? 0) : p.title,
+        () => {
           if (!open) p.onOpen?.();
           setOpen(!open);
-        }}
-      >
-        {U.ico(Ic.SlidersHorizontal, 13)}
-        {typeof p.title === "function" ? p.title(vis?.length ?? 0) : p.title}
-      </button>
+        },
+        "wf-drawer-toggle",
+        { icon: Ic.SlidersHorizontal, size: 13, expanded: open },
+      )}
       {open && (
         <div className="wf-drawer-body" data-testid={p.testId}>
           <input

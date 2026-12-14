@@ -197,9 +197,12 @@ export function AddTpuModal({
           {U.btn("Close", onClose, { dis: busy })}
           {!job && (
             <>
-              <button className="button button-secondary" type="submit" disabled={busy || !f.target.trim()}>
-                {busy && <LoaderCircle className="spin" size={14} />}Preview
-              </button>
+              {U.submitBtn("Preview", busy, "Preview", {
+                kind: "secondary",
+                busyIcon: LoaderCircle,
+                sz: 14,
+                disabled: busy || !f.target.trim(),
+              })}
               {U.pb("Connect", () => void connect(), { dis: busy || !f.target.trim() })}
             </>
           )}

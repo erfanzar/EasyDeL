@@ -6,9 +6,8 @@
 import { FileCode2, LoaderCircle, Plus, Rocket, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 
-import { parseCsv } from "../lib/format";
+import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
-import { ErrorCard } from "./ErrorCard";
 import { parseYamlDocument, serializeYaml } from "./easydel/yamlSync";
 import * as U from "./ui";
 
@@ -70,11 +69,9 @@ const CAP_OPTS: readonly U.SelectOpt[] = [
   ["on_demand", "On-Demand"],
 ];
 
-const objOrNull = (v: unknown) =>
-  v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 const extractModelFromElarge = (doc: Record<string, unknown>): string | null => {
-  const root = objOrNull(doc.config) ?? objOrNull(doc.elarge_model) ?? objOrNull(doc.elm) ?? doc;
-  const raw = objOrNull(root.model)?.name_or_path;
+  const root = U.asMap(doc.config ?? doc.elarge_model ?? doc.elm ?? doc);
+  const raw = U.asMap(root.model).name_or_path;
   return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 };
 const slugify = (raw: string) =>
@@ -130,6 +127,8 @@ const DEFAULT_FORM = {
 };
 type FormState = typeof DEFAULT_FORM;
 
+const strOr = (v: number | string | null | undefined, fb = "") => (v ? String(v) : fb);
+
 function buildFormState(
   editing: T.InferenceDeploymentRecord | null,
   prefill: InferenceDeploymentDraftPrefill | null,
@@ -148,9 +147,9 @@ function buildFormState(
       servedModelName: e.served_model_name ?? "",
       aliasesCsv: e.model_aliases.join(", "),
       port: String(e.port),
-      maxModelLen: e.max_model_len ? String(e.max_model_len) : "",
-      maxNumSeqs: e.max_num_seqs ? String(e.max_num_seqs) : "",
-      hbmUtilization: e.hbm_utilization ? String(e.hbm_utilization) : "",
+      maxModelLen: strOr(e.max_model_len),
+      maxNumSeqs: strOr(e.max_num_seqs),
+      hbmUtilization: strOr(e.hbm_utilization),
       compilationCacheUri: e.compilation_cache_uri ?? "",
       reasoningParser: e.reasoning_parser ?? "",
       toolParser: e.tool_parser ?? "",
@@ -175,19 +174,19 @@ function buildFormState(
       idleScaleZeroS: String(a.idle_scale_to_zero_s),
     };
   }
-  const baseName = prefill?.name ?? "";
+  const name = prefill?.name ?? "";
   return {
     ...DEFAULT_FORM,
-    name: baseName,
-    slug: prefill?.slug ?? slugify(baseName),
+    name,
+    slug: prefill?.slug ?? slugify(name),
     slugEdited: Boolean(prefill?.slug),
     description: prefill?.description ?? "",
     engine: prefill?.engine ?? "esurge",
     model: prefill?.model ?? "",
     servedModelName: prefill?.servedModelName ?? "",
-    maxModelLen: prefill?.maxModelLen ? String(prefill.maxModelLen) : "131072",
-    maxNumSeqs: prefill?.maxNumSeqs ? String(prefill.maxNumSeqs) : "16",
-    hbmUtilization: prefill?.hbmUtilization ? String(prefill.hbmUtilization) : "0.92",
+    maxModelLen: strOr(prefill?.maxModelLen, "131072"),
+    maxNumSeqs: strOr(prefill?.maxNumSeqs, "16"),
+    hbmUtilization: strOr(prefill?.hbmUtilization, "0.92"),
     reasoningParser: prefill?.reasoningParser ?? "",
     toolParser: prefill?.toolParser ?? "",
     elargeYamlText: prefill?.elargeConfig ? serializeYaml(prefill.elargeConfig) : "",
@@ -210,18 +209,18 @@ export function InferenceDeploymentDrawer({
   const isEdit = editing !== null;
   const [f, patchF, setF] = U.usePatch<FormState>(() => buildFormState(editing, prefill, shapes));
   const [envRows, setEnvRows] = useState<Array<{ id: number; key: string; value: string }>>([]);
-  const [st, patch] = U.usePatch({ busy: false, error: null as string | null });
+  const save = useAsyncAction();
   const nextRowIdRef = useRef(1);
   const yamlFileRef = useRef<HTMLInputElement | null>(null);
   const allocId = () => nextRowIdRef.current++;
 
   useEffect(() => {
     if (!open) return;
-    patch({ error: null });
+    save.clearError();
     setF(buildFormState(editing, prefill, shapes));
     const rec = editing ? editing.engine_spec.environment : prefill?.environment;
     setEnvRows(rec ? Object.entries(rec).map(([key, value]) => ({ id: allocId(), key, value })) : []);
-  }, [editing, open, patch, prefill, setF, shapes]);
+  }, [editing, open, prefill, save.clearError, setF, shapes]);
 
   const uniqueShapes = [...new Set([f.shape, "v6e-8", "v5p-8", "v5e-8", ...shapes.map((s) => s.shape)])].filter(
     Boolean,
@@ -279,43 +278,41 @@ export function InferenceDeploymentDrawer({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    patch({ error: null });
+    save.clearError();
     let elargeConfig: Record<string, unknown> | undefined;
     if (f.engine === "esurge" && f.elargeYamlText.trim()) {
       const parsed = parseYamlDocument(f.elargeYamlText);
       if (parsed.error || !parsed.value) {
-        return patch({
-          error: `Invalid eLarge YAML${parsed.error ? ` (line ${parsed.error.line}): ${parsed.error.message}` : ": must be a mapping"}.`,
-        });
+        return save.setError(
+          `Invalid eLarge YAML${parsed.error ? ` (line ${parsed.error.line}): ${parsed.error.message}` : ": must be a mapping"}.`,
+        );
       }
       elargeConfig = parsed.value;
     }
-    const cleanModel = f.model.trim() || (elargeConfig ? extractModelFromElarge(elargeConfig) : null) || "",
-      cleanName = f.name.trim(),
-      cleanSlug = f.slug.trim().toLowerCase();
+    const cleanModel = f.model.trim() || (elargeConfig ? extractModelFromElarge(elargeConfig) : null) || "";
+    const cleanName = f.name.trim();
+    const cleanSlug = f.slug.trim().toLowerCase();
     if (
       !cleanName ||
       (!cleanModel && !prefill?.workflowId && !editing?.engine_spec.workflow_id) ||
       (!isEdit && !cleanSlug)
     ) {
-      return patch({ error: "Name, slug, and model ID (or an eLarge config with model.name_or_path) are required." });
+      return save.setError("Name, slug, and model ID (or an eLarge config with model.name_or_path) are required.");
     }
     const environment: Record<string, string> = {};
     for (const row of envRows) {
       const k = row.key.trim();
       if (!k && !row.value.trim()) continue;
       if (!ENV_KEY_PATTERN.test(k)) {
-        return patch({
-          error: `Invalid OS environment variable name "${k}". Use letters, digits, and underscores only.`,
-        });
+        return save.setError(`Invalid OS environment variable name "${k}". Use letters, digits, and underscores only.`);
       }
       environment[k] = row.value;
     }
-    const minRep = Number.parseInt(f.minReplicas, 10) || 0,
-      targetRep = Number.parseInt(f.targetReplicas, 10) || 0,
-      maxRep = intOr(f.maxReplicas, 1, 1);
+    const minRep = Number.parseInt(f.minReplicas, 10) || 0;
+    const targetRep = Number.parseInt(f.targetReplicas, 10) || 0;
+    const maxRep = intOr(f.maxReplicas, 1, 1);
     if (minRep > maxRep || targetRep < minRep || targetRep > maxRep) {
-      return patch({ error: "Ensure 0 <= min replicas <= target replicas <= max replicas." });
+      return save.setError("Ensure 0 <= min replicas <= target replicas <= max replicas.");
     }
     const preservedSecrets = prefill?.secretMounts ?? editing?.engine_spec.secret_mounts;
     const common = {
@@ -325,7 +322,7 @@ export function InferenceDeploymentDrawer({
         engine: f.engine,
         model: cleanModel,
         served_model_name: f.servedModelName.trim() || undefined,
-        model_aliases: parseCsv(f.aliasesCsv),
+        model_aliases: U.csv(f.aliasesCsv),
         port: Number.parseInt(f.port, 10) || 8001,
         max_model_len: optNum(f.maxModelLen, true),
         max_num_seqs: optNum(f.maxNumSeqs, true),
@@ -345,7 +342,7 @@ export function InferenceDeploymentDrawer({
       capacity_policy: {
         fleet: f.fleet.trim() || undefined,
         shape: f.shape.trim() || "v6e-8",
-        zones: parseCsv(f.zonesCsv),
+        zones: U.csv(f.zonesCsv),
         capacity_class: f.capacityClass,
         spot_strict: f.spotStrict,
         multi_zone_race_width: intOr(f.raceWidth, 3, 1),
@@ -366,21 +363,20 @@ export function InferenceDeploymentDrawer({
         idle_scale_to_zero_s: intOr(f.idleScaleZeroS, 900, 30),
       },
     };
-    patch({ busy: true });
-    try {
-      if (isEdit && editing && onUpdate) await onUpdate(editing.id, common);
-      else
-        await onCreate({
-          slug: cleanSlug,
-          ...common,
-          ...(f.customApiKey.trim() ? { api_key: f.customApiKey.trim() } : {}),
-        });
-      onClose();
-    } catch (err) {
-      patch({ error: err instanceof Error ? err.message : "Unable to save managed inference deployment" });
-    } finally {
-      patch({ busy: false });
-    }
+    const ok = await save.run(
+      async () => {
+        if (isEdit && editing && onUpdate) await onUpdate(editing.id, common);
+        else
+          await onCreate({
+            slug: cleanSlug,
+            ...common,
+            ...(f.customApiKey.trim() ? { api_key: f.customApiKey.trim() } : {}),
+          });
+        return true;
+      },
+      errorMessageOf(null, "Unable to save managed inference deployment"),
+    );
+    if (ok) onClose();
   };
 
   const fld = (key: keyof FormState, label: string, o?: Parameters<typeof U.inp>[3]) =>
@@ -394,7 +390,7 @@ export function InferenceDeploymentDrawer({
     <U.ModalShell
       open={open}
       onClose={onClose}
-      busy={st.busy}
+      busy={save.busy}
       className="modal inf-drawer"
       ariaLabel={isEdit ? "Edit Managed Inference Fleet" : "New Managed Inference Fleet"}
       scrimLabel="Close deployment drawer"
@@ -409,7 +405,7 @@ export function InferenceDeploymentDrawer({
       rawBody
     >
       <form className="modal-body inf-form" onSubmit={(e) => void handleSubmit(e)}>
-        {st.error && <ErrorCard error={st.error} context={{ fallbackTitle: "Deployment configuration error" }} />}
+        {U.errCard(save.error, "Deployment configuration error")}
 
         <fieldset className="inf-fieldset">
           <legend>Model &amp; Engine</legend>
@@ -606,8 +602,8 @@ export function InferenceDeploymentDrawer({
               ph: "eyv_inf_... (auto-generated and sealed at rest)",
               hint: (
                 <span className="muted">
-                  <ShieldCheck size={12} aria-hidden="true" /> Sealed with AES-256-GCM at rest and shared automatically
-                  with every replica over its workload token.
+                  {U.ico(ShieldCheck, 12)} Sealed with AES-256-GCM at rest and shared automatically with every replica
+                  over its workload token.
                 </span>
               ),
             })}
@@ -615,15 +611,12 @@ export function InferenceDeploymentDrawer({
         )}
 
         <div className="modal-footer">
-          {U.btn("Cancel", onClose, { dis: st.busy })}
-          <button type="submit" className="button button-primary" disabled={st.busy}>
-            {st.busy ? (
-              <LoaderCircle size={14} className="spin" aria-hidden="true" />
-            ) : (
-              <Rocket size={14} aria-hidden="true" />
-            )}
-            {st.busy ? "Saving…" : isEdit ? "Save Deployment" : "Deploy Inference Fleet"}
-          </button>
+          {U.btn("Cancel", onClose, { dis: save.busy })}
+          {U.submitBtn(isEdit ? "Save Deployment" : "Deploy Inference Fleet", save.busy, "Saving…", {
+            icon: Rocket,
+            busyIcon: LoaderCircle,
+            sz: 14,
+          })}
         </div>
       </form>
     </U.ModalShell>

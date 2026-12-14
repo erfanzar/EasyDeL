@@ -8,7 +8,7 @@ import { useMemo, useState } from "react";
 import { LazyLineChart } from "../components/charts/LazyLineChart";
 import { ParsedPromptView, ParsedResponseView } from "../components/ParsedConversationView";
 import { StepPicker, type StepMeta } from "../components/StepPicker";
-import type { DataColumn } from "../components/ui";
+import * as U from "../components/ui";
 import {
   extractPromptHeadline,
   parseCompletionPrompt,
@@ -16,7 +16,6 @@ import {
   type ParsedResponse,
 } from "../lib/completionParser";
 import type * as T from "../types";
-import * as U from "../components/ui";
 
 export interface CompletionLoaders {
   loadCompletions: (id: string, opts: T.RunCompletionsOptions, s: AbortSignal) => Promise<T.RunCompletionsResponse>;
@@ -158,7 +157,7 @@ function CompletionDetail({ group }: { group: T.RunCompletion }) {
   }, [parsed, ui.filter, ui.sort]);
 
   const maxAdv = useMemo(() => rows.reduce((m, r) => Math.max(m, Math.abs(numOrNull(r.advantage) ?? 0)), 2.5), [rows]);
-  const cols = useMemo<DataColumn<ParsedRow>[]>(
+  const cols = useMemo<U.DataColumn<ParsedRow>[]>(
     () => [
       U.col("idx", "#", (r) => r.index + 1, "numeric monospace"),
       U.col(

@@ -8,9 +8,8 @@ import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { workloadStatus } from "../api/client";
 import { BUILTIN_EASYDEL_BENCHMARKS, BUILTIN_EASYDEL_CATALOG } from "../components/easydel/yamlSync";
-import { LoadingState } from "../components/ui";
 import * as S from "../components/ui";
-import { formatDateTime, formatDurationSeconds, formatSpend } from "../lib/format";
+import { formatDateTime, formatDurationSeconds, formatSpend, groupShapeOffers, zonesForOffer } from "../lib/format";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 import { extractServeSummary, loadServeBundle, ServeSpecPills } from "./InferencePage";
@@ -160,16 +159,11 @@ const chipGroup = <V,>(label: string, items: Array<[string, V]>, active: V, onPi
   <div className="eval-settings-group">
     <span className="eval-settings-label">{label}</span>
     <div className="wf-chip-row">
-      {items.map(([text, val]) => (
-        <button
-          key={text}
-          type="button"
-          className={S.cx("wf-pill wf-pill-clickable", active === val && "wf-pill-model")}
-          onClick={() => onPick(val)}
-        >
-          {text}
-        </button>
-      ))}
+      {items.map(([text, val]) =>
+        S.rb(text, () => onPick(val), S.cx("wf-pill wf-pill-clickable", active === val && "wf-pill-model"), {
+          key: text,
+        }),
+      )}
     </div>
   </div>
 );
@@ -323,15 +317,8 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
   }, [initUrl, initWfId, patchSrc, serveWorkflows, src.wfId]);
 
   const [offers, availableZones] = useMemo(() => {
-    const map = new Map<string, T.AvailableShape[]>();
-    for (const pool of studioRes.data?.shapes ?? []) {
-      const k = `${pool.fleet}/${pool.shape}`;
-      (map.get(k) ?? map.set(k, []).get(k)!).push(pool);
-    }
-    return [
-      [...map.entries()].sort(([a], [b]) => a.localeCompare(b)),
-      [...new Set((map.get(hw.offer) ?? []).map((x) => x.zone).filter((z): z is string => Boolean(z)))].sort(),
-    ] as const;
+    const grouped = groupShapeOffers(studioRes.data?.shapes ?? []);
+    return [grouped, zonesForOffer(grouped.find(([k]) => k === hw.offer)?.[1] ?? [])] as const;
   }, [hw.offer, studioRes.data?.shapes]);
   const inheritedHw =
     src.mode === "workflow" ? (src.wfId ? serveDetails[src.wfId] : undefined)?.latest_revision.hardware : undefined;
@@ -539,13 +526,12 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
         )}
         {rawEntries.length > 0 && (
           <div className="eval-raw-wrap">
-            <button
-              type="button"
-              className="wf-drawer-toggle"
-              onClick={() => setExpandedRuns((cur) => ({ ...cur, [run.workload_id]: !expanded }))}
-            >
-              {S.ico(expanded ? Ic.ChevronDown : Ic.ChevronRight, 13)}Live tracker metrics ({rawEntries.length} keys)
-            </button>
+            {S.accordionBtn(
+              expanded,
+              () => setExpandedRuns((cur) => ({ ...cur, [run.workload_id]: !expanded })),
+              <>Live tracker metrics ({rawEntries.length} keys)</>,
+              { cls: "wf-drawer-toggle", size: 13 },
+            )}
             {expanded && (
               <div className="eval-raw-grid">
                 {rawEntries
@@ -599,7 +585,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
           "Inherit full eSurge sharding, context length & parsers, or attach to an already-running server.",
           src.mode === "workflow" ? (
             studioRes.loading && serveWorkflows.length === 0 ? (
-              <LoadingState label="Loading saved inference workflows" />
+              <S.LoadingState label="Loading saved inference workflows" />
             ) : serveWorkflows.length === 0 ? (
               <div className="eval-empty-inline">
                 <div>
@@ -757,14 +743,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                   {selected.map((id) => (
                     <span key={id} className="wf-pill wf-pill-hook">
                       {byId.get(id)?.display_name ?? id}
-                      <button
-                        type="button"
-                        className="wf-chip-x"
-                        aria-label={`Remove ${id}`}
-                        onClick={() => toggleBench(id)}
-                      >
-                        ×
-                      </button>
+                      {S.rb("×", () => toggleBench(id), "wf-chip-x", { aria: `Remove ${id}` })}
                     </span>
                   ))}
                 </div>
@@ -811,7 +790,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                 "Fleet / Hardware shape *",
                 hw.offer,
                 (offer) => patchHw({ offer, zone: "" }),
-                offers.map(([k, ps]) => [k, `${k} (${ps.length} ${ps.length === 1 ? "zone" : "zones"})`]),
+                offers.map(([k, ps]) => [k, `${k} (${S.plural(ps.length, "zone")})`]),
                 {
                   aria: "Evaluation hardware shape",
                   empty:
@@ -873,7 +852,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                 )}
               </div>
               {S.spinBtn(
-                `Kick Off Evaluation (${selected.length} ${selected.length === 1 ? "benchmark" : "benchmarks"})`,
+                `Kick Off Evaluation (${S.plural(selected.length, "benchmark")})`,
                 kickoffAct.busy,
                 "Launching Evaluation…",
                 () => void handleKickoff(),
@@ -936,7 +915,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
         </div>
         {S.errCard(evalsRes.errorMessage, "Unable to load live evaluations")}
         {evalsRes.loading && evaluations.length === 0 ? (
-          <LoadingState label="Loading evaluation runs and live tracker metrics" />
+          <S.LoadingState label="Loading evaluation runs and live tracker metrics" />
         ) : evaluations.length === 0 ? (
           <div className="wf-empty-wrap">
             {S.empty(

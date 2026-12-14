@@ -100,8 +100,6 @@ export function EasyDeLSubmitStudio({
     createInitialDraft(editingWorkflow, singleOffer, initialMode),
   );
   const [st, patch] = U.usePatch({
-    catalog: null as T.EasyDeLCatalogResponse | null,
-    savedWorkflows: [] as T.WorkflowRecord[],
     valid: true,
     previewOpen: false,
     previewData: null as T.EasyDeLRenderResponse | null,
@@ -125,19 +123,19 @@ export function EasyDeLSubmitStudio({
     setDraft((c) => (!c.hardware.fleet && !c.hardware.shape ? { ...c, hardware: { ...c.hardware, fleet, shape } } : c));
   }, [singleOffer]);
 
-  useEffect(() => {
-    if (!easydelBridge) return;
-    const ctrl = new AbortController();
-    easydelBridge
-      .getCatalog(ctrl.signal)
-      .then((catalog) => !ctrl.signal.aborted && patch({ catalog }))
-      .catch(() => {});
-    easydelBridge
-      .listWorkflows(ctrl.signal)
-      .then((r) => !ctrl.signal.aborted && patch({ savedWorkflows: r.items }))
-      .catch(() => {});
-    return () => ctrl.abort();
-  }, [easydelBridge, patch]);
+  const bridgeRes = U.useQuery(
+    async (s) => {
+      const [catalog, wfs] = await Promise.all([
+        easydelBridge!.getCatalog(s).catch(() => null),
+        easydelBridge!.listWorkflows(s).catch(() => ({ items: [] as T.WorkflowRecord[] })),
+      ]);
+      return { catalog, savedWorkflows: wfs.items };
+    },
+    [easydelBridge],
+    { enabled: Boolean(easydelBridge) },
+  );
+  const catalog = bridgeRes.data?.catalog ?? null;
+  const savedWorkflows = bridgeRes.data?.savedWorkflows ?? [];
 
   const handleValidationChange = useCallback((s: { valid: boolean }) => patch({ valid: s.valid }), [patch]);
 
@@ -168,8 +166,8 @@ export function EasyDeLSubmitStudio({
     if (!value) return;
     setError(null);
     if (value.startsWith("mode:")) {
-      const mode = value.slice(5) as T.EasyDeLWorkflowMode,
-        tpl = templateForMode(mode, st.catalog);
+      const mode = value.slice(5) as T.EasyDeLWorkflowMode;
+      const tpl = templateForMode(mode, catalog);
       return setDraft((prev) => ({ ...prev, mode, elargeConfig: tpl, elargeYaml: `${serializeYaml(tpl)}\n` }));
     }
     if (value.startsWith("wf:") && easydelBridge) {
@@ -330,15 +328,15 @@ export function EasyDeLSubmitStudio({
         >
           <option value="">Load workflow / template…</option>
           <optgroup label="Curated EasyDeL Templates">
-            {Object.values(st.catalog?.modes ?? BUILTIN_EASYDEL_CATALOG.modes).map((m) => (
+            {Object.values(catalog?.modes ?? BUILTIN_EASYDEL_CATALOG.modes).map((m) => (
               <option key={m.id} value={`mode:${m.id}`}>
                 Template: {m.label}
               </option>
             ))}
           </optgroup>
-          {st.savedWorkflows.length > 0 && (
+          {savedWorkflows.length > 0 && (
             <optgroup label="Saved Project Workflows">
-              {st.savedWorkflows.map((wf) => (
+              {savedWorkflows.map((wf) => (
                 <option key={wf.id} value={`wf:${wf.id}`}>
                   {wf.name} (v{wf.latest_version} · {wf.mode})
                 </option>
@@ -352,7 +350,7 @@ export function EasyDeLSubmitStudio({
         <EasyDeLWorkflowEditor
           draft={draft}
           onChangeDraft={setDraft}
-          catalog={st.catalog}
+          catalog={catalog}
           shapes={shapes}
           loadTrainerSchema={easydelBridge?.getTrainerSchema}
           validateWorkflow={easydelBridge?.validate}

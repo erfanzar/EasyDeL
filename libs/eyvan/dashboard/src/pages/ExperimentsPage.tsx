@@ -6,12 +6,11 @@
 import { FlaskConical, MessageSquare, Plus, Trophy } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api/client";
-import { Field, FormError, LoadingState, ModalShell, Panel } from "../components/ui";
+import * as U from "../components/ui";
 import { formatDateTime } from "../lib/format";
 import { formatChartValue } from "../lib/metricGrouping";
-import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
+import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as U from "../components/ui";
 
 export interface ExperimentFormModalProps {
   open: boolean;
@@ -79,37 +78,15 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
     key: keyof typeof form,
     ph: string,
     extra?: { required?: boolean; inputMode?: "decimal" },
-  ) => (
-    <Field label={label}>
-      <input
-        type="text"
-        placeholder={ph}
-        value={form[key]}
-        disabled={save.busy}
-        onChange={(e) => patch({ [key]: e.target.value } as Partial<typeof form>)}
-        {...extra}
-      />
-    </Field>
-  );
-  const sel = <K extends "kind" | "goal" | "visibility">(
-    label: string,
-    key: K,
-    opts: ReadonlyArray<readonly [string, string]>,
-  ) => (
-    <Field label={label}>
-      <select
-        value={form[key]}
-        disabled={save.busy}
-        onChange={(e) => patch({ [key]: e.target.value } as Partial<typeof form>)}
-      >
-        {opts.map(([v, text]) => (
-          <option key={v} value={v}>
-            {text}
-          </option>
-        ))}
-      </select>
-    </Field>
-  );
+  ) =>
+    U.inp(label, form[key], (v) => patch({ [key]: v } as Partial<typeof form>), {
+      type: "text",
+      ph,
+      disabled: save.busy,
+      ...extra,
+    });
+  const sel = <K extends "kind" | "goal" | "visibility">(label: string, key: K, opts: readonly U.SelectOpt[]) =>
+    U.fieldSel(label, form[key], (v) => patch({ [key]: v } as Partial<typeof form>), opts, { disabled: save.busy });
 
   const submit = async () => {
     const name = form.name.trim();
@@ -130,9 +107,9 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
         goal: form.goal,
         target_value,
         group_filter: form.groupFilter.trim() || null,
-        tag_filter: U.splitCsv(form.tagFilter),
+        tag_filter: U.csv(form.tagFilter),
         visibility: form.visibility,
-        shared_with: U.splitCsv(form.sharedWith),
+        shared_with: U.csv(form.sharedWith),
       });
       return true;
     }, "Unable to save experiment");
@@ -140,7 +117,7 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
   };
 
   return (
-    <ModalShell
+    <U.ModalShell
       open={open}
       title={initial ? "Edit experiment" : "New experiment / speedrun"}
       subtitle="Track shared runs, speedrun targets, leaderboards, and team breakdowns"
@@ -162,7 +139,7 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
           void submit();
         }}
       >
-        <FormError error={save.error} />
+        <U.FormError error={save.error} />
         <div className="collab-form-row">
           {txt("Name", "name", "e.g. NanoGPT Val Loss Speedrun", { required: true })}
           {sel("Kind", "kind", KIND_OPTS)}
@@ -181,7 +158,7 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
           {txt("Tag filter (comma-separated)", "tagFilter", "optional tags, e.g. muon, fp8")}
         </div>
         {form.visibility === "shared" && txt("Shared with (comma-separated subjects)", "sharedWith", "alice, bob")}
-        <Field label="Description">
+        <U.Field label="Description">
           <textarea
             rows={3}
             placeholder="Target criteria, dataset version, hardware constraints, or baseline notes…"
@@ -189,9 +166,9 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
             disabled={save.busy}
             onChange={(e) => patch({ description: e.target.value })}
           />
-        </Field>
+        </U.Field>
       </form>
-    </ModalShell>
+    </U.ModalShell>
   );
 }
 
@@ -209,8 +186,8 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
   const [f, patchF] = U.usePatch({ kind: "all" as "all" | T.ExperimentKind, subject: "all", vis: "all", q: "" });
   const [creating, setCreating] = useState(false);
 
-  const expRes = usePolledResource(loadExperiments, { refreshRevision });
-  const feedRes = usePolledResource(loadFeed, { enabled: Boolean(loadFeed), refreshRevision });
+  const expRes = U.useQuery((s) => loadExperiments(s), [loadExperiments], { rev: refreshRevision });
+  const feedRes = U.useQuery((s) => loadFeed!(s), [loadFeed], { enabled: Boolean(loadFeed), rev: refreshRevision });
   const experiments = expRes.data,
     feed = feedRes.error ? null : (feedRes.data ?? null);
 
@@ -246,17 +223,20 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
     if (expRes.error instanceof ApiError && (expRes.error.status === 404 || expRes.error.status === 405))
       return (
         <div className="page-stack">
-          <Panel>
+          <U.Panel>
             {U.empty(
               "Experiments hub unavailable on this server",
               "Upgrade the control plane to enable collaborative experiments, speedruns, and team notes.",
             )}
-          </Panel>
+          </U.Panel>
         </div>
       );
-    return U.errorPanel(expRes.error, "Unable to load experiments", [{ label: "Retry", onClick: expRes.reload }]);
+    return U.errCard(expRes.error, "Unable to load experiments", {
+      panel: true,
+      actions: [{ label: "Retry", onClick: expRes.reload }],
+    });
   }
-  if (!experiments) return <LoadingState label="Loading experiments" />;
+  if (!experiments) return <U.LoadingState label="Loading experiments" />;
 
   return (
     <div className="page-stack">
@@ -268,7 +248,7 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
 
       <div className="experiments-hub-layout">
         <div className="experiments-main-column">
-          <Panel
+          <U.Panel
             title="Experiments & Speedruns"
             subtitle="Shared research tracks, record leaderboards, and collaborative baselines"
             className="data-panel"
@@ -281,7 +261,7 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
               "Search name, subject, metric, or owner…",
               visible.length,
               enriched.length,
-              U.fsel("Filter experiments by visibility", f.vis, (vis) => patchF({ vis }), [
+              U.srSel("Filter experiments by visibility", f.vis, (vis) => patchF({ vis }), [
                 ["all", "All visibility"],
                 ...U.VIS_OPTS,
               ]),
@@ -357,7 +337,7 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
                   : "Create your first experiment or speedrun to organize team runs and track leaderboard records.",
               )
             )}
-          </Panel>
+          </U.Panel>
         </div>
 
         {feed && (

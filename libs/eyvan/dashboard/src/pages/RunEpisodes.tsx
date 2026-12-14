@@ -5,10 +5,9 @@
 
 import { useMemo } from "react";
 import { LazyLineChart } from "../components/charts/LazyLineChart";
-import type { DataColumn } from "../components/ui";
+import * as U from "../components/ui";
 import type * as T from "../types";
 import { RunHistogram, type HistogramLoader } from "./RunHistograms";
-import * as U from "../components/ui";
 
 export interface EpisodeLoaders {
   loadEpisodes: (id: string, opts: T.RunEpisodesOptions, s: AbortSignal) => Promise<T.RunEpisodesResponse>;
@@ -52,7 +51,7 @@ function EpisodeChart({ curve, dots }: { curve: T.EpisodeCurveResponse; dots?: A
   );
 }
 
-const EVAL_COLS: DataColumn<T.EpisodeBreakdownResponse["evals"][number]>[] = [
+const EVAL_COLS: U.DataColumn<T.EpisodeBreakdownResponse["evals"][number]>[] = [
   U.col("ckpt", "Checkpoint", (e) => e.checkpoint ?? "unlabelled"),
   U.col("step", "Step", (e) => fmt(e.step, 0), "numeric"),
   U.col("pol", "Policy version", (e) => fmt(e.policy_version, 0), "numeric"),
@@ -81,7 +80,7 @@ const EVAL_COLS: DataColumn<T.EpisodeBreakdownResponse["evals"][number]>[] = [
   U.col("best", "Best", (e) => e.best && <span className="eval-star">★ best</span>),
 ];
 
-const BASE_EP_COLS: DataColumn<T.RunEpisode>[] = [
+const BASE_EP_COLS: U.DataColumn<T.RunEpisode>[] = [
   U.col("step", "Step", (e) => fmt(e.step, 0), "numeric"),
   U.col("kind", "Kind", (e) => e.kind),
   U.col("actor", "Actor", (e) => e.actor ?? "unknown"),

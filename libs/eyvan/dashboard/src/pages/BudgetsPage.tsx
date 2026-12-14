@@ -271,7 +271,7 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
       }
     >
       <form id={formId} className="collab-form-grid" onSubmit={(e) => void handleSubmit(e)}>
-        {S.formErr(op.error)}
+        <S.FormError error={op.error} />
         {rows.map((g, i) =>
           g.length > 1 ? (
             <div className="collab-form-row" key={i}>
