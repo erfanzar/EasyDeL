@@ -440,13 +440,17 @@ class FleetsMixin:
                 return cell, True
             await _check_cell_fences(tx, cell, expected_cell_generation, expected_pool_generation)
             if expected_workload is not None:
-                owned = any(
-                    (ls := await tx.get_lease(lid)) is not None
-                    and ls.cell_id == cell_id
-                    and ls.workload_id == expected_workload.id
-                    and ls.state not in _TERMINAL_LEASE_STATES
-                    for lid in self._workload_lease_ids(expected_workload)
-                )
+                owned = False
+                for lid in self._workload_lease_ids(expected_workload):
+                    ls = await tx.get_lease(lid)
+                    if (
+                        ls is not None
+                        and ls.cell_id == cell_id
+                        and ls.workload_id == expected_workload.id
+                        and ls.state not in _TERMINAL_LEASE_STATES
+                    ):
+                        owned = True
+                        break
                 if not owned or cell.state is not s.CellState.READY:
                     raise s.ConflictError("execution no longer owns ready capacity")
             if existing_key is not None:

@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from eyvan import domain as dom
 from eyvan import records as rec
+from eyvan.domain import CheckpointMode as CheckpointMode
 from eyvan.domain._fast_scheduler import FastScheduler
 from eyvan.domain.availability import p95_latency
 from eyvan.server.service import federation as fed

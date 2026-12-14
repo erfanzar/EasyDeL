@@ -38,6 +38,7 @@ from eyvan.records import (
     POOL_TEMPLATE_LABEL as POOL_TEMPLATE_LABEL,
 )
 from eyvan.records import (
+    WORKER_COUNT_LABEL,
     CapacityPoolRecord,
     CellRecord,
     CellState,
@@ -50,7 +51,7 @@ from eyvan.records import (
 from eyvan.records import (
     candidate_pool_templates as candidate_pool_templates,
 )
-from eyvan.server.service.scheduling import WORKER_COUNT_LABEL, to_core_cell, to_core_workload
+from eyvan.server.service.scheduling import to_core_cell, to_core_workload
 from eyvan.server.service.state import ACTIVE_LEASE_STATES
 
 _DEFRAG_MIN_PENDING_SECONDS = 180.0

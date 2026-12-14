@@ -306,16 +306,24 @@ def _call_arguments(environment: tp.Mapping[str, str]) -> tuple[list[JsonValue],
     return tp.cast(list[JsonValue], raw_args), tp.cast(dict[str, JsonValue], raw_kwargs)
 
 
-def _workspace_mod() -> tp.Any:
+def _workspace_helpers() -> tuple[tp.Any, tp.Any, tp.Any]:
     if __package__:
-        from eyvan._internal import workspace as mod
+        from eyvan._internal.workspace import (
+            discover_workspace_python_paths,
+            extract_workspace,
+            prepend_pythonpath,
+        )
     else:  # staged OCI layout: siblings on sys.path, no package
-        import workspace as mod  # type: ignore[import-not-found,no-redef]
-    return mod
+        from workspace import (  # type: ignore[import-not-found,no-redef]
+            discover_workspace_python_paths,
+            extract_workspace,
+            prepend_pythonpath,
+        )
+    return extract_workspace, discover_workspace_python_paths, prepend_pythonpath
 
 
 def _workspace_extractor() -> tp.Any:
-    return _workspace_mod().extract_workspace
+    return _workspace_helpers()[0]
 
 
 def _materialize_workspace(
@@ -333,14 +341,14 @@ def _materialize_workspace(
         base = _WORKSPACE_BASE_ANCHOR
     _ensure_private_dir(base)
     destination = Path(tempfile.mkdtemp(dir=base, prefix=f"{sha256[:12]}-"))
-    ws = _workspace_mod()
+    _, discover_workspace_python_paths, prepend_pythonpath = _workspace_helpers()
     try:
         _workspace_extractor()(payload, destination)
         (destination / ".eyvan-extraction-complete").write_text(sha256, encoding="utf-8")
     except BaseException:
         shutil.rmtree(destination, ignore_errors=True)
         raise
-    python_paths = ws.discover_workspace_python_paths(destination)
+    python_paths = discover_workspace_python_paths(destination)
     ws_entries = [str(p) for p in python_paths]
     os.chdir(destination)
     stale = set(_ACTIVE_WORKSPACE_PYTHON_PATHS)
@@ -349,7 +357,7 @@ def _materialize_workspace(
     if existing_pp and stale:
         cleaned = [e for e in existing_pp.split(os.pathsep) if e and e not in stale]
         existing_pp = os.pathsep.join(cleaned) if cleaned else None
-    os.environ["PYTHONPATH"] = ws.prepend_pythonpath(python_paths, existing_pp)
+    os.environ["PYTHONPATH"] = prepend_pythonpath(python_paths, existing_pp)
     _ACTIVE_WORKSPACE_PYTHON_PATHS = tuple(ws_entries)
     return destination
 

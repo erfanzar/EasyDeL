@@ -20,6 +20,7 @@ from pathlib import Path
 
 import click
 
+from eyvan._internal.plane_tls import CONTROL_PLANE_CA_FILE_ENV, HEAD_CONTROL_PLANE_CA_PATH
 from eyvan.sdk.commands.common import FleetConfigLoader, emit_json, emit_lines, json_option
 
 if tp.TYPE_CHECKING:
@@ -29,8 +30,6 @@ if tp.TYPE_CHECKING:
     from eyvan.capacity.fleet_config import EyvanFleetConfig
 
 _LAZY_ATTRS: dict[str, str] = {
-    "CONTROL_PLANE_CA_FILE_ENV": "eyvan._internal.plane_tls",
-    "HEAD_CONTROL_PLANE_CA_PATH": "eyvan._internal.plane_tls",
     "Confirm": "rich.prompt",
     "NODE_CONTEXT_PATH": "eyvan.sdk.node",
     "autoscale_console": "eyvan.sdk.commands.autoscale",
@@ -561,7 +560,7 @@ def _systemd_unit(
 
 def host_tls_lines(*, address_lines: tuple[str, ...], group: str, dns_name: bool = False) -> tuple[str, ...]:
     """Return installer lines that create/preserve a private CA and reissue the server cert as needed."""
-    ca = str(_attr("HEAD_CONTROL_PLANE_CA_PATH"))
+    ca = str(HEAD_CONTROL_PLANE_CA_PATH)
     chk = f'  || ! openssl x509 -in {HEAD_TLS_CERT_PATH} -noout -checkhost "$head_dns_name" 2>/dev/null'
     name_chk = f"{chk} | grep -q 'does match' \\\n" if dns_name else ""
     san, san_args = ("IP:%s,DNS:%s", '"$head_address" "$head_dns_name"') if dns_name else ("IP:%s", '"$head_address"')
@@ -729,7 +728,7 @@ def host_plane_environment(**kw: str | None) -> dict[str, str]:
     """Return the infrastructure environment for a single-host plane without mode flags."""
     env = {
         "EYVAN_ARTIFACT_TOKEN_KEY": str(kw["artifact_token_key"]),
-        _attr("CONTROL_PLANE_CA_FILE_ENV"): str(_attr("HEAD_CONTROL_PLANE_CA_PATH")),
+        CONTROL_PLANE_CA_FILE_ENV: str(HEAD_CONTROL_PLANE_CA_PATH),
         "EYVAN_DATABASE_URL": str(kw["database_url"]),
         "EYVAN_METRICS_TOKEN": str(kw["metrics_token"]),
         "EYVAN_PUBLIC_URL": str(kw["public_url"]),
@@ -872,8 +871,8 @@ class HeadUpResult:
     @property
     def next_command(self) -> str:
         submit = f"{HEAD_SUBMITTER_DIR}/bin/python train.py" if self.spec.submitter_python else "python train.py"
-        ca_env = _attr("CONTROL_PLANE_CA_FILE_ENV")
-        ca_path = _attr("HEAD_CONTROL_PLANE_CA_PATH")
+        ca_env = CONTROL_PLANE_CA_FILE_ENV
+        ca_path = HEAD_CONTROL_PLANE_CA_PATH
         return (
             f"on the head: eyvan up <fleet.yaml> && {submit}   |   "
             f"elsewhere: {ca_env}=<copy of {ca_path}> eyvan --url {self.url} --token <token> up <fleet.yaml>"
@@ -894,8 +893,8 @@ class HeadUpResult:
     def authentication_warning(self) -> str | None:
         if self.spec.oidc_issuer is not None:
             return None
-        ca_env = _attr("CONTROL_PLANE_CA_FILE_ENV")
-        ca_path = _attr("HEAD_CONTROL_PLANE_CA_PATH")
+        ca_env = CONTROL_PLANE_CA_FILE_ENV
+        ca_path = HEAD_CONTROL_PLANE_CA_PATH
         return (
             "This head has no EYVAN_OIDC_ISSUER, so it authenticates with a generated bootstrap token instead. "
             "On the head itself nothing needs configuring: the CLI and the Python SDK discover this plane's "

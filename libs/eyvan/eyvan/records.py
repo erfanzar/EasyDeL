@@ -232,6 +232,15 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def _tpu_node_prefix(cell_id: str) -> str:
+    """Return a deterministic GCP-safe node prefix for one physical cell."""
+    normalized = re.sub(r"[^a-z0-9-]+", "-", cell_id.lower()).strip("-") or "eyvan-cell"
+    if len(normalized) <= 58:
+        return f"{normalized}-node"
+    digest = hashlib.sha256(cell_id.encode()).hexdigest()[:8]
+    return f"{normalized[:49].rstrip('-')}-{digest}-node"
+
+
 def candidate_pool_templates(labels: tp.Mapping[str, str]) -> dict[str, str | None]:
     """Return each pool this workload may run in paired with its pinned template (or ``None``)."""
     if not (primary := labels.get(POOL_LABEL)):
@@ -1640,10 +1649,8 @@ class CapacityPoolRecord(_CapacityTemplateModel, _CheckedModel, omit="provider_a
             _ok(self.executor == "eyvan-native", "multi-worker cells require the eyvan-native executor")
             mw = MAX_GCP_TPU_MULTISLICE_WORKERS
             _ok(w <= mw, f"GCP TPU multislice worker_count must not exceed {mw}")
-            norm = re.sub(r"[^a-z0-9-]+", "-", cell_id.lower()).strip("-") or "eyvan-cell"
-            h = hashlib.sha256(cell_id.encode()).hexdigest()[:8]
             opts["node_count"] = w
-            opts["node_prefix"] = f"{norm}-node" if len(norm) <= 58 else f"{norm[:49].rstrip('-')}-{h}-node"
+            opts["node_prefix"] = _tpu_node_prefix(cell_id)
         mr = scale_resources(self.max_replica_resources, w) if self.max_replica_resources is not None else None
         lbls = {**self.labels, "eyvan_fleet": self.fleet_name, POOL_LABEL: self.id}
         lbls |= {POOL_TEMPLATE_LABEL: self.template_fingerprint, WORKER_COUNT_LABEL: str(w)}

@@ -316,9 +316,11 @@ WantedBy=multi-user.target"""
     blocks: list[str] = [
         """#!/bin/bash
 set -euo pipefail
-eyvan_die() { echo "$1" >&2; exit 1; }
 eyvan_apt_get() {
-  command -v apt-get >/dev/null 2>&1 || { echo 'Eyvan bootstrap requires apt-get for this operation' >&2; return 127; }
+  if ! command -v apt-get >/dev/null 2>&1; then
+    echo 'Eyvan bootstrap requires apt-get for this operation' >&2
+    return 127
+  fi
   command apt-get -o DPkg::Lock::Timeout=300 "$@"
 }"""
     ]
@@ -331,18 +333,29 @@ eyvan_apt_get() {
         or worker_tls_secret_resource is not None
     )
     gcloud_check = (
-        "command -v gcloud >/dev/null 2>&1 || eyvan_die 'Eyvan native worker requires gcloud in the VM image'\n"
+        "if ! command -v gcloud >/dev/null 2>&1; then\n"
+        "  echo 'Eyvan native worker requires gcloud in the VM image' >&2\n"
+        "  exit 1\n"
+        "fi\n"
         if needs_gcloud
         else ""
     )
     blocks.append(f"""
 export DEBIAN_FRONTEND=noninteractive
 mkdir -p /var/lib/eyvan/bootstrap
-{gcloud_check}command -v systemd-run >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 \\
-  || eyvan_die 'Eyvan native worker requires systemd-run and systemctl in the VM image'
-command -v runuser >/dev/null 2>&1 || eyvan_die 'Eyvan native worker requires runuser in the VM image'
+{gcloud_check}if ! command -v systemd-run >/dev/null 2>&1 || ! command -v systemctl >/dev/null 2>&1; then
+  echo 'Eyvan native worker requires systemd-run and systemctl in the VM image' >&2
+  exit 1
+fi
+if ! command -v runuser >/dev/null 2>&1; then
+  echo 'Eyvan native worker requires runuser in the VM image' >&2
+  exit 1
+fi
 systemd_version=$(systemctl --version | awk 'NR == 1 {{ print $2 }}')
-systemd_exit_type_cgroup=0; [ "${{systemd_version}}" -ge 250 ] 2>/dev/null && systemd_exit_type_cgroup=1
+systemd_exit_type_cgroup=0
+if [ "${{systemd_version}}" -ge 250 ] 2>/dev/null; then
+  systemd_exit_type_cgroup=1
+fi
 install -d -m 0755 /etc/eyvan-native
 printf 'EYVAN_SYSTEMD_EXIT_TYPE_CGROUP=%s\\n' "${{systemd_exit_type_cgroup}}" > {systemd_runtime_env}
 chmod 0644 {systemd_runtime_env}""")
@@ -356,8 +369,13 @@ chmod 0644 {systemd_runtime_env}""")
         ver_check = f"import sys; raise SystemExit(0 if '.'.join(map(str, sys.version_info[:2])) == '{ver}' else 1)"
         blocks.append(f"""# Eyvan fleet declares Python {runtime_python} for its workers.
 if ! {venv_python} -c "{ver_check}" >/dev/null 2>&1 || readlink -f {venv_python} | grep -qE "^/(root|home)/"; then
-  command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
-  command -v uv >/dev/null 2>&1 || eyvan_die 'Eyvan needs uv to build a Python {runtime_python} worker environment'
+  if ! command -v uv >/dev/null 2>&1; then
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+  fi
+  if ! command -v uv >/dev/null 2>&1; then
+    echo 'Eyvan needs uv to build a Python {runtime_python} worker environment' >&2
+    exit 1
+  fi
   install -d -m 0755 {python_home}
   rm -rf {venv_dir}
   env UV_PYTHON_INSTALL_DIR={python_home} uv venv --seed --python {shlex.quote(runtime_python)} {venv_dir}
@@ -371,7 +389,16 @@ fi""")
         wheelhouse_sha256=wheelhouse_sha256,
         wheelhouse_generation=wheelhouse_generation,
     )
-    blocks.append(f"""{venv_python} -c {supported_python} >/dev/null 2>&1 || rm -rf {venv_dir}
+    _ens = '"${candidate}" -m ensurepip --version >/dev/null 2>&1'
+    _dist_mod = "eyvan.worker.distributed_environment"
+    _useradd_flags = f"--system --gid {workload_user} --home-dir {workload_dir} --create-home"
+    _venv_unexec = (
+        "Eyvan native worker virtual environment is not executable by the workload user; "
+        "install its interpreter under a shared path such as /opt/eyvan-native/python"
+    )
+    blocks.append(f"""if ! {venv_python} -c {supported_python} >/dev/null 2>&1; then
+  rm -rf {venv_dir}
+fi
 if ! {venv_python} -m pip --version >/dev/null 2>&1; then
   rm -rf {venv_dir}
   eyvan_python=python3
@@ -379,28 +406,33 @@ if ! {venv_python} -m pip --version >/dev/null 2>&1; then
     for eyvan_dir in $(printf '%s' "${{PATH}}" | tr ':' ' ') /usr/local/bin /usr/bin; do
      for candidate in "${{eyvan_dir}}"/python3.*; do
       [ -x "${{candidate}}" ] || continue
-      if "${{candidate}}" -c {supported_python} >/dev/null 2>&1 \\
-         && "${{candidate}}" -m ensurepip --version >/dev/null 2>&1; then
+      if "${{candidate}}" -c {supported_python} >/dev/null 2>&1 && {_ens}; then
         eyvan_python="${{candidate}}"
         echo "Eyvan native worker is using ${{candidate}} for its virtual environment; "\\
              "python3 has no ensurepip or is outside supported Python 3.11 through 3.13" >&2
         break
       fi
      done
-     [ "${{eyvan_python}}" != python3 ] && break
+     if [ "${{eyvan_python}}" != python3 ]; then break; fi
     done
   fi
-  "${{eyvan_python}}" -c {supported_python} >/dev/null 2>&1 \\
-    || eyvan_die 'Eyvan requires Python 3.11 through 3.13; set runtime.python to a supported version'
+  if ! "${{eyvan_python}}" -c {supported_python} >/dev/null 2>&1; then
+    echo 'Eyvan requires Python 3.11 through 3.13; set runtime.python to a supported version' >&2
+    exit 1
+  fi
   if ! "${{eyvan_python}}" -m ensurepip --version >/dev/null 2>&1; then
-    command -v apt-get >/dev/null 2>&1 \\
-      || eyvan_die 'Eyvan native worker requires Python venv support and apt-get is unavailable'
+    if ! command -v apt-get >/dev/null 2>&1; then
+      echo 'Eyvan native worker requires Python venv support and apt-get is unavailable' >&2
+      exit 1
+    fi
     if ! eyvan_apt_get update || ! eyvan_apt_get install -y --no-install-recommends python3-venv; then
       echo 'Eyvan native worker could not install python3-venv from apt' >&2
     fi
   fi
-  "${{eyvan_python}}" -m ensurepip --version >/dev/null 2>&1 \\
-    || eyvan_die 'Eyvan native worker could not install Python venv support'
+  if ! "${{eyvan_python}}" -m ensurepip --version >/dev/null 2>&1; then
+    echo 'Eyvan native worker could not install Python venv support' >&2
+    exit 1
+  fi
   "${{eyvan_python}}" -m venv --system-site-packages {venv_dir}
 fi
 {install_cmd}
@@ -408,8 +440,8 @@ chmod -R a+rX {venv_dir}
 install -d -m 0755 {multihost_dir}
 multihost_module=$({venv_python} -c "import eyvan.worker.runtime._multihost_site as module; print(module.__file__)")
 install -m 0644 "${{multihost_module}}" {multihost_dir}/eyvan_multihost.py
-dist_env_module=$({venv_python} -c "import eyvan.worker.distributed_environment as module; print(module.__file__)")
-install -m 0644 "${{dist_env_module}}" {multihost_dir}/eyvan_distributed_environment.py
+distributed_environment_module=$({venv_python} -c "import {_dist_mod} as module; print(module.__file__)")
+install -m 0644 "${{distributed_environment_module}}" {multihost_dir}/eyvan_distributed_environment.py
 region_guard_module=$({venv_python} -c "import eyvan.storage._region_guard as module; print(module.__file__)")
 install -m 0644 "${{region_guard_module}}" {multihost_dir}/eyvan_region_guard.py
 cat >{multihost_dir}/sitecustomize.py <<'EYVAN_MULTIHOST_SITECUSTOMIZE'
@@ -418,12 +450,16 @@ from eyvan_multihost import initialize_worker_runtime
 initialize_worker_runtime()
 EYVAN_MULTIHOST_SITECUSTOMIZE
 chmod 0644 {multihost_dir}/sitecustomize.py
-getent group {workload_user} >/dev/null 2>&1 || groupadd --system {workload_user}
-id -u {workload_user} >/dev/null 2>&1 || useradd --system --gid {workload_user} \\
-  --home-dir {workload_dir} --create-home --shell /usr/sbin/nologin {workload_user}
-runuser -u {workload_user} -- {venv_python} -c 'import sys' >/dev/null 2>&1 || eyvan_die \\
-  'Eyvan native worker virtual environment is not executable by the workload user; ' \\
-  'install its interpreter under a shared path such as /opt/eyvan-native/python'
+if ! getent group {workload_user} >/dev/null 2>&1; then
+  groupadd --system {workload_user}
+fi
+if ! id -u {workload_user} >/dev/null 2>&1; then
+  useradd {_useradd_flags} --shell /usr/sbin/nologin {workload_user}
+fi
+if ! runuser -u {workload_user} -- {venv_python} -c 'import sys' >/dev/null 2>&1; then
+  echo '{_venv_unexec}' >&2
+  exit 1
+fi
 install -d -o {workload_user} -g {workload_user} -m 0750 {workload_dir} {workload_dir}/.cache {DEPENDENCY_CACHE_ROOT}""")
     blocks.append(f"""for device in {_ACCELERATOR_DEVICE_GLOB}; do
   [ -c "${{device}}" ] || continue
@@ -431,15 +467,34 @@ install -d -o {workload_user} -g {workload_user} -m 0750 {workload_dir} {workloa
   if [ "${{device_group}}" != root ] && getent group "${{device_group}}" >/dev/null 2>&1; then
     usermod -a -G "${{device_group}}" {workload_user}
   fi
+done
+needs_device_acl=0
+for device in {_ACCELERATOR_DEVICE_GLOB}; do
+  [ -c "${{device}}" ] || continue
   if ! runuser -u {workload_user} -- test -r "${{device}}" -a -w "${{device}}"; then
-    if ! command -v setfacl >/dev/null 2>&1; then
-      command -v apt-get >/dev/null 2>&1 \\
-        || eyvan_die 'Eyvan native worker requires setfacl to grant workload access to accelerator devices'
-      eyvan_apt_get update && eyvan_apt_get install -y --no-install-recommends acl
+    needs_device_acl=1
+    break
+  fi
+done
+if [ "${{needs_device_acl}}" -eq 1 ]; then
+  if ! command -v setfacl >/dev/null 2>&1; then
+    if ! command -v apt-get >/dev/null 2>&1; then
+      echo 'Eyvan native worker requires setfacl to grant workload access to accelerator devices' >&2
+      exit 1
     fi
+    eyvan_apt_get update
+    eyvan_apt_get install -y --no-install-recommends acl
+  fi
+  for device in {_ACCELERATOR_DEVICE_GLOB}; do
+    [ -c "${{device}}" ] || continue
     setfacl -m u:{workload_user}:rw "${{device}}"
-    runuser -u {workload_user} -- test -r "${{device}}" -a -w "${{device}}" \\
-      || eyvan_die "Eyvan workload user cannot access accelerator device ${{device}}"
+  done
+fi
+for device in {_ACCELERATOR_DEVICE_GLOB}; do
+  [ -c "${{device}}" ] || continue
+  if ! runuser -u {workload_user} -- test -r "${{device}}" -a -w "${{device}}"; then
+    echo "Eyvan workload user cannot access accelerator device ${{device}}" >&2
+    exit 1
   fi
 done
 install -d -m 0700 {shlex.quote(state_dir)}""")
