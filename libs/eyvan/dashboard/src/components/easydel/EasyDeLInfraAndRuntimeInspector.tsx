@@ -76,7 +76,8 @@ const HW_TABLE = `
 const parserOpts = (entries?: Array<string | { id?: string; name?: string; summary?: string }>): F.Opt[] => [
   ["", "None"],
   ...(entries ?? []).flatMap((p): F.Opt[] => {
-    const [id, s] = [Y.catalogEntryId(p), Y.catalogEntrySummary(p)];
+    const id = Y.catalogEntryId(p);
+    const s = Y.catalogEntrySummary(p);
     return id ? [[id, s ? `${id} — ${s.slice(0, 48)}` : id, s]] : [];
   }),
 ];

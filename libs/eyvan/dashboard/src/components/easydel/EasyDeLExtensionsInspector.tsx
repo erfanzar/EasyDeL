@@ -211,7 +211,8 @@ function hookInputRow(key: string, input: ReactNode, sub?: string) {
 }
 
 function renderHookInput(f: T.HookInputField, val: unknown, readOnly: boolean, onVal: (raw: string) => void) {
-  const [vt, isBool] = [f.value_type, f.value_type === "bool"];
+  const vt = f.value_type;
+  const isBool = vt === "bool";
   const txtVal = vt === "json" && typeof val !== "string" ? JSON.stringify(val) : String(val ?? "");
   const attrs = isBool ? { checked: Boolean(val) } : { value: txtVal, step: vt === "float" ? "any" : undefined };
   const onCh = (e: ChangeEvent<HTMLInputElement>) => onVal(isBool ? String(e.target.checked) : e.target.value);
@@ -223,10 +224,12 @@ function CodeSection(p: EasyDeLExtensionsInspectorProps) {
   const { runtime: rt, secretMounts, onChangeRuntime: setRt, readOnly = false } = p;
   const [pkg, setPkg] = useState<PkgDraft>(INIT_PKG);
   const patchPkg = (u: Partial<PkgDraft>) => setPkg((c) => ({ ...c, ...u }));
-  const [isSetup, isGit] = [rt.install_mode === "easydel_setup", pkg.kind === "git"];
+  const isSetup = rt.install_mode === "easydel_setup";
+  const isGit = pkg.kind === "git";
 
   const addPackage = (): string | null => {
-    const [repo, spec] = [tr(pkg.repo), tr(pkg.spec)];
+    const repo = tr(pkg.repo);
+    const spec = tr(pkg.spec);
     if (isGit && !repo)
       return "Enter a Git repository (e.g. alice/my-muon-opt or https://github.com/alice/my-muon-opt).";
     if (isGit && /(?:git\+)?https?:\/\/[^/\s@]+@/i.test(repo))
@@ -344,24 +347,35 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
   const addImport = (raw: string) => {
     setImportErr(null);
     const mod = raw.trim();
-    if (!MODULE_RE.test(mod)) return (setImportErr("Use a dotted Python module path like `my_opt.register`."), false);
+    if (!MODULE_RE.test(mod)) {
+      setImportErr("Use a dotted Python module path like `my_opt.register`.");
+      return false;
+    }
     if (!rt.python_imports.includes(mod)) setRt({ ...rt, python_imports: [...rt.python_imports, mod] });
     return true;
   };
 
   const addHook = (): string | null => {
-    const [label, entry] = [tr(hook.label), tr(hook.entrypoint)];
+    const label = tr(hook.label);
+    const entry = tr(hook.entrypoint);
     if (!label) return "Give this Python hook a clear display label (e.g. Muon Optimizer).";
     if (!ENTRYPOINT_RE.test(entry))
       return "Entrypoint must use `module.path:function_name` format (e.g. `muon_opt.register:register_muon`).";
-    const [inputs, schema] = [{} as Record<string, unknown>, [] as T.HookInputField[]];
+    const inputs: Record<string, unknown> = {};
+    const schema: T.HookInputField[] = [];
     for (const f of hook.fields) {
       const name = f.name.trim();
       if (!name) continue;
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return `Input name '${name}' must be a valid Python identifier.`;
-      const [val, { value_type, required, description }] = [coerceVal(f.rawValue, f.value_type), f];
+      const val = coerceVal(f.rawValue, f.value_type);
       inputs[name] = val;
-      schema.push({ name, value_type, default: val, required, description: description.trim() });
+      schema.push({
+        name,
+        value_type: f.value_type,
+        default: val,
+        required: f.required,
+        description: f.description.trim(),
+      });
     }
     const next: T.WorkflowCallableHook = {
       id: makeId("hook", rt.python_hooks),

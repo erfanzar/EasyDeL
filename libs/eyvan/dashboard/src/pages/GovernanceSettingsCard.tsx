@@ -7,9 +7,9 @@ import * as Ic from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 
 import type { AuthScope } from "../auth/oidc";
-import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
-import type * as T from "../types";
 import * as S from "../components/ui";
+import { useAsyncAction } from "../lib/usePolledResource";
+import type * as T from "../types";
 
 export interface GovernanceSettingsClient {
   listWebhooks?: (scope?: AuthScope, signal?: AbortSignal) => Promise<T.WebhookSubscription[]>;
@@ -94,38 +94,38 @@ export function GovernanceSettingsCard({
     reason: "",
   });
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [hookAction, projAction, grantAction] = [useAsyncAction(), useAsyncAction(), useAsyncAction()];
+  const hookAction = useAsyncAction();
+  const projAction = useAsyncAction();
+  const grantAction = useAsyncAction();
 
   useEffect(() => patchGrant({ project: defaultProject }), [defaultProject, patchGrant]);
 
   const scope = useMemo(() => ({ orgId: defaultOrg, projectId: defaultProject }), [defaultOrg, defaultProject]);
-  const loadWebhooks = useCallback((s: AbortSignal) => client.listWebhooks!(scope, s), [client, scope]);
-  const loadProjects = useCallback((s: AbortSignal) => client.listProjects!(defaultOrg, s), [client, defaultOrg]);
-  const loadGrants = useCallback(
-    (s: AbortSignal) =>
+  const webhooksRes = S.useQuery((s) => client.listWebhooks!(scope, s), [client, scope], {
+    enabled: Boolean(client.listWebhooks),
+    rev: revision,
+  });
+  const projectsRes = S.useQuery((s) => client.listProjects!(defaultOrg, s), [client, defaultOrg], {
+    enabled: Boolean(client.listProjects),
+    rev: revision,
+  });
+  const grantsRes = S.useQuery(
+    (s) =>
       client.listRoleGrants!({}, s).then((items) =>
         items.filter((g) => g.grant.org_id === null || g.grant.org_id === defaultOrg),
       ),
     [client, defaultOrg],
+    { enabled: Boolean(client.listRoleGrants), rev: revision },
   );
-  const webhooksRes = usePolledResource(client.listWebhooks ? loadWebhooks : undefined, {
-    refreshRevision: revision,
-    initialData: [],
-  });
-  const projectsRes = usePolledResource(client.listProjects ? loadProjects : undefined, {
-    refreshRevision: revision,
-    initialData: [],
-  });
-  const grantsRes = usePolledResource(client.listRoleGrants ? loadGrants : undefined, {
-    refreshRevision: revision,
-    initialData: [],
-  });
-  const [webhooks, projects, grants] = [webhooksRes.data ?? [], projectsRes.data ?? [], grantsRes.data ?? []];
+  const webhooks = webhooksRes.data ?? [];
+  const projects = projectsRes.data ?? [];
+  const grants = grantsRes.data ?? [];
 
   const onCreateWebhook = async (e: FormEvent) => {
     e.preventDefault();
     if (!client.createWebhook) return;
-    const [url, secret] = [hookForm.url.trim(), hookForm.secret.trim()];
+    const url = hookForm.url.trim();
+    const secret = hookForm.secret.trim();
     if (!url) return hookAction.setError("Webhook URL is required.");
     if (secret.length < 16) return hookAction.setError("Signing secret must be at least 16 characters.");
     await hookAction.run(async () => {
@@ -156,7 +156,8 @@ export function GovernanceSettingsCard({
   const onRegisterProject = async (e: FormEvent) => {
     e.preventDefault();
     if (!client.registerProject) return;
-    const [id, owner] = [projForm.id.trim(), projForm.owner.trim()];
+    const id = projForm.id.trim();
+    const owner = projForm.owner.trim();
     if (!id || !owner) return projAction.setError("Project ID and owner are required.");
     await projAction.run(async () => {
       const created = await client.registerProject!({
@@ -278,10 +279,8 @@ export function GovernanceSettingsCard({
     [busyKey, client.revokeRoleGrant, onRevokeGrant],
   );
 
-  const [hasWebhooks, hasTenancy] = [
-    Boolean(client.listWebhooks),
-    Boolean(client.listProjects || client.listRoleGrants),
-  ];
+  const hasWebhooks = Boolean(client.listWebhooks);
+  const hasTenancy = Boolean(client.listProjects || client.listRoleGrants);
   if (!hasWebhooks && !hasTenancy) return null;
 
   return (

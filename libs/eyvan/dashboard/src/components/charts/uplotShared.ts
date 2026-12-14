@@ -77,12 +77,14 @@ export function computeYRange(min: number | null, max: number | null): [number, 
   if (min === max) {
     if (min === 0) return [-0.5, 0.5];
     const pad = Math.max(Math.abs(min) * 0.1, 1e-6);
-    const [lo, hi] = [min - pad, max + pad];
+    const lo = min - pad;
+    const hi = max + pad;
     return Number.isFinite(lo) && Number.isFinite(hi) ? [lo, hi] : [min, max];
   }
   const span = max - min;
   if (!Number.isFinite(span)) return [min, max];
-  const [lo, hi] = [min - span * 0.08, max + span * 0.08];
+  const lo = min - span * 0.08;
+  const hi = max + span * 0.08;
   return Number.isFinite(lo) && Number.isFinite(hi) ? [lo, hi] : [min, max];
 }
 

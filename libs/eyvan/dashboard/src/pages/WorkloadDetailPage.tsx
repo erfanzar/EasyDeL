@@ -9,16 +9,15 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { LogViewer } from "../components/LogViewer";
 import { ReclaimBanner, reclaimPolicyLabel } from "../components/ReclaimBanner";
 import { StagePipeline, pipelineCaption, type PipelineVariant } from "../components/StagePipeline";
-import { Panel, type TabItem } from "../components/ui";
+import * as S from "../components/ui";
 import {
   formatCrossRegionBanDetail,
   getCrossRegionTransferBanReason,
   isCrossRegionTransferBanReason,
 } from "../lib/crossRegionPolicy";
 import { formatAcceleratorRequest, formatDateTime, formatMoney, formatSpend, percent } from "../lib/format";
-import { errorMessageOf, usePolledResource } from "../lib/usePolledResource";
+import { errorMessageOf, useKeyedQuery } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "../components/ui";
 
 type DetailTab = "overview" | "timeline" | "logs";
 type ActionKind = "cancel" | "checkpoint" | "retry" | "kick";
@@ -66,7 +65,9 @@ interface WorkloadDetailPageProps {
 }
 
 const fmtGap = (seconds: number, full = true) => {
-  const [h, m, r] = [Math.floor(seconds / 3600), Math.floor((seconds % 3600) / 60), seconds % 60];
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const r = seconds % 60;
   return h > 0 ? (full ? `${h}h ${m}m ${r}s` : `${h}h ${m}m`) : m > 0 ? `${m}m ${r}s` : `${r}s`;
 };
 const formatWaited = (iso: string) => {
@@ -86,19 +87,9 @@ function useWorkloadRead<R>(
   fallback: string,
   enabled = true,
 ) {
-  const loader = useCallback(
-    async (signal: AbortSignal) => {
-      try {
-        return { id: w.id, value: await load(w.id, signal), error: null as string | null };
-      } catch (err) {
-        return { id: w.id, value: null as R | null, error: errorMessageOf(err, fallback) };
-      }
-    },
-    [fallback, load, w.id],
-  );
-  const res = usePolledResource(loader, { enabled, deps: [w] });
-  const ok = enabled && res.data?.id === w.id;
-  return { data: ok ? res.data!.value : null, error: ok ? res.data!.error : null };
+  const fn = useCallback((s: AbortSignal) => load(w.id, s), [load, w.id]);
+  const res = useKeyedQuery(w.id, fn, fallback, { enabled, deps: [w] });
+  return { data: res.data, error: res.errorMessage };
 }
 
 function useLogFollow(workloadId: string, followLogs?: WorkloadDetailPageProps["followLogs"]) {
@@ -196,25 +187,24 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
   useEffect(() => setLogsMounted(false), [w.id]);
 
   const copyBtn = (key: "id" | "cmd") => {
-    const [copied, isId] = [copiedKey === key, key === "id"];
-    const [label, size, cls] = isId ? ["Copy workload ID", 12, "icon-button-small"] : ["Copy command", 15, "code-copy"];
-    return (
-      <button
-        type="button"
-        className={`icon-button ${cls}`}
-        onClick={() => copy(key, isId ? w.id : w.command)}
-        aria-label={label}
-        title={isId && copied ? "Copied workload ID" : label}
-      >
-        {S.ico(copied ? Icon.Check : Icon.Clipboard, size)}
-      </button>
-    );
+    const copied = copiedKey === key;
+    const isId = key === "id";
+    const label = isId ? "Copy workload ID" : "Copy command";
+    return S.btn(null, () => copy(key, isId ? w.id : w.command), {
+      v: "i",
+      cls: isId ? "icon-button-small" : "code-copy",
+      icon: copied ? Icon.Check : Icon.Clipboard,
+      size: isId ? 12 : 15,
+      aria: label,
+      title: isId && copied ? "Copied workload ID" : label,
+    });
   };
 
   const timeline = useMemo(() => {
     const parse = (v: string) => new Date(v).getTime();
     const sorted = [...w.timeline].sort((a, b) => {
-      const [lt, rt] = [parse(a.timestamp), parse(b.timestamp)];
+      const lt = parse(a.timestamp);
+      const rt = parse(b.timestamp);
       return Number.isFinite(lt) && Number.isFinite(rt) ? lt - rt : 0;
     });
     let prev: number | null = null;
@@ -224,7 +214,8 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
       if (Number.isFinite(at)) prev = at;
       return { event, seconds: sec !== null && sec >= 0 ? sec : null };
     });
-    const [first, last] = [parse(sorted[0]?.timestamp ?? ""), parse(sorted[sorted.length - 1]?.timestamp ?? "")];
+    const first = parse(sorted[0]?.timestamp ?? "");
+    const last = parse(sorted[sorted.length - 1]?.timestamp ?? "");
     const span =
       Number.isFinite(first) && Number.isFinite(last) && last >= first
         ? `${sorted.length} transitions over ${fmtGap(Math.round((last - first) / 1000))}`
@@ -241,11 +232,9 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
   const banReason = getCrossRegionTransferBanReason(w);
   const hasReclaim = Boolean(w.reclaimDeadlineAt && !isTerminal);
   const policyText = reclaimPolicyLabel(w.reclaimPolicy);
-  const [wfId, wfVer, wfMode] = [
-    w.labels["eyvan.workflow_id"],
-    w.labels["eyvan.workflow_version"],
-    w.labels["eyvan.workflow_mode"],
-  ];
+  const wfId = w.labels["eyvan.workflow_id"];
+  const wfVer = w.labels["eyvan.workflow_version"];
+  const wfMode = w.labels["eyvan.workflow_mode"];
   const placed = Boolean(
     exp &&
       !exp.placeable &&
@@ -340,7 +329,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
     ],
   ];
 
-  const tabs: TabItem<DetailTab>[] = [
+  const tabs: S.TabItem<DetailTab>[] = [
     { id: "overview", label: "Overview" },
     { id: "timeline", label: `Timeline (${w.timeline.length})` },
     { id: "logs", label: `Logs (${shownLogs.length})` },
@@ -539,14 +528,14 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
           w.submittedAt ? `waited ${formatWaited(w.submittedAt)}` : undefined,
         )}
 
-      <Panel
+      <S.Panel
         className="pipeline-panel"
         title="Dispatch pipeline"
         subtitle={<p className="pipeline-caption">{pipelineCaption(w.status, w.phase)}</p>}
         actions={S.pressTabs("Pipeline strip treatment", pipe, setPipe, PIPES)}
       >
         <StagePipeline status={w.status} phase={w.phase} timeline={w.timeline} variant={pipe} />
-      </Panel>
+      </S.Panel>
 
       {S.segTabs(
         "Workload detail sections",
@@ -566,7 +555,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
             if (!c) return null;
             const [Glyph, title, subtitle, body, cls = "detail-section"] = c;
             return (
-              <Panel
+              <S.Panel
                 key={title}
                 className={cls}
                 title={
@@ -578,14 +567,14 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
                 subtitle={subtitle}
               >
                 {body}
-              </Panel>
+              </S.Panel>
             );
           })}
         </div>
       )}
 
       {tab === "timeline" && (
-        <Panel
+        <S.Panel
           className="timeline-panel"
           title="Lifecycle timeline"
           subtitle="Each row carries the gap since the previous transition"
@@ -619,7 +608,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
               </ol>
             ),
           )}
-        </Panel>
+        </S.Panel>
       )}
 
       {(tab === "logs" || logsMounted) && (

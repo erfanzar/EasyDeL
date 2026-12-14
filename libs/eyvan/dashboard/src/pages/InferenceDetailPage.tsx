@@ -4,17 +4,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { CopyOnce, LoadingState, MetricCard, ModalShell, Panel } from "../components/ui";
 import { serializeYaml } from "../components/easydel/yamlSync";
 import { InferenceDeploymentDrawer } from "../components/InferenceDeploymentDrawer";
 import { InferencePlaygroundDrawer } from "../components/InferencePlaygroundDrawer";
-import { formatDateTime } from "../lib/format";
-import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
-import type * as T from "../types";
 import * as S from "../components/ui";
+import { formatDateTime } from "../lib/format";
+import { useAsyncAction } from "../lib/usePolledResource";
+import type * as T from "../types";
 import { DEPLOY_TONE, fmtCtx, unwrapElarge } from "./InferencePage";
 
 export interface InferenceDetailPageProps {
@@ -45,7 +44,6 @@ const REPLICA_META: Record<T.InferenceReplicaState, [T.WorkloadStatus, number]> 
 };
 const NS = { vectorEffect: "non-scaling-stroke" as const };
 const GRID_Y = [30, 52, 74];
-const REP_HEADERS = "Replica,State,Zone / Endpoint,Active,Cache,Tok/s,Status / Notice".split(",");
 const fmtInt = (v: number) => `${Math.round(v)}`;
 const fmtClock = (iso?: string) => {
   const dt = iso ? new Date(iso) : null;
@@ -95,15 +93,14 @@ function TelemetrySparkCard({ spec, points }: { spec: SparkSpec; points: T.Infer
       refLine ?? 0,
       1e-6,
     );
-    const [yFn, xFn] = [
-      (v: number) => 96 - (v / span) * 88,
-      (i: number) => 6 + (arr.length <= 1 ? 0.5 : i / (arr.length - 1)) * 348,
-    ];
+    const yFn = (v: number) => 96 - (v / span) * 88;
+    const xFn = (i: number) => 6 + (arr.length <= 1 ? 0.5 : i / (arr.length - 1)) * 348;
     const l =
       arr.length >= 2
         ? arr
             .map(([v], i) => {
-              const [x, y] = [xFn(i).toFixed(1), yFn(v).toFixed(1)];
+              const x = xFn(i).toFixed(1);
+              const y = yFn(v).toFixed(1);
               return !i
                 ? `M ${x},${y}`
                 : stepped
@@ -202,9 +199,11 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
     shapes: [] as T.AvailableShape[],
   });
   const [copiedId, copy] = S.useCopied(p.onNotify);
-  const [pageAct, confirmAct] = [useAsyncAction(), useAsyncAction()];
-  const loadDep = useCallback((sig: AbortSignal) => p.loadDetail(p.deploymentId, sig), [p.deploymentId, p.loadDetail]);
-  const detailRes = usePolledResource(loadDep, { deps: [p.deploymentId], pollMs: 5000 });
+  const pageAct = useAsyncAction();
+  const confirmAct = useAsyncAction();
+  const detailRes = S.useQuery((sig) => p.loadDetail(p.deploymentId, sig), [p.deploymentId, p.loadDetail], {
+    pollMs: 5000,
+  });
   const detail = detailRes.data ?? null;
   const error = detailRes.errorMessage ?? pageAct.error;
   const { visibleReplicas, terminatedCount } = useMemo(() => {
@@ -215,7 +214,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
     return { visibleReplicas: st.showTerminated ? sorted : active, terminatedCount: sorted.length - active.length };
   }, [detail, st.showTerminated]);
 
-  if (detailRes.loading && !detail) return <LoadingState label="Loading inference deployment" />;
+  if (detailRes.loading && !detail) return <S.LoadingState label="Loading inference deployment" />;
   if (!detail) {
     return (
       <div className="page-stack">
@@ -234,10 +233,8 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
   const bv = S.asMap(S.asMap(innerE.base_config).values);
   const kernelMeta = [bv.attn_mechanism, bv.moe_method].filter((v): v is string => typeof v === "string").join(" · ");
   const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
-  const [unifiedUrl, scopedUrl] = [
-    `${origin}${detail.unified_endpoint_path}`,
-    `${origin}${detail.deployment_endpoint_path}`,
-  ];
+  const unifiedUrl = `${origin}${detail.unified_endpoint_path}`;
+  const scopedUrl = `${origin}${detail.deployment_endpoint_path}`;
   const envEntries = Object.entries(ep.environment);
   const booting = sm.warming_replicas + sm.provisioning_replicas;
   const scaleForm = st.modal && typeof st.modal === "object" ? st.modal : null;
@@ -380,65 +377,92 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
     ["decisions", `Audit Decisions (${decisions.length})`],
     ["config", `eLarge & OS Flags (${envEntries.length})`],
   ];
-  const renderReplica = (rep: T.InferenceReplicaRecord) => {
-    const { replica_id: id, telemetry: tm, interruption_notice: n } = rep;
-    const drainable = !["draining", "replacing", "terminated"].includes(rep.state);
-    const shortId = id.length > 22 ? `${id.slice(0, 12)}…${id.slice(-6)}` : id;
-    return (
-      <tr key={id} data-testid={`replica-row-${id}`}>
-        <td>
-          {S.uiBtn(null, shortId, () => p.onOpenWorkload(id), "text", { cls: "monospace", title: id })}
-          {rep.is_surge && <span className="inf-surge-tag">surge</span>}
-        </td>
-        <td>{S.badge(rep.state, REPLICA_META[rep.state][0])}</td>
-        <td className="monospace">
+  const replicaCols = S.cols<T.InferenceReplicaRecord>([
+    [
+      "id",
+      "Replica",
+      (rep) => {
+        const id = rep.replica_id;
+        const shortId = id.length > 22 ? `${id.slice(0, 12)}…${id.slice(-6)}` : id;
+        return (
+          <>
+            {S.uiBtn(null, shortId, () => p.onOpenWorkload(id), "text", { cls: "monospace", title: id })}
+            {rep.is_surge && <span className="inf-surge-tag">surge</span>}
+          </>
+        );
+      },
+    ],
+    ["state", "State", (rep) => S.badge(rep.state, REPLICA_META[rep.state][0])],
+    [
+      "zone",
+      "Zone / Endpoint",
+      (rep) => (
+        <>
           <div>{rep.zone ?? "—"}</div>
           <small className="muted">{rep.endpoint_url ?? "pending endpoint"}</small>
-        </td>
-        <td className="monospace tabular">
-          {tm.running_requests} / {tm.waiting_requests}
-        </td>
-        <td className="monospace tabular">
+        </>
+      ),
+      "monospace",
+    ],
+    ["active", "Active", ({ telemetry: tm }) => `${tm.running_requests} / ${tm.waiting_requests}`, "monospace tabular"],
+    [
+      "cache",
+      "Cache",
+      ({ telemetry: tm }) => (
+        <>
           <div>{S.pct(tm.engine_cache_hit_rate)} hit</div>
           <small className="muted">KV {S.pct(tm.kv_cache_utilization)}</small>
-        </td>
-        <td className="monospace tabular">{tm.tokens_per_second != null ? tm.tokens_per_second.toFixed(1) : "—"}</td>
-        <td>
-          {n ? (
-            <div className="inf-warn-cell">
-              {S.ico(Ic.AlertTriangle)}
-              <span>
-                {n.kind}
-                {n.notice_window_s != null ? ` (${n.notice_window_s}s)` : ""}
-              </span>
-              {rep.replaced_by_replica_id && <small className="muted monospace">→ {rep.replaced_by_replica_id}</small>}
-            </div>
-          ) : (
-            S.DASH
-          )}
-        </td>
-        {canManage && (
-          <td className="nowrap">
-            {drainable
-              ? S.uiBtn(
-                  null,
-                  "Drain & Replace",
-                  () =>
-                    exec(
-                      `drain:${id}`,
-                      () => p.onDrainReplica(dep.id, id, "operator requested drain & replace from dashboard"),
-                      `Draining and replacing replica ${id}`,
-                      "Unable to drain replica",
-                    ),
-                  "secondary",
-                  st.busyKey === `drain:${id}`,
-                )
-              : S.DASH}
-          </td>
-        )}
-      </tr>
-    );
-  };
+        </>
+      ),
+      "monospace tabular",
+    ],
+    [
+      "tps",
+      "Tok/s",
+      ({ telemetry: tm }) => (tm.tokens_per_second != null ? tm.tokens_per_second.toFixed(1) : "—"),
+      "monospace tabular",
+    ],
+    [
+      "notice",
+      "Status / Notice",
+      (rep) => {
+        const n = rep.interruption_notice;
+        return n ? (
+          <div className="inf-warn-cell">
+            {S.ico(Ic.AlertTriangle)}
+            <span>
+              {n.kind}
+              {n.notice_window_s != null ? ` (${n.notice_window_s}s)` : ""}
+            </span>
+            {rep.replaced_by_replica_id && <small className="muted monospace">→ {rep.replaced_by_replica_id}</small>}
+          </div>
+        ) : (
+          S.DASH
+        );
+      },
+    ],
+    canManage && [
+      "action",
+      "Action",
+      (rep) =>
+        !["draining", "replacing", "terminated"].includes(rep.state)
+          ? S.uiBtn(
+              null,
+              "Drain & Replace",
+              () =>
+                exec(
+                  `drain:${rep.replica_id}`,
+                  () => p.onDrainReplica(dep.id, rep.replica_id, "operator requested drain & replace from dashboard"),
+                  `Draining and replacing replica ${rep.replica_id}`,
+                  "Unable to drain replica",
+                ),
+              "secondary",
+              st.busyKey === `drain:${rep.replica_id}`,
+            )
+          : S.DASH,
+      "nowrap",
+    ],
+  ]);
   const scaleFld = (k: "desired" | "min" | "max", label: string, min = 0) =>
     S.inp(label, scaleForm![k], (v) => patchSt({ modal: { ...scaleForm!, [k]: v } }), {
       type: "number",
@@ -514,7 +538,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
         </div>
       </section>
       {S.errCard(error, "Inference fleet error")}
-      {st.rotated && <CopyOnce label="New Shared API Key" value={st.rotated} />}
+      {st.rotated && <S.CopyOnce label="New Shared API Key" value={st.rotated} />}
       <section className="panel inf-endpoint-banner">
         <div className="inf-endpoint-col">
           <div className="inf-field-label">Unified Router (OpenAI &amp; Anthropic)</div>
@@ -566,7 +590,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
       </section>
       <section className="metric-grid" aria-label="Deployment telemetry summary">
         <div data-testid="kpi-replicas">
-          <MetricCard
+          <S.MetricCard
             label="Ready Replicas"
             value={`${sm.ready_replicas} / ${dep.desired_replicas}`}
             delta={booting > 0 ? `${booting} booting` : "steady"}
@@ -576,7 +600,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
           />
         </div>
         {extraKpis.map((item) => (
-          <MetricCard key={item.label} {...item} />
+          <S.MetricCard key={item.label} {...item} />
         ))}
       </section>
       <S.RegionPanel
@@ -607,7 +631,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
           ))}
         </dl>
       </S.RegionPanel>
-      <Panel
+      <S.Panel
         className="data-panel"
         title={S.pressTabs("Deployment sections", st.tab, setSt("tab"), tabs)}
         actions={
@@ -622,26 +646,16 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
         }
       >
         {st.tab === "replicas" ? (
-          S.emptyOr(
+          S.table(
             visibleReplicas,
+            replicaCols,
+            (rep) => rep.replica_id,
             "No active replicas provisioned yet",
             dep.state === "scaled_to_zero"
               ? "This fleet is scaled to zero and will wake automatically on the first request."
               : "Eyvan's inference controller is provisioning Spot replicas across your configured zones.",
-            (list) => (
-              <div className="table-scroll">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      {[...REP_HEADERS, ...(canManage ? ["Action"] : [])].map((h) => (
-                        <th key={h}>{h}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>{list.map(renderReplica)}</tbody>
-                </table>
-              </div>
-            ),
+            "data-table",
+            (rep) => `replica-row-${rep.replica_id}`,
           )
         ) : st.tab === "decisions" ? (
           S.table(
@@ -684,8 +698,8 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
             )}
           </div>
         )}
-      </Panel>
-      <ModalShell
+      </S.Panel>
+      <S.ModalShell
         open={scaleForm !== null}
         title={`Scale ${dep.slug}`}
         onClose={() => patchSt({ modal: null })}
@@ -714,7 +728,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
             </div>
           </form>
         )}
-      </ModalShell>
+      </S.ModalShell>
       <InferenceDeploymentDrawer
         open={st.modal === "edit"}
         editing={dep}

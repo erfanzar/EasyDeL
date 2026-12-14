@@ -230,7 +230,8 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   };
 
   const launcher = props.previewLauncherPython ?? buildLocalLauncherPreview(rt);
-  const [errN, warnN] = [errs.length, warns.length];
+  const errN = errs.length;
+  const warnN = warns.length;
   const health = computeHealth(serverVal?.sizing, hw, errN, warnN);
   const HIcon = validating ? LoaderCircle : health.Icon;
   const shared = { config: cfg, catalog, onSetPath: setPath, onDeletePath: delPath, readOnly };

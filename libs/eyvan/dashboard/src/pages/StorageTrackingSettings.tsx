@@ -24,8 +24,12 @@ export interface StorageSettingsClient {
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "—";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let [v, i] = [bytes, 0];
-  while (v >= 1024 && i < units.length - 1) [v, i] = [v / 1024, i + 1];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
   return i === 0 ? `${v} B` : `${v.toFixed(i >= 3 ? 2 : 1)} ${units[i]}`;
 }
 

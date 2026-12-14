@@ -6,13 +6,11 @@
 import * as Icon from "lucide-react";
 import { Fragment, useCallback, useMemo, useState, type FormEvent } from "react";
 
-import { CopyOnce } from "../components/ui";
 import { ReclaimBadge } from "../components/ReclaimBanner";
-import type { DataColumn } from "../components/ui";
-import { percent } from "../lib/format";
-import { errorMessageOf, useAsyncAction, usePolledResource } from "../lib/usePolledResource";
-import type * as T from "../types";
 import * as S from "../components/ui";
+import { percent } from "../lib/format";
+import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
+import type * as T from "../types";
 import { ConnectAgentPanel } from "./ConnectAgentPanel";
 
 type BorrowSetting = "" | "allow" | "deny";
@@ -142,7 +140,7 @@ const optionalCount = (value: string, fractional = false): number | null => {
 };
 
 const when = (v: string | null) => (v ? new Date(v).toLocaleString() : "—");
-const tableOrNote = <R extends { id: string }>(rows: R[], columns: DataColumn<R>[], empty: string) =>
+const tableOrNote = <R extends { id: string }>(rows: R[], columns: S.DataColumn<R>[], empty: string) =>
   rows.length === 0 ? <p className="panel-note">{empty}</p> : S.table(rows, columns, (r) => r.id);
 
 function renderUsageCell(user: T.TeamUser, summary?: T.GovernanceUserSummary) {
@@ -156,8 +154,10 @@ function renderUsageCell(user: T.TeamUser, summary?: T.GovernanceUserSummary) {
     );
   const inUse = Math.max(0, summary.in_use_tpu_units);
   const borrowed = Math.max(0, Math.min(summary.borrowed_tpu_units, inUse));
-  const [own, scale] = [Math.max(0, inUse - borrowed), Math.max(inUse, guar ?? 0, maxCap ?? 0, 1)];
-  const [ownPct, bPct] = [(own / scale) * 100, (borrowed / scale) * 100];
+  const own = Math.max(0, inUse - borrowed);
+  const scale = Math.max(inUse, guar ?? 0, maxCap ?? 0, 1);
+  const ownPct = (own / scale) * 100;
+  const bPct = (borrowed / scale) * 100;
   const markPct = guar !== null && guar > 0 && guar < scale ? (guar / scale) * 100 : null;
   const aria = `${user.subject} TPU usage: ${inUse} in use, ${guar !== null ? `${guar} guaranteed` : "no guarantee"}, ${borrowed} borrowed${maxCap !== null ? `, max ${maxCap}` : ""}`;
   return (
@@ -288,8 +288,8 @@ export function UsersPage({
   const [copiedId, copy] = S.useCopied(onNotify, 1800);
   const op = useAsyncAction();
 
-  const loadTeam = useCallback(
-    async (signal: AbortSignal) => {
+  const team = S.useQuery(
+    async (signal) => {
       const [tokens, users, invites, governance] = await Promise.all([
         client.listTeamTokens(signal),
         canAdminister ? client.listTeamUsers(signal) : ([] as T.TeamUser[]),
@@ -302,7 +302,6 @@ export function UsersPage({
     },
     [canAdminister, client],
   );
-  const team = usePolledResource(loadTeam);
   const { users = [], invites = [], tokens = [], governance = null } = team.data ?? {};
   const govBySubject = useMemo(() => new Map((governance?.users ?? []).map((u) => [u.subject, u])), [governance]);
 
@@ -607,7 +606,7 @@ export function UsersPage({
           </form>
           {ui.createdInvite && (
             <div className="invite-handoff-stack">
-              <CopyOnce label="Invite link — send it privately" value={ui.createdInvite.url} />
+              <S.CopyOnce label="Invite link — send it privately" value={ui.createdInvite.url} />
               {loginCmd && (
                 <div className="invite-cli-handoff" role="status">
                   <div className="invite-cli-meta">
@@ -684,7 +683,7 @@ export function UsersPage({
             })}
           </div>
         </form>
-        {ui.newToken && <CopyOnce label="New token" value={ui.newToken} />}
+        {ui.newToken && <S.CopyOnce label="New token" value={ui.newToken} />}
         {tableOrNote(tokens, tokenCols, "No personal tokens.")}
       </S.RegionPanel>
 

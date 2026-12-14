@@ -15,8 +15,12 @@ import {
   mountResponsiveUPlot,
   singlePointMarker,
 } from "./charts/uplotShared";
-import { compareRunColor, COMPARE_RUN_PALETTE_DARK, COMPARE_RUN_PALETTE_LIGHT } from "../lib/comparePalette";
-import { formatChartValue } from "../lib/metricGrouping";
+import {
+  COMPARE_RUN_PALETTE_DARK,
+  COMPARE_RUN_PALETTE_LIGHT,
+  compareRunColor,
+  formatChartValue,
+} from "../lib/metricGrouping";
 import { readThemeMode } from "../lib/useThemeMode";
 import type { RunCompareSeriesData } from "../types";
 

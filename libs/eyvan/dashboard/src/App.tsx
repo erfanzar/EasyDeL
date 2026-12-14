@@ -32,7 +32,7 @@ import {
 import { useAssistantDockState } from "./components/assistantDockState";
 import { crossRegionPolicyLabel } from "./lib/crossRegionPolicy";
 import { useLiveRefresh } from "./lib/useLiveRefresh";
-import { useVisibilityPolling } from "./lib/useVisibilityPolling";
+import { useVisibilityPolling } from "./lib/usePolledResource";
 import type { LogFollowHandlers } from "./pages/WorkloadDetailPage";
 import { accessibleRoute, navigate, parseRoute, type Route, type Section, type SectionAvailability } from "./routing";
 import type * as T from "./types";

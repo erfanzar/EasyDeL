@@ -586,14 +586,22 @@ export function AssistantDock({
         if (ev.conversation_id) chooseConversation(ev.conversation_id);
         return updateAnswer((a) => applyStreamEvent(a, ev));
       }
-      if (ev.type === "draft")
-        return (seen.draft++, append([{ kind: "draft", id: nextId(), draft: ev.draft, status: "pending" }]));
+      if (ev.type === "draft") {
+        seen.draft++;
+        append([{ kind: "draft", id: nextId(), draft: ev.draft, status: "pending" }]);
+        return;
+      }
       if (ev.type === "request") {
         seen.request++;
         append([{ kind: "request", id: nextId(), request: ev.request }]);
-        return patch((p) => ({ requestsRevision: p.requestsRevision + 1 }));
+        patch((p) => ({ requestsRevision: p.requestsRevision + 1 }));
+        return;
       }
-      if (ev.type === "plan") return (seen.plan++, append([{ kind: "plan", id: nextId(), plan: ev.plan }]));
+      if (ev.type === "plan") {
+        seen.plan++;
+        append([{ kind: "plan", id: nextId(), plan: ev.plan }]);
+        return;
+      }
       updateAnswer((a) => applyStreamEvent(a, ev));
       if (ev.type === "done") {
         const late: ChatItem[] = [
@@ -639,7 +647,8 @@ export function AssistantDock({
   };
 
   const stop = () => {
-    const [ctrl, answerId] = [abortRef.current, answerRef.current];
+    const ctrl = abortRef.current;
+    const answerId = answerRef.current;
     abortRef.current = answerRef.current = null;
     ctrl?.abort();
     if (answerId)

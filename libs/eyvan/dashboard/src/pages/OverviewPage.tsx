@@ -7,11 +7,9 @@ import * as Ic from "lucide-react";
 import { useMemo } from "react";
 
 import { ReclaimBadge } from "../components/ReclaimBanner";
-import { Panel } from "../components/ui";
-import { formatMoney, formatRelativeTime, percent } from "../lib/format";
-import { usePolledResource } from "../lib/usePolledResource";
-import type * as T from "../types";
 import * as S from "../components/ui";
+import { formatMoney, formatRelativeTime, percent } from "../lib/format";
+import type * as T from "../types";
 
 interface OverviewPageProps {
   overview: T.OverviewData;
@@ -87,21 +85,14 @@ export function OverviewPage({
   onShowAudit,
   fleetAvailable,
 }: OverviewPageProps) {
-  const govLoader = useMemo(
-    () =>
-      loadGovernanceSummary
-        ? (s: AbortSignal) =>
-            loadGovernanceSummary(s)
-              .then((g) => g?.active_reclaims ?? [])
-              .catch(() => [] as T.ActiveReclaim[])
-        : undefined,
+  const govRes = S.useQuery(
+    (s) =>
+      loadGovernanceSummary!(s)
+        .then((g) => g?.active_reclaims ?? [])
+        .catch(() => [] as T.ActiveReclaim[]),
     [loadGovernanceSummary],
+    { enabled: Boolean(loadGovernanceSummary), rev: refreshRevision },
   );
-  const govRes = usePolledResource<T.ActiveReclaim[]>(govLoader, {
-    enabled: Boolean(govLoader),
-    refreshRevision,
-    initialData: [],
-  });
   const govReclaims = loadGovernanceSummary ? (govRes.data ?? []) : [];
 
   const mergedReclaims = useMemo(
@@ -113,7 +104,8 @@ export function OverviewPage({
     const allActive = workloads.filter((w) => ACTIVE.has(w.status));
     const queuedBands = overview.priorityQueue.filter((b) => b.count > 0);
     const maxWait = queuedBands.length ? Math.max(...queuedBands.map((b) => b.oldestMinutes)) : 0;
-    let [maxQueue, hasQueue] = [1, false];
+    let maxQueue = 1;
+    let hasQueue = false;
     for (const p of overview.queueTrend) {
       if (p.submitted > 0 || p.admitted > 0) hasQueue = true;
       maxQueue = Math.max(maxQueue, p.submitted, p.admitted);
@@ -212,7 +204,7 @@ export function OverviewPage({
       )}
 
       <section className="overview-primary-grid">
-        <Panel
+        <S.Panel
           className="activity-panel"
           title="Recent activity"
           subtitle="Control-plane decisions, newest first"
@@ -251,10 +243,10 @@ export function OverviewPage({
               </div>
             ),
           )}
-        </Panel>
+        </S.Panel>
 
         <div className="overview-side-column">
-          <Panel title="Queue by priority">
+          <S.Panel title="Queue by priority">
             {S.emptyOr(
               view.queuedBands,
               "Nothing is queued",
@@ -278,9 +270,9 @@ export function OverviewPage({
                 </div>
               ),
             )}
-          </Panel>
+          </S.Panel>
 
-          <Panel
+          <S.Panel
             className="alert-panel"
             title="Needs attention"
             actions={
@@ -315,12 +307,12 @@ export function OverviewPage({
                 </div>
               ),
             )}
-          </Panel>
+          </S.Panel>
         </div>
       </section>
 
       <section className="overview-secondary-grid">
-        <Panel
+        <S.Panel
           className="queue-panel"
           title="Submission and admission activity"
           subtitle="Workload events in seven buckets over the last 24 hours"
@@ -365,9 +357,9 @@ export function OverviewPage({
               "No workload submission or admission event occurred in this scope during the selected window.",
             )
           )}
-        </Panel>
+        </S.Panel>
 
-        <Panel
+        <S.Panel
           className="fleet-panel"
           title="Fleet capacity"
           subtitle="Committed resources and pending demand"
@@ -413,7 +405,7 @@ export function OverviewPage({
               {S.progress(view.budgetUsed, "Monthly budget utilization", view.rawBudgetPct > 85 ? "red" : "accent")}
             </div>
           )}
-        </Panel>
+        </S.Panel>
       </section>
 
       <S.RegionPanel

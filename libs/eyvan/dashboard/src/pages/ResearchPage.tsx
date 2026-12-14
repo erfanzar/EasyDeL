@@ -4,18 +4,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { ArrowLeft, ChevronDown, ChevronRight } from "lucide-react";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ErrorState, LoadingState, Panel, ProgressBar, type DataColumn } from "../components/ui";
+import { Fragment, useCallback, useMemo, useState } from "react";
 import {
   ACTIVE_PLAN_REFRESH_MS,
   ACTIVE_PLAN_STATES,
   PlanActions,
   ResearchStateBadge,
   budgetSummary,
-  isOlderReading,
   plural,
   stopReasonLabel,
+  useLivePlan,
 } from "../components/ResearchPlanCard";
+import * as U from "../components/ui";
 import {
   formatChipHours,
   formatChipHoursAgainst,
@@ -23,9 +23,7 @@ import {
   formatDurationSeconds,
   knownPercent,
 } from "../lib/format";
-import { useVisibilityPolling } from "../lib/useVisibilityPolling";
 import type * as T from "../types";
-import * as U from "../components/ui";
 
 export { ACTIVE_PLAN_REFRESH_MS };
 
@@ -103,7 +101,7 @@ export function ResearchPage({
     );
   }, [ordered, st.q, st.state]);
 
-  const columns = useMemo<DataColumn<T.ResearchPlanSummary>[]>(
+  const columns = useMemo<U.DataColumn<T.ResearchPlanSummary>[]>(
     () => [
       U.col("state", "State", (p) => <ResearchStateBadge state={p.state} />),
       U.col("plan", "Plan", (p) => (
@@ -129,8 +127,8 @@ export function ResearchPage({
     [onOpenPlan],
   );
 
-  if (res.error && !plans) return <ErrorState message={res.error.message} onRetry={res.reload} />;
-  if (!plans) return <LoadingState label="Loading research plans" />;
+  if (res.error && !plans) return <U.ErrorState message={res.error.message} onRetry={res.reload} />;
+  if (!plans) return <U.LoadingState label="Loading research plans" />;
 
   return (
     <div className="page-stack">
@@ -143,7 +141,7 @@ export function ResearchPage({
         U.refreshWarn(`Refresh failed; showing the last reading. ${res.error.message}`, res.error, res.reload, {
           role: "alert",
         })}
-      <Panel
+      <U.Panel
         title="Research plans"
         subtitle="Budgeted sets of jobs the assistant proposed. Nothing runs until the owner approves; the plane then submits and iterates them as that owner, within the budget."
         className="data-panel"
@@ -171,7 +169,7 @@ export function ResearchPage({
                 "Ask the assistant to plan a sweep or an experiment; it proposes a budgeted plan for you to approve.",
               ],
         })}
-      </Panel>
+      </U.Panel>
     </div>
   );
 }
@@ -186,56 +184,22 @@ export function ResearchPlanPage(
   },
 ) {
   const { planId, loadPlan, refreshRevision = 0 } = p;
-  const [plan, setPlan] = useState<T.ResearchPlan | null>(null);
-  const [error, setError] = useState<Error | null>(null);
-  const [rev, setRev] = useState(0);
   const [expandedJobs, setExpandedJobs] = useState<Set<number>>(() => new Set());
-  const planRef = useRef<T.ResearchPlan | null>(null),
-    gen = useRef(0),
-    inFlight = useRef<AbortController | null>(null);
-  const active = plan !== null && ACTIVE_PLAN_STATES.has(plan.state);
-
-  useVisibilityPolling(() => setRev((v) => v + 1), ACTIVE_PLAN_REFRESH_MS, active);
-  const show = useCallback((next: T.ResearchPlan) => {
-    if (planRef.current && isOlderReading(next, planRef.current)) return;
-    planRef.current = next;
-    setPlan(next);
-  }, []);
-
-  useEffect(() => {
-    const controller = new AbortController(),
-      ticket = ++gen.current;
-    inFlight.current = controller;
-    const stale = () => controller.signal.aborted || ticket !== gen.current;
-    loadPlan(planId, controller.signal)
-      .then((val) => {
-        if (!stale()) {
-          show(val);
-          setError(null);
-        }
-      })
-      .catch((r: unknown) => {
-        if (!stale()) setError(r instanceof Error ? r : new Error("Unable to load the research plan"));
-      });
-    return () => controller.abort();
-  }, [loadPlan, planId, refreshRevision, rev, show]);
-
-  const invalidate = useCallback(() => {
-    gen.current += 1;
-    inFlight.current?.abort();
-    inFlight.current = null;
-  }, []);
+  const { plan, error, active, show, invalidate, reload, setError } = useLivePlan<T.ResearchPlan>(planId, loadPlan, {
+    initial: null,
+    revision: refreshRevision,
+  });
   const updated = useCallback(
     (next: T.ResearchPlan) => {
       show(next);
       setError(null);
     },
-    [show],
+    [setError, show],
   );
   const notes = useMemo(() => (plan ? keyedNotes(plan.notes) : []), [plan?.notes]);
 
-  if (error && !plan) return <ErrorState message={error.message} onRetry={() => setRev((v) => v + 1)} />;
-  if (!plan) return <LoadingState label="Loading research plan" />;
+  if (error && !plan) return <U.ErrorState message={error.message} onRetry={reload} />;
+  if (!plan) return <U.LoadingState label="Loading research plan" />;
 
   const owner = p.currentSubject === undefined || plan.subject === p.currentSubject,
     elapsed = elapsedSec(plan);
@@ -295,7 +259,7 @@ export function ResearchPlanPage(
         {active && <span>Refresh · {ACTIVE_PLAN_REFRESH_MS / 1000}s</span>}
       </div>
       {error &&
-        U.refreshWarn(`Refresh failed; showing the last reading. ${error.message}`, error, () => setRev((v) => v + 1), {
+        U.refreshWarn(`Refresh failed; showing the last reading. ${error.message}`, error, reload, {
           role: "alert",
         })}
 
@@ -345,7 +309,7 @@ export function ResearchPlanPage(
                   <span>{label}</span>
                   <span className="numeric">{detail}</span>
                 </div>
-                <ProgressBar value={value} label={`${label} used`} tone={tone} />
+                {U.progress(value, `${label} used`, tone)}
               </div>
             );
           })}

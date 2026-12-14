@@ -68,9 +68,10 @@ function parsePairs(value: string, field: string): Record<string, string> {
   if (!value.trim()) return {};
   return Object.fromEntries(
     value.split(",").map((entry) => {
-      const pair = entry.trim(),
-        sep = pair.indexOf("="),
-        [key, val] = [pair.slice(0, sep), pair.slice(sep + 1)];
+      const pair = entry.trim();
+      const sep = pair.indexOf("=");
+      const key = pair.slice(0, sep);
+      const val = pair.slice(sep + 1);
       if (sep < 1 || !key.trim() || !val.trim()) {
         throw new Error(`${field} must contain comma-separated key=value pairs with nonempty keys and values.`);
       }

@@ -34,7 +34,8 @@ export function useModalAccessibility(open: boolean, onClose: () => void, busy =
       if (event.key !== "Tab" || !dialogRef.current) return;
       const focusable = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
       if (!focusable.length) return;
-      const [first, last] = [focusable[0], focusable[focusable.length - 1]];
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
       if (!dialogRef.current.contains(document.activeElement)) {
         event.preventDefault();
         return (event.shiftKey ? last : first).focus();

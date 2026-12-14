@@ -61,7 +61,8 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
   const bind = F.pathBinding(config, onSetPath, onDeletePath);
 
   if (focusSection === "model") {
-    const [model, rawDims] = [F.asObj(config.model), F.asObj(config.sharding).axis_dims];
+    const model = F.asObj(config.model);
+    const rawDims = F.asObj(config.sharding).axis_dims;
     const dims = Array.isArray(rawDims)
       ? [...(rawDims as number[]).slice(0, 6), 1, 1, 1, 1, 1, 1].slice(0, 6)
       : [1, 1, -1, 1, 1, 1];
@@ -76,7 +77,8 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
       })),
     );
     const setAxis = (idx: number, raw: string) => {
-      const [next, n] = [[...dims], Number.parseInt(raw, 10)];
+      const next = [...dims];
+      const n = Number.parseInt(raw, 10);
       next[idx] = Number.isFinite(n) ? n : 1;
       onSetPath(["sharding", "axis_dims"], next);
     };

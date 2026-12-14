@@ -6,10 +6,10 @@
 import * as Ic from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
-import { errorMessage } from "../lib/errorDiagnostics";
-import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
-import type * as T from "../types";
 import * as S from "../components/ui";
+import { errorMessage } from "../lib/errorDiagnostics";
+import { useAsyncAction } from "../lib/usePolledResource";
+import type * as T from "../types";
 
 export interface AssistantSettingsClient {
   listAssistantProviders(signal?: AbortSignal): Promise<T.AssistantProviderList>;
@@ -89,16 +89,16 @@ function ClaudeCodeCard({
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
 
-  const load = useCallback(
-    async (signal: AbortSignal) => {
+  const res = S.useQuery(
+    async (signal) => {
       const value = await client.getClaudeCodeStatus(signal);
       onStatusRef.current(value);
       if (value.logged_in) setLogin((c) => (c ? { ...c, until: null } : c));
       return value;
     },
     [client],
+    { pollMs: login?.until ? pollMs : undefined },
   );
-  const res = usePolledResource(load, { pollMs: login?.until ? pollMs : undefined });
 
   useEffect(() => {
     if (!login?.until) return;
@@ -234,7 +234,8 @@ function ProviderForm({
   const discoverAbort = useRef<AbortController | null>(null);
   const touched = useRef(Boolean(editing));
 
-  const [url, key] = [form.baseUrl.trim(), form.clearKey ? "" : form.apiKey.trim()];
+  const url = form.baseUrl.trim();
+  const key = form.clearKey ? "" : form.apiKey.trim();
   const canDiscover = claudeReady && (!preset.editable_url || Boolean(url)) && (!keyNeeded || Boolean(key) || signIn);
 
   const discover = useCallback(
@@ -519,10 +520,8 @@ export function AssistantProvidersSettings({
     busyId: null as string | null,
   });
   const rowAction = useAsyncAction();
-  const loadProviders = useCallback((s: AbortSignal) => client.listAssistantProviders(s), [client]);
-  const loadPresets = useCallback((s: AbortSignal) => client.listAssistantPresets(s), [client]);
-  const providersRes = usePolledResource(loadProviders);
-  const presetsRes = usePolledResource(loadPresets);
+  const providersRes = S.useQuery((s) => client.listAssistantProviders(s), [client]);
+  const presetsRes = S.useQuery((s) => client.listAssistantPresets(s), [client]);
 
   const list = providersRes.data ?? null;
   const presets = presetsRes.error ? [] : (presetsRes.data ?? null);

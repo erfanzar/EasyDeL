@@ -210,3 +210,28 @@ export function splitMetricKey(key: string): { prefix: string; leaf: string } {
   const i = key.lastIndexOf("/");
   return i <= 0 ? { prefix: "", leaf: key } : { prefix: key.slice(0, i + 1), leaf: key.slice(i + 1) };
 }
+
+export const COMPARE_RUN_PALETTE_DARK = [
+  "#38a3ff",
+  "#9ece6a",
+  "#f7768e",
+  "#bb9af7",
+  "#ff9e64",
+  "#73daca",
+  "#fbbf24",
+  "#7aa2f7",
+];
+export const COMPARE_RUN_PALETTE_LIGHT = [
+  "#0055d4",
+  "#116329",
+  "#cf222e",
+  "#8250df",
+  "#c2410c",
+  "#0e7490",
+  "#b45309",
+  "#047857",
+];
+export const compareRunColor = (index: number, theme: "dark" | "light" = "dark"): string => {
+  const palette = theme === "light" ? COMPARE_RUN_PALETTE_LIGHT : COMPARE_RUN_PALETTE_DARK;
+  return palette[index % palette.length];
+};

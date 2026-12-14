@@ -3,9 +3,40 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 
-import { useVisibilityPolling } from "./useVisibilityPolling";
+/** Invoke `callback` every `intervalMs` while the tab is visible. */
+export function useVisibilityPolling(callback: () => void, intervalMs: number, active = true): void {
+  const savedRef = useRef(callback);
+  savedRef.current = callback;
+  useEffect(() => {
+    if (!active) return;
+    let interval: ReturnType<typeof globalThis.setInterval> | undefined;
+    const tick = () => savedRef.current();
+    const start = () => {
+      interval ??= globalThis.setInterval(tick, intervalMs);
+    };
+    const stop = () => {
+      if (interval === undefined) return;
+      globalThis.clearInterval(interval);
+      interval = undefined;
+    };
+    const onVis = () => {
+      if (globalThis.document?.hidden) {
+        stop();
+      } else {
+        tick();
+        start();
+      }
+    };
+    if (!globalThis.document?.hidden) start();
+    globalThis.document?.addEventListener("visibilitychange", onVis);
+    return () => {
+      stop();
+      globalThis.document?.removeEventListener("visibilitychange", onVis);
+    };
+  }, [intervalMs, active]);
+}
 
 export interface UsePolledResourceOptions<T> {
   enabled?: boolean;
@@ -140,4 +171,34 @@ export function useAsyncAction() {
   }, []);
 
   return { busy, error, setError, clearError: useCallback(() => setError(null), []), run };
+}
+
+/** Keyed `usePolledResource` wrapper that clears stale data/errors whenever `key` changes. */
+export function useKeyedQuery<K, R>(
+  key: K | undefined,
+  load: ((signal: AbortSignal) => Promise<R>) | undefined,
+  fallback: string,
+  opts: { enabled?: boolean; keep?: boolean; deps?: readonly unknown[] } = {},
+) {
+  const { enabled = true, keep = true, deps = [] } = opts;
+  const wrapped = useMemo(
+    () =>
+      enabled && key !== undefined && load
+        ? async (s: AbortSignal) => {
+            try {
+              return { key, data: await load(s), error: null as Error | null };
+            } catch (err) {
+              return { key, data: null as R | null, error: err instanceof Error ? err : new Error(fallback) };
+            }
+          }
+        : undefined,
+    [enabled, fallback, key, load],
+  );
+  const res = usePolledResource(wrapped, { enabled, keepPreviousData: keep, deps });
+  const ok = enabled && key !== undefined && res.data?.key === key;
+  return {
+    data: ok ? res.data!.data : null,
+    error: ok ? res.data!.error : null,
+    errorMessage: ok ? (res.data!.error?.message ?? null) : null,
+  };
 }

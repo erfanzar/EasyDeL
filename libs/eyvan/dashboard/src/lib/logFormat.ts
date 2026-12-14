@@ -359,7 +359,8 @@ export function processLogEntries(entries: EnrichedLogEntry[], options: ProcessL
       if (incomingRank && !matchRow.ranks.includes(incomingRank)) {
         matchRow.ranks.push(incomingRank);
         matchRow.ranks.sort((a, b) => {
-          const [na, nb] = [Number(a.replace(/\D+/g, "")), Number(b.replace(/\D+/g, ""))];
+          const na = Number(a.replace(/\D+/g, ""));
+          const nb = Number(b.replace(/\D+/g, ""));
           return Number.isFinite(na) && Number.isFinite(nb) ? na - nb : a.localeCompare(b);
         });
       }

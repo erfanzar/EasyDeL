@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
 import { formatChipHours, formatDateTime, formatDurationSeconds } from "../lib/format";
-import { useVisibilityPolling } from "../lib/useVisibilityPolling";
+import { useVisibilityPolling } from "../lib/usePolledResource";
 import { routeHash } from "../routing";
 import type { ResearchBudget, ResearchPlanState, ResearchPlanSummary } from "../types";
 import * as U from "./ui";
@@ -207,6 +207,60 @@ export interface ResearchPlanCardProps {
   saved?: boolean;
 }
 
+/** Monotonic, abort-safe plan reader with visibility-aware active polling. */
+export function useLivePlan<T extends ResearchPlanSummary>(
+  planId: string,
+  load: ((id: string, signal: AbortSignal) => Promise<T>) | undefined,
+  opts: { initial: T | null; fallbackErr?: string; revision?: number; onFresh?: (next: T) => void },
+) {
+  const [plan, setPlan] = useState<T | null>(opts.initial);
+  const [error, setError] = useState<Error | null>(null);
+  const planRef = useRef<T | null>(opts.initial);
+  const gen = useRef(0);
+  const inFlight = useRef<AbortController | null>(null);
+  const onFreshRef = useRef(opts.onFresh);
+  onFreshRef.current = opts.onFresh;
+  const fallback = opts.fallbackErr ?? "Unable to load the research plan";
+
+  const show = useCallback((next: T, notify = false) => {
+    if (planRef.current && isOlderReading(next, planRef.current)) return;
+    planRef.current = next;
+    setPlan(next);
+    if (notify) onFreshRef.current?.(next);
+  }, []);
+  const invalidate = useCallback(() => {
+    gen.current += 1;
+    inFlight.current?.abort();
+    inFlight.current = null;
+  }, []);
+  const reload = useCallback(() => {
+    if (!load) return;
+    inFlight.current?.abort();
+    const ctrl = new AbortController();
+    inFlight.current = ctrl;
+    const ticket = ++gen.current;
+    const stale = () => ctrl.signal.aborted || ticket !== gen.current;
+    load(planId, ctrl.signal).then(
+      (val) => {
+        if (stale()) return;
+        show(val, true);
+        setError(null);
+      },
+      (err: unknown) => {
+        if (!stale()) setError(err instanceof Error ? err : new Error(fallback));
+      },
+    );
+  }, [fallback, load, planId, show]);
+
+  useEffect(() => {
+    reload();
+    return invalidate;
+  }, [invalidate, opts.revision, reload]);
+  const active = Boolean(load && plan && ACTIVE_PLAN_STATES.has(plan.state));
+  useVisibilityPolling(reload, ACTIVE_PLAN_REFRESH_MS, active);
+  return { plan, error, active, show, invalidate, reload, setError };
+}
+
 export function ResearchPlanCard({
   plan,
   canApprove,
@@ -217,54 +271,17 @@ export function ResearchPlanCard({
   refresh,
   saved = false,
 }: ResearchPlanCardProps) {
-  const [current, setCurrent] = useState(plan);
-  const currentRef = useRef(plan);
   const [known, setKnown] = useState(!saved);
-  const [readFailed, setReadFailed] = useState(false);
-  const generation = useRef(0);
-  const inFlight = useRef<AbortController | null>(null);
-  const onUpdatedRef = useRef(onUpdated);
-  onUpdatedRef.current = onUpdated;
-
-  const show = useCallback((next: ResearchPlanSummary, notify: boolean) => {
-    if (isOlderReading(next, currentRef.current)) return;
-    currentRef.current = next;
-    setCurrent(next);
-    if (notify) onUpdatedRef.current?.(next);
-  }, []);
-  useEffect(() => show(plan, false), [plan, show]);
-
-  const invalidate = useCallback(() => {
-    generation.current += 1;
-    inFlight.current?.abort();
-    inFlight.current = null;
-  }, []);
-
-  const read = useCallback(() => {
-    if (!refresh) return;
-    inFlight.current?.abort();
-    const controller = new AbortController();
-    inFlight.current = controller;
-    const ticket = ++generation.current;
-    const stale = () => controller.signal.aborted || ticket !== generation.current;
-    refresh(plan.id, controller.signal).then(
-      (fresh) => {
-        if (stale()) return;
-        show(fresh, true);
-        setKnown(true);
-        setReadFailed(false);
-      },
-      () => !stale() && setReadFailed(true),
-    );
-  }, [plan.id, refresh, show]);
-
-  useEffect(() => {
-    read();
-    return invalidate;
-  }, [read, invalidate]);
-  useVisibilityPolling(read, ACTIVE_PLAN_REFRESH_MS, Boolean(refresh) && ACTIVE_PLAN_STATES.has(current.state));
-
-  const unknown = !known && (readFailed || !refresh);
+  const live = useLivePlan(plan.id, refresh, {
+    initial: plan,
+    onFresh: (fresh) => {
+      setKnown(true);
+      onUpdated?.(fresh);
+    },
+  });
+  useEffect(() => live.show(plan, false), [plan, live.show]);
+  const current = live.plan ?? plan;
+  const unknown = !known && (live.error !== null || !refresh);
   const readAt = current.updated_at ?? current.created_at;
   const settled = !ACTIVE_PLAN_STATES.has(current.state) && current.state !== "proposed";
 
@@ -287,7 +304,7 @@ export function ResearchPlanCard({
       {unknown && (
         <p className="research-stale" role="status">
           Couldn't read this plan's current state; showing it as {planStateLabel(current.state)} at{" "}
-          {readAt ? formatDateTime(readAt) : "an unknown time"}.{refresh && <> {U.tb("Retry", read)}</>}
+          {readAt ? formatDateTime(readAt) : "an unknown time"}.{refresh && <> {U.tb("Retry", live.reload)}</>}
         </p>
       )}
       <dl className="research-card-facts">
@@ -322,11 +339,11 @@ export function ResearchPlanCard({
         approve={approve}
         stop={stop}
         stateKnown={known}
-        onActionStart={invalidate}
+        onActionStart={live.invalidate}
         onUpdated={(updated) => {
-          show(updated, true);
+          live.show(updated, true);
+          live.setError(null);
           setKnown(true);
-          setReadFailed(false);
         }}
       />
       <a className="text-button research-card-link" href={routeHash({ section: "research", planId: current.id })}>

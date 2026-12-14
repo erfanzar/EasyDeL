@@ -6,12 +6,11 @@
 import * as Ic from "lucide-react";
 import { useId, useMemo, useState, type FormEvent } from "react";
 
-import { ModalShell, Panel } from "../components/ui";
+import * as S from "../components/ui";
 import { crossRegionPolicyLabel, normalizeCrossRegionTransferPolicy } from "../lib/crossRegionPolicy";
 import { formatDateTime, formatMoney, percent } from "../lib/format";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "../components/ui";
 
 interface BudgetsPageProps {
   budgets: T.Budget[];
@@ -76,7 +75,8 @@ const hint = (cls: string, text: string, extra?: Record<string, string>) => (
 );
 
 function parseBudget(orgId: string, projectId: string, f: FormDict): T.BudgetPutInput | string {
-  const [limit, alertThresholds] = [Number(f.limit), S.csv(f.thresholds).map(Number)];
+  const limit = Number(f.limit);
+  const alertThresholds = S.csv(f.thresholds).map(Number);
   if (!Number.isFinite(limit) || limit < 0) return "Budget limit must be a non-negative number.";
   if (alertThresholds.some((v) => !Number.isFinite(v) || v <= 0 || v > 1))
     return "Alert thresholds must be fractions in (0, 1], e.g. 0.5, 0.8, 0.95.";
@@ -251,7 +251,7 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
         : "Configure project scheduling policy";
 
   return (
-    <ModalShell
+    <S.ModalShell
       open
       className={isB ? "modal modal-narrow" : "modal"}
       title={title}
@@ -282,7 +282,7 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
           ),
         )}
       </form>
-    </ModalShell>
+    </S.ModalShell>
   );
 }
 
@@ -350,11 +350,9 @@ export function BudgetsPage(props: BudgetsPageProps) {
   const policyOp = useAsyncAction();
   const [modal, setModal] = useState<ModalState | null>(null);
 
-  const [canEditBudget, canEditFull, canEditCr] = [
-    props.canManageProject && Boolean(onSaveBudget),
-    props.canManageProject && Boolean(onPolicyUpdate),
-    props.canManageProject && Boolean(onCr || onPolicyUpdate),
-  ];
+  const canEditBudget = props.canManageProject && Boolean(onSaveBudget);
+  const canEditFull = props.canManageProject && Boolean(onPolicyUpdate);
+  const canEditCr = props.canManageProject && Boolean(onCr || onPolicyUpdate);
 
   const mutatePolicy = async (p: T.SchedulingPolicy, fn: () => Promise<unknown>) => {
     setPendingId(p.id);
@@ -371,7 +369,9 @@ export function BudgetsPage(props: BudgetsPageProps) {
     const over = budgets.filter((b) => b.forecast !== undefined && b.forecast > b.limit).length;
     const pct = (v?: number) =>
       org && v !== undefined && org.limit > 0 ? Math.round((v / org.limit) * 100) : undefined;
-    const [sPct, fPct, hasFc] = [pct(org?.spent) ?? 0, pct(org?.forecast), org?.forecast !== undefined];
+    const sPct = pct(org?.spent) ?? 0;
+    const fPct = pct(org?.forecast);
+    const hasFc = org?.forecast !== undefined;
     return [
       [
         "Scoped spend",
@@ -496,12 +496,12 @@ export function BudgetsPage(props: BudgetsPageProps) {
               )}
           </div>
           {budgets.length === 0 ? (
-            <Panel>
+            <S.Panel>
               {S.empty(
                 "No budgets configured for this scope",
                 "Define project or organization budgets to enforce spend limits and alert thresholds.",
               )}
-            </Panel>
+            </S.Panel>
           ) : (
             <div className="budget-card-list">
               {budgets.map((b) => renderBudgetCard(b, canEditBudget, () => setModal({ kind: "budget", target: b })))}
@@ -509,7 +509,7 @@ export function BudgetsPage(props: BudgetsPageProps) {
           )}
         </div>
 
-        <Panel className="priority-policy-panel" title="Priority bands" subtitle="Admission and preemption order">
+        <S.Panel className="priority-policy-panel" title="Priority bands" subtitle="Admission and preemption order">
           <ol className="priority-band-list">
             {BANDS.map(([rank, val, tone, desc, label]) => (
               <li key={val}>
@@ -531,10 +531,10 @@ export function BudgetsPage(props: BudgetsPageProps) {
               </span>
             </div>
           ))}
-        </Panel>
+        </S.Panel>
       </section>
 
-      <Panel
+      <S.Panel
         className="data-panel"
         title="Scheduling policies"
         subtitle="Versioned rules applied by admission and placement"
@@ -554,7 +554,7 @@ export function BudgetsPage(props: BudgetsPageProps) {
           "Default admission and placement rules apply until a project policy is created.",
           "data-table policies-table",
         )}
-      </Panel>
+      </S.Panel>
 
       {modalOpen && (
         <ConfigModal

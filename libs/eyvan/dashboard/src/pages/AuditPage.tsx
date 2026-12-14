@@ -63,10 +63,15 @@ export function AuditPage({
   const [copiedKey, copy] = S.useCopied(onAction, 1600);
 
   const { latestEvent, latestSequence } = useMemo(() => {
-    let [latest, latestMs, seq] = [undefined as AuditEvent | undefined, -Infinity, 0];
+    let latest: AuditEvent | undefined;
+    let latestMs = -Infinity;
+    let seq = 0;
     for (const e of events) {
       const ms = Date.parse(e.timestamp);
-      if (ms > latestMs) [latest, latestMs] = [e, ms];
+      if (ms > latestMs) {
+        latest = e;
+        latestMs = ms;
+      }
       if ((e.sequence ?? 0) > seq) seq = e.sequence ?? 0;
     }
     return { latestEvent: latest, latestSequence: seq };

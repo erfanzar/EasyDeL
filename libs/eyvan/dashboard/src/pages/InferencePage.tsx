@@ -4,19 +4,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { useCallback, useMemo } from "react";
+import { useMemo } from "react";
 
 import { workloadStatus } from "../api/client";
-import { CopyOnce, LoadingState, Panel } from "../components/ui";
 import {
   InferenceDeploymentDrawer,
   type InferenceDeploymentDraftPrefill,
 } from "../components/InferenceDeploymentDrawer";
+import * as S from "../components/ui";
 import { WorkflowRerunDrawer } from "../components/WorkflowRerunDrawer";
 import { formatDateTime } from "../lib/format";
-import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
+import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "../components/ui";
 import { WorkflowVisibilityPill } from "./WorkflowsPage";
 
 export interface AttachEvalsTarget {
@@ -112,7 +111,8 @@ export function extractServeSummary(
   const d = S.asMap(cfg.sharding).axis_dims;
   const dims = Array.isArray(d) ? (d as unknown[]) : null;
   const es = S.asMap(cfg.esurge);
-  const [rt, ps] = [S.asMap(es.runtime), S.asMap(es.parsing)];
+  const rt = S.asMap(es.runtime);
+  const ps = S.asMap(es.parsing);
   const rawMax = rt.max_model_len ?? es.max_model_len;
   const hw = detail.latest_revision.hardware;
   return {
@@ -184,17 +184,19 @@ export function InferencePage(p: InferencePageProps) {
   });
   const [copiedId, copy] = S.useCopied(p.onNotify);
   const action = useAsyncAction();
-  const loadServe = useCallback(
-    (sig: AbortSignal) => loadServeBundle(p.loadWorkflows, p.loadWorkflowDetail, sig),
+  const serveRes = S.useQuery(
+    (sig) => loadServeBundle(p.loadWorkflows, p.loadWorkflowDetail, sig),
     [p.loadWorkflowDetail, p.loadWorkflows],
+    { rev: refreshRevision },
   );
-  const serveRes = usePolledResource(loadServe, { refreshRevision });
-  const depRes = usePolledResource(p.loadInferenceDeployments, { refreshRevision, pollMs: 5000 });
-  const [workflows, detailsById, deployments] = [
-    serveRes.data?.items ?? [],
-    serveRes.data?.details ?? {},
-    depRes.data ?? [],
-  ];
+  const depRes = S.useQuery((sig) => p.loadInferenceDeployments!(sig), [p.loadInferenceDeployments], {
+    enabled: Boolean(p.loadInferenceDeployments),
+    rev: refreshRevision,
+    pollMs: 5000,
+  });
+  const workflows = serveRes.data?.items ?? [];
+  const detailsById = serveRes.data?.details ?? {};
+  const deployments = depRes.data ?? [];
   const openNewFleet = (prefill: InferenceDeploymentDraftPrefill | null = null) => {
     patchSt({ drawer: { prefill } });
     void p
@@ -212,10 +214,12 @@ export function InferencePage(p: InferencePageProps) {
       wf.id,
       async () => {
         const detail = await getDetail(wf.id);
-        const [s, rev] = [extractServeSummary(detail, wf), detail.latest_revision];
+        const s = extractServeSummary(detail, wf);
+        const rev = detail.latest_revision;
         const es = S.asMap(unwrapElarge(rev.elarge_config).esurge);
         const rt = S.asMap(es.runtime);
-        const [rawMax, rawSeqs] = [rt.max_model_len ?? es.max_model_len, rt.max_num_seqs ?? es.max_num_seqs];
+        const rawMax = rt.max_model_len ?? es.max_model_len;
+        const rawSeqs = rt.max_num_seqs ?? es.max_num_seqs;
         openNewFleet({
           name: wf.name,
           description: wf.description,
@@ -288,10 +292,17 @@ export function InferencePage(p: InferencePageProps) {
       m.run += s.total_running_requests;
       m.wait += s.total_waiting_requests;
       m.tok += s.total_tokens_per_second;
-      if (s.mean_prefix_hit_rate != null) [m.hit, m.hn] = [m.hit + s.mean_prefix_hit_rate, m.hn + 1];
-      if (s.mean_ttft_ms != null) [m.ttft, m.tn] = [m.ttft + s.mean_ttft_ms, m.tn + 1];
+      if (s.mean_prefix_hit_rate != null) {
+        m.hit += s.mean_prefix_hit_rate;
+        m.hn += 1;
+      }
+      if (s.mean_ttft_ms != null) {
+        m.ttft += s.mean_ttft_ms;
+        m.tn += 1;
+      }
     }
-    const [hit, ttft] = [m.hn ? m.hit / m.hn : null, m.tn ? m.ttft / m.tn : null];
+    const hit = m.hn ? m.hit / m.hn : null;
+    const ttft = m.tn ? m.ttft / m.tn : null;
     const fStats: S.StatRow[] = [
       [
         "Ready Replicas",
@@ -541,7 +552,7 @@ export function InferencePage(p: InferencePageProps) {
           {S.uiBtn(Ic.Target, "Open Eval Studio", () => p.onAttachEvals({}))}
         </div>
       </section>
-      {st.createdKey && <CopyOnce label={`Shared API Key for ${st.createdKey.slug}`} value={st.createdKey.apiKey} />}
+      {st.createdKey && <S.CopyOnce label={`Shared API Key for ${st.createdKey.slug}`} value={st.createdKey.apiKey} />}
       {S.errCard(serveRes.errorMessage ?? action.error, "Unable to load inference state")}
       {p.loadInferenceDeployments &&
         deployments.length > 0 &&
@@ -553,7 +564,7 @@ export function InferencePage(p: InferencePageProps) {
           subtitle="Spot-resilient multi-replica fleets behind prefix-aware /inference/v1 routing"
         >
           {depRes.loading && deployments.length === 0 ? (
-            <LoadingState label="Loading managed inference fleets" />
+            <S.LoadingState label="Loading managed inference fleets" />
           ) : (
             S.emptyOr(
               deployments,
@@ -578,7 +589,7 @@ export function InferencePage(p: InferencePageProps) {
           <div className="inf-endpoint-grid">{servingWorkloads.slice(0, 8).map(renderServing)}</div>
         </section>
       )}
-      <Panel
+      <S.Panel
         className="data-panel"
         title="Saved eSurge Serve Workflows"
         subtitle="Reusable eLarge serving templates with sharding, context length, and parsers"
@@ -588,7 +599,7 @@ export function InferencePage(p: InferencePageProps) {
         }
       >
         {serveRes.loading && workflows.length === 0 ? (
-          <LoadingState label="Loading inference workflows" />
+          <S.LoadingState label="Loading inference workflows" />
         ) : filteredWorkflows.length === 0 ? (
           <div className="inf-quiet-empty">
             <span>
@@ -603,7 +614,7 @@ export function InferencePage(p: InferencePageProps) {
         ) : (
           <div className="wf-card-grid">{filteredWorkflows.map(renderWorkflow)}</div>
         )}
-      </Panel>
+      </S.Panel>
       {st.rerun && (
         <WorkflowRerunDrawer
           open

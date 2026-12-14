@@ -365,6 +365,7 @@ export function DataTable<R>(p: {
   rowKey: (row: R, index: number) => string;
   onRowClick?: (row: R) => void;
   rowClassName?: (row: R) => string | undefined;
+  rowTestId?: (row: R) => string | undefined;
   sort?: TableSortState<string>;
   emptyTitle?: string;
   emptyDetail?: string;
@@ -412,6 +413,7 @@ export function DataTable<R>(p: {
           {p.rows.map((row, index) => (
             <tr
               key={p.rowKey(row, index)}
+              data-testid={p.rowTestId?.(row)}
               className={cx(p.onRowClick && "clickable-row", p.rowClassName?.(row)) || undefined}
               onClick={p.onRowClick ? () => p.onRowClick!(row) : undefined}
             >
@@ -1017,7 +1019,7 @@ export const badge = (
   chip?: boolean,
   dot?: boolean,
 ) => <StatusBadge value={value} tone={tone} chip={chip} dot={dot} />;
-export const progress = (value: number, label: string, tone?: Parameters<typeof ProgressBar>[0]["tone"]) => (
+export const progress = (value: number | null, label: string, tone?: Parameters<typeof ProgressBar>[0]["tone"]) => (
   <ProgressBar value={value} label={label} tone={tone} />
 );
 export const RunStatusBadge = ({ status }: { status: string }) => statusPill(status);
@@ -1149,12 +1151,18 @@ export function chartCell(
 }
 
 export type KvRow = readonly [string, ReactNode, (boolean | string)?, string?] | false | null | undefined;
-export const kvList = (rows: KvRow[], cls = "storage-kv") => (
-  <dl className={cls}>
+export const kvList = (
+  rows: readonly KvRow[],
+  cls = "storage-kv",
+  o?: { aria?: string; itemCls?: string; tip?: boolean },
+) => (
+  <dl className={cls} aria-label={o?.aria}>
     {rows.map((r) =>
       r ? (
-        <div key={r[0]}>
-          <dt className={r[3]}>{r[0]}</dt>
+        <div key={r[0]} className={o?.itemCls}>
+          <dt className={r[3]} title={o?.tip ? r[0] : undefined}>
+            {r[0]}
+          </dt>
           <dd className={typeof r[2] === "string" ? r[2] : r[2] ? "monospace" : undefined}>{r[1]}</dd>
         </div>
       ) : null,
@@ -1165,16 +1173,7 @@ export const kvGrid = (
   cls: string,
   items: ReadonlyArray<readonly [string, ReactNode, string?]>,
   o?: { aria?: string; itemCls?: string },
-) => (
-  <dl className={cls} aria-label={o?.aria}>
-    {items.map(([k, v, dd]) => (
-      <div key={k} className={o?.itemCls}>
-        <dt title={k}>{k}</dt>
-        <dd className={dd}>{v}</dd>
-      </div>
-    ))}
-  </dl>
-);
+) => kvList(items, cls, { ...o, tip: true });
 
 export function accordionBtn(
   open: boolean,
@@ -1316,9 +1315,11 @@ export const tbl = <R,>(
   rowKey: (r: R, i: number) => string,
   o: {
     rowCls?: (r: R) => string | undefined;
+    rowTestId?: (r: R) => string | undefined;
     sort?: TableSortState<string>;
     onClick?: (r: R) => void;
     cls?: string;
+    rawCls?: boolean;
     wrapCls?: string;
     empty?: readonly [string, string];
   } = {},
@@ -1328,9 +1329,10 @@ export const tbl = <R,>(
     columns={columns}
     rowKey={rowKey}
     rowClassName={o.rowCls}
+    rowTestId={o.rowTestId}
     sort={o.sort}
     onRowClick={o.onClick}
-    className={o.cls ? `data-table ${o.cls}` : "data-table"}
+    className={o.rawCls ? o.cls : o.cls ? `data-table ${o.cls}` : "data-table"}
     wrapClassName={o.wrapCls ?? "table-scroll"}
     emptyTitle={o.empty?.[0]}
     emptyDetail={o.empty?.[1]}
@@ -1343,17 +1345,14 @@ export const table = <R,>(
   emptyTitle?: string,
   emptyDetail?: string,
   className?: string,
-) => (
-  <DataTable
-    rows={rows}
-    columns={columns}
-    rowKey={rowKey}
-    className={className}
-    wrapClassName="table-scroll"
-    emptyTitle={emptyTitle}
-    emptyDetail={emptyDetail}
-  />
-);
+  rowTestId?: (r: R) => string | undefined,
+) =>
+  tbl(rows, columns, rowKey, {
+    cls: className,
+    rawCls: true,
+    rowTestId,
+    empty: emptyTitle ? [emptyTitle, emptyDetail ?? ""] : undefined,
+  });
 
 export const formErr = (error?: string | null, pad?: boolean) =>
   error ? (

@@ -7,12 +7,11 @@ import * as Icon from "lucide-react";
 import { useCallback, useMemo, useState, type FormEvent } from "react";
 
 import { ErrorCard, type ErrorCardAction } from "../components/ErrorCard";
-import { FilterBar, LoadingState } from "../components/ui";
+import * as S from "../components/ui";
 import { groupQuotaFailures } from "../lib/errorDiagnostics";
 import { formatAgeSeconds, formatDateTime } from "../lib/format";
-import { usePolledResource } from "../lib/usePolledResource";
+import { useKeyedQuery } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "../components/ui";
 
 export interface QuotaLoadOptions {
   refresh?: boolean;
@@ -159,30 +158,6 @@ const ZONE_COLS = S.cols<ZoneRow>([
   ],
 ]);
 
-function useScopedResource<L, R>(
-  key: L | undefined,
-  load: ((s: AbortSignal) => Promise<R>) | undefined,
-  fallback: string,
-  keep: boolean,
-) {
-  const wrapped = useMemo(
-    () =>
-      key && load
-        ? async (s: AbortSignal) => {
-            try {
-              return { key, data: await load(s), error: null as Error | null };
-            } catch (err) {
-              return { key, data: null as R | null, error: err instanceof Error ? err : new Error(fallback) };
-            }
-          }
-        : undefined,
-    [fallback, key, load],
-  );
-  const res = usePolledResource(wrapped, { keepPreviousData: keep });
-  const ok = key !== undefined && res.data?.key === key;
-  return { data: ok ? res.data!.data : null, error: ok ? res.data!.error : null };
-}
-
 export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNotify }: CapacityPageProps) {
   const [qs, setQs] = useState<QState>(() => initQ(loadQuota));
   const [ui, patchUi, setUi] = S.useForm({ customOpen: false, customInput: "", showAllHistory: false });
@@ -206,12 +181,12 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
     },
     [loadQuota, scoped.project, scoped.refresh, scoped.tick],
   );
-  const { data: snap, error } = useScopedResource(loadQuota, runQuota, "Unable to read provider quota", true);
-  const { data: events, error: historyError } = useScopedResource(
+  const { data: snap, error } = useKeyedQuery(loadQuota, runQuota, "Unable to read provider quota", { keep: true });
+  const { data: events, error: historyError } = useKeyedQuery(
     loadCapacityEvents,
     loadCapacityEvents,
     "Unable to read capacity history",
-    false,
+    { keep: false },
   );
 
   const activeProject = scoped.project ?? snap?.project ?? null;
@@ -258,10 +233,8 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
     const accels = [
       ...new Set(entries.filter((e) => f.gen === "all" || e.generation === f.gen).map((e) => e.accelerator_type)),
     ].sort();
-    const [effGen, effFits] = [
-      f.gen === "all" || gens.includes(f.gen) ? f.gen : "all",
-      f.fit === "any" || accels.includes(f.fit) ? f.fit : "any",
-    ];
+    const effGen = f.gen === "all" || gens.includes(f.gen) ? f.gen : "all";
+    const effFits = f.fit === "any" || accels.includes(f.fit) ? f.fit : "any";
     const q = f.q.trim().toLowerCase();
     const selRows = entries.filter(
       (e) =>
@@ -316,7 +289,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
   if (!error && !snap)
     return (
       <div className="page-stack">
-        <LoadingState label="Reading provider quota" detail={LOAD_DETAIL} />
+        <S.LoadingState label="Reading provider quota" detail={LOAD_DETAIL} />
       </div>
     );
 
@@ -484,7 +457,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
         <>
           {S.statGrid(stats, "metric-grid metric-grid-four", "Quota summary")}
           <S.RegionPanel ariaLabel="Free capacity by zone">
-            <FilterBar className="table-toolbar quota-toolbar">
+            <S.FilterBar className="table-toolbar quota-toolbar">
               <div className="filter-group">
                 {S.searchBox(f.q, setFK("q"), "Filter by zone or region", "Zone or region")}
                 {S.srSel("Filter by purchase class", f.cls, setFK("cls"), CLASS_OPTS)}
@@ -517,7 +490,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
                   S.uiBtn(Icon.FilterX, "Clear", () => setF((p) => ({ ...INIT_F, sort: p.sort })), "ghost-sm")}
               </div>
               {quotaCount(measured.length)}
-            </FilterBar>
+            </S.FilterBar>
             {S.table(
               measured,
               MEASURED_COLS,

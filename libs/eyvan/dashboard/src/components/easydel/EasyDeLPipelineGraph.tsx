@@ -53,7 +53,10 @@ function formatAxisDims(dims: unknown) {
   return parts.length ? parts.join(" · ") : "1× single";
 }
 
-const [CANVAS_W, CANVAS_H, NODE_W, NODE_H] = [1080, 406, 232, 152];
+const CANVAS_W = 1080;
+const CANVAS_H = 406;
+const NODE_W = 232;
+const NODE_H = 152;
 const NODES = rows(`code|18|26|Code & Libraries|wf-node-code
 hooks|18|224|Imports & Python Hooks|wf-node-hook
 model|288|26|Model & Sharding|wf-node-model
@@ -87,10 +90,14 @@ const ln = (text: string, hl?: EdgeKind, label?: string): CardLine => ({ text, h
 function bezierPath(fromId: WorkflowNodeId, toId: WorkflowNodeId) {
   const [[fx, fy], [tx, ty]] = [COORDS[fromId], COORDS[toId]];
   if (fx === tx) {
-    const [x, y1, cy] = [fx + NODE_W / 2, fy + NODE_H, (fy + NODE_H + ty) / 2];
+    const x = fx + NODE_W / 2;
+    const y1 = fy + NODE_H;
+    const cy = (fy + NODE_H + ty) / 2;
     return { d: `M ${x} ${y1} C ${x} ${cy}, ${x} ${cy}, ${x} ${ty}`, midX: x, midY: cy };
   }
-  const [x1, y1, y2] = [fx + NODE_W, fy + NODE_H / 2, ty + NODE_H / 2];
+  const x1 = fx + NODE_W;
+  const y1 = fy + NODE_H / 2;
+  const y2 = ty + NODE_H / 2;
   const dx = Math.max(40, (tx - x1) * 0.48);
   return {
     d: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${tx - dx} ${y2}, ${tx} ${y2}`,
@@ -116,7 +123,8 @@ function buildGraphModel(p: EasyDeLPipelineGraphProps) {
   const rewardHooks = hooks.filter((h) => h.target === "reward_func" || h.target === "env_factory");
   const hasTrain = actions.some((a) => a.name === "train") || Object.keys(tr).length > 0;
   const hasStage2 = Boolean(evalAct || serveAct || customSteps.length);
-  const [pkgs, imps] = [rt.extra_packages, rt.python_imports];
+  const pkgs = rt.extra_packages;
+  const imps = rt.python_imports;
   const primary: WorkflowNodeId = hasTrain ? "train" : "stage2";
 
   const tailEdge: EdgeRow = hasTrain
