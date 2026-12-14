@@ -8,6 +8,7 @@ import { useEffect, type FormEvent, type ReactNode } from "react";
 
 import * as U from "../components/ui";
 import * as Oidc from "./oidc";
+import { serverIdentity } from "./oidc";
 import { AcceptInviteScreen, AuthState, TeamLoginScreen, takeInviteTokenFromLocation } from "./TeamAuth";
 
 export function AuthGate({ children }: { children: ReactNode }) {
@@ -36,7 +37,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
     Oidc.absorbLocalCredentialFromLocation();
     const startRev = Oidc.authRevision();
     Promise.all([Oidc.loadRuntimeOidcConfig(), Oidc.loadTeamState()])
-      .then(() => Oidc.serverIdentity())
+      .then(() => serverIdentity())
       .then((server) => {
         const resolved = Oidc.isTeamSession() ? Oidc.currentIdentity() : server;
         if (!cancelled && Oidc.authRevision() === startRev) patch((c) => ({ identity: c.identity ?? resolved }));
