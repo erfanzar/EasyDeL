@@ -83,6 +83,7 @@ class TestSDPOConfig:
             max_prompt_length=512,
             max_completion_length=512,
             num_generations=8,
+            full_logit_distillation=True,
             temperature=0.9,
         )
         assert cfg.num_generations == 8
@@ -138,7 +139,6 @@ def test_full_vocab_sdpo_topk_tail_matches_bucketed_kl():
         distillation_type="kl",
         distillation_topk=2,
         distillation_add_tail=True,
-        distillation_clip=None,
     )
 
     teacher_log_probs = jax.nn.log_softmax(teacher_logits, axis=-1)

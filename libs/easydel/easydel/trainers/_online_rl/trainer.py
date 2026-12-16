@@ -924,6 +924,8 @@ class OnlineActorCriticTrainer(PPOTrainer):
             has_action = jnp.any(action_mask.astype(jnp.bool_), axis=1)
             last_mask = last_mask.at[rows, last_indices].set(has_action.astype(jnp.float32))
             normalized["done_mask"] = last_mask
+        if getattr(self.arguments, "whiten_rewards", False):
+            rewards = self._masked_whiten(rewards, action_mask, shift_mean=False)
         learner_batch = {
             "input_ids": input_ids,
             "attention_mask": attention_mask,

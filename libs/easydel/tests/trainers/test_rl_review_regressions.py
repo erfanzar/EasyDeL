@@ -360,7 +360,7 @@ def test_rl_c3_grpo_passes_dynamic_prompt_length_to_logp_helpers():
         esurge_importance_sampling_correction=False,
         log_completions=False,
     )
-    trainer.num_generations = 1
+    trainer.num_generations = 2
     trainer.num_iterations = 2
     trainer.steps_per_generation = 1
     trainer.scale_rewards = "group"
@@ -398,31 +398,31 @@ def test_rl_c3_grpo_passes_dynamic_prompt_length_to_logp_helpers():
     # Actual prompt width is 6 (> configured max_prompt_length=4)!
     prompt_ids = jnp.asarray([[1, 2, 3, 4, 5, 6]], dtype=jnp.int32)
     prompt_mask = jnp.ones((1, 6), dtype=jnp.int32)
-    comp_ids = jnp.asarray([[7, 8, 2]], dtype=jnp.int32)
-    comp_mask = jnp.ones((1, 3), dtype=jnp.int32)
+    comp_ids = jnp.asarray([[7, 8, 2], [8, 7, 2]], dtype=jnp.int32)
+    comp_mask = jnp.ones((2, 3), dtype=jnp.int32)
 
     trainer.rollout = lambda **kw: GenerationResults(
-        generation_results=["ok"],
+        generation_results=["ok", "ok"],
         prompt_ids=prompt_ids,
         prompt_mask=prompt_mask,
-        sequences=jnp.concatenate([prompt_ids, comp_ids], axis=1),
+        sequences=jnp.concatenate([prompt_ids.repeat(2, 0), comp_ids], axis=1),
         completion_ids=comp_ids,
         completion_mask=comp_mask,
         decoded_prompts=["p"],
-        completion_prompts=["p"],
-        text=["ok"],
-        raw_text=["ok"],
+        completion_prompts=["p", "p"],
+        text=["ok", "ok"],
+        raw_text=["ok", "ok"],
     )
 
     def _ref_logps(gs, go, ids, mask, model_kwargs=None, *, prompt_length=None, **kw):
         del gs, go, ids, mask, model_kwargs, kw
         captured["ref_prompt_length"] = prompt_length
-        return jnp.zeros((1, 3), dtype=jnp.float32)
+        return jnp.zeros((2, 3), dtype=jnp.float32)
 
     def _state_logps(gs, go, ids, mask, model_kwargs=None, *, prompt_length=None, **kw):
         del gs, go, ids, mask, model_kwargs, kw
         captured["old_prompt_length"] = prompt_length
-        return jnp.zeros((1, 3), dtype=jnp.float32)
+        return jnp.zeros((2, 3), dtype=jnp.float32)
 
     trainer.compute_refmodel_logps = _ref_logps
     trainer.compute_state_logps = _state_logps
@@ -1486,7 +1486,6 @@ def test_rl_h7_m8_l1_sdpo_topk_jsd_rich_feedback_and_chunked_full_vocab():
         distillation_type="jsd",
         distillation_topk=2,
         distillation_add_tail=True,
-        distillation_clip=None,
     )
     kl_tail, _, _ = _full_vocab_sdpo_loss(
         student_logits=student_logits,
@@ -1495,7 +1494,6 @@ def test_rl_h7_m8_l1_sdpo_topk_jsd_rich_feedback_and_chunked_full_vocab():
         distillation_type="kl",
         distillation_topk=2,
         distillation_add_tail=True,
-        distillation_clip=None,
     )
     jsd_zero, _, _ = _full_vocab_sdpo_loss(
         student_logits=teacher_logits,
@@ -1504,7 +1502,6 @@ def test_rl_h7_m8_l1_sdpo_topk_jsd_rich_feedback_and_chunked_full_vocab():
         distillation_type="jsd",
         distillation_topk=2,
         distillation_add_tail=True,
-        distillation_clip=None,
     )
     assert float(jsd_tail[0, 0]) > 0.0
     assert float(jsd_tail[0, 0]) < float(kl_tail[0, 0])

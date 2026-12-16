@@ -66,7 +66,7 @@ from ..training_utils import (
     update_state_respectfully,
 )
 from .loss_groups import LOSS_GROUP_IDS_KEY, LOSS_TOKEN_WEIGHTS_KEY
-from .loss_utils import fused_kl_vocab_parallel, resolve_kl_direction
+from .loss_utils import fused_kl_vocab_parallel, resolve_kl_direction, topk_xent_entropy
 
 logger = get_logger(__name__)
 
@@ -302,38 +302,9 @@ def _per_token_topk_xent(
     top_teacher_log_probs, top_indices = jax.lax.top_k(teacher_log_probs, k)
     top_student_log_probs = jnp.take_along_axis(student_log_probs, top_indices, axis=-1)
 
-    if add_tail and k < vocab_size:
-        top_teacher_probs = jnp.exp(top_teacher_log_probs)
-        top_student_probs = jnp.exp(top_student_log_probs)
-        eps = jnp.asarray(1e-7, dtype=jnp.float32)
-        teacher_tail_prob = jnp.clip(1.0 - jnp.sum(top_teacher_probs, axis=-1, keepdims=True), eps, 1.0)
-        student_tail_prob = jnp.clip(1.0 - jnp.sum(top_student_probs, axis=-1, keepdims=True), eps, 1.0)
-        t_lp = jnp.concatenate([top_teacher_log_probs, jnp.log(teacher_tail_prob)], axis=-1)
-        s_lp = jnp.concatenate([top_student_log_probs, jnp.log(student_tail_prob)], axis=-1)
-    else:
-        t_lp = jax.nn.log_softmax(top_teacher_log_probs, axis=-1)
-        s_lp = jax.nn.log_softmax(top_student_log_probs, axis=-1)
-
-    t_p = jnp.exp(t_lp)
-    if beta is None:
-        xent = -jnp.sum(t_p * s_lp, axis=-1)
-        entropy = -jnp.sum(t_p * t_lp, axis=-1)
-        return xent, entropy
-    beta_val = float(beta)
-    if beta_val <= 0.0:
-        fwd_kl = jnp.sum(t_p * (t_lp - s_lp), axis=-1)
-        return fwd_kl, jnp.zeros_like(fwd_kl)
-    s_p = jnp.exp(s_lp)
-    if beta_val >= 1.0:
-        rev_kl = jnp.sum(s_p * (s_lp - t_lp), axis=-1)
-        return rev_kl, jnp.zeros_like(rev_kl)
-    beta_f = jnp.asarray(beta_val, dtype=jnp.float32)
-    one_minus_beta = jnp.asarray(1.0 - beta_val, dtype=jnp.float32)
-    m_lp = jnp.logaddexp(t_lp + jnp.log(beta_f), s_lp + jnp.log1p(-beta_f))
-    kl_t = jnp.sum(t_p * (t_lp - m_lp), axis=-1)
-    kl_s = jnp.sum(s_p * (s_lp - m_lp), axis=-1)
-    jsd = beta_f * kl_t + one_minus_beta * kl_s
-    return jsd, jnp.zeros_like(jsd)
+    return topk_xent_entropy(
+        top_teacher_log_probs, top_student_log_probs, add_tail=add_tail and k < vocab_size, beta=beta
+    )
 
 
 def _per_token_topk_xent_from_cache(
@@ -1779,7 +1750,7 @@ def distillation_step(
 
     _batch_size, minibatch_size, partition_spec = make_assertions_and_get_sizes(
         batch=batch,
-        gradient_accumulation_steps=1 if accumulate_into is not None else gradient_accumulation_steps,
+        gradient_accumulation_steps=1 if not is_training or accumulate_into is not None else gradient_accumulation_steps,
         batch_partition_spec=partition_spec,
     )
     batch = constrain_batch_sharding(batch, partition_spec, mesh=student_state.model.mesh)

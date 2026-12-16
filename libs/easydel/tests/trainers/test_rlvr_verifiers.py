@@ -165,6 +165,18 @@ def test_math_verifier_comma_nested_boxed_last_match_and_none_gold():
     assert v(completions=["42", "42"], batch={"answer": [None, "42"]}) == [0.0, 1.0]
 
 
+def test_math_verifier_compares_entire_marked_expressions():
+    verifier = MathVerifier()
+    assert verifier(
+        completions=[r"\boxed{\sqrt{4}}", r"\boxed{4} then \boxed{\sqrt{4}}", "#### 1/2", "#### 1/2", "1/2"],
+        batch={"answer": ["4", "4", "0.5", "1", "2"]},
+    ) == [0.0, 0.0, 1.0, 0.0, 0.0]
+    assert verifier(
+        completions=["0.5", "1", r"\boxed{\sqrt{4}}", r"\boxed{\sqrt{4}}", "2"],
+        batch={"answer": ["#### 1/2", "#### 1/2", r"\boxed{\sqrt{4}}", "2", r"\boxed{\sqrt{4}}"]},
+    ) == [1.0, 0.0, 1.0, 1.0, 1.0]
+
+
 def test_multiple_choice_verifier_avoids_prose_false_positives_and_takes_last_match():
     v = MultipleChoiceVerifier(answer_key="answer")
     comps = [

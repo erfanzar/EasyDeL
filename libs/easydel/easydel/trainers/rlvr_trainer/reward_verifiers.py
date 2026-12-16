@@ -55,8 +55,9 @@ import typing as tp
 
 _BOXED_RE = re.compile(r"\\boxed\{([^}]+)\}")
 _NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
-_HASH_ANSWER_RE = re.compile(r"####\s*(-?\d[\d,]*(?:\.\d+)?)")
+_HASH_ANSWER_RE = re.compile(r"####[ \t]*([^\r\n#]+)")
 _FRAC_RE = re.compile(r"^([+-]?)\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}$")
+_SQRT_RE = re.compile(r"^([+-]?)\\sqrt\{([^{}]+)\}$")
 _SIMPLE_FRAC_RE = re.compile(r"^([+-]?\d[\d,]*(?:\.\d+)?)/([+-]?\d[\d,]*(?:\.\d+)?)$")
 _TEXT_WRAPPER_RE = re.compile(r"^\\(?:text|mathrm|mathbf|operatorname)\{([^{}]+)\}$")
 
@@ -115,6 +116,15 @@ def _normalize_number(text: str) -> str | None:
         cleaned = wrapper.group(1).strip()
 
     compact = cleaned.replace(" ", "")
+    root_match = _SQRT_RE.fullmatch(compact)
+    if root_match:
+        sign, radicand = root_match.groups()
+        normalized = _normalize_number(radicand)
+        if normalized is None or float(normalized) < 0:
+            return None
+        value = math.sqrt(float(normalized))
+        return str(-value if sign == "-" else value)
+
     frac_match = _FRAC_RE.match(compact)
     if frac_match:
         sign_str, num_str, den_str = frac_match.groups()
@@ -153,29 +163,34 @@ def _normalize_number(text: str) -> str | None:
     return str(val) if math.isfinite(val) else None
 
 
+def _marked_answer(text: str) -> str | None:
+    """Preserve the complete marked expression, including nested LaTeX and fractions."""
+    boxes = _extract_boxed_contents(text)
+    if boxes:
+        answer = boxes[-1].strip()
+        if answer:
+            return answer
+    matches = _HASH_ANSWER_RE.findall(text)
+    return (matches[-1].strip() or None) if matches else None
+
+
 def _extract_answer(text: str) -> str | None:
-    """Extract a numeric answer from model output.
-
-    Tries three strategies in order: the *last* parseable balanced-brace
-    ``\\boxed{...}`` (LaTeX), the *last* GSM8K-style ``#### <number>`` marker,
-    and finally the *last* digit-leading number anywhere in the text. Falls
-    through if an earlier marker is empty or unparseable.
-
-    Args:
-        text: Raw model completion to scan.
-
-    Returns:
-        The extracted canonical number string, or ``None`` if no
-        candidate matched.
-    """
-    for boxed in reversed(_extract_boxed_contents(text)):
-        normalized = _normalize_number(boxed)
-        if normalized is not None:
-            return normalized
-    for hash_num in reversed(_HASH_ANSWER_RE.findall(text)):
-        normalized = _normalize_number(hash_num)
-        if normalized is not None:
-            return normalized
+    """Use a complete math expression before falling back to a number in prose."""
+    marked = _marked_answer(text)
+    if marked is not None:
+        # A placeholder such as "invalid" can precede a later answer in prose.
+        # Never salvage a number from the inside of a mathematical expression.
+        if not marked.isalpha() or not _NUMBER_RE.search(text.rsplit(marked, 1)[-1]):
+            return marked
+        text = text.rsplit(marked, 1)[-1]
+    # For unmarked completions inspect the final line, so mathematical
+    # working on earlier lines cannot override an explicit final answer.
+    text = text.strip().rsplit("\n", 1)[-1]
+    numeric = _normalize_number(text)
+    if numeric is not None:
+        return numeric
+    if "\\" in text or re.search(r"\d\s*[/^*+−-]\s*\d", text):
+        return text.strip()
     for num in reversed(_NUMBER_RE.findall(text)):
         normalized = _normalize_number(num)
         if normalized is not None:
@@ -301,23 +316,8 @@ class MathVerifier:
                 rewards.append(0.0)
                 continue
 
-            gold_num = _normalize_number(gold)
-            if gold_num is not None:
-                predicted = _extract_answer(text)
-                if predicted is None:
-                    boxed = _extract_boxed_contents(text)
-                    candidate = boxed[-1].strip() if boxed else ""
-                    correct = bool(candidate) and _symbolic_math_equivalent(candidate, gold, tolerance=self._tolerance)
-                else:
-                    try:
-                        correct = abs(float(predicted) - float(gold_num)) <= self._tolerance
-                    except (ValueError, TypeError):
-                        correct = predicted == gold_num
-            else:
-                boxed = _extract_boxed_contents(text)
-                candidate = boxed[-1].strip() if boxed else text.strip()
-                correct = _symbolic_math_equivalent(candidate, gold, tolerance=self._tolerance)
-
+            candidate = _extract_answer(text) if _normalize_number(gold) is not None else _marked_answer(text) or text
+            correct = candidate is not None and _symbolic_math_equivalent(candidate, gold, tolerance=self._tolerance)
             rewards.append(1.0 if correct else 0.0)
 
         return rewards
@@ -347,22 +347,8 @@ class MathVerifier:
             if ans is None:
                 result.append(None)
             elif isinstance(ans, str):
-                normalized: str | None = None
-                for boxed in reversed(_extract_boxed_contents(ans)):
-                    normalized = _normalize_number(boxed)
-                    if normalized is not None:
-                        break
-                if normalized is None:
-                    for hash_num in reversed(_HASH_ANSWER_RE.findall(ans)):
-                        normalized = _normalize_number(hash_num)
-                        if normalized is not None:
-                            break
-                if normalized is None:
-                    normalized = _normalize_number(ans)
-                if normalized is None:
-                    boxed_raw = _extract_boxed_contents(ans)
-                    raw_symbolic = boxed_raw[-1].strip() if boxed_raw else ans.strip()
-                    normalized = raw_symbolic or None
+                answer = _marked_answer(ans) or ans.strip()
+                normalized = _normalize_number(answer) or answer or None
                 result.append(normalized)
             else:
                 result.append(_normalize_number(str(ans)))

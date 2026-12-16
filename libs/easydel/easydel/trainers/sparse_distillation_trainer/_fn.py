@@ -112,9 +112,7 @@ def partial_kl_distillation_loss(
         axis=-1,
     )  # [B, L, K]
 
-    teacher_scaled_logprobs = jax.lax.stop_gradient(
-        teacher_top_k_logprobs.astype(jnp.float32) / temperature
-    )
+    teacher_scaled_logprobs = jax.lax.stop_gradient(teacher_top_k_logprobs.astype(jnp.float32) / temperature)
     teacher_log_probs_at_k = jax.nn.log_softmax(teacher_scaled_logprobs, axis=-1)  # [B, L, K]
     teacher_probs_at_k = jnp.exp(teacher_log_probs_at_k)  # [B, L, K]
 
@@ -220,7 +218,7 @@ def sparse_distillation_step(
     with jax.named_scope(scope_root + "/prepare_batch"):
         _batch_size, minibatch_size, partition_spec = make_assertions_and_get_sizes(
             batch=batch,
-            gradient_accumulation_steps=gradient_accumulation_steps,
+            gradient_accumulation_steps=gradient_accumulation_steps if is_training else 1,
             batch_partition_spec=partition_spec,
         )
         batch = with_sharding_constraint(batch, partition_spec, mesh=state.model.mesh, ignore_mpmd=True)

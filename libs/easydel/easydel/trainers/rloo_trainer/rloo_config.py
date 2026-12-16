@@ -50,5 +50,9 @@ class RLOOConfig(GRPOConfig):
         other samples in the same group.
         """
         super().__post_init__(max_sequence_length=max_sequence_length, quantization_block=quantization_block)
+        if self.advantage_estimator != "leave_one_out":
+            raise ValueError("RLOO requires advantage_estimator='leave_one_out'.")
+        if self.num_generations_eval is not None and self.num_generations_eval < 2:
+            raise ValueError("RLOO requires num_generations_eval > 1.")
         if self.num_generations is None or self.num_generations <= 1:
             raise ValueError("RLOO requires `num_generations > 1` for leave-one-out advantages.")

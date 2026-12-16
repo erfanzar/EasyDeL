@@ -261,6 +261,10 @@ class SFTConfig(TrainingArguments):
             raise ValueError(
                 "`num_of_sequences` is not used by EasyDeL SFT's sharded packing pipeline; leave it at 1024."
             )
+        if not self.train_on_inputs:
+            if self.completion_only_loss is False:
+                raise ValueError("train_on_inputs=False conflicts with completion_only_loss=False.")
+            self.completion_only_loss = True
         if self.completion_only_loss is not None:
             self.assistant_only_loss = bool(self.completion_only_loss)
         if self.shuffle_dataset is not None:

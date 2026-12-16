@@ -9,18 +9,20 @@ pytestmark = pytest.mark.cpu_ok
 
 
 @pytest.mark.parametrize(
-    "sync_steps,max_staleness,queue_size,expected_ahead",
+    "sync_steps,max_staleness,queue_size,expected_ahead,chunks",
     [
-        (1, 1, 0, 1),
-        (1, 1, 2, 1),
-        (100, 1, 0, 1),
-        (100, 4, 0, 4),
-        (100, 4, 2, 2),
+        (1, 1, 0, 1, 1),
+        (1, 1, 2, 1, 1),
+        (100, 1, 0, 1, 1),
+        (100, 4, 0, 4, 1),
+        (100, 4, 2, 2, 1),
+        (100, 2, 0, 1, 2),
     ],
 )
 def test_async_loop_honors_queue_bound_preserves_prompts_and_survives_hooks(
-    monkeypatch, sync_steps, max_staleness, queue_size, expected_ahead
+    monkeypatch, sync_steps, max_staleness, queue_size, expected_ahead, chunks
 ):
+    total_steps = 6 if chunks == 2 else 5
     monkeypatch.setattr(async_grpo.jax, "device_get", lambda value: value)
     monkeypatch.setattr(async_grpo.jax, "process_count", lambda: 1)
     consumed = []
@@ -49,8 +51,11 @@ def test_async_loop_honors_queue_bound_preserves_prompts_and_survives_hooks(
         return async_grpo.AsyncGRPOTrainer._sync_rollout_snapshot(trainer, *args, **kwargs)
 
     def preprocess(*, state, batch, produced_at_step):
-        preprocess_calls.append((batch["index"], produced_at_step))
-        return async_grpo._AsyncRolloutResult(batch, {"version": produced_at_step}, produced_at_step, 0.0)
+        minibatches = tuple(batch["chunks"]) if chunks > 1 else (batch,)
+        preprocess_calls.append((minibatches[0]["index"], produced_at_step))
+        return async_grpo._AsyncRolloutResult(
+            minibatches[0], {"version": produced_at_step}, produced_at_step, 0.0, minibatches=minibatches
+        )
 
     def execute(*, state, batch, informations):
         consumed.append(batch["index"])
@@ -68,7 +73,9 @@ def test_async_loop_honors_queue_bound_preserves_prompts_and_survives_hooks(
 
     trainer = SimpleNamespace(
         data_collator=None,
-        max_training_steps=5,
+        max_training_steps=total_steps,
+        steps_per_generation=chunks,
+        _concat_raw_prompt_batches=lambda rows: {"chunks": rows},
         arguments=SimpleNamespace(
             max_inflight_tasks=4,
             queue_maxsize=queue_size,
@@ -111,25 +118,28 @@ def test_async_loop_honors_queue_bound_preserves_prompts_and_survives_hooks(
         trainer,
         SimpleNamespace(step=0, esurge_cache_scope_key="test"),
         None,
-        iter({"index": index} for index in range(5)),
+        iter({"index": index} for index in range(total_steps)),
         tracker,
         steps,
         None,
         0,
         epoch_start_step=0,
-        epoch_end_step=5,
+        epoch_end_step=total_steps,
     )
     assert error is None
-    assert state.step == 5
-    assert consumed == [0, 1, 2, 3, 4]
+    assert state.step == total_steps
+    assert consumed == list(range(total_steps))
     assert fetched == consumed
-    assert len(preprocess_calls) == 5, f"Expected zero discarded rollouts, got {preprocess_calls}"
+    assert len(preprocess_calls) == total_steps // chunks, f"Expected zero discarded rollouts, got {preprocess_calls}"
     assert max(ahead) == expected_ahead
     assert all(snapshot.released for snapshot in snapshots)
     # Deadline admission + sync-aware lookahead mean no rollout is ever generated and then discarded.
     assert all(info["async_rollout/stale_dropped"] == 0 for info in consumed_infos)
     assert all(step - version <= trainer.arguments.max_staleness for step, version in enumerate(consumed_versions))
-    if sync_steps == 1:
+    if chunks > 1:
+        # A two-chunk rollout started at lag 2 would expire before its second update.
+        assert consumed_versions == [0, 0, 2, 2, 4, 4]
+    elif sync_steps == 1:
         assert consumed_versions == [0, 0, 1, 2, 3]
         assert [snapshot.policy_step for snapshot in snapshots] == [0, 1, 2, 3]
     elif max_staleness == 1:
@@ -137,6 +147,31 @@ def test_async_loop_honors_queue_bound_preserves_prompts_and_survives_hooks(
         # can be consumed by v + 1, so lookahead is capped at one and the rest is deferred, not wasted.
         assert consumed_versions == [0, 0, 2, 2, 4]
         assert consumed_infos[-1]["async_rollout/admission_deferred"] >= 1
+
+
+@pytest.mark.parametrize(("steps", "iterations"), [(3, 1), (2, 2)])
+def test_async_loop_rejects_reuse_that_would_exceed_max_staleness(steps, iterations):
+    trainer = SimpleNamespace(
+        data_collator=None,
+        max_training_steps=6,
+        steps_per_generation=steps,
+        num_iterations=iterations,
+        arguments=SimpleNamespace(max_inflight_tasks=1, queue_maxsize=0, weight_sync_steps=1, max_staleness=1),
+        _concat_raw_prompt_batches=lambda chunks: chunks,
+    )
+    with pytest.raises(ValueError, match="max_staleness"):
+        async_grpo.AsyncGRPOTrainer._train_epoch_async(
+            trainer,
+            SimpleNamespace(step=0, esurge_cache_scope_key="test"),
+            None,
+            iter(()),
+            None,
+            None,
+            None,
+            0,
+            epoch_start_step=0,
+            epoch_end_step=6,
+        )
 
 
 class _Context:

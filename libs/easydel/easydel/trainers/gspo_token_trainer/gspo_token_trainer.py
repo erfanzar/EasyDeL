@@ -31,3 +31,5 @@ class GSPOTokenTrainer(GSPOTrainer):
     """
 
     arguments: GSPOTokenConfig
+
+    _required_config = GSPOTokenConfig

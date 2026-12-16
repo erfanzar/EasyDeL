@@ -117,3 +117,35 @@ def test_eager_training_keeps_independent_lazy_eval_preprocessing(eval_kind):
     assert rows(trainer._train_source) == expected
     assert rows(trainer._eval_source) == expected
     assert [row["label"] for row in rows(trainer._eval_source)] == [True, False]
+
+
+def test_class_midpoint_survives_uneven_batches_and_resume(tmp_path, monkeypatch):
+    def save_policy(self, state, save_directory=None):
+        ePath(save_directory).mkdir(parents=True, exist_ok=True)
+        return str(save_directory)
+
+    monkeypatch.setattr(Trainer, "_save_state", save_policy)
+
+    def trainer():
+        instance = object.__new__(BCOTrainer)
+        instance.arguments = SimpleNamespace(gradient_accumulation_steps=2)
+        instance.running = RunningMoments()
+        return instance
+
+    def observe(instance, chosen, rejected):
+        metrics = {}
+        for name, rewards in (("chosen", chosen), ("rejected", rejected)):
+            metrics[f"reward_moments/{name}/count"] = len(rewards) / 2
+            metrics[f"reward_moments/{name}/sum"] = sum(rewards) / 2
+            metrics[f"reward_moments/{name}/sumsq"] = sum(r * r for r in rewards) / 2
+        instance.on_step_end(object(), SimpleNamespace(other_metrics=metrics), 1)
+
+    initial = trainer()
+    observe(initial, [2, 2, 2], [0])
+    assert initial.running.mean == pytest.approx(1.0)
+    assert initial.running.var == pytest.approx(1.0)
+    resumed = trainer()
+    resumed._load_auxiliary_states(initial._save_state(object(), str(tmp_path / "checkpoint")))
+    observe(resumed, [], [4, 8])
+    assert resumed.running.mean == pytest.approx((2 + 4) / 2)
+    assert resumed.running.count == pytest.approx(6)

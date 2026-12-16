@@ -87,6 +87,8 @@ def _build_kl_batch(
         Batch with mismatched prompt/completion pairs for KL computation.
     """
 
+    if batch["prompt_input_ids"].shape[0] < 2:
+        raise ValueError("KTO's mismatched KL baseline requires at least two rows in the full batch.")
     kl_batch: dict[str, jax.Array] = {
         "prompt_input_ids": batch["prompt_input_ids"],
         "prompt_attention_mask": batch["prompt_attention_mask"],

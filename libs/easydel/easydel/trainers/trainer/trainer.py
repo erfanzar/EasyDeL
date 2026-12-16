@@ -52,7 +52,7 @@ from ..base_trainer import BaseTrainer, TrainerConfigureFunctionOutput  # pyrigh
 from ..batch_prefetcher import TrainBatchPrefetcher
 from ..metrics import BaseProgressBar, MetricsTracker, StepMetrics
 from ..trainer_protocol import TrainerOutput
-from ..training_utils import compile_trainer_step, resolve_straight_through_emulator
+from ..training_utils import compile_trainer_step, mask_input_labels, resolve_straight_through_emulator
 from ._fn import evaluation_step, training_step
 
 logger = get_logger(__name__)
@@ -131,6 +131,12 @@ class Trainer(BaseTrainer):
         ... )
         >>> output = trainer.train()
     """
+
+    def _preprocess_batch_input(self, state, batch, is_train):
+        batch, infos = super()._preprocess_batch_input(state=state, batch=batch, is_train=is_train)
+        if type(self) is Trainer and not getattr(self.arguments, "train_on_inputs", True):
+            batch = mask_input_labels(batch)
+        return batch, infos
 
     def create_grain_collect_function(
         self,

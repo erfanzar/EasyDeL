@@ -545,6 +545,7 @@ def compute_dpo_losses(
     wpo_weights: Array | None = None,
     rpo_alpha: float | None = None,
     pair_valid: Array | None = None,
+    sft_scale: Array | None = None,
 ) -> Array:
     """Compute weighted single- or multi-objective DPO losses."""
     loss_types = _as_loss_type_tuple(loss_type)
@@ -667,14 +668,13 @@ def compute_dpo_losses(
             exp_term = jnp.exp(jnp.minimum(-logits + logsigmoid(logits * inv_tau), 80.0))
             per_sequence_loss = -logsigmoid(logits) * one_minus_modulation + exp_term
         elif single_loss_type == "sft":
-            if valid_mask is not None:
-                valid_chosen_logps = jnp.where(valid_mask, chosen_logps, 0.0)
-                valid_chosen_lengths = jnp.where(valid_mask, chosen_lengths, 0.0)
-                sft_loss = -jnp.sum(valid_chosen_logps) / jnp.maximum(jnp.sum(valid_chosen_lengths), 1.0)
-                per_sequence_loss = jnp.where(valid_mask, sft_loss, 0.0)
-            else:
-                sft_loss = -jnp.sum(chosen_logps) / jnp.maximum(jnp.sum(chosen_lengths), 1.0)
-                per_sequence_loss = jnp.broadcast_to(sft_loss, chosen_logps.shape)
+            # Pair averaging divides by the number of valid pairs. Compensate
+            # only this branch so SFT divides by the full chosen token count.
+            valid = jnp.ones_like(chosen_lengths, dtype=bool) if valid_mask is None else valid_mask
+            if sft_scale is None:
+                tokens = jnp.where(valid, chosen_lengths, 0.0).sum()
+                sft_scale = valid.sum() / jnp.maximum(tokens, 1.0)
+            per_sequence_loss = jnp.where(valid, -chosen_logps * sft_scale, 0.0)
         elif single_loss_type == "sigmoid_norm":
             delta = chosen_scores / chosen_lengths - rejected_scores / rejected_lengths
             per_sequence_loss = -logsigmoid(beta * delta)
@@ -1063,15 +1063,14 @@ def _resolve_dpo_forward_mask_config(
     return False, None, "keep_end"
 
 
-def _compute_dpo_microbatch_weight(
+def _dpo_counts(
     minibatch: dict,
     *,
     is_encoder_decoder: bool,
     max_length: int | None,
     truncation_mode: str,
-    weight_by_chosen_tokens: bool = False,
-) -> Array:
-    """Compute the valid-pair (or valid-chosen-token for pure SFT) weight of a DPO microbatch from masks alone.
+) -> tuple[Array, Array]:
+    """Compute the valid pair count and the corresponding supervised token count.
 
     Mirrors the exact padding, paired truncation, and causal-shift mask construction in
     :func:`concatenated_forward` without running a model forward pass, so ``minibatch_call`` and
@@ -1124,10 +1123,26 @@ def _compute_dpo_microbatch_weight(
     scored_tokens = loss_mask.astype(jnp.int32).sum(-1)
     chosen_scored = scored_tokens[:num_examples]
     rejected_scored = scored_tokens[num_examples:]
+    if minibatch.get("chosen_loss_mask") is None and minibatch.get("rejected_loss_mask") is None:
+        # Without explicit masks the forward counts all rows and clamps lengths to one.
+        return jnp.asarray(num_examples, jnp.float32), jnp.maximum(chosen_scored, 1).sum(dtype=jnp.float32)
     pair_valid = ((chosen_scored > 0) & (rejected_scored > 0)).astype(jnp.float32)
-    if weight_by_chosen_tokens:
-        return jnp.sum(chosen_scored.astype(jnp.float32) * pair_valid)
-    return jnp.sum(pair_valid)
+    return pair_valid.sum(), (chosen_scored * pair_valid).sum()
+
+
+def _with_sft_scale(batch: dict, forward: tp.Callable, loss_type) -> dict:
+    """Carry one logical-batch supervised denominator through every pipeline or accumulation split."""
+    if "sft" not in _as_loss_type_tuple(loss_type):
+        return batch
+    is_encoder_decoder, max_length, truncation_mode = _resolve_dpo_forward_mask_config(forward)
+    pairs, tokens = _dpo_counts(
+        batch,
+        is_encoder_decoder=is_encoder_decoder,
+        max_length=max_length,
+        truncation_mode=truncation_mode,
+    )
+    scale = pairs / jnp.maximum(tokens, 1.0)
+    return {**batch, "_sft_scale": jnp.broadcast_to(scale, (batch["prompt_input_ids"].shape[0],))}
 
 
 def _make_dpo_microbatch_weight_fn(
@@ -1142,21 +1157,15 @@ def _make_dpo_microbatch_weight_fn(
     if batch.get("chosen_loss_mask") is None and batch.get("rejected_loss_mask") is None:
         return None
     is_encoder_decoder, max_length, truncation_mode = _resolve_dpo_forward_mask_config(concatenated_forward_fn)
-    loss_types = _as_loss_type_tuple(loss_type)
-    weight_by_chosen_tokens = (
-        loss_types == ("sft",)
-        and not use_weighting
-        and not (rpo_alpha is not None and float(rpo_alpha) > 0.0)
-    )
 
     def _weight_fn(_tree: tp.Any, minibatch: dict) -> Array:
-        return _compute_dpo_microbatch_weight(
+        pairs, _ = _dpo_counts(
             minibatch,
             is_encoder_decoder=is_encoder_decoder,
             max_length=max_length,
             truncation_mode=truncation_mode,
-            weight_by_chosen_tokens=weight_by_chosen_tokens,
         )
+        return pairs
 
     return _weight_fn
 
@@ -1356,6 +1365,7 @@ def training_step(
                     wpo_weights=model_output.get("wpo_weights") if use_weighting else None,
                     rpo_alpha=rpo_alpha,
                     pair_valid=model_output.get("pair_valid"),
+                    sft_scale=call_batch["_sft_scale"][0] if "_sft_scale" in call_batch else None,
                 )
 
             with jax.named_scope(scope_root + "/loss_fn/rewards_and_metrics"):
@@ -1372,6 +1382,8 @@ def training_step(
                 )
             return metrics.loss, metrics
 
+    if gradient_accumulation_steps > 1:
+        batch = _with_sft_scale(batch, concatenated_forward, loss_type)
     dpo_microbatch_weight_fn = (
         _make_dpo_microbatch_weight_fn(
             batch,
@@ -1410,6 +1422,12 @@ def training_step(
 
 
 def _prepare_dpo_scheduled_batch(call) -> dict[str, tp.Any]:
+    """Compute reference outputs and a shared SFT normalization before pipeline splitting."""
+    batch = _prepare_dpo_reference_batch(call)
+    return _with_sft_scale(batch, call.get("concatenated_forward"), call.get("loss_type", "sigmoid"))
+
+
+def _prepare_dpo_reference_batch(call) -> dict[str, tp.Any]:
     """Inject reference chosen/rejected log-probabilities into ``call.batch``.
 
     When the batch already supplies reference logps (via either the
@@ -1575,6 +1593,7 @@ def _make_dpo_scheduled_loss(call):
                     wpo_weights=model_output.get("wpo_weights") if use_weighting else None,
                     rpo_alpha=rpo_alpha,
                     pair_valid=model_output.get("pair_valid"),
+                    sft_scale=batch["_sft_scale"][0] if "_sft_scale" in batch else None,
                 )
                 aux_loss = model_output.get("aux_loss")
                 if aux_loss is not None:

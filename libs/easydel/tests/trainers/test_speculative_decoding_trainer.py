@@ -123,6 +123,7 @@ def test_speculative_loss_supports_multi_step_chain_logits() -> None:
         temperature=1.0,
         alpha=1.0,
         num_draft_tokens=2,
+        draft_logits_layout="KBSV",
         draft_target_offset=1,
     )
     assert abs(float(loss)) < 1e-6
@@ -132,6 +133,17 @@ def test_speculative_loss_supports_multi_step_chain_logits() -> None:
     assert float(other_metrics["draft_accept_rate"]) == pytest.approx(1.0)
     assert float(other_metrics["draft_step2_accept_rate"]) == pytest.approx(1.0)
     assert abs(float(other_metrics["draft_step2_kl_loss"])) < 1e-6
+
+
+def test_ambiguous_batch_and_step_axes_require_layout():
+    target = _logits(batch=2, sequence=8, vocab=5)
+    second_step = jnp.concatenate((target[:, 1:], target[:, -1:]), axis=1)
+    chain = jnp.stack((target, second_step), axis=1)
+    with pytest.raises(ValueError, match="draft_logits_layout"):
+        speculative_draft_loss(chain, target, num_draft_tokens=2)
+    loss, metrics = speculative_draft_loss(chain, target, num_draft_tokens=2, draft_logits_layout="BKSV")
+    assert float(loss) == pytest.approx(0, abs=1e-6)
+    assert int(metrics.other_metrics["draft_steps"]) == 2
 
 
 def test_deepspec_block_loss_reports_accept_rate() -> None:
@@ -211,3 +223,43 @@ def test_speculative_config_validation_and_registry(tmp_path) -> None:
         SpeculativeDecodingConfig(save_directory=str(tmp_path / "bad_temp"), temperature=0.0)
     with pytest.raises(ValueError):
         SpeculativeDecodingConfig(save_directory=str(tmp_path / "bad_tokens"), num_draft_tokens=0)
+
+
+def test_qwen_without_mtp_uses_one_head_for_accumulated_token_mass():
+    import optax
+    import spectrax as spx
+    from easydel.infra.base_state import EasyDeLState
+    from easydel.modules.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+    from easydel.trainers.speculative_decoding_trainer._fn import speculative_decoding_step
+
+    config = Qwen3_5TextConfig(
+        vocab_size=32,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        max_position_embeddings=32,
+        layer_types=["full_attention"],
+        sharding_axis_dims=(1, 1, 1, 1, 1, 1),
+        attn_mechanism="sdpa",
+        attn_dtype=jnp.float32,
+    )
+    with config.mesh:
+        drafter = Qwen3_5ForCausalLM(config=config, rngs=spx.Rngs(0), dtype=jnp.float32, param_dtype=jnp.float32)
+        target = Qwen3_5ForCausalLM(config=config, rngs=spx.Rngs(1), dtype=jnp.float32, param_dtype=jnp.float32)
+        assert not drafter.has_mtp()
+        state = EasyDeLState.create(model=drafter, tx=optax.sgd(0.0), init_opt_state=True)
+        batch = {
+            "input_ids": jnp.asarray([[1, 2, 0, 0], [1, 3, 4, 5]], dtype=jnp.int32),
+            "attention_mask": jnp.asarray([[1, 1, 0, 0], [1, 1, 1, 1]], dtype=jnp.int32),
+        }
+        target_state = target.to_state()
+        schedule = optax.constant_schedule(0.0)
+        expected = speculative_decoding_step(state, batch, target_state, is_training=False, num_draft_tokens=1)
+        _, actual = speculative_decoding_step(
+            state, batch, target_state, learning_rate_fn=schedule, gradient_accumulation_steps=2, num_draft_tokens=2
+        )
+        assert float(actual.weight_sum) == 4.0
+        assert float(actual.loss) == pytest.approx(float(expected.loss), rel=1e-4, abs=1e-5)

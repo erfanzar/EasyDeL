@@ -52,6 +52,7 @@ from easydel.trainers._logprob_utils import (
 )
 
 from .._shared import gather_multimodal_kwargs
+from .._shared.preference_forward_helpers import nll_weight, with_nll_weights
 from ..training_utils import (
     ScheduledLossAdapter,
     _scheduled_terminal_stage_rank,
@@ -648,6 +649,9 @@ def orpo_step(
 
         batch = with_sharding_constraint(batch, partition_spec, mesh=state.model.mesh, ignore_mpmd=True)
 
+    if gradient_accumulation_steps > 1 and mode == "train":
+        batch = with_nll_weights(batch, concatenated_forward, packed_labels=True)
+
     def calculate_loss(tree: spx.State, batch: dict):
         """Compute the ORPO scalar loss and metrics for a minibatch.
 
@@ -688,6 +692,7 @@ def orpo_step(
                     log_odds_chosen,
                 ) = odds_ratio_loss(beta, policy_chosen_logps, policy_rejected_logps)
 
+                policy_nll_loss = policy_nll_loss * nll_weight(batch)
                 loss = policy_nll_loss - losses.mean()
 
             with jax.named_scope(scope_root + "/loss_fn/build_metrics"):
@@ -797,6 +802,11 @@ def orpo_training_step(
     )
 
 
+def _prepare_orpo_scheduled_batch(call):
+    """Compute full-batch NLL weights before pipeline splitting."""
+    return with_nll_weights(call.batch, call.get("concatenated_forward"), packed_labels=True)
+
+
 def _orpo_scheduled_loss_cache_key(call) -> tuple[tp.Any, ...]:
     """Build the cache key identifying a scheduled ORPO loss specialization.
 
@@ -859,7 +869,7 @@ def _make_orpo_scheduled_loss(call):
                 ) = concatenated_forward(module, call_batch, vocab_shard_stage=_terminal_rank)
             with jax.named_scope("easydel/trainer/orpo/scheduled_loss/compute_orpo_loss"):
                 losses, *_ = odds_ratio_loss(beta, policy_chosen_logps, policy_rejected_logps)
-                return policy_nll_loss - losses.mean()
+                return policy_nll_loss * nll_weight(call_batch) - losses.mean()
 
     return scheduled_loss
 
@@ -869,6 +879,7 @@ register_scheduled_loss_adapter(
     adapter=ScheduledLossAdapter(
         name="orpo",
         make_loss=_make_orpo_scheduled_loss,
+        prepare_batch=_prepare_orpo_scheduled_batch,
         make_cache_key=_orpo_scheduled_loss_cache_key,
     ),
 )

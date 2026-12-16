@@ -31,6 +31,25 @@ def _trainer(config):
     return trainer
 
 
+@pytest.mark.cpu_ok
+def test_vapo_rejects_plain_ppo_config():
+    with pytest.raises(TypeError, match="VAPOConfig"):
+        VAPOTrainer(arguments=PPOConfig(), model=None, reward_funcs=None)
+
+
+def test_ppo_masks_respect_custom_stop_padding_and_finish_reasons():
+    from easydel.trainers.proximal_policy_optimization_trainer.ppo_trainer import _ppo_rollout_masks
+
+    mask, ended = _ppo_rollout_masks(
+        jnp.asarray([[10, 42, 0, 0], [10, 11, 2, 2], [12, 13, 0, 0], [20, 2, 3, 4]]),
+        jnp.asarray([[1, 1, 0, 0], [1, 1, 0, 0], [1, 1, 0, 0], [1, 1, 1, 1]]),
+        jnp.asarray([2, 42]),
+        [None, "length", "stop", None],
+    )
+    np.testing.assert_array_equal(mask, [[1, 1, 0, 0]] * 4)
+    np.testing.assert_array_equal(ended, [True, False, True, True])
+
+
 def test_compute_gae_limits_match_monte_carlo_and_td_residuals():
     rewards = np.array([[0.5, -0.2, 1.0, 0.0], [2.0, 0.3, 0.0, 0.0]], dtype=np.float32)
     values = np.array([[0.1, 0.4, -0.3, 9.0], [0.7, -0.5, 9.0, 9.0]], dtype=np.float32)

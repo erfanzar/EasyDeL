@@ -518,9 +518,9 @@ def _apply_rollout_is_ratio_post_hoc(loss_type: str, ratio: jax.Array | None, pe
     """Whether the rollout IS ratio is multiplied into the per-token loss after the surrogate.
 
     VESPO folds the ratio into its sequence weight and GMPO folds token-level ratios into its
-    geometric mean, so neither multiplies them in again.
+    geometric mean. DPPO already divides by the sampling policy in its clipped coefficient.
     """
-    if ratio is None or loss_type == "vespo":
+    if ratio is None or loss_type in {"vespo", "dppo"}:
         return False
     return not (loss_type == "gmpo" and _is_token_level_ratio(ratio, per_token_logps))
 
@@ -791,6 +791,7 @@ def _compute_rltt_aux_policy_loss(
     importance_sampling_ratio: jax.Array | None,
     dppo_divergence_type: str | None = None,
     dppo_divergence_mask: jax.Array | None = None,
+    dppo_coefficient: jax.Array | None = None,
     off_policy_mask: jax.Array | None = None,
     entropy_mask: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
@@ -806,7 +807,9 @@ def _compute_rltt_aux_policy_loss(
     for aux_logps in aux_per_token_logps:
         aux_old_logps = jax.lax.stop_gradient(aux_logps)
         if dppo_divergence_type is not None and dppo_divergence_mask is not None:
-            aux_loss = -advantages * dppo_divergence_mask * aux_logps
+            if dppo_coefficient is None:
+                raise ValueError("DPPO auxiliary passes require the main policy coefficient.")
+            aux_loss = -advantages * dppo_coefficient * dppo_divergence_mask * aux_logps
         else:
             aux_loss, _ = _compute_grpo_policy_loss_terms(
                 per_token_logps=aux_logps,
@@ -1681,6 +1684,8 @@ def grpo_step(
             is True, returns the updated state and loss metrics. When False,
             returns only the loss metrics.
     """
+    if loss_type == "luspo" and importance_sampling_level == "token":
+        importance_sampling_level = "sequence_token"
     scope_root = "easydel/trainer/grpo/" + ("train_step" if is_training else "eval_step")
     effective_ga_steps = max(int(gradient_accumulation_steps), 1) if is_training else 1
     with jax.named_scope(scope_root + "/prepare_batch"):
@@ -2031,6 +2036,7 @@ def grpo_step(
                     importance_sampling_ratio=chunk_importance_sampling_ratio,
                     dppo_divergence_type=dppo_divergence_type,
                     dppo_divergence_mask=chunk_divergence_mask,
+                    dppo_coefficient=coef_1,
                     off_policy_mask=chunk_off_policy_mask,
                 )
                 chunk_per_token_loss = (
@@ -2456,6 +2462,7 @@ def grpo_step(
                 importance_sampling_ratio=importance_sampling_ratio,
                 dppo_divergence_type=dppo_divergence_type,
                 dppo_divergence_mask=dppo_divergence_mask,
+                dppo_coefficient=coef_1,
                 off_policy_mask=off_policy_mask,
                 entropy_mask=entropy_mask,
             )

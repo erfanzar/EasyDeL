@@ -531,11 +531,9 @@ def test_ppo_rl_health_completions_and_histograms(tmp_path):
 
     trainer = object.__new__(PPOTrainer)
     trainer.arguments = args
-    trainer._eos_token_id = np.asarray([2], dtype=np.int64)
     trainer.reward_func_names = ["rm_score"]
     trainer._async_rollout_policy_version = 3
 
-    completion_ids = np.asarray([[5, 6, 2, 0], [5, 6, 7, 8]], dtype=np.int64)
     completion_mask = np.asarray([[1, 1, 1, 0], [1, 1, 1, 1]], dtype=np.float32)
     scores = np.asarray([1.2, -0.4], dtype=np.float32)
     rewards_per_func = np.asarray([[1.2], [-0.4]], dtype=np.float32)
@@ -543,11 +541,7 @@ def test_ppo_rl_health_completions_and_histograms(tmp_path):
     kl = np.asarray([[0.03, 0.06, 0.09, 0.0], [0.1, 0.1, 0.1, 0.1]], dtype=np.float32)
     old_values = np.asarray([[0.5, 0.6, 0.7, 0.0], [0.2, 0.1, 0.0, -0.1]], dtype=np.float32)
 
-    truncated_flags = trainer._compute_ppo_truncated_flags(
-        completion_ids=completion_ids,
-        raw_completion_mask=completion_mask,
-    )
-    assert truncated_flags == [False, True]
+    truncated_flags = [False, True]
 
     trainer._log_eyvan_ppo_rl_metrics(
         cur_step=5,

@@ -853,8 +853,10 @@ def test_xpo_reward_callables_receive_reasoning_and_tool_calls():
     trainer.reward_processing_classes = [None]
 
     captured = {}
+    trainer.reward_weights = jnp.array([-2.0])
 
     def capture_reward(prompts, completions, raw_text, reasoning, tool_calls, **kwargs):
+        captured["batch"] = kwargs["batch"]
         captured["prompts"] = prompts
         captured["completions"] = completions
         captured["raw_text"] = raw_text
@@ -870,6 +872,7 @@ def test_xpo_reward_callables_receive_reasoning_and_tool_calls():
         prompt_mask=np.ones((1, 2), dtype=np.int32),
         completion_ids=np.zeros((1, 2), dtype=np.int32),
         completion_mask=np.ones((1, 2), dtype=np.int32),
+        batch={"answer": ["gold"]},
         prompt_texts=["Prompt"],
         completion_texts=["Answer"],
         raw_text=["<tool_call>{}</tool_call>"],
@@ -877,7 +880,8 @@ def test_xpo_reward_callables_receive_reasoning_and_tool_calls():
         tool_calls=[[{"name": "lookup", "args": {}}]],
     )
 
-    assert rewards.tolist() == pytest.approx([0.5])
+    assert rewards.tolist() == pytest.approx([-1.0])
+    assert captured["batch"]["answer"] == ["gold"]
     assert breakdown["capture_reward"].tolist() == pytest.approx([0.5])
     assert captured["reasoning"] == ["Plan"]
     assert captured["tool_calls"] == [[{"name": "lookup", "args": {}}]]
@@ -889,6 +893,7 @@ def test_nash_md_reward_callables_receive_reasoning_and_tool_calls():
     trainer.reward_processing_classes = [None]
 
     captured = {}
+    trainer.reward_weights = jnp.array([-2.0])
 
     def capture_reward(prompts, completions, raw_text, reasoning, tool_calls, batch, **kwargs):
         captured["prompts"] = prompts
@@ -911,7 +916,7 @@ def test_nash_md_reward_callables_receive_reasoning_and_tool_calls():
         batch={"id": [1]},
     )
 
-    assert rewards.tolist() == pytest.approx([0.75])
+    assert rewards.tolist() == pytest.approx([-1.5])
     assert breakdown["capture_reward"].tolist() == pytest.approx([0.75])
     assert captured["reasoning"] == ["Plan"]
     assert captured["tool_calls"] == [[{"name": "lookup", "args": {}}]]
@@ -932,7 +937,7 @@ def test_nash_md_mixture_rewards_follow_generated_mixture_metadata():
     trainer.processing_class = _PromptTokenizer()
     trainer.reward_processing_classes = [None]
     trainer.reward_funcs = []
-    trainer._purify_batch = lambda batch: batch
+    trainer._purify_batch = lambda batch: {k: v for k, v in batch.items() if k != "answer"}
     trainer._all_gather = lambda value: value
     trainer._current_mixture_coef = lambda: 1.0
     trainer._current_beta_value = lambda: 0.2
@@ -996,12 +1001,14 @@ def test_nash_md_mixture_rewards_follow_generated_mixture_metadata():
         trainer,
         state=SimpleNamespace(step=jnp.asarray(0, dtype=jnp.int32)),
         batch={
+            "answer": ["gold"],
             "input_ids": jnp.asarray([[1, 2]], dtype=jnp.int32),
             "attention_mask": jnp.asarray([[1, 1]], dtype=jnp.int32),
         },
         is_train=True,
     )
 
+    assert [entry["batch"]["answer"] for entry in captured_calls] == [["gold"], ["gold"]]
     assert len(captured_calls) == 2
     assert captured_calls[0]["completions"] == ["Policy answer"]
     assert captured_calls[1]["completions"] == ["Reference answer"]
@@ -1010,7 +1017,8 @@ def test_nash_md_mixture_rewards_follow_generated_mixture_metadata():
     assert captured_calls[1]["tool_calls"] == [[{"name": "reference-tool"}]]
 
 
-def test_xpo_preprocess_supports_reward_models_without_text_decoding():
+@pytest.mark.parametrize("binary", [False, True])
+def test_xpo_preprocess_supports_reward_models_without_text_decoding(binary):
     trainer = object.__new__(XPOTrainer)
     trainer.arguments = SimpleNamespace(max_length=64, missing_eos_penalty=None)
     trainer.processing_class = SimpleNamespace(eos_token_id=None)
@@ -1031,6 +1039,9 @@ def test_xpo_preprocess_supports_reward_models_without_text_decoding():
     def reward_apply_fn(graphdef, graphstate, graphother, reward_inputs):
         del graphdef, graphstate, graphother
         reward_calls.append(reward_inputs)
+        if binary:
+            margin = jnp.where(reward_inputs["input_ids"][:, -1] == 11, 2.0, -2.0)
+            return SimpleNamespace(logits=jnp.stack((-margin, margin), axis=1))
         batch_size = reward_inputs["input_ids"].shape[0]
         return SimpleNamespace(logits=jnp.ones((batch_size, 1), dtype=jnp.float32))
 
@@ -1070,5 +1081,5 @@ def test_xpo_preprocess_supports_reward_models_without_text_decoding():
     )
 
     assert len(reward_calls) == 2
-    assert processed_batch["chosen_mask"].shape == (1,)
-    assert metrics["rewards/chosen"] == pytest.approx(1.0)
+    assert processed_batch["chosen_mask"].tolist() == [True]
+    assert metrics["rewards/chosen"] == pytest.approx(4.0 if binary else 1.0)

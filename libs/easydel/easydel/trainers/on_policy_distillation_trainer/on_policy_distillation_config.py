@@ -259,6 +259,7 @@ class OnPolicyDistillationConfig(DistillationConfig):
             self.max_completion_length = on_policy_fields["max_completion_length"]
             self.top_p = on_policy_fields["top_p"]
             self.top_k = on_policy_fields["top_k"]
+        self._validate_rollout_distillation(allow_divergence_selectors=not trust_region)
 
         if self.distillation_mode == "trust_region":
             if getattr(self, "async_mode", False):
@@ -283,6 +284,8 @@ class OnPolicyDistillationConfig(DistillationConfig):
                     "`distillation_mode='trust_region'` needs a positive sampling temperature "
                     f"(`temperature_sampling` / `generation_temperature`); got {sampling_temperature!r}."
                 )
+            if float(sampling_temperature) < 1e-2:
+                raise ValueError("Trust-region sampling temperature must be at least 0.01 to avoid eSurge clamping.")
             if self.generate_with_teacher:
                 raise ValueError(
                     "`distillation_mode='trust_region'` scores tokens the student proposed; it cannot be used with "
@@ -301,6 +304,11 @@ class OnPolicyDistillationConfig(DistillationConfig):
             "top_k": lambda v: v in (None, 0),
             "top_p": lambda v: v is None or float(v) >= 1.0,
             "min_p": lambda v: v is None or float(v) == 0.0,
+            "min_tokens": lambda v: not v,
+            "bad_words": lambda v: not v,
+            "logit_bias": lambda v: not v,
+            "allowed_token_ids": lambda v: v is None,
+            "guided_decoding": lambda v: v is None,
             "presence_penalty": lambda v: v is None or float(v) == 0.0,
             "frequency_penalty": lambda v: v is None or float(v) == 0.0,
             "repetition_penalty": lambda v: v is None or float(v) == 1.0,

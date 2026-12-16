@@ -69,12 +69,23 @@ class SpeculativeDecodingConfig(TrainingArguments):
         default=1.0,
         metadata={"help": "Weight on target-distribution KL. 1.0 is pure KL; 0.0 is pure supervised CE."},
     )
-    num_draft_tokens: int = field(
-        default=1,
+    num_draft_tokens: int | None = field(
+        default=None,
         metadata={
             "help": (
                 "Maximum number of explicit draft-token heads to consume when the drafter returns "
-                "multi-step logits. Ordinary causal-LM drafters still train the next-token step only."
+                "multi-step logits. None selects the model's ttt_length or one step. "
+                "Ordinary causal-LM drafters still train the next-token step only."
+            )
+        },
+    )
+    draft_logits_layout: str = field(
+        default="auto",
+        metadata={
+            "help": (
+                "Axis order of multi-step draft logits (K=step, B=batch, S=sequence, V=vocabulary). "
+                "Use KBSV, BKSV or BSKV explicitly when dimensions are ambiguous. "
+                "Auto infers unambiguous shapes and assumes one step for accumulation without a chain method."
             )
         },
     )
@@ -181,9 +192,10 @@ class SpeculativeDecodingConfig(TrainingArguments):
                 ``draft_target_offset`` is negative, or ``target_logits_attr``
                 is empty.
         """
-        if self.completion_only_loss is not None:
-            self.assistant_only_loss = bool(self.completion_only_loss)
-        self.completion_only_loss = bool(self.assistant_only_loss)
+        from ..training_utils import resolve_mask_prompt
+
+        self.assistant_only_loss = resolve_mask_prompt(self)
+        self.completion_only_loss = self.assistant_only_loss
 
         if self.target_model_revision is not None:
             raise ValueError("`target_model_revision` is metadata only; pass an initialized target model/state.")
@@ -193,9 +205,12 @@ class SpeculativeDecodingConfig(TrainingArguments):
         self.alpha = float(self.alpha)
         if not 0.0 <= self.alpha <= 1.0:
             raise ValueError("`alpha` must be within [0, 1].")
-        self.num_draft_tokens = int(self.num_draft_tokens)
-        if self.num_draft_tokens < 1:
-            raise ValueError("`num_draft_tokens` must be >= 1.")
+        if self.num_draft_tokens is not None:
+            self.num_draft_tokens = int(self.num_draft_tokens)
+            if self.num_draft_tokens < 1:
+                raise ValueError("`num_draft_tokens` must be >= 1.")
+        if self.draft_logits_layout not in ("auto", "KBSV", "BKSV", "BSKV"):
+            raise ValueError("`draft_logits_layout` must be auto, KBSV, BKSV or BSKV.")
         self.draft_target_offset = int(self.draft_target_offset)
         if self.draft_target_offset < 0:
             raise ValueError("`draft_target_offset` must be non-negative.")

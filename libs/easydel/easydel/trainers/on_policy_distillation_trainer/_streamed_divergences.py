@@ -43,7 +43,7 @@ import spectrax as spx
 from jax import numpy as jnp
 from jaxtyping import Array
 
-from ..distillation_trainer.loss_utils import resolve_kl_direction
+from ..distillation_trainer.loss_utils import resolve_kl_direction, topk_xent_entropy
 
 # Finite fill for vocabulary padding columns. Finite (not -inf) so ``p * (log p - log q)`` stays 0 * finite
 # on padded columns and no NaN reaches the backward pass through a ``where``.
@@ -441,22 +441,6 @@ def _shift_and_mask(
     return student_hidden, jax.lax.stop_gradient(teacher_hidden), mask, targets
 
 
-def _topk_xent_entropy(lt: Array, ls: Array, *, add_tail: bool) -> tuple[Array, Array]:
-    """Teacher-top-k cross-entropy / entropy from full-vocabulary log-probs on the support (dense semantics)."""
-    if add_tail:
-        eps = jnp.float32(1e-7)
-        pt = jnp.exp(lt)
-        teacher_tail = jnp.clip(1.0 - jnp.sum(pt, axis=-1), eps, 1.0)
-        student_tail = jnp.clip(1.0 - jnp.sum(jnp.exp(ls), axis=-1), eps, 1.0)
-        xent = -(jnp.sum(pt * ls, axis=-1) + teacher_tail * jnp.log(student_tail))
-        entropy = -(jnp.sum(pt * lt, axis=-1) + teacher_tail * jnp.log(teacher_tail))
-        return xent, entropy
-    t_support = jax.nn.log_softmax(lt, axis=-1)
-    s_support = jax.nn.log_softmax(ls, axis=-1)
-    pt = jnp.exp(t_support)
-    return -jnp.sum(pt * s_support, axis=-1), -jnp.sum(pt * t_support, axis=-1)
-
-
 def _masked_mean(values: Array, mask: Array, normalizer: Array) -> Array:
     return jnp.sum(values.astype(jnp.float32) * mask) / normalizer
 
@@ -555,10 +539,11 @@ def streamed_distillation_loss(
     zero_tokens = jnp.zeros(mask.shape, jnp.float32)
     if top_k:
         vocab = student_projection.layout(h_s.reshape(-1, h_s.shape[-1]))[0]
-        xent, entropy = _topk_xent_entropy(
+        xent, entropy = topk_xent_entropy(
             stats["topk_teacher_logp"],
             stats["topk_student_logp"],
             add_tail=bool(loss_add_tail) and min(top_k, vocab) < vocab,
+            beta=beta,
         )
         kl = xent - entropy
     elif cakld_gamma is not None:

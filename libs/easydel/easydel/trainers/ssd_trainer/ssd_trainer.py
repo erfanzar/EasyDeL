@@ -108,7 +108,7 @@ class SSDTrainer(GRPOTrainer):
             self.arguments.loss_config,
             self.scheduler,
             self.arguments.step_partition_spec,
-            self.arguments.gradient_accumulation_steps,
+            1,
             False,
             self.arguments.logprob_vocab_chunk_size,
             straight_through_emulator,
@@ -207,6 +207,14 @@ class SSDTrainer(GRPOTrainer):
             completion_mask = self._make_attn_mask(completion_ids)
             if results.completion_mask is not None:
                 completion_mask = completion_mask * results.completion_mask.astype(completion_mask.dtype)
+            if getattr(self.arguments, "mask_truncated_completions", False):
+                lengths = jnp.sum(completion_mask > 0, axis=1)
+                last = jnp.take_along_axis(completion_ids, jnp.maximum(lengths - 1, 0)[:, None], axis=1)
+                keep = (lengths > 0) & jnp.isin(last[:, 0], jnp.asarray(self._eos_token_id))
+                reasons = getattr(results, "finish_reason", None)
+                if isinstance(reasons, (list, tuple)) and len(reasons) == completion_ids.shape[0]:
+                    keep &= jnp.asarray([str(reason).lower() != "length" for reason in reasons])
+                completion_mask = completion_mask * keep[:, None].astype(completion_mask.dtype)
             texts = self._coerce_generation_texts(results.text, fallback=results.raw_text)
             if not texts:
                 completion_ids_array = np.asarray(jax.device_get(completion_ids), dtype=np.int64)

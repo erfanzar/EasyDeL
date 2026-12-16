@@ -206,3 +206,16 @@ def test_grpo_shared_tool_environment_dispatches_and_preserves_plain_actions():
     assert result.observation == '[regex]: ["one", "two"]'
     assert not result.terminated
     assert wrapper.step("answer").observation == "final:answer"
+
+
+def test_replay_reinstates_implicit_unit_weights_after_a_discard(host_replay):
+    useful = rollout_batch(3, useful=True)
+    host_replay._apply_replay_buffer(useful)
+    discarded = rollout_batch(3, useful=False)
+    discarded["difficulty_weights"] = host_array([0.0, 0.0])
+    discarded["completion_mask"][:] = 0
+    restored, metrics = host_replay._apply_replay_buffer(discarded)
+    assert metrics["replay_groups_replaced"] == 1
+    np.testing.assert_array_equal(restored["difficulty_weights"], [1.0, 1.0])
+    np.testing.assert_array_equal(restored["advantages"], [1.0, -1.0])
+    np.testing.assert_array_equal(restored["completion_mask"], useful["completion_mask"])

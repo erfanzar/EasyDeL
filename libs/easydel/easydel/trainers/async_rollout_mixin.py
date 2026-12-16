@@ -496,6 +496,14 @@ class AsyncRolloutMixin:
         num_iterations = max(1, int(getattr(self, "num_iterations", 1) or 1))
         concat_chunks = getattr(self, "_concat_raw_prompt_batches", None)
         reuse_span = max(1, steps_per_generation * num_iterations) if callable(concat_chunks) else 1
+        # A generated batch ages between chunks. Reserve enough of its lag
+        # budget for the final update, including repeated GRPO iterations.
+        max_first_lag = max_staleness - (reuse_span - 1)
+        if max_first_lag < 0:
+            raise ValueError(
+                "Async rollout reuse requires steps_per_generation * num_iterations <= max_staleness + 1 "
+                f"(got {steps_per_generation} * {num_iterations} with max_staleness={max_staleness})."
+            )
         is_multihost = int(jax.process_count()) > 1
         if is_multihost:
             logger.warning_once(
@@ -598,7 +606,7 @@ class AsyncRolloutMixin:
             # ``current_step + r * steps_per_rollout``; a rollout anchored at ``a`` may be consumed while
             # ``rollout_lag <= max_staleness``, i.e. up to rollout index ``deadline`` below.
             def deadline(anchor: int) -> int:
-                return (anchor - current_step + (max_staleness + 1) * steps_per_rollout - 1) // steps_per_rollout
+                return (anchor - current_step + (max_first_lag + 1) * steps_per_rollout - 1) // steps_per_rollout
 
             deadlines = [deadline(queued[4]) for queued in pending_rollouts]
             return admission_is_feasible([*deadlines, deadline(anchor_step)], head_version=1)
@@ -698,7 +706,7 @@ class AsyncRolloutMixin:
                                     # Never generate from a snapshot that is already past its deadline.
                                     snapshot_expired = (
                                         rollout_snapshot is not None
-                                        and rollout_lag(current_step, rollout_snapshot.policy_step) > max_staleness
+                                        and rollout_lag(current_step, rollout_snapshot.policy_step) > max_first_lag
                                     )
                                     snapshot, pending_sync_time = ensure_rollout_snapshot(
                                         state,
@@ -744,7 +752,7 @@ class AsyncRolloutMixin:
                         pending_future = None
 
                         rollout_staleness = rollout_lag(current_step, int(rollout.produced_at_step))
-                        if rollout_staleness > max_staleness and pending_batch is not None:
+                        if rollout_staleness > max_first_lag and pending_batch is not None:
                             # Safety net; deadline admission keeps this rare.
                             # Cancel unstarted futures first before waiting on any
                             # running worker so queued tasks are not drained and wasted.
@@ -783,6 +791,9 @@ class AsyncRolloutMixin:
                                 )
                                 pending_rollouts.append((future, queued_batch, data_time, 0.0, snapshot.policy_step))
 
+                        # Reused chunks have no raw pending batch to regenerate.
+                        if rollout_staleness > max_staleness:
+                            raise RuntimeError("Async rollout exceeded max_staleness before its final update.")
                         # Enqueue any additional minibatches produced for steps_per_generation / num_iterations.
                         if len(rollout.minibatches) > 1:
                             for extra_mb in rollout.minibatches[1:]:
@@ -838,7 +849,7 @@ class AsyncRolloutMixin:
                                 next_lag = rollout_lag(next_unscheduled_step, int(snapshot.policy_step))
                                 # Check deadline admission first so staleness-capped lookahead logs
                                 # admission_deferred cleanly.
-                                if not admits(int(snapshot.policy_step), current_step) or next_lag > max_staleness:
+                                if not admits(int(snapshot.policy_step), current_step) or next_lag > max_first_lag:
                                     admission_deferred += 1
                                     rollout_sync_seconds += sync_time
                                     break

@@ -745,3 +745,66 @@ def test_gmpo_row_without_kept_tokens_has_zero_loss():
     np.testing.assert_array_equal(np.asarray(loss[0]), [0.0, 0.0])
     # Row 1: A = -1, the kept token's log ratio -0.6 is clipped up to log(0.6), so the loss is -A * 0.6.
     np.testing.assert_allclose(np.asarray(loss[1]), [0.6, 0.6], rtol=1e-5)
+
+
+@pytest.mark.parametrize("chunk_size", [None, 2])
+def test_dppo_applies_current_over_sampler_once(chunk_size):
+    batch, bias, policy, _, _, mask = _loss_batch()
+    batch["old_per_token_logps"] = jnp.asarray(policy, dtype=jnp.float32)
+    batch["sampling_per_token_logps"] = jnp.asarray(policy - np.log(1.5), dtype=jnp.float32)
+    batch["importance_sampling_ratio"] = jnp.full((len(mask), 1), 1.5)
+    batch["num_items_in_batch"] = jnp.asarray(mask.sum())
+    loss = _scheduled_loss_fn(
+        _State(bias, _mesh()),
+        batch,
+        loss_type="dppo",
+        dppo_divergence_type="binary_tv",
+        epsilon=1.0,
+        epsilon_high=1.0,
+        completion_chunk_size=chunk_size,
+    )(bias, batch)
+    expected = -(np.asarray(batch["advantages"])[:, None] * 1.5 * policy * mask).sum() / mask.sum()
+    np.testing.assert_allclose(loss, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("chunk_size", [None, 2])
+def test_luspo_uses_one_geometric_mean_ratio_per_row(chunk_size):
+    batch, bias, policy, _, _, mask = _loss_batch()
+    ratios = np.array([[2, 0.5, 1], [1, 1, 1], [0.5, 2, 1], [1, 1, 1]])
+    batch["old_per_token_logps"] = jnp.asarray(policy - np.log(ratios), dtype=jnp.float32)
+    # Each active product is one, even though individual tokens exceed the clip interval.
+    loss = _scheduled_loss_fn(
+        _State(bias, _mesh()), batch, loss_type="luspo", epsilon=0.2, epsilon_high=0.2, completion_chunk_size=chunk_size
+    )(bias, batch)
+    expected = -(np.asarray(batch["advantages"]) * mask.sum(axis=1)).mean()
+    np.testing.assert_allclose(loss, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_reward_head_and_filtered_group_ranking():
+    from easydel.trainers._shared.reward_scores import reward_scores
+    from easydel.trainers.group_filtered_policy_optimization import GFPOConfig, GFPOTrainer
+
+    np.testing.assert_array_equal(reward_scores(jnp.array([[-2.0, 2.0], [2.0, -2.0]])), [4.0, -4.0])
+    trainer = object.__new__(GFPOTrainer)
+    trainer.arguments = GFPOConfig(num_generations=4, num_remains_in_group=2)
+    trainer.group_filter_func = None
+    ids = jnp.ones((8, 2), dtype=jnp.int32)
+    rows = trainer._select_rollout_indices(ids, ids, jnp.array([jnp.nan] * 4 + [0.0, 1.0, 2.0, 3.0]), 4)
+    np.testing.assert_array_equal(rows[2:], [7, 6])
+
+
+def test_buffered_scores_follow_current_reference_without_changing_behavior():
+    trainer = object.__new__(GRPOTrainer)
+    trainer.arguments = SimpleNamespace(sync_ref_model=True)
+    trainer.ref_state = SimpleNamespace(model=lambda input_ids: input_ids, graphstate=2.0, graphother=None)
+    trainer.ref_logps_chunk_size = 2
+    trainer._call_compute_refmodel_logps = lambda tree, other, ids, mask, kwargs, prompt_length: (
+        tree * ids[:, prompt_length:] * mask[:, prompt_length:]
+    )
+    batch, _, _, old, _, _ = _loss_batch()
+    batch["completion_attention_mask"] = batch["completion_mask"]
+    trainer._buffered_grpo_queue = [(batch, {})]
+    trainer._buffered_grpo_remaining = 1
+    reused, _ = trainer._take_buffered_grpo_batch()
+    np.testing.assert_array_equal(reused["ref_per_token_logps"], 2 * batch["completion_ids"] * batch["completion_mask"])
+    np.testing.assert_allclose(reused["old_per_token_logps"], old, rtol=1e-6)

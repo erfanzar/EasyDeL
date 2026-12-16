@@ -118,13 +118,28 @@ def test_prm_sources_keep_all_eval_labels_and_only_last_training_label():
     assert [value for value in evaluation["labels"] if value != -100] == [0, 1]
 
 
-def test_prm_completion_exhausts_length_budget_without_prompt():
+def test_prm_rejects_budget_smaller_than_one_complete_step():
+    with pytest.raises(ValueError, match="complete step"):
+        PRMTrainer.tokenize_row(
+            {"prompt": "long", "completions": ["abcd"], "labels": [1]},
+            tokenizer=TextTokenizer(),
+            max_length=3,
+        )
+
+
+@pytest.mark.parametrize("last_only", [True, False])
+@pytest.mark.parametrize("limit", [4, 5, 6])
+def test_prm_drops_partial_step_or_separator_before_selecting_labels(last_only, limit):
     result = PRMTrainer.tokenize_row(
-        {"prompt": "long", "completions": ["abcd"], "labels": [1]},
+        {"prompt": "P", "completions": ["A", "BC"], "labels": [1, 0]},
         tokenizer=TextTokenizer(),
-        max_length=3,
+        step_separator="||",
+        max_completion_length=limit,
+        train_on_last_step_only=last_only,
+        padding=False,
     )
-    assert result == {"input_ids": [97, 98, 99], "attention_mask": [1, 1, 1], "labels": [-100, -100, 1]}
+    assert result["input_ids"] == [1, *map(ord, "PA||")]
+    assert result["labels"] == [-100, -100, -100, -100, 1]
 
 
 def test_prm_string_model_rejected_before_loading():

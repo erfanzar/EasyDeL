@@ -35,6 +35,12 @@ def test_agentic_explicit_advantage_estimator_takes_precedence():
     assert cfg.advantage_estimator == "agentic_reinforce"
 
 
+@pytest.mark.parametrize("mode", ["step", "gigpo"])
+def test_agentic_rejects_unsupported_step_reward_scaling(mode):
+    with pytest.raises(ValueError, match="batch_advantage"):
+        AgenticMoshPitConfig(reward_mode=mode, scale_rewards="batch_advantage")
+
+
 def test_agentic_rejects_invalid_reward_mode():
     with pytest.raises(ValueError, match="reward_mode"):
         AgenticMoshPitConfig(reward_mode="bad")

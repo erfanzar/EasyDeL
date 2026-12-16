@@ -25,6 +25,55 @@ def resolve_kl_direction(beta: float | None) -> str:
     return "jsd"
 
 
+def topk_xent_entropy(
+    top_teacher_log_probs: jax.Array,
+    top_student_log_probs: jax.Array,
+    *,
+    add_tail: bool,
+    beta: float | None,
+) -> tuple[jax.Array, jax.Array]:
+    """Reduce teacher-selected log probabilities identically for dense and streamed KD.
+
+    The default returns cross entropy and teacher entropy. Explicit divergence
+    selectors return the selected divergence and zero, so subtracting the
+    second component always yields the requested objective.
+    """
+    if top_teacher_log_probs.shape[-1] == 1 and not add_tail:
+        raise ValueError("A singleton loss_top_k support requires loss_add_tail=True.")
+    if add_tail:
+        top_teacher_probs = jnp.exp(top_teacher_log_probs)
+        top_student_probs = jnp.exp(top_student_log_probs)
+        eps = jnp.asarray(1e-7, dtype=jnp.float32)
+        teacher_tail_prob = jnp.clip(1.0 - jnp.sum(top_teacher_probs, axis=-1, keepdims=True), eps, 1.0)
+        student_tail_prob = jnp.clip(1.0 - jnp.sum(top_student_probs, axis=-1, keepdims=True), eps, 1.0)
+        t_lp = jnp.concatenate([top_teacher_log_probs, jnp.log(teacher_tail_prob)], axis=-1)
+        s_lp = jnp.concatenate([top_student_log_probs, jnp.log(student_tail_prob)], axis=-1)
+    else:
+        t_lp = jax.nn.log_softmax(top_teacher_log_probs, axis=-1)
+        s_lp = jax.nn.log_softmax(top_student_log_probs, axis=-1)
+
+    t_p = jnp.exp(t_lp)
+    if beta is None:
+        xent = -jnp.sum(t_p * s_lp, axis=-1)
+        entropy = -jnp.sum(t_p * t_lp, axis=-1)
+        return xent, entropy
+    beta_val = float(beta)
+    if beta_val <= 0.0:
+        fwd_kl = jnp.sum(t_p * (t_lp - s_lp), axis=-1)
+        return fwd_kl, jnp.zeros_like(fwd_kl)
+    s_p = jnp.exp(s_lp)
+    if beta_val >= 1.0:
+        rev_kl = jnp.sum(s_p * (s_lp - t_lp), axis=-1)
+        return rev_kl, jnp.zeros_like(rev_kl)
+    beta_f = jnp.asarray(beta_val, dtype=jnp.float32)
+    one_minus_beta = jnp.asarray(1.0 - beta_val, dtype=jnp.float32)
+    m_lp = jnp.logaddexp(t_lp + jnp.log(beta_f), s_lp + jnp.log1p(-beta_f))
+    kl_t = jnp.sum(t_p * (t_lp - m_lp), axis=-1)
+    kl_s = jnp.sum(s_p * (s_lp - m_lp), axis=-1)
+    jsd = beta_f * kl_t + one_minus_beta * kl_s
+    return jsd, jnp.zeros_like(jsd)
+
+
 def fused_kl_vocab_parallel(
     student_logits,
     teacher_logits,

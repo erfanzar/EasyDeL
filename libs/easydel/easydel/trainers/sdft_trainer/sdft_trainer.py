@@ -31,16 +31,6 @@ from ._fn import _zero_reward_func
 from .sdft_config import SDFTConfig
 
 
-@Registry.register("trainer", "self_distillation")
-class SelfDistillationTrainer(SDPOTrainer):
-    """Alias to EasyDeL SDPO for the self-distillation trainer name.
-
-    Runtime behavior is intentionally inherited from :class:`SDPOTrainer`. The
-    class exists so registry lookup can distinguish the public trainer name
-    without duplicating the SDPO implementation.
-    """
-
-
 @Registry.register("trainer", "sdft")
 class SDFTTrainer(SDPOTrainer):
     """SDFT-compatible trainer backed by EasyDeL's native SDPO loss path.
@@ -97,10 +87,7 @@ class SDFTTrainer(SDPOTrainer):
         self._sdft_is_train: bool = True
         if reward_funcs is not None:
             if isinstance(reward_funcs, collections.abc.Sequence) and not isinstance(reward_funcs, (str, bytes)):
-                reward_funcs = [
-                    drop_optimizer_state(rf) if isinstance(rf, EasyDeLState) else rf
-                    for rf in reward_funcs
-                ]
+                reward_funcs = [drop_optimizer_state(rf) if isinstance(rf, EasyDeLState) else rf for rf in reward_funcs]
             elif isinstance(reward_funcs, EasyDeLState):
                 reward_funcs = drop_optimizer_state(reward_funcs)
         super().__init__(
@@ -151,6 +138,19 @@ class SDFTTrainer(SDPOTrainer):
         repeats = target_len // len(values)
         return [value for value in values for _ in range(repeats)]
 
+    @property
+    def _teacher_template(self) -> str | None:
+        """Use the default demonstration prefix only on batches carrying privileged context."""
+        if self.arguments.teacher_prompt_template is not None:
+            return self.arguments.teacher_prompt_template
+        if self._sdft_privileged_context is not None:
+            return "{prompt}\nExample response:\n{privileged_context}\n{feedback}\nAnswer the original question.\n"
+        return None
+
+    @property
+    def _uses_rich_feedback(self) -> bool:
+        return self._teacher_template is not None or super()._uses_rich_feedback
+
     def _sdft_template_feedback(
         self,
         prompts: list[str],
@@ -163,7 +163,7 @@ class SDFTTrainer(SDPOTrainer):
         inherited SDPO batch builder. When a user feedback callable is provided,
         its output is also available to the template as ``{feedback}``.
         """
-        template = self.arguments.teacher_prompt_template
+        template = self._teacher_template
         if template is None:
             return ["" for _ in completions]
         user_feedbacks = [""] * len(completions)
@@ -202,7 +202,7 @@ class SDFTTrainer(SDPOTrainer):
         passing it through SDPO's ``"unsuccessful earlier attempt"`` wrapper or
         skipping context whenever ``reward > success_reward_threshold``.
         """
-        if getattr(self.arguments, "teacher_prompt_template", None) is None:
+        if self._teacher_template is None:
             return super()._get_rich_feedback(
                 completion_prompts=completion_prompts,
                 completions=completions,
@@ -230,10 +230,7 @@ class SDFTTrainer(SDPOTrainer):
         feedback_texts: list[str],
     ) -> tuple[jax.Array, jax.Array]:
         """Avoid truncating full SDFT teacher prefixes to ``_effective_feedback_length``."""
-        if (
-            getattr(self, "_sdft_in_preprocess", False)
-            and getattr(self.arguments, "teacher_prompt_template", None) is not None
-        ):
+        if getattr(self, "_sdft_in_preprocess", False) and self._teacher_template is not None:
             width = max(0, int(getattr(self, "_effective_feedback_length", 0)))
             empty = jnp.zeros((len(feedback_texts), width), dtype=jnp.int32)
             return empty, empty
@@ -370,3 +367,8 @@ class SDFTTrainer(SDPOTrainer):
             self._sdft_rendered_teacher_prefixes = None
             self._sdft_last_rollout_completion_mask = None
             self._sdft_in_preprocess = False
+
+
+@Registry.register("trainer", "self_distillation")
+class SelfDistillationTrainer(SDFTTrainer):
+    """Registry alias with the same behavior as SDFTTrainer."""

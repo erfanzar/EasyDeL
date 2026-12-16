@@ -42,6 +42,7 @@ from ..trainer._fn import evaluation_step, training_step
 from ..trainer_protocol import TrainerConfigureFunctionOutput
 from ..training_utils import (
     compile_trainer_step,
+    mask_input_labels,
     resolve_mask_prompt,
     resolve_straight_through_emulator,
 )
@@ -383,4 +384,7 @@ class SFTTrainer(AssistantOnlyMaskMixin, Trainer):
             ``(processed_batch, auxiliary_metrics)``.
         """
         batch, infos = super()._preprocess_batch_input(state=state, batch=batch, is_train=is_train)
-        return self._apply_assistant_supervision(batch, infos), infos
+        batch = self._apply_assistant_supervision(batch, infos)
+        if not getattr(self.arguments, "train_on_inputs", True):
+            batch = mask_input_labels(batch)
+        return batch, infos

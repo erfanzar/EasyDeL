@@ -493,6 +493,19 @@ select_rollout_sample_indices = _et.select_rollout_sample_indices
 encode_action_labels = _et.encode_action_labels
 
 
+def trainer_logging_config(value: tp.Any) -> tp.Any:
+    """Remove rollout credentials from tracker payloads, including nested trainer configs."""
+    if isinstance(value, dict):
+        return {
+            key: trainer_logging_config(item)
+            for key, item in value.items()
+            if key not in {"esurge_distributed_auth_token", "distributed_auth_token"}
+        }
+    if isinstance(value, (list, tuple)):
+        return [trainer_logging_config(item) for item in value]
+    return value
+
+
 def sanitize_slug(value: tp.Any, fallback: str = "easydel") -> str:
     """Sanitize a project or scope identifier to Eyvan's slug format (defaulting to ``"easydel"``)."""
     return _et.sanitize_slug(value, fallback=fallback)
@@ -1432,7 +1445,7 @@ class EyvanTracker(_CoreEyvanTracker):
         rank_num = effective_rank(environment)
         will_write = ranks == "all" or rank_num == 0
         try:
-            run_config = args.to_dict()
+            run_config = trainer_logging_config(args.to_dict())
         except Exception:
             run_config = None
 

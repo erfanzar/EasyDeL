@@ -40,6 +40,9 @@ from easydel.utils import Registry
 from easydel.utils.helpers import capture_time
 
 from .._shared import copy_frozen_policy, drop_optimizer_state
+from .._shared.preference_forward_helpers import preference_rewards, require_scored_pairs
+from .._shared.reward_scores import reward_scores
+from .._shared.rollout_consistency import check_reward_rows
 from ..group_relative_policy_optimization.grpo_trainer import GRPOTrainer
 from ..metrics import _host_mean_float
 from ..trainer_protocol import TrainerConfigureFunctionOutput
@@ -78,7 +81,7 @@ class XPOTrainer(GRPOTrainer):
 
     XPO is an online preference-learning algorithm that interleaves
     DPO-style preference distillation with an explicit exploration
-    bonus encouraging the policy to keep probability mass on
+    bonus discouraging excess probability mass on
     *reference-policy* completions. Each training step:
 
     1. Samples one completion per prompt from the *current policy*
@@ -382,7 +385,7 @@ class XPOTrainer(GRPOTrainer):
             self.arguments.loss_config,
             self.scheduler,
             self.arguments.step_partition_spec,
-            self.arguments.gradient_accumulation_steps,
+            1,
             False,
             straight_through_emulator,
         )
@@ -435,6 +438,7 @@ class XPOTrainer(GRPOTrainer):
         raw_text: list[str] | None = None,
         reasoning: list[str | None] | None = None,
         tool_calls: list[tp.Any | None] | None = None,
+        batch: dict[str, tp.Any] | None = None,
     ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
         """Score completions using configured reward functions.
 
@@ -472,8 +476,8 @@ class XPOTrainer(GRPOTrainer):
                     reward_func.graphstate,
                     reward_func.graphother,
                     reward_inputs,
-                ).logits[:, 0]
-                values = jnp.asarray(logits, dtype=jnp.float32)
+                ).logits
+                values = jnp.asarray(reward_scores(logits), dtype=jnp.float32)
             else:
                 if prompt_texts is None or completion_texts is None:
                     raise ValueError(
@@ -498,8 +502,8 @@ class XPOTrainer(GRPOTrainer):
                         reward_func.graphstate,
                         reward_func.graphother,
                         dict(tokenized),
-                    ).logits[:, 0]
-                    values = jnp.asarray(logits, dtype=jnp.float32)
+                    ).logits
+                    values = jnp.asarray(reward_scores(logits), dtype=jnp.float32)
                 else:
                     reward_call_kwargs = self._build_reward_call_kwargs(
                         reward_func,
@@ -511,6 +515,7 @@ class XPOTrainer(GRPOTrainer):
                         raw_text=raw_text,
                         reasoning=reasoning,
                         tool_calls=tool_calls,
+                        batch=batch,
                         max_length=self.arguments.max_length,
                     )
                     outputs = reward_func(**reward_call_kwargs)
@@ -518,13 +523,8 @@ class XPOTrainer(GRPOTrainer):
             rewards.append(values)
             breakdown[name] = values
 
-        if not rewards:
-            zeros = jnp.zeros((prompt_ids.shape[0],), dtype=jnp.float32)
-            return zeros, {}
-
-        stacked = jnp.stack(rewards, axis=1)
-        totals = stacked.sum(axis=1)
-        return totals, breakdown
+        check_reward_rows(self, *rewards)
+        return preference_rewards(rewards, getattr(self, "reward_weights", None)), breakdown
 
     def _gather_scalar(self, value: float, batch_size: int) -> jnp.ndarray:
         """Create a scalar array and gather across all devices.
@@ -564,7 +564,9 @@ class XPOTrainer(GRPOTrainer):
         self._sync_current_step(state)
         batch = self._apply_user_data_collator(batch)
         # Purify batch first to handle list of dicts (uncollated batch)
+        reward_sidechannels = self._extract_reward_batch_sidechannels(batch)
         batch = self._purify_batch(batch)
+        reward_batch = {**batch, **reward_sidechannels}
         with capture_time() as preprocessing_time_fn:
             prompt_ids = batch["input_ids"]
             prompt_mask = batch["attention_mask"]
@@ -685,6 +687,7 @@ class XPOTrainer(GRPOTrainer):
             raw_text=policy_raw_texts,
             reasoning=policy_reasoning,
             tool_calls=policy_tool_calls,
+            batch=reward_batch,
         )
         ref_scores, _ = self._score_rewards(
             prompt_ids,
@@ -696,6 +699,7 @@ class XPOTrainer(GRPOTrainer):
             raw_text=ref_raw_texts,
             reasoning=ref_reasoning,
             tool_calls=ref_tool_calls,
+            batch=reward_batch,
         )
 
         if self.arguments.missing_eos_penalty is not None:
@@ -711,6 +715,7 @@ class XPOTrainer(GRPOTrainer):
                 policy_scores = policy_scores - jnp.where(policy_eos, 0.0, penalty)
                 ref_scores = ref_scores - jnp.where(ref_eos, 0.0, penalty)
 
+        require_scored_pairs(policy_scores, ref_scores)
         chosen_mask = policy_scores >= ref_scores
         chosen_scores = jnp.where(chosen_mask, policy_scores, ref_scores)
         rejected_scores = jnp.where(chosen_mask, ref_scores, policy_scores)

@@ -57,6 +57,8 @@ SELECTORS = {
     "cakld": {"cakld_gamma": 0.4},
     "topk": {"loss_top_k": 17},
     "topk_tail": {"loss_top_k": 17, "loss_add_tail": True},
+    "topk_reverse": {"loss_top_k": 17, "beta": 1.0},
+    "topk_jsd_tail": {"loss_top_k": 17, "beta": 0.3, "loss_add_tail": True},
 }
 
 
@@ -99,6 +101,34 @@ def test_streamed_matches_dense_loss_and_grad(kind, selector):
     for key in ("kl_loss", "distill_xent_loss", "teacher_entropy_loss"):
         np.testing.assert_allclose(metrics_c[key], metrics_d[key], rtol=2e-5, atol=2e-6, err_msg=key)
     np.testing.assert_allclose(grad_c, grad_d, rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize("beta,tail", [(1.0, False), (0.3, True)])
+def test_streamed_topk_matches_reference_probabilities(beta, tail):
+    student = np.array([0.4, 0.4, 0.2])
+    teacher = np.array([0.855, 0.095, 0.05])
+    project = FullVocabProjection(lambda h: h)
+    loss, _ = streamed_distillation_loss(
+        jnp.asarray(np.log(student)[None, None, :], dtype=jnp.float32),
+        jnp.asarray(np.log(teacher)[None, None, :], dtype=jnp.float32),
+        project,
+        project,
+        loss_mask=jnp.ones((1, 1)),
+        temperature=1.0,
+        alpha=1.0,
+        shift_tokens=False,
+        loss_top_k=2,
+        loss_add_tail=tail,
+        beta=beta,
+    )
+    if tail:
+        mixture = beta * teacher + (1 - beta) * student
+        expected = beta * np.sum(teacher * np.log(teacher / mixture))
+        expected += (1 - beta) * np.sum(student * np.log(student / mixture))
+    else:
+        # On the two teacher-selected tokens the distributions are [.5, .5] and [.9, .1].
+        expected = 0.5 * (np.log(0.5 / 0.9) + np.log(0.5 / 0.1))
+    np.testing.assert_allclose(loss, expected, rtol=2e-5, atol=2e-6)
 
 
 def _numpy_forward_kl(h_s, h_t, w_s, w_t, mask, temperature):
@@ -217,7 +247,8 @@ class _ConstantDistillModel(spx.Module):
         return lambda hidden: hidden
 
 
-def test_trust_region_acceptance_draw_is_independent_of_gradient_accumulation():
+@pytest.mark.parametrize("unequal_lengths", [False, True])
+def test_trust_region_acceptance_draw_is_independent_of_gradient_accumulation(unequal_lengths):
     """Accumulated microbatches see the full-batch draw sliced, not one repeated per-microbatch draw."""
     mesh = jax.sharding.Mesh(np.array(jax.devices()), ("devices",))
     student = EasyDeLState.create(model=_ConstantDistillModel([0.3, -0.2, 1.1], mesh))
@@ -226,10 +257,11 @@ def test_trust_region_acceptance_draw_is_independent_of_gradient_accumulation():
     student = student.replace(tx=tx, opt_state=tx.init(student.graphstate))
     rows, length = 8, 6
     # Token 2 is far likelier under the student than the teacher, so its acceptance probability is in (0, 1)
-    # and every row is identical: only the uniform draw distinguishes the two microbatches.
+    # and each valid position has the same distribution.
     batch = {
         "input_ids": jnp.full((rows, length), 2, dtype=jnp.int32),
         "attention_mask": jnp.ones((rows, length), dtype=jnp.int32),
+        # Unequal valid mass ensures accumulation uses the shifted token denominator.
         "completion_mask": jnp.array([[0] + [1] * (length - 1)] * rows, dtype=jnp.int32),
     }
     common = dict(
@@ -241,12 +273,15 @@ def test_trust_region_acceptance_draw_is_independent_of_gradient_accumulation():
         trust_region_seed=11,
         sampling_temperature=1.0,
     )
+    if unequal_lengths:
+        batch["completion_mask"] = batch["completion_mask"].at[:4, 2:].set(0)
     full = on_policy_distillation_step(student, batch, teacher, is_training=False, **common)
     _, accumulated = on_policy_distillation_step(
         student, batch, teacher, is_training=True, gradient_accumulation_steps=2, **common
     )
     full_rate = float(full.other_metrics["acceptance_rate"])
-    assert 0.0 < full_rate < 1.0
+    if not unequal_lengths:
+        assert 0.0 < full_rate < 1.0
     np.testing.assert_allclose(accumulated.other_metrics["acceptance_rate"], full_rate, rtol=1e-6)
     np.testing.assert_allclose(accumulated.loss, full.loss, rtol=1e-5, atol=1e-6)
 

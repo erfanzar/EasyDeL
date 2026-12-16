@@ -175,3 +175,46 @@ def test_prm_shared_tokenizer_overrides_preserve_processor_and_pad_fallback(
     assert tokenizer.eos_token == "new-eos"
     assert tokenizer.pad_token == expected_pad
     assert tokenizer.chat_template == "keep-template"
+
+
+def test_rollout_replication_detects_reordered_rows_and_missing_scores(monkeypatch):
+    from easydel.trainers._shared import rollout_consistency
+    from jax.experimental import multihost_utils
+
+    mesh = SimpleNamespace(devices=[SimpleNamespace(process_index=i) for i in range(2)])
+    peer = []
+
+    def gather(local, *, tiled):
+        assert not tiled and local.shape == (32,) and local.dtype == np.uint8
+        if not peer:
+            peer.append(local.copy())
+        return np.stack([peer[0], local])
+
+    monkeypatch.setattr(rollout_consistency.jax, "process_count", lambda: 2)
+    monkeypatch.setattr(multihost_utils, "process_allgather", gather)
+    rewards = np.array([1.0, 2.0])
+    rollout_consistency.check_replicated_rows(mesh, rewards=rewards)
+    rollout_consistency.check_replicated_rows(mesh, rewards=rewards.copy())
+    with pytest.raises(ValueError, match="differ across hosts"):
+        rollout_consistency.check_replicated_rows(mesh, rewards=rewards[::-1])
+    with pytest.raises(ValueError, match="differ across hosts"):
+        rollout_consistency.check_replicated_rows(mesh, rewards=rewards, scores=np.zeros(2))
+
+
+def test_rollout_replication_skips_meshes_without_world_participation(monkeypatch):
+    from easydel.trainers._shared import rollout_consistency
+    from jax.experimental import multihost_utils
+
+    def unexpected_collective(*args, **kwargs):
+        pytest.fail("A partial mesh must not enter a global collective")
+
+    monkeypatch.setattr(multihost_utils, "process_allgather", unexpected_collective)
+    monkeypatch.setattr(rollout_consistency.jax, "process_count", lambda: 2)
+    mesh = SimpleNamespace(devices=[SimpleNamespace(process_index=0)])
+    rollout_consistency.check_replicated_rows(mesh, rewards=[1.0])
+    mesh.devices.append(SimpleNamespace(process_index=1))
+    mesh.is_mpmd = True
+    rollout_consistency.check_replicated_rows(mesh, rewards=[1.0])
+    mesh.is_mpmd = False
+    monkeypatch.setattr(rollout_consistency.jax, "process_count", lambda: 1)
+    rollout_consistency.check_replicated_rows(mesh, rewards=[1.0])

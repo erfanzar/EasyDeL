@@ -225,3 +225,15 @@ def test_span_derivation_without_template_or_markers_raises():
     tok.chat_template = None
     with pytest.raises(RuntimeError, match="assistant_header_text"):
         derive_assistant_span_ids(tok)
+
+
+def test_train_on_inputs_excludes_prompt_labels_and_rejects_padding_only():
+    from easydel.trainers.training_utils import mask_input_labels
+
+    row = {"input_ids": [[1, 2, 3, 0]], "attention_mask": [[1, 1, 1, 0]], "labels": [[1, 2, 3, -100]]}
+    with pytest.raises(ValueError, match="masked prompt"):
+        mask_input_labels(dict(row))
+    batch = mask_input_labels({**row, "completion_mask": [[0, 0, 1, 0]]})
+    np.testing.assert_array_equal(batch["labels"], [[-100, -100, 3, -100]])
+    masked = mask_input_labels({**row, "labels": [[-100, -100, 3, -100]]})
+    np.testing.assert_array_equal(masked["completion_mask"], [[0, 0, 1, 0]])

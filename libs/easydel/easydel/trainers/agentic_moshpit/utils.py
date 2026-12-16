@@ -134,7 +134,7 @@ def compute_advantages_episode(
     Args:
         rewards: Per-trajectory rewards, shape ``[batch_size]``.
         group_size: Number of trajectories per prompt group.
-        scale_rewards: Scaling mode: "group", "batch", or "none".
+        scale_rewards: Scaling mode: "group", "batch", "batch_advantage", or "none".
 
     Returns:
         Tuple of (advantages, std_rewards) arrays.
@@ -146,11 +146,15 @@ def compute_advantages_episode(
     if scale_rewards == "group":
         std_rewards = jnp.nanstd(grouped, axis=-1)
         std_rewards = std_rewards.repeat(group_size, axis=0)
-    elif scale_rewards == "batch":
-        std_rewards = jnp.nanstd(rewards)
-        std_rewards = jnp.broadcast_to(std_rewards, advantages.shape)
-    else:
+    elif scale_rewards in ("batch", "batch_advantage"):
+        if scale_rewards == "batch_advantage":
+            advantages = advantages - jnp.nanmean(advantages)
+        std = jnp.nanstd(advantages if scale_rewards == "batch_advantage" else rewards)
+        std_rewards = jnp.broadcast_to(std, advantages.shape)
+    elif scale_rewards == "none":
         std_rewards = jnp.ones_like(advantages)
+    else:
+        raise ValueError(f"Unknown episode reward scaling mode: {scale_rewards!r}.")
 
     if scale_rewards == "group":
         advantages = normalize_rewards_group(rewards, group_size)

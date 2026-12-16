@@ -335,6 +335,28 @@ def concatenated_forward(
     return tp.cast(dict[str, jax.Array], output)
 
 
+def _class_weights(labels: jax.Array) -> jax.Array:
+    """Scale each row by B / class_count before any accumulation or pipeline split."""
+    chosen = labels.astype(bool)
+    count = chosen.sum(dtype=jnp.float32)
+    rows = chosen.shape[0]
+    return rows / jnp.maximum(jnp.where(chosen, count, rows - count), 1.0)
+
+
+def _reward_moments(chosen, rejected, chosen_mask, rejected_mask, *, rows: float) -> dict[str, jax.Array]:
+    """Report additive class statistics at the accumulation microbatch scale."""
+    result = {}
+    for name, rewards, mask in (("chosen", chosen, chosen_mask), ("rejected", rejected, rejected_mask)):
+        result[f"reward_moments/{name}/sum"] = rewards.mean() * rows
+        result[f"reward_moments/{name}/sumsq"] = jnp.square(rewards).mean() * rows
+        result[f"reward_moments/{name}/count"] = mask.astype(jnp.float32).mean() * rows
+    for key in ("sum", "sumsq", "count"):
+        result[f"reward_moments/{key}"] = (
+            result[f"reward_moments/chosen/{key}"] + result[f"reward_moments/rejected/{key}"]
+        )
+    return result
+
+
 def compute_bco_loss(
     policy_logps: jax.Array,
     reference_logps: jax.Array,
@@ -344,6 +366,7 @@ def compute_bco_loss(
     beta: float,
     delta: float,
     udm_weights: jax.Array | None = None,
+    class_weights: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Compute the BCO logistic loss and per-example implicit rewards.
 
@@ -359,8 +382,8 @@ def compute_bco_loss(
     Optionally, when UDM (underlying density model) reweighting is
     enabled, undesirable examples are scaled by their density-ratio
     weights to correct for prompt distribution mismatch between the
-    desirable and undesirable streams. The final scalar loss is the
-    weighted average.
+    desirable and undesirable streams. The loss sums the two class means
+    (BCO Eq. 8). A class absent from the logical batch contributes zero.
 
     Args:
         policy_logps: ``[batch]`` summed completion log-probs under the
@@ -379,12 +402,13 @@ def compute_bco_loss(
         udm_weights: Optional ``[batch]`` density-ratio weights applied
             to the undesirable slice. ``None`` disables UDM
             reweighting.
+        class_weights: Optional row weights computed before microbatch splitting.
 
     Returns:
         A 7-tuple ``(loss, chosen_rewards, rejected_rewards,
         chosen_losses, rejected_losses, chosen_mask_f, rejected_mask_f)``
         where ``loss`` is the scalar BCO loss, with undesirable-row
-        losses reweighted before averaging over examples, the
+        losses reweighted before averaging within their class, the
         ``*_rewards`` arrays carry the unmasked per-example implicit
         rewards (for logging/delta updates), and the ``*_losses`` /
         ``*_mask_f`` arrays carry the per-example masked losses and
@@ -401,16 +425,14 @@ def compute_bco_loss(
     chosen_losses = jnp.where(chosen_mask_f > 0, -log_sigmoid(chosen_rewards - delta), 0.0)
     rejected_losses = jnp.where(rejected_mask_f > 0, -log_sigmoid(-(rejected_rewards - delta)), 0.0)
 
-    chosen_count = jnp.maximum(chosen_mask_f.sum(), 0.0)
-    rejected_count = jnp.maximum(rejected_mask_f.sum(), 0.0)
-
+    weighted_rejected = rejected_losses
     if udm_weights is not None:
-        rejected_weights = udm_weights.astype(policy_logps.dtype) * rejected_mask_f
-        total_count = jnp.maximum(chosen_count + rejected_count, 1.0)
-        loss = (chosen_losses.sum() + (rejected_losses * rejected_weights).sum()) / total_count
+        weighted_rejected = rejected_losses * jnp.where(rejected_mask, udm_weights, 0.0)
+    if class_weights is None:
+        loss = chosen_losses.sum() / jnp.maximum(chosen_mask_f.sum(), 1.0)
+        loss += weighted_rejected.sum() / jnp.maximum(rejected_mask_f.sum(), 1.0)
     else:
-        total_weight = jnp.maximum(chosen_count + rejected_count, 1.0)
-        loss = (chosen_losses.sum() + rejected_losses.sum()) / total_weight
+        loss = jnp.mean((chosen_losses + weighted_rejected) * class_weights)
 
     return (
         loss,
@@ -502,6 +524,8 @@ def training_step(
 
     step_batch = dict(batch)
     step_batch.pop("running_mean", None)
+    if gradient_accumulation_steps > 1:
+        step_batch["_class_weight"] = _class_weights(step_batch["label"])
 
     scope_root = "easydel/trainer/bco/train_step"
     with jax.named_scope(scope_root + "/prepare_batch"):
@@ -579,6 +603,7 @@ def training_step(
                     beta=beta,
                     delta=running_delta,
                     udm_weights=rejected_weights,
+                    class_weights=call_batch.get("_class_weight"),
                 )
 
                 if policy_outputs.get("aux_loss") is not None:
@@ -604,13 +629,13 @@ def training_step(
                         "count/rejected": rejected_valid.sum(),
                         "loss/chosen": chosen_losses.sum() / chosen_count_safe,
                         "loss/rejected": rejected_losses.sum() / rejected_count_safe,
-                        # Reward moments consumed host-side by ``RunningMoments`` (BCO delta).
-                        # Every row is either chosen or rejected, so these cover the whole batch;
-                        # gradient accumulation scales all three alike, so ratios stay exact.
-                        "reward_moments/sum": chosen_rewards_masked.sum() + rejected_rewards_masked.sum(),
-                        "reward_moments/sumsq": jnp.square(chosen_rewards_masked).sum()
-                        + jnp.square(rejected_rewards_masked).sum(),
-                        "reward_moments/count": chosen_valid.sum() + rejected_valid.sum(),
+                        **_reward_moments(
+                            chosen_rewards_masked,
+                            rejected_rewards_masked,
+                            chosen_valid,
+                            rejected_valid,
+                            rows=chosen_valid.shape[0],
+                        ),
                     },
                 )
             return metrics.loss, metrics
@@ -640,6 +665,12 @@ def training_step(
 
 
 def _prepare_bco_scheduled_batch(call) -> dict[str, tp.Any]:
+    """Preserve global class frequencies through pipeline splitting."""
+    batch = _prepare_bco_reference_batch(call)
+    return {**batch, "_class_weight": _class_weights(batch["label"])}
+
+
+def _prepare_bco_reference_batch(call) -> dict[str, tp.Any]:
     """Inject precomputed reference log-probabilities into ``call.batch``.
 
     When the batch already carries ``reference_logps`` it is returned
@@ -770,15 +801,17 @@ def _make_bco_scheduled_loss(call):
                     beta=beta,
                     delta=running_delta,
                     udm_weights=rejected_weights,
+                    class_weights=call_batch.get("_class_weight"),
                 )
                 if policy_outputs.get("aux_loss") is not None:
                     loss = loss + policy_outputs["aux_loss"]
-            rewards = chosen_rewards + rejected_rewards
-            return loss, {
-                "reward_moments/sum": jnp.mean(rewards) * moment_count,
-                "reward_moments/sumsq": jnp.mean(jnp.square(rewards)) * moment_count,
-                "reward_moments/count": jnp.asarray(moment_count, dtype=jnp.float32),
-            }
+            return loss, _reward_moments(
+                chosen_rewards,
+                rejected_rewards,
+                chosen_mask,
+                rejected_mask,
+                rows=moment_count,
+            )
 
     return scheduled_loss
 

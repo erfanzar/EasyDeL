@@ -34,6 +34,7 @@ from .._logprob_utils import (
     resolve_lmhead_chunksize,
 )
 from .._shared import apply_paired_truncation, gather_multimodal_kwargs
+from .._shared.preference_forward_helpers import nll_weight, with_nll_weights
 from ..training_utils import (
     ScheduledLossAdapter,
     _scheduled_terminal_stage_rank,
@@ -128,6 +129,11 @@ def _tpo_concatenated_inputs(batch: dict[str, Array], padding_value: int, includ
     return output
 
 
+def _require_gold(batch: dict) -> None:
+    if not {"reference_input_ids", "reference_attention_mask"}.issubset(batch):
+        raise ValueError("Nonzero tpo_alpha requires gold reference_input_ids and reference_attention_mask.")
+
+
 def tpo_concatenated_forward(
     model: tp.Any,
     batch: dict[str, Array],
@@ -150,7 +156,9 @@ def tpo_concatenated_forward(
     returns sequence log-probs and lengths needed by TPO losses. When a gold
     reference branch is included, it also returns its NLL contribution.
     """
-    include_reference = bool(tpo_alpha != 0.0 and "reference_input_ids" in batch)
+    include_reference = tpo_alpha != 0.0
+    if include_reference:
+        _require_gold(batch)
     num_examples = batch["prompt_input_ids"].shape[0]
     concatenated_batch = _tpo_concatenated_inputs(batch, padding_value, include_reference)
     model_kwargs = gather_multimodal_kwargs(concatenated_batch, aux_loss_enabled=aux_loss_enabled)
@@ -277,6 +285,10 @@ def tpo_training_step(
     )
     batch = with_sharding_constraint(batch, partition_spec, mesh=state.model.mesh, ignore_mpmd=True)
 
+    if gradient_accumulation_steps > 1 and tpo_alpha != 0:
+        _require_gold(batch)
+        batch = with_nll_weights(batch, concatenated_forward, branch="reference")
+
     def calculate_loss(tree: spx.State, call_batch: dict[str, Array]) -> tuple[Array, LossMetrics]:
         """Compute TPO loss and reward metrics for one differentiated minibatch.
 
@@ -297,8 +309,8 @@ def tpo_training_step(
             loss_type=loss_type,
             tpo_l_gamma=tpo_l_gamma,
         )
-        if "reference_nll" in model_output:
-            losses = losses + float(tpo_alpha) * model_output["reference_nll"]
+        if tpo_alpha != 0:
+            losses = losses + float(tpo_alpha) * model_output["reference_nll"] * nll_weight(call_batch)
         aux_loss = model_output.get("aux_loss")
         if aux_loss is not None:
             losses = losses + aux_loss
@@ -318,6 +330,14 @@ def tpo_training_step(
     metrics = update_metrics(metrics=metrics, learning_rate_fn=learning_rate_fn, step=state.step, gradients=gradients)
     state = update_state_respectfully(state=state, gradients=gradients, loss_config=loss_config, metrics=metrics)
     return state, metrics
+
+
+def _prepare_tpo_scheduled_batch(call):
+    """Compute full-batch NLL weights before pipeline splitting."""
+    if call.get("tpo_alpha", 1.0) == 0:
+        return call.batch
+    _require_gold(call.batch)
+    return with_nll_weights(call.batch, call.get("concatenated_forward"), branch="reference")
 
 
 def _tpo_scheduled_loss_cache_key(call) -> tuple[tp.Any, ...]:
@@ -369,8 +389,8 @@ def _make_tpo_scheduled_loss(call):
                     loss_type=loss_type,
                     tpo_l_gamma=tpo_l_gamma,
                 )
-                if "reference_nll" in model_output:
-                    losses = losses + float(tpo_alpha) * model_output["reference_nll"]
+                if tpo_alpha != 0:
+                    losses = losses + float(tpo_alpha) * model_output["reference_nll"] * nll_weight(call_batch)
                 aux_loss = model_output.get("aux_loss")
                 if aux_loss is not None:
                     losses = losses + aux_loss
@@ -384,6 +404,7 @@ register_scheduled_loss_adapter(
     adapter=ScheduledLossAdapter(
         name="tpo",
         make_loss=_make_tpo_scheduled_loss,
+        prepare_batch=_prepare_tpo_scheduled_batch,
         make_cache_key=_tpo_scheduled_loss_cache_key,
     ),
 )
@@ -421,7 +442,7 @@ def tpo_evaluation_step(
         loss_type=loss_type,
         tpo_l_gamma=tpo_l_gamma,
     )
-    if "reference_nll" in model_output:
+    if tpo_alpha != 0:
         losses = losses + float(tpo_alpha) * model_output["reference_nll"]
     return LossMetrics(
         loss=losses.mean(),

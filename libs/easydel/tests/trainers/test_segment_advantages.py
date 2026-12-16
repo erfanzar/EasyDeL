@@ -4,6 +4,7 @@ import numpy as np
 from easydel.trainers._online_rl.math import cross_segment_discount_factors
 from easydel.trainers.agentic_moshpit.utils import (
     compute_advantages_agentic,
+    compute_advantages_episode,
     compute_advantages_gigpo,
     compute_advantages_step,
     compute_discounted_returns,
@@ -11,6 +12,12 @@ from easydel.trainers.agentic_moshpit.utils import (
     normalize_rewards_group,
 )
 from jax import numpy as jnp
+
+
+def test_moshpit_batch_advantage_scales_centered_rewards():
+    rewards = jnp.asarray([0.0, 20.0, 100.0, 120.0])
+    actual, _ = compute_advantages_episode(rewards, group_size=2, scale_rewards="batch_advantage")
+    np.testing.assert_allclose(actual, np.array([-10.0, 10.0, -10.0, 10.0]) / 10.0001, rtol=1e-6)
 
 
 def test_returns_discount_only_response_boundaries():

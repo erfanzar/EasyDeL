@@ -23,12 +23,14 @@ from the GRPO configuration.
 from __future__ import annotations
 
 import collections.abc
+import math
 import typing as tp
 from dataclasses import dataclass, field
 
 from easydel.utils import Registry
 from easydel.utils.compiling_utils import hash_fn
 
+from .._shared.preference_config_helpers import validate_online_pair_config
 from ..group_relative_policy_optimization.grpo_config import GRPOConfig
 
 
@@ -39,10 +41,9 @@ class XPOConfig(GRPOConfig):
 
     XPO is an online preference-learning algorithm that pairs a
     DPO-style preference loss with an explicit *exploration* bonus.
-    For each prompt the trainer samples *two* completions from the
-    current policy and one completion from a frozen reference policy
-    (the latter acts as a stand-in for an oracle answer). A reward
-    function then ranks the two policy completions, and the
+    For each prompt the trainer samples one completion from the
+    current policy and one from a frozen reference policy. A reward
+    function ranks these two completions, and the
     higher-ranked completion is used as ``chosen`` while the other is
     used as ``rejected``. The loss is
 
@@ -143,6 +144,9 @@ class XPOConfig(GRPOConfig):
             self.alpha = self.alpha[0]
         if isinstance(self.beta, collections.abc.Sequence) and len(self.beta) == 1:
             self.beta = self.beta[0]
+        betas = self.beta if isinstance(self.beta, collections.abc.Sequence) else (self.beta,)
+        if self.loss_type == "ipo" and (not betas or any(not math.isfinite(b) or b <= 0 for b in betas)):
+            raise ValueError("XPO IPO requires a positive finite beta at every schedule entry.")
         xpo_loss_type = self.loss_type
         self.loss_type = "grpo"
         try:
@@ -153,5 +157,6 @@ class XPOConfig(GRPOConfig):
                 )
         finally:
             self.loss_type = xpo_loss_type
+        validate_online_pair_config(self)
 
     __hash__ = hash_fn

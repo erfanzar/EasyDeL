@@ -167,8 +167,7 @@ class SAOConfig(OnlineActorCriticConfig):
             max_sequence_length=max_sequence_length,
             quantization_block=quantization_block,
         )
-        if self.num_return_sequences != 1 or self.num_generations != 1:
-            raise ValueError("SAO is single-rollout: `num_return_sequences` and `num_generations` must both be 1.")
+        self._validate_single_rollout("SAO")
         if self.num_ppo_epochs != 1:
             raise ValueError("SAO performs one actor update per consumed rollout batch; `num_ppo_epochs` must be 1.")
         if not 0.0 < self.dis_epsilon_low <= 1.0:

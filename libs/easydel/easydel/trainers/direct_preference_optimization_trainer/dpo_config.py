@@ -21,6 +21,7 @@ policy and a frozen reference model.  This module defines
 and the various preprocessing/precomputation knobs.
 """
 
+import math
 import typing as tp
 from dataclasses import dataclass, field
 
@@ -398,6 +399,10 @@ class DPOConfig(TrainingArguments):
                 "`f_divergence_type` must be one of 'reverse_kl', 'forward_kl', 'js_divergence', "
                 f"or 'alpha_divergence'; got {self.f_divergence_type!r}."
             )
+        if "sigmoid" in self.loss_type and not 0.0 <= self.label_smoothing < 0.5:
+            raise ValueError("Sigmoid label_smoothing must be in [0.0, 0.5).")
+        if "discopop" in self.loss_type and (not math.isfinite(self.discopop_tau) or self.discopop_tau <= 0):
+            raise ValueError("discopop_tau must be positive and finite.")
         if "exo_pair" in self.loss_type and not (0.0 < self.label_smoothing < 1.0):
             raise ValueError(
                 "Label smoothing must be greater than 0.0 and less than 1.0 when using 'exo_pair' loss. "

@@ -81,3 +81,19 @@ def test_embedding_pooling_strategy_requires_pooling_capable_model():
 
     with pytest.raises(ValueError, match="pooling feature"):
         EmbeddingTrainer._apply_pooling_strategy(SimpleNamespace(config=SimpleNamespace()), "mean")
+
+
+def test_matryoshka_rejects_dimensions_exceeding_emitted_features():
+    from easydel.trainers.embedding_trainer._fn import infonce_loss, matryoshka_loss
+
+    features = jnp.ones((2, 3))
+    with pytest.raises(ValueError, match="embedding width"):
+        matryoshka_loss(infonce_loss, features, features, None, [1, 3, 4])
+
+
+@pytest.mark.parametrize("loss_type", ["infonce", "mnrl", "triplet"])
+def test_embedding_training_rejects_no_negative_candidates(loss_type):
+    from easydel.trainers.embedding_trainer._fn import _validate_training_candidates
+
+    with pytest.raises(ValueError, match="negatives"):
+        _validate_training_candidates({}, loss_type, 1)

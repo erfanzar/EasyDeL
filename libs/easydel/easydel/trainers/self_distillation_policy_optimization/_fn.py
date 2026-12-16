@@ -118,6 +118,7 @@ def _slice_sdpo_chunk(
         "teacher_ids": slice_leading_axis(prepared["teacher_ids"], start, size, dynamic=dynamic),
         "teacher_mask": slice_leading_axis(prepared["teacher_mask"], start, size, dynamic=dynamic),
         "ref_per_token_logps": slice_leading_axis(prepared["ref_per_token_logps"], start, size, dynamic=dynamic),
+        "old_per_token_logps": slice_leading_axis(prepared["old_per_token_logps"], start, size, dynamic=dynamic),
     }
 
 
@@ -157,6 +158,8 @@ def _topk_vocab_divergence(
         raise ValueError(f"Unknown distillation_type '{distillation_type}'. Must be 'kl' or 'jsd'.")
     vocab_size = int(teacher_log_probs.shape[-1])
     k = min(max(int(top_k), 1), vocab_size)
+    if k == 1 and not add_tail:
+        raise ValueError("A singleton distillation_topk support requires distillation_add_tail=True.")
     top_teacher_log_probs, top_indices = jax.lax.top_k(teacher_log_probs, k)
     top_student_log_probs = jnp.take_along_axis(student_log_probs, top_indices, axis=-1)
 
@@ -201,7 +204,6 @@ def _full_vocab_sdpo_loss(
     distillation_type: str,
     distillation_topk: int | None,
     distillation_add_tail: bool,
-    distillation_clip: float | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Compute full-vocabulary or top-k SDPO divergence per completion token.
 
@@ -234,8 +236,6 @@ def _full_vocab_sdpo_loss(
     else:
         raise ValueError(f"Unknown distillation_type '{distillation_type}'. Must be 'kl' or 'jsd'.")
 
-    if distillation_clip is not None:
-        per_token = jnp.minimum(per_token, jnp.asarray(distillation_clip, dtype=per_token.dtype))
     return (
         per_token,
         _gather_token_logps(student_log_probs, completion_ids),
@@ -249,7 +249,6 @@ def _sampled_token_sdpo_loss(
     teacher_logps: jax.Array,
     distillation_type: str,
     distillation_weight: float,
-    distillation_is_clip: float | None,
 ) -> jax.Array:
     """Compute sampled-token SDPO surrogate loss.
 
@@ -267,10 +266,23 @@ def _sampled_token_sdpo_loss(
     else:
         raise ValueError(f"Unknown distillation_type '{distillation_type}'. Must be 'kl' or 'jsd'.")
     distill_weight = jax.lax.stop_gradient(scale * (student_logps - target_logps))
-    if distillation_is_clip is not None:
-        clip_value = jnp.asarray(distillation_is_clip, dtype=distill_weight.dtype)
-        distill_weight = jnp.clip(distill_weight, -clip_value, clip_value)
     return distillation_weight * distill_weight * student_logps
+
+
+def _importance_weighted_loss(
+    per_token: jax.Array,
+    student_logps: jax.Array,
+    old_logps: jax.Array | None,
+    cap: float | None,
+) -> jax.Array:
+    """Apply a detached, upper-clipped policy ratio to the distillation term."""
+    if cap is None:
+        return per_token
+    if old_logps is None:
+        raise ValueError("`distillation_is_clip` requires `old_per_token_logps` from the rollout.")
+    delta = student_logps.astype(jnp.float32) - old_logps.astype(jnp.float32)
+    ratio = jnp.exp(jnp.minimum(delta, jnp.log(jnp.asarray(cap, dtype=jnp.float32))))
+    return per_token * jax.lax.stop_gradient(ratio)
 
 
 def _safe_masked_k3_kl(
@@ -324,7 +336,11 @@ def sdpo_step(
 
     Optionally (when ``beta > 0``):
 
-    - ``ref_per_token_logps``: ``[B*G, comp_len]`` - frozen-reference log-probs
+    - ``ref_per_token_logps``: ``[B*G, comp_len]`` - reference log-probs
+
+    Required for importance clipping:
+
+    - ``old_per_token_logps``: ``[B*G, comp_len]`` - rollout log-probs
 
     Args:
         state: Current EasyDeL model/optimiser state.
@@ -335,7 +351,7 @@ def sdpo_step(
             prefix length is derived dynamically from
             ``teacher_ids.shape[1] - completion_ids.shape[1]`` so runtime
             prompt-length variation never shifts teacher scoring. **STATIC**.
-        beta: Weight of KL penalty toward the frozen reference model.
+        beta: Weight of KL penalty toward the reference model (fixed or EMA).
             Set to 0 to disable (default for SDPO). **STATIC**.
         distillation_type: ``'kl'`` or ``'jsd'``. **STATIC**.
         distillation_weight: Weight applied to the sampled-token
@@ -356,6 +372,8 @@ def sdpo_step(
         gradient_accumulation_steps: Number of minibatch accumulation steps.
         is_training: Whether to compute and apply gradients.
         straight_through_emulator: Optional STE for quantisation-aware training.
+        distillation_is_clip: Optional upper bound for the detached current to rollout probability ratio.
+            Requires the batch field ``old_per_token_logps``.
         teacher_state: Optional separate EMA teacher state (used when
             ``teacher_regularization == "ema"``). When ``None``, the current
             policy parameters are evaluated under ``stop_gradient``.
@@ -371,6 +389,13 @@ def sdpo_step(
         # completion axis. Keep accepting the public [B, P] prompt layout as well
         # as already-expanded [B*G, P] batches.
         batch = dict(batch)
+        # Compute the denominator before slicing microbatches. A completion
+        # cap or skipped prefix changes the valid mass of each row.
+        if max_loss_completion_tokens is not None or num_loss_tokens_to_skip or "num_items_in_batch" not in batch:
+            capped_mask = batch["completion_mask"][:, :max_loss_completion_tokens]
+            batch["num_items_in_batch"] = jnp.sum(
+                _apply_completion_loss_token_skip(capped_mask, num_loss_tokens_to_skip), dtype=jnp.float32
+            )
         prompt_rows = batch["prompt_ids"].shape[0]
         completion_rows = batch["completion_ids"].shape[0]
         if prompt_rows != completion_rows:
@@ -421,13 +446,11 @@ def sdpo_step(
             derived_teacher_prompt_length if derived_teacher_prompt_length > 0 else int(teacher_prompt_length)
         )
 
-        completion_was_truncated = False
         if max_loss_completion_tokens is not None and completion_ids.shape[1] > max_loss_completion_tokens:
             completion_ids = completion_ids[:, :max_loss_completion_tokens]
             completion_mask = completion_mask[:, :max_loss_completion_tokens]
             teacher_ids = teacher_ids[:, : actual_teacher_prompt_length + max_loss_completion_tokens]
             teacher_mask = teacher_mask[:, : actual_teacher_prompt_length + max_loss_completion_tokens]
-            completion_was_truncated = True
         # The skip only removes tokens from the loss; the student must still attend to them, so keep the
         # unskipped mask for attention and use the skipped copy for loss weighting / token counts.
         completion_attn_mask = completion_mask
@@ -442,10 +465,15 @@ def sdpo_step(
         num_items = _global_token_normalizer(
             minibatch.get("num_items_in_batch"),
             completion_token_count,
-            completion_was_truncated,
-            gradient_accumulation_steps,
+            was_truncated=False,  # global count already uses the capped mask
+            gradient_accumulation_steps=gradient_accumulation_steps,
             is_training=is_training,
         )
+        old_logps = minibatch.get("old_per_token_logps")
+        if old_logps is not None:
+            if old_logps.shape != (completion_ids.shape[0], raw_completion_len):
+                raise ValueError("old_per_token_logps must match the rollout completion_ids shape.")
+            old_logps = jnp.where(completion_mask > 0, old_logps[:, : completion_ids.shape[1]], 0.0)
         ref_per_token_logps = None
         if beta != 0.0:
             ref_per_token_logps = minibatch["ref_per_token_logps"]
@@ -461,6 +489,7 @@ def sdpo_step(
             "teacher_ids": teacher_ids,
             "teacher_mask": teacher_mask,
             "ref_per_token_logps": ref_per_token_logps,
+            "old_per_token_logps": old_logps,
             "completion_batch_size": int(completion_ids.shape[0]),
             "prompt_len": prompt_len,
             "actual_teacher_prompt_length": actual_teacher_prompt_length,
@@ -506,7 +535,6 @@ def sdpo_step(
                     distillation_type=distillation_type,
                     distillation_topk=distillation_topk,
                     distillation_add_tail=distillation_add_tail,
-                    distillation_clip=distillation_is_clip,
                 )
                 chunk_per_token_loss = distillation_weight * chunk_per_token_loss
         else:
@@ -533,9 +561,11 @@ def sdpo_step(
                 teacher_logps=chunk_teacher_logps,
                 distillation_type=distillation_type,
                 distillation_weight=distillation_weight,
-                distillation_is_clip=distillation_is_clip,
             )
 
+        chunk_per_token_loss = _importance_weighted_loss(
+            chunk_per_token_loss, chunk_student_logps, chunk["old_per_token_logps"], distillation_is_clip
+        )
         deltas: dict[str, jax.Array] = {}
         if beta != 0.0:
             chunk_ref_logps = chunk["ref_per_token_logps"]
@@ -674,7 +704,6 @@ def sdpo_step(
                     distillation_type=distillation_type,
                     distillation_topk=distillation_topk,
                     distillation_add_tail=distillation_add_tail,
-                    distillation_clip=distillation_is_clip,
                 )
                 per_token_loss = distillation_weight * per_token_loss
         else:
@@ -704,9 +733,11 @@ def sdpo_step(
                     teacher_logps=teacher_logps,
                     distillation_type=distillation_type,
                     distillation_weight=distillation_weight,
-                    distillation_is_clip=distillation_is_clip,
                 )
 
+        per_token_loss = _importance_weighted_loss(
+            per_token_loss, student_logps, prepared["old_per_token_logps"], distillation_is_clip
+        )
         if beta != 0.0 and ref_per_token_logps is not None:
             per_token_kl = _safe_masked_k3_kl(
                 ref_per_token_logps,

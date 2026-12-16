@@ -117,7 +117,9 @@ class GFPOTrainer(GRPOTrainer):
         scores = jnp.zeros_like(rewards)
         if self.arguments.filter_by_efficiency:
             efficiency = rewards / jnp.maximum(lengths, 1.0)
-            efficiency_norm = efficiency / (jnp.abs(efficiency).max() + 1e-8)
+            valid = jnp.isfinite(efficiency)
+            scale = jnp.max(jnp.where(valid, jnp.abs(efficiency), 0.0))
+            efficiency_norm = jnp.where(valid, efficiency / (scale + 1e-8), -jnp.inf)
             scores = scores + self.arguments.efficiency_weight * efficiency_norm
         if self.arguments.filter_by_length:
             length_score = 1.0 - lengths / completion_mask.shape[-1]

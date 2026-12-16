@@ -180,6 +180,7 @@ def test_agent_flow_wraps_grpo_family_with_tito_ids_and_masks(trainer_cls):
     assert out["completion_attention_mask"].shape == (2, 48)
     assert "ref_per_token_logps" in out
     assert out["old_per_token_logps"].shape == (2, 48)
+    np.testing.assert_array_equal(out["behavior_per_token_logps"], out["sampling_per_token_logps"])
 
     # TITO check: turn 1 prompt_ids == turn 0 prompt_ids + "a0" + the template delta "<user>obs1<assistant>".
     obs_wrapped = "<user>obs1<assistant>"
@@ -781,8 +782,37 @@ def test_agent_flow_adapts_distillation_and_sliding_window_context():
     assert flow.arguments.context_mode == "sliding_window"
 
 
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize("base", ["gfpo", "papo", "minillm", "grpo_with_replay_buffer"])
+def test_agent_flow_rejects_bases_requiring_their_own_preprocessing(base):
+    with pytest.raises(ValueError, match=base):
+        AgentFlowConfig(base_trainer_type=base)
+
+
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize("divergence", ["topk_tv", "topk_kl"])
+def test_agent_flow_rejects_dppo_without_topk_support(divergence):
+    with pytest.raises(ValueError, match="top-k"):
+        AgentFlowConfig(base_trainer_type="dppo", base_config={"divergence_type": divergence})
+
+
+@pytest.mark.cpu_ok
+def test_agent_flow_rloo_requires_siblings():
+    with pytest.raises(ValueError, match="group_size"):
+        AgentFlowConfig(base_trainer_type="rloo", group_size=1)
+
+
 def _advantage_holder(scale_rewards):
     return SimpleNamespace(trainer=SimpleNamespace(arguments=SimpleNamespace(scale_rewards=scale_rewards)))
+
+
+def test_agent_flow_rloo_excludes_self_and_failed_siblings():
+    holder = _advantage_holder("none")
+    holder.trainer.arguments.advantage_estimator = "leave_one_out"
+    rewards = np.array([0, 2, 100, 4, 5, 6])
+    valid = np.array([1, 1, 0, 1, 1, 1])
+    actual = AgentFlowTrainer._compute_advantages(holder, rewards, valid, 3)
+    np.testing.assert_allclose(actual, [-2, 2, 0, -1.5, 0, 1.5])
 
 
 _ADV_REWARDS = np.asarray([1.0, 3.0, 0.0, 5.0, 2.0, 0.0], dtype=np.float32)

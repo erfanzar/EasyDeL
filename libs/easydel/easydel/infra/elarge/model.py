@@ -36,7 +36,6 @@ import dataclasses
 import inspect
 import json
 import os
-import pprint
 import socket
 import threading
 import time
@@ -266,14 +265,11 @@ class BuildTrainerKws(typing.TypedDict, total=False):
         data_tokenize_fn: Override for the dataset preprocessing step. When set,
             replaces the trainer's default tokenization pipeline with this
             callable for every example.
-        reference_model: Frozen reference :class:`EasyDeLBaseModule` used to
-            compute reference log-probabilities for KL/preference objectives
-            (DPO, ORPO, KTO, BCO, CPO, GRPO, ...). When ``None``, the trainer
-            either lazily reuses the policy snapshot or raises if a reference
-            is mandatory.
+        reference_model: Frozen anchor for reference-aware preference trainers.
+            GRPO and PPO snapshot the policy and reject external anchors.
         reward_model: Trained scalar :class:`EasyDeLBaseModule` whose forward
             produces a per-sequence reward used by PPO and GRPO-style trainers.
-            Only consumed when no ``reward_funcs`` list is provided.
+            Mutually exclusive with the runtime ``reward_funcs`` argument.
         target_model: Frozen verifier :class:`EasyDeLBaseModule` used by the
             speculative-decoding trainer to produce target logits and optional
             hidden states for drafter supervision.
@@ -1647,7 +1643,7 @@ class eLargeModel:
 
         Loads the reference model using the same loader configuration as the
         primary model. The reference model provides a baseline for computing
-        preference losses in DPO, ORPO, and similar methods.
+        preference losses in DPO, KTO, and similar methods.
 
         Returns:
             EasyDeLBaseModule instance for the reference model, or None if no
@@ -1909,6 +1905,7 @@ class eLargeModel:
             SFTPreprocessTransform,
         )
         from easydel.trainers.tpo_trainer import TPOPreprocessTransform
+        from easydel.trainers.training_utils import resolve_mask_prompt
 
         trainer_cfg, arguments = self._build_training_arguments_for_type(trainer_type)
         trainer_type = trainer_cfg.get("trainer_type", trainer_type)
@@ -1917,19 +1914,16 @@ class eLargeModel:
 
         if trainer_type in {"sft", "gkd", "distillation", "gold", "speculative_decoding"}:
             text_field = getattr(arguments, "dataset_text_field", None) or mixture_cfg.get("text_target_field", "text")
-            mask_prompt = bool(getattr(arguments, "assistant_only_loss", False))
-            completion_only_loss = getattr(arguments, "completion_only_loss", None)
-            if completion_only_loss is not None:
-                mask_prompt = bool(completion_only_loss)
             return SFTPreprocessTransform(
                 tokenizer=tokenizer,
                 max_length=arguments.max_length,
                 text_field=text_field,
-                mask_prompt=mask_prompt,
+                mask_prompt=resolve_mask_prompt(arguments),
+                truncation_mode=getattr(arguments, "truncation_mode", "keep_start"),
                 formatting_func=formatting_func,
             )
 
-        if trainer_type in {"dpo", "online_dpo"}:
+        if trainer_type in {"dpo", "bema_dpo"}:
             return DPOPreprocessTransform(
                 tokenizer=tokenizer,
                 max_prompt_length=arguments.max_prompt_length,
@@ -2025,6 +2019,7 @@ class eLargeModel:
             "nash-md",
             "nemo_gym",
             "on_policy_distillation",
+            "online_dpo",
             "papo",
             "ppo",
             "reinforce_plus_plus",
@@ -2639,6 +2634,8 @@ class eLargeModel:
             ...             for q, a in zip(examples["question"], examples["answer"])]
             >>> results = elm.train(formatting_func=format_fn)
         """
+        if not build_kwargs.get("do_train", self._config.get("trainer", {}).get("do_train", True)):
+            raise ValueError("The train action requires do_train=True. Use the evaluation action for evaluation only.")
         self.validate()
 
         trainer = self.build_trainer(
@@ -2652,7 +2649,7 @@ class eLargeModel:
 
         logger.info("Starting training with configuration:")
         logger.info(f"  Model: {self.model_name}")
-        logger.info(f"  Trainer Arguments:\n{pprint.pformat(self._config.get('trainer', {}))}")
+        logger.info(f"  Trainer type: {self._config.get('trainer', {}).get('trainer_type', 'sft')}")
 
         logger.info("Beginning training...")
         results = trainer.train()
@@ -2675,8 +2672,7 @@ class eLargeModel:
             TrainingArguments instance for the configured trainer type
             (e.g., DPOConfig for DPO training, SFTConfig for SFT)
         """
-        trainer_cfg = self.get_trainer_config()
-        trainer_cfg.update(overrides)
+        trainer_cfg = normalize_trainer_config({**self._config.get("trainer", {}), **overrides})
 
         if args_class is None:
             trainer_type = trainer_cfg.get("trainer_type", "sft")
@@ -2708,7 +2704,7 @@ class eLargeModel:
             train_dataset: Training dataset (Dataset or ShardedDataSource).
                 If None, builds from mixture config using get_train_source().
             eval_dataset: Evaluation dataset for validation metrics.
-            reference_model: Reference model for DPO/ORPO. If None, builds from
+            reference_model: Reference model for reference-aware preference trainers. If None, builds from
                 reference_model configuration if present.
             reward_model: Reward model for GRPO/SDPO/PPO-style trainers.
                 If None, builds from config.
@@ -2738,14 +2734,34 @@ class eLargeModel:
             >>> trainer = elm.build_trainer(train_dataset=custom_data)
             >>>
             >>> # Build DPO trainer with custom reference model
+            >>> elm.set_trainer("dpo")
             >>> ref_model = elm.build_reference_model()
-            >>> trainer = elm.build_trainer(
-            ...     trainer_type="dpo",
-            ...     reference_model=ref_model
-            ... )
+            >>> trainer = elm.build_trainer(reference_model=ref_model)
         """
         trainer_cfg = self.get_trainer_config()
         trainer_type = trainer_cfg.get("trainer_type", "sft")
+
+        # Only the preference trainers below accept an external anchor. Other
+        # policies snapshot their own learner or have no reference term.
+        if (reference_model is not None or self._config.get("reference_model")) and trainer_type not in {
+            "dpo",
+            "bema_dpo",
+            "online_dpo",
+            "bco",
+            "kto",
+            "xpo",
+            "nash-md",
+            "agent_flow",
+        }:
+            raise ValueError(f"{trainer_type} does not accept an external reference_model.")
+        if reward_funcs is not None and reward_model is not None:
+            raise ValueError("Pass either reward_funcs or reward_model, not both.")
+        if trainer_type == "agent_flow" and (reference_model is not None or self._config.get("reference_model")):
+            base_type = kwargs.get("base_trainer_type") or trainer_cfg.get("base_trainer_type") or "grpo"
+            if _normalize_trainer_type(base_type) != "online_dpo":
+                raise ValueError(f"AgentFlow base {base_type} does not accept an external reference_model.")
+        if trainer_type in {"sdft", "minillm", "nemo_gym", "agentic-moshpit", "rlvr"} and reward_funcs is None:
+            reward_funcs = reward_model if reward_model is not None else self.build_reward_model()
 
         if self._model is None:
             self.build_model()
@@ -2855,7 +2871,7 @@ class eLargeModel:
             trainer_kwargs["dataset_eval"] = eval_dataset
             trainer_kwargs["data_collator"] = kwargs.get("data_collator", None)
 
-        elif trainer_type == "dpo":
+        elif trainer_type in {"dpo", "bema_dpo"}:
             if reference_model is None:
                 reference_model = self.build_reference_model()
 
@@ -2896,31 +2912,9 @@ class eLargeModel:
             trainer_kwargs["reward_processing_classes"] = kwargs.get("reward_processing_classes", None)
             trainer_kwargs["data_collator"] = kwargs.get("data_collator", None)
 
-        elif trainer_type == "tpo":
-            if reference_model is None:
-                reference_model = self.build_reference_model()
-
-            if reference_model is not None and base_state_class is not None:
-                reference_model = reference_model.to_state(base_state_class)
-
+        elif trainer_type in {"cpo", "tpo"}:
             trainer_kwargs["arguments"] = training_args
             trainer_kwargs["model"] = model
-            trainer_kwargs["reference_model"] = reference_model
-            trainer_kwargs["processing_class"] = self._tokenizer
-            trainer_kwargs["train_dataset"] = train_dataset
-            trainer_kwargs["eval_dataset"] = eval_dataset
-            trainer_kwargs["data_collator"] = kwargs.get("data_collator", None)
-
-        elif trainer_type == "cpo":
-            if reference_model is None:
-                reference_model = self.build_reference_model()
-
-            if reference_model is not None and base_state_class is not None:
-                reference_model = reference_model.to_state(base_state_class)
-
-            trainer_kwargs["arguments"] = training_args
-            trainer_kwargs["model"] = model
-            trainer_kwargs["reference_model"] = reference_model
             trainer_kwargs["processing_class"] = self._tokenizer
             trainer_kwargs["train_dataset"] = train_dataset
             trainer_kwargs["eval_dataset"] = eval_dataset

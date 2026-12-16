@@ -185,7 +185,7 @@ def on_policy_distillation_step(
     with jax.named_scope(scope_root + "/prepare_batch"):
         _batch_size, minibatch_size, partition_spec = make_assertions_and_get_sizes(
             batch=batch,
-            gradient_accumulation_steps=gradient_accumulation_steps,
+            gradient_accumulation_steps=gradient_accumulation_steps if is_training else 1,
             batch_partition_spec=partition_spec,
         )
         batch = with_sharding_constraint(batch, partition_spec, mesh=student_state.model.mesh, ignore_mpmd=True)
@@ -219,6 +219,12 @@ def on_policy_distillation_step(
     use_streamed = use_trust_region or (chunking and use_advanced_vocab_loss)
     use_hidden = use_chunked or use_streamed
     shift_tokens = bool(getattr(loss_config, "shift_tokens", True)) if loss_config is not None else True
+
+    def loss_token_mass(_tree, minibatch):
+        mask = minibatch.get("completion_mask")
+        if mask is None:
+            mask = minibatch["attention_mask"]
+        return jnp.sum(mask[:, 1:] if shift_tokens else mask, dtype=jnp.float32)
 
     def loss_fn(tree, minibatch):
         """Compute the on-policy distillation loss for a minibatch.
@@ -395,6 +401,7 @@ def on_policy_distillation_step(
                 batch=batch,
                 minibatch_size=minibatch_size,
                 grad_fn=jax.value_and_grad(loss_fn, has_aux=True),
+                microbatch_weight_fn=loss_token_mass if gradient_accumulation_steps > 1 else None,
             )
         with jax.named_scope(scope_root + "/update_state"):
             student_state = update_state_respectfully(

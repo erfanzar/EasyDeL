@@ -31,3 +31,5 @@ class RLOOTrainer(GRPOTrainer):
     """
 
     arguments: RLOOConfig
+
+    _required_config = RLOOConfig

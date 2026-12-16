@@ -40,6 +40,7 @@ from easydel.trainers._logprob_utils import (
 )
 from easydel.trainers._shared import apply_paired_truncation, concatenated_inputs, gather_multimodal_kwargs
 
+from .._shared.preference_forward_helpers import nll_weight, with_nll_weights
 from ..training_utils import (
     ScheduledLossAdapter,
     _scheduled_terminal_stage_rank,
@@ -450,6 +451,9 @@ def training_step(
         )
         batch = with_sharding_constraint(batch, batch_partition_spec, mesh=state.model.mesh, ignore_mpmd=True)
 
+    if gradient_accumulation_steps > 1 and cpo_alpha != 0:
+        batch = with_nll_weights(batch, concatenated_forward_fn)
+
     def calculate_loss(tree: spx.State, call_batch: dict[str, jax.Array]):
         """Compute the CPO loss and diagnostic metrics for one minibatch.
 
@@ -495,6 +499,7 @@ def training_step(
                 )
 
             with jax.named_scope(scope_root + "/loss_fn/combine_losses"):
+                policy_nll_loss = policy_nll_loss * nll_weight(call_batch)
                 loss = losses.mean() + cpo_alpha * policy_nll_loss
                 aux_loss = model_outputs.get("aux_loss")
                 if aux_loss is not None:
@@ -542,6 +547,13 @@ def training_step(
             metrics=metrics,
         )
     return new_state, metrics
+
+
+def _prepare_cpo_scheduled_batch(call):
+    """Compute full-batch NLL weights before pipeline splitting."""
+    if call.get("cpo_alpha", 1.0) == 0:
+        return call.batch
+    return with_nll_weights(call.batch, call.get("concatenated_forward_fn"))
 
 
 def _cpo_scheduled_loss_cache_key(call) -> tuple[tp.Any, ...]:
@@ -627,6 +639,7 @@ def _make_cpo_scheduled_loss(call):
                     model_outputs["chosen_lengths"],
                 )
             with jax.named_scope("easydel/trainer/cpo/scheduled_loss/combine_losses"):
+                policy_nll_loss = policy_nll_loss * nll_weight(call_batch)
                 loss = losses.mean() + cpo_alpha * policy_nll_loss
                 aux_loss = model_outputs.get("aux_loss")
                 if aux_loss is not None:
@@ -641,6 +654,7 @@ register_scheduled_loss_adapter(
     adapter=ScheduledLossAdapter(
         name="cpo",
         make_loss=_make_cpo_scheduled_loss,
+        prepare_batch=_prepare_cpo_scheduled_batch,
         make_cache_key=_cpo_scheduled_loss_cache_key,
     ),
 )

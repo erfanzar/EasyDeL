@@ -119,7 +119,7 @@ class GRPOConfig(TrainingArguments):
         vespo_lambda_pos: Gamma-weight decay for positive VESPO advantages.
         vespo_k_neg: Gamma-weight exponent for negative VESPO advantages.
         vespo_lambda_neg: Gamma-weight decay for negative VESPO advantages.
-        importance_sampling_level: ``"token"`` or ``"sequence"``.
+        importance_sampling_level: Defaults to ``"sequence_token"`` for LUSPO and ``"token"`` otherwise.
         reward_weights: Optional weights for combining multiple reward
             functions. Length must match the reward-function list.
         multi_objective_aggregation: Reward aggregation strategy when
@@ -390,8 +390,8 @@ class GRPOConfig(TrainingArguments):
         default=2.0,
         metadata={"help": "VESPO gamma-weight decay for negative advantages."},
     )
-    importance_sampling_level: str = field(
-        default="token",
+    importance_sampling_level: str | None = field(
+        default=None,
         metadata={
             "help": (
                 "Importance sampling applied per 'token', aggregated per 'sequence', or GSPO-token 'sequence_token'."
@@ -850,6 +850,15 @@ class GRPOConfig(TrainingArguments):
                 "'luspo', 'vespo', 'dppo', or 'gmpo'. "
                 f"Got {self.loss_type!r}."
             )
+        if self.loss_type == "dppo" and getattr(self, "divergence_type", None) is None:
+            raise ValueError("Use DPPOConfig for loss_type='dppo' to specify the divergence mask.")
+        if self.importance_sampling_level is None:
+            self.importance_sampling_level = "sequence_token" if self.loss_type == "luspo" else "token"
+        self.importance_sampling_level = self.importance_sampling_level.lower()
+        if self.importance_sampling_level not in {"token", "sequence", "sequence_token"}:
+            raise ValueError("Invalid importance_sampling_level. Choose token, sequence or sequence_token.")
+        if self.loss_type == "luspo" and self.importance_sampling_level == "token":
+            raise ValueError("LUSPO requires sequence or sequence_token importance sampling.")
         if self.loss_type == "gmpo":
             level = self.importance_sampling_level.lower() if isinstance(self.importance_sampling_level, str) else None
             if level != "token":

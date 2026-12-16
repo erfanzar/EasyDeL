@@ -48,3 +48,4 @@ class VAPOTrainer(PPOTrainer):
     """
 
     arguments: VAPOConfig
+    config_class = VAPOConfig
