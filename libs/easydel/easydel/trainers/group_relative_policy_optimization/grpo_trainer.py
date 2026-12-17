@@ -82,7 +82,12 @@ from ..training_utils import (
     strip_prompt_only_scoring_model_kwargs,
     validate_prompt_aligned_generation_model_kwargs,
 )
-from ._fn import get_per_token_logps, get_per_token_logps_and_topk, grpo_step
+from ._fn import (
+    get_per_token_logps,
+    get_per_token_logps_and_sn_bridge_shadows,
+    get_per_token_logps_and_topk,
+    grpo_step,
+)
 from .grpo_config import GRPOConfig
 
 if tp.TYPE_CHECKING:
@@ -470,6 +475,8 @@ _COMPLETION_ALIGNED_BATCH_KEYS = (
     "importance_sampling_ratio",
     "sampling_topk_indices",
     "sampling_topk_logps",
+    "sn_bridge_shadow_ids",
+    "sn_bridge_shadow_deltas",
     "difficulty_weights",
     "behavior_per_token_logps",
 )
@@ -678,6 +685,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         self._buffered_grpo_queue: list[tuple[dict[str, jax.Array], dict[str, float | int | str]]] = []
         self._buffered_grpo_remaining = 0
         self._grpo_fetch_cycle_pos = 0
+        self._sn_bridge_draw_counter = 0
         self._grpo_active_reuse_span = 0
         self._pending_grpo_step_rows: int | None = None
         self._grpo_cached_raw_batch: object | None = None
@@ -2417,6 +2425,12 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             self.arguments.startup_behavior_tail_fraction_max,
             bool(getattr(self.arguments, "prefix_shared_forward", False)),
             float(getattr(self.arguments, "loop_rltt_aux_weight", 0.0) or 0.0),
+            float(getattr(self.arguments, "sn_bridge_gamma", 0.5)),
+            float(
+                self.arguments.generation_temperature
+                if getattr(self.arguments, "generation_temperature", None) is not None
+                else getattr(self.arguments, "temperature", 1.0)
+            ),
         )
 
     def configure_functions(self) -> TrainerConfigureFunctionOutput:
@@ -2672,6 +2686,51 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                     model_kwargs=model_kwargs,
                 )
 
+        def _compute_state_logps_and_sn_bridge_shadows(
+            model_state: EasyDeLState,
+            ids,
+            mask,
+            rng_step,
+            model_kwargs=None,
+            *,
+            prompt_length: int,
+            num_shadows: int,
+            temperature: float,
+            seed: int,
+            logprob_vocab_chunk_size: int | None,
+        ):
+            """JIT-compiled behavior log-prob + SN-Bridge shadow token sampler."""
+            module = model_state.model
+            with module.mesh:
+                ids = with_sharding_constraint(
+                    ids,
+                    self.arguments.step_partition_spec,
+                    mesh=module.mesh,
+                    ignore_mpmd=True,
+                )
+                mask = with_sharding_constraint(
+                    mask,
+                    self.arguments.step_partition_spec,
+                    mesh=module.mesh,
+                    ignore_mpmd=True,
+                )
+                model_kwargs = normalize_generation_model_kwargs(
+                    model_kwargs,
+                    model_callable=getattr(module, "forward", module),
+                )
+                rng_key = jax.random.fold_in(jax.random.PRNGKey(int(seed)), rng_step)
+                return get_per_token_logps_and_sn_bridge_shadows(
+                    module,
+                    ids,
+                    mask,
+                    prompt_length,
+                    rng_key,
+                    num_shadows=num_shadows,
+                    temperature=temperature,
+                    model_kwargs=model_kwargs,
+                    logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                )
+
         self.compute_state_logps = compile_trainer_step(
             _compute_state_logps,
             mesh=mesh,
@@ -2682,6 +2741,12 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             _compute_state_logps_and_topk,
             mesh=mesh,
             static_argnames=("prompt_length", "topk"),
+            out_shardings=(empty_sharding, empty_sharding, empty_sharding),
+        )
+        self.compute_state_logps_and_sn_bridge_shadows = compile_trainer_step(
+            _compute_state_logps_and_sn_bridge_shadows,
+            mesh=mesh,
+            static_argnames=("prompt_length", "num_shadows", "temperature", "seed", "logprob_vocab_chunk_size"),
             out_shardings=(empty_sharding, empty_sharding, empty_sharding),
         )
 
@@ -2954,6 +3019,74 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             topk_logps_chunks.append(c_topk_logps)
         cat = np.concatenate if isinstance(logps_chunks[0], np.ndarray) else jnp.concatenate
         return cat(logps_chunks, axis=0), cat(idx_chunks, axis=0), cat(topk_logps_chunks, axis=0)
+
+    def _make_replicated_uint32_scalar(self, value: int) -> jax.Array:
+        """Create a globally replicated uint32 scalar safe for multi-host SPMD JIT calls."""
+        host = np.asarray(int(value) & 0xFFFFFFFF, dtype=np.uint32)
+        mesh = getattr(getattr(self, "model", None), "mesh", None)
+        if mesh is None:
+            return jnp.asarray(host, dtype=jnp.uint32)
+        target = replicated_named_sharding(mesh)
+        return jax.make_array_from_callback(host.shape, target, lambda index: host[index])
+
+    def _call_compute_state_logps_and_sn_bridge_shadows(
+        self,
+        state: EasyDeLState,
+        ids,
+        mask,
+        draw_counter: int,
+        model_kwargs,
+        *,
+        prompt_length: int,
+        num_shadows: int,
+        temperature: float,
+        seed: int,
+        logprob_vocab_chunk_size: int | None,
+    ):
+        """Run ``compute_state_logps_and_sn_bridge_shadows`` in bounded batch chunks when configured."""
+        chunk_size = self._resolve_state_logps_chunk_size()
+        full_batch_size = int(ids.shape[0])
+        base_step = int(draw_counter) * 1024
+        if chunk_size is None or full_batch_size <= chunk_size:
+            return self.compute_state_logps_and_sn_bridge_shadows(
+                state,
+                ids,
+                mask,
+                self._make_replicated_uint32_scalar(base_step),
+                model_kwargs,
+                prompt_length=prompt_length,
+                num_shadows=num_shadows,
+                temperature=temperature,
+                seed=seed,
+                logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+            )
+        logps_chunks = []
+        sids_chunks = []
+        deltas_chunks = []
+        for chunk_idx, start in enumerate(range(0, full_batch_size, chunk_size)):
+            end = min(start + chunk_size, full_batch_size)
+            c_logps, c_sids, c_deltas = self.compute_state_logps_and_sn_bridge_shadows(
+                state,
+                ids[start:end],
+                mask[start:end],
+                self._make_replicated_uint32_scalar(base_step + chunk_idx),
+                slice_prompt_aligned_model_kwargs(
+                    model_kwargs,
+                    start,
+                    end,
+                    prompt_batch_size=full_batch_size,
+                ),
+                prompt_length=prompt_length,
+                num_shadows=num_shadows,
+                temperature=temperature,
+                seed=seed,
+                logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+            )
+            logps_chunks.append(c_logps)
+            sids_chunks.append(c_sids)
+            deltas_chunks.append(c_deltas)
+        cat = np.concatenate if isinstance(logps_chunks[0], np.ndarray) else jnp.concatenate
+        return cat(logps_chunks, axis=0), cat(sids_chunks, axis=0), cat(deltas_chunks, axis=0)
 
     def _preprocess_batch_input(
         self,
@@ -3376,7 +3509,10 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             old_token_logps_time = 0.0
             sampling_topk_indices = None
             sampling_topk_logps = None
+            sn_bridge_shadow_ids = None
+            sn_bridge_shadow_deltas = None
             loss_type = getattr(self, "loss_type", getattr(self.arguments, "loss_type", None))
+            needs_sn_bridge = loss_type == "sn_bridge"
             dppo_divergence_type = getattr(self.arguments, "divergence_type", None) if loss_type == "dppo" else None
             needs_dppo = dppo_divergence_type is not None
             needs_dppo_topk = dppo_divergence_type in {"topk_tv", "topk_kl"}
@@ -3386,7 +3522,34 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 and rollout_logps is not None
             )
             needs_off_policy_mask = getattr(self.arguments, "off_policy_mask_threshold", None) is not None
-            if self._should_compute_old_per_token_logps(
+            if needs_sn_bridge:
+                with capture_time() as old_token_logps_time_fn:
+                    draw_counter = int(getattr(self, "_sn_bridge_draw_counter", 0))
+                    self._sn_bridge_draw_counter = draw_counter + 1
+                    seed_val = int(getattr(self.arguments, "seed", 0) or 0)
+                    sn_temp = float(
+                        self.arguments.generation_temperature
+                        if getattr(self.arguments, "generation_temperature", None) is not None
+                        else getattr(self.arguments, "temperature", 1.0)
+                    )
+                    (
+                        old_per_token_logps,
+                        sn_bridge_shadow_ids,
+                        sn_bridge_shadow_deltas,
+                    ) = self._call_compute_state_logps_and_sn_bridge_shadows(
+                        state,
+                        prompt_completion_ids,
+                        prompt_completion_mask,
+                        draw_counter,
+                        policy_repeated_model_kwargs,
+                        prompt_length=prompt_length,
+                        num_shadows=int(getattr(self.arguments, "sn_bridge_num_shadows", 8)),
+                        temperature=sn_temp,
+                        seed=seed_val,
+                        logprob_vocab_chunk_size=self.arguments.logprob_vocab_chunk_size,
+                    )
+                old_token_logps_time = old_token_logps_time_fn()
+            elif self._should_compute_old_per_token_logps(
                 is_train=is_train,
                 needs_dppo=needs_dppo,
                 needs_esurge_correction=needs_esurge_correction,
@@ -3616,6 +3779,10 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 sampling_topk_indices = self._all_gather(sampling_topk_indices)
             if sampling_topk_logps is not None:
                 sampling_topk_logps = self._all_gather(sampling_topk_logps)
+            if sn_bridge_shadow_ids is not None:
+                sn_bridge_shadow_ids = self._all_gather(sn_bridge_shadow_ids)
+            if sn_bridge_shadow_deltas is not None:
+                sn_bridge_shadow_deltas = self._all_gather(sn_bridge_shadow_deltas)
             rewards_per_func = self._all_gather(rewards_per_func)
             if difficulty_weights is not None:
                 difficulty_weights = self._all_gather(difficulty_weights)
@@ -3676,6 +3843,10 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                             sampling_topk_indices = sampling_topk_indices[selected_indices]
                         if sampling_topk_logps is not None:
                             sampling_topk_logps = sampling_topk_logps[selected_indices]
+                        if sn_bridge_shadow_ids is not None:
+                            sn_bridge_shadow_ids = sn_bridge_shadow_ids[selected_indices]
+                        if sn_bridge_shadow_deltas is not None:
+                            sn_bridge_shadow_deltas = sn_bridge_shadow_deltas[selected_indices]
                         if difficulty_weights is not None:
                             difficulty_weights = difficulty_weights[selected_indices]
                         generation_factor = completion_ids.shape[0] // max(prompt_mask.shape[0], 1)
@@ -3798,6 +3969,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         if sampling_topk_indices is not None and sampling_topk_logps is not None:
             model_batch["sampling_topk_indices"] = sampling_topk_indices
             model_batch["sampling_topk_logps"] = sampling_topk_logps
+        if sn_bridge_shadow_ids is not None and sn_bridge_shadow_deltas is not None:
+            model_batch["sn_bridge_shadow_ids"] = sn_bridge_shadow_ids
+            model_batch["sn_bridge_shadow_deltas"] = sn_bridge_shadow_deltas
         if difficulty_weights is not None:
             model_batch["difficulty_weights"] = difficulty_weights
         if behavior_per_token_logps is not None and self._accepts_batch_key("behavior_per_token_logps"):

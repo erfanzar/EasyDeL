@@ -44,7 +44,10 @@ from jax import lax
 from jax import numpy as jnp
 from jaxtyping import Array
 
-from .._logprob_utils import resolve_lmhead_projection_module
+from .._logprob_utils import (
+    compute_token_logps_and_entropies_chunked,
+    resolve_lmhead_projection_module,
+)
 
 
 def compute_sn_bridge_per_token_loss(
@@ -156,7 +159,100 @@ def sample_shadow_tokens_and_deltas(
     return jax.lax.stop_gradient(shadow_ids), shadow_logp_deltas
 
 
-def compute_sn_bridge_loss_from_hidden_states(
+def sample_sn_bridge_shadows_and_logps_from_hidden_states(
+    model: tp.Any,
+    hidden_states: Array,
+    emitted_ids: Array,
+    *,
+    rng_key: Array,
+    token_chunk_size: int,
+    num_shadows: int = 8,
+    temperature: float = 1.0,
+    vocab_chunk_size: int | None = None,
+    vocab_shard_stage: int | None = None,
+) -> tuple[Array, Array, Array]:
+    """Sample ``M`` shadow tokens, ``Delta_k^q`` offsets, and emitted log-probs in sequence chunks.
+
+    Projects only ``[batch, token_chunk_size, hidden_dim]`` through the LM head at a time so
+    long-context rollouts never materialize ``[batch, seq_len, vocab_size]``.
+    """
+    m = int(num_shadows)
+    if m < 1:
+        raise ValueError(f"`num_shadows` must be >= 1; got {num_shadows}.")
+    if float(temperature) <= 0.0:
+        raise ValueError(f"`temperature` must be strictly positive; got {temperature}.")
+    projection_model = resolve_lmhead_projection_module(model)
+    if projection_model is None:
+        raise TypeError(f"{type(model).__name__} does not expose `compute_lm_logits` for chunked SN-Bridge.")
+
+    batch_size, seq_len = emitted_ids.shape
+    if seq_len == 0:
+        return (
+            jnp.zeros((batch_size, 0), dtype=jnp.float32),
+            jnp.zeros((batch_size, 0, m), dtype=jnp.int32),
+            jnp.zeros((batch_size, 0, m), dtype=jnp.float32),
+        )
+
+    chunk_size = max(1, min(int(token_chunk_size), int(seq_len)))
+    lm_head_fn = (
+        projection_model.make_lm_head_fn(vocab_shard_stage=vocab_shard_stage)
+        if hasattr(projection_model, "make_lm_head_fn")
+        else projection_model.compute_lm_logits
+    )
+    has_prepare = hasattr(projection_model, "prepare_lm_head_inputs")
+
+    out_logps = jnp.zeros((batch_size, seq_len), dtype=jnp.float32)
+    out_shadow_ids = jnp.zeros((batch_size, seq_len, m), dtype=jnp.int32)
+    out_deltas = jnp.zeros((batch_size, seq_len, m), dtype=jnp.float32)
+
+    num_full_chunks = seq_len // chunk_size
+    tail = seq_len % chunk_size
+
+    def _sample_chunk(
+        start: int | Array,
+        length: int,
+        chunk_idx: int | Array,
+        carry: tuple[Array, Array, Array],
+    ) -> tuple[Array, Array, Array]:
+        cur_logps, cur_sids, cur_deltas = carry
+        c_h = lax.dynamic_slice_in_dim(hidden_states, start, length, axis=1)
+        c_ids = lax.dynamic_slice_in_dim(emitted_ids, start, length, axis=1)
+        if has_prepare:
+            c_h = projection_model.prepare_lm_head_inputs(c_h)
+        c_logits = lm_head_fn(c_h)
+        c_logps, _ = compute_token_logps_and_entropies_chunked(
+            c_logits,
+            c_ids,
+            return_entropy=False,
+            chunk_size=vocab_chunk_size,
+        )
+        c_sids, c_deltas = sample_shadow_tokens_and_deltas(
+            c_logits,
+            c_ids,
+            rng_key=jax.random.fold_in(rng_key, chunk_idx),
+            num_shadows=m,
+            temperature=temperature,
+        )
+        return (
+            lax.dynamic_update_slice(cur_logps, jax.lax.stop_gradient(c_logps.astype(jnp.float32)), (0, start)),
+            lax.dynamic_update_slice(cur_sids, c_sids.astype(jnp.int32), (0, start, 0)),
+            lax.dynamic_update_slice(cur_deltas, c_deltas.astype(jnp.float32), (0, start, 0)),
+        )
+
+    carry = (out_logps, out_shadow_ids, out_deltas)
+    if num_full_chunks > 0:
+        carry = lax.fori_loop(
+            0,
+            num_full_chunks,
+            lambda i, c: _sample_chunk(i * chunk_size, chunk_size, i, c),
+            carry,
+        )
+    if tail > 0:
+        carry = _sample_chunk(num_full_chunks * chunk_size, tail, num_full_chunks, carry)
+    return carry
+
+
+def compute_sn_bridge_loss_and_logps_from_hidden_states(
     model: tp.Any,
     hidden_states: Array,
     emitted_ids: Array,
@@ -167,13 +263,16 @@ def compute_sn_bridge_loss_from_hidden_states(
     token_chunk_size: int,
     gamma: float = 0.5,
     temperature: float = 1.0,
+    return_logps: bool = False,
+    vocab_chunk_size: int | None = None,
     vocab_shard_stage: int | None = None,
-) -> tuple[Array, dict[str, Array]]:
-    """Compute per-token SN-Bridge loss from hidden states in rematerialized sequence chunks.
+) -> tuple[Array, Array | None, dict[str, Array]]:
+    """Compute per-token SN-Bridge loss (and optional emitted log-probs) in rematerialized chunks.
 
-    Projects only ``[batch, token_chunk_size, hidden_dim]`` through the LM head at a time,
-    gathers the ``M + 1`` emitted+shadow logits per token, and discards chunk logits without
-    ever computing a full-vocabulary softmax or holding ``[batch, seq_len, vocab_size]``.
+    Projects only ``[batch, token_chunk_size, hidden_dim]`` through the LM head once per chunk,
+    gathers the ``M + 1`` emitted+shadow logits for SN-Bridge, and optionally computes emitted-token
+    log-probabilities from the same chunk logits when a reference-KL or behavior-contract term needs
+    them — avoiding both a second LM-head pass and any ``[batch, seq_len, vocab_size]`` allocation.
     """
     if float(temperature) <= 0.0:
         raise ValueError(f"`temperature` must be strictly positive; got {temperature}.")
@@ -184,7 +283,7 @@ def compute_sn_bridge_loss_from_hidden_states(
     batch_size, seq_len = emitted_ids.shape
     if seq_len == 0:
         empty = jnp.zeros((batch_size, 0), dtype=jnp.float32)
-        return empty, {"alpha_0": empty, "eff_weight": empty}
+        return empty, (empty if return_logps else None), {"alpha_0": empty, "eff_weight": empty}
 
     chunk_size = max(1, min(int(token_chunk_size), int(seq_len)))
     lm_head_fn = (
@@ -200,6 +299,75 @@ def compute_sn_bridge_loss_from_hidden_states(
         jnp.expand_dims(advantages, axis=-1) if advantages.ndim == 1 else advantages,
         (batch_size, seq_len),
     ).astype(jnp.float32)
+
+    if return_logps:
+
+        def _score_chunk_with_logps(
+            chunk_hidden: Array,
+            chunk_ids: Array,
+            chunk_deltas: Array,
+            chunk_adv: Array,
+        ) -> tuple[Array, Array, Array, Array]:
+            if has_prepare:
+                chunk_hidden = projection_model.prepare_lm_head_inputs(chunk_hidden)
+            chunk_logits = lm_head_fn(chunk_hidden)
+            gathered = jnp.take_along_axis(chunk_logits, chunk_ids, axis=-1).astype(jnp.float32)
+            if inv_temp is not None:
+                gathered = gathered * inv_temp
+            loss_tok, aux = compute_sn_bridge_per_token_loss(
+                gathered_logits=gathered,
+                shadow_logp_deltas=chunk_deltas,
+                advantages=chunk_adv,
+                gamma=gamma,
+            )
+            logps_tok, _ = compute_token_logps_and_entropies_chunked(
+                chunk_logits,
+                chunk_ids[..., 0],
+                return_entropy=False,
+                chunk_size=vocab_chunk_size,
+            )
+            return loss_tok, logps_tok.astype(jnp.float32), aux["alpha_0"], aux["eff_weight"]
+
+        _score_chunk_with_logps = jax.checkpoint(_score_chunk_with_logps, prevent_cse=False)
+
+        out_loss = jnp.zeros((batch_size, seq_len), dtype=jnp.float32)
+        out_logps = jnp.zeros((batch_size, seq_len), dtype=jnp.float32)
+        out_alpha0 = jnp.zeros((batch_size, seq_len), dtype=jnp.float32)
+        out_eff_w = jnp.zeros((batch_size, seq_len), dtype=jnp.float32)
+
+        num_full_chunks = seq_len // chunk_size
+        tail = seq_len % chunk_size
+
+        def _write_chunk_with_logps(
+            start: int | Array,
+            length: int,
+            carry: tuple[Array, Array, Array, Array],
+        ) -> tuple[Array, Array, Array, Array]:
+            cur_loss, cur_logps, cur_a0, cur_ew = carry
+            c_h = lax.dynamic_slice_in_dim(hidden_states, start, length, axis=1)
+            c_ids = lax.dynamic_slice_in_dim(all_token_ids, start, length, axis=1)
+            c_del = lax.dynamic_slice_in_dim(shadow_logp_deltas, start, length, axis=1)
+            c_adv = lax.dynamic_slice_in_dim(adv_2d, start, length, axis=1)
+            l_tok, lp_tok, a0, ew = _score_chunk_with_logps(c_h, c_ids, c_del, c_adv)
+            return (
+                lax.dynamic_update_slice(cur_loss, l_tok.astype(jnp.float32), (0, start)),
+                lax.dynamic_update_slice(cur_logps, lp_tok.astype(jnp.float32), (0, start)),
+                lax.dynamic_update_slice(cur_a0, a0.astype(jnp.float32), (0, start)),
+                lax.dynamic_update_slice(cur_ew, ew.astype(jnp.float32), (0, start)),
+            )
+
+        carry_lp = (out_loss, out_logps, out_alpha0, out_eff_w)
+        if num_full_chunks > 0:
+            carry_lp = lax.fori_loop(
+                0,
+                num_full_chunks,
+                lambda i, c: _write_chunk_with_logps(i * chunk_size, chunk_size, c),
+                carry_lp,
+            )
+        if tail > 0:
+            carry_lp = _write_chunk_with_logps(num_full_chunks * chunk_size, tail, carry_lp)
+        loss_arr, logps_arr, alpha0_arr, eff_w_arr = carry_lp
+        return loss_arr, logps_arr, {"alpha_0": alpha0_arr, "eff_weight": eff_w_arr}
 
     def _score_chunk(
         chunk_hidden: Array,
@@ -258,4 +426,39 @@ def compute_sn_bridge_loss_from_hidden_states(
     if tail > 0:
         carry = _write_chunk(num_full_chunks * chunk_size, tail, carry)
     loss_arr, alpha0_arr, eff_w_arr = carry
-    return loss_arr, {"alpha_0": alpha0_arr, "eff_weight": eff_w_arr}
+    return loss_arr, None, {"alpha_0": alpha0_arr, "eff_weight": eff_w_arr}
+
+
+def compute_sn_bridge_loss_from_hidden_states(
+    model: tp.Any,
+    hidden_states: Array,
+    emitted_ids: Array,
+    shadow_ids: Array,
+    shadow_logp_deltas: Array,
+    advantages: Array,
+    *,
+    token_chunk_size: int,
+    gamma: float = 0.5,
+    temperature: float = 1.0,
+    vocab_shard_stage: int | None = None,
+) -> tuple[Array, dict[str, Array]]:
+    """Compute per-token SN-Bridge loss from hidden states in rematerialized sequence chunks.
+
+    Projects only ``[batch, token_chunk_size, hidden_dim]`` through the LM head at a time,
+    gathers the ``M + 1`` emitted+shadow logits per token, and discards chunk logits without
+    ever computing a full-vocabulary softmax or holding ``[batch, seq_len, vocab_size]``.
+    """
+    loss_arr, _, aux = compute_sn_bridge_loss_and_logps_from_hidden_states(
+        model,
+        hidden_states,
+        emitted_ids,
+        shadow_ids,
+        shadow_logp_deltas,
+        advantages,
+        token_chunk_size=token_chunk_size,
+        gamma=gamma,
+        temperature=temperature,
+        return_logps=False,
+        vocab_shard_stage=vocab_shard_stage,
+    )
+    return loss_arr, aux
