@@ -331,7 +331,8 @@ def test_the_worker_dockerfile_is_a_distinct_native_worker_artifact() -> None:
     worker = (ROOT / "Dockerfile.worker").read_text(encoding="utf-8")
 
     assert 'ENTRYPOINT ["eyvan-native-worker"]' in worker
-    assert "requirements-docker.txt" in worker
+    assert "COPY pyproject.toml uv.lock ./" in worker
+    assert "uv export --locked --no-emit-project --no-dev" in worker
     assert "--require-hashes" in worker
     assert "EYVAN_WORKER_BASE_IMAGE" in worker
     assert "EYVAN_UV_IMAGE" in worker

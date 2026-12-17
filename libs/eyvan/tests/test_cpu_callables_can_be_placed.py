@@ -303,7 +303,7 @@ def test_a_gpu_callable_is_refused_before_anything_is_uploaded() -> None:
         submitter=_Submitter(),  # type: ignore[arg-type]
     )
 
-    @execute(GpuConfig(type="nvidia-tesla-a100"), context=context)
+    @execute(GpuConfig(type="nvidia-tesla-p100"), context=context)
     def train() -> int:
         return 1
 
@@ -320,20 +320,90 @@ def test_the_refusal_names_what_to_use_instead() -> None:
     from eyvan.sdk.execution import _refuse_unplaceable_config
 
     with pytest.raises(NotImplementedError) as error:
-        _refuse_unplaceable_config(GpuConfig(type="nvidia-h100-80gb"))
+        _refuse_unplaceable_config(GpuConfig(type="nvidia-tesla-v100"))
 
     assert "CpuConfig" in str(error.value)
     assert "eyvan workload submit" in str(error.value)
 
 
-@pytest.mark.parametrize("config_name", ["cpu", "tpu"])
-def test_the_placeable_kinds_are_not_refused(config_name: str) -> None:
-    """The check must not become a gate on everything it can see."""
+@pytest.mark.parametrize(
+    "accelerator_type",
+    [
+        "nvidia-tesla-p100",
+        "nvidia-tesla-v100",
+        "nvidia-tesla-k80",
+        "nvidia-tesla-p4",
+        "nvidia-tesla-m60",
+    ],
+)
+def test_legacy_driver_580_incompatible_gpus_are_refused_unless_vm_image_is_set(accelerator_type: str) -> None:
+    """Driver 580 drops Kepler/Maxwell/Pascal/Volta; require explicit vm_image acknowledgement for them."""
 
-    from eyvan import CpuConfig, TpuConfig
+    from eyvan import GpuConfig
     from eyvan.sdk.execution import _refuse_unplaceable_config
 
-    _refuse_unplaceable_config(CpuConfig() if config_name == "cpu" else TpuConfig(type="v5p-16"))
+    with pytest.raises(NotImplementedError, match="driver 580"):
+        _refuse_unplaceable_config(GpuConfig(type=accelerator_type))
+
+    _refuse_unplaceable_config(GpuConfig(type=accelerator_type, vm_image="projects/custom/global/images/nvidia-535"))
+
+
+@pytest.mark.parametrize(
+    "config_factory",
+    [
+        lambda: __import__("eyvan").CpuConfig(),
+        lambda: __import__("eyvan").TpuConfig(type="v5p-16"),
+        lambda: __import__("eyvan").GpuConfig(type="nvidia-tesla-t4"),
+        lambda: __import__("eyvan").GpuConfig(type="nvidia-l4"),
+        lambda: __import__("eyvan").GpuConfig(type="nvidia-tesla-a100"),
+        lambda: __import__("eyvan").GpuConfig(type="nvidia-h100-80gb"),
+        lambda: __import__("eyvan").GpuConfig(type="nvidia-h200-141gb"),
+        lambda: __import__("eyvan").GpuConfig(type="nvidia-b200"),
+        lambda: __import__("eyvan").GpuConfig(type="a2-highgpu-1g"),
+        lambda: __import__("eyvan").GpuConfig(type="a3-highgpu-8g"),
+        lambda: __import__("eyvan").GpuConfig(type="g2-standard-48"),
+        lambda: __import__("eyvan").GpuConfig(type="p4d.24xlarge"),
+        lambda: __import__("eyvan").GpuConfig(type="nvidia-tesla-v100", vm_image="custom-driver-535"),
+    ],
+)
+def test_the_placeable_kinds_are_not_refused(config_factory) -> None:
+    """CPU, TPU, driver-580-supported GPUs, and explicit vm_image GPUs are all placeable."""
+
+    from eyvan.sdk.execution import _refuse_unplaceable_config
+
+    _refuse_unplaceable_config(config_factory())
+
+
+def test_modern_gpu_callable_reaches_submitter_without_refusal(tmp_path) -> None:
+    """Driver-580-supported GPUs (e.g. A100/H100/L4/T4) serialize and reach the submitter."""
+
+    from eyvan import GpuConfig, execute
+    from eyvan.artifacts import LocalArtifactStore
+    from eyvan.sdk.execution import ExecutionContext
+
+    submitted: list[object] = []
+
+    class _Submitter:
+        def submit_callable(self, request: object) -> object:
+            submitted.append(request)
+            return request
+
+    context = ExecutionContext(
+        org_id="acme",
+        project_id="research",
+        fleet="gpu-fleet",
+        artifact_store=LocalArtifactStore(tmp_path),
+        submitter=_Submitter(),  # type: ignore[arg-type]
+    )
+
+    @execute(GpuConfig(type="nvidia-h100-80gb"), context=context, workspace=False)
+    def train(x: int) -> int:
+        return x * 2
+
+    submission = train.submit(21)
+    assert len(submitted) == 1
+    assert submission is submitted[0]
+    assert submission.tpu.type == "nvidia-h100-80gb"
 
 
 @pytest.mark.asyncio

@@ -3,12 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Safe programmatic Alembic entrypoint shipped inside the Eyvan wheel.
-
-The wheel bundles ``eyvan/server/persistence/migrations/`` so an installed package
-(or container image) can inspect and upgrade the control-plane schema without an
-external ``alembic.ini`` or a source checkout.
-"""
+"""Safe programmatic Alembic entrypoint shipped inside the Eyvan wheel."""
 
 from __future__ import annotations
 
@@ -33,28 +28,15 @@ from sqlalchemy.pool import NullPool
 from eyvan._internal.compat import StrEnum
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
-#: Loopback-development default, password-less on purpose: a static shipped
-#: credential would be one every installation shares. Local development relies
-#: on the host's trust/peer auth; any real deployment sets EYVAN_DATABASE_URL
-#: (or a secret reference) with its own credentials.
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://eyvan@127.0.0.1:5432/eyvan"
 
 
 class MigrationConnectionError(RuntimeError):
-    """The configured database could not be reached at all.
-
-    Distinct from a refused *migration*: nothing about the schema was
-    established, so the caller is told which URL was tried, where that URL came
-    from, and the one configuration that makes this expected rather than broken.
-    """
+    """The configured database could not be reached."""
 
 
 def _redacted_url(url: str) -> str:
-    """Return only the driver, host, port and database for diagnostics.
-
-    Query parameters may carry actual driver credentials, not just metadata.
-    Never echo an unparseable URL: it may also contain a password.
-    """
+    """Return only driver, host, port, and database without credentials or query params."""
 
     try:
         parsed = make_url(url)
@@ -97,20 +79,14 @@ class MigrationDatabaseState:
 
     @property
     def is_fresh(self) -> bool:
-        """Whether the target schema contains no tables and the graph has one head."""
-
         return self.classification is MigrationClassification.FRESH
 
     @property
     def is_at_head(self) -> bool:
-        """Whether the database is at the one exact packaged head."""
-
         return self.classification is MigrationClassification.EXACT_HEAD
 
     @property
     def requires_maintenance(self) -> bool:
-        """Whether a maintenance acknowledgement may authorize this upgrade."""
-
         return self.classification is MigrationClassification.BEHIND
 
 
@@ -129,36 +105,17 @@ __all__ = (
 
 
 def build_alembic_config(database_url: str | None = None) -> Config:
-    """Build an Alembic config bound to the packaged migrations.
-
-    Args:
-        database_url: SQLAlchemy URL for the control-plane database. Defaults to
-            ``EYVAN_DATABASE_URL``, then to the local-development default. An
-            explicitly passed URL is flagged authoritative and env.py will not
-            override it with the ambient environment variable; the source-tree
-            ``alembic.ini`` flow still reads ``EYVAN_DATABASE_URL`` when nothing
-            else provided a URL.
-
-    Returns:
-        Config: Alembic configuration pointing at the packaged migration scripts.
-    """
+    """Build an Alembic config bound to the packaged migrations."""
 
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS_DIR))
     url = database_url or os.getenv("EYVAN_DATABASE_URL") or DEFAULT_DATABASE_URL
-    # ConfigParser interpolates percent signs; getters must return the original
-    # SQLAlchemy URL, including its percent-encoded credentials.
     config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
-    # Mark a per-invocation URL as authoritative: env.py must not re-apply the
-    # ambient EYVAN_DATABASE_URL over it, or the tool would classify one
-    # database and migrate another.
     config.attributes["eyvan_explicit_database_url"] = database_url is not None
     return config
 
 
 def _resolves_exactly(script_directory: ScriptDirectory, revision: str) -> bool:
-    """Return whether ``revision`` is an exact ID in the supplied graph."""
-
     try:
         resolved = script_directory.get_revision(revision)
     except (CommandError, RevisionError):
@@ -167,8 +124,6 @@ def _resolves_exactly(script_directory: ScriptDirectory, revision: str) -> bool:
 
 
 def _is_ancestor(script_directory: ScriptDirectory, ancestor: str, descendant: str) -> bool:
-    """Return whether Alembic can traverse from ``descendant`` to ``ancestor``."""
-
     if ancestor == descendant:
         return True
     try:
@@ -184,13 +139,7 @@ def classify_database_state(
     current_revisions: tp.Iterable[str],
     script_directory: ScriptDirectory,
 ) -> MigrationDatabaseState:
-    """Classify database facts against an Alembic revision graph.
-
-    Only a single exact packaged head can be an automatic target. A single
-    database revision is ``behind`` only when Alembic proves that exact revision
-    is an ancestor of that head. Every state that cannot make that proof remains
-    fail-closed, including unversioned non-empty schemas.
-    """
+    """Classify database facts against an Alembic revision graph (fail-closed)."""
 
     normalized_tables = tuple(sorted(str(table) for table in tables))
     normalized_current = tuple(sorted(str(revision) for revision in current_revisions))
@@ -206,21 +155,16 @@ def classify_database_state(
         classification = MigrationClassification.MULTIPLE_CURRENT_REVISIONS
     elif not normalized_tables and not normalized_current:
         classification = MigrationClassification.FRESH
-    elif not normalized_current:
+    elif not normalized_current or not _resolves_exactly(script_directory, normalized_current[0]):
         classification = MigrationClassification.UNKNOWN
+    elif normalized_current[0] == expected_heads[0]:
+        classification = MigrationClassification.EXACT_HEAD
+    elif _is_ancestor(script_directory, normalized_current[0], expected_heads[0]):
+        classification = MigrationClassification.BEHIND
+    elif _is_ancestor(script_directory, expected_heads[0], normalized_current[0]):
+        classification = MigrationClassification.AHEAD
     else:
-        current = normalized_current[0]
-        expected = expected_heads[0]
-        if not _resolves_exactly(script_directory, current):
-            classification = MigrationClassification.UNKNOWN
-        elif current == expected:
-            classification = MigrationClassification.EXACT_HEAD
-        elif _is_ancestor(script_directory, current, expected):
-            classification = MigrationClassification.BEHIND
-        elif _is_ancestor(script_directory, expected, current):
-            classification = MigrationClassification.AHEAD
-        else:
-            classification = MigrationClassification.DIVERGED
+        classification = MigrationClassification.DIVERGED
 
     return MigrationDatabaseState(
         tables=normalized_tables,
@@ -231,19 +175,18 @@ def classify_database_state(
 
 
 async def _inspect_database_state(config: Config) -> MigrationDatabaseState:
-    """Inspect schema tables and the Alembic revision through the async driver."""
-
-    database_url = config.get_main_option("sqlalchemy.url")
-    engine = create_async_engine(database_url, poolclass=NullPool)
+    url = config.get_main_option("sqlalchemy.url")
+    if not url:
+        raise ValueError("Alembic configuration is missing sqlalchemy.url")
+    engine = create_async_engine(url, poolclass=NullPool)
     try:
         async with engine.connect() as connection:
 
-            def read_state(sync_connection: tp.Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
-                inspector = inspect(sync_connection)
-                tables = tuple(sorted(inspector.get_table_names()))
+            def read_state(sync_conn: tp.Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
+                tables = tuple(sorted(inspect(sync_conn).get_table_names()))
                 revisions: tuple[str, ...] = ()
                 if "alembic_version" in tables:
-                    rows = sync_connection.execute(text("SELECT version_num FROM alembic_version"))
+                    rows = sync_conn.execute(text("SELECT version_num FROM alembic_version"))
                     revisions = tuple(sorted(str(row[0]) for row in rows))
                 return tables, revisions
 
@@ -263,18 +206,8 @@ def inspect_database_state(config: Config) -> MigrationDatabaseState:
     return asyncio.run(_inspect_database_state(config))
 
 
-def require_safe_migration(
-    state: MigrationDatabaseState,
-    *,
-    maintenance_acknowledged: bool,
-) -> None:
-    """Apply the fail-closed migration policy to one classified state.
-
-    Acknowledgement is deliberately narrow and one-use: it permits only a
-    database proven to be behind the single packaged head. Supplying it for a
-    fresh or exact-head database is rejected so a Helm value cannot remain set
-    and silently authorize a later migration.
-    """
+def require_safe_migration(state: MigrationDatabaseState, *, maintenance_acknowledged: bool) -> None:
+    """Apply the fail-closed migration policy to one classified state."""
 
     classification = state.classification
     current = ", ".join(state.current_revisions) or "no Alembic revision"
@@ -351,12 +284,6 @@ def main(argv: tp.Sequence[str] | None = None) -> int:
     try:
         state = inspect_database_state(config)
     except OSError as exc:
-        # A refused connection is an operational condition, not a defect, and a
-        # sixty-line asyncpg traceback answers neither "what should I do" nor
-        # "which database did it even try". It also has one overwhelmingly likely
-        # cause: this deployment has no PostgreSQL, because a --local-daemon
-        # control plane keeps its state in a versioned JSON document that this
-        # command does not manage and does not need to.
         url = str(config.get_main_option("sqlalchemy.url") or "")
         source = "EYVAN_DATABASE_URL" if os.getenv("EYVAN_DATABASE_URL") else "the local-development default"
         raise MigrationConnectionError(
@@ -378,14 +305,7 @@ def main(argv: tp.Sequence[str] | None = None) -> int:
 
 
 def console_main(argv: tp.Sequence[str] | None = None) -> int:
-    """Entry point for the ``eyvan-migrate`` script.
-
-    Separate from :func:`main` on purpose. ``main`` raises, because a caller in
-    Python wants the typed error and the tests assert on it. An operator at a
-    terminal wants a sentence: a refused connection and a refused migration are
-    both ordinary answers, and answering either with a sixty-line traceback
-    buries the one line that says what to do next.
-    """
+    """Entry point for the ``eyvan-migrate`` script."""
 
     try:
         return main(argv)

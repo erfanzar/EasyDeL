@@ -3,13 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Pure transformer-memory estimates, not a compiler or a capacity guarantee.
-
-Model state is assumed fully sharded and activations data-parallel across chips.
-No provider, filesystem, model-weight or network access is performed. Real kernels,
-sharding, padding and allocator peaks need measurement; headroom is not a proof
-that a compiled job will fit.
-"""
+"""Pure transformer-memory estimates, not a compiler or a capacity guarantee."""
 
 from __future__ import annotations
 
@@ -48,14 +42,12 @@ MAX_REPORTED_FITS = 5
 TPU_HBM_GIB: Mapping[str, float] = MappingProxyType(
     {"v4": 32.0, "v5e": 16.0, "v5litepod": 16.0, "v5p": 95.0, "v6e": 32.0, "tpu7x": 192.0}
 )
-# The parser returns public suffix units, not chips. These are the same unit
-# conversions documented by capacity.hardware_catalog and autoscale.profiles.
 TPU_SUFFIX_UNITS_PER_CHIP: Mapping[str, int] = MappingProxyType(
     {"v4": 2, "v5p": 2, "v5e": 1, "v5litepod": 1, "v6e": 1, "tpu7x": 1}
 )
 DEFAULT_CANDIDATE_TYPES: tuple[str, ...] = tuple(
-    f"{generation}-{size}"
-    for generation, sizes in (
+    f"{gen}-{size}"
+    for gen, sizes in (
         ("v5p", (8, 16, 32, 64, 128, 256, 512)),
         ("v4", (8, 16, 32, 64, 128, 256, 512)),
         ("v6e", (1, 4, 8, 16, 32, 64, 128, 256)),
@@ -73,12 +65,7 @@ def _integer(name: str, value: Any, *, minimum: int = 1) -> int:
 
 @dataclass(frozen=True, slots=True)
 class ModelShape:
-    """Resident parameter count and dimensions needed for a memory estimate.
-
-    All experts remain resident even when only ``active_parameters`` participate
-    in a token's computation. Missing KV dimensions conservatively use hidden_size
-    as the combined KV width. Parameter-only callers should use the helper below.
-    """
+    """Resident parameter count and dimensions needed for a memory estimate."""
 
     parameters: int
     hidden_size: int
@@ -92,9 +79,8 @@ class ModelShape:
         for name in ("parameters", "hidden_size", "num_layers", "vocab_size"):
             _integer(name, getattr(self, name))
         for name in ("num_kv_heads", "head_dim"):
-            value = getattr(self, name)
-            if value is not None:
-                _integer(name, value)
+            if (val := getattr(self, name)) is not None:
+                _integer(name, val)
         active = (
             self.parameters if self.active_parameters is None else _integer("active_parameters", self.active_parameters)
         )
@@ -110,17 +96,12 @@ def shape_from_parameter_count(
     num_layers: int | None = None,
     vocab_size: int | None = None,
 ) -> ModelShape:
-    """Use supplied dimensions or rough 7B-style defaults: H=4096, L=32, V=32000.
-
-    These defaults are placeholders, not inferred architecture. KV width falls
-    back to H (multi-head attention); supplying a config is strongly preferred.
-    """
-
+    """Use supplied dimensions or rough 7B-style defaults: H=4096, L=32, V=32000."""
     return ModelShape(
-        parameters=parameters,
-        hidden_size=DEFAULT_HIDDEN_SIZE if hidden_size is None else hidden_size,
-        num_layers=DEFAULT_NUM_LAYERS if num_layers is None else num_layers,
-        vocab_size=DEFAULT_VOCAB_SIZE if vocab_size is None else vocab_size,
+        parameters,
+        DEFAULT_HIDDEN_SIZE if hidden_size is None else hidden_size,
+        DEFAULT_NUM_LAYERS if num_layers is None else num_layers,
+        DEFAULT_VOCAB_SIZE if vocab_size is None else vocab_size,
     )
 
 
@@ -134,16 +115,7 @@ def _config_integer(config: Mapping[str, Any], name: str, *aliases: str, default
 
 
 def model_shape_from_config(config: Mapping[str, Any]) -> ModelShape:
-    """Count Llama/Mistral/Qwen2/Gemma-style decoder parameters without weights.
-
-    Count embeddings, optional untied output head, Q/K/V/O projections, three
-    gated-MLP projections, two per-layer RMSNorms and a final norm. For Mixtral
-    and Qwen2-MoE, count every expert plus its router; active counts substitute
-    experts-per-token. Optional Qwen shared experts and sparse-layer frequency
-    are included. Small projection biases and architecture-specific extra norms
-    are excluded. ``head_dim`` overrides H/attention_heads when provided.
-    """
-
+    """Count Llama/Mistral/Qwen2/Gemma-style decoder parameters without weights."""
     hidden = _config_integer(config, "hidden_size")
     layers = _config_integer(config, "num_hidden_layers", "num_layers")
     vocab = _config_integer(config, "vocab_size")
@@ -154,18 +126,16 @@ def model_shape_from_config(config: Mapping[str, Any]) -> ModelShape:
     kv_heads = _config_integer(config, "num_key_value_heads", "num_kv_heads", default=heads)
     if kv_heads > heads or heads % kv_heads:
         raise ValueError("num_key_value_heads must divide num_attention_heads")
-    tied = config.get("tie_word_embeddings", False)
-    if not isinstance(tied, bool):
+    if not isinstance(tied := config.get("tie_word_embeddings", False), bool):
         raise ValueError("tie_word_embeddings must be a boolean")
 
-    attention = hidden * (heads * head_dim) + KV_CACHE_TENSORS * hidden * (kv_heads * head_dim)
-    attention += (heads * head_dim) * hidden
+    attention = 2 * hidden * (heads * head_dim) + KV_CACHE_TENSORS * hidden * (kv_heads * head_dim)
     common = vocab * hidden * (1 if tied else 2) + layers * (attention + LAYER_NORMS * hidden) + hidden
     experts = _config_integer(config, "num_local_experts", "num_experts", default=1)
     if experts == 1:
-        intermediate = _config_integer(config, "intermediate_size")
-        parameters = common + layers * GATED_MLP_PROJECTIONS * hidden * intermediate
-        active = parameters
+        parameters = active = common + layers * GATED_MLP_PROJECTIONS * hidden * _config_integer(
+            config, "intermediate_size"
+        )
     else:
         intermediate = _config_integer(config, "moe_intermediate_size", "intermediate_size")
         active_experts = _config_integer(config, "num_experts_per_tok")
@@ -175,18 +145,23 @@ def model_shape_from_config(config: Mapping[str, Any]) -> ModelShape:
         dense_indices = config.get("mlp_only_layers", [])
         if not isinstance(dense_indices, (list, tuple)):
             raise ValueError("mlp_only_layers must be a list of layer indices")
-        for index in dense_indices:
-            _integer("mlp_only_layers index", index, minimum=0)
-            if index >= layers:
+        dense_set: set[int] = set()
+        for idx in dense_indices:
+            _integer("mlp_only_layers index", idx, minimum=0)
+            if idx >= layers:
                 raise ValueError("mlp_only_layers index must be less than num_hidden_layers")
-        sparse_layers = sum((index + 1) % sparse_step == 0 and index not in dense_indices for index in range(layers))
+            dense_set.add(idx)
+        sparse_layers = sum((i + 1) % sparse_step == 0 and i not in dense_set for i in range(layers))
         dense_layers = layers - sparse_layers
-        dense_mlp = 0
-        if dense_layers:
-            dense_mlp = dense_layers * GATED_MLP_PROJECTIONS * hidden * _config_integer(config, "intermediate_size")
-        shared_intermediate = config.get("shared_expert_intermediate_size", 0)
-        _integer("shared_expert_intermediate_size", shared_intermediate, minimum=0)
-        shared = GATED_MLP_PROJECTIONS * hidden * shared_intermediate + (hidden if shared_intermediate else 0)
+        dense_mlp = (
+            dense_layers * GATED_MLP_PROJECTIONS * hidden * _config_integer(config, "intermediate_size")
+            if dense_layers
+            else 0
+        )
+        shared_inter = _integer(
+            "shared_expert_intermediate_size", config.get("shared_expert_intermediate_size", 0), minimum=0
+        )
+        shared = GATED_MLP_PROJECTIONS * hidden * shared_inter + (hidden if shared_inter else 0)
         expert_mlp = GATED_MLP_PROJECTIONS * hidden * intermediate
         router = hidden * experts
         parameters = common + dense_mlp + sparse_layers * (expert_mlp * experts + router + shared)
@@ -213,9 +188,9 @@ class SizingRequest:
         if not isinstance(self.shape, ModelShape):
             raise ValueError("shape must be a ModelShape")
         for name, choices in (("dtype", DTYPE_BYTES), ("optimizer", OPTIMIZER_STATE_FACTORS), ("trainer", TRAINERS)):
-            value = getattr(self, name)
-            if not isinstance(value, str) or value not in choices:
-                raise ValueError(f"unsupported {name}: {value!r}; choose from {', '.join(sorted(choices))}")
+            val = getattr(self, name)
+            if not isinstance(val, str) or val not in choices:
+                raise ValueError(f"unsupported {name}: {val!r}; choose from {', '.join(sorted(choices))}")
         for name in ("sequence_length", "global_batch_size", "num_generations"):
             _integer(name, getattr(self, name))
         _integer("generation_tokens", self.generation_tokens, minimum=0)
@@ -239,7 +214,7 @@ class MemoryEstimate:
     notes: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        components = (
+        parts = (
             self.parameters_bytes,
             self.gradients_bytes,
             self.optimizer_bytes,
@@ -247,31 +222,14 @@ class MemoryEstimate:
             self.activations_bytes,
             self.generation_bytes,
         )
-        for value in (*components, self.total_bytes):
+        for value in (*parts, self.total_bytes):
             _integer("memory bytes", value, minimum=0)
-        if sum(components) != self.total_bytes:
+        if sum(parts) != self.total_bytes:
             raise ValueError("total_bytes must equal the sum of memory components")
 
 
 def estimate_memory(request: SizingRequest) -> MemoryEstimate:
-    """Estimate resident state, activations and KV cache using named constants.
-
-    Weights/gradients use dtype bytes. Optimizers use fp32 state equivalents per
-    trainable parameter: AdamW 2, Lion 1, Adafactor approximately 0.1 (factored
-    shape-dependent proxy), SGD/none 0. All but none add an fp32 master copy for
-    16-bit training. Inference has neither gradients nor optimizer state.
-
-    LoRA approximates seven square-H adapted projections per layer: Q/K/V/O
-    and gated-MLP gate/up/down, each with two rank-r matrices. Base weights stay
-    frozen and adapter weights are additional. DPO/GRPO keep one unshared frozen
-    reference copy; ORPO does not. All MoE experts stay resident.
-
-    Activations = batch * seq * H * L * dtype_bytes * factor: 16 normally, 2
-    with gradient checkpointing, 1 for inference. DPO/ORPO double this for paired
-    sequences; GRPO multiplies by num_generations. GRPO/inference KV cache is
-    2 * L * KV_width * dtype_bytes * (seq + generated_tokens) * batch * generations.
-    """
-
+    """Estimate resident state, activations and KV cache using named constants."""
     shape = request.shape
     dtype_bytes = DTYPE_BYTES[request.dtype]
     training = request.trainer != "inference"
@@ -283,9 +241,9 @@ def estimate_memory(request: SizingRequest) -> MemoryEstimate:
         notes.append("Architecture dimensions may be rough defaults; missing KV dimensions use hidden_size (MHA).")
     if shape.active_parameters != shape.parameters:
         notes.append("All MoE experts remain resident; active parameters do not reduce weights or optimizer state.")
-    adapter_parameters = 0
+    adapter_params = 0
     if request.lora_rank is not None:
-        adapter_parameters = min(
+        adapter_params = min(
             shape.parameters,
             LORA_MATRICES_PER_PROJECTION
             * request.lora_rank
@@ -296,14 +254,13 @@ def estimate_memory(request: SizingRequest) -> MemoryEstimate:
         notes.append(
             "LoRA approximates Q/K/V/O plus gate/up/down as seven square-H projections per layer, capped at base count."
         )
-    trainable = (adapter_parameters if request.lora_rank is not None else shape.parameters) if training else 0
-    parameters_bytes = (shape.parameters + adapter_parameters) * dtype_bytes
+    trainable = (adapter_params if request.lora_rank is not None else shape.parameters) if training else 0
+    parameters_bytes = (shape.parameters + adapter_params) * dtype_bytes
     gradients_bytes = trainable * dtype_bytes
     optimizer_bytes = 0
     if training and request.optimizer != "none":
         state_bytes = math.ceil(trainable * FP32_BYTES * OPTIMIZER_STATE_FACTORS[request.optimizer])
-        master_bytes = trainable * FP32_BYTES if dtype_bytes < FP32_BYTES else 0
-        optimizer_bytes = state_bytes + master_bytes
+        optimizer_bytes = state_bytes + (trainable * FP32_BYTES if dtype_bytes < FP32_BYTES else 0)
         notes.append(f"{request.optimizer} uses fp32 optimizer state; 16-bit training adds an fp32 master copy.")
         if request.optimizer == "adafactor":
             notes.append("Adafactor factored state is approximated as 0.1 fp32 values per trainable parameter.")
@@ -312,9 +269,11 @@ def estimate_memory(request: SizingRequest) -> MemoryEstimate:
         notes.append("DPO/GRPO includes one full frozen reference model; reference/base weight sharing is not assumed.")
     elif request.trainer == "orpo":
         notes.append("ORPO is reference-free; no frozen reference model is included.")
-    factor = INFERENCE_ACTIVATION_FACTOR
-    if training:
-        factor = CHECKPOINTED_ACTIVATION_FACTOR if request.gradient_checkpointing else ACTIVATION_FACTOR
+    factor = (
+        (CHECKPOINTED_ACTIVATION_FACTOR if request.gradient_checkpointing else ACTIVATION_FACTOR)
+        if training
+        else INFERENCE_ACTIVATION_FACTOR
+    )
     if request.trainer in PREFERENCE_TRAINERS:
         factor *= PREFERENCE_ACTIVATION_MULTIPLIER
         notes.append("Preference training holds paired chosen/rejected sequences in the activation estimate.")
@@ -343,15 +302,8 @@ def estimate_memory(request: SizingRequest) -> MemoryEstimate:
         notes.append(
             "Generation keeps prompt+output KV cache for every batch item and generation at the requested dtype."
         )
-    components = (
-        parameters_bytes,
-        gradients_bytes,
-        optimizer_bytes,
-        reference_bytes,
-        activations_bytes,
-        generation_bytes,
-    )
-    return MemoryEstimate(*components, sum(components), tuple(notes))
+    parts = (parameters_bytes, gradients_bytes, optimizer_bytes, reference_bytes, activations_bytes, generation_bytes)
+    return MemoryEstimate(*parts, sum(parts), tuple(notes))
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,30 +324,23 @@ def fitting_slices(
     *,
     headroom: float = DEFAULT_HEADROOM,
 ) -> list[SliceFit]:
-    """Evaluate known types, sorting all fit/non-fit results by chips then name.
-
-    Per-chip bytes = total/chips under ideal full-state sharding/data parallelism.
-    Fit means per-chip bytes <= physical HBM * headroom. Malformed types, unknown
-    generations and fractional-chip suffixes are skipped, not labeled non-fitting.
-    A fit is not provider availability, throughput or sharding compatibility.
-    """
-
+    """Evaluate known types, sorting all fit/non-fit results by chips then name."""
     if isinstance(headroom, bool) or not isinstance(headroom, (int, float)) or not 0 < headroom <= 1:
         raise ValueError("headroom must be a finite fraction in (0, 1]")
-    results = []
-    for accelerator_type in sorted(set(accelerator_types)):
-        parsed = parse_tpu_accelerator_type(accelerator_type)
+    results: list[SliceFit] = []
+    for accel in sorted(set(accelerator_types)):
+        parsed = parse_tpu_accelerator_type(accel)
         if parsed is None or parsed.generation not in TPU_HBM_GIB:
             continue
-        units_per_chip = TPU_SUFFIX_UNITS_PER_CHIP[parsed.generation]
-        if parsed.size % units_per_chip:
+        units = TPU_SUFFIX_UNITS_PER_CHIP[parsed.generation]
+        if parsed.size % units:
             continue
-        chips = parsed.size // units_per_chip
+        chips = parsed.size // units
         hbm = TPU_HBM_GIB[parsed.generation]
-        per_chip_bytes = estimate.total_bytes / chips
-        utilization = per_chip_bytes / (hbm * GIB)
-        results.append(SliceFit(accelerator_type, chips, hbm, per_chip_bytes, utilization <= headroom, utilization))
-    return sorted(results, key=lambda result: (result.chips, result.accelerator_type))
+        per_chip = estimate.total_bytes / chips
+        util = per_chip / (hbm * GIB)
+        results.append(SliceFit(accel, chips, hbm, per_chip, util <= headroom, util))
+    return sorted(results, key=lambda r: (r.chips, r.accelerator_type))
 
 
 def smallest_fit(
@@ -405,11 +350,7 @@ def smallest_fit(
     headroom: float = DEFAULT_HEADROOM,
 ) -> SliceFit | None:
     """Return the fewest-chip fit; ties use accelerator_type lexical order."""
-
-    return next(
-        (candidate for candidate in fitting_slices(estimate, accelerator_types, headroom=headroom) if candidate.fits),
-        None,
-    )
+    return next((c for c in fitting_slices(estimate, accelerator_types, headroom=headroom) if c.fits), None)
 
 
 def size_job(
@@ -418,40 +359,29 @@ def size_job(
     *,
     headroom: float = DEFAULT_HEADROOM,
 ) -> dict[str, Any]:
-    """Return a compact JSON-ready estimate with GiB values rounded to 2 places.
-
-    ``estimate`` keys end in ``_gib``; fitting candidates are capped at five.
-    Recommendation is a memory-only fewest-chip choice, not a price/placement
-    decision. Config counting ignores small biases and model-specific extra norms.
-    """
-
-    estimate = estimate_memory(request)
-    fits = [candidate for candidate in fitting_slices(estimate, accelerator_types, headroom=headroom) if candidate.fits]
+    """Return a compact JSON-ready estimate with GiB values rounded to 2 places."""
+    est = estimate_memory(request)
+    fits = [c for c in fitting_slices(est, accelerator_types, headroom=headroom) if c.fits]
     return {
         "parameters": request.shape.parameters,
         "active_parameters": request.shape.active_parameters,
         "estimate": {
-            "parameters_gib": round(estimate.parameters_bytes / GIB, 2),
-            "gradients_gib": round(estimate.gradients_bytes / GIB, 2),
-            "optimizer_gib": round(estimate.optimizer_bytes / GIB, 2),
-            "reference_gib": round(estimate.reference_bytes / GIB, 2),
-            "activations_gib": round(estimate.activations_bytes / GIB, 2),
-            "generation_gib": round(estimate.generation_bytes / GIB, 2),
-            "total_gib": round(estimate.total_bytes / GIB, 2),
+            f"{k}_gib": round(getattr(est, f"{k}_bytes") / GIB, 2)
+            for k in ("parameters", "gradients", "optimizer", "reference", "activations", "generation", "total")
         },
         "fits": [
             {
-                "accelerator_type": candidate.accelerator_type,
-                "chips": candidate.chips,
-                "hbm_per_chip_gib": candidate.hbm_per_chip_gib,
-                "per_chip_gib": round(candidate.per_chip_bytes / GIB, 2),
-                "utilization": round(candidate.utilization, 2),
+                "accelerator_type": c.accelerator_type,
+                "chips": c.chips,
+                "hbm_per_chip_gib": c.hbm_per_chip_gib,
+                "per_chip_gib": round(c.per_chip_bytes / GIB, 2),
+                "utilization": round(c.utilization, 2),
             }
-            for candidate in fits[:MAX_REPORTED_FITS]
+            for c in fits[:MAX_REPORTED_FITS]
         ],
         "recommended": fits[0].accelerator_type if fits else None,
         "notes": [
-            *estimate.notes,
+            *est.notes,
             "Config parameter counts omit small biases and architecture-specific extra norms.",
             f"Memory-only recommendation with {headroom:.0%} of physical HBM usable; capacity is not checked.",
         ],

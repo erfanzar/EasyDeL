@@ -16,10 +16,12 @@ export UV_PYTHON_DOWNLOADS=never
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/eyvan-package-smoke.XXXXXX")"
 trap 'rm -rf "${tmp}"' EXIT
 mkdir -p "${tmp}/dist" "${tmp}/outside-source"
+build_reqs="${tmp}/requirements-build.txt"
+(cd "${ROOT}" && "${UV_BIN}" export --locked --package eyvan --no-emit-workspace --only-group eyvan-build -o "${build_reqs}")
 build_venv="${tmp}/venv-build"
 "${UV_BIN}" venv --no-python-downloads --python "${PYTHON_BIN}" "${build_venv}"
 "${UV_BIN}" pip install --python "${build_venv}/bin/python" \
-  --require-hashes -r "${ROOT}/requirements-build.txt"
+  --require-hashes -r "${build_reqs}"
 VIRTUAL_ENV="${build_venv}" PATH="${build_venv}/bin:${PATH}" \
   "${UV_BIN}" build --no-build-isolation --wheel --sdist --out-dir "${tmp}/dist" "${ROOT}"
 
@@ -35,7 +37,7 @@ smoke_artifact() {
   local venv="${tmp}/venv-${kind}"
   "${UV_BIN}" venv --no-python-downloads --python "${PYTHON_BIN}" "${venv}"
   "${UV_BIN}" pip install --python "${venv}/bin/python" \
-    --require-hashes -r "${ROOT}/requirements-build.txt"
+    --require-hashes -r "${build_reqs}"
   "${UV_BIN}" pip install --python "${venv}/bin/python" --no-build-isolation "${artifact}"
   "${UV_BIN}" pip uninstall --python "${venv}/bin/python" uv-build
   (

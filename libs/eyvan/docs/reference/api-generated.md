@@ -18,7 +18,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | DELETE | `/api/v1/artifacts/holds` | Release Artifact Hold | 200, 422 |
 | POST | `/api/v1/artifacts/holds` | Hold Artifact | 200, 422 |
 | GET | `/api/v1/artifacts/inventory` | Inventory Managed Artifacts | 200, 422 |
-| POST | `/api/v1/artifacts/inventory/reindex` | Reindex Managed Artifacts | 200, 422 |
+| POST | `/api/v1/artifacts/inventory/reindex` | Inventory Managed Artifacts | 200, 422 |
 | GET | `/api/v1/artifacts/references` | Artifact References | 200, 422 |
 | GET | `/api/v1/artifacts/results/{result_id}` | Download Result Artifact | 200, 422 |
 | GET | `/api/v1/artifacts/usage` | Artifact Usage | 200, 422 |
@@ -94,7 +94,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | POST | `/api/v1/federation/budget-grants` | Issue Budget Grant | 201, 422 |
 | DELETE | `/api/v1/federation/budget-grants/{grant_id}` | Revoke Budget Grant | 200, 422 |
 | GET | `/api/v1/federation/peers` | List Plane Peers | 200 |
-| PUT | `/api/v1/federation/peers/{plane_id}` | Register Plane Peer | 200, 422 |
+| PUT | `/api/v1/federation/peers/{plane_id}` | Put Plane Peer | 200, 422 |
 | GET | `/api/v1/federation/quota-grants` | List Quota Grants | 200, 422 |
 | POST | `/api/v1/federation/quota-grants` | Issue Quota Grant | 201, 422 |
 | DELETE | `/api/v1/federation/quota-grants/{grant_id}` | Revoke Quota Grant | 200, 422 |
@@ -113,6 +113,18 @@ static assets and compatibility aliases are not a complete part of that schema.
 | POST | `/api/v1/grants` | Issue Role Grant | 201, 422 |
 | POST | `/api/v1/groups` | Submit Group | 201, 422 |
 | GET | `/api/v1/health` | Health | 200 |
+| GET | `/api/v1/inference/deployments` | List Inference Deployments | 200, 422 |
+| POST | `/api/v1/inference/deployments` | Create Inference Deployment | 201, 422 |
+| DELETE | `/api/v1/inference/deployments/{deployment_id}` | Delete Inference Deployment | 204, 422 |
+| GET | `/api/v1/inference/deployments/{deployment_id}` | Get Inference Deployment | 200, 422 |
+| PATCH | `/api/v1/inference/deployments/{deployment_id}` | Update Inference Deployment | 200, 422 |
+| POST | `/api/v1/inference/deployments/{deployment_id}/api-key/reveal` | Reveal Inference Api Key | 200, 422 |
+| POST | `/api/v1/inference/deployments/{deployment_id}/api-key/rotate` | Rotate Inference Api Key | 200, 422 |
+| GET | `/api/v1/inference/deployments/{deployment_id}/decisions` | List Inference Decisions | 200, 422 |
+| POST | `/api/v1/inference/deployments/{deployment_id}/pause` | Pause Inference Deployment | 200, 422 |
+| POST | `/api/v1/inference/deployments/{deployment_id}/replicas/{replica_id}/drain` | Drain Inference Replica | 200, 422 |
+| POST | `/api/v1/inference/deployments/{deployment_id}/resume` | Resume Inference Deployment | 200, 422 |
+| POST | `/api/v1/inference/deployments/{deployment_id}/scale` | Scale Inference Deployment | 200, 422 |
 | GET | `/api/v1/leases` | List Leases | 200, 422 |
 | GET | `/api/v1/leases/{lease_id}` | Get Lease | 200, 422 |
 | POST | `/api/v1/mcp` | Mcp Endpoint | 200 |
@@ -220,6 +232,18 @@ static assets and compatibility aliases are not a complete part of that schema.
 | GET | `/api/v1/workloads/{workload_id}/process-status` | Workload Process Status | 200, 422 |
 | GET | `/api/v1/workloads/{workload_id}/progress` | Get Workload Progress | 200, 422 |
 | POST | `/api/v1/workloads/{workload_id}/retry` | Retry Workload | 200, 422 |
-| GET | `/api/v1/workloads/{workload_id}/service-decisions` | List Service Decisions | 200, 422 |
+| GET | `/api/v1/workloads/{workload_id}/service-decisions` |  Svc Dec | 200, 422 |
 | GET | `/api/v1/workloads/{workload_id}/service-health` | Get Service Health | 200, 422 |
 | GET | `/healthz` | Health | 200 |
+| POST | `/inference/v1/chat/completions` | Proxy Chat Completions Unified | 200 |
+| POST | `/inference/v1/completions` | Proxy Completions Unified | 200 |
+| POST | `/inference/v1/messages` | Proxy Anthropic Messages Unified | 200 |
+| POST | `/inference/v1/messages/count_tokens` | Proxy Anthropic Count Tokens Unified | 200 |
+| GET | `/inference/v1/models` | List Inference Models Unified | 200 |
+| POST | `/inference/v1/responses` | Proxy Responses Unified | 200 |
+| POST | `/inference/{deployment_ref}/v1/chat/completions` | Proxy Chat Completions Scoped | 200, 422 |
+| POST | `/inference/{deployment_ref}/v1/completions` | Proxy Completions Scoped | 200, 422 |
+| POST | `/inference/{deployment_ref}/v1/messages` | Proxy Anthropic Messages Scoped | 200, 422 |
+| POST | `/inference/{deployment_ref}/v1/messages/count_tokens` | Proxy Anthropic Count Tokens Scoped | 200, 422 |
+| GET | `/inference/{deployment_ref}/v1/models` | List Inference Models Scoped | 200, 422 |
+| POST | `/inference/{deployment_ref}/v1/responses` | Proxy Responses Scoped | 200, 422 |

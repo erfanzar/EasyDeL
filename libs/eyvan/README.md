@@ -219,18 +219,20 @@ memory:
 
 ## Where it runs
 
-Registered capacity backends: `local` (loopback laptop fleets), `gcp-tpu`
-(generated zone fleets driving TPU queued resources, spot or on-demand),
-`gcp-compute`, the `gcp` umbrella, `aws-ec2` (the worked provider example)
-and the `aws` umbrella, `azure-vm` and the `azure` umbrella, `kubernetes`
-(`k8s`) against a real API server, `manual`, `onprem-ssh`, and `gcp-attach`
-(an existing Cloud TPU VM attached with `eyvan gcp connect`; observed, never
-created or deleted).
+Registered capacity backends: `local` (loopback laptop fleets), `colab`
+(single-host Google Colab GPU/TPU/CPU runtimes driven over `google-colab-cli`),
+`gcp-tpu` (generated zone fleets driving TPU queued resources, spot or
+on-demand), `gcp-compute`, the `gcp` umbrella, `aws-ec2` (the worked provider
+example) and the `aws` umbrella, `azure-vm` and the `azure` umbrella,
+`kubernetes` (`k8s`) against a real API server, `manual`, `onprem-ssh`, and
+`gcp-attach` (an existing Cloud TPU VM attached with `eyvan gcp connect`;
+observed, never created or deleted).
 
 Backend availability is not proof of qualification on your infrastructure.
-GCP TPU is the backend with live hardware runs; the on-premises SSH driver is
-code with no run against a real SSH host yet. See [proofs](docs/proofs.md) for
-evidence requirements and backend-specific limits.
+GCP TPU is the backend with live hardware runs; the Colab CLI driver requires
+a local authenticated `google-colab-cli` (`colab`) installation and is
+single-host only; the on-premises SSH driver is code with no run against a real SSH host
+yet. See [proofs](docs/proofs.md) for evidence requirements and backend-specific limits.
 
 ## The docs map
 

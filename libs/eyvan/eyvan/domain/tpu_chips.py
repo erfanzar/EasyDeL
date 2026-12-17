@@ -3,26 +3,12 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Which chips of a TPU slice a chip-sized workload may hold, and which ones it gets.
-
-Pure and provider-neutral: callers pass the slice's chip count and its chips per
-host (the hardware catalog knows both). Chip indexes are global within the
-slice; host ``index // chips_per_host`` owns chip ``index``.
-
-One allocation lives on one host. What one process may hold was measured on a
-real v5p host (4 chips) on 2026-11-02, not assumed: any single chip, the whole
-host, or a *neighbouring* pair. The four chips form a ring 0-1-2-3-0; the
-diagonal pairs {0,2} and {1,3} make libtpu abort with SLICE_FAILURE_INIT_ERROR
-whatever bounds it is given. Hosts of any other width offer single chips only,
-because nothing here has measured which blocks they accept.
-"""
+"""Pure host-local TPU chip-sharing allocation rules."""
 
 from __future__ import annotations
 
 import typing as tp
 
-#: Chip pairs one process can hold on a 4-chip host, best-first for picking:
-#: the two pairs that leave the other pair whole come first.
 RING_PAIRS_4: tuple[tuple[int, int], ...] = ((0, 1), (2, 3), (1, 2), (0, 3))
 
 
@@ -35,8 +21,6 @@ def allowed_chip_counts(chips_per_host: int) -> tuple[int, ...]:
 
 
 def _blocks(count: int, chips_per_host: int) -> tuple[tuple[int, ...], ...]:
-    """Return every host-local chip set of size ``count`` one process can hold, best-first."""
-
     if count == 1:
         return tuple((chip,) for chip in range(chips_per_host))
     if count == chips_per_host and count in allowed_chip_counts(chips_per_host):
@@ -89,12 +73,7 @@ def pick_chips(
     total_chips: int,
     chips_per_host: int,
 ) -> tuple[int, ...] | None:
-    """Return the chips to grant, or ``None`` when the request must wait.
-
-    Pinned requests get exactly their chips or nothing. Otherwise the lowest
-    host with a usable block is used, trying blocks best-first so a pair lands
-    on {0,1} or {2,3} and keeps the other pair whole.
-    """
+    """Return the chips to grant, or ``None`` when the request must wait."""
 
     if chip_request_error(count, indexes, total_chips=total_chips, chips_per_host=chips_per_host) is not None:
         return None

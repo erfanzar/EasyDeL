@@ -3,974 +3,563 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { AlertCircle, Edit3, Plus, Shield, ShieldAlert, X } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import * as Ic from "lucide-react";
+import { useId, useMemo, useState, type FormEvent } from "react";
 
-import { EmptyState } from "../components/EmptyState";
-import { ErrorCard } from "../components/ErrorCard";
-import { MetricCard } from "../components/MetricCard";
-import { ProgressBar } from "../components/ProgressBar";
-import { StatusBadge } from "../components/StatusBadge";
+import * as S from "../components/ui";
 import { crossRegionPolicyLabel, normalizeCrossRegionTransferPolicy } from "../lib/crossRegionPolicy";
 import { formatDateTime, formatMoney, percent } from "../lib/format";
-import { useModalAccessibility } from "../lib/useModalAccessibility";
-import type { Budget, BudgetPutInput, CrossRegionTransferPolicy, PolicyUpdatePatch, SchedulingPolicy } from "../types";
+import { useAsyncAction } from "../lib/usePolledResource";
+import type * as T from "../types";
 
 interface BudgetsPageProps {
-  budgets: Budget[];
-  policies: SchedulingPolicy[];
-  onPolicyToggle: (policy: SchedulingPolicy, preemptionEnabled: boolean) => Promise<SchedulingPolicy>;
+  budgets: T.Budget[];
+  policies: T.SchedulingPolicy[];
+  onPolicyToggle: (policy: T.SchedulingPolicy, preemptionEnabled: boolean) => Promise<T.SchedulingPolicy>;
   onCrossRegionPolicyChange?: (
-    policy: SchedulingPolicy,
-    crossRegionTransferPolicy: CrossRegionTransferPolicy,
-  ) => Promise<SchedulingPolicy>;
-  onPolicyUpdate?: (policy: SchedulingPolicy, patch: PolicyUpdatePatch) => Promise<SchedulingPolicy>;
-  onSaveBudget?: (input: BudgetPutInput) => Promise<Budget>;
+    policy: T.SchedulingPolicy,
+    mode: T.CrossRegionTransferPolicy,
+  ) => Promise<T.SchedulingPolicy>;
+  onPolicyUpdate?: (policy: T.SchedulingPolicy, patch: T.PolicyUpdatePatch) => Promise<T.SchedulingPolicy>;
+  onSaveBudget?: (input: T.BudgetPutInput) => Promise<T.Budget>;
   orgId?: string;
   projectId?: string;
   canManageProject: boolean;
 }
 
-function splitCsv(value: string): string[] {
-  return value
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
+type FormDict = Record<string, string | boolean>;
+type OptList = ReadonlyArray<readonly [string, string]>;
+type NumOpts = { min?: number; max?: number; step?: string; required?: boolean };
+type FieldRow = readonly [
+  string,
+  string,
+  "text" | "number" | "select" | "check",
+  string | boolean,
+  (string | NumOpts | OptList)?,
+  number?,
+];
+type ModalState = { kind: "budget"; target: T.Budget | null } | { kind: "policy"; target: T.SchedulingPolicy | null };
 
-function formatHourLimits(limits?: Record<string, number>): string {
-  if (!limits) return "";
-  return Object.entries(limits)
+const BANDS = [
+  ["1", "production", "critical", "Production workloads and urgent operational jobs", "Highest priority"],
+  ["2", "interactive", "interactive", "User-facing evals and short experiments", "Middle priority"],
+  ["3", "batch", "batch", "Training, backfill, and scheduled pipelines", "Base priority"],
+] as const;
+const CR_TONE = { ban: "critical", warn: "warning", allow: "standard" } as const;
+const CR_OPTS: OptList = [
+  ["allow", "Allow"],
+  ["warn", "Warn"],
+  ["ban", "Ban & kill"],
+];
+const PERIOD_OPTS: OptList = [
+  ["monthly", "Monthly"],
+  ["weekly", "Weekly"],
+  ["daily", "Daily"],
+];
+const CR_LABEL = { ban: "Ban", warn: "Warn", allow: "Allow" } as const;
+const CR_DESC: Record<T.CrossRegionTransferPolicy, string> = {
+  ban: "Refuses cross-region GCS URIs at dispatch and immediately kills running workloads (exit 95, non-retryable) if they read or write a bucket outside their TPU's region.",
+  warn: "Logs a warning when a workload reads or writes a GCS bucket outside its TPU's region without blocking execution.",
+  allow: "Cross-region GCS reads and writes are currently permitted for this scope. Set a policy below to Warn or Ban.",
+};
+
+const join = (a?: string[]) => (a ?? []).join(", ");
+const fmtHours = (m?: Record<string, number>) =>
+  Object.entries(m ?? {})
     .map(([k, v]) => `${k}=${v}`)
     .join(", ");
-}
+const hint = (cls: string, text: string, extra?: Record<string, string>) => (
+  <small className={cls} {...extra}>
+    {text}
+  </small>
+);
 
-function parseHourLimits(raw: string): Record<string, number> | null {
-  const out: Record<string, number> = {};
-  const parts = splitCsv(raw);
-  for (const part of parts) {
+function parseBudget(orgId: string, projectId: string, f: FormDict): T.BudgetPutInput | string {
+  const limit = Number(f.limit);
+  const alertThresholds = S.csv(f.thresholds).map(Number);
+  if (!Number.isFinite(limit) || limit < 0) return "Budget limit must be a non-negative number.";
+  if (alertThresholds.some((v) => !Number.isFinite(v) || v <= 0 || v > 1))
+    return "Alert thresholds must be fractions in (0, 1], e.g. 0.5, 0.8, 0.95.";
+  const acceleratorHourLimits: Record<string, number> = {};
+  for (const part of S.csv(f.hourLimits)) {
     const eq = part.indexOf("=");
-    if (eq <= 0) return null;
-    const key = part.slice(0, eq).trim();
-    const num = Number(part.slice(eq + 1).trim());
-    if (!key || !Number.isFinite(num) || num < 0) return null;
-    out[key] = num;
+    const [k, n] = eq > 0 ? [part.slice(0, eq).trim(), Number(part.slice(eq + 1).trim())] : ["", Number.NaN];
+    if (!k || !Number.isFinite(n) || n < 0)
+      return "Accelerator hour limits must use key=hours pairs, e.g. tpu=500, gpu=100.";
+    acceleratorHourLimits[k] = n;
   }
-  return out;
+  return {
+    orgId,
+    projectId,
+    limit,
+    period: String(f.period),
+    hardLimit: Boolean(f.hardLimit),
+    alertThresholds,
+    acceleratorHourLimits,
+  };
 }
 
-interface BudgetModalProps {
-  open: boolean;
-  orgId: string;
-  projectId: string;
-  initial?: Budget | null;
-  onClose: () => void;
-  onSave: (input: BudgetPutInput) => Promise<void>;
+function parsePolicy(orgId: string, projectId: string, target: T.SchedulingPolicy | null, f: FormDict) {
+  const raw = String(f.maxPriority).trim();
+  const maxPriority = Number(raw);
+  if (!raw || !Number.isInteger(maxPriority) || maxPriority < 0 || maxPriority > 1000)
+    return "Max priority must be an integer between 0 and 1000.";
+  const cfg = {
+    allowedRegions: S.csv(f.regions),
+    allowedProviders: S.csv(f.providers),
+    allowedCapacityClasses: S.csv(f.classes),
+    deniedAcceleratorTypes: S.csv(f.denied),
+    maxPriority,
+  };
+  const cr = {
+    preemptionEnabled: Boolean(f.preemption),
+    crossRegionTransferPolicy: f.crPolicy as T.CrossRegionTransferPolicy,
+    crossRegionAllowedBuckets: S.csv(f.buckets),
+    crossRegionAllowMultiregion: Boolean(f.multiregion),
+  };
+  const resolved: T.SchedulingPolicy = target ?? {
+    id: `${orgId}/${projectId}`,
+    name: `Placement policy (${projectId})`,
+    scope: projectId,
+    type: "placement",
+    summary: "",
+    ...cr,
+    updatedAt: new Date().toISOString(),
+    configuration: { ...cfg, allowedSecretReferences: [] },
+  };
+  return [resolved, { ...cfg, ...cr }] as [T.SchedulingPolicy, T.PolicyUpdatePatch];
 }
 
-function BudgetFormModal({ open, orgId, projectId, initial, onClose, onSave }: BudgetModalProps) {
-  const [limit, setLimit] = useState(initial ? String(initial.limit) : "10000");
-  const [period, setPeriod] = useState(
-    initial && ["monthly", "weekly", "daily"].includes(initial.period) ? initial.period : "monthly",
-  );
-  const [hardLimit, setHardLimit] = useState(initial ? initial.enforcement === "hard" : true);
-  const [thresholds, setThresholds] = useState(
-    initial?.alertThresholds?.length ? initial.alertThresholds.join(", ") : "0.5, 0.8, 0.95",
-  );
-  const [hourLimits, setHourLimits] = useState(formatHourLimits(initial?.acceleratorHourLimits));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const dialogRef = useModalAccessibility(open, onClose, busy);
-  const wasOpenRef = useRef(false);
-  const lastInitialIdRef = useRef<string | null>(null);
-  const initialId = initial?.id ?? null;
+function modalFields(modal: ModalState): readonly FieldRow[] {
+  if (modal.kind === "budget") {
+    const t = modal.target;
+    const period = t && PERIOD_OPTS.some(([k]) => k === t.period) ? t.period : "monthly";
+    return [
+      ["limit", "Limit (USD)", "number", t ? String(t.limit) : "10000", { min: 0, step: "any", required: true }, 1],
+      ["period", "Period", "select", period, PERIOD_OPTS, 1],
+      [
+        "hardLimit",
+        "Hard limit (reject new workload admission when budget is exhausted)",
+        "check",
+        t ? t.enforcement === "hard" : true,
+      ],
+      [
+        "thresholds",
+        "Alert thresholds (0–1, comma-separated)",
+        "text",
+        t?.alertThresholds?.length ? t.alertThresholds.join(", ") : "0.5, 0.8, 0.95",
+        "0.5, 0.8, 0.95",
+      ],
+      [
+        "hourLimits",
+        "Accelerator hour limits (optional key=hours)",
+        "text",
+        fmtHours(t?.acceleratorHourLimits),
+        "tpu=500, gpu=120",
+      ],
+    ];
+  }
+  const t = modal.target;
+  const c = t?.configuration;
+  return [
+    [
+      "regions",
+      "Allowed regions (comma-separated)",
+      "text",
+      join(c?.allowedRegions),
+      "e.g. europe-west4, us-central2",
+      1,
+    ],
+    ["providers", "Allowed providers (comma-separated)", "text", join(c?.allowedProviders), "e.g. gcp", 1],
+    ["classes", "Allowed capacity classes", "text", join(c?.allowedCapacityClasses), "spot, on_demand, reserved", 2],
+    ["denied", "Denied accelerator types", "text", join(c?.deniedAcceleratorTypes), "e.g. v4", 2],
+    ["maxPriority", "Max priority", "number", String(c?.maxPriority ?? 1000), { min: 0, max: 1000, required: true }, 3],
+    [
+      "crPolicy",
+      "Cross-region transfer policy",
+      "select",
+      normalizeCrossRegionTransferPolicy(t?.crossRegionTransferPolicy),
+      CR_OPTS,
+      3,
+    ],
+    [
+      "buckets",
+      "Cross-region allowlisted buckets (comma-separated)",
+      "text",
+      join(t?.crossRegionAllowedBuckets),
+      "example-monitoring-bucket, example-shared-bucket",
+    ],
+    ["preemption", "Preemption enabled for workloads in this project", "check", t?.preemptionEnabled ?? true],
+    [
+      "multiregion",
+      "Allow continental multi-region buckets (uncheck for strict same-region)",
+      "check",
+      t?.crossRegionAllowMultiregion ?? true,
+    ],
+  ];
+}
 
-  useEffect(() => {
-    const justOpened = open && !wasOpenRef.current;
-    const targetChanged = open && lastInitialIdRef.current !== initialId;
-    wasOpenRef.current = open;
-    if (!open) {
-      lastInitialIdRef.current = null;
-      return;
-    }
-    if (!justOpened && !targetChanged) return;
-    lastInitialIdRef.current = initialId;
-    setLimit(initial ? String(initial.limit) : "10000");
-    setPeriod(initial && ["monthly", "weekly", "daily"].includes(initial.period) ? initial.period : "monthly");
-    setHardLimit(initial ? initial.enforcement === "hard" : true);
-    setThresholds(initial?.alertThresholds?.length ? initial.alertThresholds.join(", ") : "0.5, 0.8, 0.95");
-    setHourLimits(formatHourLimits(initial?.acceleratorHourLimits));
-    setError(null);
-  }, [open, initialId, initial]);
+function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: () => void }) {
+  const { orgId = "default", projectId = "default", onSaveBudget, onPolicyUpdate } = p.page;
+  const formId = useId();
+  const op = useAsyncAction();
+  const fields = useMemo(() => modalFields(p.modal), [p.modal]);
+  const [f, setF] = useState<FormDict>(() => Object.fromEntries(fields.map((s) => [s[0], s[3]])));
+  const set = (k: string, v: string | boolean) => setF((s) => ({ ...s, [k]: v }));
+  const isB = p.modal.kind === "budget";
+  const busy = op.busy;
 
-  if (!open) return null;
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const res =
+      p.modal.kind === "budget" ? parseBudget(orgId, projectId, f) : parsePolicy(orgId, projectId, p.modal.target, f);
+    if (typeof res === "string") return op.setError(res);
+    const save = () =>
+      (isB
+        ? onSaveBudget!(res as T.BudgetPutInput)
+        : onPolicyUpdate!(...(res as [T.SchedulingPolicy, T.PolicyUpdatePatch]))
+      ).then(() => true);
+    if (await op.run(save, isB ? "Unable to save budget" : "Unable to save scheduling policy")) p.onClose();
+  };
 
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault();
-    const parsedLimit = Number(limit);
-    if (!Number.isFinite(parsedLimit) || parsedLimit < 0) {
-      setError("Budget limit must be a non-negative number.");
-      return;
-    }
-    const parsedThresholds: number[] = [];
-    for (const token of splitCsv(thresholds)) {
-      const val = Number(token);
-      if (!Number.isFinite(val) || val <= 0 || val > 1) {
-        setError("Alert thresholds must be fractions in (0, 1], e.g. 0.5, 0.8, 0.95.");
-        return;
+  const renderField = ([k, label, kind, , extra]: FieldRow) =>
+    kind === "check" ? (
+      <span key={k}>{S.check(label, Boolean(f[k]), (v) => set(k, v), { disabled: busy })}</span>
+    ) : kind === "select" ? (
+      <span key={k}>{S.fieldSel(label, String(f[k]), (v) => set(k, v), extra as OptList, { disabled: busy })}</span>
+    ) : (
+      S.inp(label, String(f[k]), (v) => set(k, v), {
+        type: kind,
+        disabled: busy,
+        ...(typeof extra === "string" ? { ph: extra } : (extra as NumOpts | undefined)),
+      })
+    );
+
+  const rows: FieldRow[][] = [];
+  for (const s of fields) {
+    const last = rows[rows.length - 1];
+    if (s[5] && last?.[0]?.[5] === s[5]) last.push(s);
+    else rows.push([s]);
+  }
+  const title =
+    p.modal.kind === "budget"
+      ? p.modal.target
+        ? `Edit budget (${p.modal.target.owner})`
+        : "Configure project budget"
+      : p.modal.target
+        ? `Edit ${p.modal.target.name}`
+        : "Configure project scheduling policy";
+
+  return (
+    <S.ModalShell
+      open
+      className={isB ? "modal modal-narrow" : "modal"}
+      title={title}
+      subtitle={
+        <p>
+          Scope: <span className="monospace">{`${orgId}/${projectId}`}</span>
+        </p>
       }
-      parsedThresholds.push(val);
-    }
-    const parsedHours = parseHourLimits(hourLimits);
-    if (parsedHours === null) {
-      setError("Accelerator hour limits must use key=hours pairs, e.g. tpu=500, gpu=100.");
-      return;
-    }
-    setBusy(true);
-    setError(null);
+      closeLabel={isB ? "Close budget dialog" : "Close scheduling policy dialog"}
+      busy={busy}
+      onClose={p.onClose}
+      footer={
+        <>
+          {S.uiBtn(null, "Cancel", p.onClose, "secondary", busy)}
+          {S.submitBtn(isB ? "Save budget" : "Save policy", busy, "Saving…", { form: formId })}
+        </>
+      }
+    >
+      <form id={formId} className="collab-form-grid" onSubmit={(e) => void handleSubmit(e)}>
+        <S.FormError error={op.error} />
+        {rows.map((g, i) =>
+          g.length > 1 ? (
+            <div className="collab-form-row" key={i}>
+              {g.map(renderField)}
+            </div>
+          ) : (
+            renderField(g[0])
+          ),
+        )}
+      </form>
+    </S.ModalShell>
+  );
+}
+
+function renderBudgetCard(b: T.Budget, canEdit: boolean, onEdit: () => void) {
+  const rawPct = b.limit > 0 ? Math.round((b.spent / b.limit) * 100) : 0;
+  const fPct = b.forecast === undefined ? undefined : percent(b.forecast, b.limit);
+  const hours = fmtHours(b.acceleratorHourLimits);
+  const label = canEdit ? `Edit ${b.owner} budget` : `Editing ${b.owner} budget is unavailable`;
+  const alerts = b.alertThresholds?.length ? b.alertThresholds.map((t) => `${Math.round(t * 100)}%`).join(", ") : "";
+  return (
+    <article className="budget-card" key={b.id}>
+      <div className="budget-card-heading">
+        <span className="budget-scope">{b.period ? `${b.scope} · ${b.period}` : b.scope}</span>
+        {S.badge(b.enforcement, b.enforcement, true, false)}
+        <span title={canEdit ? undefined : "Project admin role required to edit budgets"}>
+          {S.uiBtn(
+            Ic.Edit3,
+            null,
+            () => {
+              if (canEdit) onEdit();
+            },
+            "icon-sm",
+            {
+              disabled: !canEdit,
+              aria: label,
+              title: canEdit ? label : undefined,
+            },
+          )}
+        </span>
+      </div>
+      <div className="budget-owner">{b.owner}</div>
+      <div className="budget-amount-row">
+        <strong>{formatMoney(b.spent)}</strong>
+        <span>of {formatMoney(b.limit)}</span>
+      </div>
+      <div className="dual-progress">
+        {S.progress(
+          percent(b.spent, b.limit),
+          `${b.owner} current budget usage`,
+          rawPct > 90 ? "red" : rawPct > 75 ? "amber" : "accent",
+        )}
+        {fPct !== undefined && (
+          <span className="forecast-marker" style={{ left: `${Math.min(fPct, 100)}%` }} title={`Forecast ${fPct}%`} />
+        )}
+      </div>
+      <div className="budget-card-footer">
+        <span className={rawPct > 100 ? "text-critical" : ""}>{rawPct}% spent</span>
+        <span className={b.forecast !== undefined && b.forecast > b.limit ? "text-critical" : ""}>
+          {b.forecast === undefined ? "forecast unavailable" : `forecast ${formatMoney(b.forecast)}`}
+        </span>
+      </div>
+      {(alerts || hours) && (
+        <div className="budget-card-meta">
+          {alerts && <span>Alerts at {alerts}</span>}
+          {hours && <span className="monospace">Hours: {hours}</span>}
+        </div>
+      )}
+    </article>
+  );
+}
+
+export function BudgetsPage(props: BudgetsPageProps) {
+  const { budgets, policies, onPolicyToggle, onCrossRegionPolicyChange: onCr, onPolicyUpdate, onSaveBudget } = props;
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const policyOp = useAsyncAction();
+  const [modal, setModal] = useState<ModalState | null>(null);
+
+  const canEditBudget = props.canManageProject && Boolean(onSaveBudget);
+  const canEditFull = props.canManageProject && Boolean(onPolicyUpdate);
+  const canEditCr = props.canManageProject && Boolean(onCr || onPolicyUpdate);
+
+  const mutatePolicy = async (p: T.SchedulingPolicy, fn: () => Promise<unknown>) => {
+    setPendingId(p.id);
     try {
-      await onSave({
-        orgId,
-        projectId,
-        limit: parsedLimit,
-        period,
-        hardLimit,
-        alertThresholds: parsedThresholds,
-        acceleratorHourLimits: parsedHours,
-      });
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to save budget");
+      await policyOp.run(fn, `Unable to update ${p.name}`);
     } finally {
-      setBusy(false);
+      setPendingId(null);
     }
   };
 
-  return (
-    <div className="modal-layer" role="presentation">
-      <button
-        className="modal-scrim"
-        type="button"
-        aria-label="Close budget dialog"
-        disabled={busy}
-        onClick={onClose}
-      />
-      <div
-        className="modal modal-narrow"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="budget-modal-title"
-        ref={dialogRef}
-      >
-        <div className="modal-header">
-          <div>
-            <h2 id="budget-modal-title">{initial ? `Edit budget (${initial.owner})` : "Configure project budget"}</h2>
-            <p>
-              Scope:{" "}
-              <span className="monospace">
-                {orgId}/{projectId}
-              </span>
-            </p>
-          </div>
-          <button
-            className="icon-button"
-            type="button"
-            aria-label="Close budget dialog"
-            disabled={busy}
-            onClick={onClose}
-          >
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
-        <form onSubmit={(event) => void handleSubmit(event)}>
-          <div className="modal-body collab-form-grid">
-            {error && (
-              <div className="form-error" role="alert">
-                <AlertCircle size={15} aria-hidden="true" />
-                {error}
-              </div>
-            )}
-            <div className="collab-form-row">
-              <label className="field">
-                <span>Limit (USD)</span>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  required
-                  value={limit}
-                  disabled={busy}
-                  onChange={(event) => setLimit(event.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Period</span>
-                <select value={period} disabled={busy} onChange={(event) => setPeriod(event.target.value)}>
-                  <option value="monthly">Monthly</option>
-                  <option value="weekly">Weekly</option>
-                  <option value="daily">Daily</option>
-                </select>
-              </label>
+  const statRows = useMemo<S.StatRow[]>(() => {
+    const org = budgets.find((b) => b.scope === "organization") ?? budgets[0];
+    const hard = budgets.filter((b) => b.enforcement === "hard").length;
+    const over = budgets.filter((b) => b.forecast !== undefined && b.forecast > b.limit).length;
+    const pct = (v?: number) =>
+      org && v !== undefined && org.limit > 0 ? Math.round((v / org.limit) * 100) : undefined;
+    const sPct = pct(org?.spent) ?? 0;
+    const fPct = pct(org?.forecast);
+    const hasFc = org?.forecast !== undefined;
+    return [
+      [
+        "Scoped spend",
+        org ? formatMoney(org.spent, true) : "Not set",
+        org ? `of ${formatMoney(org.limit, true)} for ${org.owner}` : "No budget returned for this scope",
+        !org ? "neutral" : sPct >= 95 ? "critical" : sPct >= 80 ? "warning" : "accent",
+      ],
+      [
+        "Current forecast",
+        hasFc ? formatMoney(org.forecast!, true) : "Unavailable",
+        hasFc ? `${fPct ?? 0}% of ${org.owner} limit` : "Not reported by the control plane",
+        fPct === undefined ? "neutral" : fPct > 100 ? "critical" : fPct >= 85 ? "warning" : "positive",
+      ],
+      ["Hard budgets", String(hard), "reject admission at limit"],
+      ["Forecast alerts", String(over), "scopes projected above limit", over ? "critical" : "positive"],
+    ];
+  }, [budgets]);
+
+  const effectiveCr = useMemo<T.CrossRegionTransferPolicy>(() => {
+    const modes = policies.map((p) => normalizeCrossRegionTransferPolicy(p.crossRegionTransferPolicy));
+    return modes.includes("ban") ? "ban" : modes.includes("warn") ? "warn" : "allow";
+  }, [policies]);
+
+  const policyCols = S.cols<T.SchedulingPolicy>([
+    ["policy", "Policy", (p) => S.resCell(p.name, <small className="monospace">{p.id}</small>)],
+    ["type", "Type", (p) => S.badge(p.type, undefined, false, false)],
+    ["scope", "Scope", (p) => p.scope],
+    ["behavior", "Behavior", (p) => p.summary],
+    [
+      "crossRegion",
+      "Cross-region transfer",
+      (p) => {
+        const mode = normalizeCrossRegionTransferPolicy(p.crossRegionTransferPolicy);
+        const buckets = p.crossRegionAllowedBuckets ?? [];
+        const busy = pendingId === p.id;
+        const aria = `Cross-region transfer policy for ${p.name}`;
+        return (
+          <div className="cross-region-policy-cell">
+            <div className="cross-region-policy-row">
+              {S.badge(crossRegionPolicyLabel(mode), CR_TONE[mode])}
+              {canEditCr &&
+                S.srSel(
+                  aria,
+                  mode,
+                  (v) => {
+                    const next = v as T.CrossRegionTransferPolicy;
+                    if (next !== mode)
+                      void mutatePolicy(p, () =>
+                        onCr ? onCr(p, next) : onPolicyUpdate!(p, { crossRegionTransferPolicy: next }),
+                      );
+                  },
+                  CR_OPTS,
+                  { aria, disabled: busy, cls: `policy-select-field policy-select-${mode}` },
+                )}
             </div>
-            <label className="collab-checkbox-field">
-              <input
-                type="checkbox"
-                checked={hardLimit}
-                disabled={busy}
-                onChange={(event) => setHardLimit(event.target.checked)}
-              />
-              <span>Hard limit (reject new workload admission when budget is exhausted)</span>
-            </label>
-            <label className="field">
-              <span>Alert thresholds (0–1, comma-separated)</span>
-              <input
-                type="text"
-                placeholder="0.5, 0.8, 0.95"
-                value={thresholds}
-                disabled={busy}
-                onChange={(event) => setThresholds(event.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span>Accelerator hour limits (optional key=hours)</span>
-              <input
-                type="text"
-                placeholder="tpu=500, gpu=120"
-                value={hourLimits}
-                disabled={busy}
-                onChange={(event) => setHourLimits(event.target.value)}
-              />
-            </label>
+            {busy && hint("policy-pending-hint", "Saving…", { role: "status" })}
+            {buckets.length > 0 &&
+              hint("policy-bucket-hint", `${buckets.length} allowlisted bucket${buckets.length === 1 ? "" : "s"}`, {
+                title: `Allowlisted buckets: ${join(buckets)}`,
+              })}
+            {mode !== "allow" &&
+              p.crossRegionAllowMultiregion === false &&
+              hint("policy-bucket-hint", "Multi-region blocked")}
           </div>
-          <div className="modal-footer">
-            <button className="button button-secondary" type="button" disabled={busy} onClick={onClose}>
-              Cancel
-            </button>
-            <button className="button button-primary" type="submit" disabled={busy}>
-              {busy ? "Saving…" : "Save budget"}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
-}
-
-interface PolicyModalProps {
-  open: boolean;
-  orgId: string;
-  projectId: string;
-  initial?: SchedulingPolicy | null;
-  onClose: () => void;
-  onSave: (target: SchedulingPolicy, patch: PolicyUpdatePatch) => Promise<void>;
-}
-
-function PolicyFormModal({ open, orgId, projectId, initial, onClose, onSave }: PolicyModalProps) {
-  const cfg = initial?.configuration;
-  const [allowedRegions, setAllowedRegions] = useState((cfg?.allowedRegions ?? []).join(", "));
-  const [allowedProviders, setAllowedProviders] = useState((cfg?.allowedProviders ?? []).join(", "));
-  const [allowedClasses, setAllowedClasses] = useState((cfg?.allowedCapacityClasses ?? []).join(", "));
-  const [deniedAccelerators, setDeniedAccelerators] = useState((cfg?.deniedAcceleratorTypes ?? []).join(", "));
-  const [maxPriority, setMaxPriority] = useState(String(cfg?.maxPriority ?? 1000));
-  const [preemptionEnabled, setPreemptionEnabled] = useState(initial?.preemptionEnabled ?? true);
-  const [crossRegionPolicy, setCrossRegionPolicy] = useState<CrossRegionTransferPolicy>(
-    normalizeCrossRegionTransferPolicy(initial?.crossRegionTransferPolicy),
-  );
-  const [allowedBuckets, setAllowedBuckets] = useState((initial?.crossRegionAllowedBuckets ?? []).join(", "));
-  const [allowMultiregion, setAllowMultiregion] = useState(initial?.crossRegionAllowMultiregion ?? true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const dialogRef = useModalAccessibility(open, onClose, busy);
-  const wasOpenRef = useRef(false);
-  const lastInitialIdRef = useRef<string | null>(null);
-  const initialId = initial?.id ?? null;
-
-  useEffect(() => {
-    const justOpened = open && !wasOpenRef.current;
-    const targetChanged = open && lastInitialIdRef.current !== initialId;
-    wasOpenRef.current = open;
-    if (!open) {
-      lastInitialIdRef.current = null;
-      return;
-    }
-    if (!justOpened && !targetChanged) return;
-    lastInitialIdRef.current = initialId;
-    const c = initial?.configuration;
-    setAllowedRegions((c?.allowedRegions ?? []).join(", "));
-    setAllowedProviders((c?.allowedProviders ?? []).join(", "));
-    setAllowedClasses((c?.allowedCapacityClasses ?? []).join(", "));
-    setDeniedAccelerators((c?.deniedAcceleratorTypes ?? []).join(", "));
-    setMaxPriority(String(c?.maxPriority ?? 1000));
-    setPreemptionEnabled(initial?.preemptionEnabled ?? true);
-    setCrossRegionPolicy(normalizeCrossRegionTransferPolicy(initial?.crossRegionTransferPolicy));
-    setAllowedBuckets((initial?.crossRegionAllowedBuckets ?? []).join(", "));
-    setAllowMultiregion(initial?.crossRegionAllowMultiregion ?? true);
-    setError(null);
-  }, [open, initialId, initial]);
-
-  if (!open) return null;
-
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault();
-    const trimmedPriority = maxPriority.trim();
-    const parsedPriority = Number(trimmedPriority);
-    if (!trimmedPriority || !Number.isInteger(parsedPriority) || parsedPriority < 0 || parsedPriority > 1000) {
-      setError("Max priority must be an integer between 0 and 1000.");
-      return;
-    }
-    const target: SchedulingPolicy = initial ?? {
-      id: `${orgId}/${projectId}`,
-      name: `Placement policy (${projectId})`,
-      scope: projectId,
-      type: "placement",
-      summary: "",
-      preemptionEnabled,
-      crossRegionTransferPolicy: crossRegionPolicy,
-      crossRegionAllowedBuckets: splitCsv(allowedBuckets),
-      crossRegionAllowMultiregion: allowMultiregion,
-      updatedAt: new Date().toISOString(),
-      configuration: {
-        allowedProviders: splitCsv(allowedProviders),
-        allowedRegions: splitCsv(allowedRegions),
-        allowedCapacityClasses: splitCsv(allowedClasses),
-        deniedAcceleratorTypes: splitCsv(deniedAccelerators),
-        allowedSecretReferences: [],
-        maxPriority: parsedPriority,
+        );
       },
-    };
-    setBusy(true);
-    setError(null);
-    try {
-      await onSave(target, {
-        allowedRegions: splitCsv(allowedRegions),
-        allowedProviders: splitCsv(allowedProviders),
-        allowedCapacityClasses: splitCsv(allowedClasses),
-        deniedAcceleratorTypes: splitCsv(deniedAccelerators),
-        maxPriority: parsedPriority,
-        preemptionEnabled,
-        crossRegionTransferPolicy: crossRegionPolicy,
-        crossRegionAllowedBuckets: splitCsv(allowedBuckets),
-        crossRegionAllowMultiregion: allowMultiregion,
-      });
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to save scheduling policy");
-    } finally {
-      setBusy(false);
-    }
-  };
+    ],
+    ["updated", "Updated", (p) => formatDateTime(p.updatedAt)],
+    [
+      "preemptible",
+      "Preemptible",
+      (p) =>
+        !props.canManageProject ? (
+          <span className="muted">Read only</span>
+        ) : (
+          <label className="switch-control">
+            <input
+              type="checkbox"
+              checked={p.preemptionEnabled}
+              disabled={pendingId === p.id}
+              onChange={() => void mutatePolicy(p, () => onPolicyToggle(p, !p.preemptionEnabled))}
+            />
+            <span aria-hidden="true" />
+            <span className="sr-only">Toggle {p.name}</span>
+          </label>
+        ),
+    ],
+    canEditFull && [
+      "edit",
+      S.sr("Edit policy"),
+      (p) =>
+        S.uiBtn(Ic.Edit3, "Edit", () => setModal({ kind: "policy", target: p }), "ghost-sm", {
+          disabled: pendingId === p.id,
+          aria: `Edit ${p.name}`,
+        }),
+      "numeric",
+    ],
+  ]);
 
-  return (
-    <div className="modal-layer" role="presentation">
-      <button
-        className="modal-scrim"
-        type="button"
-        aria-label="Close scheduling policy dialog"
-        disabled={busy}
-        onClick={onClose}
-      />
-      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="policy-modal-title" ref={dialogRef}>
-        <div className="modal-header">
-          <div>
-            <h2 id="policy-modal-title">{initial ? `Edit ${initial.name}` : "Configure project scheduling policy"}</h2>
-            <p>
-              Scope:{" "}
-              <span className="monospace">
-                {orgId}/{projectId}
-              </span>
-            </p>
-          </div>
-          <button
-            className="icon-button"
-            type="button"
-            aria-label="Close scheduling policy dialog"
-            disabled={busy}
-            onClick={onClose}
-          >
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
-        <form onSubmit={(event) => void handleSubmit(event)}>
-          <div className="modal-body collab-form-grid">
-            {error && (
-              <div className="form-error" role="alert">
-                <AlertCircle size={15} aria-hidden="true" />
-                {error}
-              </div>
-            )}
-            <div className="collab-form-row">
-              <label className="field">
-                <span>Allowed regions (comma-separated)</span>
-                <input
-                  type="text"
-                  placeholder="e.g. europe-west4, us-central2"
-                  value={allowedRegions}
-                  disabled={busy}
-                  onChange={(event) => setAllowedRegions(event.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Allowed providers (comma-separated)</span>
-                <input
-                  type="text"
-                  placeholder="e.g. gcp"
-                  value={allowedProviders}
-                  disabled={busy}
-                  onChange={(event) => setAllowedProviders(event.target.value)}
-                />
-              </label>
-            </div>
-            <div className="collab-form-row">
-              <label className="field">
-                <span>Allowed capacity classes</span>
-                <input
-                  type="text"
-                  placeholder="spot, on_demand, reserved"
-                  value={allowedClasses}
-                  disabled={busy}
-                  onChange={(event) => setAllowedClasses(event.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Denied accelerator types</span>
-                <input
-                  type="text"
-                  placeholder="e.g. v4"
-                  value={deniedAccelerators}
-                  disabled={busy}
-                  onChange={(event) => setDeniedAccelerators(event.target.value)}
-                />
-              </label>
-            </div>
-            <div className="collab-form-row">
-              <label className="field">
-                <span>Max priority</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={1000}
-                  required
-                  value={maxPriority}
-                  disabled={busy}
-                  onChange={(event) => setMaxPriority(event.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Cross-region transfer policy</span>
-                <select
-                  value={crossRegionPolicy}
-                  disabled={busy}
-                  onChange={(event) => setCrossRegionPolicy(event.target.value as CrossRegionTransferPolicy)}
-                >
-                  <option value="allow">Allow</option>
-                  <option value="warn">Warn</option>
-                  <option value="ban">Ban &amp; kill</option>
-                </select>
-              </label>
-            </div>
-            <label className="field">
-              <span>Cross-region allowlisted buckets (comma-separated)</span>
-              <input
-                type="text"
-                placeholder="example-monitoring-bucket, example-shared-bucket"
-                value={allowedBuckets}
-                disabled={busy}
-                onChange={(event) => setAllowedBuckets(event.target.value)}
-              />
-            </label>
-            <label className="collab-checkbox-field">
-              <input
-                type="checkbox"
-                checked={preemptionEnabled}
-                disabled={busy}
-                onChange={(event) => setPreemptionEnabled(event.target.checked)}
-              />
-              <span>Preemption enabled for workloads in this project</span>
-            </label>
-            <label className="collab-checkbox-field">
-              <input
-                type="checkbox"
-                checked={allowMultiregion}
-                disabled={busy}
-                onChange={(event) => setAllowMultiregion(event.target.checked)}
-              />
-              <span>Allow continental multi-region buckets (uncheck for strict same-region)</span>
-            </label>
-          </div>
-          <div className="modal-footer">
-            <button className="button button-secondary" type="button" disabled={busy} onClick={onClose}>
-              Cancel
-            </button>
-            <button className="button button-primary" type="submit" disabled={busy}>
-              {busy ? "Saving…" : "Save policy"}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
-}
-
-export function BudgetsPage({
-  budgets,
-  policies,
-  onPolicyToggle,
-  onCrossRegionPolicyChange,
-  onPolicyUpdate,
-  onSaveBudget,
-  orgId = "default",
-  projectId = "default",
-  canManageProject,
-}: BudgetsPageProps) {
-  const [pendingPolicy, setPendingPolicy] = useState<string | null>(null);
-  const [mutationError, setMutationError] = useState<string | null>(null);
-  const [budgetModal, setBudgetModal] = useState<{ open: boolean; target: Budget | null }>({
-    open: false,
-    target: null,
-  });
-  const [policyModal, setPolicyModal] = useState<{ open: boolean; target: SchedulingPolicy | null }>({
-    open: false,
-    target: null,
-  });
-  const orgBudget = budgets.find((budget) => budget.scope === "organization") ?? budgets[0];
-  const hardBudgets = budgets.filter((budget) => budget.enforcement === "hard");
-  const overForecast = budgets.filter((budget) => budget.forecast !== undefined && budget.forecast > budget.limit);
-
-  const togglePolicy = async (policy: SchedulingPolicy) => {
-    setPendingPolicy(policy.id);
-    setMutationError(null);
-    try {
-      await onPolicyToggle(policy, !policy.preemptionEnabled);
-    } catch (error) {
-      setMutationError(error instanceof Error ? error.message : `Unable to update ${policy.name}`);
-    } finally {
-      setPendingPolicy(null);
-    }
-  };
-
-  const changeCrossRegionPolicy = async (policy: SchedulingPolicy, nextMode: CrossRegionTransferPolicy) => {
-    const updater = onCrossRegionPolicyChange
-      ? (target: SchedulingPolicy, mode: CrossRegionTransferPolicy) => onCrossRegionPolicyChange(target, mode)
-      : onPolicyUpdate
-        ? (target: SchedulingPolicy, mode: CrossRegionTransferPolicy) =>
-            onPolicyUpdate(target, { crossRegionTransferPolicy: mode })
-        : null;
-    if (!updater) return;
-    setPendingPolicy(policy.id);
-    setMutationError(null);
-    try {
-      await updater(policy, nextMode);
-    } catch (error) {
-      setMutationError(error instanceof Error ? error.message : `Unable to update ${policy.name}`);
-    } finally {
-      setPendingPolicy(null);
-    }
-  };
-
-  const canEditBudget = canManageProject && Boolean(onSaveBudget);
-  const canEditFullPolicy = canManageProject && Boolean(onPolicyUpdate);
-  const orgSpentPct = orgBudget && orgBudget.limit > 0 ? Math.round((orgBudget.spent / orgBudget.limit) * 100) : 0;
-  const orgForecastPct =
-    orgBudget && orgBudget.forecast !== undefined && orgBudget.limit > 0
-      ? Math.round((orgBudget.forecast / orgBudget.limit) * 100)
-      : undefined;
-  const effectiveCrossRegion: CrossRegionTransferPolicy = policies.some(
-    (p) => normalizeCrossRegionTransferPolicy(p.crossRegionTransferPolicy) === "ban",
-  )
-    ? "ban"
-    : policies.some((p) => normalizeCrossRegionTransferPolicy(p.crossRegionTransferPolicy) === "warn")
-      ? "warn"
-      : "allow";
+  const cfgBtn = (has: boolean, noun: string, style: "primary" | "secondary", onClick: () => void) =>
+    S.uiBtn(has ? Ic.Edit3 : Ic.Plus, has ? `Edit ${noun}` : `Configure ${noun}`, onClick, style);
+  const modalOpen = modal && (modal.kind === "budget" ? canEditBudget : canEditFull) ? modal : null;
+  const callouts = [
+    ["Whole-gang preemption", "When enabled, victims checkpoint together before capacity is reassigned.", false],
+    [`Cross-region transfer: ${CR_LABEL[effectiveCr]}`, CR_DESC[effectiveCr], effectiveCr === "ban"],
+  ] as const;
 
   return (
     <div className="page-stack">
-      <section className="metric-grid metric-grid-four" aria-label="Budget metrics">
-        <MetricCard
-          label="Scoped spend"
-          value={orgBudget ? formatMoney(orgBudget.spent, true) : "Not set"}
-          detail={
-            orgBudget
-              ? `of ${formatMoney(orgBudget.limit, true)} for ${orgBudget.owner}`
-              : "No budget returned for this scope"
-          }
-          tone={!orgBudget ? "neutral" : orgSpentPct >= 95 ? "critical" : orgSpentPct >= 80 ? "warning" : "accent"}
-        />
-        <MetricCard
-          label="Current forecast"
-          value={orgBudget?.forecast !== undefined ? formatMoney(orgBudget.forecast, true) : "Unavailable"}
-          detail={
-            orgBudget?.forecast !== undefined
-              ? `${orgForecastPct ?? 0}% of ${orgBudget.owner} limit`
-              : "Not reported by the control plane"
-          }
-          tone={
-            orgForecastPct === undefined
-              ? "neutral"
-              : orgForecastPct > 100
-                ? "critical"
-                : orgForecastPct >= 85
-                  ? "warning"
-                  : "positive"
-          }
-        />
-        <MetricCard label="Hard budgets" value={hardBudgets.length.toString()} detail="reject admission at limit" />
-        <MetricCard
-          label="Forecast alerts"
-          value={overForecast.length.toString()}
-          detail="scopes projected above limit"
-          tone={overForecast.length ? "critical" : "positive"}
-        />
-      </section>
+      {S.statGrid(statRows, "metric-grid metric-grid-four", "Budget metrics")}
 
-      <section className="budget-layout">
-        <div className="budget-list-section">
-          <div className="section-toolbar">
-            <div>
-              <h2>Budget scopes</h2>
-              <p>Current spend, forecast, and admission enforcement</p>
-            </div>
-            {canEditBudget && (
-              <button
-                className="button button-primary"
-                type="button"
-                onClick={() => setBudgetModal({ open: true, target: budgets[0] ?? null })}
-              >
-                {budgets.length > 0 ? <Edit3 size={14} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}
-                {budgets.length > 0 ? "Edit budget" : "Configure budget"}
-              </button>
-            )}
-          </div>
-          {budgets.length === 0 ? (
-            <section className="panel">
-              <EmptyState
-                title="No budgets configured for this scope"
-                detail="Define project or organization budgets to enforce spend limits and alert thresholds."
-              />
-            </section>
-          ) : (
-            <div className="budget-card-list">
-              {budgets.map((budget) => {
-                const spentPercent = percent(budget.spent, budget.limit);
-                const rawSpentPercent = budget.limit > 0 ? Math.round((budget.spent / budget.limit) * 100) : 0;
-                const forecastPercent =
-                  budget.forecast === undefined ? undefined : percent(budget.forecast, budget.limit);
-                const hourLimitsText = formatHourLimits(budget.acceleratorHourLimits);
-                return (
-                  <article className="budget-card" key={budget.id}>
-                    <div className="budget-card-heading">
-                      <span className="budget-scope">
-                        {budget.scope}
-                        {budget.period ? ` · ${budget.period}` : ""}
-                      </span>
-                      <StatusBadge value={budget.enforcement} tone={budget.enforcement} dot={false} chip />
-                      {canEditBudget ? (
-                        <button
-                          className="icon-button icon-button-small"
-                          type="button"
-                          aria-label={`Edit ${budget.owner} budget`}
-                          title={`Edit ${budget.owner} budget`}
-                          onClick={() => setBudgetModal({ open: true, target: budget })}
-                        >
-                          <Edit3 size={14} aria-hidden="true" />
-                        </button>
-                      ) : (
-                        <span title="Project admin role required to edit budgets">
-                          <button
-                            className="icon-button icon-button-small"
-                            type="button"
-                            aria-label={`Editing ${budget.owner} budget is unavailable`}
-                            disabled
-                          >
-                            <Edit3 size={14} aria-hidden="true" />
-                          </button>
-                        </span>
-                      )}
-                    </div>
-                    <div className="budget-owner">{budget.owner}</div>
-                    <div className="budget-amount-row">
-                      <strong>{formatMoney(budget.spent)}</strong>
-                      <span>of {formatMoney(budget.limit)}</span>
-                    </div>
-                    <div className="dual-progress">
-                      <ProgressBar
-                        value={spentPercent}
-                        label={`${budget.owner} current budget usage`}
-                        tone={rawSpentPercent > 90 ? "red" : rawSpentPercent > 75 ? "amber" : "accent"}
-                      />
-                      {forecastPercent !== undefined && (
-                        <span
-                          className="forecast-marker"
-                          style={{ left: `${Math.min(forecastPercent, 100)}%` }}
-                          title={`Forecast ${forecastPercent}%`}
-                        />
-                      )}
-                    </div>
-                    <div className="budget-card-footer">
-                      <span className={rawSpentPercent > 100 ? "text-critical" : ""}>{rawSpentPercent}% spent</span>
-                      <span
-                        className={
-                          budget.forecast !== undefined && budget.forecast > budget.limit ? "text-critical" : ""
-                        }
-                      >
-                        {budget.forecast === undefined
-                          ? "forecast unavailable"
-                          : `forecast ${formatMoney(budget.forecast)}`}
-                      </span>
-                    </div>
-                    {((budget.alertThresholds && budget.alertThresholds.length > 0) || hourLimitsText) && (
-                      <div className="budget-card-meta">
-                        {budget.alertThresholds && budget.alertThresholds.length > 0 && (
-                          <span>
-                            Alerts at {budget.alertThresholds.map((t) => `${Math.round(t * 100)}%`).join(", ")}
-                          </span>
-                        )}
-                        {hourLimitsText && <span className="monospace">Hours: {hourLimitsText}</span>}
-                      </div>
-                    )}
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <aside className="panel priority-policy-panel">
-          <div className="panel-header">
-            <div>
-              <h2>Priority bands</h2>
-              <p>Admission and preemption order</p>
-            </div>
-          </div>
-          <ol className="priority-band-list">
-            <li>
-              <span className="band-rank">1</span>
-              <span>
-                <StatusBadge value="production" tone="critical" dot={false} />
-                <small>Production workloads and urgent operational jobs</small>
-              </span>
-              <strong>Highest priority</strong>
-            </li>
-            <li>
-              <span className="band-rank">2</span>
-              <span>
-                <StatusBadge value="interactive" tone="interactive" dot={false} />
-                <small>User-facing evals and short experiments</small>
-              </span>
-              <strong>Middle priority</strong>
-            </li>
-            <li>
-              <span className="band-rank">3</span>
-              <span>
-                <StatusBadge value="batch" tone="batch" dot={false} />
-                <small>Training, backfill, and scheduled pipelines</small>
-              </span>
-              <strong>Base priority</strong>
-            </li>
-          </ol>
-          <div className="policy-callout">
-            <Shield size={17} aria-hidden="true" />
-            <span>
-              <strong>Whole-gang preemption</strong>
-              <small>When enabled, victims checkpoint together before capacity is reassigned.</small>
-            </span>
-          </div>
-          <div className={`policy-callout${effectiveCrossRegion === "ban" ? " policy-callout-critical" : ""}`}>
-            {effectiveCrossRegion === "ban" ? (
-              <ShieldAlert size={17} aria-hidden="true" />
-            ) : (
-              <Shield size={17} aria-hidden="true" />
-            )}
-            <span>
-              <strong>
-                Cross-region transfer:{" "}
-                {effectiveCrossRegion === "ban" ? "Ban" : effectiveCrossRegion === "warn" ? "Warn" : "Allow"}
-              </strong>
-              <small>
-                {effectiveCrossRegion === "ban"
-                  ? "Refuses cross-region GCS URIs at dispatch and immediately kills running workloads (exit 95, non-retryable) if they read or write a bucket outside their TPU's region."
-                  : effectiveCrossRegion === "warn"
-                    ? "Logs a warning when a workload reads or writes a GCS bucket outside its TPU's region without blocking execution."
-                    : "Cross-region GCS reads and writes are currently permitted for this scope. Set a policy below to Warn or Ban."}
-              </small>
-            </span>
-          </div>
-        </aside>
-      </section>
-
-      <section className="panel data-panel">
-        <div className="panel-header">
-          <div>
-            <h2>Scheduling policies</h2>
-            <p>Versioned rules applied by admission and placement</p>
-          </div>
-          {canEditFullPolicy && (
-            <button
-              className="button button-secondary"
-              type="button"
-              onClick={() => setPolicyModal({ open: true, target: policies[0] ?? null })}
-            >
-              {policies.length > 0 ? <Edit3 size={14} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}
-              {policies.length > 0 ? "Edit policy" : "Configure policy"}
-            </button>
-          )}
-        </div>
-        {mutationError && (
-          <div className="panel-alert-wrap">
-            <ErrorCard
-              compact
-              error={mutationError}
-              context={{ fallbackTitle: "Policy update failed" }}
-              onDismiss={() => setMutationError(null)}
-            />
-          </div>
-        )}
-        {policies.length === 0 ? (
-          <EmptyState
-            title="No scheduling policies configured"
-            detail="Default admission and placement rules apply until a project policy is created."
-          />
+      <S.Panel
+        className="budget-list-section"
+        title="Budget scopes"
+        subtitle="Current spend, forecast, and admission enforcement"
+        actions={
+          canEditBudget &&
+          cfgBtn(budgets.length > 0, "budget", "primary", () =>
+            setModal({ kind: "budget", target: budgets[0] ?? null }),
+          )
+        }
+      >
+        {budgets.length === 0 ? (
+          S.empty(
+            "No budgets configured for this scope",
+            "Define project or organization budgets to enforce spend limits and alert thresholds.",
+          )
         ) : (
-          <div className="table-scroll">
-            <table className="data-table policies-table">
-              <thead>
-                <tr>
-                  <th>Policy</th>
-                  <th>Type</th>
-                  <th>Scope</th>
-                  <th>Behavior</th>
-                  <th>Cross-region transfer</th>
-                  <th>Updated</th>
-                  <th>Preemptible</th>
-                  {canEditFullPolicy && <th aria-label="Edit policy" />}
-                </tr>
-              </thead>
-              <tbody>
-                {policies.map((policy) => {
-                  const crossRegionMode = normalizeCrossRegionTransferPolicy(policy.crossRegionTransferPolicy);
-                  const crossRegionTone =
-                    crossRegionMode === "ban" ? "critical" : crossRegionMode === "warn" ? "warning" : "standard";
-                  const allowedBuckets = policy.crossRegionAllowedBuckets ?? [];
-                  const isPending = pendingPolicy === policy.id;
-                  const canEditCrossRegion = canManageProject && Boolean(onCrossRegionPolicyChange || onPolicyUpdate);
-                  return (
-                    <tr key={policy.id}>
-                      <td>
-                        <span className="resource-cell">
-                          <strong>{policy.name}</strong>
-                          <small className="monospace">{policy.id}</small>
-                        </span>
-                      </td>
-                      <td>
-                        <StatusBadge value={policy.type} dot={false} />
-                      </td>
-                      <td>{policy.scope}</td>
-                      <td>{policy.summary}</td>
-                      <td>
-                        <div className="cross-region-policy-cell">
-                          <div className="cross-region-policy-row">
-                            <StatusBadge value={crossRegionPolicyLabel(crossRegionMode)} tone={crossRegionTone} />
-                            {canEditCrossRegion && (
-                              <label className={`select-field policy-select-field policy-select-${crossRegionMode}`}>
-                                <span className="sr-only">Cross-region transfer policy for {policy.name}</span>
-                                <select
-                                  aria-label={`Cross-region transfer policy for ${policy.name}`}
-                                  value={crossRegionMode}
-                                  disabled={isPending}
-                                  onChange={(event) => {
-                                    const nextMode = event.target.value as CrossRegionTransferPolicy;
-                                    if (nextMode !== crossRegionMode) {
-                                      void changeCrossRegionPolicy(policy, nextMode);
-                                    }
-                                  }}
-                                >
-                                  <option value="allow">Allow</option>
-                                  <option value="warn">Warn</option>
-                                  <option value="ban">Ban &amp; kill</option>
-                                </select>
-                              </label>
-                            )}
-                          </div>
-                          {isPending && (
-                            <small className="policy-pending-hint" role="status">
-                              Saving…
-                            </small>
-                          )}
-                          {allowedBuckets.length > 0 && (
-                            <small
-                              className="policy-bucket-hint"
-                              title={`Allowlisted buckets: ${allowedBuckets.join(", ")}`}
-                            >
-                              {allowedBuckets.length} allowlisted bucket{allowedBuckets.length === 1 ? "" : "s"}
-                            </small>
-                          )}
-                          {crossRegionMode !== "allow" && policy.crossRegionAllowMultiregion === false && (
-                            <small className="policy-bucket-hint">Multi-region blocked</small>
-                          )}
-                        </div>
-                      </td>
-                      <td>{formatDateTime(policy.updatedAt)}</td>
-                      <td>
-                        {canManageProject ? (
-                          <label className="switch-control">
-                            <input
-                              type="checkbox"
-                              checked={policy.preemptionEnabled}
-                              disabled={isPending}
-                              onChange={() => void togglePolicy(policy)}
-                            />
-                            <span aria-hidden="true" />
-                            <span className="sr-only">Toggle {policy.name}</span>
-                          </label>
-                        ) : (
-                          <span className="muted">Read only</span>
-                        )}
-                      </td>
-                      {canEditFullPolicy && (
-                        <td className="numeric">
-                          <button
-                            className="button button-ghost"
-                            type="button"
-                            aria-label={`Edit ${policy.name}`}
-                            disabled={isPending}
-                            onClick={() => setPolicyModal({ open: true, target: policy })}
-                          >
-                            <Edit3 size={13} aria-hidden="true" />
-                            Edit
-                          </button>
-                        </td>
-                      )}
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div className="budget-card-list">
+            {budgets.map((b) => renderBudgetCard(b, canEditBudget, () => setModal({ kind: "budget", target: b })))}
           </div>
         )}
-      </section>
+      </S.Panel>
+      <S.Panel
+        className="data-panel"
+        title="Scheduling policies"
+        subtitle="Versioned rules applied by admission and placement"
+        actions={
+          canEditFull &&
+          cfgBtn(policies.length > 0, "policy", "secondary", () =>
+            setModal({ kind: "policy", target: policies[0] ?? null }),
+          )
+        }
+      >
+        {S.errCard(policyOp.error, "Policy update failed", { wrap: true, onDismiss: policyOp.clearError })}
+        {S.table(
+          policies,
+          policyCols,
+          (p) => p.id,
+          "No scheduling policies configured",
+          "Default admission and placement rules apply until a project policy is created.",
+          "data-table policies-table",
+        )}
+      </S.Panel>
 
-      {canEditBudget && onSaveBudget && (
-        <BudgetFormModal
-          open={budgetModal.open}
-          orgId={orgId}
-          projectId={projectId}
-          initial={budgetModal.target}
-          onClose={() => setBudgetModal({ open: false, target: null })}
-          onSave={async (input) => {
-            await onSaveBudget(input);
-          }}
-        />
-      )}
-
-      {canEditFullPolicy && onPolicyUpdate && (
-        <PolicyFormModal
-          open={policyModal.open}
-          orgId={orgId}
-          projectId={projectId}
-          initial={policyModal.target}
-          onClose={() => setPolicyModal({ open: false, target: null })}
-          onSave={async (target, patch) => {
-            await onPolicyUpdate(target, patch);
-          }}
+      <S.Panel className="priority-policy-panel" title="Priority bands" subtitle="Admission and preemption order">
+        <div className="policy-guide">
+          <ol className="priority-band-list">
+            {BANDS.map(([rank, val, tone, desc, label]) => (
+              <li key={val}>
+                <span className="band-rank">{rank}</span>
+                <span>
+                  {S.badge(val, tone, false, false)}
+                  <small>{desc}</small>
+                </span>
+                <strong>{label}</strong>
+              </li>
+            ))}
+          </ol>
+          <div className="policy-notes">
+            {callouts.map(([title, desc, critical]) => (
+              <div key={title} className={S.cx("policy-callout", critical && "policy-callout-critical")}>
+                {S.ico(critical ? Ic.ShieldAlert : Ic.Shield, 17)}
+                <span>
+                  <strong>{title}</strong>
+                  <small>{desc}</small>
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </S.Panel>
+      {modalOpen && (
+        <ConfigModal
+          key={`${modalOpen.kind}-${modalOpen.target?.id ?? "new"}`}
+          modal={modalOpen}
+          page={props}
+          onClose={() => setModal(null)}
         />
       )}
     </div>

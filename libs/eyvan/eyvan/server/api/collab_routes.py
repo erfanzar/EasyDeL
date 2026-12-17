@@ -11,17 +11,17 @@ import asyncio
 import math
 import typing as tp
 
-import httpx
-from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response, status
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from pydantic import Field
 
 from eyvan.config import EyvanSettings
-from eyvan.records import Permission, Principal
+from eyvan.records import Principal
+from eyvan.server.api._http import SafePathId, ScopeQuery, StrictModel, fast_json_response, finite_number
 from eyvan.server.api.auth import authenticated_principal
 from eyvan.server.api.tracking_proxy import (
+    _tracker_client,
     authorize_run_access,
-    enrich_runs_snapshot,
+    fetch_enriched_runs,
     fetch_tracker_run_metadata,
     is_project_admin,
     require_project_member,
@@ -33,107 +33,74 @@ from eyvan.server.api.tracking_proxy import (
     tracker_get_json,
 )
 from eyvan.server.service import ControlPlaneService
-from eyvan.server.service.collaboration import (
-    _UNSET,
-    VALID_NOTE_TARGETS,
-    CollaborationStore,
-    can_manage,
-    can_view,
-)
+from eyvan.server.service._workflow_helpers import has_any_active_permission
+from eyvan.server.service.collaboration import _UNSET, VALID_NOTE_TARGETS, CollaborationStore, can_manage, can_view
 from eyvan.server.service.errors import AuthorizationError
-from eyvan.storage import (
-    check_gcs_uri_locality,
-    default_gcp_token_provider,
-    detect_gcp_context,
-    extract_bucket_from_gcs_http_url,
-    extract_bucket_from_gcs_uri,
-    resolve_bucket_location,
-    validate_bucket_name,
-    validate_region,
-    zone_to_region,
-)
+
+if tp.TYPE_CHECKING:
+    import httpx
 
 _Principal = tp.Annotated[Principal, Depends(authenticated_principal)]
-_ScopeId = tp.Annotated[str, Query(min_length=1, max_length=128, pattern=r"\S")]
-_RunId = tp.Annotated[str, Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
-_ExpId = tp.Annotated[str, Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
-_NoteId = tp.Annotated[str, Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
-
-_ACTIVE_PERMISSIONS: tuple[Permission, ...] = (
-    Permission.READ,
-    Permission.SUBMIT,
-    Permission.OPERATE,
-    Permission.MANAGE_PROJECT,
-    Permission.MANAGE_FLEET,
-)
 _LEADERBOARD_CONCURRENCY = 16
+_VISIBILITY = tp.Literal["private", "shared", "team"]
+_EXP_UPDATE_FIELDS = (
+    "name subject kind description metric_key goal target_value group_filter tag_filter "
+    "visibility shared_with pinned_baseline_run_id"
+).split()
+_EXP_NON_NULL = frozenset("name kind goal visibility tag_filter shared_with".split())
+_LB_PASS_FIELDS = ("owner", "last_step", "duration_s", "started_at", "updated_at")
+_LAZY_STORAGE = frozenset(
+    "check_gcs_uri_locality default_gcp_token_provider detect_gcp_context extract_bucket_from_gcs_http_url "
+    "extract_bucket_from_gcs_uri resolve_bucket_location validate_bucket_name validate_region zone_to_region".split()
+)
 
 
 def require_any_active_permission(service: ControlPlaneService, principal: Principal) -> None:
     """Require that ``principal`` holds at least one active Eyvan permission globally or in some scope."""
-
-    if service.authorizer.allows(principal, Permission.MANAGE_FLEET):
-        return
-    for grant in principal.grants:
-        for permission in _ACTIVE_PERMISSIONS:
-            if service.authorizer.allows(principal, permission, org_id=grant.org_id, project_id=grant.project_id):
-                return
-    raise AuthorizationError(f"{principal.subject!r} holds no active Eyvan permissions")
+    if not has_any_active_permission(service.authorizer, principal):
+        raise AuthorizationError(f"{principal.subject!r} holds no active Eyvan permissions")
 
 
-class _Body(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-class RunSharingUpdateRequest(_Body):
-    """Partial update to one run's visibility, selective sharing, experiment link, or pin."""
-
-    visibility: tp.Literal["private", "shared", "team"] | None = None
+class RunSharingUpdateRequest(StrictModel):
+    visibility: _VISIBILITY | None = None
     shared_with: list[str] | None = Field(default=None, max_length=64)
     experiment_id: str | None = Field(default=None, max_length=128)
     pinned: bool | None = None
     owner: str | None = Field(default=None, max_length=128)
 
 
-class ExperimentCreateRequest(_Body):
-    """Create a collaborative experiment or speedrun leaderboard."""
+class _ExperimentCommon(StrictModel):
+    metric_key: str | None = Field(default=None, max_length=128)
+    target_value: float | None = None
+    group_filter: str | None = Field(default=None, max_length=256)
+    pinned_baseline_run_id: str | None = Field(default=None, max_length=128)
 
+
+class ExperimentCreateRequest(_ExperimentCommon):
     org_id: str = Field(min_length=1, max_length=128, pattern=r"\S")
     project_id: str = Field(min_length=1, max_length=128, pattern=r"\S")
     name: str = Field(min_length=1, max_length=160, pattern=r"\S")
     subject: str = Field(default="", max_length=120)
     kind: tp.Literal["experiment", "speedrun"] = "experiment"
     description: str = Field(default="", max_length=4000)
-    metric_key: str | None = Field(default=None, max_length=128)
     goal: tp.Literal["min", "max"] = "min"
-    target_value: float | None = None
-    group_filter: str | None = Field(default=None, max_length=256)
     tag_filter: list[str] = Field(default_factory=list, max_length=32)
-    visibility: tp.Literal["private", "shared", "team"] = "team"
+    visibility: _VISIBILITY = "team"
     shared_with: list[str] = Field(default_factory=list, max_length=64)
-    pinned_baseline_run_id: str | None = Field(default=None, max_length=128)
 
 
-class ExperimentUpdateRequest(_Body):
-    """Partial update to an experiment or speedrun."""
-
+class ExperimentUpdateRequest(_ExperimentCommon):
     name: str | None = Field(default=None, max_length=160)
     subject: str | None = Field(default=None, max_length=120)
     kind: tp.Literal["experiment", "speedrun"] | None = None
     description: str | None = Field(default=None, max_length=4000)
-    metric_key: str | None = Field(default=None, max_length=128)
     goal: tp.Literal["min", "max"] | None = None
-    target_value: float | None = None
-    group_filter: str | None = Field(default=None, max_length=256)
     tag_filter: list[str] | None = Field(default=None, max_length=32)
-    visibility: tp.Literal["private", "shared", "team"] | None = None
+    visibility: _VISIBILITY | None = None
     shared_with: list[str] | None = Field(default=None, max_length=64)
-    pinned_baseline_run_id: str | None = Field(default=None, max_length=128)
 
 
-class NoteCreateRequest(_Body):
-    """Create a team note attached to a run or experiment."""
-
+class NoteCreateRequest(StrictModel):
     org_id: str = Field(min_length=1, max_length=128, pattern=r"\S")
     project_id: str = Field(min_length=1, max_length=128, pattern=r"\S")
     target_type: tp.Literal["run", "experiment"]
@@ -143,127 +110,111 @@ class NoteCreateRequest(_Body):
     step_ref: int | None = Field(default=None, ge=0)
 
 
-class StorageCheckRegionRequest(_Body):
-    """Request body for ``POST /api/v1/storage/check-region``."""
-
+class StorageCheckRegionRequest(StrictModel):
     uri: str = Field(min_length=1, max_length=2048, pattern=r"\S")
     region: str | None = Field(default=None, max_length=128)
     strict: bool = False
     allowed_buckets: list[str] = Field(default_factory=list, max_length=64)
 
 
-def _finite_number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    val = float(value)
-    return val if math.isfinite(val) else None
+def _can_view_rec(principal: Principal, rec: tp.Mapping[str, tp.Any], *, admin: bool) -> bool:
+    return admin or can_view(
+        principal.subject,
+        owner=rec.get("owner"),
+        visibility=rec.get("visibility") or "team",
+        shared_with=rec.get("shared_with") or (),
+        is_admin=False,
+    )
 
 
-def _run_matches_experiment(run: dict[str, tp.Any], exp: dict[str, tp.Any]) -> bool:
-    return run_matches_experiment(run, exp)
+def _run_metric(run: dict[str, tp.Any], metric_key: str) -> float | None:
+    return next(
+        (
+            v
+            for f in ("latest_metrics", "summary")
+            if isinstance(b := run.get(f), dict) and (v := finite_number(b.get(metric_key))) is not None
+        ),
+        None,
+    )
 
 
-def _metric_from_run_snapshot(run: dict[str, tp.Any], metric_key: str) -> float | None:
-    latest = run.get("latest_metrics")
-    if isinstance(latest, dict):
-        val = _finite_number(latest.get(metric_key))
-        if val is not None:
-            return val
-    summary = run.get("summary")
-    if isinstance(summary, dict):
-        val = _finite_number(summary.get(metric_key))
-        if val is not None:
-            return val
-    return None
+def _hit_target(v: float, goal: str, target: float) -> bool:
+    return v <= target if goal == "min" else v >= target
 
 
-def _target_reached(value: float, *, goal: str, target_value: float) -> bool:
-    return value <= target_value if goal == "min" else value >= target_value
+def _better(cand: float, cur: float, goal: str) -> bool:
+    return cand < cur if goal == "min" else cand > cur
 
 
-def _is_better(candidate: float, current: float, *, goal: str) -> bool:
-    return candidate < current if goal == "min" else candidate > current
+def _point_cand(pt: tp.Any, goal: str) -> tuple[float | None, float | None, float | None]:
+    if not isinstance(pt, list) or len(pt) < 2:
+        return None, None, None
+    x_val, y_mean = finite_number(pt[0]), finite_number(pt[1])
+    idx = 2 if goal == "min" else 3
+    y_ext = finite_number(pt[idx]) if len(pt) > idx else y_mean
+    return x_val, y_mean, y_ext if y_ext is not None else y_mean
 
 
-def _analyze_series_for_leaderboard(
-    step_points: list[tp.Any],
-    time_points: list[tp.Any],
+def _analyze_series(
+    step_pts: list[tp.Any],
+    time_pts: list[tp.Any],
     *,
     goal: str,
-    target_value: float | None,
+    target: float | None,
     started_at: float | None,
     duration_s: float | None,
 ) -> tuple[float | None, float | None, bool, int | None, float | None]:
-    """Compute ``(best_value, latest_value, reached_target, steps_to_target, time_to_target_s)``."""
-
-    best_value: float | None = None
-    latest_value: float | None = None
-    reached_target = False
-    steps_to_target: int | None = None
-
-    for point in step_points:
-        if not isinstance(point, list) or len(point) < 2:
-            continue
-        x_val = _finite_number(point[0])
-        y_mean = _finite_number(point[1])
-        y_min = _finite_number(point[2]) if len(point) >= 3 else y_mean
-        y_max = _finite_number(point[3]) if len(point) >= 4 else y_mean
+    best = latest = steps_hit = time_hit = None
+    reached = False
+    for pt in step_pts:
+        x_val, y_mean, cand = _point_cand(pt, goal)
         if y_mean is not None:
-            latest_value = y_mean
-        candidate = y_min if goal == "min" else y_max
-        if candidate is None:
-            candidate = y_mean
-        if candidate is None:
+            latest = y_mean
+        if cand is None:
             continue
-        if best_value is None or _is_better(candidate, best_value, goal=goal):
-            best_value = candidate
-        if (
-            target_value is not None
-            and not reached_target
-            and _target_reached(candidate, goal=goal, target_value=target_value)
-        ):
-            reached_target = True
-            if x_val is not None:
-                steps_to_target = int(x_val)
-
-    time_to_target_s: float | None = None
-    if reached_target and target_value is not None:
-        first_t: float | None = None
-        hit_t: float | None = None
-        for point in time_points:
-            if not isinstance(point, list) or len(point) < 2:
-                continue
-            t_val = _finite_number(point[0])
+        if best is None or _better(cand, best, goal):
+            best = cand
+        if target is not None and not reached and _hit_target(cand, goal, target):
+            reached, steps_hit = True, int(x_val) if x_val is not None else None
+    if reached and target is not None:
+        first_t = hit_t = None
+        for pt in time_pts:
+            t_val, _, cand = _point_cand(pt, goal)
             if t_val is not None and first_t is None:
                 first_t = t_val
-            y_mean = _finite_number(point[1])
-            y_min = _finite_number(point[2]) if len(point) >= 3 else y_mean
-            y_max = _finite_number(point[3]) if len(point) >= 4 else y_mean
-            candidate = y_min if goal == "min" else y_max
-            if candidate is None:
-                candidate = y_mean
-            if candidate is not None and _target_reached(candidate, goal=goal, target_value=target_value):
+            if cand is not None and _hit_target(cand, goal, target):
                 hit_t = t_val
                 break
         if hit_t is not None:
             if started_at is not None and hit_t >= started_at:
-                time_to_target_s = round(hit_t - started_at, 3)
+                time_hit = round(hit_t - started_at, 3)
             elif first_t is not None:
-                time_to_target_s = round(max(0.0, hit_t - first_t), 3)
-        if time_to_target_s is None and duration_s is not None:
-            time_to_target_s = duration_s
+                time_hit = round(max(0.0, hit_t - first_t), 3)
+        if time_hit is None:
+            time_hit = duration_s
+    return best, latest, reached, steps_hit, time_hit
 
-    return best_value, latest_value, reached_target, steps_to_target, time_to_target_s
+
+def __getattr__(name: str) -> tp.Any:
+    if name in _LAZY_STORAGE:
+        import eyvan.storage as _storage
+
+        globals()[name] = val = getattr(_storage, name)
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _normalize_region_or_zone(raw: str) -> str:
-    cleaned = raw.strip()
-    if not cleaned:
+def _sattr(name: str) -> tp.Any:
+    return globals()[name] if name in globals() else __getattr__(name)
+
+
+def _norm_region_or_zone(raw: str) -> str:
+    if not (cleaned := raw.strip()):
         raise ValueError("region must be non-empty")
     try:
-        return validate_region(cleaned)
+        return str(_sattr("validate_region")(cleaned))
     except ValueError:
-        return zone_to_region(cleaned)
+        return str(_sattr("zone_to_region")(cleaned))
 
 
 def register_collaboration_routes(
@@ -276,45 +227,65 @@ def register_collaboration_routes(
 ) -> None:
     """Register collaborative runs, experiments/speedruns, team notes, feed, and region-check routes."""
 
-    async def _fetch_runs_snapshot(
-        *,
-        principal: Principal,
-        org_id: str,
-        project_id: str,
-        limit: int = 500,
-    ) -> tuple[bool, bool, dict[str, dict[str, tp.Any]], list[dict[str, tp.Any]]]:
-        """Fetch and enrich runs from tracker.
+    def _scope(org_id: str, project_id: str, principal: Principal, *, write: bool = False) -> tuple[str, str, bool]:
+        no, np = org_id.strip(), project_id.strip()
+        (require_project_writer if write else require_project_member)(service, principal, org_id=no, project_id=np)
+        return no, np, is_project_admin(service, principal, org_id=no, project_id=np)
 
-        Returns ``(tracker_available, configured_unavailable, all_by_id, visible)``.
-        """
-
-        try:
-            status_code, payload = await tracker_get_json(
-                app,
-                settings,
-                "/api/v1/tracking/runs",
-                [("org_id", org_id), ("project_id", project_id), ("limit", limit)],
-                transport=transport,
-            )
-        except HTTPException as exc:
-            if exc.status_code == 503:
-                return False, False, {}, []
-            if exc.status_code == 502:
-                return False, True, {}, []
-            raise
-        if status_code != 200 or not isinstance(payload, dict) or not isinstance(payload.get("runs"), list):
-            return False, True, {}, []
-        all_enriched, visible = await enrich_runs_snapshot(
-            payload["runs"],
+    async def _auth_run(principal: Principal, org_id: str, project_id: str, run_id: str, **kw: tp.Any) -> tp.Any:
+        return await authorize_run_access(
+            app=app,
+            settings=settings,
             service=service,
             store=store,
             principal=principal,
             org_id=org_id,
             project_id=project_id,
+            run_id=run_id,
+            allow_unconfigured_tracker=True,
+            allow_missing_tracker_run=True,
+            **kw,
         )
-        return True, False, all_enriched, visible
 
-    async def _filter_visible_notes(
+    async def _require_exp(
+        org_id: str,
+        project_id: str,
+        exp_id: str,
+        principal: Principal,
+        *,
+        manage: bool = False,
+        forbid_detail: str = "You do not have permission to view this experiment.",
+    ) -> tuple[dict[str, tp.Any], bool]:
+        if (exp := await asyncio.to_thread(store.get_experiment, org_id, project_id, exp_id)) is None:
+            raise HTTPException(status_code=404, detail=f"Experiment {exp_id!r} not found")
+        admin = is_project_admin(service, principal, org_id=org_id, project_id=project_id)
+        if not (
+            can_manage(principal.subject, owner=exp["owner"], is_admin=admin)
+            if manage
+            else _can_view_rec(principal, exp, admin=admin)
+        ):
+            raise HTTPException(status_code=403, detail=forbid_detail)
+        return exp, admin
+
+    async def _exp_notes(org_id: str, project_id: str, exp_id: str) -> int:
+        return (await asyncio.to_thread(store.count_notes_by_target, org_id, project_id, "experiment")).get(exp_id, 0)
+
+    async def _fetch_runs(
+        *, principal: Principal, org_id: str, project_id: str, limit: int = 500
+    ) -> tuple[bool, bool, dict[str, dict[str, tp.Any]], list[dict[str, tp.Any]]]:
+        return await fetch_enriched_runs(
+            app,
+            settings,
+            service,
+            store,
+            principal=principal,
+            org_id=org_id,
+            project_id=project_id,
+            limit=limit,
+            transport=transport,
+        )
+
+    async def _filter_notes(
         notes: list[dict[str, tp.Any]],
         *,
         principal: Principal,
@@ -322,1050 +293,602 @@ def register_collaboration_routes(
         org_id: str,
         project_id: str,
         overlays: dict[str, dict[str, tp.Any]],
-        experiments_by_id: dict[str, dict[str, tp.Any]],
-        tracker_runs_by_id: dict[str, dict[str, tp.Any]] | None = None,
-        tracker_configured_unavailable: bool = False,
+        exps: dict[str, dict[str, tp.Any]],
+        runs_by_id: dict[str, dict[str, tp.Any]] | None = None,
+        tracker_unavail: bool = False,
         limit: int | None = None,
     ) -> list[dict[str, tp.Any]]:
-        """Filter notes by effective target visibility across overlays, experiments, and tracker metadata."""
-
         if admin:
             return notes[:limit] if limit is not None else notes
-
-        unverified_run_ids = list(
+        unverified = list(
             dict.fromkeys(
-                note["target_id"]
-                for note in notes
-                if note["target_type"] == "run"
-                and note["target_id"] not in overlays
-                and (tracker_runs_by_id is None or note["target_id"] not in tracker_runs_by_id)
+                n["target_id"]
+                for n in notes
+                if n["target_type"] == "run"
+                and n["target_id"] not in overlays
+                and (runs_by_id is None or n["target_id"] not in runs_by_id)
             )
         )
-        run_allowed: dict[str, bool] = {}
-        if unverified_run_ids:
-            if tracker_configured_unavailable:
-                for rid in unverified_run_ids:
-                    run_allowed[rid] = False
+        allowed: dict[str, bool] = {}
+        if unverified:
+            if tracker_unavail:
+                allowed = dict.fromkeys(unverified, False)
             else:
-                selected_transport = getattr(app.state, "tracking_transport", transport)
                 sem = asyncio.Semaphore(_LEADERBOARD_CONCURRENCY)
-                async with httpx.AsyncClient(
-                    transport=selected_transport, timeout=30.0, trust_env=False, follow_redirects=False
-                ) as client:
+                async with _tracker_client(app, transport=transport) as cli:
 
-                    async def _check_one(rid: str) -> tuple[str, bool]:
+                    async def _chk(rid: str) -> tuple[str, bool]:
                         async with sem:
                             try:
-                                await authorize_run_access(
-                                    app=app,
-                                    settings=settings,
-                                    service=service,
-                                    store=store,
-                                    principal=principal,
-                                    org_id=org_id,
-                                    project_id=project_id,
-                                    run_id=rid,
-                                    overlay=None,
-                                    overlay_loaded=True,
-                                    transport=selected_transport,
-                                    client=client,
-                                    allow_unconfigured_tracker=True,
-                                    allow_missing_tracker_run=True,
-                                )
+                                await _auth_run(principal, org_id, project_id, rid, overlay_loaded=True, client=cli)
                                 return rid, True
                             except HTTPException:
                                 return rid, False
 
-                    results = await asyncio.gather(*(_check_one(rid) for rid in unverified_run_ids))
-                    for rid, ok in results:
-                        run_allowed[rid] = ok
+                    allowed = dict(await asyncio.gather(*(_chk(rid) for rid in unverified)))
 
-        visible_notes: list[dict[str, tp.Any]] = []
+        visible: list[dict[str, tp.Any]] = []
         for note in notes:
-            if note["target_type"] == "experiment":
-                exp = experiments_by_id.get(note["target_id"])
-                if exp is not None and not can_view(
-                    principal.subject,
-                    owner=exp["owner"],
-                    visibility=exp["visibility"],
-                    shared_with=exp["shared_with"],
-                    is_admin=False,
+            ttype, tid = note["target_type"], note["target_id"]
+            if ttype == "experiment":
+                if (exp := exps.get(tid)) is not None and not _can_view_rec(principal, exp, admin=False):
+                    continue
+            elif ttype == "run":
+                rec = overlays.get(tid) or (runs_by_id.get(tid) if runs_by_id is not None else None)
+                if (rec is not None and not _can_view_rec(principal, rec, admin=False)) or (
+                    rec is None and not allowed.get(tid, False)
                 ):
                     continue
-            elif note["target_type"] == "run":
-                rid = note["target_id"]
-                ov = overlays.get(rid)
-                if ov is not None:
-                    if not can_view(
-                        principal.subject,
-                        owner=ov["owner"],
-                        visibility=ov["visibility"],
-                        shared_with=ov["shared_with"],
-                        is_admin=False,
-                    ):
-                        continue
-                elif tracker_runs_by_id is not None and rid in tracker_runs_by_id:
-                    trun = tracker_runs_by_id[rid]
-                    if not can_view(
-                        principal.subject,
-                        owner=trun.get("owner"),
-                        visibility=trun.get("visibility") or "team",
-                        shared_with=trun.get("shared_with") or (),
-                        is_admin=False,
-                    ):
-                        continue
-                elif not run_allowed.get(rid, False):
-                    continue
-            visible_notes.append(note)
-            if limit is not None and len(visible_notes) >= limit:
+            visible.append(note)
+            if limit is not None and len(visible) >= limit:
                 break
-        return visible_notes
-
-    # ------------------------------------------------------------------ run sharing / overlays
+        return visible
 
     @app.patch("/api/v1/collaboration/runs/{run_id}", tags=["collaboration"])
     async def update_run_sharing(
-        run_id: _RunId,
+        run_id: SafePathId,
         body: RunSharingUpdateRequest,
         principal: _Principal,
-        org_id: _ScopeId,
-        project_id: _ScopeId,
-    ) -> JSONResponse:
-        """Update sharing visibility, selective share list, experiment link, or baseline pin for one run."""
-
-        norm_org = org_id.strip()
-        norm_project = project_id.strip()
-        require_project_writer(service, principal, org_id=norm_org, project_id=norm_project)
-        admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
-        existing = await asyncio.to_thread(store.get_run_overlay, norm_org, norm_project, run_id)
-        existing_owner = existing["owner"] if existing is not None else None
-        if not existing_owner:
+        org_id: ScopeQuery,
+        project_id: ScopeQuery,
+    ) -> Response:
+        no, np, admin = _scope(org_id, project_id, principal, write=True)
+        existing = await asyncio.to_thread(store.get_run_overlay, no, np, run_id)
+        owner = existing["owner"] if existing is not None else None
+        if not owner:
             tracker_wid: str | None = None
-            status_code, meta = await fetch_tracker_run_metadata(
-                app,
-                settings,
-                org_id=norm_org,
-                project_id=norm_project,
-                run_id=run_id,
-                transport=transport,
-                allow_unconfigured=True,
+            code, meta = await fetch_tracker_run_metadata(
+                app, settings, org_id=no, project_id=np, run_id=run_id, transport=transport, allow_unconfigured=True
             )
-            if status_code == 200 and isinstance(meta, dict) and "run_id" in meta:
-                raw_owner = meta.get("owner")
-                if isinstance(raw_owner, str) and raw_owner.strip():
-                    existing_owner = raw_owner.strip()
-                raw_wid = meta.get("workload_id")
-                if isinstance(raw_wid, str) and raw_wid.strip():
-                    tracker_wid = raw_wid.strip()
-            if not existing_owner:
-                existing_owner = await resolve_run_workload_owner(
-                    service,
-                    org_id=norm_org,
-                    project_id=norm_project,
-                    run_id=run_id,
-                    workload_id=tracker_wid,
+            if code == 200 and isinstance(meta, dict) and "run_id" in meta:
+                owner = o.strip() if isinstance(o := meta.get("owner"), str) and o.strip() else None
+                tracker_wid = w.strip() if isinstance(w := meta.get("workload_id"), str) and w.strip() else None
+            if not owner:
+                owner = await resolve_run_workload_owner(
+                    service, org_id=no, project_id=np, run_id=run_id, workload_id=tracker_wid
                 )
-        if not can_manage(principal.subject, owner=existing_owner, is_admin=admin):
+        if not can_manage(principal.subject, owner=owner, is_admin=admin):
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only the run owner or a project/fleet admin can update run sharing.",
+                status_code=403, detail="Only the run owner or a project/fleet admin can update run sharing."
             )
 
         fields = body.model_fields_set
-        owner_arg: tp.Any = _UNSET
+        owner_arg: tp.Any = _UNSET if existing is not None else owner
         if "owner" in fields:
-            if existing_owner and body.owner != existing_owner and not admin:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Only a project or fleet admin can reassign run ownership.",
+            if not admin and (
+                (owner and body.owner != owner) or (body.owner is not None and body.owner != principal.subject)
+            ):
+                msg = (
+                    "Only a project or fleet admin can reassign run ownership."
+                    if (owner and body.owner != owner)
+                    else "Only a project or fleet admin can assign a run to another owner."
                 )
-            if not admin and body.owner is not None and body.owner != principal.subject:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Only a project or fleet admin can assign a run to another owner.",
-                )
+                raise HTTPException(status_code=403, detail=msg)
             owner_arg = body.owner
-        elif existing is None:
-            owner_arg = existing_owner
-
-        experiment_arg: tp.Any = _UNSET
+        exp_arg: tp.Any = _UNSET
         if "experiment_id" in fields:
             if body.experiment_id is not None:
-                exp = await asyncio.to_thread(store.get_experiment, norm_org, norm_project, body.experiment_id)
-                if exp is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail=f"Experiment {body.experiment_id!r} not found",
-                    )
-                if not can_view(
-                    principal.subject,
-                    owner=exp["owner"],
-                    visibility=exp["visibility"],
-                    shared_with=exp["shared_with"],
-                    is_admin=admin,
-                ):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="You do not have permission to link runs to this experiment.",
-                    )
-            experiment_arg = body.experiment_id
-
-        visibility_arg: tp.Any = body.visibility if "visibility" in fields and body.visibility is not None else _UNSET
-        shared_arg: tp.Any = body.shared_with if "shared_with" in fields and body.shared_with is not None else _UNSET
-        pinned_arg: tp.Any = body.pinned if "pinned" in fields and body.pinned is not None else _UNSET
-
-        updated = await asyncio.to_thread(
-            store.upsert_run_overlay,
-            norm_org,
-            norm_project,
-            run_id,
-            updated_by=principal.subject,
-            owner=owner_arg,
-            visibility=visibility_arg,
-            shared_with=shared_arg,
-            experiment_id=experiment_arg,
-            pinned=pinned_arg,
+                await _require_exp(
+                    no,
+                    np,
+                    body.experiment_id,
+                    principal,
+                    forbid_detail="You do not have permission to link runs to this experiment.",
+                )
+            exp_arg = body.experiment_id
+        upd_kw = {
+            f: getattr(body, f) if (f in fields and getattr(body, f) is not None) else _UNSET
+            for f in ("visibility", "shared_with", "pinned")
+        }
+        return fast_json_response(
+            await asyncio.to_thread(
+                store.upsert_run_overlay,
+                no,
+                np,
+                run_id,
+                updated_by=principal.subject,
+                owner=owner_arg,
+                experiment_id=exp_arg,
+                **upd_kw,
+            )
         )
-        return JSONResponse(status_code=200, content=updated)
-
-    # ------------------------------------------------------------------ experiments & speedruns
 
     @app.get("/api/v1/collaboration/experiments", tags=["collaboration"])
     async def list_experiments(
         principal: _Principal,
-        org_id: _ScopeId,
-        project_id: _ScopeId,
+        org_id: ScopeQuery,
+        project_id: ScopeQuery,
         kind: str | None = Query(default=None, max_length=32),
         subject: str | None = Query(default=None, max_length=120),
         visibility: str | None = Query(default=None, max_length=32),
-    ) -> JSONResponse:
-        """List experiments and speedruns visible to the caller."""
-
-        norm_org = org_id.strip()
-        norm_project = project_id.strip()
-        require_project_member(service, principal, org_id=norm_org, project_id=norm_project)
-        admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
-        rows = await asyncio.to_thread(
-            store.list_experiments,
-            norm_org,
-            norm_project,
-            kind=kind,
-            subject=subject,
-            visibility=visibility,
-        )
-        note_counts = await asyncio.to_thread(store.count_notes_by_target, norm_org, norm_project, "experiment")
-        visible = [
-            {**exp, "notes_count": note_counts.get(exp["id"], 0)}
-            for exp in rows
-            if can_view(
-                principal.subject,
-                owner=exp["owner"],
-                visibility=exp["visibility"],
-                shared_with=exp["shared_with"],
-                is_admin=admin,
+    ) -> Response:
+        no, np, admin = _scope(org_id, project_id, principal)
+        rows, counts = await asyncio.to_thread(
+            lambda: (
+                store.list_experiments(no, np, kind=kind, subject=subject, visibility=visibility),
+                store.count_notes_by_target(no, np, "experiment"),
             )
-        ]
-        return JSONResponse(status_code=200, content={"experiments": visible})
-
-    @app.post("/api/v1/collaboration/experiments", status_code=status.HTTP_201_CREATED, tags=["collaboration"])
-    async def create_experiment(
-        body: ExperimentCreateRequest,
-        principal: _Principal,
-    ) -> JSONResponse:
-        """Create a collaborative experiment or speedrun leaderboard."""
-
-        norm_org = body.org_id.strip()
-        norm_project = body.project_id.strip()
-        require_project_writer(service, principal, org_id=norm_org, project_id=norm_project)
-        created = await asyncio.to_thread(
-            store.create_experiment,
-            norm_org,
-            norm_project,
-            name=body.name,
-            owner=principal.subject,
-            subject=body.subject,
-            kind=body.kind,
-            description=body.description,
-            metric_key=body.metric_key,
-            goal=body.goal,
-            target_value=body.target_value,
-            group_filter=body.group_filter,
-            tag_filter=body.tag_filter,
-            visibility=body.visibility,
-            shared_with=body.shared_with,
-            pinned_baseline_run_id=body.pinned_baseline_run_id,
         )
-        return JSONResponse(status_code=status.HTTP_201_CREATED, content={**created, "notes_count": 0})
+        return fast_json_response(
+            {
+                "experiments": [
+                    {**e, "notes_count": counts.get(e["id"], 0)}
+                    for e in rows
+                    if _can_view_rec(principal, e, admin=admin)
+                ]
+            }
+        )
+
+    @app.post("/api/v1/collaboration/experiments", status_code=201, tags=["collaboration"])
+    async def create_experiment(body: ExperimentCreateRequest, principal: _Principal) -> Response:
+        no, np, _ = _scope(body.org_id, body.project_id, principal, write=True)
+        created = await asyncio.to_thread(
+            store.create_experiment, no, np, owner=principal.subject, **body.model_dump(exclude={"org_id", "project_id"})
+        )
+        return fast_json_response({**created, "notes_count": 0}, status_code=201)
 
     @app.get("/api/v1/collaboration/experiments/{exp_id}", tags=["collaboration"])
     async def get_experiment(
-        exp_id: _ExpId,
-        principal: _Principal,
-        org_id: _ScopeId,
-        project_id: _ScopeId,
-    ) -> JSONResponse:
-        """Return one experiment or speedrun record."""
-
-        norm_org = org_id.strip()
-        norm_project = project_id.strip()
-        require_project_member(service, principal, org_id=norm_org, project_id=norm_project)
-        exp = await asyncio.to_thread(store.get_experiment, norm_org, norm_project, exp_id)
-        if exp is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Experiment {exp_id!r} not found")
-        admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
-        if not can_view(
-            principal.subject,
-            owner=exp["owner"],
-            visibility=exp["visibility"],
-            shared_with=exp["shared_with"],
-            is_admin=admin,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You do not have permission to view this experiment.",
-            )
-        note_counts = await asyncio.to_thread(store.count_notes_by_target, norm_org, norm_project, "experiment")
-        return JSONResponse(status_code=200, content={**exp, "notes_count": note_counts.get(exp_id, 0)})
+        exp_id: SafePathId, principal: _Principal, org_id: ScopeQuery, project_id: ScopeQuery
+    ) -> Response:
+        no, np, _ = _scope(org_id, project_id, principal)
+        exp, _ = await _require_exp(no, np, exp_id, principal)
+        return fast_json_response({**exp, "notes_count": await _exp_notes(no, np, exp_id)})
 
     @app.patch("/api/v1/collaboration/experiments/{exp_id}", tags=["collaboration"])
     async def update_experiment(
-        exp_id: _ExpId,
+        exp_id: SafePathId,
         body: ExperimentUpdateRequest,
         principal: _Principal,
-        org_id: _ScopeId,
-        project_id: _ScopeId,
-    ) -> JSONResponse:
-        """Update mutable fields of an experiment or speedrun (owner or admin only)."""
-
-        norm_org = org_id.strip()
-        norm_project = project_id.strip()
-        require_project_writer(service, principal, org_id=norm_org, project_id=norm_project)
-        exp = await asyncio.to_thread(store.get_experiment, norm_org, norm_project, exp_id)
-        if exp is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Experiment {exp_id!r} not found")
-        admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
-        if not can_manage(principal.subject, owner=exp["owner"], is_admin=admin):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only the experiment owner or a project/fleet admin can update it.",
-            )
-        fields = body.model_fields_set
-        kwargs: dict[str, tp.Any] = {}
-        for field_name in (
-            "name",
-            "subject",
-            "kind",
-            "description",
-            "metric_key",
-            "goal",
-            "target_value",
-            "group_filter",
-            "tag_filter",
-            "visibility",
-            "shared_with",
-            "pinned_baseline_run_id",
-        ):
-            if field_name in fields:
-                val = getattr(body, field_name)
-                if val is None and field_name in {"name", "kind", "goal", "visibility", "tag_filter", "shared_with"}:
-                    continue
-                kwargs[field_name] = val
-        updated = await asyncio.to_thread(store.update_experiment, norm_org, norm_project, exp_id, **kwargs)
-        if updated is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Experiment {exp_id!r} not found")
-        note_counts = await asyncio.to_thread(store.count_notes_by_target, norm_org, norm_project, "experiment")
-        return JSONResponse(status_code=200, content={**updated, "notes_count": note_counts.get(exp_id, 0)})
-
-    @app.delete(
-        "/api/v1/collaboration/experiments/{exp_id}",
-        status_code=status.HTTP_204_NO_CONTENT,
-        tags=["collaboration"],
-    )
-    async def delete_experiment(
-        exp_id: _ExpId,
-        principal: _Principal,
-        org_id: _ScopeId,
-        project_id: _ScopeId,
+        org_id: ScopeQuery,
+        project_id: ScopeQuery,
     ) -> Response:
-        """Delete an experiment or speedrun (owner or admin only)."""
+        no, np, _ = _scope(org_id, project_id, principal, write=True)
+        await _require_exp(
+            no,
+            np,
+            exp_id,
+            principal,
+            manage=True,
+            forbid_detail="Only the experiment owner or a project/fleet admin can update it.",
+        )
+        kwargs = {
+            f: val
+            for f in _EXP_UPDATE_FIELDS
+            if f in body.model_fields_set and not ((val := getattr(body, f)) is None and f in _EXP_NON_NULL)
+        }
+        if (updated := await asyncio.to_thread(store.update_experiment, no, np, exp_id, **kwargs)) is None:
+            raise HTTPException(status_code=404, detail=f"Experiment {exp_id!r} not found")
+        return fast_json_response({**updated, "notes_count": await _exp_notes(no, np, exp_id)})
 
-        norm_org = org_id.strip()
-        norm_project = project_id.strip()
-        require_project_writer(service, principal, org_id=norm_org, project_id=norm_project)
-        exp = await asyncio.to_thread(store.get_experiment, norm_org, norm_project, exp_id)
-        if exp is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Experiment {exp_id!r} not found")
-        admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
-        if not can_manage(principal.subject, owner=exp["owner"], is_admin=admin):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only the experiment owner or a project/fleet admin can delete it.",
-            )
-        await asyncio.to_thread(store.delete_experiment, norm_org, norm_project, exp_id)
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    @app.delete("/api/v1/collaboration/experiments/{exp_id}", status_code=204, tags=["collaboration"])
+    async def delete_experiment(
+        exp_id: SafePathId, principal: _Principal, org_id: ScopeQuery, project_id: ScopeQuery
+    ) -> Response:
+        no, np, _ = _scope(org_id, project_id, principal, write=True)
+        await _require_exp(
+            no,
+            np,
+            exp_id,
+            principal,
+            manage=True,
+            forbid_detail="Only the experiment owner or a project/fleet admin can delete it.",
+        )
+        await asyncio.to_thread(store.delete_experiment, no, np, exp_id)
+        return Response(status_code=204)
 
     @app.get("/api/v1/collaboration/experiments/{exp_id}/leaderboard", tags=["collaboration"])
     async def experiment_leaderboard(
-        request: Request,
-        exp_id: _ExpId,
-        principal: _Principal,
-        org_id: _ScopeId,
-        project_id: _ScopeId,
-    ) -> JSONResponse:
-        """Rank visible runs belonging to an experiment or speedrun with baseline deltas and researcher stats."""
+        request: Request, exp_id: SafePathId, principal: _Principal, org_id: ScopeQuery, project_id: ScopeQuery
+    ) -> Response:
+        no, np, _ = _scope(org_id, project_id, principal)
+        exp, _ = await _require_exp(no, np, exp_id, principal)
+        notes_count = await _exp_notes(no, np, exp_id)
+        tracker_ok, _, _, visible_runs = await _fetch_runs(principal=principal, org_id=no, project_id=np)
+        matched = [run for run in visible_runs if run_matches_experiment(run, exp)]
+        mkey, goal, target = exp.get("metric_key"), exp["goal"], exp.get("target_value")
 
-        norm_org = org_id.strip()
-        norm_project = project_id.strip()
-        require_project_member(service, principal, org_id=norm_org, project_id=norm_project)
-        exp = await asyncio.to_thread(store.get_experiment, norm_org, norm_project, exp_id)
-        if exp is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Experiment {exp_id!r} not found")
-        admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
-        if not can_view(
-            principal.subject,
-            owner=exp["owner"],
-            visibility=exp["visibility"],
-            shared_with=exp["shared_with"],
-            is_admin=admin,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You do not have permission to view this experiment.",
-            )
-        note_counts = await asyncio.to_thread(store.count_notes_by_target, norm_org, norm_project, "experiment")
-        notes_count = note_counts.get(exp_id, 0)
-        tracker_available, _, _, visible_runs = await _fetch_runs_snapshot(
-            principal=principal, org_id=norm_org, project_id=norm_project
-        )
-        matched_runs = [run for run in visible_runs if _run_matches_experiment(run, exp)]
-        metric_key: str | None = exp.get("metric_key")
-        goal: str = exp["goal"]
-        target_value: float | None = exp.get("target_value")
-
-        raw_entries: list[dict[str, tp.Any]] = []
-        if matched_runs and metric_key and tracker_available:
-            selected_transport = getattr(request.app.state, "tracking_transport", transport)
+        async def _lb_series(
+            matched: list[dict[str, tp.Any]], no: str, np: str, mkey: str, target: float | None
+        ) -> list[tuple[list[tp.Any], list[tp.Any]]]:
             sem = asyncio.Semaphore(_LEADERBOARD_CONCURRENCY)
             try:
                 resolve_tracker_credentials(settings)
-                async with httpx.AsyncClient(
-                    transport=selected_transport, timeout=30.0, trust_env=False, follow_redirects=False
-                ) as client:
+                async with _tracker_client(app, transport=transport) as cli:
 
-                    async def _fetch_metric_series(
-                        run: dict[str, tp.Any],
-                    ) -> tuple[list[tp.Any], list[tp.Any]]:
+                    async def _axis(rid: str, axis: str) -> list[tp.Any]:
+                        try:
+                            code, data = await tracker_get_json(
+                                app,
+                                settings,
+                                f"/api/v1/tracking/runs/{rid}/series",
+                                [("org_id", no), ("project_id", np), ("key", mkey), ("x", axis), ("points", 1000)],
+                                client=cli,
+                            )
+                            if (
+                                code == 200
+                                and isinstance(data, dict)
+                                and isinstance(ser := data.get("series"), list)
+                                and ser
+                                and isinstance(ser[0], dict)
+                            ):
+                                return list(ser[0].get("points") or [])
+                        except HTTPException:
+                            pass
+                        return []
+
+                    async def _pair(run: dict[str, tp.Any]) -> tuple[list[tp.Any], list[tp.Any]]:
                         async with sem:
-                            rid = run["run_id"]
-                            step_pts: list[tp.Any] = []
-                            time_pts: list[tp.Any] = []
-                            try:
-                                code, data = await tracker_get_json(
-                                    app,
-                                    settings,
-                                    f"/api/v1/tracking/runs/{rid}/series",
-                                    [
-                                        ("org_id", norm_org),
-                                        ("project_id", norm_project),
-                                        ("key", metric_key),
-                                        ("x", "step"),
-                                        ("points", 1000),
-                                    ],
-                                    client=client,
-                                )
-                                if (
-                                    code == 200
-                                    and isinstance(data, dict)
-                                    and isinstance(data.get("series"), list)
-                                    and data["series"]
-                                    and isinstance(data["series"][0], dict)
-                                ):
-                                    step_pts = list(data["series"][0].get("points") or [])
-                            except HTTPException:
-                                pass
-                            if target_value is not None and step_pts:
-                                try:
-                                    tcode, tdata = await tracker_get_json(
-                                        app,
-                                        settings,
-                                        f"/api/v1/tracking/runs/{rid}/series",
-                                        [
-                                            ("org_id", norm_org),
-                                            ("project_id", norm_project),
-                                            ("key", metric_key),
-                                            ("x", "time"),
-                                            ("points", 1000),
-                                        ],
-                                        client=client,
-                                    )
-                                    if (
-                                        tcode == 200
-                                        and isinstance(tdata, dict)
-                                        and isinstance(tdata.get("series"), list)
-                                        and tdata["series"]
-                                        and isinstance(tdata["series"][0], dict)
-                                    ):
-                                        time_pts = list(tdata["series"][0].get("points") or [])
-                                except HTTPException:
-                                    pass
-                            return step_pts, time_pts
+                            step_pts = await _axis(run["run_id"], "step")
+                            return step_pts, (
+                                await _axis(run["run_id"], "time") if target is not None and step_pts else []
+                            )
 
-                    series_pairs = await asyncio.gather(*(_fetch_metric_series(run) for run in matched_runs))
+                    return list(await asyncio.gather(*(_pair(r) for r in matched)))
             except HTTPException:
-                series_pairs = [([], []) for _ in matched_runs]
-        else:
-            series_pairs = [([], []) for _ in matched_runs]
+                return [([], []) for _ in matched]
 
-        for run, (step_pts, time_pts) in zip(matched_runs, series_pairs, strict=True):
-            best_value: float | None = None
-            latest_value: float | None = None
-            reached_target = False
-            steps_to_target: int | None = None
-            time_to_target_s: float | None = None
+        series_pairs = (
+            await _lb_series(matched, no, np, mkey, target)
+            if (matched and mkey and tracker_ok)
+            else [([], []) for _ in matched]
+        )
 
-            if metric_key:
-                started_at = _finite_number(run.get("started_at"))
-                duration_s = _finite_number(run.get("duration_s"))
+        raw_entries: list[dict[str, tp.Any]] = []
+        for run, (step_pts, time_pts) in zip(matched, series_pairs, strict=True):
+            best = latest = steps_hit = time_hit = None
+            reached = False
+            if mkey:
+                started_at, dur = finite_number(run.get("started_at")), finite_number(run.get("duration_s"))
                 if step_pts:
-                    (
-                        best_value,
-                        latest_value,
-                        reached_target,
-                        steps_to_target,
-                        time_to_target_s,
-                    ) = _analyze_series_for_leaderboard(
-                        step_pts,
-                        time_pts,
-                        goal=goal,
-                        target_value=target_value,
-                        started_at=started_at,
-                        duration_s=duration_s,
+                    best, latest, reached, steps_hit, time_hit = _analyze_series(
+                        step_pts, time_pts, goal=goal, target=target, started_at=started_at, duration_s=dur
                     )
-                if best_value is None:
-                    snap = _metric_from_run_snapshot(run, metric_key)
-                    if snap is not None:
-                        best_value = snap
-                        latest_value = snap
-                        if target_value is not None and _target_reached(snap, goal=goal, target_value=target_value):
-                            reached_target = True
-                            last_step = run.get("last_step")
-                            if isinstance(last_step, int) and not isinstance(last_step, bool):
-                                steps_to_target = last_step
-                            time_to_target_s = duration_s
-
+                if best is None and (snap := _run_metric(run, mkey)) is not None:
+                    best = latest = snap
+                    if target is not None and _hit_target(snap, goal, target):
+                        reached, time_hit = True, dur
+                        if isinstance(ls := run.get("last_step"), int) and not isinstance(ls, bool):
+                            steps_hit = ls
             raw_entries.append(
                 {
+                    **{k: run.get(k) for k in _LB_PASS_FIELDS},
                     "run_id": run["run_id"],
                     "name": run.get("name") or run["run_id"],
-                    "owner": run.get("owner"),
                     "status": run.get("status", "unknown"),
                     "visibility": run.get("visibility", "team"),
                     "pinned": bool(run.get("pinned", False)),
-                    "best_value": best_value,
-                    "latest_value": latest_value,
-                    "reached_target": reached_target,
-                    "steps_to_target": steps_to_target,
-                    "time_to_target_s": time_to_target_s,
-                    "last_step": run.get("last_step"),
-                    "duration_s": run.get("duration_s"),
-                    "started_at": run.get("started_at"),
-                    "updated_at": run.get("updated_at"),
+                    "best_value": best,
+                    "latest_value": latest,
+                    "reached_target": reached,
+                    "steps_to_target": steps_hit,
+                    "time_to_target_s": time_hit,
                     "notes_count": run.get("notes_count", 0),
                     "latest_metrics": run.get("latest_metrics") or {},
                 }
             )
 
-        def _metric_sort_value(val: object) -> tuple[int, float]:
-            finite = _finite_number(val)
-            if finite is None:
-                return (1, 0.0)
-            return (0, finite if goal == "min" else -finite)
-
-        def _sort_key(entry: dict[str, tp.Any]) -> tuple[tp.Any, ...]:
-            updated_val = _finite_number(entry.get("updated_at"))
-            updated_neg = -updated_val if updated_val is not None else math.inf
-            if target_value is not None:
-                reached_rank = 0 if entry["reached_target"] else 1
-                time_finite = _finite_number(entry.get("time_to_target_s"))
-                time_missing = 0 if time_finite is not None else 1
-                time_val = time_finite if time_finite is not None else math.inf
-                step_finite = _finite_number(entry.get("steps_to_target"))
-                step_missing = 0 if step_finite is not None else 1
-                step_val = step_finite if step_finite is not None else math.inf
-                return (
-                    reached_rank,
-                    time_missing,
-                    time_val,
-                    step_missing,
-                    step_val,
-                    *_metric_sort_value(entry["best_value"]),
-                    updated_neg,
-                    entry["run_id"],
-                )
-            return (*_metric_sort_value(entry["best_value"]), updated_neg, entry["run_id"])
+        def _sort_key(e: dict[str, tp.Any]) -> tuple[tp.Any, ...]:
+            bv, uv = finite_number(e["best_value"]), finite_number(e.get("updated_at"))
+            mk = (1, 0.0) if bv is None else (0, bv if goal == "min" else -bv)
+            tail = (*mk, -uv if uv is not None else math.inf, e["run_id"])
+            if target is None:
+                return tail
+            tf, sf = finite_number(e.get("time_to_target_s")), finite_number(e.get("steps_to_target"))
+            return (
+                0 if e["reached_target"] else 1,
+                tf is None,
+                tf if tf is not None else math.inf,
+                sf is None,
+                sf if sf is not None else math.inf,
+                *tail,
+            )
 
         raw_entries.sort(key=_sort_key)
-
-        baseline_run_id: str | None = exp.get("pinned_baseline_run_id")
-        if baseline_run_id is None:
-            for entry in raw_entries:
-                if entry["pinned"]:
-                    baseline_run_id = entry["run_id"]
-                    break
-        baseline_value: float | None = None
-        if baseline_run_id is not None:
-            for entry in raw_entries:
-                if entry["run_id"] == baseline_run_id:
-                    baseline_value = _finite_number(entry["best_value"])
-                    break
-
-        entries: list[dict[str, tp.Any]] = []
+        base_id = exp.get("pinned_baseline_run_id") or next((e["run_id"] for e in raw_entries if e["pinned"]), None)
+        base_val = next((finite_number(e["best_value"]) for e in raw_entries if e["run_id"] == base_id), None)
+        entries, by_owner = [], {}
         for rank, entry in enumerate(raw_entries, start=1):
-            best_val = _finite_number(entry["best_value"])
-            delta = round(best_val - baseline_value, 6) if best_val is not None and baseline_value is not None else None
-            entries.append(
-                {
-                    **entry,
-                    "rank": rank,
-                    "is_record": rank == 1 and best_val is not None,
-                    "is_baseline": entry["run_id"] == baseline_run_id,
-                    "delta_vs_baseline": delta,
-                }
-            )
+            bv = finite_number(entry["best_value"])
+            delta = round(bv - base_val, 6) if bv is not None and base_val is not None else None
+            row = {
+                **entry,
+                "rank": rank,
+                "is_record": rank == 1 and bv is not None,
+                "is_baseline": entry["run_id"] == base_id,
+                "delta_vs_baseline": delta,
+            }
+            entries.append(row)
+            by_owner.setdefault(entry["owner"] or "unassigned", []).append(row)
 
-        # Researcher breakdown strip
-        by_owner: dict[str, list[dict[str, tp.Any]]] = {}
-        for entry in entries:
-            owner_key = entry["owner"] or "unassigned"
-            by_owner.setdefault(owner_key, []).append(entry)
-        researcher_breakdown: list[dict[str, tp.Any]] = []
-        for owner_key, group_entries in by_owner.items():
-            best_vals = [finite for e in group_entries if (finite := _finite_number(e["best_value"])) is not None]
-            best_for_owner = (min(best_vals) if goal == "min" else max(best_vals)) if best_vals else None
-            best_rank = min(e["rank"] for e in group_entries)
-            researcher_breakdown.append(
-                {
-                    "owner": owner_key,
-                    "run_count": len(group_entries),
-                    "best_value": best_for_owner,
-                    "reached_target_count": sum(1 for e in group_entries if e["reached_target"]),
-                    "running_count": sum(1 for e in group_entries if e["status"] == "running"),
-                    "_best_rank": best_rank,
-                }
-            )
-        researcher_breakdown.sort(key=lambda r: (r["_best_rank"], r["owner"]))
-        for item in researcher_breakdown:
-            item.pop("_best_rank", None)
+        def _owner_row(ok: str, grp: list[dict[str, tp.Any]]) -> dict[str, tp.Any]:
+            bvs = [v for e in grp if (v := finite_number(e["best_value"])) is not None]
+            return {
+                "owner": ok,
+                "run_count": len(grp),
+                "best_value": (min(bvs) if goal == "min" else max(bvs)) if bvs else None,
+                "reached_target_count": sum(1 for e in grp if e["reached_target"]),
+                "running_count": sum(1 for e in grp if e["status"] == "running"),
+            }
 
-        return JSONResponse(
-            status_code=200,
-            content=sanitize_json_value(
+        breakdown = [
+            _owner_row(ok, grp)
+            for ok, grp in sorted(by_owner.items(), key=lambda kv: (min(e["rank"] for e in kv[1]), kv[0]))
+        ]
+        return fast_json_response(
+            sanitize_json_value(
                 {
                     "experiment": {**exp, "notes_count": notes_count},
-                    "metric_key": metric_key,
+                    "metric_key": mkey,
                     "goal": goal,
-                    "target_value": target_value,
-                    "baseline_run_id": baseline_run_id,
-                    "baseline_value": baseline_value,
-                    "tracker_available": tracker_available,
+                    "target_value": target,
+                    "baseline_run_id": base_id,
+                    "baseline_value": base_val,
+                    "tracker_available": tracker_ok,
                     "entries": entries,
-                    "researcher_breakdown": researcher_breakdown,
+                    "researcher_breakdown": breakdown,
                     "notes_count": notes_count,
                 }
-            ),
+            )
         )
-
-    # ------------------------------------------------------------------ team notes
 
     @app.get("/api/v1/collaboration/notes", tags=["collaboration"])
     async def list_notes(
         principal: _Principal,
-        org_id: _ScopeId,
-        project_id: _ScopeId,
+        org_id: ScopeQuery,
+        project_id: ScopeQuery,
         target_type: str | None = Query(default=None, max_length=32),
         target_id: str | None = Query(default=None, max_length=128),
         limit: int = Query(default=200, ge=1, le=1000),
-    ) -> JSONResponse:
-        """List visible team notes for a run, experiment, or the whole project."""
-
-        norm_org = org_id.strip()
-        norm_project = project_id.strip()
-        require_project_member(service, principal, org_id=norm_org, project_id=norm_project)
-        admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
-
-        norm_target_type: str | None = None
-        if target_type is not None:
-            cleaned_type = target_type.strip().lower()
-            if cleaned_type not in VALID_NOTE_TARGETS:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail='target_type must be "run" or "experiment"',
-                )
-            norm_target_type = cleaned_type
-
-        norm_target_id: str | None = None
+    ) -> Response:
+        no, np, admin = _scope(org_id, project_id, principal)
+        norm_type = target_type.strip().lower() if target_type is not None else None
+        if norm_type is not None and norm_type not in VALID_NOTE_TARGETS:
+            raise HTTPException(status_code=422, detail='target_type must be "run" or "experiment"')
+        norm_tid = target_id.strip() if target_id is not None else None
         if target_id is not None:
-            cleaned_id = target_id.strip()
-            if not cleaned_id:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="target_id must not be blank",
-                )
-            if norm_target_type is None:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="target_type is required when target_id is specified",
-                )
-            norm_target_id = cleaned_id
+            if not norm_tid:
+                raise HTTPException(status_code=422, detail="target_id must not be blank")
+            if norm_type is None:
+                raise HTTPException(status_code=422, detail="target_type is required when target_id is specified")
 
-        if norm_target_type == "experiment" and norm_target_id is not None:
-            exp = await asyncio.to_thread(store.get_experiment, norm_org, norm_project, norm_target_id)
-            if exp is not None and not can_view(
-                principal.subject,
-                owner=exp["owner"],
-                visibility=exp["visibility"],
-                shared_with=exp["shared_with"],
-                is_admin=admin,
-            ):
+        if norm_type == "experiment" and norm_tid is not None:
+            if (
+                exp := await asyncio.to_thread(store.get_experiment, no, np, norm_tid)
+            ) is not None and not _can_view_rec(principal, exp, admin=admin):
                 raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="You do not have permission to view notes for this experiment.",
+                    status_code=403, detail="You do not have permission to view notes for this experiment."
                 )
-        elif norm_target_type == "run" and norm_target_id is not None:
-            await authorize_run_access(
-                app=app,
-                settings=settings,
-                service=service,
-                store=store,
-                principal=principal,
-                org_id=norm_org,
-                project_id=norm_project,
-                run_id=norm_target_id,
+        elif norm_type == "run" and norm_tid is not None:
+            await _auth_run(
+                principal,
+                no,
+                np,
+                norm_tid,
                 transport=transport,
-                allow_unconfigured_tracker=True,
-                allow_missing_tracker_run=True,
                 detail="You do not have permission to view notes for this run.",
             )
 
-        fetch_limit = limit if admin else min(limit * 3, 1000)
         notes = await asyncio.to_thread(
             store.list_notes,
-            norm_org,
-            norm_project,
-            target_type=norm_target_type,
-            target_id=norm_target_id,
-            limit=fetch_limit,
+            no,
+            np,
+            target_type=norm_type,
+            target_id=norm_tid,
+            limit=limit if admin else min(limit * 3, 1000),
         )
         if not admin:
-            overlays = await asyncio.to_thread(store.list_run_overlays, norm_org, norm_project)
-            exp_rows = await asyncio.to_thread(store.list_experiments, norm_org, norm_project)
-            exps = {e["id"]: e for e in exp_rows}
-            notes = await _filter_visible_notes(
+            overlays, exp_rows = await asyncio.to_thread(
+                lambda: (store.list_run_overlays(no, np), store.list_experiments(no, np))
+            )
+            notes = await _filter_notes(
                 notes,
                 principal=principal,
                 admin=False,
-                org_id=norm_org,
-                project_id=norm_project,
+                org_id=no,
+                project_id=np,
                 overlays=overlays,
-                experiments_by_id=exps,
+                exps={e["id"]: e for e in exp_rows},
                 limit=limit,
             )
-        return JSONResponse(status_code=200, content={"notes": notes})
+        return fast_json_response({"notes": notes})
 
-    @app.post("/api/v1/collaboration/notes", status_code=status.HTTP_201_CREATED, tags=["collaboration"])
-    async def create_note(
-        body: NoteCreateRequest,
-        principal: _Principal,
-    ) -> JSONResponse:
-        """Create a team note on a visible run or experiment."""
-
-        norm_org = body.org_id.strip()
-        norm_project = body.project_id.strip()
-        norm_target_id = body.target_id.strip()
-        require_project_writer(service, principal, org_id=norm_org, project_id=norm_project)
-        admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
+    @app.post("/api/v1/collaboration/notes", status_code=201, tags=["collaboration"])
+    async def create_note(body: NoteCreateRequest, principal: _Principal) -> Response:
+        no, np, _ = _scope(body.org_id, body.project_id, principal, write=True)
+        tid = body.target_id.strip()
         if body.target_type == "experiment":
-            exp = await asyncio.to_thread(store.get_experiment, norm_org, norm_project, norm_target_id)
-            if exp is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Experiment {norm_target_id!r} not found",
-                )
-            if not can_view(
-                principal.subject,
-                owner=exp["owner"],
-                visibility=exp["visibility"],
-                shared_with=exp["shared_with"],
-                is_admin=admin,
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="You do not have permission to comment on this experiment.",
-                )
-        else:
-            await authorize_run_access(
-                app=app,
-                settings=settings,
-                service=service,
-                store=store,
-                principal=principal,
-                org_id=norm_org,
-                project_id=norm_project,
-                run_id=norm_target_id,
-                transport=transport,
-                allow_unconfigured_tracker=True,
-                allow_missing_tracker_run=True,
-                detail="You do not have permission to comment on this run.",
+            await _require_exp(
+                no, np, tid, principal, forbid_detail="You do not have permission to comment on this experiment."
             )
-        created = await asyncio.to_thread(
-            store.create_note,
-            norm_org,
-            norm_project,
-            target_type=body.target_type,
-            target_id=norm_target_id,
-            author=principal.subject,
-            body=body.body,
-            metric_ref=body.metric_ref,
-            step_ref=body.step_ref,
+        else:
+            await _auth_run(
+                principal, no, np, tid, transport=transport, detail="You do not have permission to comment on this run."
+            )
+        return fast_json_response(
+            await asyncio.to_thread(
+                store.create_note,
+                no,
+                np,
+                target_type=body.target_type,
+                target_id=tid,
+                author=principal.subject,
+                body=body.body,
+                metric_ref=body.metric_ref,
+                step_ref=body.step_ref,
+            ),
+            status_code=201,
         )
-        return JSONResponse(status_code=status.HTTP_201_CREATED, content=created)
 
-    @app.delete(
-        "/api/v1/collaboration/notes/{note_id}",
-        status_code=status.HTTP_204_NO_CONTENT,
-        tags=["collaboration"],
-    )
+    @app.delete("/api/v1/collaboration/notes/{note_id}", status_code=204, tags=["collaboration"])
     async def delete_note(
-        note_id: _NoteId,
-        principal: _Principal,
-        org_id: _ScopeId,
-        project_id: _ScopeId,
+        note_id: SafePathId, principal: _Principal, org_id: ScopeQuery, project_id: ScopeQuery
     ) -> Response:
-        """Delete a note (author or project/fleet admin only)."""
-
-        norm_org = org_id.strip()
-        norm_project = project_id.strip()
-        require_project_writer(service, principal, org_id=norm_org, project_id=norm_project)
-        note = await asyncio.to_thread(store.get_note, norm_org, norm_project, note_id)
-        if note is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Note {note_id!r} not found")
-        admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
+        no, np, admin = _scope(org_id, project_id, principal, write=True)
+        if (note := await asyncio.to_thread(store.get_note, no, np, note_id)) is None:
+            raise HTTPException(status_code=404, detail=f"Note {note_id!r} not found")
         if not admin and note["author"] != principal.subject:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only the note author or a project/fleet admin can delete this note.",
+                status_code=403, detail="Only the note author or a project/fleet admin can delete this note."
             )
-        await asyncio.to_thread(store.delete_note, norm_org, norm_project, note_id)
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-    # ------------------------------------------------------------------ live team feed
+        await asyncio.to_thread(store.delete_note, no, np, note_id)
+        return Response(status_code=204)
 
     @app.get("/api/v1/collaboration/feed", tags=["collaboration"])
     async def collaboration_feed(
         request: Request,
         principal: _Principal,
-        org_id: _ScopeId,
-        project_id: _ScopeId,
+        org_id: ScopeQuery,
+        project_id: ScopeQuery,
         limit: int = Query(default=30, ge=1, le=200),
-    ) -> JSONResponse:
-        """Return combined live runs, enriched experiments/speedruns, recent notes, and researcher stats."""
-
+    ) -> Response:
         del request
-        norm_org = org_id.strip()
-        norm_project = project_id.strip()
-        require_project_member(service, principal, org_id=norm_org, project_id=norm_project)
-        admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
-        tracker_available, tracker_configured_unavailable, all_runs_by_id, visible_runs = await _fetch_runs_snapshot(
-            principal=principal, org_id=norm_org, project_id=norm_project
+        no, np, admin = _scope(org_id, project_id, principal)
+        tracker_ok, tracker_unavail, all_runs, vis_runs = await _fetch_runs(
+            principal=principal, org_id=no, project_id=np
         )
-
-        active_runs = [run for run in visible_runs if run.get("status") == "running"][:limit]
-        recent_runs = visible_runs[:limit]
-
-        exp_rows = await asyncio.to_thread(store.list_experiments, norm_org, norm_project)
-        exp_note_counts = await asyncio.to_thread(store.count_notes_by_target, norm_org, norm_project, "experiment")
-        visible_exps = [
-            exp
-            for exp in exp_rows
-            if can_view(
-                principal.subject,
-                owner=exp["owner"],
-                visibility=exp["visibility"],
-                shared_with=exp["shared_with"],
-                is_admin=admin,
+        exp_rows, exp_counts, overlays, raw_notes = await asyncio.to_thread(
+            lambda: (
+                store.list_experiments(no, np),
+                store.count_notes_by_target(no, np, "experiment"),
+                store.list_run_overlays(no, np),
+                store.list_notes(no, np, limit=min(limit * 3, 500)),
             )
-        ]
-
-        enriched_experiments: list[dict[str, tp.Any]] = []
-        for exp in visible_exps:
-            matched = [run for run in visible_runs if _run_matches_experiment(run, exp)]
-            running_count = sum(1 for run in matched if run.get("status") == "running")
-            leader_run_id: str | None = None
-            leader_owner: str | None = None
-            leader_value: float | None = None
-            metric_key = exp.get("metric_key")
-            goal = exp["goal"]
-            if metric_key:
-                for run in matched:
-                    val = _metric_from_run_snapshot(run, metric_key)
-                    if val is None:
-                        continue
-                    if leader_value is None or _is_better(val, leader_value, goal=goal):
-                        leader_value = val
-                        leader_run_id = run["run_id"]
-                        leader_owner = run.get("owner")
-            enriched_experiments.append(
+        )
+        enriched_exps = []
+        for exp in exp_rows:
+            if not _can_view_rec(principal, exp, admin=admin):
+                continue
+            matched = [r for r in vis_runs if run_matches_experiment(r, exp)]
+            l_id = l_owner = l_val = None
+            if mkey := exp.get("metric_key"):
+                for r in matched:
+                    if (v := _run_metric(r, mkey)) is not None and (l_val is None or _better(v, l_val, exp["goal"])):
+                        l_val, l_id, l_owner = v, r["run_id"], r.get("owner")
+            enriched_exps.append(
                 {
                     **exp,
-                    "notes_count": exp_note_counts.get(exp["id"], 0),
+                    "notes_count": exp_counts.get(exp["id"], 0),
                     "run_count": len(matched),
-                    "running_count": running_count,
-                    "leader_run_id": leader_run_id,
-                    "leader_owner": leader_owner,
-                    "leader_value": leader_value,
+                    "running_count": sum(1 for r in matched if r.get("status") == "running"),
+                    "leader_run_id": l_id,
+                    "leader_owner": l_owner,
+                    "leader_value": l_val,
                 }
             )
-
-        # Recent visible notes (reusing the fetched tracker runs snapshot + overlays + experiments)
-        overlays = await asyncio.to_thread(store.list_run_overlays, norm_org, norm_project)
-        exps_by_id = {exp["id"]: exp for exp in exp_rows}
-        raw_notes = await asyncio.to_thread(store.list_notes, norm_org, norm_project, limit=min(limit * 3, 500))
-        recent_notes = await _filter_visible_notes(
+        recent_notes = await _filter_notes(
             raw_notes,
             principal=principal,
             admin=admin,
-            org_id=norm_org,
-            project_id=norm_project,
+            org_id=no,
+            project_id=np,
             overlays=overlays,
-            experiments_by_id=exps_by_id,
-            tracker_runs_by_id=all_runs_by_id,
-            tracker_configured_unavailable=tracker_configured_unavailable,
+            exps={e["id"]: e for e in exp_rows},
+            runs_by_id=all_runs,
+            tracker_unavail=tracker_unavail,
             limit=limit,
         )
-
-        # Researcher activity breakdown
-        researcher_map: dict[str, dict[str, tp.Any]] = {}
-        for run in visible_runs:
-            owner_key = run.get("owner") or "unassigned"
-            entry = researcher_map.setdefault(
-                owner_key,
-                {
-                    "owner": owner_key,
-                    "total_runs": 0,
-                    "running_runs": 0,
-                    "shared_runs": 0,
-                    "last_active_at": None,
-                },
+        rmap: dict[str, dict[str, tp.Any]] = {}
+        for run in vis_runs:
+            okey = run.get("owner") or "unassigned"
+            ent = rmap.setdefault(
+                okey, {"owner": okey, "total_runs": 0, "running_runs": 0, "shared_runs": 0, "last_active_at": None}
             )
-            entry["total_runs"] += 1
-            if run.get("status") == "running":
-                entry["running_runs"] += 1
-            if run.get("visibility") in {"shared", "team"}:
-                entry["shared_runs"] += 1
-            updated_at = _finite_number(run.get("updated_at"))
-            if updated_at is not None and (entry["last_active_at"] is None or updated_at > entry["last_active_at"]):
-                entry["last_active_at"] = updated_at
+            ent["total_runs"] += 1
+            ent["running_runs"] += int(run.get("status") == "running")
+            ent["shared_runs"] += int(run.get("visibility") in {"shared", "team"})
+            if (upd := finite_number(run.get("updated_at"))) is not None and (
+                ent["last_active_at"] is None or upd > ent["last_active_at"]
+            ):
+                ent["last_active_at"] = upd
         researchers = sorted(
-            researcher_map.values(),
+            rmap.values(),
             key=lambda r: (
                 -r["running_runs"],
                 -(r["last_active_at"] if r["last_active_at"] is not None else -math.inf),
                 r["owner"],
             ),
         )
-
-        return JSONResponse(
-            status_code=200,
-            content=sanitize_json_value(
+        return fast_json_response(
+            sanitize_json_value(
                 {
-                    "org_id": norm_org,
-                    "project_id": norm_project,
-                    "tracker_available": tracker_available,
-                    "active_runs": active_runs,
-                    "recent_runs": recent_runs,
-                    "experiments": enriched_experiments,
+                    "org_id": no,
+                    "project_id": np,
+                    "tracker_available": tracker_ok,
+                    "active_runs": [r for r in vis_runs if r.get("status") == "running"][:limit],
+                    "recent_runs": vis_runs[:limit],
+                    "experiments": enriched_exps,
                     "recent_notes": recent_notes,
                     "researchers": researchers,
                 }
-            ),
+            )
         )
 
-    # ------------------------------------------------------------------ storage region locality check
-
     @app.post("/api/v1/storage/check-region", tags=["storage"])
-    async def check_storage_region(
-        request: Request,
-        body: StorageCheckRegionRequest,
-        principal: _Principal,
-    ) -> JSONResponse:
-        """Evaluate whether accessing a ``gs://`` URI from a region is local or cross-region."""
-
+    async def check_storage_region(request: Request, body: StorageCheckRegionRequest, principal: _Principal) -> Response:
         require_any_active_permission(service, principal)
-        bucket = extract_bucket_from_gcs_uri(body.uri) or extract_bucket_from_gcs_http_url(body.uri)
+        bucket = _sattr("extract_bucket_from_gcs_uri")(body.uri) or _sattr("extract_bucket_from_gcs_http_url")(body.uri)
         if bucket is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"expected a gs:// URI or GCS URL, got {body.uri!r}",
-            )
+            raise HTTPException(status_code=400, detail=f"expected a gs:// URI or GCS URL, got {body.uri!r}")
+        v_bucket = _sattr("validate_bucket_name")
         try:
-            validated_allowlist = tuple(
-                dict.fromkeys(validate_bucket_name(item) for item in body.allowed_buckets if item.strip())
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
-
-        if body.region is not None and body.region.strip():
-            try:
-                host_region = _normalize_region_or_zone(body.region)
-            except ValueError as exc:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
-        else:
-            config_path = getattr(request.app.state, "storage_config_path", None)
-            ctx = await asyncio.to_thread(detect_gcp_context, config_path=config_path)
-            if not ctx.region:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="No target region provided and no active GCP/TPU region detected; pass `region`.",
+            allowlist = tuple(dict.fromkeys(v_bucket(i) for i in body.allowed_buckets if i.strip()))
+            if body.region is not None and body.region.strip():
+                host_region = _norm_region_or_zone(body.region)
+            else:
+                ctx = await asyncio.to_thread(
+                    _sattr("detect_gcp_context"), config_path=getattr(request.app.state, "storage_config_path", None)
                 )
-            try:
-                host_region = _normalize_region_or_zone(ctx.region)
-            except ValueError as exc:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+                if not ctx.region:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No target region provided and no active GCP/TPU region detected; pass `region`.",
+                    )
+                host_region = _norm_region_or_zone(ctx.region)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
 
-        custom_resolver = getattr(request.app.state, "storage_location_resolver", None)
-        if custom_resolver is not None:
-            resolver = custom_resolver
-        else:
-
-            def _default_resolver(target_bucket: str) -> tp.Any:
-                return resolve_bucket_location(target_bucket, token_provider=default_gcp_token_provider())
-
-            resolver = _default_resolver
-
-        result = await asyncio.to_thread(
-            check_gcs_uri_locality,
+        resolver = getattr(request.app.state, "storage_location_resolver", None) or (
+            lambda b: _sattr("resolve_bucket_location")(b, token_provider=_sattr("default_gcp_token_provider")())
+        )
+        res = await asyncio.to_thread(
+            _sattr("check_gcs_uri_locality"),
             body.uri,
             host_region=host_region,
             operation="check",
-            allowed_buckets=validated_allowlist,
+            allowed_buckets=allowlist,
             allow_multiregion=not body.strict,
             location_resolver=resolver,
             on_unknown="allow",
         )
-
-        allowlisted = bucket in set(validated_allowlist)
-        return JSONResponse(
-            status_code=200,
-            content={
-                "uri": result.uri,
-                "bucket": result.bucket,
-                "host_region": result.host_region,
-                "bucket_location": result.bucket_location,
-                "location_type": result.location_type,
-                "allowed": result.allowed,
-                "allowlisted": allowlisted,
-                "reason": result.reason,
-            },
+        return fast_json_response(
+            {
+                **{
+                    k: getattr(res, k)
+                    for k in ("uri", "bucket", "host_region", "bucket_location", "location_type", "allowed", "reason")
+                },
+                "allowlisted": bucket in set(allowlist),
+            }
         )
 
 

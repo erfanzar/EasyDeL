@@ -28,6 +28,42 @@
 {{- end -}}
 {{- end -}}
 
+{{- define "eyvan.gatewayImage" -}}
+{{- if .Values.gatewayImage.repository -}}
+{{- if .Values.gatewayImage.digest -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.gatewayImage.digest) -}}
+{{- fail "gatewayImage.digest must be a registry-reported sha256 digest" -}}
+{{- end -}}
+{{- printf "%s@%s" .Values.gatewayImage.repository .Values.gatewayImage.digest -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.gatewayImage.repository .Values.gatewayImage.tag -}}
+{{- end -}}
+{{- else -}}
+{{- include "eyvan.controlPlaneImage" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "eyvan.gatewayControlPlaneUrl" -}}
+{{- if .Values.gateway.controlPlaneUrl -}}
+{{- .Values.gateway.controlPlaneUrl -}}
+{{- else -}}
+{{- printf "%s://eyvan-control-plane.%s.svc.cluster.local:80" (ternary "https" "http" (ne .Values.controlPlane.tls.existingSecret "")) .Release.Namespace -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "eyvan.validateTracker" -}}
+{{- $runtime := lower (trim .Values.tracker.runtime) -}}
+{{- if not (has $runtime (list "rust" "python")) -}}
+{{- fail "tracker.runtime must be either rust or python" -}}
+{{- end -}}
+{{- if and (eq $runtime "rust") (not (trim .Values.tracker.binary)) -}}
+{{- fail "tracker.binary must be non-empty when tracker.runtime is rust" -}}
+{{- end -}}
+{{- if not (trim .Values.tracker.storeUri) -}}
+{{- fail "tracker.storeUri is required when tracker.enabled=true" -}}
+{{- end -}}
+{{- end -}}
+
 
 {{- define "eyvan.capacityBackend" -}}
 {{- $backend := lower (trim .Values.cellAgent.capacityBackend) -}}
@@ -119,4 +155,16 @@ app.kubernetes.io/component: control-plane
 app: eyvan-cell-agent
 app.kubernetes.io/name: {{ include "eyvan.name" . }}
 app.kubernetes.io/component: cell-agent
+{{- end -}}
+
+{{- define "eyvan.gatewayLabels" -}}
+app: eyvan-gateway
+app.kubernetes.io/name: {{ include "eyvan.name" . }}
+app.kubernetes.io/component: inference-gateway
+{{- end -}}
+
+{{- define "eyvan.trackerLabels" -}}
+app: eyvan-tracker
+app.kubernetes.io/name: {{ include "eyvan.name" . }}
+app.kubernetes.io/component: tracker
 {{- end -}}

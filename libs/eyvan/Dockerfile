@@ -45,15 +45,18 @@ ENV VIRTUAL_ENV=/app/.venv \
     PYTHONUNBUFFERED=1 \
     EYVAN_DASHBOARD_DIR=/app/dashboard/dist
 WORKDIR /app
-COPY requirements-docker.txt requirements-build.txt ./
+COPY pyproject.toml uv.lock ./
 # The interpreter is pinned, not resolved. `uv venv` alone takes the newest uv
-# knows about -- which became 3.14, outside this package's own >=3.10,<3.14 --
-# and the hashed exports carry wheels for supported versions only, so the build
+# knows about -- which became 3.14, outside this package's own >=3.11,<3.14 --
+# and the locked export carries wheels for supported versions only, so the build
 # fell through to compiling httptools from source in an image with no compiler.
 RUN uv venv --python 3.13 "$VIRTUAL_ENV" && \
-    uv pip install --require-hashes -r requirements-docker.txt && \
-    uv pip install --require-hashes -r requirements-build.txt
-COPY pyproject.toml README.md LICENSE ./
+    uv export --locked --no-emit-project --no-dev -o /tmp/requirements-runtime.txt && \
+    uv export --locked --no-emit-project --only-group eyvan-build -o /tmp/requirements-build.txt && \
+    uv pip install --require-hashes -r /tmp/requirements-runtime.txt && \
+    uv pip install --require-hashes -r /tmp/requirements-build.txt && \
+    rm -f /tmp/requirements-runtime.txt /tmp/requirements-build.txt
+COPY README.md LICENSE ./
 COPY eyvan ./eyvan
 RUN uv pip install --no-build-isolation --no-deps . && \
     uv pip uninstall uv-build

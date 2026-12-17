@@ -112,6 +112,28 @@ describe("research routes", () => {
 });
 
 describe("ResearchPage", () => {
+  it("opens a plan from its row, recovers from empty filters and offers planning", async () => {
+    const onOpenPlan = vi.fn();
+    const onPlanWithAssistant = vi.fn();
+    render(
+      <ResearchPage
+        loadPlans={async () => [SUMMARY]}
+        onOpenPlan={onOpenPlan}
+        onPlanWithAssistant={onPlanWithAssistant}
+      />,
+    );
+    const owner = await screen.findByText("alice");
+    expect(screen.queryByRole("columnheader", { name: "Round" })).toBeNull();
+    fireEvent.click(owner);
+    expect(onOpenPlan).toHaveBeenCalledWith(SUMMARY.id);
+    fireEvent.change(screen.getByLabelText("Filter research plans"), { target: { value: "nothing" } });
+    expect(screen.getByText("No matching plans")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByText(SUMMARY.title)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Plan with assistant" }));
+    expect(onPlanWithAssistant).toHaveBeenCalledTimes(1);
+  });
+
   it("lists plans with state, owner, jobs and spend, and opens one", async () => {
     const onOpenPlan = vi.fn();
     render(<ResearchPage loadPlans={async () => [SUMMARY]} onOpenPlan={onOpenPlan} />);

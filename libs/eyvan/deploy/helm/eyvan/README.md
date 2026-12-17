@@ -18,6 +18,8 @@ commands. `existingSecret` defaults to `eyvan-secrets` and must contain:
 | `agent-shared-secret` | control plane and cell agent |
 | `metrics-token` | control plane and optional `ServiceMonitor` |
 | `native-worker-root-secret` | cell agent; distinct from the agent secret |
+| `gateway-internal-auth` | optional `eyvan-gateway` (`gateway.enabled=true`); key configurable via `gateway.internalAuthKey` |
+| `tracker-auth` | optional `eyvan-tracker` (`tracker.enabled=true`); key configurable via `tracker.authKey` |
 
 The chart creates neither credentials nor PostgreSQL. Regenerating
 `artifact-token-key` invalidates issued capabilities, and tying a database to a
@@ -222,6 +224,28 @@ namespace selector admits unrelated pods.
 Every worker image is rendered as `repository@sha256:...`; Kubernetes mode fails
 template rendering when `workerImage.digest` is absent or malformed. There is no
 worker tag fallback.
+
+## Rust data-plane services (`eyvan-gateway` and `eyvan-tracker`)
+
+Both `gateway.enabled` and `tracker.enabled` default to `false` so existing
+control-plane-only deployments keep their exact rendered manifest set.
+
+* **Inference gateway (`gateway.enabled=true`):** deploys horizontally scalable
+  `eyvan-gateway` pods (`Deployment`, `Service`, optional `PodDisruptionBudget`,
+  optional `autoscaling/v2` `HorizontalPodAutoscaler`, and optional
+  `networking.k8s.io/v1` `Ingress` routing `/inference` with `pathType: Prefix`).
+  Gateway pods carry the configured `networkPolicy.apiClientLabel` label so they
+  can reach `eyvan-control-plane` for `/api/v1/internal/gateway/*`, and mount
+  their internal auth credential read-only from `existingSecret` (key
+  `gateway.internalAuthKey`). When `gatewayImage.repository` is unset, the
+  deployment reuses the pinned control-plane image; set `gatewayImage.repository`
+  and `gatewayImage.digest` to pin a standalone gateway image.
+* **Experiment tracker (`tracker.enabled=true`):** deploys a read-only
+  `eyvan-tracker` service with a disposable `emptyDir` SQLite WAL index mounted
+  at `/var/lib/eyvan/tracker` and requires a non-empty `tracker.storeUri`. Set
+  `tracker.runtime=rust` (default) to launch the compiled `eyvan-tracker` binary
+  (configurable via `tracker.binary`), or `tracker.runtime=python` to fall back
+  to `python -m eyvan.track.tracker`.
 
 ## Schema changes are maintenance, not rolling rollout
 

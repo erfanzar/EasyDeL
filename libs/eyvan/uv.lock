@@ -474,9 +474,10 @@ wheels = [
 
 [[package]]
 name = "eyvan"
-version = "0.0.3"
+version = "0.0.4"
 source = { editable = "." }
 dependencies = [
+    { name = "aiosqlite" },
     { name = "alembic" },
     { name = "asyncpg" },
     { name = "click" },
@@ -500,7 +501,6 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
-    { name = "aiosqlite" },
     { name = "detect-secrets" },
     { name = "hypothesis" },
     { name = "import-linter" },
@@ -524,7 +524,7 @@ eyvan-build = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiosqlite", marker = "extra == 'dev'", specifier = ">=0.20.0" },
+    { name = "aiosqlite", specifier = ">=0.20.0" },
     { name = "alembic", specifier = ">=1.14.0" },
     { name = "asyncpg", specifier = ">=0.30.0" },
     { name = "click", specifier = ">=8.4.2" },

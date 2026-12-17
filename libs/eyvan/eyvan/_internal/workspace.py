@@ -3,38 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Deterministic workspace-bundle packaging and hardened extraction.
-
-A workspace bundle is a content-addressed ``tar.gz`` of the caller's working
-directory, shipped alongside a callable so application modules travel with the
-job instead of having to be pre-baked into an image or staged as fleet
-artifacts.
-
-Two properties are load-bearing.
-
-**Determinism.** The archive is the content address, so the same tree must
-always produce the same bytes. Member order is sorted, mtimes are pinned to the
-epoch, ownership is stripped, modes are normalized to two values, and gzip is
-written with ``mtime=0``. Two callers packaging identical trees therefore
-deduplicate to one stored object.
-
-**Extraction is hostile-input handling.** The archive is unpacked as
-root-staged content on a shared accelerator host, so :func:`extract_workspace`
-never trusts a member. Absolute paths, ``..`` traversal, symlinks, hardlinks,
-device nodes, FIFOs, and post-resolution escapes are all rejected rather than
-sanitized, and both the member count and the total uncompressed size are
-capped so a small archive cannot exhaust the host. ``tarfile``'s own ``data``
-filter is not used: it requires Python 3.12 while this package supports 3.11,
-and explicit rejection gives actionable errors.
-
-Two of those defences are easy to lose to a refactor and worth naming. Files are
-created with ``O_EXCL``, not ``open(path, "wb")``: a hardlink already sitting in
-the destination is indistinguishable from a normal directory entry, so no amount
-of path resolution can see it, and a plain write would truncate whatever it
-points at. And the destination must be empty, because extraction never removes
-anything -- a module left behind by a previous bundle would stay importable from
-``sys.path[0]`` under a name the current bundle never shipped.
-"""
+"""Deterministic workspace-bundle packaging and hardened extraction."""
 
 from __future__ import annotations
 
@@ -42,6 +11,7 @@ import gzip
 import hashlib
 import io
 import os
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -50,16 +20,8 @@ import typing as tp
 from dataclasses import dataclass
 from pathlib import Path
 
-#: Directories and files never worth shipping. Callers may add to this set but
-#: cannot remove from it -- these are caches, build output, and secrets.
-#:
-#: The secret entries are not a scanner and do not pretend to be one: a bundle
-#: is uploaded to shared artifact storage and unpacked on a leased multi-tenant
-#: host, so the cost of shipping ``.env`` or ``~/.ssh`` by accident is a
-#: credential leak. These cover the names that land in a working directory by
-#: default. Anything else is the caller's to exclude.
 DEFAULT_WORKSPACE_EXCLUDES: frozenset[str] = frozenset(
-    {
+    (
         ".DS_Store",
         ".aws",
         ".env",
@@ -89,33 +51,23 @@ DEFAULT_WORKSPACE_EXCLUDES: frozenset[str] = frozenset(
         "node_modules",
         "service-account.json",
         "venv",
-    }
+    )
 )
-
 DEFAULT_EXCLUDED_SUFFIXES: frozenset[str] = frozenset(
-    {".pyc", ".pyo", ".so", ".o", ".pem", ".key", ".p12", ".pfx", ".jks", ".der", ".tfvars"}
+    (".pyc", ".pyo", ".so", ".o", ".pem", ".key", ".p12", ".pfx", ".jks", ".der", ".tfvars")
 )
+DEFAULT_EXCLUDED_DIRECTORY_SUFFIXES: frozenset[str] = frozenset((".egg-info", ".dist-info", ".egg"))
+_FOLDED_DIR_SUFFIXES: tuple[str, ...] = tuple(s.casefold() for s in DEFAULT_EXCLUDED_DIRECTORY_SUFFIXES)
 
-#: Path *components* excluded by suffix. ``.egg-info`` is a directory, so it can
-#: only be matched here: as a file suffix it matched nothing, because the files
-#: inside it are named ``PKG-INFO``, ``SOURCES.txt``, and so on.
-DEFAULT_EXCLUDED_DIRECTORY_SUFFIXES: frozenset[str] = frozenset({".egg-info", ".dist-info", ".egg"})
-
-#: Ceiling on the packaged bytes. Mirrors the callable ceiling's intent: a
-#: workspace is source, not data or checkpoints.
 DEFAULT_MAX_WORKSPACE_BYTES = 64 * 1024 * 1024
-
-#: Ceiling on files in one bundle, so a pathological tree fails fast at package
-#: time rather than during extraction on a leased accelerator host.
 DEFAULT_MAX_WORKSPACE_FILES = 20_000
-
-#: Bounded so a pathological repository cannot hang a submission.
 _GIT_TIMEOUT_S = 30.0
-
 _EPOCH = 0
 _FILE_MODE = 0o644
 _EXEC_MODE = 0o755
 _DIR_MODE = 0o755
+_IO_BUF_SIZE = 256 * 1024
+_GZIP_COMPRESSLEVEL = 1
 
 
 class WorkspaceError(ValueError):
@@ -132,106 +84,57 @@ class WorkspaceArchive:
 
     @property
     def size_bytes(self) -> int:
-        """Return the compressed size actually transferred."""
-
         return len(self.payload)
 
 
+def _part_is_excluded(folded_part: str, folded_excludes: frozenset[str]) -> bool:
+    return (
+        folded_part in folded_excludes or folded_part.startswith(".env.") or folded_part.endswith(_FOLDED_DIR_SUFFIXES)
+    )
+
+
 def _is_excluded(relative: Path, *, excludes: frozenset[str], excluded_suffixes: frozenset[str]) -> bool:
-    # Casefold both sides: the hosts that write `.ENV`, `FOO.PEM` or
-    # `Secret.TFVARS` treat those names as case-insensitive, so excluding only
-    # the lowercase spelling would ship the file anyway.
-    folded_excludes = {name.casefold() for name in excludes}
-    folded_suffixes = {suffix.casefold() for suffix in excluded_suffixes}
-    parts = [part.casefold() for part in relative.parts]
-    if any(part in folded_excludes for part in parts):
-        return True
-    # `.env.production` / `.env.<stage>` style files are environment files
-    # whatever the stage is called.
-    if any(part.startswith(".env.") for part in parts):
-        return True
-    # Checked against every component, not just the filename: an excluded
-    # directory must exclude what is inside it.
-    if any(part.endswith(suffix) for part in parts for suffix in DEFAULT_EXCLUDED_DIRECTORY_SUFFIXES):
-        return True
-    return relative.suffix.casefold() in folded_suffixes
+    return _is_excluded_folded(
+        relative.parts,
+        relative.suffix,
+        frozenset(n.casefold() for n in excludes),
+        frozenset(s.casefold() for s in excluded_suffixes),
+    )
+
+
+def _is_excluded_folded(
+    parts: tuple[str, ...], suffix: str, folded_excludes: frozenset[str], folded_suffixes: frozenset[str]
+) -> bool:
+    return any(_part_is_excluded(p.casefold(), folded_excludes) for p in parts) or (
+        bool(suffix) and suffix.casefold() in folded_suffixes
+    )
+
+
+def _run_git(
+    root: Path, *args: str, text: bool = False, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[tp.Any]:
+    return subprocess.run(
+        ["git", "-C", str(root), *args],
+        check=False,
+        capture_output=True,
+        text=text,
+        timeout=_GIT_TIMEOUT_S,
+        env=env,
+    )
 
 
 def _root_is_ignored(root: Path) -> bool:
-    """Return whether an *enclosing* repository ignores ``root`` itself.
-
-    A repository's top level is never "ignored" -- a ``.gitignore`` of ``*``
-    there says every file is unwanted, which is the caller's own statement and
-    still yields an empty workspace -- so only a root below the top level can
-    answer yes.
-    """
-
     try:
-        prefix = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--show-prefix"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=_GIT_TIMEOUT_S,
-        )
+        prefix = _run_git(root, "rev-parse", "--show-prefix", text=True)
         if prefix.returncode != 0 or not prefix.stdout.strip():
             return False
-        result = subprocess.run(
-            ["git", "-C", str(root), "check-ignore", "-q", "--", "."],
-            check=False,
-            capture_output=True,
-            timeout=_GIT_TIMEOUT_S,
-        )
+        return _run_git(root, "check-ignore", "-q", "--", ".").returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
-    # 0: ignored. 1: not ignored. 128: not a repository, or git failed.
-    return result.returncode == 0
-
-
-def _git_tracked_paths(root: Path) -> list[Path] | None:
-    """Return the paths git would keep, or ``None`` when ``root`` is not a repo.
-
-    Delegating to git is the point. ``.gitignore`` matching has negations,
-    ``**`` semantics, directory-only patterns, per-directory files, precedence
-    between them, ``.git/info/exclude`` and the user's global excludesfile.
-    A reimplementation that got any of that subtly wrong would either ship a
-    checkpoint directory the user believed was ignored, or silently drop a
-    source file the job needs -- and the second failure appears an hour later on
-    a leased accelerator.
-
-    ``--cached --others --exclude-standard`` is exactly "tracked, plus untracked
-    that is not ignored", which is what a user means by "upload my workspace".
-    ``-z`` because filenames may contain newlines.
-    """
-
-    if _root_is_ignored(root):
-        raise WorkspaceError(
-            f"repository ignores workspace directory {root}; move it outside the ignored tree or explicitly use "
-            "build_workspace(..., respect_gitignore=False) to include gitignored files (default excludes still apply)"
-        )
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-            check=False,
-            capture_output=True,
-            timeout=_GIT_TIMEOUT_S,
-        )
-    except (OSError, subprocess.SubprocessError):
-        _refuse_unknown_git(root)
-        return None
-    if result.returncode != 0:
-        _refuse_unknown_git(root)
-        return None
-    names = [name for name in result.stdout.split(b"\0") if name]
-    return [root / os.fsdecode(name) for name in names]
 
 
 def _refuse_unknown_git(root: Path) -> None:
-    """Allow an unfiltered walk only after positively ruling out a repository.
-
-    Missing git, timeouts, dubious ownership and corrupt repository metadata
-    are unknown, not permission to include files the operator gitignored.
-    """
+    """Allow an unfiltered walk only after positively ruling out a repository."""
 
     refusal = (
         f"git could not enumerate tracked files for workspace {root}; refusing to package it unfiltered. "
@@ -239,22 +142,13 @@ def _refuse_unknown_git(root: Path) -> None:
         "include gitignored files (default excludes still apply)."
     )
     try:
-        # A broken .git directory/file can make git claim this is not a
-        # repository. Its presence is enough to forbid the unfiltered walk.
         for directory in (root, *root.parents):
             try:
                 (directory / ".git").lstat()
             except FileNotFoundError:
                 continue
             raise WorkspaceError(refusal)
-        probe = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=_GIT_TIMEOUT_S,
-            env={**os.environ, "LC_ALL": "C"},
-        )
+        probe = _run_git(root, "rev-parse", "--is-inside-work-tree", text=True, env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.SubprocessError) as error:
         raise WorkspaceError(refusal) from error
     if probe.returncode == 128 and probe.stderr.strip() == (
@@ -262,6 +156,51 @@ def _refuse_unknown_git(root: Path) -> None:
     ):
         return
     raise WorkspaceError(refusal)
+
+
+def _git_tracked_paths(root: Path) -> list[Path] | None:
+    if _root_is_ignored(root):
+        raise WorkspaceError(
+            f"repository ignores workspace directory {root}; move it outside the ignored tree or explicitly use "
+            "build_workspace(..., respect_gitignore=False) to include gitignored files (default excludes still apply)"
+        )
+    try:
+        result = _run_git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+    except (OSError, subprocess.SubprocessError):
+        _refuse_unknown_git(root)
+        return None
+    if result.returncode != 0:
+        _refuse_unknown_git(root)
+        return None
+    return [root / os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+
+
+def _scan_unfiltered(
+    root: Path, *, folded_excludes: frozenset[str], folded_suffixes: frozenset[str], max_files: int
+) -> list[tuple[str, Path]]:
+    members: list[tuple[str, Path]] = []
+    stack: list[tuple[str, str]] = [(str(root), "")]
+    while stack:
+        current_dir, prefix = stack.pop()
+        with os.scandir(current_dir) as entries:
+            for entry in entries:
+                folded = entry.name.casefold()
+                if _part_is_excluded(folded, folded_excludes) or entry.is_symlink():
+                    continue
+                arcname = f"{prefix}/{entry.name}" if prefix else entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((entry.path, arcname))
+                elif entry.is_file(follow_symlinks=False):
+                    _, ext = os.path.splitext(folded)
+                    if ext and ext in folded_suffixes:
+                        continue
+                    members.append((arcname, Path(entry.path)))
+                    if len(members) > max_files:
+                        raise WorkspaceError(
+                            f"workspace contains more than {max_files} files; narrow it or add excludes"
+                        )
+    members.sort(key=lambda item: item[0])
+    return members
 
 
 def _collect(
@@ -272,33 +211,40 @@ def _collect(
     max_files: int,
     respect_gitignore: bool = True,
 ) -> list[tuple[str, Path]]:
-    """Return sorted ``(arcname, path)`` pairs for every regular file to ship.
+    """Return sorted ``(arcname, path)`` pairs for every regular file to ship."""
 
-    Symlinks are skipped rather than followed: following them would silently
-    copy content from outside the workspace, and storing them would reintroduce
-    the link handling that extraction deliberately refuses.
-
-    ``.gitignore`` decides *candidates*; the exclude sets still decide what
-    ships. That order is deliberate and not redundant: a repository can track a
-    ``.env`` or an ``id_rsa``, and a bundle is unpacked on a leased multi-tenant
-    host, so git's opinion must never be able to widen what leaves the machine.
-    """
-
-    candidates: tp.Iterable[Path]
+    folded_excludes = frozenset(n.casefold() for n in excludes)
+    folded_suffixes = frozenset(s.casefold() for s in excluded_suffixes)
     tracked = _git_tracked_paths(root) if respect_gitignore else None
-    candidates = sorted(tracked) if tracked is not None else sorted(root.rglob("*"))
+    if tracked is None:
+        return _scan_unfiltered(
+            root, folded_excludes=folded_excludes, folded_suffixes=folded_suffixes, max_files=max_files
+        )
 
     members: list[tuple[str, Path]] = []
-    for path in candidates:
+    verified_dirs: set[Path] = {Path(".")}
+    bad_dirs: set[Path] = set()
+    for path in sorted(tracked):
         try:
             relative = path.relative_to(root)
         except ValueError:
-            # git can name a path outside the root only via a submodule quirk;
-            # never ship something the caller did not point at.
             continue
-        if _is_excluded(relative, excludes=excludes, excluded_suffixes=excluded_suffixes):
+        if _is_excluded_folded(relative.parts, relative.suffix, folded_excludes, folded_suffixes):
             continue
-        if any((root / parent).is_symlink() for parent in (relative, *relative.parents)) or not path.is_file():
+        parent = relative.parent
+        if parent in bad_dirs:
+            continue
+        if parent not in verified_dirs:
+            symlink_hit = False
+            for anc in (a for a in reversed((parent, *parent.parents)) if a not in verified_dirs):
+                if (root / anc).is_symlink():
+                    bad_dirs.update((anc, parent))
+                    symlink_hit = True
+                    break
+                verified_dirs.add(anc)
+            if symlink_hit:
+                continue
+        if path.is_symlink() or not path.is_file():
             continue
         members.append((relative.as_posix(), path))
         if len(members) > max_files:
@@ -306,34 +252,90 @@ def _collect(
     return members
 
 
-def _read_workspace_file(root: Path, relative: str) -> tuple[bytes, int]:
-    """Read a regular file through anchored, no-follow directory descriptors.
+class _DirFdReader:
+    """Anchored no-follow directory-descriptor cache for sorted workspace reads."""
 
-    Checking symlinks during collection is not enough: a directory or leaf can
-    be replaced before reading. Opening each component relative to its already
-    opened parent prevents that replacement from redirecting the archive read.
-    """
+    def __init__(self, root: Path) -> None:
+        if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+            raise WorkspaceError("cannot safely read workspace files on this platform: no no-follow directory opens")
+        self._dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        self._file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            self._root_fd = os.open(root, self._dir_flags)
+        except OSError as error:
+            raise WorkspaceError(f"cannot safely read workspace root {root!r}: {error}") from error
+        self._stack: list[tuple[str, int]] = []
 
-    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
-        raise WorkspaceError("cannot safely read workspace files on this platform: no no-follow directory opens")
-    descriptors: list[int] = []
-    try:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        descriptors.append(os.open(root, flags))
-        parts = Path(relative).parts
-        for part in parts[:-1]:
-            descriptors.append(os.open(part, flags, dir_fd=descriptors[-1]))
-        descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptors[-1])
-        with os.fdopen(descriptor, "rb") as handle:
-            mode = os.fstat(handle.fileno()).st_mode
-            if not stat.S_ISREG(mode):
+    def close(self) -> None:
+        while self._stack:
+            os.close(self._stack.pop()[1])
+        if self._root_fd >= 0:
+            os.close(self._root_fd)
+            self._root_fd = -1
+
+    def __enter__(self) -> _DirFdReader:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def open_member(self, relative: str) -> tuple[io.BufferedReader, int, int]:
+        parts = relative.split("/")
+        parent_parts = parts[:-1]
+        leaf = parts[-1]
+        common = 0
+        limit = min(len(self._stack), len(parent_parts))
+        while common < limit and self._stack[common][0] == parent_parts[common]:
+            common += 1
+        while len(self._stack) > common:
+            os.close(self._stack.pop()[1])
+        try:
+            parent_fd = self._stack[-1][1] if self._stack else self._root_fd
+            for part in parent_parts[common:]:
+                parent_fd = os.open(part, self._dir_flags, dir_fd=parent_fd)
+                self._stack.append((part, parent_fd))
+            descriptor = os.open(leaf, self._file_flags, dir_fd=parent_fd)
+        except OSError as error:
+            raise WorkspaceError(f"cannot safely read workspace member {relative!r}: {error}") from error
+        try:
+            st = os.fstat(descriptor)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(descriptor)
                 raise WorkspaceError(f"cannot safely read workspace member {relative!r}: not a regular file")
-            return handle.read(), mode
-    except OSError as error:
-        raise WorkspaceError(f"cannot safely read workspace member {relative!r}: {error}") from error
-    finally:
-        for descriptor in reversed(descriptors):
+            return os.fdopen(descriptor, "rb", buffering=_IO_BUF_SIZE), st.st_size, st.st_mode
+        except WorkspaceError:
+            raise
+        except OSError as error:
             os.close(descriptor)
+            raise WorkspaceError(f"cannot safely read workspace member {relative!r}: {error}") from error
+
+
+class _HashingBytesSink(io.RawIOBase):
+    """Single-pass BytesIO + SHA-256 writer that enforces ``max_bytes`` during compression."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self._buf = io.BytesIO()
+        self._hasher = hashlib.sha256()
+        self._max_bytes = max_bytes
+        self.size = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:  # type: ignore[override]
+        view = memoryview(data)
+        self.size += len(view)
+        if self.size > self._max_bytes:
+            raise WorkspaceError(
+                f"packaged workspace is {self.size} bytes, above the {self._max_bytes}-byte limit; "
+                "exclude data, checkpoints, or build output"
+            )
+        self._hasher.update(view)
+        self._buf.write(view)
+        return len(view)
+
+    def finalize(self) -> tuple[bytes, str]:
+        return self._buf.getvalue(), self._hasher.hexdigest()
 
 
 def build_workspace(
@@ -344,18 +346,11 @@ def build_workspace(
     max_files: int = DEFAULT_MAX_WORKSPACE_FILES,
     respect_gitignore: bool = True,
 ) -> WorkspaceArchive:
-    """Package one directory into a deterministic, content-addressed archive.
-
-    When ``root`` is a git repository, ``.gitignore`` selects what is shipped.
-    Without that, a normal project sends its virtualenv, checkpoints, datasets
-    and build output, and a 64 MB ceiling that exists to keep bundles to *source*
-    turns into an error the user cannot act on.
-    """
+    """Package one directory into a deterministic, content-addressed archive."""
 
     directory = Path(root).expanduser().resolve()
     if not directory.is_dir():
         raise WorkspaceError(f"workspace root {directory} is not a directory")
-
     excludes = DEFAULT_WORKSPACE_EXCLUDES | {str(item) for item in extra_excludes}
     members = _collect(
         directory,
@@ -365,7 +360,7 @@ def build_workspace(
         respect_gitignore=respect_gitignore,
     )
     if not members:
-        on_disk = sum(1 for path in directory.rglob("*") if path.is_file() and not path.is_symlink())
+        on_disk = sum(1 for p in directory.rglob("*") if p.is_file() and not p.is_symlink())
         if on_disk:
             raise WorkspaceError(
                 f"workspace root {directory} has {on_disk} file(s) on disk but none is packageable: every one is "
@@ -373,36 +368,34 @@ def build_workspace(
             )
         raise WorkspaceError(f"workspace root {directory} contains no packageable files")
 
-    raw = io.BytesIO()
-    # mtime=0 keeps the gzip header itself deterministic; without it the digest
-    # changes on every call and nothing ever deduplicates.
-    with gzip.GzipFile(fileobj=raw, mode="wb", mtime=_EPOCH) as compressed:
-        with tarfile.open(fileobj=compressed, mode="w") as archive:
-            for arcname, _path in members:
+    sink = _HashingBytesSink(max_bytes)
+    with (
+        _DirFdReader(directory) as reader,
+        gzip.GzipFile(fileobj=sink, mode="wb", compresslevel=_GZIP_COMPRESSLEVEL, mtime=_EPOCH) as compressed,
+        tarfile.open(fileobj=compressed, mode="w", copybufsize=_IO_BUF_SIZE) as archive,
+    ):
+        for arcname, _path in members:
+            handle, size, mode = reader.open_member(arcname)
+            try:
                 info = tarfile.TarInfo(name=arcname)
-                data, mode = _read_workspace_file(directory, arcname)
-                info.size = len(data)
+                info.size = size
                 info.mtime = _EPOCH
                 info.uid = 0
                 info.gid = 0
-                info.uname = ""
-                info.gname = ""
+                info.uname = info.gname = ""
                 info.type = tarfile.REGTYPE
                 info.mode = _EXEC_MODE if mode & 0o111 else _FILE_MODE
-                archive.addfile(info, io.BytesIO(data))
+                archive.addfile(info, handle)
+            except OSError as error:
+                raise WorkspaceError(f"cannot safely read workspace member {arcname!r}: {error}") from error
+            finally:
+                handle.close()
 
-    payload = raw.getvalue()
-    if len(payload) > max_bytes:
-        raise WorkspaceError(
-            f"packaged workspace is {len(payload)} bytes, above the {max_bytes}-byte limit; "
-            "exclude data, checkpoints, or build output"
-        )
-    return WorkspaceArchive(payload=payload, sha256=hashlib.sha256(payload).hexdigest(), file_count=len(members))
+    payload, sha256 = sink.finalize()
+    return WorkspaceArchive(payload=payload, sha256=sha256, file_count=len(members))
 
 
 def _safe_member_path(name: str, destination: Path) -> Path:
-    """Resolve one archive member under ``destination`` or reject it."""
-
     if not name or name.startswith("/") or "\x00" in name:
         raise WorkspaceError(f"workspace archive member {name!r} is not a relative path")
     candidate = Path(name)
@@ -411,26 +404,12 @@ def _safe_member_path(name: str, destination: Path) -> Path:
     if any(part == ".." for part in candidate.parts):
         raise WorkspaceError(f"workspace archive member {name!r} traverses outside the workspace")
     resolved = (destination / candidate).resolve()
-    # Belt and braces: even with no ".." segment, a resolved path must still land
-    # inside the destination -- an already-present symlink could otherwise
-    # redirect the write.
     if resolved != destination and destination not in resolved.parents:
         raise WorkspaceError(f"workspace archive member {name!r} escapes the workspace directory")
     return resolved
 
 
 def _create_exclusive(target: Path, mode: int) -> int:
-    """Open ``target`` for writing, refusing to reuse anything already there.
-
-    ``O_EXCL`` is the load-bearing flag. Plain ``open(target, "wb")`` follows a
-    hardlink that is already present in the destination and truncates whatever
-    it points at -- and ``Path.resolve``, which guards the rest of this module,
-    cannot see hardlinks at all because they are indistinguishable from the
-    original directory entry. ``O_EXCL`` refuses any pre-existing entry, so the
-    hardlink is never opened. ``O_NOFOLLOW`` covers the symlink case on the
-    final component for platforms where ``O_EXCL`` semantics are looser.
-    """
-
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         return os.open(target, flags, mode)
@@ -452,8 +431,7 @@ class _BoundedWorkspaceStream:
 
     def read(self, size: int = -1) -> bytes:
         remaining = self.limit - self.consumed
-        requested = remaining + 1 if size < 0 else min(size, remaining + 1)
-        data = self.stream.read(requested)
+        data = self.stream.read(remaining + 1 if size < 0 else min(size, remaining + 1))
         self.consumed += len(data)
         if self.consumed > self.limit:
             raise WorkspaceError(
@@ -470,24 +448,7 @@ def extract_workspace(
     max_files: int = DEFAULT_MAX_WORKSPACE_FILES,
     max_stream_bytes: int | None = None,
 ) -> int:
-    """Extract a workspace archive under ``destination`` and return the file count.
-
-    Every member is validated before anything is written. Only regular files and
-    directories are accepted; links and special files are rejected outright.
-    ``max_files`` bounds both tar members and distinct filesystem entries below
-    the destination, including implicit parent directories.
-
-    ``max_total_bytes`` still caps regular-file content. ``max_stream_bytes``
-    independently caps all gzip expansion before tar parsing, including PAX/GNU
-    metadata. Its default adds two tar blocks per permitted entry and one final
-    tar record to the content budget; callers needing larger metadata may set an
-    explicit bounded stream budget without widening the file-content ceiling.
-
-    ``destination`` must be empty or absent. Extraction does not clean it, and
-    reusing a populated directory would leave a file from a previous bundle
-    importable from ``sys.path[0]`` under a name the current bundle never
-    shipped -- silently changing what the callable executes.
-    """
+    """Extract a workspace archive under ``destination`` and return the file count."""
 
     root = Path(destination).expanduser().resolve()
     if root.exists() and any(root.iterdir()):
@@ -497,10 +458,9 @@ def extract_workspace(
         )
     create_private_directory(root)
 
-    written = 0
-    members = 0
+    written = members = total = 0
     entries: set[Path] = set()
-    total = 0
+    created_dirs: set[Path] = {root}
     stream_limit = (
         max_total_bytes + max_files * tarfile.BLOCKSIZE * 2 + tarfile.RECORDSIZE
         if max_stream_bytes is None
@@ -508,6 +468,7 @@ def extract_workspace(
     )
     if stream_limit < 0:
         raise WorkspaceError("workspace decompressed stream limit must not be negative")
+
     with gzip.GzipFile(fileobj=io.BytesIO(payload), mode="rb") as compressed:
         bounded = _BoundedWorkspaceStream(compressed, stream_limit)
         with tarfile.open(fileobj=bounded, mode="r|") as archive:
@@ -518,19 +479,11 @@ def extract_workspace(
                     raise WorkspaceError(f"workspace archive member {info.name!r} is a special file")
                 if not (info.isfile() or info.isdir()):
                     raise WorkspaceError(f"workspace archive member {info.name!r} has an unsupported type")
-
-                # Every member counts, directories included. Directory entries
-                # carry no payload, so counting only files let a 282 KB archive
-                # create 60 000 inodes without tripping either cap.
                 members += 1
                 if members > max_files:
                     raise WorkspaceError(f"workspace archive contains more than {max_files} entries")
 
                 target = _safe_member_path(info.name, root)
-                # A nested member can create many directories absent from the
-                # tar headers. Reserve its entire path before mkdir so the same
-                # ceiling also bounds filesystem entries, counting shared
-                # ancestors once and excluding the destination root itself.
                 missing: list[Path] = []
                 current = target
                 while current != root:
@@ -541,7 +494,9 @@ def extract_workspace(
                     raise WorkspaceError(f"workspace archive creates more than {max_files} entries")
                 entries.update(missing)
                 if info.isdir():
-                    target.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+                    if target not in created_dirs:
+                        target.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+                        created_dirs.add(target)
                     continue
 
                 total += info.size
@@ -550,25 +505,25 @@ def extract_workspace(
                         f"workspace archive expands beyond the {max_total_bytes}-byte limit; refusing to continue"
                     )
                 written += 1
-
                 extracted = archive.extractfile(info)
                 if extracted is None:
                     raise WorkspaceError(f"workspace archive member {info.name!r} has no readable content")
-                target.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+                if target.parent not in created_dirs:
+                    target.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+                    created_dirs.add(target.parent)
                 mode = _EXEC_MODE if info.mode & 0o111 else _FILE_MODE
-                with os.fdopen(_create_exclusive(target, mode), "wb") as handle:
-                    handle.write(extracted.read())
-                target.chmod(mode)
-        # tarfile stops at its end marker, not gzip EOF. Account for padding
-        # and trailing data too, without ever reading them into one allocation.
-        while bounded.read(64 * 1024):
+                with os.fdopen(_create_exclusive(target, mode), "wb", buffering=_IO_BUF_SIZE) as handle:
+                    shutil.copyfileobj(extracted, handle, length=_IO_BUF_SIZE)
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(handle.fileno(), mode)
+                if not hasattr(os, "fchmod"):
+                    target.chmod(mode)
+        while bounded.read(_IO_BUF_SIZE):
             pass
     return written
 
 
 def _expand_workspace_member_patterns(root: Path, patterns: tp.Sequence[object]) -> list[Path]:
-    """Expand relative glob patterns strictly within ``root``, rejecting traversal."""
-
     matched: set[Path] = set()
     for raw in patterns:
         if not isinstance(raw, str):
@@ -576,89 +531,56 @@ def _expand_workspace_member_patterns(root: Path, patterns: tp.Sequence[object])
         pattern = raw.strip().replace("\\", "/").rstrip("/")
         if not pattern or pattern == "." or "\x00" in pattern:
             continue
-        candidate_pattern = Path(pattern)
-        if candidate_pattern.is_absolute() or candidate_pattern.drive or candidate_pattern.root:
-            continue
-        if any(part == ".." for part in candidate_pattern.parts):
+        candidate = Path(pattern)
+        if candidate.is_absolute() or candidate.drive or candidate.root or ".." in candidate.parts:
             continue
         try:
-            candidates = root.glob(pattern)
+            hits = root.glob(pattern)
         except (OSError, ValueError, NotImplementedError):
             continue
-        for candidate in candidates:
-            if not candidate.is_dir():
+        for hit in hits:
+            if not hit.is_dir():
                 continue
             try:
-                resolved = candidate.resolve()
+                resolved = hit.resolve()
             except OSError:
                 continue
-            if not resolved.is_relative_to(root):
-                continue
-            matched.add(resolved)
+            if resolved.is_relative_to(root):
+                matched.add(resolved)
     return sorted(matched)
 
 
-def _is_eyvan_member(member: Path) -> bool:
-    """Return whether ``member`` ships the ``eyvan`` package itself."""
+def _read_toml(path: Path) -> dict[str, tp.Any]:
+    if not path.is_file():
+        return {}
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
 
+
+def _is_eyvan_member(member: Path) -> bool:
     if (member / "eyvan" / "__init__.py").is_file() or (member / "src" / "eyvan" / "__init__.py").is_file():
         return True
-    member_pyproject = member / "pyproject.toml"
-    if member_pyproject.is_file():
-        try:
-            document = tomllib.loads(member_pyproject.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-            document = None
-        if isinstance(document, dict):
-            project = document.get("project")
-            if isinstance(project, dict):
-                name = project.get("name")
-                if isinstance(name, str) and name.strip().lower() == "eyvan":
-                    return True
-    return False
-
-
-def _is_native_extension_member(member: Path) -> bool:
-    """Return whether ``member`` is a compiled native crate (e.g. Rust/C++)."""
-
-    return (member / "Cargo.toml").is_file() or (member / "CMakeLists.txt").is_file()
+    project = _read_toml(member / "pyproject.toml").get("project")
+    name = project.get("name") if isinstance(project, dict) else None
+    return isinstance(name, str) and name.strip().lower() == "eyvan"
 
 
 def _has_python_code(directory: Path) -> bool:
-    """Return whether ``directory`` contains top-level Python modules or packages."""
-
     try:
-        entries = list(directory.iterdir())
+        with os.scandir(directory) as entries:
+            return any(
+                (e.is_file() and e.name.endswith(".py")) or (e.is_dir() and (Path(e.path) / "__init__.py").is_file())
+                for e in entries
+            )
     except OSError:
         return False
-    for entry in entries:
-        if entry.is_file() and entry.suffix == ".py":
-            return True
-        if entry.is_dir() and (entry / "__init__.py").is_file():
-            return True
-    return False
 
 
 def discover_workspace_python_paths(root: str | Path) -> list[Path]:
-    """Return ordered Python import roots discovered inside an extracted workspace.
-
-    Handles flat repos, ``src/``-layout projects, and ``uv`` workspace monorepos
-    (``[tool.uv.workspace].members`` in ``pyproject.toml``) without executing any
-    project code:
-
-    - Always includes ``root`` first.
-    - Includes ``root / "src"`` when it is a directory contained within ``root``.
-    - Expands ``[tool.uv.workspace].members`` strictly within ``root`` (rejecting
-      absolute paths, ``..`` segments, and symlink escapes) in deterministic
-      sorted order, respecting ``[tool.uv.workspace].exclude`` when present.
-    - Skips any member that provides ``eyvan`` (so the worker's runtime ``eyvan``
-      is never shadowed) and any compiled native crate (``Cargo.toml`` or
-      ``CMakeLists.txt``, so prebuilt ``.so`` extensions load cleanly from host
-      site-packages).
-    - For each remaining member, includes ``member / "src"`` when it exists as a
-      directory, else ``member`` when it contains a Python package or ``.py``
-      module.
-    """
+    """Return ordered Python import roots discovered inside an extracted workspace."""
 
     root_resolved = Path(root).expanduser().resolve()
     paths: list[Path] = [root_resolved]
@@ -673,20 +595,10 @@ def discover_workspace_python_paths(root: str | Path) -> list[Path]:
             seen.add(resolved)
             paths.append(resolved)
 
-    root_src = root_resolved / "src"
-    if root_src.is_dir():
-        _add(root_src)
+    if (root_resolved / "src").is_dir():
+        _add(root_resolved / "src")
 
-    pyproject = root_resolved / "pyproject.toml"
-    if not pyproject.is_file():
-        return paths
-
-    try:
-        document = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return paths
-
-    tool = document.get("tool")
+    tool = _read_toml(root_resolved / "pyproject.toml").get("tool")
     uv = tool.get("uv") if isinstance(tool, dict) else None
     workspace = uv.get("workspace") if isinstance(uv, dict) else None
     raw_members = workspace.get("members") if isinstance(workspace, dict) else None
@@ -697,34 +609,47 @@ def discover_workspace_python_paths(root: str | Path) -> list[Path]:
     excluded = (
         set(_expand_workspace_member_patterns(root_resolved, raw_excludes)) if isinstance(raw_excludes, list) else set()
     )
-
     for member in _expand_workspace_member_patterns(root_resolved, raw_members):
-        if member == root_resolved or member in excluded:
+        if (
+            member == root_resolved
+            or member in excluded
+            or _is_eyvan_member(member)
+            or (member / "Cargo.toml").is_file()
+            or (member / "CMakeLists.txt").is_file()
+        ):
             continue
-        if _is_eyvan_member(member) or _is_native_extension_member(member):
-            continue
-        member_src = member / "src"
-        if member_src.is_dir():
-            _add(member_src)
+        if (member / "src").is_dir():
+            _add(member / "src")
         elif _has_python_code(member):
             _add(member)
-
     return paths
 
 
-def prepend_pythonpath(
-    paths: tp.Sequence[str | os.PathLike[str]],
-    existing: str | None = None,
-) -> str:
+def prepend_pythonpath(paths: tp.Sequence[str | os.PathLike[str]], existing: str | None = None) -> str:
     """Prepend ``paths`` ahead of ``existing`` ``PYTHONPATH`` entries, deduplicated in order."""
 
     ordered: list[str] = []
     seen: set[str] = set()
-    for entry in (*(os.fspath(item) for item in paths), *((existing or "").split(os.pathsep))):
+    for entry in (*(os.fspath(item) for item in paths), *(existing or "").split(os.pathsep)):
         if entry and entry not in seen:
             seen.add(entry)
             ordered.append(entry)
     return os.pathsep.join(ordered)
+
+
+def create_private_directory(path: Path, *, mode: int = 0o700) -> Path:
+    """Create ``path`` and every missing parent at ``mode`` without altering existing dirs."""
+
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=mode, exist_ok=True)
+    return path
 
 
 __all__ = (
@@ -741,37 +666,3 @@ __all__ = (
     "extract_workspace",
     "prepend_pythonpath",
 )
-
-
-def create_private_directory(path: Path, *, mode: int = 0o700) -> Path:
-    """Create ``path`` and every missing parent at ``mode``, not just the leaf.
-
-    ``Path.mkdir(mode=..., parents=True)`` applies the mode to the final
-    directory only; every parent it creates gets ``0o777 & ~umask``. Creating
-    ``~/.eyvan/autoscale`` therefore left ``~/.eyvan`` at 0755 under the ordinary
-    umask, and the credential store -- correctly -- then refused to use a profile
-    directory the group could read. A first run could lock itself out by running
-    an autoscale command before a credentialed one.
-
-    Existing directories are left exactly as they are. Widening or narrowing a
-    directory this process did not create is not this function's business, and
-    ``$HOME`` is one of the parents it walks.
-
-    Args:
-        path: Directory to create.
-        mode: Permission bits for directories this call creates.
-
-    Returns:
-        Path: ``path``.
-    """
-
-    missing: list[Path] = []
-    current = path
-    while not current.exists():
-        missing.append(current)
-        if current.parent == current:
-            break
-        current = current.parent
-    for directory in reversed(missing):
-        directory.mkdir(mode=mode, exist_ok=True)
-    return path

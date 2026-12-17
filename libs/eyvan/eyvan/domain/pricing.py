@@ -3,35 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Versioned pricing samples used for admission and budget reservation.
-
-There is deliberately **no fleet-wide fallback price constructor here.** One used
-to exist -- ``configured_price``, which built a ``PriceSample`` scoped to nothing
-but provider/accelerator/class -- and nothing ever called it. It is removed
-rather than wired, for two reasons that are both about what a price *means*.
-
-First, this catalog is not on the costing path and cannot be put on it by
-declaring a fallback. A quote here is one hourly rate for one accelerator
-dimension; ``CellRecord.hourly_cost`` sums a *vector* -- cpu, memory, gpu, tpu,
-and any custom dimension -- against ``unit_prices``. Turning a single quote into
-that vector means supplying the dimensions the quote does not mention, and the
-only available value for them is zero, which understates the bill silently. That
-is the same partial-pricing mistake ``NodeTypeBase._warn_about_unpriced_resources``
-already warns about, and it would be introduced by the thing meant to fix it.
-
-Second, a fallback is not an observation. An operator who declares a price
-declares it on the pool, where the accelerator type, region and zone that make it
-true are also declared; that mechanism exists, is durable, and is what
-``catalog_from_pools`` reads. A number attached to nothing narrower than a
-provider is a guess wearing a price's clothes, and this package refuses to write
-"I could not find out" down as a fact.
-
-So a cell whose pool declares no ``unit_prices`` stays unpriced. It contributes
-zero, and it is *reported* as unpriced by ``CellBillingReport.unpriced_cells``,
-by ``eyvan doctor``, and by the spend-reconciled proof verdict, which requires
-zero unpriced cells before it will call a ledger reconciled. That is the correct
-behaviour and the only honest one available without a price source.
-"""
+"""Versioned pricing samples used for admission and budget reservation."""
 
 from __future__ import annotations
 
@@ -104,39 +76,30 @@ class PricingCatalog:
     def quote(self, key: PriceKey) -> PriceSample:
         candidates = [
             sample
-            for candidate_key, sample in self._samples.items()
-            if candidate_key.provider == key.provider
-            and candidate_key.accelerator_type == key.accelerator_type
-            and candidate_key.capacity_class == key.capacity_class
-            and (candidate_key.project is None or candidate_key.project == key.project)
-            and (candidate_key.region is None or candidate_key.region == key.region)
-            and (candidate_key.zone is None or candidate_key.zone == key.zone)
+            for ck, sample in self._samples.items()
+            if ck.provider == key.provider
+            and ck.accelerator_type == key.accelerator_type
+            and ck.capacity_class == key.capacity_class
+            and (ck.project is None or ck.project == key.project)
+            and (ck.region is None or ck.region == key.region)
+            and (ck.zone is None or ck.zone == key.zone)
         ]
         if not candidates:
             raise LookupError(
                 f"no price for {key.provider}/{key.accelerator_type}/{key.capacity_class} in {key.project or '*'}"
             )
+        return max(
+            candidates,
+            key=lambda s: (
+                (s.key.project is not None) + (s.key.region is not None) + (s.key.zone is not None),
+                s.observed_at,
+                s.key.project or "",
+                s.key.region or "",
+                s.key.zone or "",
+            ),
+        )
 
-        def rank(sample: PriceSample) -> tuple[int, datetime, str, str, str]:
-            dimensions = (sample.key.project, sample.key.region, sample.key.zone)
-            return (
-                sum(value is not None for value in dimensions),
-                sample.observed_at,
-                # Equal-rank quotes resolve by scope tuple, never insertion order.
-                sample.key.project or "",
-                sample.key.region or "",
-                sample.key.zone or "",
-            )
-
-        return max(candidates, key=rank)
-
-    def project(
-        self,
-        key: PriceKey,
-        *,
-        accelerator_units: int,
-        duration_seconds: int,
-    ) -> CostProjection:
+    def project(self, key: PriceKey, *, accelerator_units: int, duration_seconds: int) -> CostProjection:
         if accelerator_units <= 0 or duration_seconds <= 0:
             raise ValueError("cost projection requires positive accelerator units and duration")
         sample = self.quote(key)
@@ -150,9 +113,4 @@ class PricingCatalog:
         )
 
 
-__all__ = (
-    "CostProjection",
-    "PriceKey",
-    "PriceSample",
-    "PricingCatalog",
-)
+__all__ = ("CostProjection", "PriceKey", "PriceSample", "PricingCatalog")

@@ -3,20 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""The encoding every Eyvan capability token shares, and nothing else.
-
-Extracted when a second capability appeared -- a running job submitting a child
--- so the wire format is defined once. What is *not* shared is deliberate:
-
-* the **claim set** differs, so each signer validates its own,
-* the **revocation rule** differs in kind: an artifact write is revoked by a
-  *spec* check while a submit capability is revoked by a *state* check, and
-* the **version prefix** differs, which is the part that matters most. A token
-  issued for one capability must not verify as another even if a claim check
-  were buggy, because the prefix is inside the signed material.
-
-Audience separation by construction rather than by remembering to check.
-"""
+"""Shared HMAC capability token encoding, verification, and keyring signer base."""
 
 from __future__ import annotations
 
@@ -25,9 +12,14 @@ import hashlib
 import hmac
 import json
 import re
+import time
 import typing as tp
 
+from eyvan.identity.rotation import CapabilityKeyring, StaticCredential
+
 MINIMUM_SECRET_BYTES = 32
+_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_INVALID_MSG = "invalid capability token"
 
 
 class InvalidCapabilityToken(ValueError):
@@ -35,87 +27,120 @@ class InvalidCapabilityToken(ValueError):
 
 
 def encode_segment(payload: bytes) -> str:
-    """Base64url-encode without padding, which is not URL-safe in a query."""
-
-    return base64.urlsafe_b64encode(payload).rstrip(b"=").decode()
+    """Base64url-encode without padding."""
+    return base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
 
 
 def decode_segment(value: str) -> bytes:
-    """Decode a padding-stripped base64url segment, refusing malleable input.
-
-    ``urlsafe_b64decode`` silently discards non-alphabet characters, so junk
-    interleaved with a signed segment would otherwise be stripped and the
-    remainder verified -- many distinct token strings all decoding to one
-    capability. Strict canonical base64url only; the same rule the artifact
-    signer enforces on its own segments.
-    """
-
-    if not value or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
-        raise InvalidCapabilityToken("invalid capability token")
-    padding = "=" * (-len(value) % 4)
+    """Decode a canonical unpadded base64url segment, rejecting malleable encodings."""
+    if not value or not _SEGMENT_RE.fullmatch(value):
+        raise InvalidCapabilityToken(_INVALID_MSG)
     try:
-        decoded = base64.urlsafe_b64decode(value + padding)
+        decoded = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
     except (ValueError, TypeError) as exc:
-        raise InvalidCapabilityToken("invalid capability token") from exc
-    if encode_segment(decoded) != value:
-        raise InvalidCapabilityToken("invalid capability token")
+        raise InvalidCapabilityToken(_INVALID_MSG) from exc
+    if not hmac.compare_digest(encode_segment(decoded), value):
+        raise InvalidCapabilityToken(_INVALID_MSG)
     return decoded
 
 
 def sign_claims(secret: bytes, version: str, claims: tp.Mapping[str, object]) -> str:
-    """Render ``version.payload.signature`` over canonically encoded claims.
-
-    ``sort_keys`` is load-bearing: the signature covers the exact bytes, so two
-    encoders disagreeing on key order would produce tokens that verify nowhere.
-    """
-
+    """Render ``version.payload.signature`` over canonically ordered JSON claims."""
     encoded = encode_segment(json.dumps(dict(claims), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
-    # The version is inside the signed material, which is what makes a token
-    # from one capability unusable as another.
-    signed = f"{version}.{encoded}".encode()
-    signature = encode_segment(hmac.new(secret, signed, hashlib.sha256).digest())
-    return f"{version}.{encoded}.{signature}"
+    sig = encode_segment(hmac.new(secret, f"{version}.{encoded}".encode(), hashlib.sha256).digest())
+    return f"{version}.{encoded}.{sig}"
 
 
 def verify_signature(secret: bytes, version: str, token: str) -> dict[str, object]:
-    """Check the signature and return the claims, without interpreting them.
-
-    Interpretation belongs to the capability: this refuses anything that is not
-    authentically ours, and says nothing about whether it grants what is being
-    asked for.
-    """
-
-    if not isinstance(token, str):
-        raise InvalidCapabilityToken("invalid capability token")
-    parts = token.split(".")
-    if len(parts) != 3 or parts[0] != version:
-        raise InvalidCapabilityToken("invalid capability token")
-    encoded_payload, encoded_signature = parts[1:]
-    expected = hmac.new(secret, f"{version}.{encoded_payload}".encode(), hashlib.sha256).digest()
-    if not hmac.compare_digest(expected, decode_segment(encoded_signature)):
-        raise InvalidCapabilityToken("invalid capability token")
+    """Verify the HMAC signature and return decoded claims without interpreting them."""
+    if not isinstance(token, str) or len(parts := token.split(".")) != 3 or parts[0] != version:
+        raise InvalidCapabilityToken(_INVALID_MSG)
+    expected = hmac.new(secret, f"{version}.{parts[1]}".encode(), hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, decode_segment(parts[2])):
+        raise InvalidCapabilityToken(_INVALID_MSG)
     try:
-        claims = json.loads(decode_segment(encoded_payload))
+        claims = json.loads(decode_segment(parts[1]))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise InvalidCapabilityToken("invalid capability token") from exc
+        raise InvalidCapabilityToken(_INVALID_MSG) from exc
     if not isinstance(claims, dict):
-        raise InvalidCapabilityToken("invalid capability token")
+        raise InvalidCapabilityToken(_INVALID_MSG)
     return claims
 
 
 def require_secret(secret: bytes, name: str) -> bytes:
-    """Reject a signing secret too short to be one."""
-
+    """Reject a signing secret shorter than ``MINIMUM_SECRET_BYTES``."""
     if not isinstance(secret, bytes) or len(secret) < MINIMUM_SECRET_BYTES:
         raise ValueError(f"{name} must contain at least {MINIMUM_SECRET_BYTES} bytes")
     return secret
 
 
+def require_int(value: object, msg: str, *, minimum: int | None = 1, error_cls: type[Exception] = ValueError) -> int:
+    """Validate a non-boolean integer, optionally at or above ``minimum``."""
+    if isinstance(value, bool) or not isinstance(value, int) or (minimum is not None and value < minimum):
+        raise error_cls(msg)
+    return value
+
+
+def constant_time_text_equal(left: str, right: str) -> bool:
+    """Compare two UTF-8 strings in constant time."""
+    return hmac.compare_digest(left.encode(), right.encode())
+
+
+class KeyringTokenSigner:
+    """Base keyring-backed capability signer supporting rotation overlap windows."""
+
+    _VERSION: str
+    _SECRET_NAME: str
+    _EMPTY_MATERIALS_ERROR: type[InvalidCapabilityToken] = InvalidCapabilityToken
+    _EMPTY_MATERIALS_MESSAGE: str = "capability signer has no verifiable signing material"
+    _CLAIM_KEYS: frozenset[str] = frozenset()
+    _CLAIM_VERSION: int = 1
+    _ACTION: str = ""
+    _ACTION_DESC: str = ""
+    _LABEL: str = "capability"
+    _CLAIM_ERROR: type[InvalidCapabilityToken] = InvalidCapabilityToken
+
+    def __init__(self, secret: bytes | CapabilityKeyring, *, clock: tp.Callable[[], float] = time.time) -> None:
+        cred: CapabilityKeyring = (
+            StaticCredential(require_secret(secret, self._SECRET_NAME)) if isinstance(secret, bytes) else secret
+        )
+        self._keyring = cred
+        self._clock = clock
+
+    def _sign_claims(self, claims: tp.Mapping[str, object]) -> str:
+        return sign_claims(self._keyring.signing_material(), self._VERSION, claims)
+
+    def _verify_keyring(self, token: str) -> dict[str, object]:
+        if not isinstance(token, str) or len(parts := token.split(".")) != 3 or parts[0] != self._VERSION:
+            raise InvalidCapabilityToken(_INVALID_MSG)
+        if not (materials := self._keyring.verification_materials()):
+            raise self._EMPTY_MATERIALS_ERROR(self._EMPTY_MATERIALS_MESSAGE)
+        for material in materials:
+            try:
+                return verify_signature(material, self._VERSION, token)
+            except InvalidCapabilityToken:
+                continue
+        raise InvalidCapabilityToken(_INVALID_MSG)
+
+    def _verify_scoped(self, token: str, workload_id: str) -> dict[str, object]:
+        claims = self._verify_keyring(token)
+        if set(claims) != self._CLAIM_KEYS:
+            raise self._CLAIM_ERROR(f"{self._LABEL} has unexpected claims")
+        if claims.get("version") != self._CLAIM_VERSION or claims.get("action") != self._ACTION:
+            raise self._CLAIM_ERROR(f"{self._LABEL} does not grant {self._ACTION_DESC}")
+        if claims.get("workload_id") != workload_id:
+            raise self._CLAIM_ERROR(f"{self._LABEL} belongs to a different workload")
+        return claims
+
+
 __all__ = (
     "MINIMUM_SECRET_BYTES",
     "InvalidCapabilityToken",
+    "KeyringTokenSigner",
+    "constant_time_text_equal",
     "decode_segment",
     "encode_segment",
+    "require_int",
     "require_secret",
     "sign_claims",
     "verify_signature",

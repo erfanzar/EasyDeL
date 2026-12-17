@@ -11,6 +11,7 @@ requires-python = ">=3.11,<3.14"
 license = { text = "AGPL-3.0-or-later" }
 authors = [{ name = "Erfan Zare Chavoshi", email = "59269023+erfanzar@users.noreply.github.com" }]
 dependencies = [
+    "aiosqlite>=0.20.0",
     "alembic>=1.14.0",
     "asyncpg>=0.30.0",
     "click>=8.4.2",
@@ -48,7 +49,6 @@ eyvan-tracker = "eyvan.track.tracker.cli:main"
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
-    "aiosqlite>=0.20.0",
     # property-based invariants for scheduler and packing decisions.
     "hypothesis>=6.100.0",
     # coverage ratchet: CI fails when total coverage drops below the recorded

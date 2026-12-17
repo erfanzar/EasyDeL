@@ -3,14 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Pure team-governance decisions: fleet rules, approval holds and borrow/reclaim.
-
-Nothing here reads storage or talks to a provider. The service layer collects
-the facts (who submitted, which pools a spec names, who is running what) and
-asks these functions for a verdict, so every rule is deterministic, auditable
-and testable without a plane. In particular, *who may take capacity from whom*
-is decided here by arithmetic, never by a person's or a model's judgement.
-"""
+"""Pure team-governance decisions: fleet rules, approval holds and borrow/reclaim."""
 
 from __future__ import annotations
 
@@ -34,22 +27,14 @@ from eyvan.records import (
     WorkloadState,
 )
 
-#: The request-detail key linking a system-filed approval request to the
-#: workload it holds. Only admission sets it; user-filed requests may not.
 HELD_WORKLOAD_KEY: tp.Final = "held_workload_id"
-
-#: Admission verdicts.
 ADMIT: tp.Final = "admit"
 HOLD: tp.Final = "hold"
 REFUSE: tp.Final = "refuse"
-
-#: Submission operations that create one top-level job a person can approve as
-#: a unit. Anything else (batch tasks, DAG nodes, group members, in-job
-#: children, coordinators) is refused rather than held over the threshold:
-#: those are released by their own machinery, which would bypass a hold.
 HOLDABLE_OPERATIONS = frozenset({"workload.submit", "workload.submit_pool", "workload.submit_pool_callable"})
-
+CALLABLE_NEEDS_CAP = "ask a fleet admin to set a positive quota for each resource your callable reserves"
 _BAND_RANK: Mapping[str, int] = {band.value: index for index, band in enumerate(PriorityBand)}
+_FINISHED_STATES = frozenset({WorkloadState.SUCCEEDED, WorkloadState.FAILED, WorkloadState.CANCELLED})
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,12 +51,13 @@ class QuotaUnits:
 
 def requested_units(spec: WorkloadDefinition) -> QuotaUnits:
     """Scale the actual reservation, not a kind inferred from an accelerator name."""
-
-    count = spec.gang.replicas * spec.cell_group_count
-    if spec.worker_resource_scope == "per_worker":
-        count *= spec.worker_count
-    resources = spec.gang.per_replica
-    return QuotaUnits(Fraction(str(resources.cpu)) * count, resources.gpu * count, resources.tpu * count)
+    count = (
+        spec.gang.replicas
+        * spec.cell_group_count
+        * (spec.worker_count if spec.worker_resource_scope == "per_worker" else 1)
+    )
+    r = spec.gang.per_replica
+    return QuotaUnits(Fraction(str(r.cpu)) * count, r.gpu * count, r.tpu * count)
 
 
 def requested_tpu_units(spec: WorkloadDefinition) -> int:
@@ -80,7 +66,6 @@ def requested_tpu_units(spec: WorkloadDefinition) -> int:
 
 def has_approval_gate(workload: WorkloadRecord) -> bool:
     """Only a top-level non-coordinator uses the schedulable gate for approval."""
-
     return (
         not workload.schedulable
         and workload.parent_workload_id is None
@@ -91,11 +76,9 @@ def has_approval_gate(workload: WorkloadRecord) -> bool:
 
 def targeted_pool_ids(spec: WorkloadDefinition) -> tuple[str, ...]:
     """Return the pool ids a spec is pinned to (primary first), or ``()`` for a generic spec."""
-
     primary = spec.required_labels.get(POOL_LABEL) or ""
     alternates = spec.required_labels.get(POOL_ALTERNATES_LABEL) or ""
-    ordered = [primary, *(value.strip() for value in alternates.split(","))]
-    return tuple(dict.fromkeys(value for value in ordered if value))
+    return tuple(dict.fromkeys(v for v in (primary, *(x.strip() for x in alternates.split(","))) if v))
 
 
 class RuleUnchanged(Enum):
@@ -104,54 +87,37 @@ class RuleUnchanged(Enum):
     UNCHANGED = "unchanged"
 
 
-#: Passed for a rule the caller did not mention; ``None`` still clears a rule.
 RULE_UNCHANGED: tp.Final = RuleUnchanged.UNCHANGED
 
 
 def enabled_fleet_admins(users: Iterable[UserRecord], grants: Iterable[RoleGrantRecord], moment: datetime) -> set[str]:
     """Return the enabled accounts holding an active ``fleet_admin`` grant."""
-
-    enabled = {user.subject for user in users if not user.disabled}
+    enabled = {u.subject for u in users if not u.disabled}
     return {
-        record.subject
-        for record in grants
-        if record.subject in enabled and record.grant.role is Role.FLEET_ADMIN and record.active_at(moment)
+        g.subject for g in grants if g.subject in enabled and g.grant.role is Role.FLEET_ADMIN and g.active_at(moment)
     }
-
-
-#: Workload states that no longer hold or wait for capacity.
-_FINISHED_STATES = frozenset({WorkloadState.SUCCEEDED, WorkloadState.FAILED, WorkloadState.CANCELLED})
-
-#: Refusal shown to a plain ``user`` who submits a callable before a cap exists.
-CALLABLE_NEEDS_CAP = "ask a fleet admin to set a positive quota for each resource your callable reserves"
 
 
 def team_tier(trusted: bool, grants: Iterable[RoleGrantRecord], moment: datetime) -> TeamTier:
     """Derive an account's tier: an active ``fleet_admin`` grant, else its ``trusted`` flag, else ``user``."""
-
-    if any(record.grant.role is Role.FLEET_ADMIN and record.active_at(moment) for record in grants):
+    if any(g.grant.role is Role.FLEET_ADMIN and g.active_at(moment) for g in grants):
         return TeamTier.ADMIN
     return TeamTier.TRUSTED if trusted else TeamTier.USER
 
 
 def units_in_use(workloads: Iterable[WorkloadRecord], subject: str, *, exclude_id: str | None = None) -> QuotaUnits:
-    """Return the units ``subject`` has in use or queued, across every org and project.
-
-    Every unfinished workload counts -- pending (held or not), admitted, leased,
-    dispatching, running, checkpointing and cancelling -- except coordinators
-    (batch, DAG, group and service parents), which hold no capacity themselves:
-    their children are counted instead, so a batch is not counted twice.
-    """
-
-    live = (
-        requested_units(workload.spec)
-        for workload in workloads
-        if workload.created_by == subject
-        and workload.state not in _FINISHED_STATES
-        and workload.coordination_kind is None
-        and workload.id != exclude_id
+    """Return the units ``subject`` has in use or queued, across every org and project."""
+    return sum(
+        (
+            requested_units(w.spec)
+            for w in workloads
+            if w.created_by == subject
+            and w.state not in _FINISHED_STATES
+            and w.coordination_kind is None
+            and w.id != exclude_id
+        ),
+        start=QuotaUnits(),
     )
-    return sum(live, start=QuotaUnits())
 
 
 def tpu_units_in_use(workloads: Iterable[WorkloadRecord], subject: str, *, exclude_id: str | None = None) -> int:
@@ -159,12 +125,7 @@ def tpu_units_in_use(workloads: Iterable[WorkloadRecord], subject: str, *, exclu
 
 
 def tpu_cap_refusal(max_tpu_units: int | None, in_use: int, requested: int) -> str | None:
-    """Return why a request breaks a hard TPU cap, or ``None`` when it fits (or there is no cap).
-
-    A request for no TPU units never breaks it: it cannot raise TPU usage, even
-    for someone already over a cap an admin has since lowered.
-    """
-
+    """Return why a request breaks a hard TPU cap, or ``None`` when it fits."""
     return UserRules(max_tpu_units=max_tpu_units).cap_refusal(QuotaUnits(tpu=in_use), QuotaUnits(tpu=requested))
 
 
@@ -199,8 +160,7 @@ class UserRules:
         )
 
     def approval_reason(self, tpu_units: int) -> str | None:
-        threshold = self.approval_tpu_threshold
-        if threshold is None or tpu_units <= threshold:
+        if (threshold := self.approval_tpu_threshold) is None or tpu_units <= threshold:
             return None
         return f"asks for {tpu_units} TPU units, above your approval threshold of {threshold}"
 
@@ -212,14 +172,12 @@ class UserRules:
         if not pinned:
             return f"your account may only submit to fleet(s) {permitted}; name one"
         targets = set(fleets)
-        outside = sorted(targets - allowed)
-        if outside or not targets:
+        if (outside := sorted(targets - allowed)) or not targets:
             return f"your account may not submit to fleet {', '.join(outside or ['(unknown)'])}; allowed: {permitted}"
         return None
 
     def callable_refusal(self, requested: QuotaUnits | None) -> str | None:
         """An upload (no spec yet) needs some allowance; execution needs all it reserves."""
-
         caps = self.caps
         if requested is None:
             return None if any(cap is not None and cap > 0 for cap in caps.values()) else CALLABLE_NEEDS_CAP
@@ -227,14 +185,14 @@ class UserRules:
         if not needed:
             return "callable has no resolved CPU, GPU or TPU reservation"
         for name in needed:
-            cap = caps[name]
-            if cap is None or cap <= 0:
+            if (cap := caps[name]) is None or cap <= 0:
                 return f"{name.upper()} quota required: {CALLABLE_NEEDS_CAP}"
         return None
 
     def cap_refusal(self, in_use: QuotaUnits, requested: QuotaUnits) -> str | None:
         for name, cap in self.caps.items():
-            used, extra = getattr(in_use, name), getattr(requested, name)
+            used = getattr(in_use, name)
+            extra = getattr(requested, name)
             if cap is not None and extra > 0 and used + extra > cap:
                 unit = name.upper()
                 return f"{unit} quota: you have {used} of {cap} {unit} units in use or queued; this job asks for {extra}"
@@ -242,17 +200,7 @@ class UserRules:
 
 
 def effective_can_borrow(rules: UserRules, tier: TeamTier) -> bool:
-    """Return whether an account may borrow idle TPU capacity above its guarantee.
-
-    * Explicit ``rules.can_borrow`` (``True`` or ``False``) always wins.
-    * When ``None``: ``admin`` and ``trusted`` tiers may borrow idle capacity.
-    * A plain ``user`` with an explicit ``guaranteed_tpu_units`` (including ``0``)
-      stays within their own guarantee unless granted ``can_borrow=True`` or an
-      explicit ``max_tpu_units > guaranteed_tpu_units``.
-    * A plain ``user`` with no ``guaranteed_tpu_units`` (``None``) keeps the
-      existing unrestricted borrowing behaviour (bounded only by ``max_tpu_units``).
-    """
-
+    """Return whether an account may borrow idle TPU capacity above its guarantee."""
     if rules.can_borrow is not None:
         return rules.can_borrow
     if tier in {TeamTier.ADMIN, TeamTier.TRUSTED}:
@@ -262,14 +210,8 @@ def effective_can_borrow(rules: UserRules, tier: TeamTier) -> bool:
     return True
 
 
-def borrow_cap_refusal(
-    rules: UserRules,
-    tier: TeamTier,
-    in_use: QuotaUnits,
-    requested: QuotaUnits,
-) -> str | None:
+def borrow_cap_refusal(rules: UserRules, tier: TeamTier, in_use: QuotaUnits, requested: QuotaUnits) -> str | None:
     """Return why a TPU request exceeds non-borrowing guaranteed capacity, or ``None``."""
-
     if requested.tpu <= 0 or effective_can_borrow(rules, tier):
         return None
     guarantee = rules.guaranteed_tpu_units or 0
@@ -301,24 +243,8 @@ def admission_verdict(
     top_level: bool,
     exempt_from_approval: bool = False,
 ) -> AdmissionVerdict:
-    """Decide admit / hold / refuse for one submission.
-
-    Hard caps need live owner-wide usage and are decided by ``UserRules.cap_refusal``
-    inside the submitting transaction.
-
-    Args:
-        rules: the submitter's rules.
-        tpu_units: what the submission holds while running (``requested_tpu_units``).
-        fleets: fleet names of every pool the spec may land on.
-        pinned: whether the spec names pools at all; a generic spec can land anywhere.
-        operation: the submission operation name.
-        top_level: whether this is a schedulable job with no parent.
-        exempt_from_approval: the ``admin`` and ``trusted`` tiers are never held
-            for approval, whatever their threshold says.
-    """
-
-    fleet_refusal = rules.fleet_refusal(fleets, pinned=pinned)
-    if fleet_refusal is not None:
+    """Decide admit / hold / refuse for one submission."""
+    if (fleet_refusal := rules.fleet_refusal(fleets, pinned=pinned)) is not None:
         return AdmissionVerdict(REFUSE, fleet_refusal, tpu_units, "fleet")
     reason = rules.approval_reason(tpu_units)
     if exempt_from_approval or reason is None:
@@ -334,9 +260,6 @@ def admission_verdict(
     )
 
 
-# ---------------------------------------------------------------- borrow/reclaim
-
-
 @dataclass(frozen=True, slots=True)
 class RunningJob:
     """One running workload as the reclaim rule sees it."""
@@ -346,13 +269,9 @@ class RunningJob:
     tpu_units: int
     priority_band: str
     started_order: int
-    """Higher means started later; ties broken by ``workload_id``."""
     reclaimable: bool = True
-    """Counts toward usage either way; only a running job can actually be taken."""
     pool_ids: tuple[str, ...] | None = None
-    """Capacity pool IDs currently backing this running job, if known."""
     accelerator_type: str | None = None
-    """Accelerator shape currently backing this running job, if known."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,23 +294,6 @@ def usage_by_subject(jobs: Iterable[RunningJob]) -> dict[str, int]:
     return usage
 
 
-def _job_matches_target(
-    job: RunningJob,
-    *,
-    compatible_pools: frozenset[str] | None,
-    required_accel: str | None,
-) -> bool:
-    """Return whether reclaiming ``job`` frees capacity compatible with the requester's shape."""
-
-    if compatible_pools is not None:
-        job_pools = job.pool_ids or ()
-        return any(pool_id in compatible_pools for pool_id in job_pools)
-    if required_accel is not None:
-        job_accel = (job.accelerator_type or "").strip().lower()
-        return job_accel == required_accel
-    return True
-
-
 def plan_reclaim(
     requester: str,
     needed_tpu_units: int,
@@ -401,27 +303,7 @@ def plan_reclaim(
     compatible_pool_ids: Iterable[str] | None = None,
     required_accelerator_type: str | None = None,
 ) -> ReclaimPlan:
-    """Return the deterministic reclaim plan for ``requester`` asking for ``needed_tpu_units``.
-
-    The rule:
-
-    * A person's *guarantee* is their ``guaranteed_tpu_units``; capacity they
-      use above it is **borrowed**. Someone with no guarantee is guaranteed 0,
-      so everything they run is borrowed.
-    * A requester may reclaim only while their usage plus the request stays
-      within their own guarantee. Reclaiming never lets anyone exceed theirs.
-    * Only borrowed capacity is taken, and never from the requester. A
-      borrower is never pushed below their own guarantee.
-    * When ``compatible_pool_ids`` or ``required_accelerator_type`` is supplied,
-      only borrowed victims running on compatible pools/accelerators are
-      selected so reclaiming capacity can actually place the requester's shape.
-    * Victims come from the most-over-guarantee borrower first; within a
-      borrower, the lowest priority band, then the most recently started job,
-      then the workload id. Same inputs, same plan.
-    * The plan must free at least ``needed_tpu_units``; otherwise it is refused
-      and takes nothing, so a partial reclaim never strands half a request.
-    """
-
+    """Return the deterministic reclaim plan for ``requester`` asking for ``needed_tpu_units``."""
     if needed_tpu_units <= 0:
         return ReclaimPlan(False, "ask for a positive number of TPU units")
     usage = usage_by_subject(jobs)
@@ -445,44 +327,41 @@ def plan_reclaim(
             own_usage,
             guarantee,
         )
-    compat_pools: frozenset[str] | None = None
-    if compatible_pool_ids is not None:
-        compat_pools = frozenset(pool_id.strip() for pool_id in compatible_pool_ids if pool_id and pool_id.strip())
+    compat_pools = (
+        frozenset(p.strip() for p in compatible_pool_ids if p and p.strip()) if compatible_pool_ids is not None else None
+    )
     req_accel = (
         required_accelerator_type.strip().lower()
         if isinstance(required_accelerator_type, str) and required_accelerator_type.strip()
         else None
     )
     borrowed = {
-        subject: used - guarantees.get(subject, 0)
-        for subject, used in usage.items()
-        if subject != requester and used > guarantees.get(subject, 0)
+        s: used - guarantees.get(s, 0) for s, used in usage.items() if s != requester and used > guarantees.get(s, 0)
     }
-    order = sorted(borrowed, key=lambda subject: (-borrowed[subject], subject))
+    by_subject: dict[str, list[RunningJob]] = {}
+    for job in jobs:
+        if not (job.subject in borrowed and job.tpu_units > 0 and job.reclaimable):
+            continue
+        if compat_pools is not None and not any(pid in compat_pools for pid in (job.pool_ids or ())):
+            continue
+        if compat_pools is None and req_accel is not None and (job.accelerator_type or "").strip().lower() != req_accel:
+            continue
+        by_subject.setdefault(job.subject, []).append(job)
+
     remaining = dict(borrowed)
-    victims: list[str] = []
+    victims = []
     freed = 0
-    for subject in order:
-        candidates = sorted(
-            (
-                job
-                for job in jobs
-                if job.subject == subject
-                and job.tpu_units > 0
-                and job.reclaimable
-                and _job_matches_target(job, compatible_pools=compat_pools, required_accel=req_accel)
-            ),
-            key=lambda job: (_BAND_RANK.get(job.priority_band, 0), -job.started_order, job.workload_id),
-        )
-        for job in candidates:
+    for subject in sorted(borrowed, key=lambda s: (-borrowed[s], s)):
+        for job in sorted(
+            by_subject.get(subject, ()),
+            key=lambda j: (_BAND_RANK.get(j.priority_band, 0), -j.started_order, j.workload_id),
+        ):
             if freed >= needed_tpu_units:
                 break
-            if job.tpu_units > remaining[subject]:
-                # Taking it would push the borrower below their own guarantee.
-                continue
-            victims.append(job.workload_id)
-            remaining[subject] -= job.tpu_units
-            freed += job.tpu_units
+            if job.tpu_units <= remaining[subject]:
+                victims.append(job.workload_id)
+                remaining[subject] -= job.tpu_units
+                freed += job.tpu_units
         if freed >= needed_tpu_units:
             break
     if freed < needed_tpu_units:

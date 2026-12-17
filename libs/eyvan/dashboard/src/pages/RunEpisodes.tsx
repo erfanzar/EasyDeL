@@ -3,60 +3,41 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useState } from "react";
+import { useMemo } from "react";
 import { LazyLineChart } from "../components/charts/LazyLineChart";
-import { EmptyState } from "../components/EmptyState";
-import { LoadingState } from "../components/PageState";
-import { TrackingState } from "../components/TrackingState";
-import type {
-  EpisodeBreakdownOptions,
-  EpisodeBreakdownResponse,
-  EpisodeCurveOptions,
-  EpisodeCurveResponse,
-  EpisodeKind,
-  RunDetail,
-  RunEpisode,
-  RunEpisodesOptions,
-  RunEpisodesResponse,
-  RunSeries,
-} from "../types";
+import * as U from "../components/ui";
+import type * as T from "../types";
 import { RunHistogram, type HistogramLoader } from "./RunHistograms";
 
 export interface EpisodeLoaders {
-  loadEpisodes: (id: string, options: RunEpisodesOptions, signal: AbortSignal) => Promise<RunEpisodesResponse>;
-  loadEpisodeCurve: (id: string, options: EpisodeCurveOptions, signal: AbortSignal) => Promise<EpisodeCurveResponse>;
+  loadEpisodes: (id: string, opts: T.RunEpisodesOptions, s: AbortSignal) => Promise<T.RunEpisodesResponse>;
+  loadEpisodeCurve: (id: string, opts: T.EpisodeCurveOptions, s: AbortSignal) => Promise<T.EpisodeCurveResponse>;
   loadEpisodeBreakdown: (
     id: string,
-    options: EpisodeBreakdownOptions,
-    signal: AbortSignal,
-  ) => Promise<EpisodeBreakdownResponse>;
+    opts: T.EpisodeBreakdownOptions,
+    s: AbortSignal,
+  ) => Promise<T.EpisodeBreakdownResponse>;
 }
 
-const EPISODES_PAGE_SIZE = 50;
+const PAGE = 50;
+const fmt = (v: number | null | undefined, d = 1) => U.fmtNum(v, d, "unknown");
+const pct = (v: number | null) => U.fmtPct(v, 1, "unknown");
+const median = (vals: number[]) => {
+  if (!vals.length) return null;
+  const s = [...vals].sort((a, b) => a - b);
+  return (s[Math.floor((s.length - 1) / 2)] + s[Math.ceil((s.length - 1) / 2)]) / 2;
+};
 
-const fmt = (value: number | null | undefined, digits = 1) =>
-  value == null || !Number.isFinite(value)
-    ? "unknown"
-    : value.toLocaleString(undefined, { maximumFractionDigits: digits });
-const percent = (value: number | null) => (value === null ? "unknown" : `${fmt(value * 100)}%`);
-
-function median(values: number[]) {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.ceil((sorted.length - 1) / 2)]) / 2;
-}
-
-function EpisodeChart({ curve, dots }: { curve: EpisodeCurveResponse; dots?: Array<[number, number]> }) {
-  const series: RunSeries = {
-    key: `episode/${curve.metric}`,
-    rank: 0,
-    total: curve.total,
-    nonfinite: curve.nonfinite,
-    downsampled: true,
-    attempts: [],
-    replayed: [],
-    points: curve.buckets.map((bucket) => [bucket.x, bucket.p50, bucket.p5, bucket.p95]),
-  };
+function EpisodeChart({ curve, dots }: { curve: T.EpisodeCurveResponse; dots?: Array<[number, number]> }) {
+  const series = useMemo(
+    () =>
+      U.mkSeries(
+        `episode/${curve.metric}`,
+        curve.buckets.map((b) => [b.x, b.p50, b.p5, b.p95]),
+        { total: curve.total, nonfinite: curve.nonfinite, downsampled: true },
+      ),
+    [curve],
+  );
   return (
     <>
       <LazyLineChart series={series} percentiles={curve.buckets} dots={dots} x={curve.x} smoothing={0} />
@@ -70,185 +51,180 @@ function EpisodeChart({ curve, dots }: { curve: EpisodeCurveResponse; dots?: Arr
   );
 }
 
-export function RunEpisodes({
-  run,
-  loadEpisodes,
-  loadEpisodeCurve,
-  loadEpisodeBreakdown,
-  loadHistograms,
-  revision,
-  onRetry,
-}: EpisodeLoaders & {
-  run: RunDetail;
-  loadHistograms?: HistogramLoader;
-  revision: number;
-  onRetry: () => void;
-}) {
-  const [kind, setKind] = useState<EpisodeKind>("train");
-  const [env, setEnv] = useState("");
-  const [x, setX] = useState("step");
-  const [includeReplayed, setIncludeReplayed] = useState(false);
-  const [offset, setOffset] = useState(0);
-  const query = JSON.stringify([run.run_id, kind, env, x, includeReplayed, offset]);
-  const [result, setResult] = useState<{
-    query: string;
-    data?: {
-      returns: EpisodeCurveResponse;
-      lengths: EpisodeCurveResponse;
-      breakdown: EpisodeBreakdownResponse;
-      list: RunEpisodesResponse;
-      evalEpisodes: RunEpisode[];
+const EVAL_COLS: U.DataColumn<T.EpisodeBreakdownResponse["evals"][number]>[] = [
+  U.col("ckpt", "Checkpoint", (e) => e.checkpoint ?? "unlabelled"),
+  U.col("step", "Step", (e) => fmt(e.step, 0), "numeric"),
+  U.col("pol", "Policy version", (e) => fmt(e.policy_version, 0), "numeric"),
+  U.col("cnt", "Episodes", (e) => e.count, "numeric"),
+  U.col(
+    "ret",
+    "Return ± std",
+    (e) => (
+      <>
+        {fmt(e.mean_return)} <span className="unknown-value">± {fmt(e.std_return)}</span>
+      </>
+    ),
+    "numeric",
+  ),
+  U.col("ok", "Success", (e) => (
+    <div className="eval-success">
+      {e.success_rate !== null && (
+        <span className="eval-progress">
+          <i style={{ width: `${Math.max(0, Math.min(100, e.success_rate * 100))}%` }} />
+        </span>
+      )}
+      {pct(e.success_rate)}
+    </div>
+  )),
+  U.col("len", "Length", (e) => fmt(e.mean_length, 0), "numeric"),
+  U.col("best", "Best", (e) => e.best && <span className="eval-star">★ best</span>),
+];
+
+const BASE_EP_COLS: U.DataColumn<T.RunEpisode>[] = [
+  U.col("step", "Step", (e) => fmt(e.step, 0), "numeric"),
+  U.col("kind", "Kind", (e) => e.kind),
+  U.col("actor", "Actor", (e) => e.actor ?? "unknown"),
+  U.col("env", "Environment", (e) => e.env ?? "unknown"),
+  U.col("ret", "Return", (e) => (typeof e.ret === "number" ? fmt(e.ret) : e.ret), "numeric"),
+  U.col("len", "Length", (e) => fmt(e.length, 0), "numeric"),
+  U.col("ok", "Success", (e) => (e.success === null ? "unknown" : e.success ? "yes" : "no")),
+  U.col("att", "Attempt / rank", (e) => `a.${e.attempt} / r.${e.rank}`),
+  U.col("rep", "Replay", (e) => (e.replayed ? "replayed" : "—")),
+];
+
+const EXTRA_EP_COL = U.col<T.RunEpisode>("extra", "Details", (ep) => {
+  const entries = Object.entries(ep.extra ?? {});
+  return (
+    <div className="reward-pills">
+      {entries.length
+        ? entries.map(([k, v]) => (
+            <span key={k} className="run-tag">
+              {k} {typeof v === "number" ? fmt(v, 3) : String(v)}
+            </span>
+          ))
+        : U.DASH}
+    </div>
+  );
+});
+
+export function RunEpisodes(p: EpisodeLoaders & U.RunSubProps & { loadHistograms?: HistogramLoader }) {
+  const { run, loadEpisodes, loadEpisodeCurve, loadEpisodeBreakdown, loadHistograms, revision, onRetry } = p;
+  const [st, patch] = U.usePatch({ kind: "train" as T.EpisodeKind, env: "", x: "step", replayed: false, offset: 0 });
+
+  const res = U.useQuery(
+    async (s) => {
+      const opts = { kind: st.kind, x: st.x, points: 200, ...(st.env ? { env: st.env } : {}) };
+      const [returns, lengths, breakdown, list, evals] = await Promise.all([
+        loadEpisodeCurve(run.run_id, { ...opts, metric: "return" }, s),
+        loadEpisodeCurve(run.run_id, { ...opts, metric: "length" }, s),
+        loadEpisodeBreakdown(run.run_id, { kind: st.kind, last: 200 }, s),
+        loadEpisodes(
+          run.run_id,
+          {
+            kind: st.kind,
+            ...(st.env ? { env: st.env } : {}),
+            limit: PAGE,
+            ...(st.offset > 0 ? { offset: st.offset } : {}),
+            includeReplayed: st.replayed,
+          },
+          s,
+        ),
+        st.x !== "step" && st.x !== "time" && !st.env
+          ? loadEpisodes(run.run_id, { kind: "eval", limit: 1000 }, s)
+          : Promise.resolve({ episodes: [] as T.RunEpisode[] }),
+      ]);
+      return { returns, lengths, breakdown, list, evalEpisodes: evals.episodes };
+    },
+    [run.run_id, st.kind, st.env, st.x, st.replayed, st.offset, loadEpisodes, loadEpisodeCurve, loadEpisodeBreakdown],
+    { rev: revision, keep: false },
+  );
+
+  const axes = useMemo(() => [...new Set(["step", "time", ...(run.episode_axes ?? [])])], [run.episode_axes]);
+  const derived = useMemo(() => {
+    if (!res.data) return null;
+    const { breakdown, evalEpisodes, list } = res.data;
+    const vals = breakdown.actors.flatMap((a) => (a.mean_return === null ? [] : [a.mean_return]));
+    const med = median(vals),
+      low = vals.length ? Math.min(...vals) : null,
+      high = vals.length ? Math.max(...vals) : null;
+    const isOut = (v: number | null) => v !== null && med !== null && v < med - Math.max(3, Math.abs(med) * 0.25);
+    const byCkpt = new Map<string, T.RunEpisode>(),
+      byPol = new Map<number, T.RunEpisode>(),
+      byStep = new Map<number, T.RunEpisode>();
+    if (!st.env && st.x !== "step" && st.x !== "time") {
+      for (const ep of evalEpisodes) {
+        if (ep.replayed) continue;
+        if (ep.checkpoint !== null && !byCkpt.has(ep.checkpoint)) byCkpt.set(ep.checkpoint, ep);
+        if (ep.policy_version !== null && !byPol.has(ep.policy_version)) byPol.set(ep.policy_version, ep);
+        if (ep.step !== null && !byStep.has(ep.step)) byStep.set(ep.step, ep);
+      }
+    }
+    const dots: Array<[number, number]> = st.env
+      ? []
+      : breakdown.evals.flatMap((ev) => {
+          const rec =
+            st.x === "step" || st.x === "time"
+              ? undefined
+              : ev.checkpoint !== null
+                ? byCkpt.get(ev.checkpoint)
+                : ev.policy_version !== null
+                  ? byPol.get(ev.policy_version)
+                  : ev.step !== null
+                    ? byStep.get(ev.step)
+                    : undefined;
+          const vx = st.x === "step" ? ev.step : st.x === "time" ? ev.first_t : rec?.x[st.x];
+          return vx != null && Number.isFinite(vx) && ev.mean_return !== null ? [[vx, ev.mean_return]] : [];
+        });
+    const rows = list.episodes.filter((ep) => st.replayed || !ep.replayed).slice(0, PAGE);
+    return {
+      low,
+      high,
+      isOut,
+      outliers: breakdown.actors.filter((a) => isOut(a.mean_return)),
+      dots,
+      rows,
+      hasExtra: rows.some((ep) => ep.extra && Object.keys(ep.extra).length > 0),
     };
-    error?: Error;
-  } | null>(null);
+  }, [res.data, st.env, st.x, st.replayed]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    const options = { kind, x, points: 200, ...(env ? { env } : {}) };
-    Promise.all([
-      loadEpisodeCurve(run.run_id, { ...options, metric: "return" }, controller.signal),
-      loadEpisodeCurve(run.run_id, { ...options, metric: "length" }, controller.signal),
-      loadEpisodeBreakdown(run.run_id, { kind, last: 200 }, controller.signal),
-      loadEpisodes(
-        run.run_id,
-        {
-          kind,
-          ...(env ? { env } : {}),
-          limit: EPISODES_PAGE_SIZE,
-          ...(offset > 0 ? { offset } : {}),
-          includeReplayed,
-        },
-        controller.signal,
-      ),
-      // Breakdown has step/time but no custom axes. Only plot actual logged
-      // axis values, never infer env_steps from a workload-specific ratio.
-      x !== "step" && x !== "time" && !env
-        ? loadEpisodes(run.run_id, { kind: "eval", limit: 1000 }, controller.signal)
-        : Promise.resolve({ episodes: [] } as Pick<RunEpisodesResponse, "episodes">),
-    ])
-      .then(([returns, lengths, breakdown, list, evals]) => {
-        if (!controller.signal.aborted)
-          setResult({ query, data: { returns, lengths, breakdown, list, evalEpisodes: evals.episodes } });
-      })
-      .catch((reason: unknown) => {
-        if (!controller.signal.aborted)
-          setResult((prev) =>
-            prev?.query === query && prev.data
-              ? prev
-              : { query, error: reason instanceof Error ? reason : new Error("Unable to load episodes") },
-          );
-      });
-    return () => controller.abort();
-  }, [
-    run.run_id,
-    kind,
-    env,
-    x,
-    includeReplayed,
-    offset,
-    query,
-    loadEpisodes,
-    loadEpisodeCurve,
-    loadEpisodeBreakdown,
-    revision,
-  ]);
-
+  const epCols = useMemo(
+    () => (derived?.hasExtra ? [...BASE_EP_COLS, EXTRA_EP_COL] : BASE_EP_COLS),
+    [derived?.hasExtra],
+  );
   const filters = (
     <div className="tracking-toolbar">
-      <label>
-        Kind{" "}
-        <select
-          aria-label="Episode kind"
-          value={kind}
-          onChange={(event) => {
-            setKind(event.target.value as EpisodeKind);
-            setOffset(0);
-          }}
-        >
-          <option value="train">train</option>
-          <option value="eval">eval</option>
-        </select>
-      </label>
-      <label>
-        Environment{" "}
-        <select
-          aria-label="Episode environment"
-          value={env}
-          onChange={(event) => {
-            setEnv(event.target.value);
-            setOffset(0);
-          }}
-        >
-          <option value="">All environments</option>
-          {run.envs?.map((envName) => (
-            <option key={envName} value={envName}>
-              {envName}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        X axis{" "}
-        <select aria-label="Episode X axis" value={x} onChange={(event) => setX(event.target.value)}>
-          {[...new Set(["step", "time", ...(run.episode_axes ?? [])])].map((axis) => (
-            <option key={axis} value={axis}>
-              {axis}
-            </option>
-          ))}
-        </select>
-      </label>
+      {U.sel("Kind", st.kind, (v) => patch({ kind: v as T.EpisodeKind, offset: 0 }), ["train", "eval"], {
+        aria: "Episode kind",
+      })}
+      {U.sel(
+        "Environment",
+        st.env,
+        (env) => patch({ env, offset: 0 }),
+        [["", "All environments"], ...(run.envs ?? [])],
+        {
+          aria: "Episode environment",
+        },
+      )}
+      {U.sel("X axis", st.x, (x) => patch({ x }), axes, { aria: "Episode X axis" })}
       <span>Train actors · eval workers · percentile bands</span>
     </div>
   );
 
-  if (result?.query !== query)
+  const gate = U.trackingGate(res, "Loading episodes", onRetry);
+  if (gate || !derived)
     return (
       <>
         {filters}
-        <LoadingState label="Loading episodes" />
-      </>
-    );
-  if (result.error)
-    return (
-      <>
-        {filters}
-        <TrackingState error={result.error} onRetry={onRetry} />
+        {gate}
       </>
     );
 
-  const data = result.data!;
-  const { breakdown, returns, lengths } = data;
+  const { breakdown, returns, lengths, list } = res.data!,
+    { low, high, isOut, outliers, dots, rows } = derived;
   const replayed = Math.max(returns.replayed_excluded, lengths.replayed_excluded, breakdown.replayed_excluded);
-  const actorValues = breakdown.actors.flatMap((actor) => (actor.mean_return === null ? [] : [actor.mean_return]));
-  const actorMedian = median(actorValues);
-  const low = actorValues.length ? Math.min(...actorValues) : null;
-  const high = actorValues.length ? Math.max(...actorValues) : null;
-  const outlier = (value: number | null) =>
-    value !== null && actorMedian !== null && value < actorMedian - Math.max(3, Math.abs(actorMedian) * 0.25);
-  const dots: Array<[number, number]> = env
-    ? []
-    : breakdown.evals.flatMap((evaluation) => {
-        const record = data.evalEpisodes.find(
-          (episode) =>
-            !episode.replayed &&
-            (evaluation.checkpoint !== null
-              ? episode.checkpoint === evaluation.checkpoint
-              : evaluation.policy_version !== null
-                ? episode.policy_version === evaluation.policy_version
-                : episode.step === evaluation.step),
-        );
-        const value = x === "step" ? evaluation.step : x === "time" ? evaluation.first_t : record?.x[x];
-        return value != null && Number.isFinite(value) && evaluation.mean_return !== null
-          ? [[value, evaluation.mean_return]]
-          : [];
-      });
-  const list = data.list.episodes.filter((episode) => includeReplayed || !episode.replayed);
-  const visibleRows = list.slice(0, EPISODES_PAGE_SIZE);
-  const hasExtraColumn = visibleRows.some((episode) => episode.extra && Object.keys(episode.extra).length > 0);
-  const histogramKey = run.hist_keys?.find((key) => key.includes("advantage"));
-  const maxLagCount = Math.max(1, ...breakdown.lag.counts);
-  const pageStart = visibleRows.length ? offset + 1 : 0;
-  const pageEnd = offset + visibleRows.length;
+  const histKey = run.hist_keys?.find((k) => k.includes("advantage")),
+    maxLag = Math.max(1, ...breakdown.lag.counts);
+  const empty = !returns.total && !lengths.total && !list.total && !breakdown.actors.length && !breakdown.evals.length;
 
   return (
     <div className="page-stack">
@@ -259,325 +235,202 @@ export function RunEpisodes({
           are retained.
         </p>
       )}
-      {returns.total === 0 &&
-      lengths.total === 0 &&
-      !data.list.total &&
-      !breakdown.actors.length &&
-      !breakdown.evals.length ? (
-        <EmptyState
-          title="No episodes yet"
-          detail="Log train and eval outcomes with run.episode() to populate this view."
-        />
+      {empty ? (
+        U.empty("No episodes yet", "Log train and eval outcomes with run.episode() to populate this view.")
       ) : (
         <>
           <div className="run-section-header">
             <h3>e.0 · episodes</h3>
             <span>
-              {env || "All environments"} · {kind}
+              {st.env || "All environments"} · {st.kind}
             </span>
           </div>
           <div className="run-chart-grid episode-grid">
-            <article className="run-chart-cell episode-return">
-              <div className="chart-cell-heading">
-                <span className="cell-index">e.01</span>
-                <h4>episode/return</h4>
-                <span>{kind}</span>
-              </div>
-              <EpisodeChart curve={returns} dots={dots} />
-              {x !== "step" && x !== "time" && breakdown.evals.length > dots.length && !env && (
-                <p className="episode-note">
-                  {breakdown.evals.length - dots.length} eval checkpoints lack a logged {x} value in the latest 1,000
-                  eval episodes; omitted from the overlay.
-                </p>
-              )}
-              {env && (
-                <p className="episode-note">
-                  Eval overlay omitted for environment-filtered curves; checkpoint aggregates below cover all
-                  environments.
-                </p>
-              )}
-            </article>
-            <article className="run-chart-cell" aria-label="Actors">
-              <div className="chart-cell-heading">
-                <span className="cell-index">e.02</span>
-                <h4>Actors · last 200 episodes each</h4>
-                <span>colour = return</span>
-              </div>
-              <p className="episode-note">{kind} · all environments</p>
-              {breakdown.actors.length ? (
-                <div className="actor-tiles">
-                  {breakdown.actors.map((actor) => {
-                    const warning = outlier(actor.mean_return);
-                    const intensity =
-                      actor.mean_return === null || low === null || high === null
-                        ? 0
-                        : high === low
-                          ? 45
-                          : 10 + ((actor.mean_return - low) / (high - low)) * 60;
-                    const title = `Actor ${actor.actor ?? "unknown"} · return ${fmt(actor.mean_return)} · lag ${fmt(actor.mean_lag)} · length ${fmt(actor.mean_length)} · ${actor.window} episodes · success ${percent(actor.success_rate)}${warning ? " · low-return outlier" : ""}`;
-                    return (
-                      <div
-                        key={actor.actor ?? "null"}
-                        data-testid="actor-tile"
-                        tabIndex={0}
-                        title={title}
-                        aria-label={title}
-                        className={`actor-tile${warning ? " actor-outlier" : ""}`}
-                        style={{ background: `color-mix(in srgb, var(--accent) ${intensity}%, transparent)` }}
-                      >
-                        <span className="actor-tile-label">{actor.actor ?? "?"}</span>
-                        {warning && (
-                          <span className="actor-tile-flag" aria-hidden="true">
-                            !
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="run-panel-empty">No actor statistics.</p>
-              )}
-              {breakdown.actors
-                .filter((actor) => outlier(actor.mean_return))
-                .map((actor) => (
-                  <p className="episode-note actor-warning" key={actor.actor ?? "null"}>
-                    Actor {actor.actor ?? "unknown"} · return {fmt(actor.mean_return)} · lag {fmt(actor.mean_lag)} ·
-                    low-return outlier
+            {U.chartCell(
+              "e.01",
+              "episode/return",
+              st.kind,
+              <>
+                <EpisodeChart curve={returns} dots={dots} />
+                {st.x !== "step" && st.x !== "time" && breakdown.evals.length > dots.length && !st.env && (
+                  <p className="episode-note">
+                    {breakdown.evals.length - dots.length} eval checkpoints lack a logged {st.x} value in the latest
+                    1,000 eval episodes; omitted from the overlay.
+                  </p>
+                )}
+                {st.env && (
+                  <p className="episode-note">
+                    Eval overlay omitted for environment-filtered curves; checkpoint aggregates below cover all
+                    environments.
+                  </p>
+                )}
+              </>,
+              { cls: "episode-return" },
+            )}
+            {U.chartCell(
+              "e.02",
+              "Actors · last 200 episodes each",
+              "colour = return",
+              <>
+                <p className="episode-note">{st.kind} · all environments</p>
+                {breakdown.actors.length ? (
+                  <div className="actor-tiles">
+                    {breakdown.actors.map((a) => {
+                      const warn = isOut(a.mean_return);
+                      const tint =
+                        a.mean_return === null || low === null || high === null
+                          ? 0
+                          : high === low
+                            ? 45
+                            : 10 + ((a.mean_return - low) / (high - low)) * 60;
+                      const title = `Actor ${a.actor ?? "unknown"} · return ${fmt(a.mean_return)} · lag ${fmt(a.mean_lag)} · length ${fmt(a.mean_length)} · ${a.window} episodes · success ${pct(a.success_rate)}${warn ? " · low-return outlier" : ""}`;
+                      return (
+                        <div
+                          key={a.actor ?? "null"}
+                          data-testid="actor-tile"
+                          tabIndex={0}
+                          title={title}
+                          aria-label={title}
+                          className={`actor-tile${warn ? " actor-outlier" : ""}`}
+                          style={{ background: `color-mix(in srgb, var(--accent) ${tint}%, transparent)` }}
+                        >
+                          <span className="actor-tile-label">{a.actor ?? "?"}</span>
+                          {warn && (
+                            <span className="actor-tile-flag" aria-hidden="true">
+                              !
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="run-panel-empty">No actor statistics.</p>
+                )}
+                {outliers.map((a) => (
+                  <p className="episode-note actor-warning" key={a.actor ?? "null"}>
+                    Actor {a.actor ?? "unknown"} · return {fmt(a.mean_return)} · lag {fmt(a.mean_lag)} · low-return
+                    outlier
                   </p>
                 ))}
-            </article>
-            <article className="run-chart-cell">
-              <div className="chart-cell-heading">
-                <span className="cell-index">e.03</span>
-                <h4>episode/length</h4>
-                <span>steps / turns</span>
-              </div>
-              <EpisodeChart curve={lengths} />
-            </article>
-            {histogramKey && loadHistograms && (
-              <article className="run-chart-cell">
-                <div className="chart-cell-heading">
-                  <span className="cell-index">e.04</span>
-                  <h4>{histogramKey} · histogram over time</h4>
-                  <span>distribution</span>
-                </div>
+              </>,
+              { aria: "Actors" },
+            )}
+            {U.chartCell("e.03", "episode/length", "steps / turns", <EpisodeChart curve={lengths} />)}
+            {histKey &&
+              loadHistograms &&
+              U.chartCell(
+                "e.04",
+                `${histKey} · histogram over time`,
+                "distribution",
                 <RunHistogram
                   runId={run.run_id}
-                  metricKey={histogramKey}
-                  x={x}
+                  metricKey={histKey}
+                  x={st.x}
                   loadHistograms={loadHistograms}
                   revision={revision}
                   onRetry={onRetry}
-                />
-              </article>
-            )}
-            <article className="run-chart-cell">
-              <div className="chart-cell-heading">
-                <span className="cell-index">e.05</span>
-                <h4>Actor lag</h4>
-                <span>learner − policy version</span>
-              </div>
-              {breakdown.lag.count ? (
-                <>
-                  <div
-                    className="lag-bars"
-                    role="img"
-                    aria-label="Actor policy lag, train episodes across all environments"
-                  >
-                    {breakdown.lag.counts.map((count, i) => (
-                      <div
-                        key={i}
-                        className="lag-column"
-                        title={`Lag ${i}: ${count} episodes (${percent(count / breakdown.lag.count)})`}
-                      >
-                        <span>{fmt(count, 0)}</span>
-                        <i
-                          data-testid="lag-bar"
-                          className={i >= 4 ? "lag-warning" : ""}
-                          style={{ height: `${count > 0 ? Math.max(2, (count / maxLagCount) * 110) : 0}px` }}
-                        />
-                        <span>{i}</span>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="chart-readout">
-                    <span className="actor-warning">≥16: {breakdown.lag.over}</span>
-                    <span>Negative: {breakdown.lag.negative}</span>
-                    <span>
-                      p50 {fmt(breakdown.lag.p50)} · p95 {fmt(breakdown.lag.p95)} · max {fmt(breakdown.lag.max)}
-                    </span>
-                  </div>
-                </>
-              ) : (
-                <p className="run-panel-empty">No paired policy / learner versions logged.</p>
+                />,
               )}
-              <p className="episode-note">Train · all environments · warning at ≥4 versions</p>
-            </article>
-            <section className="run-chart-cell episode-wide" aria-label="Eval checkpoints">
-              <div className="chart-cell-heading">
-                <span className="cell-index">e.06</span>
-                <h4>Eval · by checkpoint</h4>
-                <span>all environments</span>
-              </div>
-              {breakdown.evals.length ? (
-                <div className="table-scroll">
-                  <table className="data-table eval-table">
-                    <thead>
-                      <tr>
-                        <th>Checkpoint</th>
-                        <th>Step</th>
-                        <th>Policy version</th>
-                        <th>Episodes</th>
-                        <th>Return ± std</th>
-                        <th>Success</th>
-                        <th>Length</th>
-                        <th>Best</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {breakdown.evals.map((evaluation, i) => (
-                        <tr
-                          key={`${evaluation.checkpoint}-${evaluation.policy_version}-${evaluation.step}-${i}`}
-                          className={evaluation.best ? "eval-best" : undefined}
+            {U.chartCell(
+              "e.05",
+              "Actor lag",
+              "learner − policy version",
+              <>
+                {breakdown.lag.count ? (
+                  <>
+                    <div
+                      className="lag-bars"
+                      role="img"
+                      aria-label="Actor policy lag, train episodes across all environments"
+                    >
+                      {breakdown.lag.counts.map((c, i) => (
+                        <div
+                          key={i}
+                          className="lag-column"
+                          title={`Lag ${i}: ${c} episodes (${pct(c / breakdown.lag.count)})`}
                         >
-                          <td>{evaluation.checkpoint ?? "unlabelled"}</td>
-                          <td className="numeric">{fmt(evaluation.step, 0)}</td>
-                          <td className="numeric">{fmt(evaluation.policy_version, 0)}</td>
-                          <td className="numeric">{evaluation.count}</td>
-                          <td className="numeric">
-                            {fmt(evaluation.mean_return)}{" "}
-                            <span className="unknown-value">± {fmt(evaluation.std_return)}</span>
-                          </td>
-                          <td>
-                            <div className="eval-success">
-                              {evaluation.success_rate !== null && (
-                                <span className="eval-progress">
-                                  <i
-                                    style={{
-                                      width: `${Math.max(0, Math.min(100, evaluation.success_rate * 100))}%`,
-                                    }}
-                                  />
-                                </span>
-                              )}
-                              {percent(evaluation.success_rate)}
-                            </div>
-                          </td>
-                          <td className="numeric">{fmt(evaluation.mean_length, 0)}</td>
-                          <td>{evaluation.best && <span className="eval-star">★ best</span>}</td>
-                        </tr>
+                          <span>{fmt(c, 0)}</span>
+                          <i
+                            data-testid="lag-bar"
+                            className={i >= 4 ? "lag-warning" : ""}
+                            style={{ height: `${c > 0 ? Math.max(2, (c / maxLag) * 110) : 0}px` }}
+                          />
+                          <span>{i}</span>
+                        </div>
                       ))}
-                    </tbody>
-                  </table>
-                </div>
+                    </div>
+                    <div className="chart-readout">
+                      <span className="actor-warning">≥16: {breakdown.lag.over}</span>
+                      <span>Negative: {breakdown.lag.negative}</span>
+                      <span>
+                        p50 {fmt(breakdown.lag.p50)} · p95 {fmt(breakdown.lag.p95)} · max {fmt(breakdown.lag.max)}
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <p className="run-panel-empty">No paired policy / learner versions logged.</p>
+                )}
+                <p className="episode-note">Train · all environments · warning at ≥4 versions</p>
+              </>,
+            )}
+            {U.chartCell(
+              "e.06",
+              "Eval · by checkpoint",
+              "all environments",
+              breakdown.evals.length ? (
+                U.tbl(breakdown.evals, EVAL_COLS, (e, i) => `${e.checkpoint}-${e.policy_version}-${e.step}-${i}`, {
+                  rowCls: (e) => (e.best ? "eval-best" : undefined),
+                  cls: "eval-table",
+                })
               ) : (
                 <p className="run-panel-empty">No eval checkpoints yet.</p>
-              )}
-            </section>
+              ),
+              { cls: "episode-wide", aria: "Eval checkpoints", as: "section" },
+            )}
           </div>
         </>
       )}
-      <section className="panel data-panel" aria-label="Latest episodes">
-        <div className="panel-header">
-          <h2>Latest episodes</h2>
-          <label className="replayed-toggle">
-            <input
-              type="checkbox"
-              checked={includeReplayed}
-              onChange={(event) => {
-                setIncludeReplayed(event.target.checked);
-                setOffset(0);
-              }}
-            />
-            Include replayed episodes
-          </label>
-        </div>
-        {visibleRows.length ? (
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Step</th>
-                  <th>Kind</th>
-                  <th>Actor</th>
-                  <th>Environment</th>
-                  <th>Return</th>
-                  <th>Length</th>
-                  <th>Success</th>
-                  <th>Attempt / rank</th>
-                  <th>Replay</th>
-                  {hasExtraColumn && <th>Details</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {visibleRows.map((episode, i) => (
-                  <tr
-                    key={`${episode.attempt}-${episode.rank}-${episode.t}-${i}`}
-                    className={episode.replayed ? "episode-replayed" : undefined}
-                  >
-                    <td className="numeric">{fmt(episode.step, 0)}</td>
-                    <td>{episode.kind}</td>
-                    <td>{episode.actor ?? "unknown"}</td>
-                    <td>{episode.env ?? "unknown"}</td>
-                    <td className="numeric">{typeof episode.ret === "number" ? fmt(episode.ret) : episode.ret}</td>
-                    <td className="numeric">{fmt(episode.length, 0)}</td>
-                    <td>{episode.success === null ? "unknown" : episode.success ? "yes" : "no"}</td>
-                    <td>
-                      a.{episode.attempt} / r.{episode.rank}
-                    </td>
-                    <td>{episode.replayed ? "replayed" : "—"}</td>
-                    {hasExtraColumn && (
-                      <td>
-                        <div className="reward-pills">
-                          {Object.entries(episode.extra ?? {}).length ? (
-                            Object.entries(episode.extra).map(([extraKey, extraVal]) => (
-                              <span key={extraKey} className="run-tag">
-                                {extraKey} {typeof extraVal === "number" ? fmt(extraVal, 3) : String(extraVal)}
-                              </span>
-                            ))
-                          ) : (
-                            <span className="muted">—</span>
-                          )}
-                        </div>
-                      </td>
-                    )}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <p className="run-panel-empty">No episodes for these filters.</p>
-        )}
-        <div className="episode-list-footer">
-          <p className="episode-note episode-list-count">
-            {visibleRows.length
-              ? `Showing ${pageStart.toLocaleString()}–${pageEnd.toLocaleString()} of ${data.list.total.toLocaleString()}`
-              : `0 of ${data.list.total.toLocaleString()}`}{" "}
-            · {includeReplayed ? "including replayed" : "replayed rows hidden"}
-          </p>
-          {data.list.total > EPISODES_PAGE_SIZE && (
-            <div className="pagination-controls">
-              <button
-                type="button"
-                className="button button-secondary"
-                disabled={offset === 0}
-                onClick={() => setOffset(Math.max(0, offset - EPISODES_PAGE_SIZE))}
-              >
-                Previous episodes
-              </button>
-              <button
-                type="button"
-                className="button button-secondary"
-                disabled={offset + EPISODES_PAGE_SIZE >= data.list.total}
-                onClick={() => setOffset(offset + EPISODES_PAGE_SIZE)}
-              >
-                Next episodes
-              </button>
-            </div>
+
+      {U.region(
+        {
+          aria: "Latest episodes",
+          cls: "data-panel",
+          title: "Latest episodes",
+          actions: (
+            <label className="replayed-toggle">
+              <input
+                type="checkbox"
+                checked={st.replayed}
+                onChange={(e) => patch({ replayed: e.target.checked, offset: 0 })}
+              />
+              Include replayed episodes
+            </label>
+          ),
+        },
+        <>
+          {rows.length ? (
+            U.tbl(rows, epCols, (ep, i) => `${ep.attempt}-${ep.rank}-${ep.t}-${i}`, {
+              rowCls: (ep) => (ep.replayed ? "episode-replayed" : undefined),
+            })
+          ) : (
+            <p className="run-panel-empty">No episodes for these filters.</p>
           )}
-        </div>
-      </section>
+          <div className="episode-list-footer">
+            <p className="episode-note episode-list-count">
+              {rows.length
+                ? `Showing ${(st.offset + 1).toLocaleString()}–${(st.offset + rows.length).toLocaleString()} of ${list.total.toLocaleString()}`
+                : `0 of ${list.total.toLocaleString()}`}{" "}
+              · {st.replayed ? "including replayed" : "replayed rows hidden"}
+            </p>
+            {list.total > PAGE &&
+              U.pager(st.offset, PAGE, list.total, (offset) => patch({ offset }), {
+                item: "episodes",
+                cls: "pagination-controls",
+              })}
+          </div>
+        </>,
+      )}
     </div>
   );
 }

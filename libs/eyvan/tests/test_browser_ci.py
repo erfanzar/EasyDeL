@@ -24,7 +24,11 @@ def test_browser_qualification_runs_after_build_with_installed_python() -> None:
     assert '--output "$PWD/browser-results/bff.json"' in browser["run"]
     before = steps[: steps.index(browser)]
     assert any(step.get("run") == "npm --prefix dashboard run build" for step in before)
-    assert any("--require-hashes -r requirements-dev.txt" in step.get("run", "") for step in before)
+    assert any(
+        "uv export --locked --no-emit-project --extra dev" in step.get("run", "")
+        and "--require-hashes -r /tmp/requirements-dev.txt" in step.get("run", "")
+        for step in before
+    )
     assert any("browser:install -- --with-deps" in step.get("run", "") for step in before)
     receipts = next(step for step in steps if step.get("name") == "Retain browser qualification receipt")
     assert receipts["if"] == "!cancelled() && matrix.python-version == '3.11'"

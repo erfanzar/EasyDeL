@@ -29,6 +29,16 @@ workerImage:
   repository: eyvan-native-worker
   digest: ""
 
+# Optional dedicated image for the Rust eyvan-gateway inference proxy.
+# When repository is empty, the gateway reuses the control-plane image
+# (which bundles the eyvan-gateway binary). Set repository and a registry
+# sha256 digest to pin an independently published gateway image.
+gatewayImage:
+  repository: ""
+  tag: "0.1.0"
+  digest: ""
+  pullPolicy: IfNotPresent
+
 serviceAccounts:
   controlPlane:
     annotations: {}
@@ -36,6 +46,10 @@ serviceAccounts:
   cellAgent:
     annotations: {}
   worker:
+    annotations: {}
+  gateway:
+    annotations: {}
+  tracker:
     annotations: {}
 
 platform:
@@ -149,3 +163,71 @@ serviceMonitor:
     caSecretName: ""
     caSecretKey: ""
     serverName: ""
+
+gateway:
+  # Disabled by default so existing control-plane-only installs retain their
+  # exact rendered manifest set. Enable to route `/inference/*` streaming
+  # through dedicated Rust `eyvan-gateway` pods.
+  enabled: false
+  replicas: 2
+  port: 8081
+  servicePort: 80
+  # Empty targets this release's in-cluster eyvan-control-plane Service.
+  controlPlaneUrl: ""
+  # Key inside `existingSecret` mounted read-only for internal gateway auth
+  # against `/api/v1/internal/gateway/*`.
+  internalAuthKey: gateway-internal-auth
+  snapshotPollIntervalSeconds: 5
+  activityFlushIntervalSeconds: 15
+  extraArgs: []
+  pdb:
+    enabled: true
+    minAvailable: 1
+  hpa:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    host: ""
+    path: /inference
+    tls:
+      enabled: false
+      secretName: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: "1"
+      memory: 256Mi
+
+tracker:
+  # Optional standalone experiment-tracking server. Defaults to the native Rust
+  # `eyvan-tracker` binary; set `runtime: python` to fall back to the Python
+  # `eyvan.track.tracker` module entrypoint from the same image.
+  enabled: false
+  replicas: 1
+  runtime: rust
+  binary: eyvan-tracker
+  port: 8095
+  servicePort: 8095
+  # Required when tracker.enabled=true: canonical tracking store root
+  # (for example `gs://your-bucket/eyvan/tracking` or a mounted path).
+  storeUri: ""
+  dbPath: /var/lib/eyvan/tracker/index.sqlite3
+  scanIntervalSeconds: 5
+  # Key inside `existingSecret` supplying the tracker bearer credential.
+  authKey: tracker-auth
+  extraArgs: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi

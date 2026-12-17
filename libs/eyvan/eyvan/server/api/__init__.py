@@ -43,6 +43,10 @@ def create_app(
     quota_discovery: TpuQuotaDiscovery | None = None,
     server_startup: ServerStartupSettings | None = None,
     collaboration_store: CollaborationStore | None = None,
+    use_legacy_json_store: bool = False,
+    executor_max_workers: int | None = None,
+    openapi_cache_ttl_s: float = 300.0,
+    gateway_internal_token: str | None = None,
 ) -> FastAPI:
     """Import and build the control-plane application on demand.
 
@@ -67,6 +71,10 @@ def create_app(
         quota_discovery=quota_discovery,
         server_startup=server_startup,
         collaboration_store=collaboration_store,
+        use_legacy_json_store=use_legacy_json_store,
+        executor_max_workers=executor_max_workers,
+        openapi_cache_ttl_s=openapi_cache_ttl_s,
+        gateway_internal_token=gateway_internal_token,
     )
 
 

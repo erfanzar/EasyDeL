@@ -3,12 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Stage an explicitly supplied immutable GCP worker TLS bundle, never issue one.
-
-Only the bootstrap systemd unit calls this helper. Its root-owned runtime
-parent is private; workload processes must not have access. Fleet endpoint/SAN
-selection and per-cell certificate issuance are separate operator contracts.
-"""
+"""Stage an immutable GCP Secret Manager worker TLS bundle into a private runtime directory."""
 
 from __future__ import annotations
 
@@ -31,30 +26,23 @@ _VERSION = re.compile(r"projects/[A-Za-z0-9-]+/secrets/[A-Za-z0-9_-]+/versions/[
 
 
 def validate_tls_secret_resource(resource: str) -> str:
-    """Refuse aliases, inline material and shell/systemd metacharacters."""
+    """Refuse aliases, inline material, and shell/systemd metacharacters."""
+
     if not isinstance(resource, str) or len(resource) > 1024 or _VERSION.fullmatch(resource) is None:
         raise ValueError("worker TLS requires an immutable Secret Manager version resource")
     return resource
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError("duplicate TLS bundle field")
-        result[name] = value
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate TLS bundle field")
     return result
 
 
 def install_native_worker_tls(resource: str, destination: Path) -> MutualTlsFiles:
-    """Fetch, validate and publish a complete owner-only bundle or publish nothing.
+    """Fetch, validate, and publish a complete owner-only TLS bundle or publish nothing."""
 
-    The destination must be absent in an existing owner-only parent. Systemd
-    removes the runtime directory when stopping the service; this helper never
-    overwrites an existing key directory. No provider stderr or payload appears
-    in diagnostics. It validates CA parsing and key-pair consistency, not SAN
-    reachability, issuance policy, expiry or trust by a remote client.
-    """
     validate_tls_secret_resource(resource)
     parent = destination.parent
     try:
@@ -84,19 +72,16 @@ def install_native_worker_tls(resource: str, destination: Path) -> MutualTlsFile
             raise ValueError("invalid TLS bundle fields")
         if any(not isinstance(bundle[name], str) or not bundle[name].strip() for name in _FIELDS):
             raise ValueError("invalid TLS bundle material")
-        # Refuse encrypted keys without OpenSSL's interactive password prompt.
         load_pem_private_key(bundle["private_key"].encode(), password=None)
         with tempfile.TemporaryDirectory(prefix=".tls-", dir=parent) as scratch:
             stage = Path(scratch)
             stage.chmod(0o700)
             for name in _FIELDS:
-                path = stage / f"{name}.pem"
-                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(descriptor, "wb") as output:
+                fd = os.open(stage / f"{name}.pem", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as output:
                     os.fchmod(output.fileno(), 0o600)
                     output.write(bundle[name].encode())
-            files = MutualTlsFiles(**{name: str(stage / f"{name}.pem") for name in _FIELDS})
-            server_ssl_context(MutualTlsMode.REQUIRED, files)
+            server_ssl_context(MutualTlsMode.REQUIRED, MutualTlsFiles(**{n: str(stage / f"{n}.pem") for n in _FIELDS}))
             stage.rename(destination)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError, ssl.SSLError, MutualTlsConfigurationError):
         raise ValueError("worker TLS bundle could not be installed; check reference, material and directory") from None
@@ -104,7 +89,8 @@ def install_native_worker_tls(resource: str, destination: Path) -> MutualTlsFile
 
 
 def main() -> None:
-    """Run the silent systemd pre-start stage, with bounded private failures."""
+    """Run the systemd pre-start TLS stage with bounded private failures."""
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--resource", required=True)
     parser.add_argument("--directory", required=True, type=Path)

@@ -3,69 +3,28 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {
-  Activity,
-  ArrowRight,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Cpu,
-  ExternalLink,
-  GitCompareArrows,
-  Layers,
-  LoaderCircle,
-  Plus,
-  Radio,
-  RefreshCw,
-  Rocket,
-  Search,
-  Server,
-  Sparkles,
-  Terminal,
-  Wrench,
-  X,
-} from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import * as Ic from "lucide-react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { workloadStatus } from "../api/client";
 import { BUILTIN_EASYDEL_BENCHMARKS, BUILTIN_EASYDEL_CATALOG } from "../components/easydel/yamlSync";
-import { EmptyState } from "../components/EmptyState";
-import { ErrorCard } from "../components/ErrorCard";
-import { LoadingState } from "../components/PageState";
-import { StatusBadge } from "../components/StatusBadge";
-import { formatDateTime, formatDurationSeconds, formatSpend } from "../lib/format";
-import { useVisibilityPolling } from "../lib/useVisibilityPolling";
-import type {
-  AvailableShape,
-  EasyDeLBenchmarkSpec,
-  EasyDeLCatalogResponse,
-  EvalKickoffRequest,
-  EvalKickoffResponse,
-  EvalOptionsInput,
-  EvaluationBenchmarkMetrics,
-  EvaluationListResponse,
-  EvaluationRunSummary,
-  ExperimentRecord,
-  WorkflowDetailResponse,
-  WorkflowListOptions,
-  WorkflowListResponse,
-  WorkflowRecord,
-  WorkflowVisibility,
-} from "../types";
-import { extractServeSummary } from "./InferencePage";
+import * as S from "../components/ui";
+import { formatDateTime, formatDurationSeconds, formatSpend, groupShapeOffers, zonesForOffer } from "../lib/format";
+import { useAsyncAction } from "../lib/usePolledResource";
+import type * as T from "../types";
+import { extractServeSummary, loadServeBundle, ServeSpecPills } from "./InferencePage";
 
 export interface EvaluationsPageProps {
   initialInferenceWorkflowId?: string;
   initialEndpointUrl?: string;
   initialServedModel?: string;
-  loadCatalog: (signal?: AbortSignal) => Promise<EasyDeLCatalogResponse>;
-  loadWorkflows: (options: WorkflowListOptions, signal: AbortSignal) => Promise<WorkflowListResponse>;
-  loadWorkflowDetail: (workflowId: string, signal?: AbortSignal) => Promise<WorkflowDetailResponse>;
-  loadEvaluations: (options?: { limit?: number }, signal?: AbortSignal) => Promise<EvaluationListResponse>;
-  loadShapes: () => Promise<AvailableShape[]>;
-  loadExperiments?: (signal?: AbortSignal) => Promise<ExperimentRecord[]>;
-  onKickoffEvaluation: (input: EvalKickoffRequest) => Promise<EvalKickoffResponse>;
+  loadCatalog: (signal?: AbortSignal) => Promise<T.EasyDeLCatalogResponse>;
+  loadWorkflows: (options: T.WorkflowListOptions, signal: AbortSignal) => Promise<T.WorkflowListResponse>;
+  loadWorkflowDetail: (workflowId: string, signal?: AbortSignal) => Promise<T.WorkflowDetailResponse>;
+  loadEvaluations: (options?: { limit?: number }, signal?: AbortSignal) => Promise<T.EvaluationListResponse>;
+  loadShapes: () => Promise<T.AvailableShape[]>;
+  loadExperiments?: (signal?: AbortSignal) => Promise<T.ExperimentRecord[]>;
+  onKickoffEvaluation: (input: T.EvalKickoffRequest) => Promise<T.EvalKickoffResponse>;
   onCreateServeWorkflow?: () => void;
   onOpenWorkflow: (workflowId: string) => void;
   onOpenWorkload: (workloadId: string) => void;
@@ -76,541 +35,560 @@ export interface EvaluationsPageProps {
   refreshRevision?: number;
 }
 
-interface SuitePreset {
-  id: string;
-  label: string;
-  subtitle: string;
-  benchmarks: string[];
-  maxTokens?: number;
-  reasoningEffort?: string;
-  agent?: string;
+const SUITE_PRESETS: Array<[string, string, string, string[], number?, string?, string?]> = [
+  [
+    "frontier_262k",
+    "Frontier Reasoning 262K",
+    "AIME 2025 · LiveCodeBench v6 · GPQA Diamond",
+    ["aime25", "lcb_v6", "gpqa_diamond"],
+    262_144,
+    "xhigh",
+  ],
+  [
+    "agentic_swe",
+    "Agentic SWE",
+    "DeepSWE 1.1 · Terminal-Bench 2.1 · SWE-bench Pro",
+    ["deep_swe_1_1", "terminal_bench_2_1", "swe_bench_pro"],
+    undefined,
+    undefined,
+    "claude-code",
+  ],
+  [
+    "math_olympiad",
+    "Full Math Olympiad",
+    "AIME 24 & 25 · HMMT Feb 25 · MATH-500 · AMC 23",
+    ["aime24", "aime25", "hmmt_feb25", "math500", "amc23"],
+    32_768,
+  ],
+  [
+    "coding_suite",
+    "Coding Suite",
+    "LCB v6 · LiveCodeBench · HumanEval+ · MBPP+",
+    ["lcb_v6", "livecodebench", "humaneval_plus", "mbpp_plus"],
+    65_536,
+  ],
+];
+const CATEGORY_TABS =
+  "all:All|math:Math|science:Science & Knowledge|coding:Coding|agentic:Agentic SWE & Terminal|lm_eval:lm-eval Harness"
+    .split("|")
+    .map((s) => s.split(":") as [string, string]);
+const MAX_TOKENS_PRESETS: Array<[string, number | null]> = [
+  ["Auto", null],
+  ["32K", 32_768],
+  ["64K", 65_536],
+  ["128K", 131_072],
+  ["262K", 262_144],
+];
+const REASONING_LEVELS: Array<[string, string]> = ["", "low", "medium", "high", "xhigh"].map((v) => [
+  v || "Default",
+  v,
+]);
+const HARBOR_AGENTS = ["claude-code", "mini-swe-agent", "terminus-2"];
+const METRIC_LABELS = "avg_at_k:avg@k|pass_rate:pass%|pass_at_k:pass@k|acc_norm:acc_norm|exact_match:EM"
+  .split("|")
+  .map((s) => s.split(":") as [string, string]);
+const NUM_OPT_FIELDS: ReadonlyArray<
+  ["k" | "temperature" | "concurrency" | "num_fewshot" | "limit", string, string, string, number?, number?, string?]
+> = [
+  ["k", "k override", "Samples k override", "auto", 1, 256],
+  ["temperature", "Temperature", "Eval temperature override", "0.6", 0, 5, "0.05"],
+  ["concurrency", "Concurrency", "Eval concurrency override", "32", 1, 1024],
+  ["num_fewshot", "Few-shot", "Few-shot count", "auto", 0, 100],
+  ["limit", "Item limit", "Eval item limit", "all", 1],
+];
+const ENDPOINT_FIELDS: ReadonlyArray<["openai" | "model" | "anthropic" | "secret", string, string, string, string?]> = [
+  ["openai", "OpenAI-compatible URL *", "Live endpoint OpenAI URL", "http://192.0.2.12:11556/v1"],
+  ["model", "Served Model ID *", "Live endpoint served model", "Qwen/Qwen3-32B"],
+  [
+    "anthropic",
+    "Anthropic URL (optional, for Harbor Claude Code)",
+    "Live endpoint Anthropic URL",
+    "http://192.0.2.12:11556",
+  ],
+  [
+    "secret",
+    "API Key Secret Reference (optional)",
+    "API key secret mount",
+    "gcp-secret://project/esurge-key or ESURGE_API_KEY",
+    "Never enter a plaintext key; pass a gcp-secret:// or file:/// URI or secret mount key.",
+  ],
+];
+const asNum = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const fmtScore = (v: number | null) => (v === null ? "—" : `${(v >= 0 && v <= 1 ? v * 100 : v).toFixed(1)}%`);
+const checkDot = (on: boolean) => (
+  <span className={S.cx("eval-check-dot", on && "eval-check-dot-active")}>{on && S.ico(Ic.Check, 10)}</span>
+);
+const primaryLabel = (spec: T.EasyDeLBenchmarkSpec | undefined, m: T.EvaluationBenchmarkMetrics) =>
+  METRIC_LABELS.find(([k]) => spec?.primary_metric === k || (m as Record<string, unknown>)[k] !== undefined)?.[1] ??
+  spec?.primary_metric ??
+  "score";
+const progressPct = (m: T.EvaluationBenchmarkMetrics, state: string) => {
+  const done = asNum(m.completed);
+  const total = asNum(m.total);
+  const exp = asNum(m.progress_pct);
+  const raw =
+    done !== null && total !== null && total > 0
+      ? (done / total) * 100
+      : exp !== null
+        ? exp <= 1
+          ? exp * 100
+          : exp
+        : state === "succeeded" || state === "completed"
+          ? 100
+          : 0;
+  return Math.max(0, Math.min(100, raw));
+};
+
+const stepCard = (step: number, title: string, subtitle: string, children: ReactNode, action?: ReactNode) => (
+  <div className="eval-step-card">
+    <div className="eval-step-head">
+      <div className="eval-step-title">
+        <span className="eval-step-badge">{step}</span>
+        <div>
+          <h3>{title}</h3>
+          <p>{subtitle}</p>
+        </div>
+      </div>
+      {action}
+    </div>
+    {children}
+  </div>
+);
+
+const chipGroup = <V,>(label: string, items: Array<[string, V]>, active: V, onPick: (v: V) => void) => (
+  <div className="eval-settings-group">
+    <span className="eval-settings-label">{label}</span>
+    <div className="wf-chip-row">
+      {items.map(([text, val]) =>
+        S.rb(text, () => onPick(val), S.cx("wf-pill wf-pill-clickable", active === val && "wf-pill-model"), {
+          key: text,
+        }),
+      )}
+    </div>
+  </div>
+);
+
+function renderMetricCard(
+  runId: string,
+  state: string,
+  benchId: string,
+  spec: T.EasyDeLBenchmarkSpec | undefined,
+  m: T.EvaluationBenchmarkMetrics,
+) {
+  const n = (k: keyof T.EvaluationBenchmarkMetrics) => asNum(m[k]);
+  const done = n("completed");
+  const total = n("total");
+  const trunc = n("trunc_pct");
+  const tokS = n("tok_per_s") ?? n("agg_tok_per_s");
+  const pct = progressPct(m, state);
+  const label = primaryLabel(spec, m);
+  const pill = (v: number | null, fmt: (x: number) => string, cls?: string): [string | false, string?] => [
+    v !== null && fmt(v),
+    cls,
+  ];
+  const pills: Array<[string | false, string?]> = [
+    pill(n("maj_at_k"), (v) => `maj@k ${fmtScore(v)}`),
+    pill(label !== "pass@k" ? n("pass_at_k") : null, (v) => `pass@k ${fmtScore(v)}`),
+    pill(n("pass_given_stop"), (v) => `pass|stop ${fmtScore(v)}`, "wf-pill-hook"),
+    pill(trunc, (v) => `trunc ${fmtScore(v)}`, trunc !== null && trunc > 5 ? "wf-pill-flow" : undefined),
+    pill(tokS, (v) => `${v.toFixed(1)} tok/s`, "wf-pill-code"),
+    pill(n("elapsed_s"), formatDurationSeconds),
+  ];
+  return (
+    <div key={benchId} className="eval-metric-card" data-testid={`eval-metric-${runId}-${benchId}`}>
+      <div className="eval-metric-head">
+        <div>
+          <strong>{spec?.display_name ?? benchId}</strong>
+          <span className="eval-bench-id mono">{benchId}</span>
+        </div>
+        <span className="eval-metric-progress-label mono">
+          {done !== null && total !== null ? `${done} / ${total}` : pct > 0 ? `${Math.round(pct)}%` : "pending"}
+        </span>
+      </div>
+      <div className="eval-metric-score-row">
+        <span className="eval-metric-score">{fmtScore(n("score"))}</span>
+        <span className="eval-metric-score-label">{label}</span>
+      </div>
+      <div
+        className="eval-progress-track"
+        role="progressbar"
+        aria-label={`${spec?.display_name ?? benchId} progress`}
+        aria-valuenow={Math.round(pct)}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
+        <div className="eval-progress-fill" style={{ width: `${pct}%` }} />
+      </div>
+      <div className="wf-chip-row">
+        {pills.map(([t, c]) =>
+          t ? (
+            <span key={t} className={S.cx("wf-pill", c)}>
+              {t}
+            </span>
+          ) : null,
+        )}
+      </div>
+    </div>
+  );
 }
 
-const SUITE_PRESETS: SuitePreset[] = [
-  {
-    id: "frontier_262k",
-    label: "Frontier Reasoning 262K",
-    subtitle: "AIME 2025 · LiveCodeBench v6 · GPQA Diamond",
-    benchmarks: ["aime25", "lcb_v6", "gpqa_diamond"],
-    maxTokens: 262_144,
-    reasoningEffort: "xhigh",
-  },
-  {
-    id: "agentic_swe",
-    label: "Agentic SWE",
-    subtitle: "DeepSWE 1.1 · Terminal-Bench 2.1 · SWE-bench Pro",
-    benchmarks: ["deep_swe_1_1", "terminal_bench_2_1", "swe_bench_pro"],
+export function EvaluationsPage(p: EvaluationsPageProps) {
+  const {
+    initialInferenceWorkflowId: initWfId,
+    initialEndpointUrl: initUrl,
+    initialServedModel: initModel,
+    canSubmit = false,
+    refreshRevision = 0,
+  } = p;
+  const [src, patchSrc, setSrc] = S.useForm({
+    mode: (initUrl ? "endpoint" : "workflow") as "workflow" | "endpoint",
+    wfId: initWfId ?? "",
+    openai: initUrl ?? "",
+    anthropic: "",
+    model: initModel ?? "",
+    secret: "",
+  });
+  const [selected, setSelected] = useState(["aime25", "lcb_v6", "gpqa_diamond"]);
+  const [ui, patchUi, setU] = S.useForm({ cat: "all", search: "", custom: "" });
+  const [cfg, patchCfg, setC] = S.useForm({
+    maxTokens: 262_144 as number | null,
+    effort: "",
+    k: "",
+    temperature: "",
+    concurrency: "",
+    num_fewshot: "",
+    limit: "",
     agent: "claude-code",
-  },
-  {
-    id: "math_olympiad",
-    label: "Full Math Olympiad",
-    subtitle: "AIME 24 & 25 · HMMT Feb 25 · MATH-500 · AMC 23",
-    benchmarks: ["aime24", "aime25", "hmmt_feb25", "math500", "amc23"],
-    maxTokens: 32_768,
-  },
-  {
-    id: "coding_suite",
-    label: "Coding Suite",
-    subtitle: "LCB v6 · LiveCodeBench · HumanEval+ · MBPP+",
-    benchmarks: ["lcb_v6", "livecodebench", "humaneval_plus", "mbpp_plus"],
-    maxTokens: 65_536,
-  },
-];
-
-const CATEGORY_TABS: Array<{ id: string; label: string }> = [
-  { id: "all", label: "All" },
-  { id: "math", label: "Math" },
-  { id: "science", label: "Science & Knowledge" },
-  { id: "coding", label: "Coding" },
-  { id: "agentic", label: "Agentic SWE & Terminal" },
-  { id: "lm_eval", label: "lm-eval Harness" },
-];
-
-const MAX_TOKENS_PRESETS: Array<{ label: string; value: number | null }> = [
-  { label: "Auto", value: null },
-  { label: "32K", value: 32_768 },
-  { label: "64K", value: 65_536 },
-  { label: "128K", value: 131_072 },
-  { label: "262K", value: 262_144 },
-];
-
-const HARBOR_AGENTS = ["claude-code", "mini-swe-agent", "terminus-2"] as const;
-const LIVE_POLL_INTERVAL_MS = 5000;
-
-function asFiniteNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function formatScorePct(value: number | null): string {
-  if (value === null) return "—";
-  const pct = value >= 0 && value <= 1 ? value * 100 : value;
-  return `${pct.toFixed(1)}%`;
-}
-
-function formatPlainPct(value: number | null): string {
-  if (value === null) return "—";
-  const pct = value >= 0 && value <= 1 ? value * 100 : value;
-  return `${pct.toFixed(1)}%`;
-}
-
-function primaryMetricLabel(spec: EasyDeLBenchmarkSpec | undefined, metrics: EvaluationBenchmarkMetrics): string {
-  if (spec?.primary_metric === "avg_at_k" || metrics.avg_at_k !== undefined) return "avg@k";
-  if (spec?.primary_metric === "pass_rate" || metrics.pass_rate !== undefined) return "pass%";
-  if (spec?.primary_metric === "pass_at_k" || metrics.pass_at_k !== undefined) return "pass@k";
-  if (spec?.primary_metric === "acc_norm" || metrics.acc_norm !== undefined) return "acc_norm";
-  if (spec?.primary_metric === "exact_match" || metrics.exact_match !== undefined) return "EM";
-  return spec?.primary_metric ?? "score";
-}
-
-function progressPercent(metrics: EvaluationBenchmarkMetrics, state: string): number {
-  const completed = asFiniteNumber(metrics.completed);
-  const total = asFiniteNumber(metrics.total);
-  if (completed !== null && total !== null && total > 0) {
-    return Math.max(0, Math.min(100, (completed / total) * 100));
-  }
-  const explicitPct = asFiniteNumber(metrics.progress_pct);
-  if (explicitPct !== null) {
-    return Math.max(0, Math.min(100, explicitPct <= 1 ? explicitPct * 100 : explicitPct));
-  }
-  if (state === "succeeded" || state === "completed") return 100;
-  return 0;
-}
-
-export function EvaluationsPage({
-  initialInferenceWorkflowId,
-  initialEndpointUrl,
-  initialServedModel,
-  loadCatalog,
-  loadWorkflows,
-  loadWorkflowDetail,
-  loadEvaluations,
-  loadShapes,
-  loadExperiments,
-  onKickoffEvaluation,
-  onCreateServeWorkflow,
-  onOpenWorkflow,
-  onOpenWorkload,
-  onOpenRun,
-  onCompareRuns,
-  onNotify,
-  canSubmit = false,
-  refreshRevision = 0,
-}: EvaluationsPageProps) {
-  // Catalog, serve workflows, shapes, experiments
-  const [catalog, setCatalog] = useState<EasyDeLCatalogResponse>(BUILTIN_EASYDEL_CATALOG);
-  const [serveWorkflows, setServeWorkflows] = useState<WorkflowRecord[]>([]);
-  const [serveDetails, setServeDetails] = useState<Record<string, WorkflowDetailResponse>>({});
-  const [shapes, setShapes] = useState<AvailableShape[]>([]);
-  const [experiments, setExperiments] = useState<ExperimentRecord[]>([]);
-  const [loadingStudio, setLoadingStudio] = useState(true);
-
-  // Step 1: Inference Source
-  const [sourceMode, setSourceMode] = useState<"workflow" | "endpoint">(initialEndpointUrl ? "endpoint" : "workflow");
-  const [selectedWorkflowId, setSelectedWorkflowId] = useState<string>(initialInferenceWorkflowId ?? "");
-  const [openaiUrl, setOpenaiUrl] = useState(initialEndpointUrl ?? "");
-  const [anthropicUrl, setAnthropicUrl] = useState("");
-  const [servedModel, setServedModel] = useState(initialServedModel ?? "");
-  const [apiKeySecretMount, setApiKeySecretMount] = useState("");
-
-  // Step 2: Attached Benchmarks & Eval Settings
-  const [selectedBenchmarks, setSelectedBenchmarks] = useState<string[]>(["aime25", "lcb_v6", "gpqa_diamond"]);
-  const [activeCategory, setActiveCategory] = useState<string>("all");
-  const [benchSearch, setBenchSearch] = useState("");
-  const [customTaskInput, setCustomTaskInput] = useState("");
-  const [maxTokens, setMaxTokens] = useState<number | null>(262_144);
-  const [reasoningEffort, setReasoningEffort] = useState<string>("");
-  const [kOverride, setKOverride] = useState<string>("");
-  const [temperature, setTemperature] = useState<string>("");
-  const [concurrency, setConcurrency] = useState<string>("");
-  const [numFewshot, setNumFewshot] = useState<string>("");
-  const [limitItems, setLimitItems] = useState<string>("");
-  const [harborAgent, setHarborAgent] = useState<string>("claude-code");
-  const [claudeMaxOutputTokens, setClaudeMaxOutputTokens] = useState<string>("");
-
-  // Step 3: Hardware, Tracking & Kick Off
-  const [selectedOfferKey, setSelectedOfferKey] = useState<string>("");
-  const [pods, setPods] = useState<number>(1);
-  const [zone, setZone] = useState<string>("");
-  const [runName, setRunName] = useState<string>("");
-  const [experimentId, setExperimentId] = useState<string>("");
-  const [runGroup, setRunGroup] = useState<string>("");
-  const [runTags, setRunTags] = useState<string>("");
-  const [saveAsWorkflow, setSaveAsWorkflow] = useState<boolean>(false);
-  const [visibility, setVisibility] = useState<WorkflowVisibility>("team");
-  const [kickingOff, setKickingOff] = useState(false);
-  const [kickoffError, setKickoffError] = useState<string | null>(null);
-  const [lastKickoff, setLastKickoff] = useState<EvalKickoffResponse | null>(null);
-
-  // Live Evaluation Scoreboard
-  const [evaluations, setEvaluations] = useState<EvaluationRunSummary[]>([]);
-  const [loadingEvals, setLoadingEvals] = useState(true);
-  const [evalsError, setEvalsError] = useState<string | null>(null);
-  const [selectedCompareIds, setSelectedCompareIds] = useState<string[]>([]);
+    claudeMax: "",
+  });
+  const [hw, patchHw, setH] = S.useForm({ offer: "", pods: 1, zone: "" });
+  const [meta, , setM] = S.useForm({
+    name: "",
+    experimentId: "",
+    group: "",
+    tags: "",
+    save: false,
+    visibility: "team" as T.WorkflowVisibility,
+  });
+  const [lastKickoff, setLastKickoff] = useState<T.EvalKickoffResponse | null>(null);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
   const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
-  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
+  const kickoffAct = useAsyncAction();
 
-  // Sync deep-link props (`#/evaluations?inference=<id>` or `?endpoint=<url>&model=<m>`)
   useEffect(() => {
-    if (initialInferenceWorkflowId) {
-      setSourceMode("workflow");
-      setSelectedWorkflowId(initialInferenceWorkflowId);
-    } else if (initialEndpointUrl) {
-      setSourceMode("endpoint");
-      setOpenaiUrl(initialEndpointUrl);
-      if (initialServedModel) setServedModel(initialServedModel);
-    }
-  }, [initialEndpointUrl, initialInferenceWorkflowId, initialServedModel]);
+    if (initWfId) patchSrc({ mode: "workflow", wfId: initWfId });
+    else if (initUrl) patchSrc({ mode: "endpoint", openai: initUrl, ...(initModel && { model: initModel }) });
+  }, [initModel, initUrl, initWfId, patchSrc]);
 
-  // Load studio catalog, serve workflows, shapes, and experiments
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoadingStudio(true);
-    Promise.allSettled([
-      loadCatalog(controller.signal),
-      loadWorkflows({ mode: "serve", limit: 100 }, controller.signal),
-      loadShapes(),
-      loadExperiments ? loadExperiments(controller.signal) : Promise.resolve([] as ExperimentRecord[]),
-    ])
-      .then(async ([catRes, wfRes, shapesRes, expRes]) => {
-        if (controller.signal.aborted) return;
-        if (catRes.status === "fulfilled") setCatalog(catRes.value);
-        if (shapesRes.status === "fulfilled") setShapes(shapesRes.value);
-        if (expRes.status === "fulfilled") setExperiments(expRes.value);
-        if (wfRes.status === "fulfilled") {
-          setServeWorkflows(wfRes.value.items);
-          if (!initialInferenceWorkflowId && !initialEndpointUrl && wfRes.value.items.length > 0) {
-            setSelectedWorkflowId((cur) => cur || wfRes.value.items[0].id);
-          }
-          const detailSettlements = await Promise.allSettled(
-            wfRes.value.items.slice(0, 24).map((wf) => loadWorkflowDetail(wf.id, controller.signal)),
-          );
-          if (controller.signal.aborted) return;
-          const nextDetails: Record<string, WorkflowDetailResponse> = {};
-          for (const item of detailSettlements) {
-            if (item.status === "fulfilled") nextDetails[item.value.workflow.id] = item.value;
-          }
-          setServeDetails(nextDetails);
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoadingStudio(false);
-      });
-    return () => controller.abort();
-  }, [
-    initialEndpointUrl,
-    initialInferenceWorkflowId,
-    loadCatalog,
-    loadExperiments,
-    loadShapes,
-    loadWorkflowDetail,
-    loadWorkflows,
-    refreshRevision,
-  ]);
-
-  // Offers grouped by `fleet/shape`
-  const offers = useMemo(() => {
-    const grouped = new Map<string, AvailableShape[]>();
-    for (const pool of shapes) {
-      const key = `${pool.fleet}/${pool.shape}`;
-      grouped.set(key, [...(grouped.get(key) ?? []), pool]);
-    }
-    return [...grouped.entries()].sort(([a], [b]) => a.localeCompare(b));
-  }, [shapes]);
-
-  const chosenPools = offers.find(([k]) => k === selectedOfferKey)?.[1] ?? [];
-  const availableZones = [...new Set(chosenPools.map((p) => p.zone).filter((z): z is string => Boolean(z)))].sort();
-
-  // Pre-fill hardware from selected inference workflow (or sole offer)
-  const selectedWorkflowDetail = selectedWorkflowId ? serveDetails[selectedWorkflowId] : undefined;
-  useEffect(() => {
-    if (sourceMode === "workflow" && selectedWorkflowDetail) {
-      const hw = selectedWorkflowDetail.latest_revision.hardware;
-      if (hw.fleet && hw.shape) {
-        setSelectedOfferKey(`${hw.fleet}/${hw.shape}`);
-        setPods(hw.pods || 1);
-        setZone(hw.zone ?? "");
-        return;
-      }
-    }
-    if (!selectedOfferKey && offers.length === 1) {
-      setSelectedOfferKey(offers[0][0]);
-    }
-  }, [offers, selectedOfferKey, selectedWorkflowDetail, sourceMode]);
-
-  // Load & poll live evaluations scoreboard
-  const fetchEvaluations = useCallback(
-    (signal?: AbortSignal, silent = false) => {
-      if (!silent) setLoadingEvals(true);
-      loadEvaluations({ limit: 50 }, signal)
-        .then((res) => {
-          if (signal?.aborted) return;
-          setEvaluations(res.items);
-          setEvalsError(null);
-          setLastRefreshedAt(new Date().toISOString());
-        })
-        .catch((err: unknown) => {
-          if (signal?.aborted) return;
-          setEvalsError(err instanceof Error ? err.message : "Unable to load live evaluations");
-        })
-        .finally(() => {
-          if (!signal?.aborted && !silent) setLoadingEvals(false);
-        });
+  const studioRes = S.useQuery(
+    async (sig) => {
+      const [catRes, wfRes, shapesRes, expRes] = await Promise.allSettled([
+        p.loadCatalog(sig),
+        loadServeBundle(p.loadWorkflows, p.loadWorkflowDetail, sig),
+        p.loadShapes(),
+        p.loadExperiments ? p.loadExperiments(sig) : Promise.resolve([] as T.ExperimentRecord[]),
+      ]);
+      return {
+        catalog: catRes.status === "fulfilled" ? catRes.value : BUILTIN_EASYDEL_CATALOG,
+        workflowError: wfRes.status === "rejected" ? "Could not load saved inference workflows." : null,
+        serveWorkflows: wfRes.status === "fulfilled" ? wfRes.value.items : [],
+        serveDetails: wfRes.status === "fulfilled" ? wfRes.value.details : {},
+        shapes: shapesRes.status === "fulfilled" ? shapesRes.value : [],
+        experiments: expRes.status === "fulfilled" ? expRes.value : [],
+      };
     },
-    [loadEvaluations],
+    [p.loadCatalog, p.loadExperiments, p.loadShapes, p.loadWorkflowDetail, p.loadWorkflows],
+    { rev: refreshRevision },
   );
+  const evalsRes = S.useQuery(
+    async (sig) => ({
+      items: (await p.loadEvaluations({ limit: 50 }, sig)).items,
+      refreshedAt: new Date().toISOString(),
+    }),
+    [p.loadEvaluations],
+    { rev: refreshRevision, pollMs: 5000 },
+  );
+  const serveWorkflows = useMemo(() => studioRes.data?.serveWorkflows ?? [], [studioRes.data?.serveWorkflows]);
+  const serveDetails = useMemo(() => studioRes.data?.serveDetails ?? {}, [studioRes.data?.serveDetails]);
+  const experiments = studioRes.data?.experiments ?? [];
+  const evaluations = evalsRes.data?.items ?? [];
 
   useEffect(() => {
-    const controller = new AbortController();
-    fetchEvaluations(controller.signal, false);
-    return () => controller.abort();
-  }, [fetchEvaluations, refreshRevision]);
+    if (!initWfId && !initUrl && serveWorkflows.length > 0 && !src.wfId) patchSrc({ wfId: serveWorkflows[0].id });
+  }, [initUrl, initWfId, patchSrc, serveWorkflows, src.wfId]);
 
-  const pollEvaluations = useCallback(() => {
-    fetchEvaluations(undefined, true);
-  }, [fetchEvaluations]);
+  const [offers, availableZones] = useMemo(() => {
+    const grouped = groupShapeOffers(studioRes.data?.shapes ?? []);
+    return [grouped, zonesForOffer(grouped.find(([k]) => k === hw.offer)?.[1] ?? [])] as const;
+  }, [hw.offer, studioRes.data?.shapes]);
+  const inheritedHw =
+    src.mode === "workflow" ? (src.wfId ? serveDetails[src.wfId] : undefined)?.latest_revision.hardware : undefined;
+  useEffect(() => {
+    if (inheritedHw?.fleet && inheritedHw?.shape)
+      patchHw({
+        offer: `${inheritedHw.fleet}/${inheritedHw.shape}`,
+        pods: inheritedHw.pods || 1,
+        zone: inheritedHw.zone ?? "",
+      });
+    else if (!hw.offer && offers.length === 1) patchHw({ offer: offers[0][0] });
+  }, [hw.offer, inheritedHw, offers, patchHw]);
 
-  useVisibilityPolling(pollEvaluations, LIVE_POLL_INTERVAL_MS, true);
-
-  // Benchmark catalog helpers
-  const allBenchmarks: EasyDeLBenchmarkSpec[] = useMemo(
-    () => (catalog.benchmarks && catalog.benchmarks.length > 0 ? catalog.benchmarks : BUILTIN_EASYDEL_BENCHMARKS),
-    [catalog.benchmarks],
-  );
-  const benchmarksById = useMemo(() => new Map(allBenchmarks.map((b) => [b.id, b])), [allBenchmarks]);
-  const selectedSet = useMemo(() => new Set(selectedBenchmarks), [selectedBenchmarks]);
-
-  const categoryCounts = useMemo(() => {
-    const counts: Record<string, number> = { all: allBenchmarks.length };
-    for (const b of allBenchmarks) {
+  const [allBenchmarks, byId, catCounts, filtered, selectedSet, hasAgentic] = useMemo(() => {
+    const all = studioRes.data?.catalog.benchmarks?.length
+      ? studioRes.data.catalog.benchmarks
+      : BUILTIN_EASYDEL_BENCHMARKS;
+    const counts: Record<string, number> = { all: all.length };
+    const map = new Map<string, T.EasyDeLBenchmarkSpec>();
+    for (const b of all) {
+      map.set(b.id, b);
       counts[b.category] = (counts[b.category] ?? 0) + 1;
     }
-    return counts;
-  }, [allBenchmarks]);
-
-  const filteredBenchmarks = useMemo(() => {
-    const q = benchSearch.trim().toLowerCase();
-    return allBenchmarks.filter((b) => {
-      if (activeCategory !== "all" && b.category !== activeCategory) return false;
-      if (!q) return true;
-      return (
-        b.id.toLowerCase().includes(q) ||
-        b.display_name.toLowerCase().includes(q) ||
-        b.description.toLowerCase().includes(q) ||
-        b.grader.toLowerCase().includes(q) ||
-        b.aliases.some((alias) => alias.toLowerCase().includes(q))
-      );
+    const q = ui.search.trim().toLowerCase();
+    const flt = all.filter(
+      (b) =>
+        (ui.cat === "all" || b.category === ui.cat) &&
+        (!q || [b.id, b.display_name, b.description, b.grader, ...b.aliases].some((s) => s.toLowerCase().includes(q))),
+    );
+    const selSet = new Set(selected);
+    const agentic = selected.some((id) => {
+      const s = map.get(id);
+      return s?.category === "agentic" || s?.runner === "harbor" || s?.requires_docker;
     });
-  }, [activeCategory, allBenchmarks, benchSearch]);
+    return [all, map, counts, flt, selSet, agentic] as const;
+  }, [selected, studioRes.data?.catalog.benchmarks, ui.cat, ui.search]);
 
-  const hasAgenticSelected = useMemo(
+  const [compareSet, serveWfById, serveSummaries] = useMemo(
     () =>
-      selectedBenchmarks.some((id) => {
-        const spec = benchmarksById.get(id);
-        return spec?.category === "agentic" || spec?.runner === "harbor" || spec?.requires_docker;
-      }),
-    [benchmarksById, selectedBenchmarks],
+      [
+        new Set(compareIds),
+        new Map(serveWorkflows.map((w) => [w.id, w])),
+        new Map(serveWorkflows.map((wf) => [wf.id, extractServeSummary(serveDetails[wf.id], wf)])),
+      ] as const,
+    [compareIds, serveDetails, serveWorkflows],
   );
-
-  const toggleBenchmark = (benchId: string) => {
-    setSelectedBenchmarks((cur) => (cur.includes(benchId) ? cur.filter((id) => id !== benchId) : [...cur, benchId]));
-  };
-
-  const applySuitePreset = (preset: SuitePreset) => {
-    setSelectedBenchmarks(preset.benchmarks);
-    if (preset.maxTokens !== undefined) setMaxTokens(preset.maxTokens);
-    if (preset.reasoningEffort !== undefined) setReasoningEffort(preset.reasoningEffort);
-    if (preset.agent !== undefined) setHarborAgent(preset.agent);
-  };
-
+  const toggleBench = (id: string) => setSelected((cur) => S.toggleList(cur, id));
   const addCustomTask = () => {
-    const cleaned = customTaskInput.trim();
-    if (!cleaned) return;
-    if (!selectedSet.has(cleaned)) {
-      setSelectedBenchmarks((cur) => [...cur, cleaned]);
-    }
-    setCustomTaskInput("");
+    const c = ui.custom.trim();
+    if (!c) return;
+    if (!selectedSet.has(c)) setSelected((cur) => [...cur, c]);
+    setU("custom")("");
   };
 
-  // Step completion checks for the visual mini-flow header
-  const step1Ready =
-    sourceMode === "workflow" ? Boolean(selectedWorkflowId) : Boolean(openaiUrl.trim() && servedModel.trim());
-  const step2Ready = selectedBenchmarks.length > 0;
-  const inheritedHw = sourceMode === "workflow" ? selectedWorkflowDetail?.latest_revision.hardware : undefined;
-  const effectiveFleet = selectedOfferKey ? selectedOfferKey.split("/", 2)[0] : (inheritedHw?.fleet ?? "");
-  const effectiveShape = selectedOfferKey ? selectedOfferKey.split("/", 2)[1] : (inheritedHw?.shape ?? "");
+  const step1Ready = src.mode === "workflow" ? Boolean(src.wfId) : Boolean(src.openai.trim() && src.model.trim());
+  const step2Ready = selected.length > 0;
+  const [offerFleet, offerShape] = hw.offer ? hw.offer.split("/", 2) : ["", ""];
+  const effectiveFleet = offerFleet || inheritedHw?.fleet || "";
+  const effectiveShape = offerShape || inheritedHw?.shape || "";
   const step3Ready = Boolean(effectiveFleet && effectiveShape);
 
   const handleKickoff = async () => {
-    setKickoffError(null);
-    if (!step1Ready) {
-      setKickoffError(
-        sourceMode === "workflow"
+    kickoffAct.clearError();
+    if (!step1Ready)
+      return kickoffAct.setError(
+        src.mode === "workflow"
           ? "Select a saved Inference workflow in Step 1 (or switch to Attach to Running Endpoint)."
           : "Enter both OpenAI URL and Served Model in Step 1.",
       );
-      return;
+    if (!step2Ready) return kickoffAct.setError("Attach at least one benchmark or custom lm-eval task in Step 2.");
+    if (!step3Ready) return kickoffAct.setError("Select a fleet and hardware shape in Step 3.");
+    const evalOptions: T.EvalOptionsInput = {};
+    if (cfg.maxTokens !== null) evalOptions.max_tokens = cfg.maxTokens;
+    if (cfg.effort.trim()) evalOptions.reasoning_effort = cfg.effort.trim();
+    for (const [k] of NUM_OPT_FIELDS) {
+      const r = cfg[k].trim();
+      if (r && Number.isFinite(Number(r))) evalOptions[k] = Number(r);
     }
-    if (!step2Ready) {
-      setKickoffError("Attach at least one benchmark or custom lm-eval task in Step 2.");
-      return;
+    if (hasAgentic) {
+      if (cfg.agent.trim()) evalOptions.agent = cfg.agent.trim();
+      if (cfg.claudeMax.trim() && Number.isFinite(Number(cfg.claudeMax)))
+        evalOptions.claude_max_output_tokens = Number(cfg.claudeMax);
     }
-    if (!step3Ready) {
-      setKickoffError("Select a fleet and hardware shape in Step 3.");
-      return;
-    }
-
-    const evalOptions: EvalOptionsInput = {};
-    if (maxTokens !== null) evalOptions.max_tokens = maxTokens;
-    if (reasoningEffort.trim()) evalOptions.reasoning_effort = reasoningEffort.trim();
-    if (kOverride.trim() && Number.isFinite(Number(kOverride))) evalOptions.k = Number(kOverride);
-    if (temperature.trim() && Number.isFinite(Number(temperature))) evalOptions.temperature = Number(temperature);
-    if (concurrency.trim() && Number.isFinite(Number(concurrency))) evalOptions.concurrency = Number(concurrency);
-    if (numFewshot.trim() && Number.isFinite(Number(numFewshot))) evalOptions.num_fewshot = Number(numFewshot);
-    if (limitItems.trim() && Number.isFinite(Number(limitItems))) evalOptions.limit = Number(limitItems);
-    if (hasAgenticSelected) {
-      if (harborAgent.trim()) evalOptions.agent = harborAgent.trim();
-      if (claudeMaxOutputTokens.trim() && Number.isFinite(Number(claudeMaxOutputTokens))) {
-        evalOptions.claude_max_output_tokens = Number(claudeMaxOutputTokens);
-      }
-    }
-
-    const parsedTags = runTags
-      .split(",")
-      .map((t) => t.trim())
-      .filter(Boolean);
-
-    const payload: EvalKickoffRequest = {
-      ...(runName.trim() ? { name: runName.trim() } : {}),
-      ...(sourceMode === "workflow"
-        ? { inference_workflow_id: selectedWorkflowId }
+    const tags = S.csv(meta.tags);
+    const payload: T.EvalKickoffRequest = {
+      ...(meta.name.trim() && { name: meta.name.trim() }),
+      ...(src.mode === "workflow"
+        ? { inference_workflow_id: src.wfId }
         : {
             live_endpoint: {
-              openai_url: openaiUrl.trim(),
-              ...(anthropicUrl.trim() ? { anthropic_url: anthropicUrl.trim() } : {}),
-              served_model: servedModel.trim(),
-              ...(apiKeySecretMount.trim() ? { api_key_secret_mount: apiKeySecretMount.trim() } : {}),
+              openai_url: src.openai.trim(),
+              ...(src.anthropic.trim() && { anthropic_url: src.anthropic.trim() }),
+              served_model: src.model.trim(),
+              ...(src.secret.trim() && { api_key_secret_mount: src.secret.trim() }),
             },
           }),
-      benchmarks: selectedBenchmarks,
-      ...(Object.keys(evalOptions).length > 0 ? { eval_options: evalOptions } : {}),
+      benchmarks: selected,
+      ...(Object.keys(evalOptions).length > 0 && { eval_options: evalOptions }),
       fleet: effectiveFleet,
       shape: effectiveShape,
-      pods,
-      ...(zone.trim() ? { zone: zone.trim() } : {}),
-      ...(experimentId.trim() ? { experiment_id: experimentId.trim() } : {}),
-      ...(runGroup.trim() ? { run_group: runGroup.trim() } : {}),
-      ...(parsedTags.length > 0 ? { run_tags: parsedTags } : {}),
-      save_as_workflow: saveAsWorkflow,
-      ...(saveAsWorkflow ? { visibility } : {}),
+      pods: hw.pods,
+      ...(hw.zone.trim() && { zone: hw.zone.trim() }),
+      ...(meta.experimentId.trim() && { experiment_id: meta.experimentId.trim() }),
+      ...(meta.group.trim() && { run_group: meta.group.trim() }),
+      ...(tags.length > 0 && { run_tags: tags }),
+      save_as_workflow: meta.save,
+      ...(meta.save && { visibility: meta.visibility }),
     };
-
-    setKickingOff(true);
-    try {
-      const response = await onKickoffEvaluation(payload);
-      setLastKickoff(response);
-      onNotify?.(`Evaluation kicked off (${response.benchmarks.length} benchmarks)`);
-      fetchEvaluations(undefined, true);
-    } catch (err) {
-      setKickoffError(err instanceof Error ? err.message : "Failed to kick off evaluation");
-    } finally {
-      setKickingOff(false);
+    const res = await kickoffAct.run(() => p.onKickoffEvaluation(payload), "Failed to kick off evaluation");
+    if (res) {
+      setLastKickoff(res);
+      p.onNotify?.(`Evaluation kicked off (${res.benchmarks.length} benchmarks)`);
+      evalsRes.reload();
     }
   };
 
-  const toggleCompareRun = (runId: string) => {
-    setSelectedCompareIds((cur) => (cur.includes(runId) ? cur.filter((id) => id !== runId) : [...cur, runId]));
-  };
-
-  const selectedSourceWorkflow = serveWorkflows.find((wf) => wf.id === selectedWorkflowId);
   const sourceLabel =
-    sourceMode === "workflow"
-      ? (selectedSourceWorkflow?.name ?? "Select Inference Workflow")
-      : servedModel.trim() || "Attach Running Endpoint";
+    src.mode === "workflow"
+      ? (serveWfById.get(src.wfId)?.name ?? "Select Inference Workflow")
+      : src.model.trim() || "Attach Running Endpoint";
+  const flowNodes: Array<[boolean, number, string, string]> = [
+    [step1Ready, 1, "Inference Source", sourceLabel],
+    [
+      step2Ready,
+      2,
+      `Attached Benchmarks (${selected.length})`,
+      selected.length
+        ? selected.slice(0, 3).join(", ") + (selected.length > 3 ? ` +${selected.length - 3}` : "")
+        : "Choose benchmarks",
+    ],
+    [step3Ready, 3, "Live Metrics & Tracker", step3Ready ? `${effectiveFleet}/${effectiveShape}` : "Pick hardware"],
+  ];
+  const kickoffWlId =
+    typeof (lastKickoff?.workload as { id?: string } | undefined)?.id === "string"
+      ? String((lastKickoff?.workload as { id?: string }).id)
+      : "";
+
+  const renderRunCard = (run: T.EvaluationRunSummary) => {
+    const allIds = [...new Set([...run.benchmarks, ...Object.keys(run.live_metrics)])];
+    const rawEntries = Object.entries(run.raw_metrics);
+    const expanded = Boolean(expandedRuns[run.workload_id]);
+    const metaParts = [
+      run.fleet && run.shape && `${run.fleet}/${run.shape}${run.pods > 1 ? ` × ${run.pods}` : ""}`,
+      run.duration_seconds !== null && formatDurationSeconds(run.duration_seconds),
+      run.spend_usd !== null && formatSpend(run.spend_usd),
+      formatDateTime(run.created_at),
+    ].filter((x): x is string => Boolean(x));
+    const toggleCmp = () => setCompareIds((cur) => S.toggleList(cur, run.tracker_run_id!));
+    return (
+      <article key={run.workload_id} className="eval-run-card" data-testid={`eval-run-card-${run.workload_id}`}>
+        <div className="eval-run-top">
+          <div className="eval-run-identity">
+            {run.tracker_run_id && p.onCompareRuns && (
+              <input
+                type="checkbox"
+                className="eval-compare-check"
+                aria-label={`Select ${run.name} for comparison`}
+                checked={compareSet.has(run.tracker_run_id)}
+                onChange={toggleCmp}
+              />
+            )}
+            <div>
+              <div className="wf-card-title-group">
+                {S.uiBtn(null, run.name, () => p.onOpenWorkload(run.workload_id), "title")}
+                {S.badge(run.state, workloadStatus(run.state), true)}
+                {run.tracker_run_status && (
+                  <span className="wf-pill wf-pill-hook">tracker: {run.tracker_run_status}</span>
+                )}
+              </div>
+              <div className="wf-card-meta">
+                <span>
+                  by <strong>{run.submitted_by}</strong>
+                </span>
+                {metaParts.map((txt, i) => (
+                  <Fragment key={i}>
+                    <span>·</span>
+                    <span>{txt}</span>
+                  </Fragment>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div className="eval-run-links">
+            {run.inference_workflow_id &&
+              S.uiBtn(
+                Ic.Server,
+                run.inference_workflow_name ?? run.inference_workflow_id,
+                () => p.onOpenWorkflow(run.inference_workflow_id!),
+                "pill-model",
+              )}
+            {run.workflow_id &&
+              S.uiBtn(Ic.Layers, "Eval Workflow", () => p.onOpenWorkflow(run.workflow_id!), "pill-flow")}
+            {S.uiBtn(null, "Workload", () => p.onOpenWorkload(run.workload_id), "sm", { after: Ic.ExternalLink })}
+            {run.tracker_run_id &&
+              p.onOpenRun &&
+              S.uiBtn(null, "Tracker Run", () => p.onOpenRun!(run.tracker_run_id!), "sm", { after: Ic.ExternalLink })}
+          </div>
+        </div>
+        {allIds.length > 0 && (
+          <div className="eval-metrics-grid">
+            {allIds.map((id) =>
+              renderMetricCard(run.workload_id, run.state, id, byId.get(id), run.live_metrics[id] ?? {}),
+            )}
+          </div>
+        )}
+        {rawEntries.length > 0 && (
+          <div className="eval-raw-wrap">
+            {S.accordionBtn(
+              expanded,
+              () => setExpandedRuns((cur) => ({ ...cur, [run.workload_id]: !expanded })),
+              <>Live tracker metrics ({rawEntries.length} keys)</>,
+              { cls: "wf-drawer-toggle", size: 13 },
+            )}
+            {expanded && (
+              <div className="eval-raw-grid">
+                {rawEntries
+                  .sort(([a], [b]) => a.localeCompare(b))
+                  .map(([k, v]) => (
+                    <div key={k} className="eval-raw-row">
+                      <span className="mono">{k}</span>
+                      <strong className="mono">
+                        {typeof v === "number" ? (Number.isInteger(v) ? v : v.toFixed(4)) : String(v)}
+                      </strong>
+                    </div>
+                  ))}
+              </div>
+            )}
+          </div>
+        )}
+      </article>
+    );
+  };
 
   return (
     <div className="page-stack">
-      {/* TOP SECTION: 3-Step Eval Kickoff Studio */}
+      <div className="index-heading">
+        <h1>Evaluations</h1>
+      </div>
       <section className="panel eval-studio" aria-label="Evaluation Kickoff Studio">
         <div className="eval-studio-header">
           <div>
             <h2>Kick Off Evaluation</h2>
-            <p>
-              Bring any saved eSurge inference workflow or running endpoint, attach official benchmarks, and stream live
-              per-benchmark scores via <strong>eyvan-tracker</strong>.
-            </p>
+            <p>Choose a workflow or endpoint and run benchmarks to track live scores.</p>
           </div>
-
-          {/* Visual Mini-Flow Header */}
           <div className="eval-flow-strip" aria-label="Evaluation kickoff flow">
-            <div className={`eval-flow-node${step1Ready ? " eval-flow-node-ready" : ""}`}>
-              <span className="eval-flow-num">{step1Ready ? <Check size={11} aria-hidden="true" /> : "1"}</span>
-              <div>
-                <strong>Inference Source</strong>
-                <small>{sourceLabel}</small>
-              </div>
-            </div>
-            <ArrowRight size={14} className="eval-flow-arrow" aria-hidden="true" />
-            <div className={`eval-flow-node${step2Ready ? " eval-flow-node-ready" : ""}`}>
-              <span className="eval-flow-num">{step2Ready ? <Check size={11} aria-hidden="true" /> : "2"}</span>
-              <div>
-                <strong>Attached Benchmarks ({selectedBenchmarks.length})</strong>
-                <small>
-                  {selectedBenchmarks.length > 0
-                    ? selectedBenchmarks.slice(0, 3).join(", ") +
-                      (selectedBenchmarks.length > 3 ? ` +${selectedBenchmarks.length - 3}` : "")
-                    : "Choose benchmarks"}
-                </small>
-              </div>
-            </div>
-            <ArrowRight size={14} className="eval-flow-arrow" aria-hidden="true" />
-            <div className={`eval-flow-node${step3Ready ? " eval-flow-node-ready" : ""}`}>
-              <span className="eval-flow-num">{step3Ready ? <Check size={11} aria-hidden="true" /> : "3"}</span>
-              <div>
-                <strong>Live Metrics &amp; Tracker</strong>
-                <small>{step3Ready ? `${effectiveFleet}/${effectiveShape}` : "Pick hardware"}</small>
-              </div>
-            </div>
+            {flowNodes.map(([ready, num, title, sub], i) => (
+              <Fragment key={num}>
+                {i > 0 && S.ico(Ic.ArrowRight, 14, "eval-flow-arrow")}
+                <div className={S.cx("eval-flow-node", ready && "eval-flow-node-ready")}>
+                  <span className="eval-flow-num">{ready ? S.ico(Ic.Check, 11) : num}</span>
+                  <div>
+                    <strong>{title}</strong>
+                    <small>{sub}</small>
+                  </div>
+                </div>
+              </Fragment>
+            ))}
           </div>
         </div>
 
-        {/* STEP 1: Inference Source */}
-        <div className="eval-step-card">
-          <div className="eval-step-head">
-            <div className="eval-step-title">
-              <span className="eval-step-badge">1</span>
-              <div>
-                <h3>Bring an Inference Workflow or Live Endpoint</h3>
-                <p>
-                  Inherit full eSurge sharding, context length &amp; parsers, or attach to an already-running server.
-                </p>
-              </div>
-            </div>
-            <div className="segmented" role="tablist" aria-label="Inference source mode">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sourceMode === "workflow"}
-                className={sourceMode === "workflow" ? "segment-active" : undefined}
-                onClick={() => setSourceMode("workflow")}
-              >
-                Saved Inference Workflow ({serveWorkflows.length})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sourceMode === "endpoint"}
-                className={sourceMode === "endpoint" ? "segment-active" : undefined}
-                onClick={() => setSourceMode("endpoint")}
-              >
-                Attach to Running Endpoint
-              </button>
-            </div>
-          </div>
-
-          {sourceMode === "workflow" ? (
-            loadingStudio && serveWorkflows.length === 0 ? (
-              <LoadingState label="Loading saved inference workflows" />
+        {stepCard(
+          1,
+          "Bring an Inference Workflow or Live Endpoint",
+          "Inherit full eSurge sharding, context length & parsers, or attach to an already-running server.",
+          src.mode === "workflow" ? (
+            studioRes.loading && serveWorkflows.length === 0 ? (
+              <S.LoadingState label="Loading saved inference workflows" />
+            ) : studioRes.data?.workflowError ? (
+              S.errCard(studioRes.data.workflowError, "Unable to load inference workflows", { retry: studioRes.reload })
             ) : serveWorkflows.length === 0 ? (
               <div className="eval-empty-inline">
                 <div>
@@ -621,67 +599,35 @@ export function EvaluationsPage({
                   </p>
                 </div>
                 <div className="wf-card-actions">
-                  {canSubmit && onCreateServeWorkflow && (
-                    <button
-                      type="button"
-                      className="button button-primary button-small"
-                      onClick={onCreateServeWorkflow}
-                    >
-                      <Plus size={12} aria-hidden="true" />
-                      New eSurge Endpoint
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="button button-secondary button-small"
-                    onClick={() => setSourceMode("endpoint")}
-                  >
-                    <Radio size={12} aria-hidden="true" />
-                    Use Running Endpoint
-                  </button>
+                  {canSubmit &&
+                    p.onCreateServeWorkflow &&
+                    S.uiBtn(Ic.Plus, "New eSurge Endpoint", p.onCreateServeWorkflow, "primary-sm")}
+                  {S.uiBtn(Ic.Radio, "Use Running Endpoint", () => setSrc("mode")("endpoint"), "sm")}
                 </div>
               </div>
             ) : (
               <div className="eval-source-grid" role="radiogroup" aria-label="Saved inference workflows">
                 {serveWorkflows.map((wf) => {
-                  const summary = extractServeSummary(serveDetails[wf.id], wf);
-                  const active = selectedWorkflowId === wf.id;
+                  const s = serveSummaries.get(wf.id);
+                  const active = src.wfId === wf.id;
                   return (
                     <button
                       key={wf.id}
                       type="button"
                       role="radio"
                       aria-checked={active}
-                      className={`eval-source-card${active ? " eval-source-card-active" : ""}`}
+                      className={S.cx("eval-source-card", active && "eval-source-card-active")}
                       data-testid={`eval-source-workflow-${wf.id}`}
-                      onClick={() => setSelectedWorkflowId(wf.id)}
+                      onClick={() => setSrc("wfId")(wf.id)}
                     >
                       <div className="eval-source-card-top">
                         <strong>{wf.name}</strong>
-                        <span className={`eval-check-dot${active ? " eval-check-dot-active" : ""}`}>
-                          {active && <Check size={10} aria-hidden="true" />}
-                        </span>
+                        {checkDot(active)}
                       </div>
-                      <div className="eval-source-model mono">{summary.model ?? "Model unset"}</div>
+                      <div className="eval-source-model mono">{s?.model ?? "Model unset"}</div>
                       <div className="wf-chip-row">
                         <span className="wf-pill wf-pill-flow">v{wf.latest_version}</span>
-                        {summary.dpTpLabel && <span className="wf-pill">{summary.dpTpLabel}</span>}
-                        {summary.maxModelLenLabel && <span className="wf-pill">{summary.maxModelLenLabel} ctx</span>}
-                        {summary.toolParser && (
-                          <span className="wf-pill wf-pill-code">
-                            <Wrench size={9} aria-hidden="true" />
-                            {summary.toolParser}
-                          </span>
-                        )}
-                        {summary.reasoningParser && (
-                          <span className="wf-pill wf-pill-hook">think: {summary.reasoningParser}</span>
-                        )}
-                        {summary.hardwareLabel && (
-                          <span className="wf-pill">
-                            <Cpu size={9} aria-hidden="true" />
-                            {summary.hardwareLabel}
-                          </span>
-                        )}
+                        <ServeSpecPills s={s} iconSz={9} />
                       </div>
                     </button>
                   );
@@ -690,818 +636,307 @@ export function EvaluationsPage({
             )
           ) : (
             <div className="form-grid form-grid-two">
-              <label className="field">
-                <span>OpenAI-compatible URL *</span>
-                <input
-                  aria-label="Live endpoint OpenAI URL"
-                  value={openaiUrl}
-                  onChange={(e) => setOpenaiUrl(e.target.value)}
-                  placeholder="http://10.0.0.12:11556/v1"
-                />
-              </label>
-              <label className="field">
-                <span>Served Model ID *</span>
-                <input
-                  aria-label="Live endpoint served model"
-                  value={servedModel}
-                  onChange={(e) => setServedModel(e.target.value)}
-                  placeholder="Qwen/Qwen3-32B"
-                />
-              </label>
-              <label className="field">
-                <span>Anthropic URL (optional, for Harbor Claude Code)</span>
-                <input
-                  aria-label="Live endpoint Anthropic URL"
-                  value={anthropicUrl}
-                  onChange={(e) => setAnthropicUrl(e.target.value)}
-                  placeholder="http://10.0.0.12:11556"
-                />
-              </label>
-              <label className="field">
-                <span>API Key Secret Reference (optional)</span>
-                <input
-                  aria-label="API key secret mount"
-                  value={apiKeySecretMount}
-                  onChange={(e) => setApiKeySecretMount(e.target.value)}
-                  placeholder="gcp-secret://project/esurge-key or ESURGE_API_KEY"
-                />
-                <small className="field-hint">
-                  Never enter a plaintext key; pass a gcp-secret:// or file:/// URI or secret mount key.
-                </small>
-              </label>
+              {ENDPOINT_FIELDS.map(([k, label, aria, ph, hint]) => S.inp(label, src[k], setSrc(k), { aria, ph, hint }))}
             </div>
-          )}
-        </div>
+          ),
+          S.segTabs("Inference source mode", src.mode, setSrc("mode"), [
+            { id: "workflow", label: `Saved Inference Workflow (${serveWorkflows.length})` },
+            { id: "endpoint", label: "Attach to Running Endpoint" },
+          ]),
+        )}
 
-        {/* STEP 2: Attach Benchmarks & Eval Settings */}
-        <div className="eval-step-card">
-          <div className="eval-step-head">
-            <div className="eval-step-title">
-              <span className="eval-step-badge">2</span>
-              <div>
-                <h3>Attach Benchmarks ({allBenchmarks.length} official + custom lm-eval)</h3>
-                <p>Start with a curated suite preset or pick individual reasoning, coding, and agentic SWE tasks.</p>
-              </div>
-            </div>
-            {selectedBenchmarks.length > 0 && (
-              <button
-                type="button"
-                className="button button-secondary button-small"
-                onClick={() => setSelectedBenchmarks([])}
-              >
-                Clear ({selectedBenchmarks.length})
-              </button>
-            )}
-          </div>
-
-          {/* 1-Click Curated Suite Presets */}
-          <div className="eval-preset-grid" aria-label="Curated benchmark presets">
-            {SUITE_PRESETS.map((preset) => {
-              const allIncluded =
-                preset.benchmarks.length === selectedBenchmarks.length &&
-                preset.benchmarks.every((id) => selectedSet.has(id));
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`eval-preset-card${allIncluded ? " eval-preset-card-active" : ""}`}
-                  data-testid={`eval-preset-${preset.id}`}
-                  onClick={() => applySuitePreset(preset)}
-                >
-                  <div className="eval-preset-top">
-                    <Sparkles size={12} aria-hidden="true" />
-                    <strong>{preset.label}</strong>
-                    <span className="wf-pill">{preset.benchmarks.length}</span>
-                  </div>
-                  <small>{preset.subtitle}</small>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Category Tabs & Search */}
-          <div className="eval-bench-toolbar">
-            <div className="segmented" role="tablist" aria-label="Benchmark categories">
-              {CATEGORY_TABS.map((cat) => (
-                <button
-                  key={cat.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeCategory === cat.id}
-                  className={activeCategory === cat.id ? "segment-active" : undefined}
-                  onClick={() => setActiveCategory(cat.id)}
-                >
-                  {cat.label}
-                  <span className="eval-cat-count">{categoryCounts[cat.id] ?? 0}</span>
-                </button>
-              ))}
-            </div>
-            <label className="search-field">
-              <Search size={13} aria-hidden="true" />
-              <span className="sr-only">Search benchmarks</span>
-              <input
-                type="search"
-                placeholder="Filter benchmarks…"
-                value={benchSearch}
-                onChange={(e) => setBenchSearch(e.target.value)}
-              />
-            </label>
-          </div>
-
-          {/* Selectable Benchmark Cards */}
-          <div className="eval-bench-grid" aria-label="Selectable benchmark catalog">
-            {filteredBenchmarks.map((bench) => {
-              const checked = selectedSet.has(bench.id);
-              return (
-                <button
-                  key={bench.id}
-                  type="button"
-                  aria-pressed={checked}
-                  className={`eval-bench-card${checked ? " eval-bench-card-selected" : ""}`}
-                  data-testid={`benchmark-card-${bench.id}`}
-                  onClick={() => toggleBenchmark(bench.id)}
-                >
-                  <div className="eval-bench-card-top">
-                    <div>
-                      <strong>{bench.display_name}</strong>
-                      <span className="eval-bench-id mono">{bench.id}</span>
+        {stepCard(
+          2,
+          `Attach Benchmarks (${allBenchmarks.length} official + custom lm-eval)`,
+          "Start with a curated suite preset or pick individual reasoning, coding, and agentic SWE tasks.",
+          <>
+            <div className="eval-preset-grid" aria-label="Curated benchmark presets">
+              {SUITE_PRESETS.map(([id, label, sub, benches, maxTok, effort, agent]) => {
+                const active = benches.length === selected.length && benches.every((x) => selectedSet.has(x));
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    className={S.cx("eval-preset-card", active && "eval-preset-card-active")}
+                    data-testid={`eval-preset-${id}`}
+                    onClick={() => {
+                      setSelected(benches);
+                      patchCfg({
+                        ...(maxTok !== undefined && { maxTokens: maxTok }),
+                        ...(effort !== undefined && { effort }),
+                        ...(agent !== undefined && { agent }),
+                      });
+                    }}
+                  >
+                    <div className="eval-preset-top">
+                      {S.ico(Ic.Sparkles, 12)}
+                      <strong>{label}</strong>
+                      <span className="wf-pill">{benches.length}</span>
                     </div>
-                    <span className={`eval-check-dot${checked ? " eval-check-dot-active" : ""}`}>
-                      {checked && <Check size={10} aria-hidden="true" />}
-                    </span>
-                  </div>
-                  <p className="eval-bench-desc">{bench.description}</p>
-                  <div className="eval-bench-meta monospace">
-                    {[
-                      bench.num_items !== null && bench.num_items !== undefined
-                        ? `${bench.num_items.toLocaleString()} items`
-                        : null,
-                      `k=${bench.default_k}`,
-                      bench.grader,
-                      bench.requires_code_execution ? "code" : null,
-                      bench.requires_docker ? "docker" : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Custom lm-eval task input & selected chips */}
-          <div className="eval-custom-task-row">
-            <div className="wf-inline-add-row">
-              <input
-                aria-label="Custom lm-eval task name"
-                value={customTaskInput}
-                onChange={(e) => setCustomTaskInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    addCustomTask();
-                  }
-                }}
-                placeholder="Add any custom lm-eval task (e.g. minerva_math, triviaqa)…"
-              />
-              <button
-                type="button"
-                className="button button-secondary button-small"
-                disabled={!customTaskInput.trim()}
-                onClick={addCustomTask}
-              >
-                <Plus size={12} aria-hidden="true" />
-                Add task
-              </button>
+                    <small>{sub}</small>
+                  </button>
+                );
+              })}
             </div>
-
-            {selectedBenchmarks.length > 0 && (
-              <div className="wf-chip-row" aria-label="Selected benchmarks">
-                {selectedBenchmarks.map((id) => {
-                  const spec = benchmarksById.get(id);
-                  return (
+            <div className="eval-bench-toolbar">
+              {S.segTabs(
+                "Benchmark categories",
+                ui.cat,
+                setU("cat"),
+                CATEGORY_TABS.map(([id, label]) => ({
+                  id,
+                  label,
+                  badge: <span className="eval-cat-count">{catCounts[id] ?? 0}</span>,
+                })),
+              )}
+              {S.searchBox(ui.search, setU("search"), "Search benchmarks", "Filter benchmarks…")}
+            </div>
+            <div className="eval-bench-grid" aria-label="Selectable benchmark catalog">
+              {!filtered.length && (
+                <div className="eval-empty-inline">
+                  <strong>No matching benchmarks</strong>
+                  {S.btn("Clear filters", () => patchUi({ cat: "all", search: "" }))}
+                </div>
+              )}
+              {filtered.map((b) => {
+                const checked = selectedSet.has(b.id);
+                const metaStr = [
+                  b.num_items != null && `${b.num_items.toLocaleString()} items`,
+                  `k=${b.default_k}`,
+                  b.grader,
+                  b.requires_code_execution && "code",
+                  b.requires_docker && "docker",
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    aria-pressed={checked}
+                    className={S.cx("eval-bench-card", checked && "eval-bench-card-selected")}
+                    data-testid={`benchmark-card-${b.id}`}
+                    onClick={() => toggleBench(b.id)}
+                  >
+                    <div className="eval-bench-card-top">
+                      <div>
+                        <strong>{b.display_name}</strong>
+                        <span className="eval-bench-id mono">{b.id}</span>
+                      </div>
+                      {checkDot(checked)}
+                    </div>
+                    <p className="eval-bench-desc">{b.description}</p>
+                    <div className="eval-bench-meta monospace">{metaStr}</div>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="eval-custom-task-row">
+              <div className="wf-inline-add-row">
+                <input
+                  aria-label="Custom lm-eval task name"
+                  value={ui.custom}
+                  onChange={(e) => setU("custom")(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addCustomTask();
+                    }
+                  }}
+                  placeholder="Add any custom lm-eval task (e.g. minerva_math, triviaqa)…"
+                />
+                {S.uiBtn(Ic.Plus, "Add task", addCustomTask, "sm", !ui.custom.trim())}
+              </div>
+              {selected.length > 0 && (
+                <div className="wf-chip-row" aria-label="Selected benchmarks">
+                  {selected.map((id) => (
                     <span key={id} className="wf-pill wf-pill-hook">
-                      {spec?.display_name ?? id}
-                      <button
-                        type="button"
-                        className="wf-chip-x"
-                        aria-label={`Remove ${id}`}
-                        onClick={() => toggleBenchmark(id)}
-                      >
-                        ×
-                      </button>
+                      {byId.get(id)?.display_name ?? id}
+                      {S.rb("×", () => toggleBench(id), "wf-chip-x", { aria: `Remove ${id}` })}
                     </span>
-                  );
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="eval-settings-bar">
+              {chipGroup("max_tokens", MAX_TOKENS_PRESETS, cfg.maxTokens, setC("maxTokens"))}
+              {chipGroup("reasoning_effort", REASONING_LEVELS, cfg.effort, setC("effort"))}
+              <div className="eval-settings-inputs">
+                {NUM_OPT_FIELDS.map(([k, label, aria, ph, min, max, step]) =>
+                  S.inp(label, cfg[k], setC(k), { type: "number", aria, ph, min, max, step }),
+                )}
+              </div>
+              {hasAgentic && (
+                <div className="eval-harbor-box" data-testid="harbor-agent-settings">
+                  <div className="eval-harbor-head">
+                    {S.ico(Ic.Terminal, 13)}
+                    <strong>Harbor Agentic SWE Settings</strong>
+                    <span className="wf-pill wf-pill-flow">Auto-enabled for Docker benchmarks</span>
+                  </div>
+                  <div className="form-grid form-grid-two">
+                    {S.fieldSel("Harbor agent", cfg.agent, setC("agent"), HARBOR_AGENTS, { aria: "Harbor agent" })}
+                    {S.inp("claude_max_output_tokens", cfg.claudeMax, setC("claudeMax"), {
+                      type: "number",
+                      aria: "Claude max output tokens",
+                      ph: "64000",
+                      min: 1,
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </>,
+          selected.length > 0 && S.uiBtn(null, `Clear (${selected.length})`, () => setSelected([]), "sm"),
+        )}
+
+        {stepCard(
+          3,
+          "Hardware, Tracking & Kick Off",
+          "Hardware defaults inherit from your Inference workflow; every eval streams live to eyvan-tracker.",
+          <>
+            <div className="form-grid form-grid-two">
+              {S.fieldSel(
+                "Fleet / Hardware shape *",
+                hw.offer,
+                (offer) => patchHw({ offer, zone: "" }),
+                offers.map(([k, ps]) => [k, `${k} (${S.plural(ps.length, "zone")})`]),
+                {
+                  aria: "Evaluation hardware shape",
+                  empty:
+                    inheritedHw?.fleet && inheritedHw?.shape
+                      ? `Inherit ${inheritedHw.fleet}/${inheritedHw.shape}`
+                      : "Choose fleet / hardware shape…",
+                },
+              )}
+              <div className="wf-dual-input">
+                {S.inp("Pods", hw.pods, (v) => setH("pods")(Math.max(1, Number(v) || 1)), {
+                  type: "number",
+                  aria: "Evaluation pods",
+                  min: 1,
+                  max: 256,
+                })}
+                {S.fieldSel("Zone", hw.zone, setH("zone"), availableZones, {
+                  aria: "Evaluation zone",
+                  empty: "Any available zone",
                 })}
               </div>
+              {S.inp("Run name (optional)", meta.name, setM("name"), {
+                aria: "Evaluation run name",
+                ph: "Auto-generated from model & benchmarks",
+              })}
+              {S.fieldSel(
+                "Link Experiment (optional)",
+                meta.experimentId,
+                setM("experimentId"),
+                experiments.map((e) => [e.id, e.name]),
+                {
+                  aria: "Link experiment",
+                  empty: "None",
+                },
+              )}
+              {S.inp("Run group (optional)", meta.group, setM("group"), {
+                aria: "Run group",
+                ph: "e.g. qwen3-reasoning-evals",
+              })}
+              {S.inp("Tags (comma-separated)", meta.tags, setM("tags"), {
+                aria: "Evaluation tags",
+                ph: "release-candidate, 262k",
+              })}
+            </div>
+            <div className="eval-kickoff-footer">
+              <div className="eval-save-toggle">
+                {S.check("Save as reusable Eval Workflow", meta.save, setM("save"), { cls: "wf-inline-check" })}
+                {meta.save && (
+                  <select
+                    aria-label="Saved eval workflow visibility"
+                    value={meta.visibility}
+                    onChange={(e) => setM("visibility")(e.target.value as T.WorkflowVisibility)}
+                  >
+                    {["private", "shared", "team"].map((v) => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              {S.spinBtn(
+                `Kick Off Evaluation (${S.plural(selected.length, "benchmark")})`,
+                kickoffAct.busy,
+                "Launching Evaluation…",
+                () => void handleKickoff(),
+                {
+                  icon: Ic.Rocket,
+                  busyIcon: Ic.LoaderCircle,
+                  cls: "button button-primary",
+                  disabled: !canSubmit || kickoffAct.busy || !step1Ready || !step2Ready || !step3Ready,
+                },
+              )}
+            </div>
+            {kickoffAct.error && (
+              <div className="form-error" role="alert">
+                <span>{kickoffAct.error}</span>
+                {S.uiBtn(Ic.X, null, kickoffAct.clearError, "icon-sm", { aria: "Dismiss error" })}
+              </div>
             )}
-          </div>
-
-          {/* Eval Settings Bar */}
-          <div className="eval-settings-bar">
-            <div className="eval-settings-group">
-              <span className="eval-settings-label">max_tokens</span>
-              <div className="wf-chip-row">
-                {MAX_TOKENS_PRESETS.map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    className={`wf-pill wf-pill-clickable${maxTokens === preset.value ? " wf-pill-model" : ""}`}
-                    onClick={() => setMaxTokens(preset.value)}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="eval-settings-group">
-              <span className="eval-settings-label">reasoning_effort</span>
-              <div className="wf-chip-row">
-                {(["", "low", "medium", "high", "xhigh"] as const).map((level) => (
-                  <button
-                    key={level || "auto"}
-                    type="button"
-                    className={`wf-pill wf-pill-clickable${reasoningEffort === level ? " wf-pill-model" : ""}`}
-                    onClick={() => setReasoningEffort(level)}
-                  >
-                    {level || "Default"}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="eval-settings-inputs">
-              <label className="field">
-                <span>k override</span>
-                <input
-                  aria-label="Samples k override"
-                  type="number"
-                  min={1}
-                  max={256}
-                  value={kOverride}
-                  onChange={(e) => setKOverride(e.target.value)}
-                  placeholder="auto"
-                />
-              </label>
-              <label className="field">
-                <span>Temperature</span>
-                <input
-                  aria-label="Eval temperature override"
-                  type="number"
-                  min={0}
-                  max={5}
-                  step="0.05"
-                  value={temperature}
-                  onChange={(e) => setTemperature(e.target.value)}
-                  placeholder="0.6"
-                />
-              </label>
-              <label className="field">
-                <span>Concurrency</span>
-                <input
-                  aria-label="Eval concurrency override"
-                  type="number"
-                  min={1}
-                  max={1024}
-                  value={concurrency}
-                  onChange={(e) => setConcurrency(e.target.value)}
-                  placeholder="32"
-                />
-              </label>
-              <label className="field">
-                <span>Few-shot</span>
-                <input
-                  aria-label="Few-shot count"
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={numFewshot}
-                  onChange={(e) => setNumFewshot(e.target.value)}
-                  placeholder="auto"
-                />
-              </label>
-              <label className="field">
-                <span>Item limit</span>
-                <input
-                  aria-label="Eval item limit"
-                  type="number"
-                  min={1}
-                  value={limitItems}
-                  onChange={(e) => setLimitItems(e.target.value)}
-                  placeholder="all"
-                />
-              </label>
-            </div>
-
-            {hasAgenticSelected && (
-              <div className="eval-harbor-box" data-testid="harbor-agent-settings">
-                <div className="eval-harbor-head">
-                  <Terminal size={13} aria-hidden="true" />
-                  <strong>Harbor Agentic SWE Settings</strong>
-                  <span className="wf-pill wf-pill-flow">Auto-enabled for Docker benchmarks</span>
-                </div>
-                <div className="form-grid form-grid-two">
-                  <label className="field">
-                    <span>Harbor agent</span>
-                    <select
-                      aria-label="Harbor agent"
-                      value={harborAgent}
-                      onChange={(e) => setHarborAgent(e.target.value)}
-                    >
-                      {HARBOR_AGENTS.map((ag) => (
-                        <option key={ag} value={ag}>
-                          {ag}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span>claude_max_output_tokens</span>
-                    <input
-                      aria-label="Claude max output tokens"
-                      type="number"
-                      min={1}
-                      value={claudeMaxOutputTokens}
-                      onChange={(e) => setClaudeMaxOutputTokens(e.target.value)}
-                      placeholder="64000"
-                    />
-                  </label>
+            {lastKickoff && (
+              <div className="eval-kickoff-banner" role="status">
+                <span>
+                  {S.ico(Ic.CheckCircle2, 14)}Launched evaluation workload{" "}
+                  <strong className="mono">{kickoffWlId}</strong> covering{" "}
+                  <strong>{lastKickoff.benchmarks.join(", ")}</strong>.
+                </span>
+                <div className="wf-card-actions">
+                  {kickoffWlId && S.uiBtn(null, "Open Workload", () => p.onOpenWorkload(kickoffWlId), "sm")}
+                  {lastKickoff.workflow &&
+                    S.uiBtn(null, "Open Saved Eval Workflow", () => p.onOpenWorkflow(lastKickoff.workflow!.id), "sm")}
                 </div>
               </div>
             )}
-          </div>
-        </div>
-
-        {/* STEP 3: Hardware, Tracking & Kick Off */}
-        <div className="eval-step-card">
-          <div className="eval-step-head">
-            <div className="eval-step-title">
-              <span className="eval-step-badge">3</span>
-              <div>
-                <h3>Hardware, Tracking &amp; Kick Off</h3>
-                <p>Hardware defaults inherit from your Inference workflow; every eval streams live to eyvan-tracker.</p>
-              </div>
-            </div>
-          </div>
-
-          <div className="form-grid form-grid-two">
-            <label className="field">
-              <span>Fleet / Hardware shape *</span>
-              <select
-                aria-label="Evaluation hardware shape"
-                value={selectedOfferKey}
-                onChange={(e) => {
-                  setSelectedOfferKey(e.target.value);
-                  setZone("");
-                }}
-              >
-                <option value="">
-                  {inheritedHw?.fleet && inheritedHw?.shape
-                    ? `Inherit ${inheritedHw.fleet}/${inheritedHw.shape}`
-                    : "Choose fleet / hardware shape…"}
-                </option>
-                {offers.map(([key, pools]) => (
-                  <option key={key} value={key}>
-                    {key} ({pools.length} {pools.length === 1 ? "zone" : "zones"})
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <div className="wf-dual-input">
-              <label className="field">
-                <span>Pods</span>
-                <input
-                  aria-label="Evaluation pods"
-                  type="number"
-                  min={1}
-                  max={256}
-                  value={pods}
-                  onChange={(e) => setPods(Math.max(1, Number(e.target.value) || 1))}
-                />
-              </label>
-              <label className="field">
-                <span>Zone</span>
-                <select aria-label="Evaluation zone" value={zone} onChange={(e) => setZone(e.target.value)}>
-                  <option value="">Any available zone</option>
-                  {availableZones.map((z) => (
-                    <option key={z} value={z}>
-                      {z}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            <label className="field">
-              <span>Run name (optional)</span>
-              <input
-                aria-label="Evaluation run name"
-                value={runName}
-                onChange={(e) => setRunName(e.target.value)}
-                placeholder="Auto-generated from model & benchmarks"
-              />
-            </label>
-
-            <label className="field">
-              <span>Link Experiment (optional)</span>
-              <select
-                aria-label="Link experiment"
-                value={experimentId}
-                onChange={(e) => setExperimentId(e.target.value)}
-              >
-                <option value="">None</option>
-                {experiments.map((exp) => (
-                  <option key={exp.id} value={exp.id}>
-                    {exp.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label className="field">
-              <span>Run group (optional)</span>
-              <input
-                aria-label="Run group"
-                value={runGroup}
-                onChange={(e) => setRunGroup(e.target.value)}
-                placeholder="e.g. qwen3-reasoning-evals"
-              />
-            </label>
-
-            <label className="field">
-              <span>Tags (comma-separated)</span>
-              <input
-                aria-label="Evaluation tags"
-                value={runTags}
-                onChange={(e) => setRunTags(e.target.value)}
-                placeholder="release-candidate, 262k"
-              />
-            </label>
-          </div>
-
-          <div className="eval-kickoff-footer">
-            <div className="eval-save-toggle">
-              <label className="wf-inline-check">
-                <input type="checkbox" checked={saveAsWorkflow} onChange={(e) => setSaveAsWorkflow(e.target.checked)} />
-                <span>Save as reusable Eval Workflow</span>
-              </label>
-              {saveAsWorkflow && (
-                <select
-                  aria-label="Saved eval workflow visibility"
-                  value={visibility}
-                  onChange={(e) => setVisibility(e.target.value as WorkflowVisibility)}
-                >
-                  <option value="private">private</option>
-                  <option value="shared">shared</option>
-                  <option value="team">team</option>
-                </select>
-              )}
-            </div>
-
-            <button
-              type="button"
-              className="button button-primary"
-              disabled={!canSubmit || kickingOff || !step1Ready || !step2Ready || !step3Ready}
-              onClick={() => void handleKickoff()}
-            >
-              {kickingOff ? (
-                <LoaderCircle size={14} className="spin" aria-hidden="true" />
-              ) : (
-                <Rocket size={14} aria-hidden="true" />
-              )}
-              {kickingOff
-                ? "Launching Evaluation…"
-                : `Kick Off Evaluation (${selectedBenchmarks.length} ${selectedBenchmarks.length === 1 ? "benchmark" : "benchmarks"})`}
-            </button>
-          </div>
-
-          {kickoffError && (
-            <div className="form-error" role="alert">
-              <span>{kickoffError}</span>
-              <button
-                type="button"
-                className="icon-button icon-button-small"
-                aria-label="Dismiss error"
-                onClick={() => setKickoffError(null)}
-              >
-                <X size={13} />
-              </button>
-            </div>
-          )}
-
-          {lastKickoff && (
-            <div className="eval-kickoff-banner" role="status">
-              <span>
-                <CheckCircle2 size={14} aria-hidden="true" />
-                Launched evaluation workload{" "}
-                <strong className="mono">
-                  {String((lastKickoff.workload as { id?: string }).id ?? "")}
-                </strong> covering <strong>{lastKickoff.benchmarks.join(", ")}</strong>.
-              </span>
-              <div className="wf-card-actions">
-                {typeof (lastKickoff.workload as { id?: string }).id === "string" && (
-                  <button
-                    type="button"
-                    className="button button-secondary button-small"
-                    onClick={() => onOpenWorkload(String((lastKickoff.workload as { id?: string }).id))}
-                  >
-                    Open Workload
-                  </button>
-                )}
-                {lastKickoff.workflow && (
-                  <button
-                    type="button"
-                    className="button button-secondary button-small"
-                    onClick={() => onOpenWorkflow(lastKickoff.workflow!.id)}
-                  >
-                    Open Saved Eval Workflow
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
+          </>,
+        )}
       </section>
 
-      {/* BOTTOM SECTION: Live Evaluation Metrics & Scoreboard */}
       <section className="panel eval-scoreboard" aria-label="Live Evaluation Metrics Scoreboard">
         <div className="inf-section-head">
           <div>
             <div className="eval-live-title">
               <h3>Live Evaluation Metrics &amp; Scoreboard</h3>
-              <span className="wf-pill wf-pill-hook">
-                <Activity size={10} aria-hidden="true" />
-                Auto-refreshing
-              </span>
+              <span className="wf-pill wf-pill-hook">{S.ico(Ic.Activity, 10)}Auto-refreshing</span>
             </div>
             <p>
               Real-time per-benchmark progress, primary scores, truncation, and throughput streamed from{" "}
-              <code>eyvan-tracker</code>.{lastRefreshedAt && ` Updated ${formatDateTime(lastRefreshedAt)}.`}
+              <code>eyvan-tracker</code>.
+              {evalsRes.data?.refreshedAt && ` Updated ${formatDateTime(evalsRes.data.refreshedAt)}.`}
             </p>
           </div>
-
           <div className="wf-card-actions">
-            {onCompareRuns && selectedCompareIds.length >= 2 && (
-              <button
-                type="button"
-                className="button button-primary button-small"
-                onClick={() => onCompareRuns(selectedCompareIds)}
-              >
-                <GitCompareArrows size={13} aria-hidden="true" />
-                Compare Runs ({selectedCompareIds.length})
-              </button>
-            )}
-            <button
-              type="button"
-              className="button button-secondary button-small"
-              onClick={() => fetchEvaluations(undefined, false)}
-            >
-              <RefreshCw size={12} aria-hidden="true" />
-              Refresh
-            </button>
+            {p.onCompareRuns &&
+              compareIds.length >= 2 &&
+              S.uiBtn(
+                Ic.GitCompareArrows,
+                `Compare Runs (${compareIds.length})`,
+                () => p.onCompareRuns!(compareIds),
+                "primary-sm",
+              )}
+            {S.uiBtn(Ic.RefreshCw, "Refresh", evalsRes.reload, "sm")}
           </div>
         </div>
-
-        {evalsError && <ErrorCard error={evalsError} context={{ fallbackTitle: "Unable to load live evaluations" }} />}
-
-        {loadingEvals && evaluations.length === 0 ? (
-          <LoadingState label="Loading evaluation runs and live tracker metrics" />
+        {S.errCard(evalsRes.errorMessage, "Unable to load live evaluations", { retry: evalsRes.reload })}
+        {evalsRes.error && !evaluations.length ? null : evalsRes.loading && evaluations.length === 0 ? (
+          <S.LoadingState label="Loading evaluation runs and live tracker metrics" />
         ) : evaluations.length === 0 ? (
           <div className="wf-empty-wrap">
-            <EmptyState
-              title="No evaluation runs yet in this project"
-              detail="Select an Inference workflow or running endpoint above, attach benchmarks, and click Kick Off Evaluation to watch live scores appear here."
-            />
+            {S.empty(
+              "No evaluation runs yet in this project",
+              canSubmit
+                ? "Choose a workflow or endpoint and run a benchmark to see scores here."
+                : "Scores will appear here when a project member starts an evaluation.",
+              Ic.Target,
+            )}
           </div>
         ) : (
-          <div className="eval-run-list">
-            {evaluations.map((run) => {
-              const allBenchIds = [...new Set([...run.benchmarks, ...Object.keys(run.live_metrics)])];
-              const expanded = Boolean(expandedRuns[run.workload_id]);
-              const canCompare = Boolean(run.tracker_run_id && onCompareRuns);
-              const isSelectedForCompare = Boolean(
-                run.tracker_run_id && selectedCompareIds.includes(run.tracker_run_id),
-              );
-
-              return (
-                <article
-                  key={run.workload_id}
-                  className="eval-run-card"
-                  data-testid={`eval-run-card-${run.workload_id}`}
-                >
-                  <div className="eval-run-top">
-                    <div className="eval-run-identity">
-                      {canCompare && run.tracker_run_id && (
-                        <input
-                          type="checkbox"
-                          className="eval-compare-check"
-                          aria-label={`Select ${run.name} for comparison`}
-                          checked={isSelectedForCompare}
-                          onChange={() => toggleCompareRun(run.tracker_run_id!)}
-                        />
-                      )}
-                      <div>
-                        <div className="wf-card-title-group">
-                          <button
-                            type="button"
-                            className="wf-card-title-btn"
-                            onClick={() => onOpenWorkload(run.workload_id)}
-                          >
-                            {run.name}
-                          </button>
-                          <StatusBadge value={run.state} tone={workloadStatus(run.state)} chip />
-                          {run.tracker_run_status && (
-                            <span className="wf-pill wf-pill-hook">tracker: {run.tracker_run_status}</span>
-                          )}
-                        </div>
-                        <div className="wf-card-meta">
-                          <span>
-                            by <strong>{run.submitted_by}</strong>
-                          </span>
-                          {run.fleet && run.shape && (
-                            <>
-                              <span>·</span>
-                              <span>
-                                {run.fleet}/{run.shape}
-                                {run.pods > 1 ? ` × ${run.pods}` : ""}
-                              </span>
-                            </>
-                          )}
-                          {run.duration_seconds !== null && (
-                            <>
-                              <span>·</span>
-                              <span>{formatDurationSeconds(run.duration_seconds)}</span>
-                            </>
-                          )}
-                          {run.spend_usd !== null && (
-                            <>
-                              <span>·</span>
-                              <span>{formatSpend(run.spend_usd)}</span>
-                            </>
-                          )}
-                          <span>·</span>
-                          <span>{formatDateTime(run.created_at)}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="eval-run-links">
-                      {run.inference_workflow_id && (
-                        <button
-                          type="button"
-                          className="wf-pill wf-pill-model wf-pill-clickable"
-                          onClick={() => onOpenWorkflow(run.inference_workflow_id!)}
-                        >
-                          <Server size={10} aria-hidden="true" />
-                          {run.inference_workflow_name ?? run.inference_workflow_id}
-                        </button>
-                      )}
-                      {run.workflow_id && (
-                        <button
-                          type="button"
-                          className="wf-pill wf-pill-flow wf-pill-clickable"
-                          onClick={() => onOpenWorkflow(run.workflow_id!)}
-                        >
-                          <Layers size={10} aria-hidden="true" />
-                          Eval Workflow
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="button button-secondary button-small"
-                        onClick={() => onOpenWorkload(run.workload_id)}
-                      >
-                        Workload
-                        <ExternalLink size={11} aria-hidden="true" />
-                      </button>
-                      {run.tracker_run_id && onOpenRun && (
-                        <button
-                          type="button"
-                          className="button button-secondary button-small"
-                          onClick={() => onOpenRun(run.tracker_run_id!)}
-                        >
-                          Tracker Run
-                          <ExternalLink size={11} aria-hidden="true" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Per-Benchmark Live Metric Cards */}
-                  {allBenchIds.length > 0 && (
-                    <div className="eval-metrics-grid">
-                      {allBenchIds.map((benchId) => {
-                        const spec = benchmarksById.get(benchId);
-                        const metrics: EvaluationBenchmarkMetrics = run.live_metrics[benchId] ?? {};
-                        const score = asFiniteNumber(metrics.score);
-                        const completed = asFiniteNumber(metrics.completed);
-                        const total = asFiniteNumber(metrics.total);
-                        const pct = progressPercent(metrics, run.state);
-                        const majAtK = asFiniteNumber(metrics.maj_at_k);
-                        const passAtK = asFiniteNumber(metrics.pass_at_k);
-                        const passGivenStop = asFiniteNumber(metrics.pass_given_stop);
-                        const truncPct = asFiniteNumber(metrics.trunc_pct);
-                        const tokPerS = asFiniteNumber(metrics.tok_per_s) ?? asFiniteNumber(metrics.agg_tok_per_s);
-                        const elapsedS = asFiniteNumber(metrics.elapsed_s);
-                        const metricLabel = primaryMetricLabel(spec, metrics);
-
-                        return (
-                          <div
-                            key={benchId}
-                            className="eval-metric-card"
-                            data-testid={`eval-metric-${run.workload_id}-${benchId}`}
-                          >
-                            <div className="eval-metric-head">
-                              <div>
-                                <strong>{spec?.display_name ?? benchId}</strong>
-                                <span className="eval-bench-id mono">{benchId}</span>
-                              </div>
-                              <span className="eval-metric-progress-label mono">
-                                {completed !== null && total !== null
-                                  ? `${completed} / ${total}`
-                                  : pct > 0
-                                    ? `${Math.round(pct)}%`
-                                    : "pending"}
-                              </span>
-                            </div>
-
-                            <div className="eval-metric-score-row">
-                              <span className="eval-metric-score">{formatScorePct(score)}</span>
-                              <span className="eval-metric-score-label">{metricLabel}</span>
-                            </div>
-
-                            <div
-                              className="eval-progress-track"
-                              role="progressbar"
-                              aria-label={`${spec?.display_name ?? benchId} progress`}
-                              aria-valuenow={Math.round(pct)}
-                              aria-valuemin={0}
-                              aria-valuemax={100}
-                            >
-                              <div className="eval-progress-fill" style={{ width: `${pct}%` }} />
-                            </div>
-
-                            <div className="wf-chip-row">
-                              {majAtK !== null && <span className="wf-pill">maj@k {formatPlainPct(majAtK)}</span>}
-                              {passAtK !== null && metricLabel !== "pass@k" && (
-                                <span className="wf-pill">pass@k {formatPlainPct(passAtK)}</span>
-                              )}
-                              {passGivenStop !== null && (
-                                <span className="wf-pill wf-pill-hook">pass|stop {formatPlainPct(passGivenStop)}</span>
-                              )}
-                              {truncPct !== null && (
-                                <span className={`wf-pill${truncPct > 5 ? " wf-pill-flow" : ""}`}>
-                                  trunc {formatPlainPct(truncPct)}
-                                </span>
-                              )}
-                              {tokPerS !== null && (
-                                <span className="wf-pill wf-pill-code">{tokPerS.toFixed(1)} tok/s</span>
-                              )}
-                              {elapsedS !== null && <span className="wf-pill">{formatDurationSeconds(elapsedS)}</span>}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Expandable Live Raw Metrics Drawer */}
-                  {Object.keys(run.raw_metrics).length > 0 && (
-                    <div className="eval-raw-wrap">
-                      <button
-                        type="button"
-                        className="wf-drawer-toggle"
-                        onClick={() => setExpandedRuns((cur) => ({ ...cur, [run.workload_id]: !cur[run.workload_id] }))}
-                      >
-                        {expanded ? (
-                          <ChevronDown size={13} aria-hidden="true" />
-                        ) : (
-                          <ChevronRight size={13} aria-hidden="true" />
-                        )}
-                        Live tracker metrics ({Object.keys(run.raw_metrics).length} keys)
-                      </button>
-                      {expanded && (
-                        <div className="eval-raw-grid">
-                          {Object.entries(run.raw_metrics)
-                            .sort(([a], [b]) => a.localeCompare(b))
-                            .map(([k, v]) => (
-                              <div key={k} className="eval-raw-row">
-                                <span className="mono">{k}</span>
-                                <strong className="mono">
-                                  {typeof v === "number" ? (Number.isInteger(v) ? v : v.toFixed(4)) : String(v)}
-                                </strong>
-                              </div>
-                            ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </article>
-              );
-            })}
-          </div>
+          <div className="eval-run-list">{evaluations.map(renderRunCard)}</div>
         )}
       </section>
     </div>

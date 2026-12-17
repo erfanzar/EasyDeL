@@ -1,11 +1,10 @@
 name: CI
 
-# Two reproducibility mechanisms ship together and check each other. The
-# uv.lock is what a standalone clone gets from `uv sync`; the hash-pinned
-# exports are what the Dockerfiles, the head bootstrap, and the installs
-# below use, stricter than a lock on its own: --require-hashes refuses a
-# substituted artifact. A dependency bumped without relocking fails the
-# lock check; bumped without regenerating the exports fails the install.
+# Single source of truth: uv.lock locks every runtime, dev, and build-backend
+# wheel with SHA-256 hashes. CI, Dockerfiles, and release pipelines verify the
+# lock (`uv lock --check`) and export ephemeral hash-pinned requirements on the
+# fly (`uv export --locked`) so `--require-hashes` still refuses any substituted
+# artifact without duplicating generated requirements-*.txt files in Git.
 
 on:
   push:
@@ -69,23 +68,26 @@ jobs:
       - run: npm --prefix dashboard ci
       - run: npm --prefix dashboard run build
 
-      - name: Install from the hashed exports
+      - name: Install from the locked hash-pinned exports
         run: |
           set -euo pipefail
           export UV_PYTHON_DOWNLOADS=never
+          uv export --locked --no-emit-project --no-dev -o /tmp/requirements-runtime.txt
+          uv export --locked --no-emit-project --extra dev -o /tmp/requirements-dev.txt
+          uv export --locked --no-emit-project --only-group eyvan-build -o /tmp/requirements-build.txt
           uv venv --python ${{ matrix.python-version }} .venv
-          uv pip install --python .venv/bin/python --require-hashes -r requirements-docker.txt
-          uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
-          uv pip install --python .venv/bin/python --require-hashes -r requirements-build.txt
+          uv pip install --python .venv/bin/python --require-hashes -r /tmp/requirements-runtime.txt
+          uv pip install --python .venv/bin/python --require-hashes -r /tmp/requirements-dev.txt
+          uv pip install --python .venv/bin/python --require-hashes -r /tmp/requirements-build.txt
           uv pip install --python .venv/bin/python --no-build-isolation --no-deps .
 
       - name: Python dependency audit
         if: matrix.python-version == '3.11'
-        # The export already resolves and hashes the complete dependency set.
+        # The locked export already resolves and hashes the complete runtime dependency set.
         # Disable pip resolution rather than creating another temporary venv.
         run: >-
           .venv/bin/pip-audit --disable-pip --require-hashes
-          --requirement requirements-docker.txt --format json --output dependency-audit.json
+          --requirement /tmp/requirements-runtime.txt --format json --output dependency-audit.json
 
       - name: Retain dependency audit receipt
         if: "!cancelled() && matrix.python-version == '3.11'"
@@ -306,8 +308,9 @@ jobs:
         run: |
           set -euo pipefail
           export UV_PYTHON_DOWNLOADS=never
+          uv export --locked --no-emit-project --only-group eyvan-build -o /tmp/requirements-build.txt
           uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python --require-hashes -r requirements-build.txt
+          uv pip install --python .venv/bin/python --require-hashes -r /tmp/requirements-build.txt
           VIRTUAL_ENV=.venv PATH="$PWD/.venv/bin:$PATH" \
             uv build --no-build-isolation --wheel --sdist --out-dir dist .
           python3 scripts/stage_dashboard.py --check dist/*.whl dist/*.tar.gz
@@ -316,8 +319,9 @@ jobs:
         run: |
           set -euo pipefail
           export UV_PYTHON_DOWNLOADS=never
+          uv export --locked --no-emit-project --no-dev -o /tmp/requirements-runtime.txt
           uv venv --python 3.12 .smoke
-          uv pip install --python .smoke/bin/python --require-hashes -r requirements-docker.txt
+          uv pip install --python .smoke/bin/python --require-hashes -r /tmp/requirements-runtime.txt
           uv pip install --python .smoke/bin/python --no-deps dist/*.whl
           for entry in eyvan eyvan-server eyvan-agent eyvan-native-worker eyvan-migrate eyvan-tracker; do
             .smoke/bin/"$entry" --help >/dev/null

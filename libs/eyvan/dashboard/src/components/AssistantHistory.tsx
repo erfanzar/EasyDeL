@@ -4,12 +4,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertTriangle, MessageSquare, Pencil, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, type KeyboardEvent } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
 import type { AssistantConversationSummary } from "../types";
+import * as U from "./ui";
 
-/** Methods the history list calls -- always as `client.method(...)`. */
 export interface AssistantHistoryClient {
   listAssistantConversations(signal?: AbortSignal): Promise<AssistantConversationSummary[]>;
   renameAssistantConversation(id: string, title: string): Promise<AssistantConversationSummary>;
@@ -20,29 +20,33 @@ export type HistoryGroup = "Today" | "Yesterday" | "Earlier";
 const GROUPS: HistoryGroup[] = ["Today", "Yesterday", "Earlier"];
 const DAY_MS = 86_400_000;
 
-/** Which heading a conversation sits under, by its last change in local time. */
 export function historyGroup(iso: string, now: Date = new Date()): HistoryGroup {
   const when = Date.parse(iso);
   if (!Number.isFinite(when)) return "Earlier";
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  if (when >= today) return "Today";
-  if (when >= today - DAY_MS) return "Yesterday";
-  return "Earlier";
+  return when >= today ? "Today" : when >= today - DAY_MS ? "Yesterday" : "Earlier";
 }
 
 export function relativeTime(iso: string, now: Date = new Date()): string {
   const when = Date.parse(iso);
   if (!Number.isFinite(when)) return "";
-  const seconds = Math.max(0, Math.round((now.getTime() - when) / 1000));
-  if (seconds < 60) return "just now";
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
-  if (seconds < 86_400) return `${Math.floor(seconds / 3600)} h ago`;
-  if (seconds < 7 * 86_400) return `${Math.floor(seconds / 86_400)} d ago`;
+  const s = Math.max(0, Math.round((now.getTime() - when) / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86_400) return `${Math.floor(s / 3600)} h ago`;
+  if (s < 7 * 86_400) return `${Math.floor(s / 86_400)} d ago`;
   return new Date(when).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-export const conversationTitle = (conversation: Pick<AssistantConversationSummary, "title">) =>
-  conversation.title.trim() || "Untitled chat";
+export const conversationTitle = (c: Pick<AssistantConversationSummary, "title">) => c.title.trim() || "Untitled chat";
+
+const onEscape = (fn: () => void) => (e: KeyboardEvent) => {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    fn();
+  }
+};
 
 export function AssistantHistory({
   client,
@@ -53,77 +57,69 @@ export function AssistantHistory({
 }: {
   client: AssistantHistoryClient;
   activeId: string | null;
-  /** Bumped when a turn saves, so a reopened list is current. */
   revision: number;
   onOpen: (id: string) => void;
   onDeleted: (id: string) => void;
 }) {
-  const [conversations, setConversations] = useState<AssistantConversationSummary[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
-  const [confirming, setConfirming] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const {
+    data: conversations,
+    setData: setConversations,
+    error: loadError,
+  } = U.useQuery((sig) => Promise.resolve(client.listAssistantConversations(sig)), [client], { rev: revision });
+  const [st, patch] = U.usePatch({
+    actionError: null as string | null,
+    renaming: null as { id: string; title: string } | null,
+    confirming: null as string | null,
+    busyId: null as string | null,
+  });
 
-  useEffect(() => {
-    const controller = new AbortController();
-    Promise.resolve()
-      .then(() => client.listAssistantConversations(controller.signal))
-      .then((value) => {
-        if (!controller.signal.aborted) {
-          setConversations(value);
-          setError(null);
-        }
-      })
-      .catch((failure: unknown) => {
-        if (!controller.signal.aborted) {
-          setConversations((current) => current ?? []);
-          setError(errorMessage(failure, "Could not read your chats"));
-        }
-      });
-    return () => controller.abort();
-  }, [client, revision]);
-
+  const error = st.actionError ?? (loadError ? errorMessage(loadError, "Could not read your chats") : null);
   const grouped = useMemo(() => {
     const now = new Date();
     return GROUPS.map((group) => ({
       group,
       items: (conversations ?? []).filter((item) => historyGroup(item.updated_at, now) === group),
-    })).filter((entry) => entry.items.length > 0);
+    })).filter((e) => e.items.length > 0);
   }, [conversations]);
 
-  const rename = async () => {
-    if (!renaming) return;
-    const title = renaming.title.trim();
-    if (!title) return setRenaming(null);
-    setBusyId(renaming.id);
-    setError(null);
+  const runOp = async (id: string, fn: () => Promise<void>, fallback: string) => {
+    patch({ busyId: id, actionError: null });
     try {
-      const saved = await client.renameAssistantConversation(renaming.id, title);
-      setConversations(
-        (current) => current?.map((item) => (item.id === saved.id ? { ...item, ...saved } : item)) ?? null,
-      );
-      setRenaming(null);
-    } catch (failure) {
-      setError(errorMessage(failure, "The chat was not renamed"));
+      await fn();
+    } catch (err) {
+      patch({ actionError: errorMessage(err, fallback) });
     } finally {
-      setBusyId(null);
+      patch({ busyId: null });
     }
   };
 
-  const remove = async (id: string) => {
-    setBusyId(id);
-    setError(null);
-    try {
-      await client.deleteAssistantConversation(id);
-      setConversations((current) => current?.filter((item) => item.id !== id) ?? null);
-      setConfirming(null);
-      onDeleted(id);
-    } catch (failure) {
-      setError(errorMessage(failure, "The chat was not deleted"));
-    } finally {
-      setBusyId(null);
-    }
+  const rename = async () => {
+    if (!st.renaming) return;
+    const title = st.renaming.title.trim();
+    if (!title) return patch({ renaming: null });
+    const { id } = st.renaming;
+    await runOp(
+      id,
+      async () => {
+        const saved = await client.renameAssistantConversation(id, title);
+        setConversations((cur) => cur?.map((i) => (i.id === saved.id ? { ...i, ...saved } : i)));
+        patch({ renaming: null });
+      },
+      "The chat was not renamed",
+    );
   };
+
+  const remove = (id: string) =>
+    runOp(
+      id,
+      async () => {
+        await client.deleteAssistantConversation(id);
+        setConversations((cur) => cur?.filter((i) => i.id !== id));
+        patch({ confirming: null });
+        onDeleted(id);
+      },
+      "The chat was not deleted",
+    );
 
   const now = new Date();
   return (
@@ -134,7 +130,7 @@ export function AssistantHistory({
           <span>{error}</span>
         </div>
       )}
-      {conversations === null && <p className="dock-hint">Reading your chats…</p>}
+      {conversations === undefined && !error && <p className="dock-hint">Reading your chats…</p>}
       {conversations?.length === 0 && !error && (
         <div className="dock-empty">
           <MessageSquare size={18} aria-hidden="true" />
@@ -148,20 +144,20 @@ export function AssistantHistory({
           </span>
           <ul className="dock-history-list">
             {items.map((item) => {
-              const title = conversationTitle(item);
-              const busy = busyId === item.id;
-              const active = item.id === activeId;
+              const title = conversationTitle(item),
+                busy = st.busyId === item.id,
+                active = item.id === activeId;
               return (
                 <li
                   key={item.id}
                   className={`dock-history-item ${active ? "dock-history-item-active" : ""}`}
                   aria-label={title}
                 >
-                  {renaming?.id === item.id ? (
+                  {st.renaming?.id === item.id ? (
                     <form
                       className="dock-history-rename"
-                      onSubmit={(event) => {
-                        event.preventDefault();
+                      onSubmit={(e) => {
+                        e.preventDefault();
                         void rename();
                       }}
                     >
@@ -169,56 +165,24 @@ export function AssistantHistory({
                         aria-label="Chat title"
                         autoFocus
                         maxLength={200}
-                        value={renaming.title}
+                        value={st.renaming.title}
                         disabled={busy}
-                        onChange={(event) => setRenaming({ id: item.id, title: event.target.value })}
-                        onKeyDown={(event) => {
-                          if (event.key === "Escape") {
-                            // The rename owns this Escape; the dock stays open.
-                            event.preventDefault();
-                            event.stopPropagation();
-                            setRenaming(null);
-                          }
-                        }}
+                        onChange={(e) => patch({ renaming: { id: item.id, title: e.target.value } })}
+                        onKeyDown={onEscape(() => patch({ renaming: null }))}
                       />
-                      <button className="button button-primary" type="submit" disabled={busy}>
-                        Save title
-                      </button>
-                      <button
-                        className="button button-secondary"
-                        type="button"
-                        disabled={busy}
-                        onClick={() => setRenaming(null)}
-                      >
-                        Cancel rename
-                      </button>
+                      {U.pb("Save title", undefined, { type: "submit", dis: busy })}
+                      {U.btn("Cancel rename", () => patch({ renaming: null }), { dis: busy })}
                     </form>
-                  ) : confirming === item.id ? (
-                    <div
-                      className="dock-history-confirm"
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape") {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          setConfirming(null);
-                        }
-                      }}
-                    >
+                  ) : st.confirming === item.id ? (
+                    <div className="dock-history-confirm" onKeyDown={onEscape(() => patch({ confirming: null }))}>
                       <span>Delete this chat?</span>
-                      <button
-                        className="button button-danger"
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void remove(item.id)}
-                      >
-                        Confirm delete
-                      </button>
+                      {U.btn("Confirm delete", () => void remove(item.id), { v: "d", dis: busy })}
                       <button
                         className="button button-secondary"
                         type="button"
                         disabled={busy}
                         autoFocus
-                        onClick={() => setConfirming(null)}
+                        onClick={() => patch({ confirming: null })}
                       >
                         Cancel
                       </button>
@@ -239,30 +203,20 @@ export function AssistantHistory({
                         </time>
                       </button>
                       <span className="dock-history-actions">
-                        <button
-                          className="icon-button icon-button-small"
-                          type="button"
-                          aria-label={`Rename ${title}`}
-                          title="Rename"
-                          onClick={() => {
-                            setConfirming(null);
-                            setRenaming({ id: item.id, title: item.title });
-                          }}
-                        >
-                          <Pencil size={12} aria-hidden="true" />
-                        </button>
-                        <button
-                          className="icon-button icon-button-small"
-                          type="button"
-                          aria-label={`Delete ${title}`}
-                          title="Delete"
-                          onClick={() => {
-                            setRenaming(null);
-                            setConfirming(item.id);
-                          }}
-                        >
-                          <Trash2 size={12} aria-hidden="true" />
-                        </button>
+                        {U.btn(null, () => patch({ confirming: null, renaming: { id: item.id, title: item.title } }), {
+                          v: "i",
+                          cls: "icon-button-small",
+                          icon: Pencil,
+                          aria: `Rename ${title}`,
+                          title: "Rename",
+                        })}
+                        {U.btn(null, () => patch({ renaming: null, confirming: item.id }), {
+                          v: "i",
+                          cls: "icon-button-small",
+                          icon: Trash2,
+                          aria: `Delete ${title}`,
+                          title: "Delete",
+                        })}
                       </span>
                     </>
                   )}

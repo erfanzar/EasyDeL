@@ -3,30 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Immutable receipts for a hardware proof.
-
-``docs/proofs.md`` records each proof's outcome in prose, and prose has no way
-to state *which* build a run judged. Every component of this system reports one
-version string, so "P5 passed" is a claim about a candidate nobody can identify
-afterwards -- which is why that page says no historical run qualifies the current
-one. A spend that cannot be attributed to a build has to be repeated.
-
-A receipt is what makes the attribution executable. It records the verdict, the
-exact criterion that produced it (by digest of the function's own source), the
-build of the client that ran it and of the plane it polled, when it ran, and --
-the field this package cares about most -- what it does **not** establish.
-
-**Unverified dimensions are computed, not authored.** A receipt whose plane
-never reported a build says so; one written from a dirty checkout says the tree
-rather than the commit is the identity. Nobody remembers to write those down at
-the end of a spend, which is exactly when they matter, so they are derived from
-the same observations the verdict is.
-
-**A receipt is not a signature.** ``receipt_digest`` detects a receipt that was
-edited or truncated after the fact. It does not detect one that was rewritten
-wholesale, because there is no key here to sign with, and this module says so in
-``unverified`` rather than implying a guarantee it cannot keep.
-"""
+"""Immutable, digest-verified receipts for hardware proof runs."""
 
 from __future__ import annotations
 
@@ -36,214 +13,117 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import typing as tp
-from datetime import UTC, datetime
 from pathlib import Path
 
-from eyvan._internal.build_identity import build_identity
-
-#: Bumped when a field's meaning changes, so a reader never interprets an old
-#: receipt under new rules. Additive fields do not bump it.
 RECEIPT_SCHEMA = "eyvan.proof-receipt/1"
-
-#: Command-line options whose *value* is a credential or a path to one. The
-#: receipt is written to be readable, and an argv is the most reliable way for a
-#: token to end up in a durable file nobody thinks of as secret.
+_REDACTED = "<redacted>"
+_GIT_TIMEOUT_S = 10.0
 _REDACTED_OPTIONS = frozenset(
-    {
-        "--token",
-        "--password",
-        "--secret",
-        "--value",
-        "--value-file",
-        "--token-file",
-        "--bootstrap-token",
-        "--api-key",
-    }
+    "--token --password --secret --value --value-file --token-file --bootstrap-token --api-key".split()
 )
 
-_REDACTED = "<redacted>"
 
-#: Ceiling on a subprocess used only to read local git state. A hung git costs
-#: the receipt its commit field, never the receipt itself.
-_GIT_TIMEOUT_S = 10.0
+def __getattr__(name: str) -> tp.Any:
+    if name == "build_identity":
+        from eyvan._internal.build_identity import build_identity
+
+        globals()[name] = build_identity
+        return build_identity
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
+def _fsync_dir(directory: Path, *, ignore_errors: bool = True) -> None:
+    """Fsync a directory entry so atomic renames and links survive crashes."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        if not ignore_errors:
+            raise
 
 
 def write_receipt_atomic(path: Path | str, receipt: tp.Mapping[str, object], *, replace_existing: bool = True) -> None:
-    """Fsync and atomically publish one finite JSON receipt.
-
-    Mutable soak checkpoints retain replacement by default. Immutable proof
-    receipts set ``replace_existing=False``: a same-directory hard link publishes
-    the complete file only if the target is absent, including at publication time.
-
-    ``allow_nan=False`` is load-bearing: a NaN would serialize as a bare token
-    that is not JSON, and every reader of the evidence would fail on the one run
-    that produced an unrepresentable number.
-    """
-
+    """Fsync and atomically publish one finite JSON receipt (replace or write-once hard-link)."""
     target = Path(path)
-    parent = target.parent
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=parent)
-    temporary = Path(temporary_name)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp = Path(tmp_name)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(receipt, handle, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        if replace_existing:
-            os.replace(temporary, target)
-        else:
-            os.link(temporary, target)
-        try:
-            directory = os.open(parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        except OSError:
-            pass
+        (os.replace if replace_existing else os.link)(tmp, target)
+        _fsync_dir(target.parent)
     finally:
-        temporary.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
 
 
 def canonical_digest(document: tp.Mapping[str, object]) -> str:
-    """Return the digest of ``document`` under one canonical serialization.
-
-    Sorted keys and a fixed separator, so two receipts holding the same facts
-    agree regardless of how either was assembled.
-    """
-
+    """Return the SHA-256 digest of ``document`` under canonical compact JSON."""
     payload = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return f"sha256:{hashlib.sha256(payload.encode('utf-8')).hexdigest()}"
 
 
 def criterion_identity(evaluator: tp.Callable[..., object]) -> dict[str, object]:
-    """Identify the code that decided a verdict.
-
-    The criterion is the thing under change: a proof rerun after its evaluator
-    was loosened is not the same proof, and a receipt that recorded only the
-    proof's name would present the two as interchangeable. Hashing the
-    function's own source is what lets a later reader refuse that.
-
-    A source that cannot be read -- a frozen or generated callable -- gives a
-    ``None`` digest and a stated reason rather than a digest of something else.
-    """
-
-    module = getattr(evaluator, "__module__", "") or ""
-    qualname = getattr(evaluator, "__qualname__", None) or getattr(evaluator, "__name__", "<anonymous>")
+    """Return qualified name and source SHA-256 for a proof evaluator callable."""
+    mod = getattr(evaluator, "__module__", "") or ""
+    qname = getattr(evaluator, "__qualname__", None) or getattr(evaluator, "__name__", "<anonymous>")
+    fn = f"{mod}.{qname}" if mod else qname
     try:
-        source = inspect.getsource(evaluator)
-    except (OSError, TypeError) as error:
-        return {
-            "function": f"{module}.{qualname}" if module else qualname,
-            "source_digest": None,
-            "source_detail": f"the criterion's source could not be read: {error}",
-        }
-    normalized = inspect.cleandoc(source).encode("utf-8")
-    return {
-        "function": f"{module}.{qualname}" if module else qualname,
-        "source_digest": f"sha256:{hashlib.sha256(normalized).hexdigest()}",
-        "source_detail": "",
-    }
+        raw = inspect.cleandoc(inspect.getsource(evaluator)).encode("utf-8")
+        digest = f"sha256:{hashlib.sha256(raw).hexdigest()}"
+        detail = ""
+    except (OSError, TypeError) as err:
+        digest = None
+        detail = f"the criterion's source could not be read: {err}"
+    return {"function": fn, "source_digest": digest, "source_detail": detail}
 
 
 def redact_command(argv: tp.Sequence[str]) -> list[str]:
-    """Return ``argv`` with credential values replaced.
-
-    Both spellings are handled, because a receipt that redacted ``--token x``
-    and kept ``--token=x`` would be worse than one that redacted neither: it
-    reads as safe.
-    """
-
-    redacted: list[str] = []
-    expect_value = False
-    for argument in argv:
-        if expect_value:
-            redacted.append(_REDACTED)
-            expect_value = False
-            continue
-        if argument in _REDACTED_OPTIONS:
-            redacted.append(argument)
-            expect_value = True
-            continue
-        name, separator, _value = argument.partition("=")
-        if separator and name in _REDACTED_OPTIONS:
-            redacted.append(f"{name}={_REDACTED}")
-            continue
-        redacted.append(argument)
-    if expect_value:
-        # A trailing option whose value was never supplied. Nothing to redact,
-        # and nothing to invent.
-        pass
-    return redacted
-
-
-def _git(arguments: tp.Sequence[str], *, cwd: Path) -> str | None:
-    try:
-        completed = subprocess.run(
-            ["git", *arguments],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=_GIT_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0:
-        return None
-    return completed.stdout.strip()
+    """Return ``argv`` with credential option values replaced in both space and ``=`` forms."""
+    out = []
+    redact_next = False
+    for arg in argv:
+        name, sep, _ = arg.partition("=")
+        out.append(_REDACTED if redact_next else f"{name}={_REDACTED}" if sep and name in _REDACTED_OPTIONS else arg)
+        redact_next = not redact_next and arg in _REDACTED_OPTIONS
+    return out
 
 
 def git_identity(root: Path | None = None) -> dict[str, object]:
-    """Describe the checkout a client was run from, if it was one.
+    """Describe the git commit and cleanliness of ``root`` (or this checkout), if applicable."""
+    cwd = Path(root) if root is not None else Path(__file__).resolve().parent
 
-    A wheel installed on a head has no commit, and that is not a defect: the
-    build digest is the identity there. Reporting ``None`` keeps the two cases
-    distinguishable, where an empty string would make a wheel look like a
-    checkout at an unnamed revision.
-    """
+    def git(*args: str) -> str | None:
+        try:
+            res = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
+            return res.stdout.strip() if res.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
 
-    directory = Path(root) if root is not None else Path(__file__).resolve().parent
-    inside = _git(["rev-parse", "--is-inside-work-tree"], cwd=directory)
-    if inside != "true":
+    if git("rev-parse", "--is-inside-work-tree") != "true":
         return {"commit": None, "clean": None, "detail": "not run from a git checkout"}
-    commit = _git(["rev-parse", "HEAD"], cwd=directory)
-    if commit is None:
+    if (commit := git("rev-parse", "HEAD")) is None:
         return {"commit": None, "clean": None, "detail": "the checkout has no resolvable HEAD"}
-    status = _git(["status", "--porcelain"], cwd=directory)
-    if status is None:
-        return {"commit": commit, "clean": None, "detail": "the working tree state could not be read"}
-    return {"commit": commit, "clean": status == "", "detail": ""}
+    status = git("status", "--porcelain")
+    detail = "" if status is not None else "the working tree state could not be read"
+    return {"commit": commit, "clean": None if status is None else status == "", "detail": detail}
 
 
 def file_evidence(path: Path | str) -> dict[str, object]:
-    """Describe a written evidence file by size and digest.
-
-    The receipt names evidence rather than embedding it: raw plane documents
-    carry fields this module has no way to exhaustively redact, and a receipt is
-    meant to be readable by people who are not entitled to all of them.
-    """
-
+    """Describe a retained JSON evidence file by path, byte size, and SHA-256 digest."""
     target = Path(path)
-    digest = hashlib.sha256()
-    size = 0
     with open(target, "rb") as handle:
-        while chunk := handle.read(1 << 20):
-            digest.update(chunk)
-            size += len(chunk)
-    return {
-        "path": str(target),
-        "media_type": "application/json",
-        "size_bytes": size,
-        "sha256": f"sha256:{digest.hexdigest()}",
-    }
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        size = handle.tell()
+    return {"path": str(target), "media_type": "application/json", "size_bytes": size, "sha256": f"sha256:{digest}"}
 
 
 def unverified_dimensions(
@@ -253,14 +133,7 @@ def unverified_dimensions(
     evidence: tp.Mapping[str, object] | None,
     fleet_builds: tp.Mapping[str, object] | None = None,
 ) -> list[str]:
-    """State what this receipt does not establish.
-
-    Derived rather than authored. The end of a spend is when nobody writes
-    caveats down, and a receipt missing them reads as a stronger claim than the
-    run supports -- which is the failure mode that made ``docs/proofs.md`` say
-    no historical run qualifies the current candidate.
-    """
-
+    """Compute what a receipt does not establish from the run's observed metadata."""
     gaps: list[str] = []
     if plane_build is None:
         gaps.append(
@@ -268,11 +141,25 @@ def unverified_dimensions(
             "cannot say the plane polled is the build named here"
         )
     elif not plane_build.get("source_digest"):
+        detail = plane_build.get("digest_detail") or "no reason given"
+        gaps.append(f"the exact build of the control plane: it reported a version but no source digest ({detail})")
+    if fleet_builds is None:
         gaps.append(
-            "the exact build of the control plane: it reported a version but no source digest "
-            f"({plane_build.get('digest_detail') or 'no reason given'})"
+            "the build of the cell agent and the worker that ran the observed work; "
+            "only the client and the control plane are identified here"
         )
-    gaps.extend(_agent_build_gaps(fleet_builds))
+    elif fleet_builds.get("in_agreement") is False:
+        gaps.append(
+            "nothing about agent builds can be assumed from this run: at least one cell agent "
+            "was running different code than the control plane while it ran"
+        )
+    elif fleet_builds.get("in_agreement") is not True:
+        counted = len(a) if isinstance(a := fleet_builds.get("agents"), list) else 0
+        missed = len(u) if isinstance(u := fleet_builds.get("unreachable"), list) else 0
+        gaps.append(
+            f"whether the fleet's agents ran this build: {counted} answered and {missed} could not be reached, "
+            "so nothing disagreed rather than everything agreeing"
+        )
     if git.get("commit") is None:
         gaps.append(f"the candidate commit: {git.get('detail') or 'unknown'}")
     elif git.get("clean") is False:
@@ -282,50 +169,6 @@ def unverified_dimensions(
     if evidence is None:
         gaps.append("the raw observations: they were not retained, so only the composed checks can be re-read")
     gaps.append("cryptographic provenance: this receipt is unsigned and its digest detects editing, not forgery")
-    return gaps
-
-
-def _agent_build_gaps(fleet_builds: tp.Mapping[str, object] | None) -> list[str]:
-    """State what the fleet's own builds do or do not establish.
-
-    This is the dimension a receipt could not close at all until the agents
-    learned to describe themselves, and the reason it mattered is on the record:
-    a proof was run against a stale agent and read as evidence. A sweep that
-    reaches every agent and finds one build closes it. Anything less says which
-    part is missing, because an agent that did not answer is not an agent that
-    agreed.
-
-    The native worker inside each cell is still not identified by any of this.
-    It is installed from the wheel the head staged, so it is *expected* to match
-    the plane, but expected is not observed and this keeps saying so.
-    """
-
-    if fleet_builds is None:
-        return [
-            "the build of the cell agent and the worker that ran the observed work; "
-            "only the client and the control plane are identified here"
-        ]
-    agents = fleet_builds.get("agents")
-    unreachable = fleet_builds.get("unreachable")
-    agreement = fleet_builds.get("in_agreement")
-    counted = len(agents) if isinstance(agents, list) else 0
-    missed = len(unreachable) if isinstance(unreachable, list) else 0
-    gaps: list[str] = []
-    if agreement is True:
-        # Nothing to add. Agreement here means every agent *and* every native
-        # worker of every scanned cell reported this plane's build, which is the
-        # whole chain from the client that submitted to the process that ran it.
-        return gaps
-    if agreement is False:
-        gaps.append(
-            "nothing about agent builds can be assumed from this run: at least one cell agent "
-            "was running different code than the control plane while it ran"
-        )
-        return gaps
-    gaps.append(
-        f"whether the fleet's agents ran this build: {counted} answered and {missed} could not be reached, "
-        "so nothing disagreed rather than everything agreeing"
-    )
     return gaps
 
 
@@ -346,79 +189,42 @@ def build_proof_receipt(
     git: tp.Mapping[str, object] | None = None,
     fleet_builds: tp.Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    """Assemble one receipt, digest included.
-
-    The digest covers every other field, so a receipt whose verdict was edited
-    afterwards no longer verifies.
-    """
-
+    """Assemble a proof receipt document including its covering ``receipt_digest``."""
     resolved_git = dict(git) if git is not None else git_identity()
-    document: dict[str, object] = {
-        "schema": RECEIPT_SCHEMA,
-        "proof": proof,
-        "verdict": verdict,
-        "exit_status": exit_status,
-        "checks": [dict(check) for check in checks],
-        "criterion": dict(criterion),
-        "candidate": {"build": build_identity().as_dict(), "git": resolved_git},
-        "plane": {
-            "url": plane_url,
-            "build": dict(plane_build) if plane_build is not None else None,
-            "build_detail": plane_build_detail,
-        },
-        "fleet": dict(fleet_builds) if fleet_builds is not None else None,
-        "run": {
-            "started_at": started_at,
-            "completed_at": completed_at,
-            "command": list(redact_command(command)),
-            "host": socket.gethostname(),
-        },
-        "evidence": dict(evidence) if evidence is not None else None,
-        "unverified": unverified_dimensions(
-            plane_build=plane_build,
-            git=resolved_git,
-            evidence=evidence,
-            fleet_builds=fleet_builds,
-        ),
-        "signature": None,
-    }
-    document["receipt_digest"] = canonical_digest(document)
-    return document
+    gaps = unverified_dimensions(plane_build=plane_build, git=resolved_git, evidence=evidence, fleet_builds=fleet_builds)
+    pb = None if plane_build is None else dict(plane_build)
+    doc: dict[str, object] = {"schema": RECEIPT_SCHEMA, "proof": proof, "verdict": verdict, "exit_status": exit_status}
+    doc |= {"checks": [dict(c) for c in checks], "criterion": dict(criterion), "unverified": gaps, "signature": None}
+    doc |= {"candidate": {"build": sys.modules[__name__].build_identity().as_dict(), "git": resolved_git}}
+    doc |= {"plane": {"url": plane_url, "build": pb, "build_detail": plane_build_detail}}
+    doc |= {"fleet": None if fleet_builds is None else dict(fleet_builds)}
+    doc |= {"evidence": None if evidence is None else dict(evidence)}
+    run_doc = {"started_at": started_at, "completed_at": completed_at, "command": redact_command(command)}
+    doc["run"] = {**run_doc, "host": socket.gethostname()}
+    doc["receipt_digest"] = canonical_digest(doc)
+    return doc
 
 
 def receipt_digest_matches(document: tp.Mapping[str, object]) -> bool | None:
-    """Return whether a receipt still digests to what it records.
-
-    ``None`` when it records no digest at all: an unsigned receipt from a writer
-    that predates this field is not evidence of tampering, and calling it one
-    would make every old receipt look forged.
-    """
-
+    """Return whether ``document`` matches its ``receipt_digest``, or ``None`` if absent."""
     recorded = document.get("receipt_digest")
     if not isinstance(recorded, str) or not recorded:
         return None
-    without = {key: value for key, value in document.items() if key != "receipt_digest"}
-    return canonical_digest(without) == recorded
+    return canonical_digest({k: v for k, v in document.items() if k != "receipt_digest"}) == recorded
 
 
 def read_receipt(path: Path | str) -> dict[str, object]:
-    """Load a receipt, refusing anything that is not one.
-
-    Raises:
-        ValueError: If the file is not a JSON object carrying a known schema.
-    """
-
+    """Load and schema-validate one proof receipt JSON object."""
     with open(path, encoding="utf-8") as handle:
-        document = json.load(handle)
-    if not isinstance(document, dict):
+        doc = json.load(handle)
+    if not isinstance(doc, dict):
         raise ValueError("a receipt must be a JSON object")
-    schema = document.get("schema")
-    if schema != RECEIPT_SCHEMA:
+    if (schema := doc.get("schema")) != RECEIPT_SCHEMA:
         raise ValueError(f"unknown receipt schema {schema!r}; this build reads {RECEIPT_SCHEMA}")
-    return document
+    return doc
 
 
-__all__ = [
+__all__ = (
     "RECEIPT_SCHEMA",
     "build_proof_receipt",
     "canonical_digest",
@@ -430,4 +236,4 @@ __all__ = [
     "redact_command",
     "unverified_dimensions",
     "write_receipt_atomic",
-]
+)
