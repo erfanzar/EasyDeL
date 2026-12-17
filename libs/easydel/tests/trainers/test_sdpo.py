@@ -528,5 +528,86 @@ class TestSDPOPromptGuard:
         assert int(jnp.sum(new_mask[1])) == 2
 
 
+class TestSDPOChunkedFullVocab:
+    """Verify LM-head sequence-chunked full-vocab/top-k SDPO parity vs dense logits."""
+
+    @pytest.mark.parametrize(
+        ("distillation_type", "distillation_topk", "distillation_add_tail"),
+        [
+            ("jsd", None, False),
+            ("kl", None, False),
+            ("jsd", 4, True),
+            ("kl", 4, True),
+        ],
+    )
+    def test_chunked_matches_dense_value_and_grad(
+        self,
+        distillation_type: str,
+        distillation_topk: int | None,
+        distillation_add_tail: bool,
+    ):
+        key = jax.random.PRNGKey(17)
+        k1, k2, k3, k4 = jax.random.split(key, 4)
+        vocab_size, hidden_dim = 12, 8
+        batch_size, prompt_len, teacher_prompt_len, comp_len = 2, 3, 5, 7
+
+        s_emb = jax.random.normal(k1, (vocab_size, hidden_dim), dtype=jnp.float32) * 0.5
+        s_head = jax.random.normal(k2, (hidden_dim, vocab_size), dtype=jnp.float32) * 0.5
+        t_emb = jax.random.normal(k3, (vocab_size, hidden_dim), dtype=jnp.float32) * 0.5
+        t_head = jax.random.normal(k4, (hidden_dim, vocab_size), dtype=jnp.float32) * 0.5
+
+        student_ids = jax.random.randint(k1, (batch_size, prompt_len + comp_len), 0, vocab_size)
+        teacher_ids = jax.random.randint(k2, (batch_size, teacher_prompt_len + comp_len), 0, vocab_size)
+        completion_ids = student_ids[:, prompt_len:]
+        student_mask = jnp.ones_like(student_ids)
+        teacher_mask = jnp.ones_like(teacher_ids)
+
+        class _ToyLM:
+            def __init__(self, emb, head, chunksize):
+                self.emb = emb
+                self.head = head
+                self.config = SimpleNamespace(lmhead_chunksize=chunksize)
+
+            def compute_lm_logits(self, hidden):
+                return hidden @ self.head
+
+            def __call__(self, input_ids, attention_mask, apply_lm_head=True):
+                del attention_mask
+                hidden = self.emb[input_ids]
+                if not apply_lm_head:
+                    return SimpleNamespace(logits=None, last_hidden_state=hidden)
+                return SimpleNamespace(logits=self.compute_lm_logits(hidden), last_hidden_state=hidden)
+
+        def _run(params, chunksize):
+            emb, head = params
+            student = _ToyLM(emb, head, chunksize=chunksize)
+            teacher = _ToyLM(t_emb, t_head, chunksize=chunksize)
+            loss_tok, s_lp, t_lp = sdpo_fn._full_vocab_sdpo_loss_from_models(
+                student_module=student,
+                teacher_module=teacher,
+                student_input_ids=student_ids,
+                student_attn_mask=student_mask,
+                prompt_len=prompt_len,
+                teacher_ids=teacher_ids,
+                teacher_mask=teacher_mask,
+                actual_teacher_prompt_length=teacher_prompt_len,
+                completion_ids=completion_ids,
+                distillation_type=distillation_type,
+                distillation_topk=distillation_topk,
+                distillation_add_tail=distillation_add_tail,
+                distillation_clip=2.0,
+            )
+            return jnp.mean(loss_tok), (loss_tok, s_lp, t_lp)
+
+        (dense_val, dense_aux), dense_grads = jax.value_and_grad(_run, has_aux=True)((s_emb, s_head), None)
+        (chunk_val, chunk_aux), chunk_grads = jax.value_and_grad(_run, has_aux=True)((s_emb, s_head), 3)
+
+        assert jnp.allclose(chunk_val, dense_val, atol=1e-5, rtol=1e-5)
+        for c_arr, d_arr in zip(chunk_aux, dense_aux, strict=True):
+            assert jnp.allclose(c_arr, d_arr, atol=1e-5, rtol=1e-5)
+        for c_g, d_g in zip(chunk_grads, dense_grads, strict=True):
+            assert jnp.allclose(c_g, d_g, atol=1e-5, rtol=1e-5)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
