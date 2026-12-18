@@ -159,3 +159,39 @@ def test_moving_reference_discards_both_cached_score_conventions(monkeypatch, sy
     prepared, _ = trainer._preprocess_batch_input(None, batch, is_train)
     assert prepared == ({"input_ids": [[2, 3]]} if sync else batch)
     assert len(batch) == 5
+
+
+@pytest.mark.parametrize(("grad_accum", "microbatches", "expected_steps"), [(1, 4, 2), (2, 1, 2), (1, 1, None)])
+def test_speculative_scheduled_loss_enforces_expected_draft_steps_for_mpmd_microbatches(
+    monkeypatch, grad_accum, microbatches, expected_steps
+):
+    from easydel.trainers.speculative_decoding_trainer import _fn as spec_fn
+
+    captured = {}
+
+    monkeypatch.setattr(spec_fn, "_draft_step_counts", lambda *args, **kwargs: (2, 2))
+    monkeypatch.setattr(spec_fn, "make_scheduled_module_binder", lambda call, binder_fn: lambda tree: SimpleNamespace())
+    monkeypatch.setattr(spec_fn, "constrain_batch_sharding", lambda batch, *args, **kwargs: batch)
+    monkeypatch.setattr(spec_fn, "sync_module_schedule_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(spec_fn, "_loss_mask_from_batch", lambda batch: None)
+    monkeypatch.setattr(spec_fn, "_target_forward_bundle_from_module", lambda *args, **kwargs: "target_bundle")
+    monkeypatch.setattr(spec_fn.jax.lax, "stop_gradient", lambda value: value)
+
+    def fake_loss(*args, **kwargs):
+        captured["expected_draft_steps"] = kwargs["expected_draft_steps"]
+        return 0.0, {}
+
+    monkeypatch.setattr(spec_fn, "_speculative_loss_for_module", fake_loss)
+
+    values = {
+        "gradient_accumulation_steps": grad_accum,
+        "target_state": SimpleNamespace(graphstate="gs", merge=lambda gs: SimpleNamespace()),
+    }
+    call = SimpleNamespace(
+        state=SimpleNamespace(model=SimpleNamespace()),
+        schedule=SimpleNamespace(microbatches=microbatches),
+        get=lambda key, default=None: values.get(key, default),
+    )
+    scheduled_loss = spec_fn._make_speculative_scheduled_loss(call)
+    assert scheduled_loss("tree", {"input_ids": [[1, 2]]}) == 0.0
+    assert captured["expected_draft_steps"] == expected_steps

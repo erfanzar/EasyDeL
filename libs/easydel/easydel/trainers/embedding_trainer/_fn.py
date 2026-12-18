@@ -556,6 +556,8 @@ def embedding_evaluation_step(
     # eval() even on an eval-mode module mutates SpectraX's structural epoch.
     if getattr(module, "training", True):
         module.eval()
+    if loss_type != "triplet":
+        _validate_training_candidates(batch, loss_type, batch["query_input_ids"].shape[0])
     batch = with_sharding_constraint(batch, partition_spec, mesh=module.mesh, ignore_mpmd=True)
     loss, extra_metrics = _embedding_loss_values(
         module=module,

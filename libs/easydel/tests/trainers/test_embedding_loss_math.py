@@ -91,9 +91,34 @@ def test_matryoshka_rejects_dimensions_exceeding_emitted_features():
         matryoshka_loss(infonce_loss, features, features, None, [1, 3, 4])
 
 
-@pytest.mark.parametrize("loss_type", ["infonce", "mnrl", "triplet"])
-def test_embedding_training_rejects_no_negative_candidates(loss_type):
-    from easydel.trainers.embedding_trainer._fn import _validate_training_candidates
+@pytest.mark.parametrize(
+    ("loss_type", "rows", "grad_accum"), [("infonce", 1, 1), ("mnrl", 1, 1), ("infonce", 2, 2), ("triplet", 2, 1)]
+)
+def test_embedding_training_rejects_no_negative_candidates(loss_type, rows, grad_accum):
+    from easydel.trainers.embedding_trainer._fn import embedding_training_step
 
+    batch = {
+        "query_input_ids": jnp.ones((rows, 3), dtype=jnp.int32),
+        "query_attention_mask": jnp.ones((rows, 3), dtype=jnp.int32),
+        "positive_input_ids": jnp.ones((rows, 3), dtype=jnp.int32),
+        "positive_attention_mask": jnp.ones((rows, 3), dtype=jnp.int32),
+    }
+    state = SimpleNamespace(model=SimpleNamespace(mesh=None), graphstate=None)
     with pytest.raises(ValueError, match="negatives"):
-        _validate_training_candidates({}, loss_type, 1)
+        embedding_training_step(state, batch, loss_type=loss_type, gradient_accumulation_steps=grad_accum)
+
+
+@pytest.mark.parametrize("loss_type", ["infonce", "mnrl"])
+def test_embedding_evaluation_rejects_single_row_without_negatives(loss_type):
+    from easydel.trainers.embedding_trainer._fn import embedding_evaluation_step
+
+    batch = {
+        "query_input_ids": jnp.ones((1, 3), dtype=jnp.int32),
+        "query_attention_mask": jnp.ones((1, 3), dtype=jnp.int32),
+        "positive_input_ids": jnp.ones((1, 3), dtype=jnp.int32),
+        "positive_attention_mask": jnp.ones((1, 3), dtype=jnp.int32),
+    }
+    module = SimpleNamespace(training=False, mesh=None)
+    state = SimpleNamespace(graphstate=None, merge=lambda gs: module)
+    with pytest.raises(ValueError, match="negatives"):
+        embedding_evaluation_step(state, batch, loss_type=loss_type)

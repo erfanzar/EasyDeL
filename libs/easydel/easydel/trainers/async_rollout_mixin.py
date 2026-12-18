@@ -511,9 +511,10 @@ class AsyncRolloutMixin:
                 "to prevent concurrent JAX/eSurge collective-order deadlocks.",
                 int(jax.process_count()),
             )
-        # (future, raw batch, data time, sync time, anchor policy step)
-        pending_rollouts: deque[tuple[concurrent.futures.Future, dict[str, object], float, float, int]] = deque()
-        active_reuse_batches: deque[tuple[dict[str, jax.Array], dict[str, float | int | str], int, float]] = deque()
+        # (future, raw batch, data time, sync time, anchor policy step, ref sync generation)
+        pending_rollouts: deque[tuple[concurrent.futures.Future, dict[str, object], float, float, int, int]] = deque()
+        active_reuse_batches: deque[tuple[dict[str, jax.Array], dict[str, float | int | str], int, float, int]] = deque()
+        ref_sync_generation = 0
         admission_deferred = 0
         stale_dropped = 0
         submitted_futures: set[concurrent.futures.Future] = set()
@@ -559,7 +560,7 @@ class AsyncRolloutMixin:
 
         def wait_for_inflight_rollouts() -> None:
             """Wait for currently queued/running rollouts to finish without discarding them."""
-            for future, _, _, _, _ in tuple(pending_rollouts):
+            for future, _, _, _, _, _ in tuple(pending_rollouts):
                 if not future.done():
                     future.result(timeout=rollout_timeout)
 
@@ -677,13 +678,24 @@ class AsyncRolloutMixin:
 
                     try:
                         step_metrics.start_step()
+                        prev_ref_state = getattr(self, "ref_state", None)
+                        prev_ref_graphstate = getattr(prev_ref_state, "graphstate", None)
                         state = self.on_step_start(state=state, step=current_step)  # type: ignore[attr-defined]
+                        curr_ref_state = getattr(self, "ref_state", None)
+                        curr_ref_graphstate = getattr(curr_ref_state, "graphstate", None)
+                        if curr_ref_state is not prev_ref_state or curr_ref_graphstate is not prev_ref_graphstate:
+                            ref_sync_generation += 1
+                        del prev_ref_state, prev_ref_graphstate, curr_ref_state, curr_ref_graphstate
 
                         with capture_time() as rollout_wait_time:
                             if active_reuse_batches:
-                                reused_batch, reused_infos, reused_produced_step, reused_pre_time = (
-                                    active_reuse_batches.popleft()
-                                )
+                                (
+                                    reused_batch,
+                                    reused_infos,
+                                    reused_produced_step,
+                                    reused_pre_time,
+                                    rollout_ref_generation,
+                                ) = active_reuse_batches.popleft()
                                 reused_infos = dict(reused_infos)
                                 reused_infos["generation_reused"] = 1
                                 reused_infos["generation_reuse_remaining"] = len(active_reuse_batches)
@@ -698,9 +710,14 @@ class AsyncRolloutMixin:
                                 pending_sync_time = 0.0
                             else:
                                 if pending_rollouts:
-                                    pending_future, pending_batch, pending_data_time, pending_sync_time, _ = (
-                                        pending_rollouts.popleft()
-                                    )
+                                    (
+                                        pending_future,
+                                        pending_batch,
+                                        pending_data_time,
+                                        pending_sync_time,
+                                        _,
+                                        rollout_ref_generation,
+                                    ) = pending_rollouts.popleft()
                                 if pending_future is None:
                                     pending_batch, pending_data_time = fetch_batch(current_step)
                                     # Never generate from a snapshot that is already past its deadline.
@@ -713,6 +730,7 @@ class AsyncRolloutMixin:
                                         current_step,
                                         force=snapshot_expired,
                                     )
+                                    rollout_ref_generation = ref_sync_generation
                                     pending_future = submit_rollout(
                                         executor,
                                         rollout_state=snapshot.state,
@@ -760,9 +778,9 @@ class AsyncRolloutMixin:
                             queued_batches = []
                             queued_items = list(pending_rollouts)
                             pending_rollouts.clear()
-                            for future, _, _, _, _ in queued_items:
+                            for future, _, _, _, _, _ in queued_items:
                                 future.cancel()
-                            for future, queued_batch, data_time, _, _ in queued_items:
+                            for future, queued_batch, data_time, _, _, _ in queued_items:
                                 if not future.cancelled():
                                     future.result(timeout=rollout_timeout)
                                 queued_batches.append((queued_batch, data_time))
@@ -772,6 +790,7 @@ class AsyncRolloutMixin:
                                 force=True,
                             )
                             rollout_sync_seconds += resync_seconds
+                            rollout_ref_generation = ref_sync_generation
                             pending_future = submit_rollout(
                                 executor,
                                 rollout_state=snapshot.state,
@@ -789,7 +808,9 @@ class AsyncRolloutMixin:
                                     rollout_batch=queued_batch,
                                     produced_at_step=snapshot.policy_step,
                                 )
-                                pending_rollouts.append((future, queued_batch, data_time, 0.0, snapshot.policy_step))
+                                pending_rollouts.append(
+                                    (future, queued_batch, data_time, 0.0, snapshot.policy_step, ref_sync_generation)
+                                )
 
                         # Reused chunks have no raw pending batch to regenerate.
                         if rollout_staleness > max_staleness:
@@ -803,6 +824,7 @@ class AsyncRolloutMixin:
                                         dict(rollout.informations),
                                         int(rollout.produced_at_step),
                                         float(rollout.preprocessing_time),
+                                        rollout_ref_generation,
                                     )
                                 )
 
@@ -864,7 +886,9 @@ class AsyncRolloutMixin:
                                     rollout_batch=next_batch,
                                     produced_at_step=snapshot.policy_step,
                                 )
-                                pending_rollouts.append((future, next_batch, data_time, sync_time, snapshot.policy_step))
+                                pending_rollouts.append(
+                                    (future, next_batch, data_time, sync_time, snapshot.policy_step, ref_sync_generation)
+                                )
                                 scheduled_lookahead += 1
 
                         rollout.informations["async_rollout/rollout_staleness"] = rollout_staleness
@@ -906,6 +930,14 @@ class AsyncRolloutMixin:
                             step_batch["behavior_parity_gate"] = jax.numpy.zeros_like(existing_gate)
                         else:
                             step_batch["behavior_parity_gate"] = 0
+
+                    refresh_ref = getattr(self, "_refresh_cached_reference", None)
+                    if (
+                        callable(refresh_ref)
+                        and isinstance(step_batch, dict)
+                        and rollout_ref_generation != ref_sync_generation
+                    ):
+                        step_batch = refresh_ref(dict(step_batch))
 
                     with self.train_tracker.trace_compilation():  # type: ignore[attr-defined]
                         with capture_time() as execution_time:
@@ -958,11 +990,18 @@ class AsyncRolloutMixin:
                         if sync_ref_due:
                             # Idle background rollout workers before mutating self.ref_state.
                             wait_for_inflight_rollouts()
+                        prev_ref_state = getattr(self, "ref_state", None)
+                        prev_ref_graphstate = getattr(prev_ref_state, "graphstate", None)
                         state, metrics = self.on_step_end(  # type: ignore[attr-defined]
                             state=state,
                             metrics=metrics,
                             step=current_step,
                         )
+                        curr_ref_state = getattr(self, "ref_state", None)
+                        curr_ref_graphstate = getattr(curr_ref_state, "graphstate", None)
+                        if curr_ref_state is not prev_ref_state or curr_ref_graphstate is not prev_ref_graphstate:
+                            ref_sync_generation += 1
+                        del prev_ref_state, prev_ref_graphstate, curr_ref_state, curr_ref_graphstate
                         with capture_time() as logging_time:
                             self.log_metrics(  # type: ignore[attr-defined]
                                 metrics=train_metrics,

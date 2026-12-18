@@ -127,7 +127,31 @@ class NashMDConfig(GRPOConfig):
         # score function requires unwarped draws from the scored policy.
         if self.generation_top_k is None:
             self.generation_top_k = 0
-        sampling = resolve_sampling(self, {"num_return_sequences": 1})
+        sampling_overrides = dict(self.generation_config_overrides or {})
+        sampling_overrides["num_return_sequences"] = 1
+        sampling = resolve_sampling(self, sampling_overrides)
+        hf_warper_neutral = {
+            "typical_p": lambda v: v is None or float(v) == 1.0,
+            "min_new_tokens": lambda v: v is None or int(v) == 0,
+            "min_length": lambda v: v is None or int(v) == 0,
+            "no_repeat_ngram_size": lambda v: v is None or int(v) == 0,
+            "encoder_no_repeat_ngram_size": lambda v: v is None or int(v) == 0,
+            "num_beams": lambda v: v is None or int(v) == 1,
+            "diversity_penalty": lambda v: v is None or float(v) == 0.0,
+            "epsilon_cutoff": lambda v: v is None or float(v) == 0.0,
+            "eta_cutoff": lambda v: v is None or float(v) == 0.0,
+            "penalty_alpha": lambda v: v is None or float(v) == 0.0,
+            "suppress_tokens": lambda v: not v,
+            "begin_suppress_tokens": lambda v: not v,
+            "bad_words_ids": lambda v: not v,
+        }
+        has_hf_warper = any(
+            not check(mapping[key])
+            for mapping in (self.generation_extra_kwargs, self.generation_config_overrides)
+            if isinstance(mapping, dict)
+            for key, check in hf_warper_neutral.items()
+            if key in mapping
+        )
         if (
             sampling.temperature != 1.0
             or sampling.top_p != 1.0
@@ -141,6 +165,7 @@ class NashMDConfig(GRPOConfig):
             or sampling.allowed_token_ids
             or sampling.bad_words
             or sampling.guided_decoding is not None
+            or has_hf_warper
         ):
             raise ValueError(
                 "Nash-MD requires on-policy sampling with temperature=1, top_p=1, top_k=0, "

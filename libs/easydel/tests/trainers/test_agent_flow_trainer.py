@@ -1302,3 +1302,19 @@ def test_agent_flow_harness_environment_end_to_end_tito(tmp_path):
     assert list(np.asarray(out["completion_mask"]).sum(axis=1)) == [expected_action_toks, expected_action_toks]
     assert np.all(np.asarray(out["completion_attention_mask"]).sum(axis=1) > expected_action_toks)
     assert out["sampling_per_token_logps"].shape == out["completion_ids"].shape
+
+
+@pytest.mark.cpu_ok
+def test_agent_flow_rloo_batch_advantage_keeps_singleton_group_zero_without_shrinking_std():
+    af = object.__new__(AgentFlowTrainer)
+    af.trainer = SimpleNamespace(
+        arguments=SimpleNamespace(advantage_estimator="leave_one_out", scale_rewards="batch_advantage")
+    )
+    # Group 0 has only one valid episode (unscorable in RLOO -> must stay 0.0).
+    # Group 1 has rewards [0.0, 2.0] -> raw RLOO advantages [-2.0, +2.0], std = 2.0.
+    rewards = np.array([5.0, np.nan, 0.0, 2.0], dtype=np.float64)
+    valid = np.array([1.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    adv = af._compute_advantages(rewards, valid, group_size=2)
+    np.testing.assert_array_equal(adv[:2], [0.0, 0.0])
+    expected_scale = 2.0 / (2.0 + 1e-4)
+    np.testing.assert_allclose(adv[2:], [-expected_scale, expected_scale], rtol=1e-5, atol=1e-6)

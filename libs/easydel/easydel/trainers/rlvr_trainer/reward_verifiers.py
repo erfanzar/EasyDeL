@@ -163,15 +163,87 @@ def _normalize_number(text: str) -> str | None:
     return str(val) if math.isfinite(val) else None
 
 
+_MATH_IDENTIFIERS = frozenset({"pi", "sin", "cos", "tan", "cot", "sec", "csc", "log", "ln", "exp", "sqrt", "inf"})
+_INLINE_DOLLAR_RE = re.compile(r"\$([^$\n]+)\$")
+_INLINE_PAREN_MATH_RE = re.compile(r"\\\((.+?)\\\)")
+_TRAILING_MATH_SPAN_RE = re.compile(
+    r"([+-]?(?:\\(?:d|t)?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\d[\d,]*(?:\.\d+)?/\d[\d,]*(?:\.\d+)?))"
+)
+
+
+def _is_standalone_math_expr(text: str) -> bool:
+    """Return True when ``text`` looks like a standalone math expression rather than prose."""
+    cleaned = text.strip().rstrip(".")
+    if not cleaned:
+        return False
+    if _normalize_number(cleaned) is not None:
+        return True
+    stripped = cleaned
+    if len(stripped) >= 2 and stripped[0] == "$" and stripped[-1] == "$":
+        stripped = stripped[1:-1].strip()
+    elif stripped.startswith(r"\(") and stripped.endswith(r"\)"):
+        stripped = stripped[2:-2].strip()
+    # Remove LaTeX command names (\frac, \sqrt, \pi, \text, ...) before checking for prose words.
+    without_cmds = re.sub(r"\\[A-Za-z]+", " ", stripped)
+    words = [w.lower() for w in re.findall(r"[A-Za-z]{2,}", without_cmds)]
+    if any(w not in _MATH_IDENTIFIERS for w in words):
+        return False
+    return bool(re.search(r"[0-9\\]", stripped))
+
+
 def _marked_answer(text: str) -> str | None:
     """Preserve the complete marked expression, including nested LaTeX and fractions."""
     boxes = _extract_boxed_contents(text)
-    if boxes:
-        answer = boxes[-1].strip()
+    for raw_box in reversed(boxes):
+        answer = raw_box.strip()
         if answer:
             return answer
-    matches = _HASH_ANSWER_RE.findall(text)
-    return (matches[-1].strip() or None) if matches else None
+    for match in reversed(list(_HASH_ANSWER_RE.finditer(text))):
+        candidate = match.group(1).strip()
+        if not candidate:
+            continue
+        trailing_text = text[match.end() :].strip()
+        # Markdown H4 headings such as "#### Final Answer\n..." or "#### Step 3\n..."
+        # precede body lines and are not GSM8K answer markers.
+        if trailing_text and not _is_standalone_math_expr(candidate):
+            continue
+        return candidate
+    return None
+
+
+def _extract_unmarked_answer(line: str) -> str | None:
+    """Extract a standalone math expression, equation RHS, or trailing number from one line."""
+    candidate = line.strip()
+    if not candidate:
+        return None
+    numeric = _normalize_number(candidate)
+    if numeric is not None:
+        return numeric
+    trimmed = candidate.rstrip(".")
+    numeric_trimmed = _normalize_number(trimmed)
+    if numeric_trimmed is not None:
+        return numeric_trimmed
+    if _is_standalone_math_expr(trimmed):
+        return trimmed
+    if "=" in candidate:
+        rhs = candidate.rsplit("=", 1)[-1].strip()
+        rhs_answer = _extract_unmarked_answer(rhs)
+        if rhs_answer is not None:
+            return rhs_answer
+    for pat in (_INLINE_DOLLAR_RE, _INLINE_PAREN_MATH_RE):
+        spans = [m.strip() for m in pat.findall(candidate) if m.strip()]
+        if spans:
+            span = spans[-1].rstrip(".")
+            return _normalize_number(span) or span
+    math_spans = _TRAILING_MATH_SPAN_RE.findall(candidate)
+    if math_spans:
+        span = math_spans[-1].strip()
+        return _normalize_number(span) or span
+    for num in reversed(_NUMBER_RE.findall(candidate)):
+        normalized = _normalize_number(num)
+        if normalized is not None:
+            return normalized
+    return None
 
 
 def _extract_answer(text: str) -> str | None:
@@ -185,17 +257,8 @@ def _extract_answer(text: str) -> str | None:
         text = text.rsplit(marked, 1)[-1]
     # For unmarked completions inspect the final line, so mathematical
     # working on earlier lines cannot override an explicit final answer.
-    text = text.strip().rsplit("\n", 1)[-1]
-    numeric = _normalize_number(text)
-    if numeric is not None:
-        return numeric
-    if "\\" in text or re.search(r"\d\s*[/^*+−-]\s*\d", text):
-        return text.strip()
-    for num in reversed(_NUMBER_RE.findall(text)):
-        normalized = _normalize_number(num)
-        if normalized is not None:
-            return normalized
-    return None
+    last_line = text.strip().rsplit("\n", 1)[-1]
+    return _extract_unmarked_answer(last_line)
 
 
 def _symbolic_math_equivalent(predicted: str, gold: str, *, tolerance: float = 1e-6) -> bool:

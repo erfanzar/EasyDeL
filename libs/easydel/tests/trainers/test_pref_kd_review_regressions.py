@@ -4922,3 +4922,25 @@ def test_leak_32_xpo_eval_rollout_uses_eval_ref_graphdef():
     assert opd_seen[-1].graphdef is sentinel_eval_gd
     opd._preprocess_batch_input(policy_state, batch, is_train=True)
     assert opd_seen[-1].graphdef is sentinel_train_gd
+
+
+def test_tpo_with_nll_weights_defaults_to_keep_start_truncation():
+    import functools
+
+    from easydel.trainers._shared.preference_forward_helpers import with_nll_weights
+    from easydel.trainers.tpo_trainer._fn import tpo_concatenated_forward
+
+    # Prompt length 2 + completion length 4 = 6, truncated to max_length=4.
+    # Row 0 reference has active tokens at start [1, 1, 0, 0];
+    # Row 1 reference has active tokens at end   [0, 0, 1, 1].
+    # Under TPO's default truncation_mode="keep_start", positions [0..3] keep
+    # row 0's 2 reference tokens and 0 of row 1's reference tokens!
+    batch = {
+        "prompt_attention_mask": jnp.ones((2, 2), dtype=jnp.int32),
+        "chosen_attention_mask": jnp.ones((2, 4), dtype=jnp.int32),
+        "rejected_attention_mask": jnp.ones((2, 4), dtype=jnp.int32),
+        "reference_attention_mask": jnp.array([[1, 1, 0, 0], [0, 0, 1, 1]], dtype=jnp.int32),
+    }
+    forward = functools.partial(tpo_concatenated_forward, is_encoder_decoder=False, max_length=4)
+    weighted = with_nll_weights(batch, forward, branch="reference", default_truncation_mode="keep_start")
+    np.testing.assert_allclose(np.asarray(weighted["_nll_weight"]), [2.0, 0.0], rtol=1e-6, atol=1e-6)

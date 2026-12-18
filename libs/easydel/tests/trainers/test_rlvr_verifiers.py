@@ -272,6 +272,29 @@ def test_math_verifier_symbolic_answers_and_latex_equivalence():
     ) == [1.0]
 
 
+def test_math_verifier_handles_markdown_headings_prose_equations_and_trailing_empty_box():
+    v = MathVerifier()
+    assert v(
+        completions=[
+            "#### Final Answer\nThe answer is 42.",
+            "#### Step 3\nWe simplify to get 42.",
+            "#### Solution\nTherefore $\\frac{1}{2}$.",
+            "Therefore, 2 + 2 = 4.",
+            r"The result is \frac{1}{2}.",
+            r"Computing gives \sqrt{9}.",
+            "So x = 1/2.",
+            r"Answer is \boxed{42} (empty trailing \boxed{})",
+        ],
+        batch={"answer": ["42", "42", "0.5", "4", "0.5", "3", "0.5", "42"]},
+    ) == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    # Negative controls: markdown heading number must not be mistaken for the answer,
+    # and prose fraction must not falsely match its denominator.
+    assert v(
+        completions=["#### Step 3\nThe answer is 42.", "The result is 1/2."],
+        batch={"answer": ["3", "2"]},
+    ) == [0.0, 0.0]
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

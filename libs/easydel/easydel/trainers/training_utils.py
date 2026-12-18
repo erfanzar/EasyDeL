@@ -163,6 +163,7 @@ def normalize_completion_masks_and_labels(
 
 def mask_input_labels(batch: dict[str, tp.Any]) -> dict[str, tp.Any]:
     """Enforce completion supervision on host batches, including pretokenized rows."""
+    has_explicit_mask = batch.get("completion_mask") is not None or batch.get("assistant_masks") is not None
     batch = normalize_completion_masks_and_labels(batch)
     if "completion_mask" not in batch or "labels" not in batch:
         raise ValueError("train_on_inputs=False requires completion_mask, assistant_masks or prompt-masked labels.")
@@ -171,8 +172,10 @@ def mask_input_labels(batch: dict[str, tp.Any]) -> dict[str, tp.Any]:
     active = np.asarray(batch.get("attention_mask", np.ones_like(keep)), dtype=bool)
     if labels.shape != keep.shape or active.shape != keep.shape:
         raise ValueError("train_on_inputs=False requires aligned causal labels and masks.")
-    # Padding alone is insufficient evidence of an input/response boundary.
-    if np.any(active.any(axis=-1) & ~(active & (~keep | (labels == -100))).any(axis=-1)):
+    # Padding alone is insufficient evidence of an input/response boundary on label-only batches.
+    # Explicit completion/assistant masks (e.g. keep_end truncation or packed continuation chunks)
+    # may legitimately mark every active token in a row as completion.
+    if not has_explicit_mask and np.any(active.any(axis=-1) & ~(active & (~keep | (labels == -100))).any(axis=-1)):
         raise ValueError("train_on_inputs=False requires a masked prompt in every nonempty row.")
     labels[~keep] = -100
     batch["labels"] = labels

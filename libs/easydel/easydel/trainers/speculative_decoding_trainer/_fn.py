@@ -1639,7 +1639,9 @@ def _make_speculative_scheduled_loss(call):
     num_draft_tokens, effective_num_draft_tokens = _draft_step_counts(
         call.state.model, call.get("num_draft_tokens"), draft_chain_method, draft_logits_layout
     )
-    use_weighted_ga = int(call.get("gradient_accumulation_steps", 1)) > 1
+    use_weighted_microbatches = (
+        int(call.get("gradient_accumulation_steps", 1)) > 1 or int(getattr(call.schedule, "microbatches", 1) or 1) > 1
+    )
     draft_target_offset = int(call.get("draft_target_offset", 0))
     target_output_hidden_states = bool(call.get("target_output_hidden_states", False))
     pass_target_outputs = bool(call.get("pass_target_outputs", False))
@@ -1698,7 +1700,7 @@ def _make_speculative_scheduled_loss(call):
             draft_logits_attr=draft_logits_attr,
             draft_chain_method=draft_chain_method,
             draft_logits_layout=draft_logits_layout,
-            expected_draft_steps=effective_num_draft_tokens if use_weighted_ga else None,
+            expected_draft_steps=effective_num_draft_tokens if use_weighted_microbatches else None,
             drafter_forward_method=drafter_forward_method,
             num_draft_tokens=num_draft_tokens,
             draft_target_offset=draft_target_offset,

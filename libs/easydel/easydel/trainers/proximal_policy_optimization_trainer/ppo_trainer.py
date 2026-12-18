@@ -81,21 +81,36 @@ logger = get_logger(__name__)
 RewardFunc = EasyDeLBaseModule | EasyDeLState | RewardProtocol | tp.Callable[[list, list], list[float]]
 
 
+def _materialize_like_rollout(host: np.ndarray, template: jax.Array | np.ndarray) -> jax.Array:
+    """Place a host mask array onto ``template``'s global replicated mesh sharding when present."""
+    sharding = getattr(template, "sharding", None)
+    mesh = getattr(sharding, "mesh", None)
+    if mesh is not None and not getattr(mesh, "empty", False):
+        target = replicated_named_sharding(mesh)
+        return jax.make_array_from_callback(host.shape, target, lambda index: host[index])
+    return jnp.asarray(host)
+
+
 def _ppo_rollout_masks(
     completion_ids: jax.Array,
     rollout_mask: jax.Array | None,
-    eos_ids: jax.Array,
+    eos_ids: jax.Array | tp.Sequence[int],
     finish_reasons: list[str | None],
 ) -> tuple[jax.Array, jax.Array]:
     """Keep generated tokens through the first active stop, excluding EOS-valued padding."""
-    active = jnp.ones_like(completion_ids, dtype=jnp.bool_) if rollout_mask is None else rollout_mask > 0
-    stops = active & jnp.isin(completion_ids, eos_ids)
+    comp_np = np.asarray(jax.device_get(completion_ids))
+    active_np = (
+        np.ones(comp_np.shape, dtype=bool) if rollout_mask is None else np.asarray(jax.device_get(rollout_mask)) > 0
+    )
+    eos_np = np.asarray(jax.device_get(eos_ids), dtype=comp_np.dtype).reshape(-1)
+    stops_np = active_np & np.isin(comp_np, eos_np) if eos_np.size > 0 else np.zeros(comp_np.shape, dtype=bool)
     # A stop string may be consumed by the engine without appearing in token IDs.
-    engine_stop = jnp.asarray([reason == "stop" for reason in finish_reasons])
-    length_limit = jnp.asarray([reason == "length" for reason in finish_reasons])
-    ended = (jnp.any(stops, axis=1) | engine_stop) & ~length_limit & jnp.any(active, axis=1)
-    previous_stops = jnp.cumsum(stops, axis=1) - stops.astype(jnp.int32)
-    return (active & (previous_stops == 0)).astype(jnp.int32), ended
+    engine_stop_np = np.asarray([reason == "stop" for reason in finish_reasons], dtype=bool)
+    length_limit_np = np.asarray([reason == "length" for reason in finish_reasons], dtype=bool)
+    ended_np = (np.any(stops_np, axis=1) | engine_stop_np) & ~length_limit_np & np.any(active_np, axis=1)
+    previous_stops_np = np.cumsum(stops_np.astype(np.int32), axis=1) - stops_np.astype(np.int32)
+    mask_np = (active_np & (previous_stops_np == 0)).astype(np.int32)
+    return _materialize_like_rollout(mask_np, completion_ids), _materialize_like_rollout(ended_np, completion_ids)
 
 
 @Registry.register("trainer", "ppo")
@@ -1176,7 +1191,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                 getattr(results, "finish_reason", None), target_len=int(completion_ids.shape[0])
             )
             completion_mask, ended = _ppo_rollout_masks(
-                completion_ids, getattr(results, "completion_mask", None), jnp.asarray(stop_ids), finish_reasons
+                completion_ids, getattr(results, "completion_mask", None), stop_ids, finish_reasons
             )
             if self.arguments.mask_truncated_completions:
                 completion_mask = completion_mask * ended[:, None].astype(completion_mask.dtype)

@@ -21,6 +21,7 @@ import jax
 import numpy as np
 from jax import numpy as jnp
 
+from easydel.infra.sharding import replicated_named_sharding
 from easydel.utils import Registry
 
 from ..group_relative_policy_optimization import GRPOTrainer
@@ -93,7 +94,13 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
     def _to_batch_array(value: tp.Any, template: tp.Any) -> tp.Any:
         """Convert a host-buffered replay tensor back to match the active batch array type."""
         if isinstance(template, jax.Array) and not isinstance(value, jax.Array):
-            return jnp.asarray(value)
+            host = np.asarray(value)
+            sharding = getattr(template, "sharding", None)
+            mesh = getattr(sharding, "mesh", None)
+            if mesh is not None and not getattr(mesh, "empty", False):
+                target = replicated_named_sharding(mesh)
+                return jax.make_array_from_callback(host.shape, target, lambda index: host[index])
+            return jnp.asarray(host)
         return value
 
     @staticmethod
@@ -227,7 +234,10 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
         updated_batch = dict(model_batch)
         # Missing weights mean one, including when a discarded group is replaced.
         if updated_batch.get("difficulty_weights") is None and any("difficulty_weights" in g for g in sampled_groups):
-            updated_batch["difficulty_weights"] = jnp.ones((model_batch["completion_ids"].shape[0],), dtype=jnp.float32)
+            updated_batch["difficulty_weights"] = self._to_batch_array(
+                np.ones((model_batch["completion_ids"].shape[0],), dtype=np.float32),
+                model_batch["completion_ids"],
+            )
         pad_token_id = int(getattr(self, "_pad_token_id", 0) or 0)
         target_prompt_len = max(
             int(updated_batch["prompt_ids"].shape[1]),

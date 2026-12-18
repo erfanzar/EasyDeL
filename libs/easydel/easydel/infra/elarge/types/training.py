@@ -3371,7 +3371,14 @@ def normalize_trainer_config(config: dict[str, Any]) -> TrainerConfig:
         if unsupported:
             raise ValueError(f"SSD uses completion cross-entropy and does not support {sorted(unsupported)}.")
     if trainer_type == "gdpo" and "multi_objective_aggregation" in config:
-        decouple = config["multi_objective_aggregation"] == "normalize_then_sum"
+        agg = str(config["multi_objective_aggregation"]).strip().lower()
+        if agg not in {"normalize_then_sum", "sum_then_normalize"}:
+            raise ValueError(
+                "multi_objective_aggregation must be 'normalize_then_sum' or 'sum_then_normalize', "
+                f"got {config['multi_objective_aggregation']!r}."
+            )
+        config["multi_objective_aggregation"] = agg
+        decouple = agg == "normalize_then_sum"
         if config.setdefault("decouple_reward_normalization", decouple) != decouple:
             raise ValueError("Conflicting multi_objective_aggregation and decouple_reward_normalization.")
     if trainer_type in {"ssd", "sao", "compaction_rl"}:

@@ -3376,10 +3376,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             generation_factor = completion_ids.shape[0] // max(prompt_mask.shape[0], 1)
             if completion_ids.shape[0] != prompt_mask.shape[0] * generation_factor or generation_factor < 1:
                 raise ValueError("Rollouts must contain equally sized, nonempty prompt groups.")
-            if generation_factor < 2 and not self._has_independent_advantages():
+            if is_train and generation_factor < 2 and not self._has_independent_advantages():
                 raise ValueError(
-                    "Group-relative rewards require at least two completions per prompt. "
-                    "Check num_generations and num_generations_eval."
+                    "Group-relative rewards require at least two completions per prompt. Check num_generations."
                 )
             prompt_length = int(prompt_ids.shape[-1])
             prompt_completion_ids = jnp.concatenate([prompt_ids.repeat(generation_factor, 0), completion_ids], axis=-1)

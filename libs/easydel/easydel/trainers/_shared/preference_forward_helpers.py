@@ -119,7 +119,14 @@ def _forward_options(forward: tp.Callable) -> dict:
     return {}
 
 
-def with_nll_weights(batch: dict, forward: tp.Callable, *, branch: str = "chosen", packed_labels: bool = False) -> dict:
+def with_nll_weights(
+    batch: dict,
+    forward: tp.Callable,
+    *,
+    branch: str = "chosen",
+    packed_labels: bool = False,
+    default_truncation_mode: str = "keep_end",
+) -> dict:
     """Give each supervised token equal weight across accumulation and pipeline splits.
 
     A pair loss is averaged over rows, while a supervised NLL is averaged over
@@ -145,7 +152,9 @@ def with_nll_weights(batch: dict, forward: tp.Callable, *, branch: str = "chosen
             mask = jnp.pad(mask, ((0, 0), (0, width - mask.shape[1])))
             mask = jnp.concatenate((jnp.zeros_like(batch["prompt_attention_mask"]), mask), axis=1)
             (mask,) = apply_paired_truncation(
-                mask, max_length=max_length, truncation_mode=options.get("truncation_mode", "keep_end")
+                mask,
+                max_length=max_length,
+                truncation_mode=options.get("truncation_mode", default_truncation_mode),
             )
             mask = mask[:, 1:]
     tokens = mask.astype(bool).sum(axis=1, dtype=jnp.float32)

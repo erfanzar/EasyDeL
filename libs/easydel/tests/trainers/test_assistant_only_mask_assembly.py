@@ -237,3 +237,15 @@ def test_train_on_inputs_excludes_prompt_labels_and_rejects_padding_only():
     np.testing.assert_array_equal(batch["labels"], [[-100, -100, 3, -100]])
     masked = mask_input_labels({**row, "labels": [[-100, -100, 3, -100]]})
     np.testing.assert_array_equal(masked["completion_mask"], [[0, 0, 1, 0]])
+
+
+def test_train_on_inputs_allows_explicit_all_completion_mask():
+    from easydel.trainers.training_utils import mask_input_labels
+
+    # Truncated keep_end rows or packed SFT continuations carry an explicit mask
+    # where every non-padding token belongs to the assistant completion.
+    row = {"input_ids": [[1, 2, 3, 0]], "attention_mask": [[1, 1, 1, 0]], "labels": [[1, 2, 3, -100]]}
+    for mask_key in ("completion_mask", "assistant_masks"):
+        masked = mask_input_labels({**row, mask_key: [[1, 1, 1, 0]]})
+        np.testing.assert_array_equal(masked["labels"], [[1, 2, 3, -100]])
+        np.testing.assert_array_equal(masked["completion_mask"], [[1, 1, 1, 0]])

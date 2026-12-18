@@ -52,7 +52,7 @@ def check_replicated_rows(mesh: tp.Any, **columns: tp.Any) -> None:
                 value = value.addressable_data(0)
         host = np.ascontiguousarray(value)
         digest.update(str((host.shape, host.dtype.str)).encode())
-        digest.update(host.view(np.uint8))
+        digest.update(host.ravel().view(np.uint8))
     # Exchange only fixed-size digests, never prompt contents or reward data.
     local = np.frombuffer(digest.digest(), dtype=np.uint8)
     gathered = np.asarray(multihost_utils.process_allgather(local, tiled=False))

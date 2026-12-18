@@ -156,3 +156,16 @@ def test_optional_judge_reaches_trainer(name):
 def test_input_loss_flag_enables_sft_masking():
     args = _model("sft", train_on_inputs=False).build_training_arguments()
     assert args.completion_only_loss and args.assistant_only_loss
+
+
+def test_gdpo_multi_objective_aggregation_is_case_insensitive():
+    decoupled = _model("gdpo", multi_objective_aggregation="NORMALIZE_THEN_SUM").build_training_arguments()
+    assert decoupled.multi_objective_aggregation == "normalize_then_sum"
+    assert decoupled.decouple_reward_normalization is True
+
+    summed = _model("gdpo", multi_objective_aggregation="SUM_THEN_NORMALIZE").build_training_arguments()
+    assert summed.multi_objective_aggregation == "sum_then_normalize"
+    assert summed.decouple_reward_normalization is False
+
+    with pytest.raises(ValueError, match="multi_objective_aggregation"):
+        _model("gdpo", multi_objective_aggregation="unknown_mode").build_training_arguments()

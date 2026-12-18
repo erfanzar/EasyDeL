@@ -287,7 +287,7 @@ def tpo_training_step(
 
     if gradient_accumulation_steps > 1 and tpo_alpha != 0:
         _require_gold(batch)
-        batch = with_nll_weights(batch, concatenated_forward, branch="reference")
+        batch = with_nll_weights(batch, concatenated_forward, branch="reference", default_truncation_mode="keep_start")
 
     def calculate_loss(tree: spx.State, call_batch: dict[str, Array]) -> tuple[Array, LossMetrics]:
         """Compute TPO loss and reward metrics for one differentiated minibatch.
@@ -337,7 +337,9 @@ def _prepare_tpo_scheduled_batch(call):
     if call.get("tpo_alpha", 1.0) == 0:
         return call.batch
     _require_gold(call.batch)
-    return with_nll_weights(call.batch, call.get("concatenated_forward"), branch="reference")
+    return with_nll_weights(
+        call.batch, call.get("concatenated_forward"), branch="reference", default_truncation_mode="keep_start"
+    )
 
 
 def _tpo_scheduled_loss_cache_key(call) -> tuple[tp.Any, ...]:

@@ -2114,6 +2114,7 @@ class AgentFlowTrainer:
         if getattr(self.trainer.arguments, "advantage_estimator", None) == "leave_one_out":
             if group_size < 2 or rewards.size % group_size:
                 raise ValueError("AgentFlow RLOO requires complete groups with at least two episodes each.")
+            scored = np.zeros(rewards.shape, dtype=bool)
             for start in range(0, rewards.size, group_size):
                 idx = np.flatnonzero(valid[start : start + group_size]) + start
                 if idx.size < 2:
@@ -2122,10 +2123,11 @@ class AgentFlowTrainer:
                 out[idx] = vals - (vals.sum() - vals) / (idx.size - 1)
                 if scale_rewards == "group":
                     out[idx] /= vals.std() + 1e-4
-            if valid.any() and scale_rewards == "batch":
-                out[valid] /= rewards[valid].std() + 1e-4
-            if valid.any() and scale_rewards == "batch_advantage":
-                out[valid] = (out[valid] - out[valid].mean()) / (out[valid].std() + 1e-4)
+                scored[idx] = True
+            if scored.any() and scale_rewards == "batch":
+                out[scored] /= rewards[valid].std() + 1e-4
+            if scored.sum() >= 2 and scale_rewards == "batch_advantage":
+                out[scored] = (out[scored] - out[scored].mean()) / (out[scored].std() + 1e-4)
             return out.astype(np.float32)
 
         def _normalize(idx: np.ndarray, *, scale: bool) -> None:

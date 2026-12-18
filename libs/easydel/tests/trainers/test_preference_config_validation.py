@@ -39,6 +39,14 @@ def test_sequence_pair_objectives_reject_incompatible_group_controls(config, ove
         {"generation_extra_kwargs": {"temperature": 2}},
         {"generation_do_sample": False},
         {"repetition_penalty": 1.1},
+        {"generation_config_overrides": {"temperature": 0.7}},
+        {"generation_config_overrides": {"top_p": 0.9}},
+        {"generation_config_overrides": {"top_k": 10}},
+        {"generation_config_overrides": {"min_p": 0.05}},
+        {"generation_config_overrides": {"do_sample": False}},
+        {"generation_config_overrides": {"typical_p": 0.9}},
+        {"generation_config_overrides": {"no_repeat_ngram_size": 3}},
+        {"generation_config_overrides": {"min_new_tokens": 4}},
     ],
 )
 def test_nash_md_requires_unwarped_policy_draws(overrides):
@@ -50,6 +58,10 @@ def test_nash_md_default_disables_implicit_rollout_warpers():
     cfg = NashMDConfig()
     assert (cfg.generation_temperature, cfg.generation_top_k, cfg.generation_top_p) == (1, 0, 1)
     assert cfg.generation_do_sample
+    neutral = NashMDConfig(
+        generation_config_overrides={"temperature": 1.0, "top_p": 1.0, "top_k": 0, "do_sample": True, "typical_p": 1.0}
+    )
+    assert neutral.generation_config_overrides["temperature"] == 1.0
 
 
 @pytest.mark.parametrize("beta", [0.0, -0.5, [0.1, 0.0], [], float("nan")])
