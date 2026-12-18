@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DSpark speculative drafter model family.
-
-Exports the config, block drafter, DSpark attention/layer types, and
-block-forward output schema used by DeepSpec-style DSpark training.
-"""
+"""DSpark speculative drafter model family."""
 
 from ._drafter import DSparkDrafter, DSparkState, register_dspark_drafter
 from ._loader import StageShards, load_dspark_model, scan_mtp_keys

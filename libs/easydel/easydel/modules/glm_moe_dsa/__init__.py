@@ -12,14 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GLM-MoE-DSA: MoE decoder with MLA and dynamic sparse attention.
-
-This module implements the GLM-MoE-DSA architecture with:
-- Multi-head Latent Attention (MLA) using low-rank KV compression
-- Dynamic sparse attention indexer with top-k token selection
-- Grouped top-k MoE routing with shared experts
-- Dense-to-sparse MLP schedule per layer
-"""
+"""GLM-MoE-DSA: MoE decoder with MLA and dynamic sparse attention."""
 
 from .glm_moe_dsa_configuration import GlmMoeDsaConfig
 from .modeling_glm_moe_dsa import GlmMoeDsaForCausalLM, GlmMoeDsaModel

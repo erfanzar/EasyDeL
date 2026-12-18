@@ -12,25 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Typed registry for EasyDeL-owned environment flags.
-
-A single catalog of the environment variables EasyDeL reads, each with a type,
-default, owning subsystem, and one-line doc. The typed getters
-(:func:`get_bool` / :func:`get_int` / :func:`get_float` / :func:`get_str`) read
-``os.environ`` **at call time**, so a flag set after import (e.g. by a test) is
-honored and stays togglable per run.
-
-EasyDeL-owned flags use the ``EASYDEL_`` prefix, except for the
-``ESURGE_`` tokenizer-worker settings, which keep their names (the old
-``EASURGE_`` names were removed with no alias). Flags owned by the foundation
-libraries keep their own prefixes (``EJKERNEL_``,
-``EFORMER_``) and are not registered here; ``EASYDEL_CACHE_COMPILES`` /
-``EASYDEL_RECOMPILE_FORCE`` are read by ejkernel's ``callib`` by intentional
-cross-package agreement.
-
-:func:`render_markdown` emits a documentation table of every registered flag,
-grouped by subsystem, for ``docs/environment_variables.md``.
-"""
+"""Typed call-time registry for EasyDeL-owned environment flags."""
 
 from __future__ import annotations
 
@@ -40,32 +22,13 @@ from dataclasses import dataclass
 
 from .helpers import check_bool_flag
 
-__all__ = [
-    "FlagSpec",
-    "get_bool",
-    "get_float",
-    "get_int",
-    "get_str",
-    "registered_flags",
-    "render_markdown",
-]
+__all__ = ["FlagSpec", "get_bool", "get_float", "get_int", "get_str", "registered_flags", "render_markdown"]
+_T = tp.TypeVar("_T")
 
 
 @dataclass(frozen=True)
 class FlagSpec:
-    """Definition of a single EasyDeL environment flag.
-
-    Attributes:
-        name: Existing environment variable name (usually ``EASYDEL_...``).
-        kind: One of ``"bool"``, ``"int"``, ``"float"``, ``"str"``.
-        default: Value used when the variable is unset (or invalid).
-        subsystem: Human-readable owner group used for documentation.
-        doc: One-line description of what the flag does.
-        aliases: Existing legacy environment names, checked only when the
-            canonical name is unset.
-        true_values: Optional case-sensitive true values for flags with legacy
-            parsing semantics; ``None`` uses ``check_bool_flag``.
-    """
+    """Definition of a single EasyDeL environment flag."""
 
     name: str
     kind: str
@@ -79,27 +42,23 @@ class FlagSpec:
 _REGISTRY: dict[str, FlagSpec] = {}
 
 
-def _register(
+def _r(
     name: str,
     kind: str,
     default: tp.Any,
-    subsystem: str,
+    sub: str,
     doc: str,
-    *,
     aliases: tuple[str, ...] = (),
-    true_values: tuple[str, ...] | None = None,
+    tv: tuple[str, ...] | None = None,
 ) -> str:
-    """Register a flag spec and return its name (for use as a module constant)."""
     if name in _REGISTRY:
         raise ValueError(f"flag {name!r} is already registered")
-    _REGISTRY[name] = FlagSpec(
-        name=name, kind=kind, default=default, subsystem=subsystem, doc=doc, aliases=aliases, true_values=true_values
-    )
+    _REGISTRY[name] = FlagSpec(name, kind, default, sub, doc, aliases=aliases, true_values=tv)
     return name
 
 
 def registered_flags() -> tuple[FlagSpec, ...]:
-    """Return all registered flag specs (sorted by subsystem then name)."""
+    """Return all registered flag specs sorted by ``(subsystem, name)``."""
     return tuple(sorted(_REGISTRY.values(), key=lambda s: (s.subsystem, s.name)))
 
 
@@ -111,66 +70,46 @@ def _spec(name: str) -> FlagSpec:
 
 
 def _environment_name(name: str) -> str:
-    """Select the canonical environment key, falling back to existing aliases."""
-    for candidate in (name, *_spec(name).aliases):
-        if candidate in os.environ:
-            return candidate
-    return name
+    return next((c for c in (name, *_spec(name).aliases) if c in os.environ), name)
+
+
+def _get_typed(name: str, parser: tp.Callable[[tp.Any], _T]) -> _T:
+    default = parser(_spec(name).default)
+    if not (raw := os.environ.get(_environment_name(name))):
+        return default
+    try:
+        return parser(raw)
+    except (TypeError, ValueError):
+        return default
 
 
 def get_bool(name: str) -> bool:
-    """Read a registered boolean flag from the environment at call time.
-
-    Uses :func:`easydel.utils.helpers.check_bool_flag` truthiness
-    (``true``/``yes``/``ok``/``1``/``easy``), unless the spec declares
-    case-sensitive legacy ``true_values``. Falls back to the registered default
-    when unset.
-    """
-    spec = _spec(name)
-    environment_name = _environment_name(name)
+    """Read a registered boolean flag from ``os.environ`` at call time."""
+    spec, env_name = _spec(name), _environment_name(name)
     if spec.true_values is not None:
-        raw = os.environ.get(environment_name)
+        raw = os.environ.get(env_name)
         return bool(spec.default) if raw is None else raw in spec.true_values
-    return check_bool_flag(environment_name, bool(spec.default))
+    return check_bool_flag(env_name, bool(spec.default))
 
 
 def get_int(name: str) -> int:
-    """Read a registered integer flag from the environment at call time."""
-    default = int(_spec(name).default)
-    raw = os.environ.get(_environment_name(name))
-    if raw is None or raw == "":
-        return default
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return default
+    """Read a registered integer flag from ``os.environ`` at call time."""
+    return _get_typed(name, int)
 
 
 def get_float(name: str) -> float:
-    """Read a registered float flag from the environment at call time."""
-    default = float(_spec(name).default)
-    raw = os.environ.get(_environment_name(name))
-    if raw is None or raw == "":
-        return default
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return default
+    """Read a registered float flag from ``os.environ`` at call time."""
+    return _get_typed(name, float)
 
 
 def get_str(name: str) -> str | None:
-    """Read a registered string flag from the environment at call time.
-
-    Returns the registered default (commonly ``None``) when unset or empty.
-    """
+    """Read a registered string flag from ``os.environ`` at call time."""
     raw = os.environ.get(_environment_name(name))
-    if raw is None or raw == "":
-        return _spec(name).default
-    return raw
+    return _spec(name).default if not raw else raw
 
 
 def render_markdown() -> str:
-    """Render the registered flags as a Markdown document grouped by subsystem."""
+    """Render all registered flags as a Markdown document grouped by subsystem."""
     lines = [
         "<!-- generated by easydel.utils.flags.render_markdown - do not edit by hand -->",
         "# EasyDeL-owned environment flags",
@@ -185,140 +124,61 @@ def render_markdown() -> str:
             subsystem = spec.subsystem
             lines += ["", f"## {subsystem}", "", "| Flag | Type | Default | Description |", "| --- | --- | --- | --- |"]
         default = "none" if spec.default is None else f"`{spec.default}`"
-        aliases = f" Legacy aliases: {', '.join(f'`{alias}`' for alias in spec.aliases)}." if spec.aliases else ""
+        aliases = f" Legacy aliases: {', '.join(f'`{a}`' for a in spec.aliases)}." if spec.aliases else ""
         lines.append(f"| `{spec.name}` | {spec.kind} | {default} | {spec.doc}{aliases} |")
     return "\n".join(lines) + "\n"
 
 
-# --------------------------------------------------------------------------- #
-# Catalog of EasyDeL-owned eSurge / speculative-decoding flags.
-#
-# The names below double as importable constants so call sites read
-# ``flags.EASYDEL_SPEC_RECURRENT_REPLAY`` instead of a bare string literal.
-# --------------------------------------------------------------------------- #
+_C, _E, _R, _S = "Checkpoint conversion", "eSurge engine", "eSurge runner", "eSurge spec-decode"
 
-EASYDEL_PREFERRED_HOST_COPY_INDEX = _register(
+EASYDEL_PREFERRED_HOST_COPY_INDEX = _r(
     "EASYDEL_PREFERRED_HOST_COPY_INDEX",
     "int",
     0,
-    "Checkpoint conversion",
-    "Device index used for host-mediated tensor transfers.",
-    aliases=("EASYDEL_PERFRED_HOST_COPY_INDEX",),
+    _C,
+    "Device index for host transfers.",
+    ("EASYDEL_PERFRED_HOST_COPY_INDEX",),
 )
-EASYDEL_PREFERRED_HOST_COPY = _register(
+EASYDEL_PREFERRED_HOST_COPY = _r(
     "EASYDEL_PREFERRED_HOST_COPY",
     "str",
     "cpu",
-    "Checkpoint conversion",
-    "Backend for host-mediated tensor transfers; 'none' selects JAX's default backend.",
-    aliases=("EASYDEL_PERFRED_HOST_COPY",),
+    _C,
+    "Host transfer backend ('none'=default).",
+    ("EASYDEL_PERFRED_HOST_COPY",),
 )
-
-EASYDEL_MAX_SCHEDULER_ERRORS = _register(
-    "EASYDEL_MAX_SCHEDULER_ERRORS",
-    "int",
-    5,
-    "eSurge engine",
-    "Max consecutive scheduler errors before the eSurge engine loop stops.",
+EASYDEL_MAX_SCHEDULER_ERRORS = _r("EASYDEL_MAX_SCHEDULER_ERRORS", "int", 5, _E, "Max consecutive scheduler errors.")
+EASYDEL_HEARTBEAT_WARN_S = _r("EASYDEL_HEARTBEAT_WARN_S", "float", 120.0, _E, "Stall warning threshold (s).")
+EASYDEL_HEARTBEAT_WARN_INTERVAL_S = _r(
+    "EASYDEL_HEARTBEAT_WARN_INTERVAL_S", "float", 30.0, _E, "Min stall warning interval (s)."
 )
-EASYDEL_HEARTBEAT_WARN_S = _register(
-    "EASYDEL_HEARTBEAT_WARN_S",
-    "float",
-    120.0,
-    "eSurge engine",
-    "Seconds without a scheduler heartbeat before a stall warning is logged.",
-)
-EASYDEL_HEARTBEAT_WARN_INTERVAL_S = _register(
-    "EASYDEL_HEARTBEAT_WARN_INTERVAL_S",
-    "float",
-    30.0,
-    "eSurge engine",
-    "Minimum seconds between repeated scheduler-stall warnings.",
-)
-EASYDEL_TOKENIZER_ENDPOINT = _register(
-    "EASYDEL_TOKENIZER_ENDPOINT",
-    "str",
-    None,
-    "eSurge engine",
-    "Overrides the tokenizer worker ZeroMQ endpoint.",
-)
-EASYDEL_WORKER_STARTUP_TIMEOUT = _register(
-    "EASYDEL_WORKER_STARTUP_TIMEOUT",
-    "float",
-    120.0,
-    "eSurge engine",
-    "Seconds to wait for a tokenizer/detokenizer worker to bind before timing out.",
-)
-ESURGE_WORKER_TRUST_REMOTE_CODE = _register(
+EASYDEL_TOKENIZER_ENDPOINT = _r("EASYDEL_TOKENIZER_ENDPOINT", "str", None, _E, "Tokenizer worker ZMQ endpoint override.")
+EASYDEL_WORKER_STARTUP_TIMEOUT = _r("EASYDEL_WORKER_STARTUP_TIMEOUT", "float", 120.0, _E, "Worker bind timeout (s).")
+ESURGE_WORKER_TRUST_REMOTE_CODE = _r(
     "ESURGE_WORKER_TRUST_REMOTE_CODE",
     "bool",
     True,
-    "eSurge engine",
-    "Default tokenizer trust_remote_code; legacy true values are exactly '1', 'on', 'yes' (case-sensitive).",
-    true_values=("1", "on", "yes"),
+    _E,
+    "Tokenizer trust_remote_code ('1','on','yes' case-sensitive).",
+    (),
+    ("1", "on", "yes"),
 )
-ESURGE_DETOKENIZER_CONTEXT_WINDOW = _register(
-    "ESURGE_DETOKENIZER_CONTEXT_WINDOW",
-    "int",
-    4,
-    "eSurge engine",
-    "Token context window used by the worker's incremental detokenizer.",
+ESURGE_DETOKENIZER_CONTEXT_WINDOW = _r(
+    "ESURGE_DETOKENIZER_CONTEXT_WINDOW", "int", 4, _E, "Incremental detokenizer context window."
 )
-
-EASYDEL_SYNC_INPUTS_FOR_TIMING = _register(
-    "EASYDEL_SYNC_INPUTS_FOR_TIMING",
-    "bool",
-    False,
-    "eSurge runner",
-    "Sync step inputs for accurate timing (adds a device round-trip).",
+EASYDEL_SYNC_INPUTS_FOR_TIMING = _r("EASYDEL_SYNC_INPUTS_FOR_TIMING", "bool", False, _R, "Sync step inputs for timing.")
+EASYDEL_ENABLE_DP_LOCAL_PAGE_PATH = _r(
+    "EASYDEL_ENABLE_DP_LOCAL_PAGE_PATH", "bool", True, _R, "Enable DP local-page attention path."
 )
-EASYDEL_ENABLE_DP_LOCAL_PAGE_PATH = _register(
-    "EASYDEL_ENABLE_DP_LOCAL_PAGE_PATH",
-    "bool",
-    True,
-    "eSurge runner",
-    "Enable the data-parallel local-page attention path when the request count divides evenly.",
+EASYDEL_SPEC_RECURRENT_REPLAY = _r(
+    "EASYDEL_SPEC_RECURRENT_REPLAY", "bool", False, _S, "Bit-exact greedy spec-decode replay."
 )
-
-EASYDEL_SPEC_RECURRENT_REPLAY = _register(
-    "EASYDEL_SPEC_RECURRENT_REPLAY",
-    "bool",
-    False,
-    "eSurge spec-decode",
-    "Bit-exact greedy under spec-decode via sequential-GDN replay of the accepted prefix (slower; opt-in).",
+EASYDEL_DISABLE_BATCHED_DRAFT = _r(
+    "EASYDEL_DISABLE_BATCHED_DRAFT", "bool", False, _S, "Force per-request MTP draft path."
 )
-EASYDEL_DISABLE_BATCHED_DRAFT = _register(
-    "EASYDEL_DISABLE_BATCHED_DRAFT",
-    "bool",
-    False,
-    "eSurge spec-decode",
-    "A/B fallback: force the per-request MTP draft path instead of the batched drafter.",
-)
-EASYDEL_DISABLE_BATCHED_EMIT = _register(
-    "EASYDEL_DISABLE_BATCHED_EMIT",
-    "bool",
-    False,
-    "eSurge spec-decode",
-    "A/B fallback: force the per-request MTP emit path instead of the batched emit.",
-)
-EASYDEL_MTP_PERSIST_KV = _register(
-    "EASYDEL_MTP_PERSIST_KV",
-    "bool",
-    False,
-    "eSurge spec-decode",
-    "Persist the MTP drafter KV cache across verify windows.",
-)
-EASYDEL_DISABLE_DYNAMIC_SPEC = _register(
-    "EASYDEL_DISABLE_DYNAMIC_SPEC",
-    "bool",
-    False,
-    "eSurge spec-decode",
-    "A/B escape hatch: force the static num_draft_tokens (ignore num_draft_tokens_per_batch_size schedules).",
-)
-EASYDEL_DISABLE_DRAFT_IN_VERIFY = _register(
-    "EASYDEL_DISABLE_DRAFT_IN_VERIFY",
-    "bool",
-    False,
-    "eSurge spec-decode",
-    "A/B escape hatch: force the two-dispatch verify->draft flow instead of the fused draft-in-verify program.",
+EASYDEL_DISABLE_BATCHED_EMIT = _r("EASYDEL_DISABLE_BATCHED_EMIT", "bool", False, _S, "Force per-request MTP emit path.")
+EASYDEL_MTP_PERSIST_KV = _r("EASYDEL_MTP_PERSIST_KV", "bool", False, _S, "Persist MTP drafter KV across verify windows.")
+EASYDEL_DISABLE_DYNAMIC_SPEC = _r("EASYDEL_DISABLE_DYNAMIC_SPEC", "bool", False, _S, "Force static num_draft_tokens.")
+EASYDEL_DISABLE_DRAFT_IN_VERIFY = _r(
+    "EASYDEL_DISABLE_DRAFT_IN_VERIFY", "bool", False, _S, "Force two-dispatch verify->draft flow."
 )

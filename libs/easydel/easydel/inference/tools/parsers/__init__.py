@@ -12,50 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Tool Parsers Module for EasyDeL Inference.
-
-This module provides a collection of specialized tool parsers for extracting and processing
-function/tool calls from various Large Language Model (LLM) outputs. Each parser is designed
-to handle the specific output format of different model families.
-
-Available Parsers:
------------------
-- DeepSeekV3ToolParser: Handles DeepSeek V3 model tool call format
-- DeepSeekV31ToolParser: Handles DeepSeek V3.1 model tool call format
-- DeepSeekV32ToolParser: Handles DeepSeek V3.2 DSML tool call format
-- Ernie45ToolParser: Handles Ernie 4.5 thinking model tool calls
-- FunctionGemmaToolParser: Handles Google's FunctionGemma tool calls
-- GigaChat3ToolParser: Handles GigaChat 3 tool call JSON format
-- Glm4MoeModelToolParser: Processes GLM-4 MoE model tool invocations
-- Glm47MoeModelToolParser: Processes GLM-4.7 MoE model tool invocations
-- Granite20bFCToolParser: Parser for Granite 20B function calling model
-- GraniteToolParser: General Granite 3.0 model tool parser
-- HermesToolParser: Processes Hermes-style tool calls
-- HunyuanA13BToolParser: Handles Hunyuan A13B model tool outputs
-- Internlm2ToolParser: Parser for InternLM2 action/plugin calls
-- JambaToolParser: Processes Jamba model tool invocations
-- KimiK2ToolParser: Handles Kimi K2 model tool call sections
-- Llama4PythonicToolParser: Processes Llama 4 pythonic-style tool calls
-- Llama3JsonToolParser: Handles Llama 3.x/4 JSON-formatted tool calls
-- LongcatFlashToolParser: Handles Longcat Flash tool call tags
-- MinimaxM2ToolParser: Handles Minimax M2 XML tool call format
-- MinimaxToolParser: Parser for Minimax model tool invocations
-- MistralToolParser: Processes Mistral model tool calls
-- Olmo3PythonicToolParser: Handles OLMo-3 newline-separated pythonic tool calls
-- OpenAIToolParser: Best-effort OpenAI-style JSON tool call parser
-- Phi4MiniJsonToolParser: Handles Phi-4-mini model functools format
-- PythonicToolParser: General pythonic-style tool call parser
-- Qwen3CoderToolParser: Processes Qwen3 Coder XML-style tool calls
-- Qwen3XMLToolParser: Processes Qwen3 XML-style tool calls
-- SeedOssToolParser: Handles Seed OSS model XML tool format
-- Step3ToolParser: Processes Step3 model XML-like tool calls
-- Step3p5ToolParser: Processes Step 3.5 model XML-style tool calls
-- xLAMToolParser: Handles xLAM JSON tool call formats
-
-All parsers inherit from the base ToolParser class and are registered with
-the ToolParserManager for automatic selection based on model type.
-"""
+"""Model-specific tool parser exports for EasyDeL inference."""
 
 from .deepseekv3_tool_parser import DeepSeekV3ToolParser
 from .deepseekv31_tool_parser import DeepSeekV31ToolParser

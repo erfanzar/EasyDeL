@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""EAGLE3 speculative drafter model family.
-
-Exports the config, target-conditioned drafter model, refinement layer, and
-forward-output schema for DeepSpec EAGLE3 training/inference flows.
-"""
+"""EAGLE3 speculative drafter model family."""
 
 from .eagle3_configuration import Eagle3Config
 from .modeling_eagle3 import Eagle3Attention, Eagle3DecoderLayer, Eagle3ForwardOutput, Eagle3Model

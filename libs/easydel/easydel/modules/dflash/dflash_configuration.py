@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Configuration for DFlash.
-
-DFlash is the DSpark block-drafter backbone with the Markov and confidence
-branches disabled.  It keeps the same target-feature and block-output contract
-as DSpark, but trains as a CE-only parallel block drafter.
-"""
+"""Configuration class for the DFlash block-diffusion speculative drafter."""
 
 from __future__ import annotations
 
@@ -27,29 +22,12 @@ from easydel.modules.dspark.dspark_configuration import DSparkConfig
 
 @register_config("dflash")
 class DFlashConfig(DSparkConfig):
-    """DSpark-derived config for the DFlash CE-only drafter."""
+    """Configuration for DFlash (DSpark configured without Markov/confidence heads)."""
 
     model_type = "dflash"
 
     def __init__(self, **kwargs):
-        """Initialize DFlash with DSpark extras disabled by default.
-
-        DFlash defaults override the parent ``DSparkConfig`` values to disable
-        Markov and confidence branches, setting CE-only training mode.
-
-        Args:
-            **kwargs: Unpacked[DSparkConfig].  Forwarded to ``DSparkConfig.__init__``.
-                Includes all ``DSparkConfig`` and ``EasyDeLBaseConfig`` fields.
-                DFlash-specific overrides applied by default:
-                markov_rank (int): Defaults to ``0`` (Markov disabled).
-                confidence_head_alpha (float): Defaults to ``0.0`` (confidence disabled).
-                confidence_head_with_markov (bool): Defaults to ``False``.
-                ce_loss_alpha (float): Defaults to ``1.0`` (pure CE loss).
-                l1_loss_alpha (float): Defaults to ``0.0`` (L1 disabled).
-
-        Returns:
-            None.
-        """
+        """Initialize :class:`DFlashConfig`."""
         kwargs.setdefault("markov_rank", 0)
         kwargs.setdefault("confidence_head_alpha", 0.0)
         kwargs.setdefault("confidence_head_with_markov", False)

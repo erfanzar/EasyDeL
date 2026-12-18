@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sharding and platform TypedDicts.
-
-Defines configuration structures for distributed model sharding across
-devices and hardware platform/backend selection.
-"""
+"""Sharding and platform TypedDict schemas for ELM."""
 
 from __future__ import annotations
 
@@ -30,23 +26,7 @@ from easydel.infra.etils import EasyDeLBackends, EasyDeLPlatforms
 
 
 class ShardingCfg(TypedDict, total=False):
-    """Model sharding configuration for distributed training and inference.
-
-    Attributes:
-        axis_dims: Dimensions for each mesh axis (e.g., ``(1, 1, 1, -1)``
-            where ``-1`` means auto-compute from device count).
-        dcn_axis_dims: Data-center network axis dimensions for multi-slice
-            TPU topologies.
-        axis_names: Names for each mesh axis (e.g.,
-            ``("dp", "fsdp", "ep", "tp")``).
-        partition_axis: ``PartitionAxis`` instance defining how model tensors
-            map to mesh axes. ``None`` for default partitioning.
-        shard_fns: Custom sharding functions keyed by parameter path tuples.
-        auto_shard_model: Automatically shard the model using partition rules.
-        use_ring_of_experts: Use ring-based expert parallelism for MoE layers.
-        fsdp_is_ep_bound: Bind FSDP axis to expert parallelism axis.
-        sp_is_ep_bound: Bind sequence parallelism axis to expert parallelism.
-    """
+    """Distributed mesh and tensor-partitioning configuration."""
 
     axis_dims: NotRequired[collections.abc.Sequence[int]]
     dcn_axis_dims: NotRequired[collections.abc.Sequence[int]]
@@ -60,13 +40,7 @@ class ShardingCfg(TypedDict, total=False):
 
 
 class PlatformCfg(TypedDict, total=False):
-    """Platform and backend configuration for hardware selection.
-
-    Attributes:
-        backend: JAX backend to use (e.g., ``"tpu"``, ``"gpu"``, ``"cpu"``).
-            ``None`` for auto-detection.
-        platform: Target hardware platform. ``None`` for auto-detection.
-    """
+    """Hardware backend and platform selection configuration."""
 
     backend: NotRequired[EasyDeLBackends | None]
     platform: NotRequired[EasyDeLPlatforms | None]

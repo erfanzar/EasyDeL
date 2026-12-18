@@ -12,26 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Amazon Ergo: Hybrid Sliding/Global-NoPE Attention and ReLU² Sparse MoE Architecture.
-
-Implements Amazon Frontier Model Research's Ergo model family
-(``Amazon-FMR/Ergo``, ``Amazon-FMR/Ergo-mxfp8``, ``Amazon-FMR/Ergo-bf16``) for
-EasyDeL, featuring:
-
-- Pre-fused GQA attention with per-head Q/K RMSNorm, interleaved (GPT-J) RoPE on
-  sliding-window layers, and global NoPE attention with optional Q/K scale on
-  every ``global_attention_every_n_layers``-th layer.
-- Leading dense squared-ReLU MLP blocks followed by sparse MoE blocks with
-  sigmoid top-k routing, ``e_score_correction_bias``, per-expert post-output
-  RMSNorm (``post_expert_norm``), and a normalized squared-ReLU shared expert.
-- Float32 residual stream with learned variance-preserving orthogonal residual
-  gates and float32-accumulating router and LM-head projections.
-
-Available Classes:
-    - :class:`ErgoConfig`: Configuration class registered under ``"ergo"``.
-    - :class:`ErgoModel`: Decoder trunk registered under ``TaskType.BASE_MODULE``.
-    - :class:`ErgoForCausalLM`: Causal LM registered under ``TaskType.CAUSAL_LM``.
-"""
+"""Amazon Ergo: Hybrid Sliding/Global-NoPE Attention and ReLU² Sparse MoE Architecture."""
 
 from .ergo_configuration import ErgoConfig
 from .modeling_ergo import ErgoForCausalLM, ErgoModel

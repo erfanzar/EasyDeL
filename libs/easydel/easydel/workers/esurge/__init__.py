@@ -12,13 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""eSurge worker processes for external task handling.
-
-This module provides worker implementations specifically for the eSurge inference
-engine, handling tasks that require external processes.
-
-Note:
-    This module is for internal use only and is not part of EasyDeL's public API.
-    It is only accessible to EasyDeL modules that require external worker processes
-    to handle specific tasks.
-"""
+"""Internal eSurge worker processes (auth and prompt tokenization)."""

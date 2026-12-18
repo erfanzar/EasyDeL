@@ -12,37 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Utility functions and helpers for EasyDeL infrastructure.
-
-Provides common utilities used throughout the EasyDeL framework, including
-activation functions, dtype handling, module manipulation, and various
-helper functions for model operations.
-
-Constants:
-    ACT2FN: Dictionary mapping activation names to functions
-    ROPE_TYPES: Supported RoPE (Rotary Position Embedding) types
-
-Functions:
-    quick_gelu: Quick GELU activation function
-    canonicalize_dtype: Canonicalize dtype for JAX arrays
-    get_activation: Get activation function by name
-    quantize_linear: Apply quantization to linear layers
-    replace_dot: Replace JAX dot operations
-
-Key Features:
-    - Activation function registry
-    - Data type canonicalization
-    - Module quantization utilities
-    - Sharding constraint helpers
-    - Memory optimization tools
-
-Example:
-    >>> from easydel.infra.utils import ACT2FN, canonicalize_dtype
-    >>> # Get activation function
-    >>> activation = ACT2FN["gelu"]
-    >>> # Canonicalize dtype
-    >>> dtype = canonicalize_dtype(array, dtype=jnp.float32)
-"""
+"""Utility functions and helpers for EasyDeL infrastructure."""
 
 from __future__ import annotations
 
@@ -55,7 +25,7 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from functools import lru_cache, partial
+from functools import partial
 
 import jax
 import jax.extend
@@ -71,12 +41,12 @@ from jaxtyping import Array, DTypeLike, PRNGKeyArray
 from spectrax import nn, with_sharding_constraint
 from tqdm.auto import tqdm
 
-from easydel.layers import EasyQuantizer, ParallelLinear, QuantizationConfig, eLoRA
+from easydel.layers import ParallelLinear, eLoRA
 from easydel.utils.compiling_utils import hash_fn
 from easydel.utils.traversals import flatten_dict, unflatten_dict
 
 from .errors import EasyDeLBlockWiseFFNError
-from .etils import AVAILABLE_SPARSE_MODULE_TYPES, GRADIENT_CHECKPOINT_TARGETS, EasyDeLGradientCheckPointers
+from .etils import GRADIENT_CHECKPOINT_TARGETS, EasyDeLGradientCheckPointers
 
 warnings.filterwarnings("ignore", message="Primitive dynamic_update_slice was not handled by class")
 logger = get_logger(__name__)
@@ -91,27 +61,7 @@ def _select_checkpoint_names_by_regex(
     include_patterns: Sequence[re.Pattern[str]] | None = None,
     exclude_patterns: Sequence[re.Pattern[str]] | None = None,
 ) -> list[str]:
-    """Filter the registry of checkpoint target names by include/exclude regex.
-
-    Walks the canonical ``GRADIENT_CHECKPOINT_TARGETS`` list, keeping the
-    names whose strings match any *include_patterns* (when provided) and do
-    not match any *exclude_patterns*. Used by the family-based gradient
-    checkpointing policies (e.g. ``mlp_notsaveable``) to derive their
-    ``save_only_these_names`` argument lists.
-
-    Args:
-        include_patterns: Optional sequence of compiled regex patterns; if
-            provided, only target names matched by at least one pattern are
-            kept.
-        exclude_patterns: Optional sequence of compiled regex patterns; any
-            target name matched by at least one pattern is dropped.
-
-    Returns:
-        list[str]: Filtered checkpoint target names.
-
-    Raises:
-        ValueError: If filtering leaves the empty set.
-    """
+    """Filter the registry of checkpoint target names by include/exclude regex."""
     names = [str(name) for name in GRADIENT_CHECKPOINT_TARGETS]
     if include_patterns:
         names = [name for name in names if any(pattern.search(name) for pattern in include_patterns)]
@@ -123,34 +73,12 @@ def _select_checkpoint_names_by_regex(
 
 
 def quick_gelu(x):
-    """Quick GELU activation: ``x * sigmoid(1.702 * x)``.
-
-    Cheaper approximation of the true GELU. The constant ``1.702`` was
-    introduced in the original BERT codebase and is the variant exposed by
-    HuggingFace under the name ``"quick_gelu"``; CLIP and several CLIP-derived
-    vision encoders depend on this exact form.
-
-    Args:
-        x: Input array (any shape, any floating dtype).
-
-    Returns:
-        Array of the same shape and dtype as ``x``.
-    """
+    """Quick GELU activation: ``x * sigmoid(1.702 * x)``."""
     return x * jax.nn.sigmoid(1.702 * x)
 
 
 def relu2(x):
-    """Squared ReLU activation: ``relu(x) ** 2``.
-
-    Used by ungated MoE experts and MLPs of some hybrid models (for example
-    Nemotron-H); exposed under the HuggingFace name ``"relu2"``.
-
-    Args:
-        x: Input array (any shape, any floating dtype).
-
-    Returns:
-        Array of the same shape and dtype as ``x``.
-    """
+    """Squared ReLU activation: ``relu(x) ** 2``."""
     return jnp.square(jax.nn.relu(x))
 
 
@@ -186,32 +114,7 @@ def canonicalize_dtype(
     dtype: jax.numpy.dtype | None = None,
     inexact: bool = True,
 ) -> jax.numpy.dtype:
-    """Canonicalize an optional dtype to a definitive JAX dtype.
-
-    Infers or validates the dtype for JAX operations. When ``dtype`` is
-    ``None`` the result is the common ``jnp.result_type`` of the supplied
-    ``*args`` (with ``None`` arguments ignored); otherwise the supplied
-    ``dtype`` is returned (after the inexact check, if enabled).
-
-    Args:
-        *args: JAX-array-compatible values used for dtype inference when
-            ``dtype`` is ``None``. ``None`` values are skipped.
-        dtype: Optional dtype override. When provided, dtype inference is
-            disabled and this value is returned (subject to the inexact
-            check).
-        inexact: When ``True``, the output dtype must be a subdtype of
-            ``jnp.inexact`` (real or complex floating point). This is useful
-            when the caller will apply operations that don't make sense on
-            integer dtypes (e.g. taking a mean). If inference yields an
-            integer dtype, it is promoted with ``jnp.float32``.
-
-    Returns:
-        jax.numpy.dtype: The dtype that ``*args`` should be cast to.
-
-    Raises:
-        ValueError: If ``inexact`` is ``True`` and the supplied ``dtype``
-            is not an inexact subdtype.
-    """
+    """Canonicalize an optional dtype to a definitive JAX dtype."""
     if dtype is None:
         args_filtered = [jax.numpy.asarray(x) for x in args if x is not None]
         dtype = jax.numpy.result_type(*args_filtered)
@@ -227,51 +130,7 @@ def get_gradient_checkpoint_policy(
     save_names: list[str] | None = None,
     exclude_names: list[str] | None = None,
 ) -> tp.Callable:
-    """Get a gradient checkpointing policy by name or create a custom one.
-
-    Retrieves a JAX gradient checkpointing policy function that determines
-    which intermediate values to save during forward pass for use in backward pass.
-    This is used to trade compute for memory in gradient calculations.
-
-    Args:
-        name: Name of the checkpointing policy or EasyDeLGradientCheckPointers enum.
-            Supported values:
-            - 'everything_saveable': Save all intermediate values
-            - 'nothing_saveable': Save no intermediate values (maximum recomputation)
-            - 'dots_saveable': Save dot product results
-            - 'checkpoint_dots': Checkpoint dot operations
-            - 'dots_with_no_batch_dims_saveable': Save dots without batch dimensions
-            - 'checkpoint_dots_with_no_batch_dims': Checkpoint dots without batch dims
-            - 'save_anything_except_these_names': Save all except specified names
-            - 'save_any_names_but_these': Save any names except specified
-            - 'save_only_these_names': Save only specified names
-            - 'mlp_notsaveable': Save all known checkpoint names except MLP-family names
-            - 'attn_notsaveable': Save all known checkpoint names except attention-family names
-            - 'mlp_attn_notsaveable': Save all known checkpoint names except MLP and attention names
-            - 'lmhead_notsaveable': Save all known checkpoint names except LM-head names
-            - 'attn_lmhead_notsaveable': Save all known checkpoint names except attention and LM-head names
-            - 'mlp_lmhead_notsaveable': Save all known checkpoint names except MLP and LM-head names
-            - 'save_from_both_policies': Combine two policies
-        save_names: List of checkpoint names to save (used with 'save_only_these_names')
-        exclude_names: List of checkpoint names to exclude (used with 'save_anything_except_these_names')
-
-    Returns:
-        The corresponding JAX checkpoint policy function.
-
-    Raises:
-        KeyError: If the policy name is not recognized.
-        ValueError: If save_names or exclude_names are not provided when required.
-
-    Example:
-        >>> # Basic policy
-        >>> policy = get_gradient_checkpoint_policy('dots_saveable')
-        >>>
-        >>> # Custom policy saving only specific checkpoints
-        >>> policy = get_gradient_checkpoint_policy(
-        ...     'save_only_these_names',
-        ...     save_names=['attn_output', 'mlp_output']
-        ... )
-    """
+    """Get a gradient checkpointing policy by name or create a custom one."""
     if isinstance(name, EasyDeLGradientCheckPointers):
         name = name.value
 
@@ -339,31 +198,7 @@ def create_transformer_checkpoint_policy(
     save_embeddings: bool = False,
     custom_names: list[str] | None = None,
 ) -> tp.Callable:
-    """Create a checkpoint policy optimized for transformer models.
-
-    Creates a custom checkpoint policy that selectively saves transformer
-    components based on the checkpoint_name calls we've added to all models.
-
-    Args:
-        save_attention: Whether to save attention outputs (attn_query, attn_key, attn_value, attn_output)
-        save_mlp: Whether to save MLP outputs (mlp_gate, mlp_up, mlp_down, mlp_output)
-        save_residuals: Whether to save residual connections
-        save_layer_outputs: Whether to save layer outputs
-        save_embeddings: Whether to save embeddings and model outputs
-        custom_names: Additional checkpoint names to save
-
-    Returns:
-        JAX checkpoint policy function
-
-    Example:
-        >>> # Save only critical transformer components
-        >>> policy = create_transformer_checkpoint_policy(
-        ...     save_attention=True,
-        ...     save_mlp=False,  # Recompute MLP
-        ...     save_residuals=True
-        ... )
-        >>> model = auto_remat(model, policy=policy)
-    """
+    """Create a checkpoint policy optimized for transformer models."""
     names_to_save = []
 
     if save_attention:
@@ -391,32 +226,10 @@ def create_transformer_checkpoint_policy(
 
 
 def add_start_docstrings(*docstr):
-    """Decorator factory that prepends docstring fragments to a function's ``__doc__``.
-
-    Useful for sharing leading documentation (argument boilerplate, model
-    description blocks, copyright notes) across multiple related functions
-    without duplication. The decorator returned by ``add_start_docstrings``
-    concatenates *docstr* in order and prepends the result to the existing
-    function docstring (if any).
-
-    Args:
-        *docstr: Variable number of docstring fragments to prepend to the
-            decorated function's ``__doc__``.
-
-    Returns:
-        Callable: A decorator that mutates the decorated function's
-        ``__doc__`` in-place and returns the same function.
-    """
+    """Decorator factory that prepends docstring fragments to a function's ``__doc__``."""
 
     def docstring_decorator(fn):
-        """Concatenate the captured docstring snippets onto ``fn.__doc__``.
-
-        Args:
-            fn: The function whose docstring will be augmented.
-
-        Returns:
-            Callable: The same function with its ``__doc__`` updated in-place.
-        """
+        """Concatenate the captured docstring snippets onto ``fn.__doc__``."""
         fn.__doc__ = "".join(docstr) + (fn.__doc__ if fn.__doc__ is not None else "")
         return fn
 
@@ -424,37 +237,7 @@ def add_start_docstrings(*docstr):
 
 
 def blockwise_ffn(remat_ffn: tp.Callable, inputs: jax.Array, chunk_size: int) -> jax.Array:
-    """Apply a feed-forward network block-wise to reduce memory usage.
-
-    Implements the block-wise feed-forward approach from the near-infinite
-    context length paper. This technique processes the FFN in chunks along
-    the sequence dimension to reduce peak memory usage during training.
-
-    Args:
-        remat_ffn: The feed-forward network function to apply. Should be
-            rematerialized (checkpointed) for memory efficiency.
-        inputs: Input tensor with shape (batch_size, sequence_length, hidden_dim).
-        chunk_size: Size of chunks to process. Sequence lengths that are not a
-            multiple of chunk_size are supported: the full chunks are scanned and the
-            remaining tail is processed as one shorter chunk.
-
-    Returns:
-        Output tensor with same shape as inputs.
-
-    Raises:
-        EasyDeLBlockWiseFFNError: If inputs have the wrong shape, chunk_size is not
-            positive, or the wrapped feed-forward network fails.
-
-    Note:
-        - For generation (sequence_length=1) or sequences no longer than
-          chunk_size, applies FFN directly without chunking
-        - For training, processes sequence in chunks to reduce memory
-        - Behaves like ``layers.attention.blockwise_ffn`` for every sequence length
-
-    Example:
-        >>> ffn = lambda x: mlp(x)  # Your FFN function
-        >>> chunked_output = blockwise_ffn(ffn, inputs, chunk_size=256)
-    """
+    """Apply a feed-forward network block-wise to reduce memory usage."""
     try:
         seq_len = inputs.shape[1]
         if chunk_size <= 0:
@@ -484,57 +267,9 @@ def blockwise_ffn(remat_ffn: tp.Callable, inputs: jax.Array, chunk_size: int) ->
 
 
 def is_flatten(pytree: dict):
-    """Return whether *pytree* uses flat tuple-path keys instead of nested dicts.
-
-    EasyDeL routinely round-trips parameter trees through
-    :func:`easydel.utils.traversals.flatten_dict`, which keys each leaf by
-    its full path tuple (e.g. ``("model", "layers", 0, "weight")``). This
-    helper peeks at the first key to tell whether *pytree* is already in
-    that flattened form so callers can avoid double-flattening.
-
-    Args:
-        pytree: A possibly-nested or possibly-flat parameter dict.
-
-    Returns:
-        bool: ``True`` if the first key is a tuple (flat form), ``False``
-        otherwise (nested form).
-    """
+    """Return whether *pytree* uses flat tuple-path keys instead of nested dicts."""
     mpl = next(iter(pytree.keys()))
     return isinstance(mpl, tuple)
-
-
-def quantize_linear_layers(
-    model: spx.Module,
-    /,
-    *,
-    quantization_config: QuantizationConfig | None = None,
-    verbose: bool = True,
-) -> spx.Module:
-    """Quantize matching ``ParallelLinear`` layers in *model* in place.
-
-    Thin wrapper around :class:`EasyQuantizer` that swaps the weight
-    parameters of selected linear layers for quantized counterparts
-    (NF4, INT8, MXFP8, etc.) according to *quantization_config*. When
-    *quantization_config* is ``None`` the model is returned unchanged so
-    callers can opt out by passing through a config value of ``None``.
-
-    Args:
-        model: EasyDeL model whose linear layers should be quantized.
-        quantization_config: Configuration selecting the quantization
-            dtype, group size, and layer-name regex. ``None`` short-circuits
-            and returns *model* unchanged.
-        verbose: When ``True`` render a tqdm progress bar while iterating
-            over candidate layers.
-
-    Returns:
-        spx.Module: The same *model* instance with quantized weights
-        installed on the matching layers.
-    """
-    if quantization_config is None:
-        return model
-
-    quantizer = EasyQuantizer(quantization_config=quantization_config)
-    return quantizer.apply_quantization(model, verbose=verbose)
 
 
 def apply_lora_to_layers(
@@ -546,27 +281,7 @@ def apply_lora_to_layers(
     verbose: bool = True,
     rngs: spx.Rngs | None = None,
 ) -> spx.Module:
-    """Wrap matching ``ParallelLinear`` modules with EasyDeL's LoRA adapter.
-
-    Args:
-        model: The EasyDeL model to modify.
-        lora_rank: Rank of the low-rank adapter matrices. Must be positive.
-        lora_pattern: A regular expression pattern to match the names of
-            modules to which LoRA should be applied. Defaults to ``".*"`` so
-            every ``ParallelLinear`` encountered is wrapped.
-        verbose: Whether to display a progress bar while traversing modules.
-        rngs: Random source used to initialize the LoRA adapter weights. When
-            omitted, ``spx.Rngs(0)`` is used.
-
-    Returns:
-        The input model after matching layers have been replaced in-place by
-        :class:`eLoRA` wrappers.
-
-    Notes:
-        The wrapper used here is EasyDeL's ``eLoRA`` instead of SpecTrax's raw
-        ``nn.LoRA`` so the adapted layers continue to support EasyDeL-specific
-        call conventions such as keyword forwarding and ``native_forward``.
-    """
+    """Wrap matching ``ParallelLinear`` modules with EasyDeL's LoRA adapter."""
     from easydel.utils.traversals import get_module_from_path, iter_module_search, set_module_from_path
 
     if not (lora_rank > 0):
@@ -603,21 +318,7 @@ def apply_lora_to_layers(
 
 
 def split_lora_parameters(model: spx.Module) -> tp.Any:
-    """Extract the ``lora_a`` / ``lora_b`` adapter weights from every LoRA layer.
-
-    Walks *model* looking for ``nn.LoRA`` wrappers and harvests their two
-    adapter parameter slots into a nested dict keyed by the module path. This
-    is the inverse of :func:`merge_lora_parameters` and is used by checkpoint
-    pipelines that want to store the adapter weights separately from the
-    frozen base model.
-
-    Args:
-        model: EasyDeL model containing LoRA-wrapped linear layers.
-
-    Returns:
-        Any: A nested dict where each leaf is ``{"lora_a": ..., "lora_b": ...}``
-        for one LoRA module, keyed by the module's traversal path.
-    """
+    """Extract the ``lora_a`` / ``lora_b`` adapter weights from every LoRA layer."""
     from easydel.utils.traversals import get_module_from_path, iter_module_search
 
     od = {}
@@ -633,24 +334,7 @@ def split_lora_parameters(model: spx.Module) -> tp.Any:
 
 
 def merge_lora_parameters(model: spx.Module, lora_tree: dict) -> spx.Module:
-    """Restore LoRA adapter weights from *lora_tree* back onto *model*.
-
-    Inverse of :func:`split_lora_parameters`: walks every ``nn.LoRA`` wrapper
-    in *model* and overwrites its ``lora_a`` and ``lora_b`` slots with the
-    values stored under the corresponding path in *lora_tree*. Accepts both
-    nested and pre-flattened lora trees.
-
-    Args:
-        model: EasyDeL model containing LoRA-wrapped layers whose adapters
-            should be restored.
-        lora_tree: Mapping from module path tuples to dicts of
-            ``{"lora_a": ..., "lora_b": ...}``. May be in nested or
-            ``flatten_dict`` form.
-
-    Returns:
-        spx.Module: The same *model* with LoRA adapter values updated
-        in-place.
-    """
+    """Restore LoRA adapter weights from *lora_tree* back onto *model*."""
     from easydel.utils.traversals import get_module_from_path, iter_module_search
 
     if not is_flatten(lora_tree):
@@ -673,25 +357,7 @@ def unwrap_lora_to_layers(
     *,
     verbose: bool = True,
 ) -> spx.Module:
-    """Merge LoRA adapters into their base linear layers and drop the wrappers.
-
-    Walks *model* finding every ``nn.LoRA`` wrapper, computes the merged
-    weight ``W + (alpha / rank) * A @ B`` (the ``alpha / rank`` factor is
-    applied only when the wrapper carries an ``alpha``, matching the
-    forward pass; ``float32`` matmul precision is used so the merge is
-    numerically faithful regardless of the storage dtype), writes the
-    result back onto the underlying linear's ``weight``, and replaces the
-    wrapper in the module tree with its unwrapped ``base_module``.
-
-    Args:
-        model: EasyDeL model with LoRA-wrapped linear layers.
-        verbose: When ``True`` render a tqdm progress bar while iterating
-            over LoRA wrappers.
-
-    Returns:
-        spx.Module: The same *model* with all LoRA wrappers replaced by
-        their merged base linear modules.
-    """
+    """Merge LoRA adapters into their base linear layers and drop the wrappers."""
     from easydel.utils.traversals import get_module_from_path, iter_module_search, set_module_from_path
 
     lora_paths = [p[0] for p in iter_module_search(model, nn.LoRA)]
@@ -721,130 +387,8 @@ def unwrap_lora_to_layers(
     return model
 
 
-def apply_sparsity_to_params(
-    params: dict[str, tp.Any] | tp.Any,
-    sparsify_module: AVAILABLE_SPARSE_MODULE_TYPES = "bcoo",
-    verbose: bool = True,
-) -> dict[str, tp.Any] | tp.Any:
-    """Convert dense weight matrices in *params* into a JAX sparse format.
-
-    Walks the parameter pytree and rewrites every 2D/3D ``weight`` leaf into
-    the requested ``jax.experimental.sparse`` container.
-
-    Args:
-        params: Parameter pytree (flat or nested dict).
-        sparsify_module: Sparse format name (``"bcoo"``, ``"bcsr"``, ``"coo"``
-            or ``"csr"``).
-        verbose: Whether to render a tqdm progress bar.
-
-    Returns:
-        dict | Any: A pytree mirroring *params*' nesting with sparsified
-        weights.
-
-    Raises:
-        ValueError: If ``sparsify_module`` is not recognized.
-    """
-    flatten = is_flatten(params)
-    if not flatten:
-        params = flatten_dict(params)
-    from jax.experimental import sparse
-
-    sparser = {
-        "bcoo": sparse.BCOO,
-        "bcsr": sparse.BCSR,
-        "coo": sparse.COO,
-        "csr": sparse.CSR,
-    }.get(sparsify_module, None)
-    if sparser is None:
-        raise ValueError(f"unknown type of sparser {sparsify_module}")
-
-    def _path_to_str(path):
-        """Render a JAX pytree key path as a dotted string.
-
-        Args:
-            path: Iterable of pytree key objects (``DictKey``,
-                ``GetAttrKey``, ``SequenceKey``, etc.).
-
-        Returns:
-            str: A dotted joining of human-readable key names.
-        """
-        path_keys = []
-        for key in path:
-            if hasattr(key, "key"):
-                path_keys.append(str(key.key))
-            elif hasattr(key, "name"):
-                path_keys.append(str(key.name))
-            elif hasattr(key, "idx"):
-                path_keys.append(str(key.idx))
-            else:
-                path_keys.append(str(key))
-        return ".".join(path_keys)
-
-    def filter_params(path, array):
-        """Sparsify only ``weight`` leaves with rank in ``{2, 3}``.
-
-        Args:
-            path: Pytree key path identifying *array*.
-            array: A parameter leaf.
-
-        Returns:
-            Any: The sparsified array, or the original leaf when not
-            eligible.
-        """
-        layer_name = _path_to_str(path)
-        if layer_name.endswith("weight") and 4 > array.ndim > 1:
-            array = sparser.fromdense(array)
-        return array
-
-    total_params = len(jax.tree_util.tree_leaves(params))
-    with tqdm(
-        total=total_params,
-        desc=f"{sparsify_module.capitalize()}",
-        disable=not verbose,
-    ) as pbar:
-
-        def _with_progress(path, array):
-            """Sparsify one leaf and advance the surrounding progress bar.
-
-            Args:
-                path: Pytree key path for the leaf.
-                array: The leaf value.
-
-            Returns:
-                Any: The (possibly sparsified) array.
-            """
-            pbar.set_postfix_str(_path_to_str(path))
-            result = filter_params(path, array)
-            pbar.update(1)
-            return result
-
-        params = jax.tree_util.tree_map_with_path(_with_progress, params)
-
-    if not flatten:
-        params = unflatten_dict(params)
-    return params
-
-
 def extract_static_parameters(module):
-    """Resolve ``static_argnums`` for a module's ``forward`` / ``__call__``.
-
-    Inspects *module* for a ``forward`` (preferred) or ``__call__`` method
-    and scans its signature for parameter names that EasyDeL treats as
-    JIT-static (``causal_mask``, ``frequencies``, ``output_attentions``,
-    ``output_hidden_states``, ``output_router_logits``, ``mode``). The
-    returned tuple of positional indices is suitable for passing to
-    :func:`jax.jit` as ``static_argnums``.
-
-    Args:
-        module: An EasyDeL module class or instance whose call signature
-            should be analyzed.
-
-    Returns:
-        tuple[int, ...] | None: Tuple of positional argument indices that
-        should be treated as static, an empty tuple when the signature
-        can't be inspected, or ``None`` if neither ``forward`` nor
-        ``__call__`` is a Python function.
-    """
+    """Resolve ``static_argnums`` for a module's ``forward`` / ``__call__``."""
 
     # Predefined list of parameters to check for static status
     target_params = [
@@ -927,52 +471,7 @@ def auto_remat(
     save_names: list[str] | None = None,
     exclude_names: list[str] | None = None,
 ) -> type[M] | tuple[type[M], ...]:
-    """Apply gradient checkpointing (rematerialization) to module(s).
-
-    Wraps module ``forward`` methods with JAX's remat (rematerialization) to trade
-    compute for memory during training. Supports fine-grained control via
-    checkpoint_name annotations added to models.
-
-    Args:
-        *modules: One or more module classes to wrap with remat.
-        policy: Checkpointing policy. Can be:
-            - EasyDeLGradientCheckPointers enum value
-            - String policy name (e.g., 'dots_saveable', 'nothing_saveable')
-            - Custom callable policy (e.g., from create_transformer_checkpoint_policy)
-            - 'save_only_these_names': Use with save_names param
-            - 'save_anything_except_these_names': Use with exclude_names param
-        prevent_cse: If True, prevents common subexpression elimination.
-        save_names: List of checkpoint names to save (for 'save_only_these_names').
-            Works with checkpoint_name calls in models.
-        exclude_names: List of checkpoint names to exclude from saving.
-
-    Returns:
-        Single module or tuple of modules with remat applied.
-
-    Examples:
-        >>> # Basic usage with predefined policy
-        >>> AttentionModule = auto_remat(AttentionModule, policy='dots_saveable')
-        >>>
-        >>> # Multiple modules
-        >>> AttentionModule, MLPModule = auto_remat(
-        ...     AttentionModule, MLPModule,
-        ...     policy='nothing_saveable'
-        ... )
-        >>>
-        >>> # Custom policy saving only specific checkpoints
-        >>> model = auto_remat(
-        ...     model,
-        ...     policy='save_only_these_names',
-        ...     save_names=['attn_output', 'mlp_output', 'residual']
-        ... )
-        >>>
-        >>> # Using transformer-optimized policy
-        >>> policy = create_transformer_checkpoint_policy(
-        ...     save_attention=True,
-        ...     save_mlp=False  # Recompute MLP to save memory
-        ... )
-        >>> model = auto_remat(model, policy=policy)
-    """
+    """Apply gradient checkpointing (rematerialization) to module(s)."""
     if policy == EasyDeLGradientCheckPointers.NONE or policy in ["", "none"]:
         if len(modules) == 1:
             return modules[0]
@@ -1011,27 +510,7 @@ def auto_remat(
 
 # Main FLOP counting function
 def count_flop_jaxpr(jaxpr) -> int:
-    """Estimate the FLOP count of a JAX ``Jaxpr`` by traversing its equations.
-
-    Dispatches each equation's primitive through a hand-written cost table
-    (``primitive_flops``) that knows how to estimate FLOPs for the common
-    JAX primitives — element-wise binary/unary ops, ``dot_general``,
-    convolutions, reductions, the fused attention primitive, and so on. Higher
-    cost-order operations like ``log``, ``exp``, ``sqrt``, ``erf_inv`` and
-    activation surrogates are charged a fixed multiplicative cost per element.
-    Unknown primitives emit a warning and contribute zero FLOPs. Subjaxprs
-    (e.g. inside ``scan`` / ``cond`` / ``custom_vjp_call_jaxpr`` /
-    ``remat2``) are visited recursively.
-
-    Args:
-        jaxpr: A ``jax.core.Jaxpr`` (typically obtained from
-            ``jax.make_jaxpr(fn)(*args).jaxpr``).
-
-    Returns:
-        int: Aggregate FLOP estimate. Memory ops (reshape, broadcast,
-        gather, scatter metadata, sharding constraints, etc.) contribute
-        zero.
-    """
+    """Estimate the FLOP count of a JAX ``Jaxpr`` by traversing its equations."""
 
     def get_shape_size(shape) -> int:
         """Calculate total size of an array shape."""
@@ -1337,14 +816,7 @@ def count_flop_jaxpr(jaxpr) -> int:
     flops = 0
 
     def visit_jaxpr(jaxpr):
-        """Walk a jaxpr and accumulate FLOP estimates into the outer scope.
-
-        Args:
-            jaxpr: The jaxpr to traverse.
-
-        Returns:
-            None. ``flops`` from the enclosing scope is updated in-place.
-        """
+        """Walk a jaxpr and accumulate FLOP estimates into the outer scope."""
         nonlocal flops
         for eqn in jaxpr.eqns:
             primitive_name = eqn.primitive.name
@@ -1362,134 +834,18 @@ def count_flop_jaxpr(jaxpr) -> int:
     return flops
 
 
-class TraceResult:
-    """Container for XLA executable trace results with cost analysis.
-
-    Wraps an XLA executable and provides lazy access to its cost analysis,
-    including FLOP counts and other performance metrics.
-
-    Attributes:
-        _executable: The underlying XLA executable.
-        _cached_cost: Cached cost analysis result.
-
-    Properties:
-        cost_analysis: Returns the cost analysis dict (cached after first access).
-        flops: Returns the FLOP count from cost analysis.
-    """
-
-    def __init__(self, executable):
-        """Wrap an XLA executable and prepare lazy cost-analysis caching.
-
-        Args:
-            executable: The compiled XLA executable.
-
-        Returns:
-            None.
-        """
-        self._executable = executable
-        self._cached_cost = None
-
-    @property
-    @lru_cache(maxsize=1)  # noqa
-    def cost_analysis(self):
-        """Return the executable's cost-analysis dict (cached on first access).
-
-        Returns:
-            dict: XLA cost-analysis output (FLOPs, bytes accessed, etc.).
-        """
-        return self._executable.cost_analysis()
-
-    @property
-    def flops(self):
-        """Return the ``flops`` entry from the cached cost analysis.
-
-        Returns:
-            int | float: FLOP count reported by XLA.
-        """
-        return self.cost_analysis["flops"]
-
-
-class FunctionTracer:
-    """Tracer for capturing new XLA executables during compilation.
-
-    Used to track which functions are compiled during a trace operation.
-    Captures the difference between executables before and after tracing.
-
-    Attributes:
-        new_executables: List of TraceResult objects for newly compiled functions.
-        _before: Set of executables that existed before tracing started.
-
-    Example:
-        >>> with trace_functions() as tracer:
-        ...     result = jitted_function(x)
-        >>> print(f"Compiled {len(tracer.new_executables)} functions")
-        >>> print(f"Total FLOPs: {sum(t.flops for t in tracer.new_executables)}")
-    """
-
-    def __init__(self):
-        """Initialize an empty tracer with no captured executables.
-
-        Returns:
-            None.
-        """
-        self.new_executables: list[TraceResult] = []
-        self._before: set = set()
-
-    def __getitem__(self, idx):
-        """Return the *idx*-th captured :class:`TraceResult`.
-
-        Args:
-            idx: Sequence index into ``self.new_executables``.
-
-        Returns:
-            TraceResult: The captured trace at that index.
-        """
-        return self.new_executables[idx]
-
-
 class CompilationTracker:
-    """Tracks XLA compilation and FLOP counts across function calls.
-
-    Monitors the compilation of XLA executables and accumulates their
-    FLOP counts. Useful for profiling and understanding computational
-    costs of JAX programs.
-
-    Attributes:
-        first_time: Whether this is the first compilation trace.
-        cached_flops: Total accumulated FLOPs from all compiled functions.
-        functions: List of compiled XLA executables.
-
-    Properties:
-        online_flops: Current total FLOPs from all tracked functions.
-
-    Methods:
-        trace_compilation: Context manager for tracing compilation.
-
-    Example:
-        >>> tracker = CompilationTracker()
-        >>> with tracker.trace_compilation():
-        ...     result = model(inputs)
-        >>> print(f"Total FLOPs: {tracker.cached_flops}")
-    """
+    """Tracks XLA compilation and FLOP counts across function calls."""
 
     def __init__(self):
-        """Initialize the tracker in a not-yet-traced state.
-
-        Returns:
-            None.
-        """
+        """Initialize the tracker in a not-yet-traced state."""
         self.first_time = True
         self.cached_flops = 0
         self.functions = None
 
     @property
     def online_flops(self):
-        """Sum FLOPs across the currently tracked executables.
-
-        Returns:
-            int | float: Aggregate FLOP count, or ``0`` if nothing has been
-            traced yet or cost analysis fails for every executable.
-        """
+        """Sum FLOPs across the currently tracked executables."""
         if self.functions is None:
             return 0
         cached_flops = 0
@@ -1502,17 +858,7 @@ class CompilationTracker:
 
     @contextmanager
     def trace_compilation(self):
-        """Capture executables compiled inside the ``with`` block.
-
-        On the first invocation, records the set of live executables before
-        and after the block, accumulates ``cost_analysis()`` FLOPs into
-        ``cached_flops``, and stores the new executables on ``functions``.
-        Subsequent invocations are no-ops.
-
-        Yields:
-            None: Use inside ``with tracker.trace_compilation():`` to record
-            compilation that happens during the body.
-        """
+        """Capture executables compiled inside the ``with`` block."""
         if self.first_time:
             before = set(jax.extend.backend.get_backend().live_executables())
             yield
@@ -1532,23 +878,7 @@ class CompilationTracker:
 
 
 class ActivationType(StrEnum):
-    """Enumeration of activation functions recognized by FLOP estimators.
-
-    Attributes:
-        GELU: Standard Gaussian Error Linear Unit.
-        RELU: Rectified Linear Unit.
-        SILU: Sigmoid Linear Unit (a.k.a. Swish).
-        SWISH: Synonym for ``SILU``.
-        GELU_NEW: GELU approximation using tanh (HF "new" variant).
-        GELU_PYTORCH_TANH: PyTorch tanh-based GELU.
-        TANH: Hyperbolic tangent.
-        SIGMOID: Logistic sigmoid.
-        LEAKY_RELU: ReLU with non-zero negative slope.
-        GLU: Gated Linear Unit.
-        ELU: Exponential Linear Unit.
-        SOFTMAX: Softmax (classification head activation).
-        QUICK_GELU: Inexpensive GELU approximation ``x * sigmoid(1.702 * x)``.
-    """
+    """Enumeration of activation functions recognized by FLOP estimators."""
 
     GELU = "gelu"
     RELU = "relu"
@@ -1566,21 +896,7 @@ class ActivationType(StrEnum):
 
 
 def flop_activation(activation_type: ActivationType, dim: int) -> float:
-    """Estimate FLOPs for applying an activation across ``dim`` elements.
-
-    Uses a fixed per-element cost table that approximates how many
-    floating-point operations a given activation costs on common
-    accelerators (e.g. ReLU = 1, GELU = 8, TANH = 5). The total is the
-    per-element cost multiplied by ``dim``.
-
-    Args:
-        activation_type: Activation kind from :class:`ActivationType`.
-            Unknown values fall back to a per-element cost of ``1``.
-        dim: Number of elements the activation is applied to.
-
-    Returns:
-        float: Estimated total FLOP count.
-    """
+    """Estimate FLOPs for applying an activation across ``dim`` elements."""
 
     # FLOPs per element for different activation functions
     flops_per_element = {
@@ -1602,14 +918,7 @@ def flop_activation(activation_type: ActivationType, dim: int) -> float:
 
 
 class AttnMaskType(StrEnum):
-    """Coarse attention-mask categories used by the eSurge scheduler.
-
-    Attributes:
-        FULL: Full causal/non-causal attention.
-        SLIDING: Sliding-window attention.
-        CHUNK: Chunked / blockwise attention.
-        LINEAR: Linear-attention layer (treated as full for cache grouping).
-    """
+    """Coarse attention-mask categories used by the eSurge scheduler."""
 
     FULL = "ATTN_MASK_FULL"
     SLIDING = "ATTN_MASK_SLIDING"
@@ -1639,17 +948,7 @@ class AttnMaskType(StrEnum):
             "moe",
         ],
     ):
-        """Map a HuggingFace ``layer_types`` string to an :class:`AttnMaskType`.
-
-        Args:
-            hf_type: HF layer-type identifier.
-
-        Returns:
-            AttnMaskType: The corresponding eSurge mask category.
-
-        Raises:
-            ValueError: If *hf_type* is not recognized.
-        """
+        """Map a HuggingFace ``layer_types`` string to an :class:`AttnMaskType`."""
         if hf_type in (
             "sliding_attention",
             "hybrid_sliding",
@@ -1681,25 +980,7 @@ class AttnMaskType(StrEnum):
 
 @auto_pytree
 class AttnMaskDetail:
-    """Details for attention mask configuration.
-
-    Specifies the type and parameters of attention masking to use.
-    Registered as a JAX pytree for use in JAX transformations.
-
-    Attributes:
-        mask_type: Type of attention mask (FULL, SLIDING, or CHUNK).
-        size: Size parameter for the mask (e.g., window size for sliding).
-        offset: Optional offset for mask positioning.
-        chunks: Optional number of chunks for chunk attention.
-        bricks: Optional number of bricks for hierarchical attention.
-
-    Example:
-        >>> mask_detail = AttnMaskDetail(
-        ...     mask_type=AttnMaskType.SLIDING,
-        ...     size=512,
-        ...     offset=0
-        ... )
-    """
+    """Details for attention mask configuration."""
 
     mask_type: AttnMaskType
     size: int
@@ -1713,51 +994,7 @@ from easydel.infra.factory import TaskType  # noqa: E402
 
 @dataclass
 class FlopCalcConfig:
-    """Configuration for calculating FLOPs in transformer models.
-
-    Comprehensive configuration that captures all parameters needed to
-    calculate the theoretical FLOP count for various transformer architectures
-    including encoder-decoder, MoE, and vision transformers.
-
-    Attributes:
-        hidden_dim: Hidden dimension of the model.
-        intermediate_dim: Dimension of FFN intermediate layer.
-        num_layers: Number of decoder (or encoder-only) layers.
-        num_heads: Number of attention heads.
-        kv_heads: Number of key-value heads (for GQA/MQA).
-        head_dim: Dimension of each attention head.
-        seq_len: Sequence length for decoder or encoder-only models.
-        enc_num_layers: Number of encoder layers (for seq2seq).
-        enc_seq_len: Encoder sequence length (for seq2seq).
-        glu: Whether using GLU activation in FFN.
-        num_experts: Number of MoE experts.
-        num_shared_experts: Number of shared experts in MoE.
-        num_experts_per_tok: Experts activated per token.
-        activation_type: Type of activation function.
-        task: Model task type (affects head computation).
-        vocab_size: Vocabulary size for LM head.
-        num_labels: Number of labels for classification.
-        vision_hidden_dim: Hidden dim for vision transformer.
-        vision_intermediate_dim: FFN dim for vision transformer.
-        vision_num_layers: Number of vision transformer layers.
-        vision_num_heads: Number of vision attention heads.
-        vision_seq_len: Vision sequence length (patches).
-        include_loss: Whether to include loss computation in FLOPs.
-
-    Example:
-        >>> config = FlopCalcConfig(
-        ...     hidden_dim=768,
-        ...     intermediate_dim=3072,
-        ...     num_layers=12,
-        ...     num_heads=12,
-        ...     kv_heads=12,
-        ...     head_dim=64,
-        ...     seq_len=1024,
-        ...     task=TaskType.CAUSAL_LM,
-        ...     vocab_size=50000
-        ... )
-        >>> flops = flops_per_token(config)
-    """
+    """Configuration for calculating FLOPs in transformer models."""
 
     # Core transformer body: for decoder-only and encoder-only models
     hidden_dim: int
@@ -1799,14 +1036,7 @@ class FlopCalcConfig:
 
 
 def flop_layernorm(hidden_dim: int) -> float:
-    """Estimate FLOPs for a single LayerNorm/RMSNorm over ``hidden_dim``.
-
-    Args:
-        hidden_dim: Hidden dimension being normalized.
-
-    Returns:
-        float: FLOP estimate (~8 * hidden_dim).
-    """
+    """Estimate FLOPs for a single LayerNorm/RMSNorm over ``hidden_dim``."""
     return 8 * hidden_dim
 
 
@@ -1817,20 +1047,7 @@ def flop_attention(
     head_dim: int | None,
     seq_len: int,
 ) -> float:
-    """Estimate per-token FLOPs for a multi-head self-attention block.
-
-    Args:
-        hidden_dim: Model hidden size.
-        num_heads: Number of query heads.
-        num_kv_heads: Number of key/value heads (for GQA/MQA).
-        head_dim: Per-head dim, or ``None`` to derive ``hidden_dim //
-            num_heads``.
-        seq_len: Effective sequence length.
-
-    Returns:
-        float: FLOP estimate including QKV projection, attention scores,
-        masking, weighted sum, and output projection.
-    """
+    """Estimate per-token FLOPs for a multi-head self-attention block."""
     if head_dim is None:
         head_dim = hidden_dim // num_heads
     qkv_proj = 2 * hidden_dim * (num_heads * head_dim + 2 * num_kv_heads * head_dim)
@@ -1850,24 +1067,7 @@ def flop_linear_attention(
     head_dim: int | None,
     seq_len: int,
 ) -> float:
-    """Estimate per-token FLOPs for linear-recurrent attention / state-space blocks.
-
-    Models attention variants whose cost is linear in ``seq_len`` rather
-    than quadratic — linear attention, Mamba-style SSMs, gated delta nets,
-    etc. Includes QKV projections, the output dense projection, and a
-    recurrent-state update term that scales with ``seq_len``.
-
-    Args:
-        hidden_dim: Model hidden size.
-        num_heads: Number of query heads.
-        num_kv_heads: Number of key/value heads (for GQA/MQA).
-        head_dim: Per-head dim, or ``None`` to derive ``hidden_dim //
-            num_heads``.
-        seq_len: Effective sequence length.
-
-    Returns:
-        float: FLOP estimate for the block.
-    """
+    """Estimate per-token FLOPs for linear-recurrent attention / state-space blocks."""
     if head_dim is None:
         head_dim = hidden_dim // num_heads
     qkv_proj = 2 * hidden_dim * (num_heads * head_dim + 2 * num_kv_heads * head_dim)
@@ -1882,17 +1082,7 @@ def flop_cross_attention(
     enc_seq_len: int,
     dec_seq_len: int,
 ) -> float:
-    """Estimate FLOPs for an encoder-decoder cross-attention block.
-
-    Args:
-        hidden_dim: Model hidden size.
-        num_heads: Number of attention heads.
-        enc_seq_len: Encoder sequence length (keys/values).
-        dec_seq_len: Decoder sequence length (queries).
-
-    Returns:
-        float: Total cross-attention FLOP estimate.
-    """
+    """Estimate FLOPs for an encoder-decoder cross-attention block."""
     head_dim = hidden_dim // num_heads
     proj = 2 * hidden_dim * hidden_dim
     scores = 2 * head_dim * enc_seq_len * dec_seq_len * num_heads
@@ -1907,21 +1097,7 @@ def flop_dense_mlp(
     hidden_dim: int,
     intermediate_dim: int,
 ) -> float:
-    """Estimate FLOPs for a dense FFN block (up + activation + down, optional gate).
-
-    GLU-style MLPs (``cfg.glu=True``) include a gate projection in addition
-    to the up/down projections, so the matmul cost picks up an extra
-    ``hidden_dim * intermediate_dim`` term.
-
-    Args:
-        cfg: Full FLOP-calc configuration (provides ``glu`` flag and
-            activation type).
-        hidden_dim: Hidden dimension entering the MLP.
-        intermediate_dim: FFN intermediate dimension.
-
-    Returns:
-        float: Estimated FLOPs for the block.
-    """
+    """Estimate FLOPs for a dense FFN block (up + activation + down, optional gate)."""
     factor = 3 if cfg.glu else 2
     matmuls = 2 * factor * hidden_dim * intermediate_dim
     activation_flops = flop_activation(cfg.activation_type, intermediate_dim)
@@ -1933,24 +1109,7 @@ def flop_moe_mlp(
     hidden_dim: int,
     intermediate_dim: int,
 ) -> float:
-    """Estimate FLOPs for a Mixture-of-Experts FFN block.
-
-    Sums the active-expert FFN cost (each per-token activation hits
-    ``num_experts_per_tok`` experts), the optional shared-expert cost
-    (executed for every token, ``num_shared_experts`` times), and the
-    router projection cost (``2 * hidden_dim * num_experts`` when MoE is
-    enabled).
-
-    Args:
-        cfg: Full FLOP-calc configuration with MoE topology fields.
-        hidden_dim: Hidden dimension entering the MLP.
-        intermediate_dim: Default FFN intermediate dim used when
-            ``cfg.moe_intermediate_dim`` and
-            ``cfg.shared_expert_intermediate_dim`` are not set.
-
-    Returns:
-        float: Estimated FLOPs for the block.
-    """
+    """Estimate FLOPs for a Mixture-of-Experts FFN block."""
     expert_dim = cfg.moe_intermediate_dim or intermediate_dim
     active_expert_cost = flop_dense_mlp(cfg, hidden_dim, expert_dim) * max(cfg.num_experts_per_tok, 1)
 
@@ -1962,19 +1121,7 @@ def flop_moe_mlp(
 
 
 def _num_moe_layers(cfg: FlopCalcConfig, layers: int) -> int:
-    """Return the number of MoE FFN layers contained in a trunk of ``layers`` blocks.
-
-    Falls back to ``0`` when MoE is disabled (``num_experts <= 1``). When
-    ``cfg.num_moe_layers`` is set explicitly, the result is clamped to
-    ``[0, layers]``; otherwise every block is considered MoE.
-
-    Args:
-        cfg: FLOP-calc configuration carrying MoE topology fields.
-        layers: Total number of transformer blocks in the trunk.
-
-    Returns:
-        int: Number of MoE-bearing layers (the remainder is dense FFN).
-    """
+    """Return the number of MoE FFN layers contained in a trunk of ``layers`` blocks."""
     if cfg.num_experts <= 1:
         return 0
     if cfg.num_moe_layers is not None:
@@ -1988,24 +1135,7 @@ def _attention_flops_for_layer(
     seq_len: int,
     layer_type: str | None,
 ) -> float:
-    """Estimate attention FLOPs for one layer, honoring its layer-type marker.
-
-    Dispatches between :func:`flop_attention` (standard self-attention) and
-    :func:`flop_linear_attention` (linear / Mamba / gated-delta blocks),
-    and shortens ``seq_len`` to ``cfg.sliding_window`` for sliding-window
-    layers so the per-token cost reflects the bounded receptive field.
-
-    Args:
-        cfg: Full FLOP-calc configuration.
-        hidden_dim: Model hidden dimension.
-        seq_len: Effective sequence length before sliding-window clamping.
-        layer_type: Optional HuggingFace-style layer-type marker
-            (e.g. ``"sliding_attention"``, ``"linear_attention"``); ``None``
-            and unrecognized strings fall through to dense attention.
-
-    Returns:
-        float: Per-layer attention FLOPs.
-    """
+    """Estimate attention FLOPs for one layer, honoring its layer-type marker."""
     layer_type = (layer_type or "").lower()
     if "sliding" in layer_type and cfg.sliding_window:
         seq_len = min(seq_len, cfg.sliding_window)
@@ -2019,57 +1149,24 @@ def flop_mlp(
     hidden_dim: int,
     intermediate_dim: int,
 ) -> float:
-    """Estimate FLOPs for an MLP / MoE FFN block.
-
-    Args:
-        cfg: Model FLOP configuration (provides activation, MoE topology).
-        hidden_dim: Hidden dimension.
-        intermediate_dim: FFN intermediate dimension.
-
-    Returns:
-        float: FLOPs including up/down/gate projections, activation, and
-        router cost when MoE is active.
-    """
+    """Estimate FLOPs for an MLP / MoE FFN block."""
     if cfg.num_experts > 1:
         return flop_moe_mlp(cfg, hidden_dim, intermediate_dim)
     return flop_dense_mlp(cfg, hidden_dim, intermediate_dim)
 
 
 def flop_lm_head(hidden_dim: int, vocab_size: int) -> float:
-    """Estimate FLOPs for the LM head projection.
-
-    Args:
-        hidden_dim: Hidden dimension.
-        vocab_size: Vocabulary size.
-
-    Returns:
-        float: ``2 * hidden_dim * vocab_size + 5 * vocab_size``.
-    """
+    """Estimate FLOPs for the LM head projection."""
     return 2 * hidden_dim * vocab_size + 5 * vocab_size
 
 
 def flop_cls_head(hidden_dim: int, num_labels: int) -> float:
-    """Estimate FLOPs for a classification head.
-
-    Args:
-        hidden_dim: Hidden dimension.
-        num_labels: Number of output classes.
-
-    Returns:
-        float: ``2 * hidden_dim * num_labels + 5 * num_labels``.
-    """
+    """Estimate FLOPs for a classification head."""
     return 2 * hidden_dim * num_labels + 5 * num_labels
 
 
 def flop_loss(num_classes: int) -> float:
-    """Estimate FLOPs for the cross-entropy loss over ``num_classes``.
-
-    Args:
-        num_classes: Number of output classes.
-
-    Returns:
-        float: ``3 * num_classes + 2``.
-    """
+    """Estimate FLOPs for the cross-entropy loss over ``num_classes``."""
     return 3 * num_classes + 2
 
 
@@ -2080,18 +1177,7 @@ def flop_transformer_body(
     intermediate_dim: int,
     cfg: FlopCalcConfig,
 ) -> float:
-    """Estimate FLOPs for the transformer trunk (attention + MLP + norms).
-
-    Args:
-        layers: Number of transformer blocks.
-        seq_len: Sequence length.
-        hidden_dim: Hidden dimension.
-        intermediate_dim: FFN intermediate dimension.
-        cfg: Full FLOP-calc configuration.
-
-    Returns:
-        float: Total FLOPs across all layers.
-    """
+    """Estimate FLOPs for the transformer trunk (attention + MLP + norms)."""
     if layers <= 0 or seq_len <= 0 or hidden_dim <= 0 or intermediate_dim <= 0 or cfg.num_heads <= 0:
         return 0.0
 
@@ -2111,15 +1197,7 @@ def flop_transformer_body(
 
 
 def flop_seq2seq(cfg: FlopCalcConfig) -> float:
-    """Estimate FLOPs for an encoder-decoder seq2seq pass.
-
-    Args:
-        cfg: Full FLOP-calc configuration.
-
-    Returns:
-        float: Encoder + decoder FLOPs (decoder includes self-attention,
-        cross-attention, MLP, and norms).
-    """
+    """Estimate FLOPs for an encoder-decoder seq2seq pass."""
     enc = flop_transformer_body(
         cfg.enc_num_layers,
         cfg.enc_seq_len,
@@ -2147,14 +1225,7 @@ def flop_seq2seq(cfg: FlopCalcConfig) -> float:
 
 
 def flop_vision_tower(cfg: FlopCalcConfig) -> float:
-    """Estimate FLOPs for the vision tower trunk.
-
-    Args:
-        cfg: Full FLOP-calc configuration (uses ``vision_*`` fields).
-
-    Returns:
-        float: FLOPs for the vision encoder.
-    """
+    """Estimate FLOPs for the vision tower trunk."""
     if (
         cfg.vision_num_layers <= 0
         or cfg.vision_hidden_dim <= 0
@@ -2196,20 +1267,7 @@ def flop_vision_tower(cfg: FlopCalcConfig) -> float:
 
 
 def flops_per_token(cfg: FlopCalcConfig) -> float:
-    """Estimate task-specific FLOPs per token for the configured model.
-
-    Dispatches by ``cfg.task`` to compute the appropriate trunk + head + loss
-    cost (causal LM, classification, seq2seq, vision-language, etc.).
-
-    Args:
-        cfg: Full FLOP-calc configuration.
-
-    Returns:
-        float: Estimated FLOPs per token for one forward pass.
-
-    Raises:
-        NotImplementedError: If ``cfg.task`` is not recognized.
-    """
+    """Estimate task-specific FLOPs per token for the configured model."""
     body_cost = 0
     head_cost = 0
     loss_cost = 0
@@ -2287,91 +1345,22 @@ def flops_per_token(cfg: FlopCalcConfig) -> float:
     return body_cost + head_cost + loss_cost
 
 
-@contextmanager
-def trace_functions():
-    """Context manager that captures XLA executables compiled during the body.
-
-    Records the set of live executables before entering the ``with`` block
-    and, on exit, populates the yielded :class:`FunctionTracer` with a
-    :class:`TraceResult` for each new executable.
-
-    Yields:
-        FunctionTracer: A tracer that exposes ``new_executables`` and
-        therefore ``flops`` after the block exits.
-    """
-    tracer = FunctionTracer()
-    tracer._before = set(jax.extend.backend.get_backend().live_executables())
-
-    try:
-        yield tracer
-    finally:
-        after = set(jax.extend.backend.get_backend().live_executables())
-        new = after - tracer._before
-        tracer.new_executables = [TraceResult(exe) for exe in new]
-
-
 class ModuleCaches(spx.Buffer):
-    """Cache container for module-level cached values.
-
-    Uses spectrax.Buffer with kind="cache" to provide caching functionality
-    for EasyDeL modules, particularly for caching computed values like
-    frequencies, masks, and other reusable tensors.
-    """
+    """Cache container for module-level cached values."""
 
     def __init__(self, value, **kwargs):
-        """Initialize a cache buffer holding *value*.
-
-        Args:
-            value: Initial cached value (any pytree).
-            **kwargs: Forwarded to :class:`spx.Buffer`.
-
-        Returns:
-            None.
-        """
+        """Initialize a cache buffer holding *value*."""
         super().__init__(value, kind="cache", **kwargs)
 
 
-class OverWriteWithGradient(spx.Parameter):
-    """Parameter type that allows gradient overwrites.
-
-    Special parameter container that permits gradients to directly
-    overwrite the parameter values during optimization, useful for
-    certain advanced optimization techniques.
-    """
-
-
 class hashable_dict(dict):
-    """Dict subclass that participates in static-hash JIT cache keys.
-
-    Provides a deterministic ``__hash__`` (delegated to :func:`hash_fn`) so
-    instances can be passed through ``jax.jit`` ``static_argnums`` /
-    ``static_argnames`` and used as keys in static-config caches.
-    """
+    """Dict subclass that participates in static-hash JIT cache keys."""
 
     __hash__ = hash_fn
 
 
 class ArrayParam(spx.Parameter):
-    """Parameterized array with serializable initialization.
-
-    A parameter container that stores initialization metadata (method name
-    and kwargs) as strings/dicts instead of functions, making it pickleable
-    and serializable. This is particularly useful for checkpointing and
-    distributed training.
-
-    Use ``ArrayParam.bound(...)`` for any parameter that should round-trip
-    through checkpoints — the init metadata travels with the parameter so
-    it can be re-materialized lazily. Reach for raw ``spx.Parameter`` only
-    when the value is computed at construction time and you do not need
-    init-method introspection (e.g. all-zero biases, hand-rolled state in
-    linear-attention/SSM modules).
-
-    Attributes:
-        shape: The shape of the parameter array.
-        dtype: The data type of the parameter array.
-        init_method: Name of the JAX initializer (e.g., "normal", "zeros", "ones").
-        init_kwargs: Optional kwargs passed to the initializer.
-    """
+    """Parameterized array with serializable initialization."""
 
     shape: Sequence[int]
     dtype: DTypeLike
@@ -2406,25 +1395,7 @@ class ArrayParam(spx.Parameter):
         axis_names: tuple[object | None, ...] | None = None,
         **kwargs,
     ):
-        """Construct a serializable, lazily-initializable parameter.
-
-        Args:
-            value: Concrete parameter value (or an abstract shape stand-in).
-            shape: Optional shape override (defaults to ``value.shape``).
-            dtype: Optional dtype override (defaults to ``value.dtype``).
-            init_method: Name of the JAX initializer (``"normal"``,
-                ``"zeros"``, ``"ones"``, etc.).
-            init_kwargs: Optional :class:`hashable_dict` of kwargs forwarded
-                to the initializer.
-            sharding: Optional explicit sharding metadata; either a
-                :class:`spx.Sharding` or a tuple of mesh axis names.
-            axis_names: Optional explicit per-dim axis names (an alternative
-                way to express ``sharding``).
-            **kwargs: Forwarded to :class:`spx.Parameter`.
-
-        Returns:
-            None.
-        """
+        """Construct a serializable, lazily-initializable parameter."""
         if init_kwargs is None:
             init_kwargs = hashable_dict()
         elif not isinstance(init_kwargs, hashable_dict):
@@ -2456,21 +1427,7 @@ class ArrayParam(spx.Parameter):
         axis_names: tuple[object | None, ...] | None = None,
         **metadata,
     ):
-        """Create an ArrayParam with initialized value.
-
-        Args:
-            shape: Shape of the parameter array.
-            dtype: Data type for the parameter.
-            init_method: Name of JAX initializer (e.g., "normal", "zeros", "kaiming_uniform").
-            init_kwargs: Optional keyword arguments for the initializer.
-            key: PRNG key for random initialization. Required if value is None.
-            value: Pre-computed value. If provided, skips initialization.
-            use_ref: Whether to use reference semantics.
-            **metadata: Additional metadata to store with the parameter.
-
-        Returns:
-            ArrayParam: An initialized ArrayParam instance.
-        """
+        """Create an ArrayParam with initialized value."""
         if init_kwargs is None:
             init_kwargs = {}
         init_kwargs = hashable_dict(init_kwargs)
@@ -2497,16 +1454,7 @@ class ArrayParam(spx.Parameter):
         )
 
     def resure(self, key: PRNGKeyArray, shard_fn: tp.Callable[[Array], Array] | None = None) -> None:
-        """Reinitialize the parameter value with a new random key.
-
-        Regenerates the parameter value using the stored initialization method
-        and optional sharding function. Useful for resetting parameters or
-        applying sharding after initialization.
-
-        Args:
-            key: PRNG key for random initialization.
-            shard_fn: Optional function to apply sharding to the reinitialized value.
-        """
+        """Reinitialize the parameter value with a new random key."""
         init_kwargs = self.init_kwargs
         if init_kwargs is None:
             init_kwargs = {}
@@ -2540,13 +1488,7 @@ from .sharding import sanitize_partition_spec_for_shape, sanitize_partition_spec
 
 
 def device_put_or_shard_abstract(leaf: tp.Any, sharding: tp.Any) -> tp.Any:
-    """Place concrete leaves, or attach sharding to abstract shape leaves.
-
-    ``jax.ShapeDtypeStruct`` is metadata used by lazy/abstract loading paths.
-    It is not a valid value for :func:`jax.device_put`, but it can carry the
-    same sharding annotation directly so later materialization knows the
-    intended placement.
-    """
+    """Place concrete leaves, or attach sharding to abstract shape leaves."""
     if isinstance(leaf, jax.ShapeDtypeStruct):
         kwargs = {
             "sharding": sharding,

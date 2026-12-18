@@ -12,23 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dataset profiling and health-check utilities for EasyData.
-
-This module provides a lightweight, non-mutating way to inspect a
-:class:`~easydel.data.core.protocols.ShardedDataSource` before launching a
-training run. It reports sequence-length distributions, field presence,
-truncation/padding rates, source mix, and estimated token-packing efficiency
-for one or more packing strategies.
-
-Example:
-    >>> from easydel.data import profile_dataset, JsonShardedSource
-    >>> source = JsonShardedSource("data/*.jsonl")
-    >>> profile = profile_dataset(source, seq_length=2048, max_rows=5000)
-    DatasetProfile(
-      num_rows_sampled=5000,
-      ...
-    )
-"""
+"""Lightweight, non-mutating dataset profiling and packing-efficiency diagnostics."""
 
 from __future__ import annotations
 
@@ -51,35 +35,7 @@ DEFAULT_LENGTH_FIELDS = ("input_ids", "attention_mask", "labels")
 
 @dataclass
 class DatasetProfile:
-    """Aggregate health/efficiency report for a sampled data source.
-
-    Attributes:
-        num_rows_sampled: Number of upstream rows consumed by the profiler.
-        field_counts: How many sampled rows contained each field name.
-        length_histogram: Per-field mapping ``length -> row_count`` for the
-            configured length fields (e.g. ``input_ids``).
-        truncation_rate: Fraction of rows with an explicit truthy
-            ``"truncated"`` field. ``0.0`` when the field is absent.
-        padding_rate: Fraction of rows where ``attention_mask`` sum is less
-            than ``len(input_ids)``. ``0.0`` when the mask is absent.
-        source_distribution: Count of rows per ``"__source__"`` value.
-        source_token_counts: Sum of ``len(input_ids)`` per
-            ``"__source__"`` value.
-        total_input_tokens: Sum of ``len(input_ids)`` across all sampled
-            rows.
-        length_percentiles: Per-field length percentiles
-            (``p50``, ``p90``, ``p99``) for the configured length fields.
-        chat_template_fallback_rate: Fraction of rows with an explicit
-            chat-template fallback marker (``chat_template_applied=False``
-            or ``template_fallback=True``). ``0.0`` when no markers are
-            present.
-        estimated_packing_efficiency: Mapping ``strategy -> efficiency`` for
-            the requested ``seq_length``. Empty when ``seq_length`` is None.
-        packing_efficiency_gap: Mapping of smarter-packer efficiency minus
-            greedy efficiency (``pool_vs_greedy``, ``first_fit_vs_greedy``).
-            Empty when ``seq_length`` is None.
-        seq_length: Window length used for packing estimation, if any.
-    """
+    """Aggregate health and packing-efficiency report for a sampled data source."""
 
     num_rows_sampled: int
     field_counts: dict[str, int]
@@ -135,23 +91,14 @@ class DatasetProfile:
 
 
 class DatasetProfiler:
-    """Stream rows from a sharded source and build a :class:`DatasetProfile`.
-
-    The profiler is intentionally lightweight: it consumes at most
-    ``max_rows`` examples, collects simple counts, and optionally runs a
-    fast in-memory packing simulation using the same packer classes that
-    :class:`~easydel.data.transforms.pack.PackedShardedSource` uses.
+    """Stream up to ``max_rows`` from a sharded source and build a :class:`DatasetProfile`.
 
     Args:
         max_rows: Maximum number of upstream rows to sample.
-        seq_length: If provided, run greedy/pool/first-fit packing
-            simulators on the sampled ``input_ids`` lengths and report
-            estimated efficiencies.
-        length_fields: Fields for which to collect length histograms.
-            Defaults to ``("input_ids", "attention_mask", "labels")``.
-        eos_token_id: EOS id passed to the packing simulators. The actual
-            token value does not affect the efficiency estimate.
-        pad_token_id: PAD id passed to the packing simulators.
+        seq_length: Window length for greedy/pool/first-fit packing simulation, or None.
+        length_fields: Fields for length histograms (defaults to ``input_ids``, ``attention_mask``, ``labels``).
+        eos_token_id: EOS token id passed to packing simulators.
+        pad_token_id: PAD token id passed to packing simulators.
     """
 
     def __init__(
@@ -177,11 +124,7 @@ class DatasetProfiler:
         source_distribution: Counter[str] = Counter()
         source_token_counts: Counter[str] = Counter()
 
-        truncated_rows = 0
-        padded_rows = 0
-        chat_template_fallback_rows = 0
-        total_rows = 0
-        total_input_tokens = 0
+        truncated_rows = padded_rows = chat_template_fallback_rows = total_rows = total_input_tokens = 0
         input_id_lengths: list[int] = []
         length_values: dict[str, list[int]] = {field: [] for field in self.length_fields}
 
@@ -189,12 +132,9 @@ class DatasetProfiler:
         try:
             for row in islice(upstream, self.max_rows):
                 total_rows += 1
-
                 if not isinstance(row, dict):
                     continue
-
-                for key in row.keys():
-                    field_counts[key] += 1
+                field_counts.update(row.keys())
 
                 for field in self.length_fields:
                     length = self._get_length(row.get(field))
@@ -209,18 +149,17 @@ class DatasetProfiler:
 
                 if row.get("truncated"):
                     truncated_rows += 1
-
                 if self._is_padded(row):
                     padded_rows += 1
-
                 if self._is_chat_template_fallback(row):
                     chat_template_fallback_rows += 1
 
                 source_id = row.get("__source__")
                 if source_id is not None:
-                    source_distribution[str(source_id)] += 1
+                    key = str(source_id)
+                    source_distribution[key] += 1
                     if input_length is not None:
-                        source_token_counts[str(source_id)] += input_length
+                        source_token_counts[key] += input_length
         finally:
             close = getattr(upstream, "close", None)
             if close is not None:
@@ -254,13 +193,10 @@ class DatasetProfiler:
 
     @staticmethod
     def _get_length(value: tp.Any) -> int | None:
-        """Return the length of a list/array-like field, or None."""
-        if value is None:
+        if value is None or isinstance(value, (str, bytes)):
             return None
         if isinstance(value, (list, tuple)):
             return len(value)
-        if isinstance(value, (str, bytes)):
-            return None
         try:
             return len(value)
         except Exception:
@@ -268,7 +204,6 @@ class DatasetProfiler:
 
     @staticmethod
     def _sum_mask(value: tp.Any) -> int | None:
-        """Return the sum of an attention-mask-like field, or None."""
         if value is None:
             return None
         if isinstance(value, list):
@@ -281,10 +216,8 @@ class DatasetProfiler:
         return None
 
     def _is_padded(self, row: dict[str, tp.Any]) -> bool:
-        """Detect a padded row from attention_mask vs input_ids lengths."""
-        input_ids = row.get("input_ids")
+        input_len = self._get_length(row.get("input_ids"))
         attention_mask = row.get("attention_mask")
-        input_len = self._get_length(input_ids)
         mask_len = self._get_length(attention_mask)
         if input_len is None or mask_len is None or input_len != mask_len:
             return False
@@ -293,18 +226,10 @@ class DatasetProfiler:
 
     @staticmethod
     def _is_chat_template_fallback(row: dict[str, tp.Any]) -> bool:
-        """Detect a row where chat-template application fell back."""
-        if row.get("chat_template_applied") is False:
-            return True
-        if row.get("template_fallback") is True:
-            return True
-        return False
+        return row.get("chat_template_applied") is False or row.get("template_fallback") is True
 
     @staticmethod
-    def _compute_percentiles(
-        length_values: dict[str, list[int]],
-    ) -> dict[str, dict[str, float]]:
-        """Compute p50/p90/p99 length percentiles per field."""
+    def _compute_percentiles(length_values: dict[str, list[int]]) -> dict[str, dict[str, float]]:
         import numpy as np
 
         result: dict[str, dict[str, float]] = {}
@@ -321,35 +246,25 @@ class DatasetProfiler:
         return result
 
     def _estimate_packing_efficiency(self, lengths: list[int]) -> dict[str, float]:
-        """Run lightweight packing simulators on a list of sequence lengths."""
         assert self.seq_length is not None
         seq_length = self.seq_length
         dummy_tokens = [self.eos_token_id]
-
-        greedy = GreedyPacker(seq_length, self.eos_token_id, self.pad_token_id)
-        for length in lengths:
-            greedy.add(dummy_tokens * length)
-        greedy.flush_final()
-        result: dict[str, float] = {"greedy": greedy.stats.efficiency}
-
-        pool = PoolPacker(seq_length, self.eos_token_id, self.pad_token_id, num_packers=4)
-        for length in lengths:
-            pool.add(dummy_tokens * length)
-        pool.flush_all()
-        result["pool"] = pool.stats.efficiency
-
         buffer_size = max(1, min(len(lengths), 1000))
-        first_fit = FirstFitPacker(
-            seq_length,
-            self.eos_token_id,
-            self.pad_token_id,
-            buffer_size=buffer_size,
+        simulators = (
+            ("greedy", GreedyPacker(seq_length, self.eos_token_id, self.pad_token_id), "flush_final"),
+            ("pool", PoolPacker(seq_length, self.eos_token_id, self.pad_token_id, num_packers=4), "flush_all"),
+            (
+                "first_fit",
+                FirstFitPacker(seq_length, self.eos_token_id, self.pad_token_id, buffer_size=buffer_size),
+                "flush_all",
+            ),
         )
-        for length in lengths:
-            first_fit.add(dummy_tokens * length)
-        first_fit.flush_all()
-        result["first_fit"] = first_fit.stats.efficiency
-
+        result: dict[str, float] = {}
+        for name, packer, flush_name in simulators:
+            for length in lengths:
+                packer.add(dummy_tokens * length)
+            getattr(packer, flush_name)()
+            result[name] = packer.stats.efficiency
         return result
 
 
@@ -361,30 +276,13 @@ def profile_dataset(
     eos_token_id: int = 1,
     pad_token_id: int = 0,
 ) -> DatasetProfile:
-    """Profile a source and print the result.
-
-    This is a convenience wrapper around :class:`DatasetProfiler` that
-    both returns and prints the profile, useful for one-off diagnostics
-    in notebooks or scripts.
-
-    Args:
-        source: Sharded source to sample.
-        max_rows: Maximum rows to consume.
-        seq_length: Window length for packing-efficiency estimates.
-        length_fields: Fields for length histograms.
-        eos_token_id: EOS id for the packing simulator.
-        pad_token_id: PAD id for the packing simulator.
-
-    Returns:
-        DatasetProfile: The collected profile.
-    """
-    profiler = DatasetProfiler(
+    """Profile ``source``, print the summary, and return the :class:`DatasetProfile`."""
+    profile = DatasetProfiler(
         max_rows=max_rows,
         seq_length=seq_length,
         length_fields=length_fields,
         eos_token_id=eos_token_id,
         pad_token_id=pad_token_id,
-    )
-    profile = profiler.profile(source)
+    ).profile(source)
     print(profile)
     return profile

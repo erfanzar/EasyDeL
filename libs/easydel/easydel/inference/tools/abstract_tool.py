@@ -9,43 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Abstract base classes for tool call parsing in EasyDeL inference.
-
-This module provides the foundational classes for extracting and parsing tool/function
-calls from Large Language Model outputs. It includes:
-
-- ToolParser: Abstract base class that defines the interface for all tool parsers
-- ToolParserManager: Registry for managing and retrieving parser implementations
-- Utility functions for dynamic module loading
-
-The module supports both batch and streaming extraction of tool calls, with
-model-specific parsers handling different formats (JSON, XML, pythonic, etc.).
-
-Example:
-    Creating a custom tool parser:
-
-    >>> from easydel.inference.tools.abstract_tool import ToolParser, ToolParserManager
-    >>>
-    >>> @ToolParserManager.register_module("my_custom_parser")
-    ... class MyCustomParser(ToolParser):
-    ...     def extract_tool_calls(self, model_output, request):
-    ...         # Custom parsing logic
-    ...         ...
-    ...
-    ...     def extract_tool_calls_streaming(self, previous_text, current_text, ...):
-    ...         # Streaming parsing logic
-    ...         ...
-
-    Using the parser manager:
-
-    >>> parser_class = ToolParserManager.get_tool_parser("my_custom_parser")
-    >>> parser = parser_class(tokenizer)
-    >>> result = parser.extract_tool_calls(model_output, request)
-
-See Also:
-    - easydel.inference.tools.parsers: Model-specific parser implementations
-    - easydel.inference.tools.utils: Utility functions for parsing
-"""
+"""Abstract base classes and registry for tool call parsing."""
 
 from __future__ import annotations
 
@@ -107,325 +71,90 @@ ToolParserName: TypeAlias = Literal[
 
 
 class ToolParser:
-    """Abstract base class for tool call parsing from LLM outputs.
-
-    This class provides the foundation for extracting function/tool calls from
-    language model outputs. Subclasses implement model-specific parsing logic
-    for different tool call formats (JSON, XML, pythonic, etc.).
-
-    The parser maintains state for streaming responses and provides methods
-    for both batch and streaming extraction of tool calls. Each parser instance
-    is associated with a specific tokenizer, which may be used for token-level
-    parsing decisions.
-
-    Attributes:
-        prev_tool_call_arr (list[dict]): History of previously parsed tool calls.
-            Used to track state across streaming chunks.
-        current_tool_id (int): ID counter for tool calls in current session.
-            Starts at -1 and increments for each new tool call detected.
-        current_tool_name_sent (bool): Flag indicating if the current tool's
-            name has been sent in streaming mode.
-        streamed_args_for_tool (list[str]): Buffer for accumulating streaming
-            tool arguments before they are complete.
-        model_tokenizer (AnyTokenizer): Tokenizer instance for the model.
-            Used for token-level operations and vocabulary access.
-
-    Example:
-        >>> # Creating a parser instance (using a concrete subclass)
-        >>> from easydel.inference.tools import HermesToolParser
-        >>> parser = HermesToolParser(tokenizer)
-        >>>
-        >>> # Batch extraction
-        >>> result = parser.extract_tool_calls(model_output, request)
-        >>> if result.tools_called:
-        ...     for tool_call in result.tool_calls:
-        ...         print(f"Called: {tool_call.function.name}")
-        >>>
-        >>> # Streaming extraction
-        >>> delta = parser.extract_tool_calls_streaming(
-        ...     prev_text, curr_text, delta_text,
-        ...     prev_ids, curr_ids, delta_ids, request
-        ... )
-
-    Note:
-        This is an abstract class. Use model-specific subclasses like
-        HermesToolParser, MistralToolParser, Qwen3XMLToolParser, etc.
-        for actual parsing.
-
-    See Also:
-        - ToolParserManager: For registering and retrieving parser implementations
-        - ExtractedToolCallInformation: Return type for batch extraction
-        - DeltaMessage: Return type for streaming extraction
-    """
+    """Abstract base class for batch and streaming tool-call extraction."""
 
     def __init__(self, tokenizer: AnyTokenizer):
-        """Initialize the tool parser with a tokenizer.
-
-        Sets up the parser's initial state for tracking tool calls across
-        streaming chunks and stores the tokenizer for vocabulary access.
-
-        Args:
-            tokenizer (AnyTokenizer): A tokenizer instance (typically from
-                HuggingFace transformers) that will be used for token-level
-                operations. Should be compatible with the model being used.
-
-        Example:
-            >>> from transformers import AutoTokenizer
-            >>> tokenizer = AutoTokenizer.from_pretrained("model_name")
-            >>> parser = MyToolParser(tokenizer)
-        """
+        """Initialize shared streaming state and store *tokenizer*."""
         self.prev_tool_call_arr: list[dict] = []
         self.current_tool_id: int = -1
         self.current_tool_name_sent: bool = False
         self.streamed_args_for_tool: list[str] = []
-
         self.model_tokenizer = tokenizer
 
     @cached_property
     def vocab(self) -> dict[str, int]:
-        """Get the tokenizer vocabulary mapping tokens to IDs.
-
-        Returns the vocabulary dictionary from the underlying tokenizer.
-        This property is cached for performance since vocabulary doesn't
-        change after tokenizer initialization.
-
-        Returns:
-            dict[str, int]: A dictionary mapping token strings to their
-                integer IDs in the tokenizer's vocabulary.
-
-        Example:
-            >>> parser = MyToolParser(tokenizer)
-            >>> vocab = parser.vocab
-            >>> print(vocab.get("<tool_call>"))  # Get ID for tool call token
-            32001
-
-        Note:
-            Only PreTrainedTokenizerFast is guaranteed to have a .vocab
-            attribute or get_vocab() method. Other tokenizer types may
-            have different interfaces.
-        """
+        """Return the cached tokenizer vocabulary mapping."""
         from easydel.inference.reasoning.abstract_reasoning import shared_vocab
 
         return shared_vocab(self.model_tokenizer)
 
     def adjust_request(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
-        """Adjust request parameters for model-specific requirements.
-
-        Override this method in subclasses to modify request parameters like
-        system prompts, tool definitions, or formatting before processing.
-        This is useful when models require specific formatting or additional
-        instructions for proper tool calling behavior.
-
-        Args:
-            request (ChatCompletionRequest): The original chat completion
-                request containing messages, tools, and other parameters.
-
-        Returns:
-            ChatCompletionRequest: The potentially modified request. Default
-                implementation returns the request unchanged.
-
-        Example:
-            >>> class CustomParser(ToolParser):
-            ...     def adjust_request(self, request):
-            ...         # Add system instruction for tool usage
-            ...         if request.tools and not any(
-            ...             m.role == "system" for m in request.messages
-            ...         ):
-            ...             request.messages.insert(0, ChatMessage(
-            ...                 role="system",
-            ...                 content="Use tools when appropriate."
-            ...             ))
-            ...         return request
-
-        Note:
-            Some models may need to reformat tool definitions, add specific
-            system instructions, or modify stop sequences for proper tool
-            calling. Override this method to implement such adjustments.
-        """
+        """Adjust request parameters before generation (no-op by default)."""
         return request
 
-    def _tool_protocol_has_unclosed_marker(
-        self,
-        text: str,
-        start_marker: str | None,
-        end_marker: str | None,
-    ) -> bool:
-        """Return whether *text* contains an unmatched tool/control marker.
-
-        Args:
-            text: The streaming text to inspect.
-            start_marker: Opening marker (e.g. ``"<tool_call>"``); ``None`` or
-                empty disables the check.
-            end_marker: Matching closing marker; ``None`` means a single-shot
-                marker that has no terminator.
-
-        Returns:
-            ``True`` when at least one ``start_marker`` is present but not yet
-            balanced by a matching ``end_marker``.
-        """
-
-        if not text or not isinstance(start_marker, str) or not start_marker:
-            return False
-        if start_marker not in text:
+    def _tool_protocol_has_unclosed_marker(self, text: str, start_marker: str | None, end_marker: str | None) -> bool:
+        if not text or not isinstance(start_marker, str) or not start_marker or start_marker not in text:
             return False
         if not isinstance(end_marker, str) or not end_marker:
             return True
-
-        last_start = text.rfind(start_marker)
-        last_end = text.rfind(end_marker)
-        if last_end < last_start:
+        if text.rfind(end_marker) < text.rfind(start_marker):
             return True
         return text.count(start_marker) > text.count(end_marker)
 
     def get_streaming_buffer_marker_pairs(self) -> Sequence[tuple[str, str | None]]:
-        """Return parser-owned marker pairs used to detect buffered protocol.
-
-        Discovers ``(start, end)`` marker tuples by introspecting standard
-        attribute names that subclasses set (``tool_call_start_token``,
-        ``parameter_prefix``, etc.). Both the start and end can be ``None``,
-        in which case the pair is skipped.
-
-        Returns:
-            Tuple of ``(start_marker, end_marker)`` pairs. ``end_marker`` is
-            ``None`` for one-shot markers without a terminator.
-        """
-
-        marker_pairs: list[tuple[str, str | None]] = []
-        for start_attr, end_attr in (
-            ("tool_call_start_token", "tool_call_end_token"),
-            ("tool_calls_start_token", "tool_calls_end_token"),
-            ("tool_call_prefix", "function_end_token"),
-            ("parameter_prefix", "parameter_end_token"),
-            ("bot_token", "eot_token"),
-            ("bot_string", "eot_string"),
-            ("tool_start_token", "tool_end_token"),
-            ("trigger_start", "trigger_end"),
-            ("TOOL_CALLS_BEGIN", "TOOL_CALLS_END"),
-            ("TOOL_CALL_BEGIN", "TOOL_CALL_END"),
-        ):
-            start_marker = getattr(self, start_attr, None)
-            if not isinstance(start_marker, str) or not start_marker:
-                continue
-            end_marker = getattr(self, end_attr, None) if isinstance(end_attr, str) else None
-            marker_pairs.append((start_marker, end_marker if isinstance(end_marker, str) and end_marker else None))
-        return tuple(marker_pairs)
+        """Discover ``(start, end)`` marker pairs from standard parser attributes."""
+        return tuple(
+            (s, e if isinstance(e, str) and e else None)
+            for s_attr, e_attr in (
+                ("tool_call_start_token", "tool_call_end_token"),
+                ("tool_calls_start_token", "tool_calls_end_token"),
+                ("tool_call_prefix", "function_end_token"),
+                ("parameter_prefix", "parameter_end_token"),
+                ("bot_token", "eot_token"),
+                ("bot_string", "eot_string"),
+                ("tool_start_token", "tool_end_token"),
+                ("trigger_start", "trigger_end"),
+                ("TOOL_CALLS_BEGIN", "TOOL_CALLS_END"),
+                ("TOOL_CALL_BEGIN", "TOOL_CALL_END"),
+            )
+            if isinstance(s := getattr(self, s_attr, None), str) and s
+            for e in (getattr(self, e_attr, None),)
+        )
 
     def get_streaming_buffer_hints(self) -> Sequence[str]:
-        """Return parser-owned substrings that hint a protocol chunk is in-flight.
-
-        Combines every start marker (and its no-trailing-``>`` variant) into
-        a deduplicated list that the buffering check can scan against
-        ``delta_text`` to detect partial protocol prefixes.
-
-        Returns:
-            Tuple of unique substrings to look for in incoming text.
-        """
-
-        hints: list[str] = []
-        seen: set[str] = set()
-        for start_marker, _end_marker in self.get_streaming_buffer_marker_pairs():
-            for hint in (
-                start_marker,
-                start_marker[:-1] if start_marker.endswith(">") and len(start_marker) > 1 else None,
-            ):
-                if not isinstance(hint, str) or not hint or hint in seen:
-                    continue
-                seen.add(hint)
-                hints.append(hint)
-        return tuple(hints)
+        """Return unique start-marker substrings hinting an in-flight protocol block."""
+        return tuple(
+            dict.fromkeys(
+                hint
+                for start_marker, _ in self.get_streaming_buffer_marker_pairs()
+                for hint in (
+                    start_marker,
+                    start_marker[:-1] if start_marker.endswith(">") and len(start_marker) > 1 else None,
+                )
+                if isinstance(hint, str) and hint
+            )
+        )
 
     def get_tool_machinery_hints(self) -> Sequence[str]:
-        """Return substrings whose presence must engage the streaming tool machinery.
-
-        Defaults to :meth:`get_streaming_buffer_hints`. Parsers that also
-        accept *markerless* tool payloads (bare JSON objects/arrays with no
-        protocol marker, e.g. ``{"name": ...}``) override this to add those
-        start prefixes so the delegating parser's machinery gate cannot drop
-        a markerless call. Kept separate from the buffering hints on
-        purpose: feeding ``"{"`` / ``"["`` into
-        :meth:`is_buffering_protocol` would suppress ordinary visible
-        content that merely contains a brace.
-
-        Returns:
-            Tuple of unique substrings that should trigger the streaming
-            tool machinery when seen in the visible content.
-        """
-
+        """Return substrings whose presence must engage streaming tool machinery."""
         return self.get_streaming_buffer_hints()
 
     @staticmethod
     def _has_trailing_marker_prefix(text: str, markers: Sequence[str]) -> bool:
-        """Return whether *text* ends with a non-empty strict prefix of any marker."""
         return trailing_prefix_len_any(text, markers) > 0
 
-    def is_buffering_protocol(
-        self,
-        *,
-        current_text: str,
-        delta_text: str,
-    ) -> bool:
-        """Return whether the parser is currently buffering unfinished tool protocol.
-
-        Used by the delegating parser to suppress visible content while a
-        partial tool-call protocol is being assembled.
-
-        Args:
-            current_text: Cumulative visible text seen so far.
-            delta_text: Newly produced text since the last step.
-
-        Returns:
-            ``True`` when an unmatched start marker exists, when the parser's
-            ``is_tool_call_started`` flag is set, or when a marker prefix is
-            partially present in ``delta_text``.
-        """
-
+    def is_buffering_protocol(self, *, current_text: str, delta_text: str) -> bool:
+        """Return whether the parser is buffering an unfinished protocol section."""
+        del delta_text
         if bool(getattr(self, "is_tool_call_started", False)):
             return True
-
         for start_marker, end_marker in self.get_streaming_buffer_marker_pairs():
             if self._tool_protocol_has_unclosed_marker(current_text, start_marker, end_marker):
                 return True
-
         return self._has_trailing_marker_prefix(current_text, self.get_streaming_buffer_hints())
 
     def extract_tool_calls(self, model_output: str, request: ChatCompletionRequest) -> ExtractedToolCallInformation:
-        """Extract tool calls from complete model output (batch mode).
-
-        Parses the entire model response to identify and extract tool/function
-        calls. This method is used for non-streaming responses where the complete
-        output is available at once.
-
-        Args:
-            model_output (str): Complete text generated by the model. This may
-                contain tool calls in various formats (JSON, XML, etc.) depending
-                on the specific parser implementation.
-            request (ChatCompletionRequest): Original request containing tool
-                definitions, messages, and other parameters. Used to validate
-                tool calls against available tools.
-
-        Returns:
-            ExtractedToolCallInformation: An object containing:
-                - tools_called (bool): Whether any tool calls were detected
-                - tool_calls (list[ToolCall]): List of extracted tool calls
-                - content (str | None): Non-tool-call content from the response
-
-        Raises:
-            NotImplementedError: This method must be implemented by subclasses.
-                The base class does not provide parsing logic.
-
-        Example:
-            >>> output = '<tool_call>{"name": "get_weather", "arguments": {"city": "NYC"}}</tool_call>'
-            >>> result = parser.extract_tool_calls(output, request)
-            >>> if result.tools_called:
-            ...     print(result.tool_calls[0].function.name)
-            'get_weather'
-
-        Note:
-            This method is stateless - it doesn't use or modify instance state.
-            Each call parses the output independently. Parser implementations
-            should handle malformed tool calls gracefully, returning the
-            original content if parsing fails.
-        """
+        """Extract tool calls from complete model output (stateless batch mode)."""
         raise NotImplementedError("AbstractToolParser.extract_tool_calls has not been implemented!")
 
     def extract_tool_calls_streaming(
@@ -438,88 +167,26 @@ class ToolParser:
         delta_token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
-        """Extract tool calls from streaming model output.
-
-        Processes incremental model output to identify partial tool calls
-        and emit appropriate streaming updates. Maintains state across
-        calls (via instance attributes) to handle incomplete JSON/XML
-        structures as they are generated token-by-token.
-
-        Args:
-            previous_text (str): Text accumulated up to the previous call.
-                Used to determine what content has already been processed.
-            current_text (str): Text accumulated including the current chunk.
-                The full text generated so far.
-            delta_text (str): New text in the current chunk. The difference
-                between current_text and previous_text.
-            previous_token_ids (Sequence[int]): Token IDs accumulated up to
-                the previous call. May be used for token-level parsing.
-            current_token_ids (Sequence[int]): Token IDs including current
-                chunk. The full sequence of tokens generated so far.
-            delta_token_ids (Sequence[int]): New token IDs in the current
-                chunk. Useful for detecting special tokens.
-            request (ChatCompletionRequest): Original request with tool
-                definitions. Used to validate tool names and parameters.
-
-        Returns:
-            DeltaMessage | None: An incremental update containing partial
-                tool call information (tool_calls field with index, function
-                name delta, and/or arguments delta). Returns None if no
-                tool call update is available for this chunk.
-
-        Raises:
-            NotImplementedError: This method must be implemented by subclasses.
-                The base class does not provide streaming parsing logic.
-
-        Example:
-            >>> # Process streaming chunks
-            >>> for chunk in stream:
-            ...     delta = parser.extract_tool_calls_streaming(
-            ...         prev_text, curr_text, delta_text,
-            ...         prev_ids, curr_ids, delta_ids, request
-            ...     )
-            ...     if delta and delta.tool_calls:
-            ...         # Send incremental tool call update
-            ...         yield delta
-
-        Note:
-            This method is stateful - it uses instance variables (prev_tool_call_arr,
-            current_tool_id, etc.) to track parsing progress across streaming
-            chunks. Make sure to use the same parser instance for an entire
-            streaming session.
-        """
+        """Extract tool calls incrementally during streaming generation."""
         raise NotImplementedError("AbstractToolParser.extract_tool_calls_streaming has not been implemented!")
 
 
 class _PendingTailToolParser(ToolParser):
-    """Base class for span-based tool parsers that withhold trailing partial markers.
-
-    Subclasses using ``_streaming_initialized``, ``_pending_tail_start``,
-    ``_last_current_text``, and ``_emitted_content_pos`` inherit identical
-    :meth:`is_buffering_protocol` and :meth:`flush_streaming_content` behavior
-    without exposing ``flush_streaming_content`` on bare :class:`ToolParser`
-    subclasses that do not manage prefix buffering.
-    """
+    """Base for span-based tool parsers that withhold trailing partial start markers."""
 
     _buffer_open_attr: str = "_in_open_block"
     _buffer_marker_attrs: tuple[str, str] = ("tool_call_start_token", "tool_call_end_token")
 
-    def is_buffering_protocol(
-        self,
-        *,
-        current_text: str,
-        delta_text: str,
-    ) -> bool:
+    def is_buffering_protocol(self, *, current_text: str, delta_text: str) -> bool:
         """Report whether an open tool block or trailing start-marker prefix is buffered."""
-        del delta_text
         if self._streaming_initialized:
             return bool(getattr(self, self._buffer_open_attr, False)) or self._pending_tail_start is not None
         start_attr, end_attr = self._buffer_marker_attrs
-        return has_open_marker_or_trailing_prefix(
-            current_text,
-            getattr(self, start_attr),
-            getattr(self, end_attr),
-        )
+        start_tok = getattr(self, start_attr, None)
+        end_tok = getattr(self, end_attr, None)
+        if isinstance(start_tok, str) and start_tok and isinstance(end_tok, str) and end_tok:
+            return has_open_marker_or_trailing_prefix(current_text, start_tok, end_tok)
+        return super().is_buffering_protocol(current_text=current_text, delta_text=delta_text)
 
     def flush_streaming_content(self) -> str | None:
         """Flush any trailing partial marker prefix withheld at end-of-stream."""
@@ -533,17 +200,7 @@ class _PendingTailToolParser(ToolParser):
 
 
 class ToolParserManager(BaseParserManager):
-    """Registry and manager for tool parser implementations.
-
-    This class provides a centralized registry for tool parsers, allowing
-    dynamic registration and retrieval of parser implementations. It supports
-    both decorator-based and direct registration patterns, making it easy to
-    add custom parsers for new model formats.
-
-    Attributes:
-        tool_parsers (dict[str, type]): Class-level registry mapping parser
-            names (strings) to parser classes. Shared across all instances.
-    """
+    """Central registry for :class:`ToolParser` implementations."""
 
     tool_parsers: dict[str, type] = {}  # noqa: RUF012
     _registry_attr = "tool_parsers"
@@ -552,113 +209,26 @@ class ToolParserManager(BaseParserManager):
 
     @classmethod
     def get_tool_parser(cls, name: str) -> type:
-        """Retrieve a registered tool parser by name.
-
-        Args:
-            name (str): The name of the parser to retrieve.
-
-        Returns:
-            type: The parser class registered with the given name.
-
-        Raises:
-            KeyError: If no parser is registered with the given name.
-        """
+        """Retrieve a registered tool parser class by *name*."""
         if name in cls.tool_parsers:
             return cls.tool_parsers[name]
-
         raise KeyError(f"tool helper: '{name}' not found in tool_parsers")
 
     @classmethod
     def import_tool_parser(cls, plugin_path: str) -> None:
-        """Import and register a tool parser from an external Python file.
-
-        Args:
-            plugin_path (str): Absolute or relative file path to the Python
-                module containing tool parser definition(s).
-        """
+        """Import and register a tool parser plugin from *plugin_path*."""
         module_name = os.path.splitext(os.path.basename(plugin_path))[0]
-
         try:
             import_from_path(module_name, plugin_path)
         except Exception:
             logger.exception("Failed to load module '%s' from %s.", module_name, plugin_path)
-            return
 
 
 def import_from_path(module_name: str, file_path: str | os.PathLike):
-    """Import a Python module from a file path dynamically.
-
-    Loads a Python file as a module and registers it in sys.modules.
-    This is the underlying function used by ToolParserManager.import_tool_parser()
-    for loading external parser plugins.
-
-    Args:
-        module_name (str): Name to register the module under in sys.modules.
-            This is the name that can be used for subsequent imports.
-        file_path (str | os.PathLike): Path to the Python file to import.
-            Can be absolute or relative.
-
-    Returns:
-        module: The imported module object. Can be used to access module
-            attributes and classes directly.
-
-    Raises:
-        ModuleNotFoundError: If the file cannot be loaded as a module
-            (e.g., file doesn't exist or is not a valid Python file).
-
-    Example:
-        >>> # Import a custom module
-        >>> custom_module = import_from_path("my_parsers", "/path/to/parsers.py")
-        >>> print(custom_module.MyParserClass)
-        <class 'my_parsers.MyParserClass'>
-        >>>
-        >>> # Module is now available for regular import
-        >>> import my_parsers
-        >>> parser = my_parsers.MyParserClass(tokenizer)
-
-    Note:
-        This implementation is based on the official Python importlib recipe:
-        https://docs.python.org/3/library/importlib.html#importing-a-source-file-directly
-    """
+    """Dynamically import a Python module from *file_path*."""
     return _import_from_path(module_name, file_path)
 
 
 def is_list_of(value: object, typ, *, check: Literal["first", "all"] = "first") -> bool:
-    """Check if a value is a list containing elements of a specific type.
-
-    Validates that a value is a list and that its elements are of the
-    expected type. Supports checking only the first element (for performance)
-    or all elements (for strictness).
-
-    Args:
-        value (object): The value to check. Will return False if not a list.
-        typ: The expected type of list elements. Can be any type that works
-            with isinstance().
-        check (Literal["first", "all"], optional): Checking mode. "first"
-            checks only the first element (faster for homogeneous lists).
-            "all" checks every element (stricter). Defaults to "first".
-
-    Returns:
-        bool: True if value is a list of the specified type. Returns True
-            for empty lists. Returns False if value is not a list or if
-            type check fails.
-
-    Example:
-        >>> is_list_of(["a", "b", "c"], str)
-        True
-        >>> is_list_of(["a", 1, "c"], str)  # Only checks first element
-        True
-        >>> is_list_of(["a", 1, "c"], str, check="all")  # Checks all elements
-        False
-        >>> is_list_of([], str)  # Empty list passes
-        True
-        >>> is_list_of("not a list", str)
-        False
-        >>> is_list_of([1, 2, 3], int, check="all")
-        True
-
-    Note:
-        The "first" mode is suitable when you expect homogeneous lists and
-        want better performance. Use "all" when strict validation is required.
-    """
+    """Return whether *value* is a ``list`` of instances of *typ*."""
     return _is_list_of(value, typ, check=check)

@@ -12,24 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OLMo-3 Pythonic tool parser module.
-
-This module provides the Olmo3PythonicToolParser class for parsing tool calls
-in a Python function call syntax used by OLMo-3 models. The parser uses AST
-parsing directly (no backtracking regexes) to extract function names and
-keyword arguments across single-line, multiline, bare, and multi-block calls.
-
-Example format parsed:
-    <function_calls>
-    func_name(arg1="value1", arg2=123)
-    another_func(
-        param="test"
-    )
-    </function_calls>
-
-Or without tags:
-    func_name(arg1="value1")
-"""
+"""OLMo-3 Pythonic tool parser for ``<function_calls>`` and bare multiline calls."""
 
 from __future__ import annotations
 
@@ -38,7 +21,6 @@ import re
 import textwrap
 from collections.abc import Sequence
 
-from eformer.loggings import get_logger
 from transformers import AutoTokenizer as AnyTokenizer
 
 from ...openai_api_modules import (
@@ -48,134 +30,42 @@ from ...openai_api_modules import (
     ExtractedToolCallInformation,
     ToolCall,
 )
-from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import find_tag_outside_strings, strip_trailing_partial_tag_outside_strings, trailing_prefix_len
-from ._pythonic_ast import UnexpectedAstError, compute_tool_delta, handle_single_tool, make_valid_python
-
-logger = get_logger(__name__)
+from ..abstract_tool import ToolParserManager
+from ..utils import find_tag_outside_strings, strip_trailing_partial_tag_outside_strings
+from ._engine import build_delta_message, emit_prose_with_hold, init_cursor_stream
+from ._pythonic_ast import make_valid_python
+from ._pythonic_engine import _AST_ERRORS, PythonicToolParserBase, extract_calls_from_ast, has_balanced_brackets
 
 _BARE_IDENT_ONLY_RE = re.compile(r"^[A-Za-z_]\w*$")
 _BARE_CALL_START_RE = re.compile(r"^[A-Za-z_]\w*\s*\(")
 
 
-def _has_balanced_brackets(text: str) -> tuple[bool, bool]:
-    """Return ``(is_balanced, is_mismatched)`` ignoring Python string contents."""
-    stack: list[str] = []
-    quote: str | None = None
-    escaped = False
-    for ch in text:
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == quote:
-                quote = None
-            continue
-        if ch in {"'", '"'}:
-            quote = ch
-        elif ch in {"[", "(", "{"}:
-            stack.append(ch)
-        elif ch in {"]", ")", "}"}:
-            expected = {"]": "[", ")": "(", "}": "{"}[ch]
-            if not stack or stack.pop() != expected:
-                return False, True
-    return (quote is None and not stack), False
-
-
-def _extract_calls_from_ast(module: ast.Module, *, allow_trailing_name: bool = False) -> list[ToolCall]:
-    """Extract validated ``ToolCall`` objects from a parsed Python AST module."""
-    if not module.body:
-        return []
-    calls: list[ast.Call] = []
-    for idx, stmt in enumerate(module.body):
-        if not isinstance(stmt, ast.Expr):
-            raise UnexpectedAstError("Tool output statements must be function call expressions")
-        expr = stmt.value
-        if isinstance(expr, ast.Call):
-            calls.append(expr)
-        elif isinstance(expr, ast.Tuple | ast.List) and all(isinstance(elt, ast.Call) for elt in expr.elts):
-            calls.extend(expr.elts)
-        elif allow_trailing_name and idx == len(module.body) - 1 and isinstance(expr, ast.Name):
-            # Incomplete next function name before '(' arrived.
-            break
-        else:
-            raise UnexpectedAstError("Tool output must contain only function calls")
-
-    validated: list[ToolCall] = []
-    for call in calls:
-        if not isinstance(call.func, ast.Name) or call.args:
-            raise UnexpectedAstError("Tool calls require a simple name and keyword-only arguments")
-        names = [kw.arg for kw in call.keywords]
-        if None in names or len(names) != len(set(names)):
-            raise UnexpectedAstError("Tool calls cannot unpack or repeat keyword arguments")
-        validated.append(handle_single_tool(call))
-    return validated
-
-
 def _parse_olmo3_block(body: str) -> list[ToolCall] | None:
-    """Strictly parse a complete OLMo-3 pythonic call block into ``ToolCall`` objects."""
-    stripped = textwrap.dedent(body).strip()
-    if not stripped:
+    if not (stripped := textwrap.dedent(body).strip()):
         return None
     try:
-        module = ast.parse(stripped)
-        calls = _extract_calls_from_ast(module, allow_trailing_name=False)
-    except (SyntaxError, ValueError, RecursionError, MemoryError, UnexpectedAstError):
+        return extract_calls_from_ast(ast.parse(stripped), allow_trailing_name=False) or None
+    except _AST_ERRORS:
         return None
-    return calls or None
 
 
 @ToolParserManager.register_module("olmo3")  # pyright: ignore[reportUntypedClassDecorator]
-class Olmo3PythonicToolParser(ToolParser):
-    """Parser for OLMo-3 models that emit newline-separated pythonic tool calls.
-
-    Uses Python's AST module directly (no backtracking regexes) to parse
-    function call syntax, supporting single-line, multiline, bare, and
-    multi-block ``<function_calls>...</function_calls>`` outputs in both batch
-    and streaming modes.
-    """
+class Olmo3PythonicToolParser(PythonicToolParserBase):
+    """Parser for OLMo-3 newline-separated and ``<function_calls>`` pythonic calls."""
 
     def __init__(self, tokenizer: AnyTokenizer):
-        """Initialize the OLMo-3 Pythonic tool parser.
-
-        Args:
-            tokenizer: The tokenizer instance used for encoding/decoding tokens.
-        """
+        """Initialize the OLMo-3 Pythonic tool parser."""
         super().__init__(tokenizer)
-        self.tool_call_start_token = "<function_calls>"
-        self.tool_call_end_token = "</function_calls>"
+        self.tool_call_start_token, self.tool_call_end_token = "<function_calls>", "</function_calls>"
         self._reset_streaming_state()
 
     def _reset_streaming_state(self) -> None:
-        """Reset all streaming state for a new response."""
-        self.prev_tool_call_arr = []
-        self.current_tool_id = -1
-        self.current_tool_name_sent = False
-        self.streamed_args_for_tool = []
-        self._streaming_initialized = False
-        self._cursor = 0
-        self._accumulated_text = ""
-        self._in_tool_block = False
-        self._block_content_start = -1
-        self._block_base_tool_index = 0
-        self._block_local_index = 0
-        self._next_tool_index = 0
-        self._seen_any_block = False
-        self._bare_check_done = False
-        self._bare_completed = False
-        self._bare_last_stripped_len = -1
-        self._in_bare_call = False
-        self._buffering_bare_call = False
-        self._emitted_tool_call = False
+        self._init_pythonic_state()
+        self._in_tool_block = self._seen_any_block = self._bare_check_done = False
+        self._bare_completed = self._in_bare_call = self._buffering_bare_call = False
+        self._cursor, self._block_content_start, self._bare_last_stripped_len = 0, -1, -1
 
-    def is_buffering_protocol(
-        self,
-        *,
-        current_text: str,
-        delta_text: str,
-    ) -> bool:
-        """Buffer active ``<function_calls>`` blocks/prefixes or potential bare call prefixes."""
+    def is_buffering_protocol(self, *, current_text: str, delta_text: str) -> bool:
         if self._streaming_initialized:
             return (
                 self._in_tool_block
@@ -185,150 +75,70 @@ class Olmo3PythonicToolParser(ToolParser):
         return super().is_buffering_protocol(current_text=current_text, delta_text=delta_text)
 
     def flush_streaming_content(self) -> str:
-        """Release withheld plain text at end-of-stream when not inside a tool call."""
-        if self._in_tool_block or (self._in_bare_call and self._emitted_tool_call):
-            self._accumulated_text = ""
-            self._cursor = 0
-            return ""
-        pending = self._accumulated_text[self._cursor :]
-        self._accumulated_text = ""
-        self._cursor = 0
-        self._in_bare_call = False
-        self._buffering_bare_call = False
+        pending = (
+            ""
+            if (self._in_tool_block or (self._in_bare_call and self._emitted_tool_call))
+            else self._accumulated_text[self._cursor :]
+        )
+        self._accumulated_text, self._cursor, self._in_bare_call, self._buffering_bare_call = "", 0, False, False
         return pending
 
-    @property
-    def current_tool_index(self) -> int:
-        """Get the current tool index being processed."""
-        return self.current_tool_id
-
-    @current_tool_index.setter
-    def current_tool_index(self, value: int) -> None:
-        """Set the current tool index."""
-        self.current_tool_id = value
-
     def extract_tool_calls(self, model_output: str, request: ChatCompletionRequest) -> ExtractedToolCallInformation:
-        """Extract tool calls from a complete model output.
-
-        Handles one or more ``<function_calls>...</function_calls>`` blocks
-        with optional surrounding prose, as well as bare newline-separated or
-        multiline pythonic calls.
-        """
+        """Extract tool calls from ``<function_calls>`` blocks or bare multiline calls."""
         del request
-        original_model_output = model_output
-
         if self.tool_call_start_token in model_output:
-            tool_calls: list[ToolCall] = []
-            content_parts: list[str] = []
-            pos = 0
-            n = len(model_output)
+            tool_calls, content_parts, pos, n = [], [], 0, len(model_output)
             while pos < n:
-                start_idx = model_output.find(self.tool_call_start_token, pos)
-                if start_idx == -1:
+                if (start_idx := model_output.find(self.tool_call_start_token, pos)) == -1:
                     content_parts.append(model_output[pos:])
                     break
                 body_start = start_idx + len(self.tool_call_start_token)
                 end_idx = find_tag_outside_strings(model_output, self.tool_call_end_token, body_start)
-                if end_idx == -1:
-                    # Unclosed block: try parsing body, otherwise keep as content.
-                    parsed_calls = _parse_olmo3_block(model_output[body_start:])
-                    if parsed_calls:
-                        content_parts.append(model_output[pos:start_idx])
-                        tool_calls.extend(parsed_calls)
-                    else:
-                        content_parts.append(model_output[pos:])
-                    break
-                parsed_calls = _parse_olmo3_block(model_output[body_start:end_idx])
-                if parsed_calls:
-                    content_parts.append(model_output[pos:start_idx])
-                    tool_calls.extend(parsed_calls)
-                else:
-                    content_parts.append(model_output[pos : end_idx + len(self.tool_call_end_token)])
-                pos = end_idx + len(self.tool_call_end_token)
-
+                parsed = _parse_olmo3_block(
+                    model_output[body_start:] if end_idx == -1 else model_output[body_start:end_idx]
+                )
+                block_end = n if end_idx == -1 else end_idx + len(self.tool_call_end_token)
+                content_parts.append(model_output[pos : start_idx if parsed else block_end])
+                if parsed:
+                    tool_calls.extend(parsed)
+                pos = block_end
             if tool_calls:
                 content = "".join(content_parts)
                 return ExtractedToolCallInformation(
-                    tools_called=True,
-                    tool_calls=tool_calls,
-                    content=content if content.strip() else None,
+                    tools_called=True, tool_calls=tool_calls, content=content if content.strip() else None
                 )
-            return ExtractedToolCallInformation(tools_called=False, tool_calls=[], content=original_model_output)
+            return ExtractedToolCallInformation(tools_called=False, tool_calls=[], content=model_output)
 
-        # Bare pythonic calls (no <function_calls> wrapper).
-        bare_calls = _parse_olmo3_block(model_output)
-        if bare_calls:
+        if bare_calls := _parse_olmo3_block(model_output):
             return ExtractedToolCallInformation(tools_called=True, tool_calls=bare_calls, content=None)
-        return ExtractedToolCallInformation(tools_called=False, tool_calls=[], content=original_model_output)
+        return ExtractedToolCallInformation(tools_called=False, tool_calls=[], content=model_output)
 
     def _emit_block_calls(
-        self,
-        raw_body: str,
-        *,
-        block_closed: bool,
-        base_index: int,
+        self, raw_body: str, *, block_closed: bool, base_index: int
     ) -> tuple[list[DeltaToolCall], int, bool]:
-        """Parse *raw_body* (inside a block or bare) and emit new tool deltas.
-
-        Returns ``(deltas, next_local_index, had_syntax_error)``.
-        """
         body = (
             raw_body if block_closed else strip_trailing_partial_tag_outside_strings(raw_body, self.tool_call_end_token)
         )
         if not body.strip():
             return [], self._block_local_index, False
-
         try:
             if block_closed:
                 valid_text, added_text = textwrap.dedent(body).strip(), ""
+            elif (completed := make_valid_python(textwrap.dedent(body).lstrip())) is None:
+                return [], self._block_local_index, False
             else:
-                valid_and_added = make_valid_python(textwrap.dedent(body).lstrip())
-                if valid_and_added is None:
-                    return [], self._block_local_index, False
-                valid_text, added_text = valid_and_added
-
-            module = ast.parse(valid_text)
-            tool_calls = _extract_calls_from_ast(module, allow_trailing_name=not block_closed)
-        except (SyntaxError, ValueError, RecursionError, MemoryError, UnexpectedAstError):
-            return [], self._block_local_index, True
+                valid_text, added_text = completed
+            tool_calls = extract_calls_from_ast(ast.parse(valid_text), allow_trailing_name=not block_closed)
         except Exception:
-            logger.debug("Skipping chunk due to OLMo-3 streaming parse error", exc_info=True)
             return [], self._block_local_index, True
-
-        deltas: list[DeltaToolCall] = []
-        local_idx = self._block_local_index
-        for idx, new_call in enumerate(tool_calls):
-            if idx < local_idx:
-                continue
-            global_index = base_index + idx
-            self.current_tool_index = global_index
-            while len(self.streamed_args_for_tool) <= global_index:
-                self.streamed_args_for_tool.append("")
-
-            new_call_complete = block_closed or idx < len(tool_calls) - 1 or ")" not in added_text
-            if new_call_complete:
-                local_idx = idx + 1
-                self.current_tool_index = global_index + 1
-
-            withheld_suffix = added_text[:-1] if not new_call_complete else ""
-            if not new_call_complete and added_text.endswith(")"):
-                withheld_suffix = withheld_suffix + "}"
-            withheld_suffix = withheld_suffix.replace("'", '"')
-
-            delta = compute_tool_delta(
-                self.streamed_args_for_tool[global_index], new_call, global_index, withheld_suffix
-            )
-            if delta is not None:
-                deltas.append(delta)
-                if delta.function is not None and delta.function.arguments is not None:
-                    self.streamed_args_for_tool[global_index] += delta.function.arguments
-
-        if deltas:
-            self._emitted_tool_call = True
-            self.current_tool_name_sent = True
-            if not self.prev_tool_call_arr:
-                self.prev_tool_call_arr = [{"arguments": {}}]
-
+        deltas, local_idx = self._emit_ast_deltas(
+            tool_calls,
+            added_text,
+            base_index=base_index,
+            local_index=self._block_local_index,
+            block_closed=block_closed,
+            list_wrapped=False,
+        )
         return deltas, local_idx, False
 
     def extract_tool_calls_streaming(
@@ -341,129 +151,77 @@ class Olmo3PythonicToolParser(ToolParser):
         delta_token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
-        """Extract tool calls incrementally from streaming model output."""
+        """Incrementally parse OLMo-3 bare or ``<function_calls>`` pythonic calls."""
         del delta_text, previous_token_ids, current_token_ids, delta_token_ids, request
-        if not previous_text:
-            self._reset_streaming_state()
-            self._streaming_initialized = True
-        elif not self._streaming_initialized:
-            self._reset_streaming_state()
-            self._cursor = len(previous_text)
+        if init_cursor_stream(self, previous_text):
             self._bare_check_done = True
-            self._streaming_initialized = True
-
         self._accumulated_text = current_text
-
-        # O(1) short-circuit once bare calls finished and trailing non-call text appeared.
         if self._bare_completed:
-            self._buffering_bare_call = False
-            self._cursor = len(current_text)
+            self._buffering_bare_call, self._cursor = False, len(current_text)
             return None
 
-        # Handle optional bare calls at the start of the response (no <function_calls>).
         if not self._bare_check_done and not self._seen_any_block:
             if self.tool_call_start_token in current_text:
-                self._bare_check_done = True
-                self._buffering_bare_call = False
-                self._in_bare_call = False
+                self._bare_check_done, self._buffering_bare_call, self._in_bare_call = True, False, False
             else:
                 stripped = current_text.lstrip()
-                if not stripped:
+                if not stripped or _BARE_IDENT_ONLY_RE.fullmatch(stripped):
                     self._buffering_bare_call = True
                     return None
-                if stripped.startswith("<"):
-                    self._bare_check_done = True
-                    self._buffering_bare_call = False
-                elif _BARE_IDENT_ONLY_RE.fullmatch(stripped):
-                    self._buffering_bare_call = True
-                    return None
-                elif _BARE_CALL_START_RE.match(stripped):
+                if _BARE_CALL_START_RE.match(stripped):
                     self._in_bare_call = True
                     stripped_trimmed = stripped.rstrip()
                     if self._emitted_tool_call and len(stripped_trimmed) == self._bare_last_stripped_len:
                         self._buffering_bare_call = False
                         return None
-                    balanced, mismatched = _has_balanced_brackets(stripped)
-                    deltas, next_local, had_error = self._emit_block_calls(
-                        current_text,
-                        block_closed=False,
-                        base_index=0,
+                    balanced, mismatched = has_balanced_brackets(stripped)
+                    deltas, self._block_local_index, had_error = self._emit_block_calls(
+                        current_text, block_closed=False, base_index=0
                     )
-                    self._block_local_index = next_local
-                    if not self._emitted_tool_call and (mismatched or (balanced and had_error)):
-                        # Not a valid bare tool call (e.g., "func(x) is ..."): fall through to plain content.
+                    if mismatched or (balanced and had_error):
+                        self._bare_check_done = self._buffering_bare_call = False
                         self._bare_check_done = True
+                        if self._emitted_tool_call:
+                            self._bare_completed, self._cursor = True, len(current_text)
+                            return DeltaMessage(tool_calls=deltas) if deltas else None
                         self._in_bare_call = False
-                        self._buffering_bare_call = False
-                    elif self._emitted_tool_call and (mismatched or (balanced and had_error)):
-                        # Bare tool call(s) already completed; trailing text is not valid Python calls.
-                        self._bare_check_done = True
-                        self._bare_completed = True
-                        self._buffering_bare_call = False
-                        self._cursor = len(current_text)
-                        return DeltaMessage(tool_calls=deltas) if deltas else None
                     else:
                         if balanced and self._emitted_tool_call:
                             self._bare_last_stripped_len = len(stripped_trimmed)
                         self._buffering_bare_call = not balanced or not self._emitted_tool_call
-                        if deltas:
-                            return DeltaMessage(tool_calls=deltas)
-                        return None
+                        return DeltaMessage(tool_calls=deltas) if deltas else None
                 else:
-                    self._bare_check_done = True
-                    self._buffering_bare_call = False
+                    self._bare_check_done, self._buffering_bare_call = True, False
 
-        content_parts: list[str] = []
-        tool_deltas: list[DeltaToolCall] = []
-
+        content_parts, tool_deltas = [], []
         while True:
             if not self._in_tool_block:
-                start_idx = current_text.find(self.tool_call_start_token, self._cursor)
-                if start_idx != -1:
+                if (start_idx := current_text.find(self.tool_call_start_token, self._cursor)) != -1:
                     if start_idx > self._cursor:
                         content_parts.append(current_text[self._cursor : start_idx])
-                    self._in_tool_block = True
-                    self._seen_any_block = True
-                    self._block_content_start = start_idx + len(self.tool_call_start_token)
-                    self._block_base_tool_index = self._next_tool_index
-                    self._block_local_index = 0
-                    self._cursor = self._block_content_start
+                    self._in_tool_block = self._seen_any_block = True
+                    self._block_content_start = self._cursor = start_idx + len(self.tool_call_start_token)
+                    self._block_base_tool_index, self._block_local_index = self._next_tool_index, 0
                     continue
-
-                rem = current_text[self._cursor :]
-                hold = trailing_prefix_len(rem, self.tool_call_start_token)
-                safe_end = len(current_text) - hold
-                if safe_end > self._cursor:
-                    content_parts.append(current_text[self._cursor : safe_end])
-                    self._cursor = safe_end
+                self._cursor, _ = emit_prose_with_hold(
+                    current_text, self._cursor, self.tool_call_start_token, content_parts
+                )
                 break
 
             end_idx = find_tag_outside_strings(current_text, self.tool_call_end_token, self._block_content_start)
-            if end_idx != -1:
-                block_body = current_text[self._block_content_start : end_idx]
-                deltas, next_local, _had_error = self._emit_block_calls(
-                    block_body,
-                    block_closed=True,
-                    base_index=self._block_base_tool_index,
-                )
-                tool_deltas.extend(deltas)
-                self._block_local_index = next_local
-                self._next_tool_index = self._block_base_tool_index + next_local
-                self._in_tool_block = False
-                self._cursor = end_idx + len(self.tool_call_end_token)
-                continue
-
-            raw_body = current_text[self._block_content_start :]
-            deltas, next_local, _had_error = self._emit_block_calls(
-                raw_body,
-                block_closed=False,
-                base_index=self._block_base_tool_index,
+            closed = end_idx != -1
+            body = (
+                current_text[self._block_content_start : end_idx]
+                if closed
+                else current_text[self._block_content_start :]
+            )
+            deltas, self._block_local_index, _ = self._emit_block_calls(
+                body, block_closed=closed, base_index=self._block_base_tool_index
             )
             tool_deltas.extend(deltas)
-            self._block_local_index = next_local
+            if closed:
+                self._next_tool_index = self._block_base_tool_index + self._block_local_index
+                self._in_tool_block, self._cursor = False, end_idx + len(self.tool_call_end_token)
+                continue
             break
-
-        content = "".join(content_parts)
-        if content or tool_deltas:
-            return DeltaMessage(content=content or None, tool_calls=tool_deltas or None)
-        return None
+        return build_delta_message("".join(content_parts), tool_deltas)

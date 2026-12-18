@@ -12,14 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Transform DSL for data manipulation.
-
-This module provides a comprehensive transform system for data pipelines:
-- Chainable transforms with >> operator
-- Map and filter operations
-- Field manipulation (rename, select, drop, extract, combine)
-- Chat template application for conversational data
-"""
+"""Composable transform DSL, chat templates, mixing, packing, collators, and tokenization."""
 
 from .base import ChainedTransform, ExpandTransform, Transform
 from .chat_template import (
@@ -70,8 +63,6 @@ from .tokenize import (
     tokenize_dataset_config,
 )
 
-# Trainer-specific transforms are now in easydel.trainers.transforms
-# Use lazy imports for backwards compatibility to avoid circular imports
 _TRAINER_TRANSFORMS = {
     "BCOPreprocessTransform",
     "CPOPreprocessTransform",
@@ -85,37 +76,13 @@ _TRAINER_TRANSFORMS = {
 
 
 def __getattr__(name: str):
-    """Module-level ``__getattr__`` that forwards trainer-transform names to :mod:`easydel.trainers`.
-
-    The trainer preprocessing transforms (SFT, DPO, KTO, …) used
-    to live in :mod:`easydel.data.transforms` and many user
-    scripts still import them from here. This hook intercepts
-    matching attribute lookups and delegates to
-    :mod:`easydel.trainers.prompt_transforms` to avoid the
-    circular dependency that an eager re-export would introduce.
-
-    Args:
-        name: Attribute name being looked up on the module.
-
-    Returns:
-        Any: The matching trainer transform class.
-
-    Raises:
-        AttributeError: When ``name`` is neither in
-            :data:`_TRAINER_TRANSFORMS` nor a top-level export
-            of this module.
-    """
+    """Lazily forward trainer preprocessing transforms from :mod:`easydel.trainers.prompt_transforms`."""
     if name in _TRAINER_TRANSFORMS:
         from easydel.trainers import prompt_transforms as prompt_transforms
 
         return getattr(prompt_transforms, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-
-# These are provided via __getattr__ for backwards compatibility:
-# BCOPreprocessTransform, CPOPreprocessTransform, DPOPreprocessTransform,
-# GRPOPreprocessTransform, KTOPreprocessTransform, ORPOPreprocessTransform,
-# RewardPreprocessTransform, SFTPreprocessTransform
 
 __all__ = [
     "DEFAULT_ROLE_MAPPING",

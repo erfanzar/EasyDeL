@@ -12,21 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek-V4 model family for EasyDeL.
-
-DeepSeek-V4 combines manifold-constrained hyper-connections (mHC parallel
-residual streams with Sinkhorn-projected mixing), shared-KV multi-query
-attention with per-head sinks and partial interleaved RoPE, per-layer
-sliding / compressed-sparse (CSA + Lightning Indexer) / heavily-compressed
-(HCA) attention regimes, and a 256-expert MoE with ``sqrtsoftplus`` scoring,
-clamped SwiGLU experts, a shared expert, and hash routing on the first
-layers.
-
-This port implements the numerically-faithful *stateless* forward
-(training / prefill). Decode-time caching of the compressor branches and
-eSurge serving are not supported — see
-``.claude/projects/port_hyv3_dsv4_mistral4.md``.
-"""
+"""DeepSeek-V4 model family for EasyDeL."""
 
 from .deepseek_v4_configuration import DeepseekV4Config
 from .modeling_deepseek_v4 import DeepseekV4ForCausalLM, DeepseekV4Model

@@ -12,29 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Enhanced API key manager with security, rate limiting, and audit logging.
-
-This module is the in-process source of truth for eSurge API key state. It
-combines four responsibilities behind :class:`EnhancedApiKeyManager`:
-
-* **Key lifecycle** — minting (``sk-...`` tokens via ``secrets.token_urlsafe``),
-  registration, suspension, revocation, deletion, and rotation. Only SHA-256
-  hashes of secrets are retained on disk and in memory; raw keys leak the
-  process only when first returned to the caller.
-* **Authorisation** — :meth:`EnhancedApiKeyManager.authorize_request` runs the
-  pipeline of validity, IP allow/blocklist, endpoint / model permissions,
-  sliding-window rate limits, and cumulative quotas; rejections raise one of
-  :class:`PermissionDenied`, :class:`RateLimitExceeded`, :class:`QuotaExceeded`.
-* **Accounting** — :meth:`EnhancedApiKeyManager.record_usage` updates lifetime
-  and monthly request / token counters after a request is served and feeds
-  the token rate-limit windows used by the next admission decision.
-* **Audit logging** — every mutating action and every authorisation outcome
-  appends an :class:`AuditLogEntry` to a bounded in-memory ring and is
-  optionally persisted via :class:`AuthStorage` on auto-save ticks.
-
-The manager is safe to call concurrently: a :class:`threading.RLock` (chosen
-so the auto-save callback can re-enter the lock) guards every mutating path.
-"""
+"""Enhanced API key manager with RBAC, rate limiting, quotas, audit logging, and persistence."""
 
 from __future__ import annotations
 
@@ -61,88 +39,41 @@ from .auth_models import (
 from .auth_storage import AuthStorage
 
 logger = get_logger("AuthManager")
-
 _MIN_API_KEY_LENGTH = 16
 
 
 class RateLimitExceeded(Exception):
-    """Raised when an API key exceeds one of its sliding-window rate limits.
-
-    Thrown by :meth:`EnhancedApiKeyManager._check_rate_limits` when the
-    accumulated request count or token usage in the current minute / hour
-    / day window meets or exceeds the corresponding limit configured on
-    the key's :class:`RateLimitConfig`. The exception ``args[0]`` carries a
-    human-readable message naming the breached window so handlers can
-    surface ``Retry-After``-style hints.
-    """
-
-    pass
+    """Raised when an API key exceeds a sliding-window request or token rate limit."""
 
 
 class QuotaExceeded(Exception):
-    """Raised when an API key exceeds a lifetime or monthly quota.
-
-    Thrown by :meth:`EnhancedApiKeyManager._check_quotas` when the total or
-    monthly usage tracked on :class:`ApiKeyMetadata` would surpass the
-    limits set in its :class:`QuotaConfig`. Distinct from
-    :class:`RateLimitExceeded`, which only applies to short rolling
-    windows; quotas are cumulative counters and recover only on monthly
-    reset (or never, for lifetime limits).
-    """
-
-    pass
+    """Raised when an API key exceeds a cumulative lifetime or monthly usage quota."""
 
 
 class PermissionDenied(Exception):
-    """Raised when an authorisation check rejects a request.
-
-    Used by :meth:`EnhancedApiKeyManager.authorize_request` for any
-    rejection that is *not* a rate-limit or quota breach: invalid /
-    inactive key, IP allow/blocklist failure, endpoint or model not
-    permitted by the key's :class:`ApiKeyPermissions`, or per-request
-    token ceiling violation. The audit log records the specific reason
-    via the ``details`` payload so callers can map it back to a 401/403
-    response.
-    """
-
-    pass
+    """Raised when an authorization check rejects a request (IP, role, endpoint, model, feature, token cap)."""
 
 
 class InvalidApiKey(PermissionDenied):
-    """Raised when the presented key is missing, unknown, revoked, suspended or expired.
-
-    An authentication failure (HTTP 401), as opposed to the other :class:`PermissionDenied` cases, where a
-    valid key lacks permission (HTTP 403). Subclasses :class:`PermissionDenied` so existing handlers still
-    catch it.
-    """
+    """Raised when the presented key is missing, unknown, revoked, suspended, or expired (HTTP 401)."""
 
 
 class EnhancedApiKeyManager:
-    """In-process API key manager with RBAC, rate limiting, and audit logging.
+    """Thread-safe in-process API key manager with RBAC, rate limits, quotas, audit logging, and persistence."""
 
-    Acts as the single source of truth for API key state in the eSurge
-    auth subsystem. Lives either inside the API server process (for
-    embedded deployments) or behind :class:`AuthWorkerManager` /
-    :class:`AuthWorkerClient` so multiple API workers can share state.
-
-    A single manager owns:
-
-    * The hashed-key store (``_keys`` mapping ``hashed_key -> ApiKeyMetadata``)
-      and the ``key_id -> hashed_key`` index used for O(1) lookup by id.
-    * Per-key sliding-window deques in ``_rate_limit_windows`` (request
-      counts) and ``_token_usage_windows`` (token counts) used by
-      :meth:`_check_rate_limits`.
-    * A bounded :class:`AuditLogEntry` deque for in-memory audit
-      history.
-    * An optional :class:`AuthStorage` companion that persists keys,
-      audit logs, and aggregate statistics to disk and reloads them on
-      restart.
-
-    All mutating operations acquire :attr:`_lock` (a re-entrant lock so
-    auto-save callbacks can fire from inside a held section without
-    deadlocking) and mark the storage dirty so the next auto-save tick
-    flushes them.
-    """
+    _READONLY_ALLOWED_ENDPOINTS: tp.ClassVar[frozenset[str]] = frozenset(
+        {"/health", "/liveness", "/readiness", "/metrics", "/v1/models", "/v1/models/{model_id}", "/v1/tools"}
+    )
+    _REQUEST_WINDOWS: tp.ClassVar[tuple[tuple[str, str, int, str], ...]] = (
+        ("requests_per_minute", "requests_minute", 60, "requests/minute"),
+        ("requests_per_hour", "requests_hour", 3600, "requests/hour"),
+        ("requests_per_day", "requests_day", 86400, "requests/day"),
+    )
+    _TOKEN_WINDOWS: tp.ClassVar[tuple[tuple[str, str, int, str], ...]] = (
+        ("tokens_per_minute", "tokens_minute", 60, "tokens/minute"),
+        ("tokens_per_hour", "tokens_hour", 3600, "tokens/hour"),
+        ("tokens_per_day", "tokens_day", 86400, "tokens/day"),
+    )
 
     def __init__(
         self,
@@ -155,210 +86,78 @@ class EnhancedApiKeyManager:
         auto_save: bool = True,
         save_interval: float = 60.0,
     ) -> None:
-        """Build the manager and (optionally) hydrate it from disk.
-
-        Constructs the in-memory key store, initialises the bounded
-        audit-log deque, prepares the per-key sliding-window deques used
-        by :meth:`_check_rate_limits`, and - when ``enable_persistence``
-        is set - opens an :class:`AuthStorage` and reloads any keys /
-        audit logs from previous runs. If ``admin_key`` is provided, an
-        ``ADMIN``-role record for it is created (or refreshed) after the
-        reload.
-
-        The internal lock is a :class:`threading.RLock` because mutating
-        helpers re-enter via the auto-save path.
-
-        Args:
-            require_api_key: When ``True``, the API server using this
-                manager rejects requests that lack a valid key. When
-                ``False``, validation is best-effort and unauthenticated
-                callers are still served (useful for local dev).
-            admin_key: Optional bootstrap admin key. If supplied and not
-                already present, a record with
-                :data:`ApiKeyRole.ADMIN` is created.
-            enable_audit_logging: Whether mutating operations and
-                authorisation outcomes are recorded in the in-memory
-                audit log (and persisted, when storage is enabled).
-            max_audit_entries: Capacity of the bounded audit-log deque.
-                Older entries are evicted FIFO once the limit is hit.
-            storage_dir: Filesystem location for persistent auth data.
-                Defaults to ``~/.cache/esurge-auth/`` when ``None`` and
-                ``enable_persistence`` is ``True``.
-            enable_persistence: Whether to attach an :class:`AuthStorage`
-                and reload state from disk. Disable for stateless tests.
-            auto_save: Whether the storage should periodically flush
-                dirty state (only meaningful when persistence is on).
-            save_interval: Minimum seconds between auto-saves. Combined
-                with the ``_dirty`` flag to throttle write amplification.
-        """
-        self.require_api_key = require_api_key
-        self.enable_audit_logging = enable_audit_logging
-        self.max_audit_entries = max_audit_entries
-        self.enable_persistence = enable_persistence
-
-        # Key storage: hashed_key -> ApiKeyMetadata
+        """Initialize the key manager, optionally hydrating persisted state and bootstrapping ``admin_key``."""
+        self.require_api_key, self.enable_audit_logging = require_api_key, enable_audit_logging
+        self.max_audit_entries, self.enable_persistence = max_audit_entries, enable_persistence
         self._keys: dict[str, ApiKeyMetadata] = {}
-        # Key lookup: key_id -> hashed_key for faster lookups
         self._key_id_to_hash: dict[str, str] = {}
-
-        # Auto-save routines call back into helper methods that also grab this lock,
-        # so we need a re-entrant lock to prevent deadlocks when the same thread
-        # re-acquires it during persistence.
         self._lock = threading.RLock()
-
-        # Rate limiting tracking: key_id -> time window -> deque of timestamps
         self._rate_limit_windows: dict[str, dict[str, deque]] = defaultdict(lambda: defaultdict(deque))
-        # Pending admissions are separate from completed usage and cannot expire while work is running.
-        self._reservations: dict[str, dict[str, int]] = defaultdict(dict)
-        # Retired hashes may finish existing work after rotation, but cannot authorize new work.
-        self._retired_key_hashes: dict[str, str] = {}
-        # Token usage tracking for rate limits
         self._token_usage_windows: dict[str, dict[str, deque]] = defaultdict(lambda: defaultdict(deque))
-
+        self._reservations: dict[str, dict[str, int]] = defaultdict(dict)
+        self._retired_key_hashes: dict[str, str] = {}
         self._audit_log: deque[AuditLogEntry] = deque(maxlen=max_audit_entries)
 
         self.storage: AuthStorage | None = None
         if enable_persistence:
-            self.storage = AuthStorage(
-                storage_dir=storage_dir,
-                auto_save=auto_save,
-                save_interval=save_interval,
-            )
+            self.storage = AuthStorage(storage_dir=storage_dir, auto_save=auto_save, save_interval=save_interval)
             self._load_from_storage()
-
-        # Create admin key if provided (after loading from storage)
         if admin_key is not None:
             self._create_initial_admin_key(admin_key)
 
-    def _hash_key(self, key: str) -> str:
-        """Hash an API key using SHA-256.
-
-        Args:
-            key: Raw API key string.
-
-        Returns:
-            str: Hexadecimal SHA-256 digest used as the in-memory and
-            on-disk identifier for the key.
-        """
+    @staticmethod
+    def _hash_key(key: str) -> str:
         return hashlib.sha256(key.encode()).hexdigest()
 
     def _load_from_storage(self) -> None:
-        """Repopulate the in-memory state from :class:`AuthStorage`.
-
-        Loads keys (and their reverse-lookup indices) and the recent audit
-        log entries. Failures are logged and swallowed so the manager still
-        starts up with an empty state.
-        """
         if not self.storage:
             return
-
         try:
-            keys = self.storage.load_keys()
-            for hashed_key, metadata in keys.items():
+            for hashed_key, metadata in self.storage.load_keys().items():
                 self._keys[hashed_key] = metadata
                 self._key_id_to_hash[metadata.key_id] = hashed_key
-            logger.info(f"Loaded {len(keys)} API keys from storage")
-
             if self.enable_audit_logging:
-                logs = self.storage.load_audit_logs()
-                for log in logs[-self.max_audit_entries :]:  # Only load up to max
-                    self._audit_log.append(log)
-                logger.info(f"Loaded {len(self._audit_log)} audit log entries from storage")
+                self._audit_log.extend(self.storage.load_audit_logs()[-self.max_audit_entries :])
+        except Exception as exc:
+            logger.error(f"Failed to load from storage: {exc}")
 
-        except Exception as e:
-            logger.error(f"Failed to load from storage: {e}")
-
-    def _save_to_storage(self) -> None:
-        """Flush keys, audit logs and aggregate stats to disk.
-
-        No-op when persistence is disabled. Errors are logged but never
-        raised so a transient I/O failure cannot bring down the auth path.
-        """
+    def _write_storage_snapshot(self) -> None:
         if not self.storage:
             return
-
-        try:
-            self.storage.save_keys(self._keys)
-
-            if self.enable_audit_logging:
-                self.storage.save_audit_logs(list(self._audit_log))
-
-            stats = self.get_statistics()
-            self.storage.save_usage_stats(stats)
-
-            logger.debug("Auth data saved to storage")
-        except Exception as e:
-            logger.error(f"Failed to save to storage: {e}")
-
-    def _auto_save_if_needed(self) -> None:
-        """Run :meth:`_save_to_storage` when the auto-save interval has elapsed.
-
-        Driven by :meth:`AuthStorage.should_auto_save`; safe to call from
-        every mutating code path.
-        """
-        if self.storage and self.storage.should_auto_save():
-            self._save_to_storage()
+        self.storage.save_keys(self._keys)
+        if self.enable_audit_logging:
+            self.storage.save_audit_logs(list(self._audit_log))
+        self.storage.save_usage_stats(self.get_statistics())
 
     def flush(self) -> None:
-        """Persist current state under the lock; propagate errors to the caller."""
+        """Persist current state under the lock; propagate storage errors to the caller."""
         with self._lock:
-            if self.storage:
-                self.storage.save_keys(self._keys)
-                if self.enable_audit_logging:
-                    self.storage.save_audit_logs(list(self._audit_log))
-                self.storage.save_usage_stats(self.get_statistics())
+            self._write_storage_snapshot()
 
     def close(self) -> None:
-        """Flush pending state before an orderly embedded-server shutdown."""
+        """Flush pending state before an orderly shutdown."""
         self.flush()
 
     def _mark_dirty_and_save(self, durable: bool = True) -> None:
-        """Mark storage as dirty and possibly auto-save.
-
-        Convenience helper used from every mutating method; combines
-        ``storage.mark_dirty`` with :meth:`_auto_save_if_needed`.
-        """
-        if self.storage:
-            self.storage.mark_dirty()
-            if durable:
-                # Lifecycle changes must be durable before success is returned.
-                self.flush()
-            else:
-                self._auto_save_if_needed()
+        if not self.storage:
+            return
+        self.storage.mark_dirty()
+        if durable:
+            self.flush()
+        elif self.storage.should_auto_save():
+            try:
+                self._write_storage_snapshot()
+            except Exception as exc:
+                logger.error(f"Failed to save to storage: {exc}")
 
     def _create_initial_admin_key(self, key: str) -> None:
-        """Bootstrap an admin key on first manager start.
-
-        If the supplied key already exists in storage, only the in-memory
-        cache is refreshed; otherwise a new ``ADMIN``-role record is
-        created.
-
-        Args:
-            key: Raw admin key string supplied to the constructor.
-
-        Raises:
-            ValueError: If ``key`` is shorter than the 16-character minimum
-                enforced by :meth:`create_api_key`. Raised instead of being
-                logged so a server never starts with an admin key that
-                silently does not exist.
-        """
         if len(key) < _MIN_API_KEY_LENGTH:
             raise ValueError(
                 f"admin_key must be at least {_MIN_API_KEY_LENGTH} characters long (got {len(key)}); "
                 "the admin key would otherwise never be created."
             )
-        hashed = self._hash_key(key)
-        if hashed in self._keys:
-            logger.info("Admin key already exists in storage, skipping creation")
-            return
-
-        self.create_api_key(
-            raw_key=key,
-            name="Initial Admin Key",
-            role=ApiKeyRole.ADMIN,
-            created_by="system",
-        )
-        logger.info("Initial admin key created successfully")
+        if self._hash_key(key) not in self._keys:
+            self.create_api_key(raw_key=key, name="Initial Admin Key", role=ApiKeyRole.ADMIN, created_by="system")
 
     def _log_audit(
         self,
@@ -369,39 +168,11 @@ class EnhancedApiKeyManager:
         details: dict[str, tp.Any] | None = None,
         success: bool = True,
     ) -> None:
-        """Append a single :class:`AuditLogEntry` to the in-memory ring.
-
-        No-op when ``enable_audit_logging`` is ``False``. The bounded
-        ``deque`` evicts the oldest entry when the configured maximum
-        is reached, keeping the manager memory-bounded under sustained
-        traffic.
-
-        Args:
-            action: Short slug describing the event,
-                e.g. ``"key_created"``, ``"request_denied"``,
-                ``"key_rotated"``. Used as the primary filter by
-                :meth:`get_audit_logs`.
-            key_id: Optional internal key identifier the action targets.
-            actor: Optional user / service name that initiated the
-                action; ``None`` for anonymous or system events.
-            ip_address: Optional client IP for request-level events.
-            details: Extra structured context (reason codes, target
-                model names, ...). ``None`` is normalized to ``{}``.
-            success: ``True`` for happy-path events, ``False`` for
-                rejections.
-        """
-        if not self.enable_audit_logging:
-            return
-
-        entry = AuditLogEntry(
-            key_id=key_id,
-            action=action,
-            actor=actor,
-            ip_address=ip_address,
-            details=details or {},
-            success=success,
-        )
-        self._audit_log.append(entry)
+        if self.enable_audit_logging:
+            entry = AuditLogEntry(
+                key_id=key_id, action=action, actor=actor, ip_address=ip_address, details=details or {}, success=success
+            )
+            self._audit_log.append(entry)
 
     def generate_api_key(
         self,
@@ -416,53 +187,10 @@ class EnhancedApiKeyManager:
         tags: list[str] | None = None,
         metadata: dict[str, tp.Any] | None = None,
     ) -> tuple[str, ApiKeyMetadata]:
-        """Mint a fresh ``sk-...`` key with cryptographically random secret.
-
-        Generates a 384-bit URL-safe token (``secrets.token_urlsafe(48)``)
-        prefixed with ``"sk-"`` and forwards the rest of the arguments
-        to :meth:`create_api_key`. The returned ``raw_key`` is the
-        *only* point at which the secret is observable; subsequent
-        operations only ever store and compare its SHA-256 digest.
-
-        Args:
-            name: Human-readable label shown in admin UIs.
-            role: Access control role. Defaults to :data:`ApiKeyRole.USER`.
-            description: Optional free-form description.
-            created_by: Optional creator identifier (user / service);
-                stored on the metadata and emitted in the audit log.
-            expires_in_days: Optional time-to-live in days; ``None``
-                means the key never expires.
-            rate_limits: Optional :class:`RateLimitConfig` overriding
-                the default open-ended limits.
-            quota: Optional :class:`QuotaConfig` overriding the default
-                open-ended quota.
-            permissions: Optional :class:`ApiKeyPermissions` for
-                model/endpoint/IP allowlists and per-request token caps.
-            tags: Optional organizational tags (used as filters by
-                :meth:`list_keys`).
-            metadata: Optional arbitrary user-defined metadata payload.
-
-        Returns:
-            tuple[str, ApiKeyMetadata]: ``(raw_key, metadata)``. The raw
-            key MUST be returned to the requesting user immediately and
-            never logged or stored - only its hash survives in
-            :attr:`_keys`.
-        """
+        """Mint a fresh ``sk-...`` key and return ``(raw_key, metadata)``."""
+        params = {k: v for k, v in locals().items() if k != "self"}
         raw_key = f"sk-{secrets.token_urlsafe(48)}"
-        metadata_obj = self.create_api_key(
-            raw_key=raw_key,
-            name=name,
-            role=role,
-            description=description,
-            created_by=created_by,
-            expires_in_days=expires_in_days,
-            rate_limits=rate_limits,
-            quota=quota,
-            permissions=permissions,
-            tags=tags,
-            metadata=metadata,
-        )
-        return raw_key, metadata_obj
+        return raw_key, self.create_api_key(raw_key=raw_key, **params)
 
     def create_api_key(
         self,
@@ -478,56 +206,18 @@ class EnhancedApiKeyManager:
         tags: list[str] | None = None,
         metadata: dict[str, tp.Any] | None = None,
     ) -> ApiKeyMetadata:
-        """Register a caller-supplied key (e.g. for migration / bootstrap).
-
-        Used internally by :meth:`generate_api_key` and by
-        :meth:`_create_initial_admin_key` when a deployment supplies an
-        out-of-band admin secret. Hashes ``raw_key``, builds an
-        :class:`ApiKeyMetadata` record (assigning a fresh
-        ``"key_<hex>"`` id and recording the first 12 chars as a
-        display prefix), inserts it into the in-memory store under the
-        manager lock, and audits as ``"key_created"``.
-
-        Args:
-            raw_key: The secret to register. Must be at least 16
-                characters; only the SHA-256 hash is stored.
-            name: Human-readable label.
-            role: Access control role.
-            description: Optional description.
-            created_by: Creator user / service name (audit log).
-            expires_in_days: Optional TTL converted into an absolute
-                ``expires_at`` Unix timestamp; ``None`` for no expiry.
-            rate_limits, quota, permissions: Optional configuration
-                objects (defaults to all-open when ``None``).
-            tags: Optional organizational tags.
-            metadata: Optional user-defined payload.
-
-        Returns:
-            ApiKeyMetadata: The newly inserted record.
-
-        Raises:
-            ValueError: If ``raw_key`` is shorter than 16 characters or
-                its hash is already registered.
-        """
+        """Register a caller-supplied API key (minimum 16 chars) and return its metadata."""
         if not raw_key or len(raw_key) < _MIN_API_KEY_LENGTH:
             raise ValueError(f"API key must be at least {_MIN_API_KEY_LENGTH} characters long")
-
         hashed_key = self._hash_key(raw_key)
-
         with self._lock:
             if hashed_key in self._keys:
                 raise ValueError("API key already exists")
-
             key_id = f"key_{secrets.token_hex(16)}"
-            key_prefix = raw_key[:12] + "..." if len(raw_key) > 12 else raw_key
-
-            expires_at = None
-            if expires_in_days is not None:
-                expires_at = time.time() + (expires_in_days * 86400)
-
-            key_metadata = ApiKeyMetadata(
+            expires_at = time.time() + (expires_in_days * 86400) if expires_in_days is not None else None
+            key_meta = ApiKeyMetadata(
                 key_id=key_id,
-                key_prefix=key_prefix,
+                key_prefix=raw_key[:12] + "..." if len(raw_key) > 12 else raw_key,
                 hashed_key=hashed_key,
                 name=name,
                 description=description,
@@ -540,58 +230,26 @@ class EnhancedApiKeyManager:
                 tags=tags or [],
                 metadata=metadata or {},
             )
-
-            self._keys[hashed_key] = key_metadata
+            self._keys[hashed_key] = key_meta
             self._key_id_to_hash[key_id] = hashed_key
-
             self._log_audit(
-                action="key_created",
+                "key_created",
                 key_id=key_id,
                 actor=created_by,
                 details={"name": name, "role": role.value, "expires_at": expires_at},
-                success=True,
             )
-
-            logger.info(f"Created API key: {key_id} (name: {name}, role: {role.value})")
-
             self._mark_dirty_and_save()
-
-            return key_metadata
+            return key_meta
 
     def validate_key(self, raw_key: str | None) -> ApiKeyMetadata | None:
-        """Resolve a raw API key string to its live metadata, or reject it.
-
-        Hashes ``raw_key`` with SHA-256, looks the digest up, confirms it
-        with a constant-time comparison, then verifies that the key
-        satisfies
-        :meth:`ApiKeyMetadata.is_active`, i.e. status is ``ACTIVE`` and
-        the expiration timestamp has not passed. Returns ``None`` for
-        any of: missing input, unknown key, revoked / suspended /
-        expired key.
-
-        Args:
-            raw_key: The raw secret presented by the client (typically
-                from an ``Authorization: Bearer`` header). ``None`` and
-                empty string are accepted and short-circuited.
-
-        Returns:
-            ApiKeyMetadata | None: The live metadata when authorisation
-            should proceed; ``None`` to refuse the request.
-        """
+        """Resolve ``raw_key`` to active :class:`ApiKeyMetadata` via constant-time hash lookup, or ``None``."""
         if not raw_key:
             return None
-
-        # Look up by digest only: no structure is keyed by a raw secret, so lookup time does not depend on
-        # how many leading characters of a guess match a real key.
         hashed_key = self._hash_key(raw_key)
         metadata = self._keys.get(hashed_key)
         if metadata is None or not hmac.compare_digest(metadata.hashed_key, hashed_key):
             return None
-
-        if not metadata.is_active():
-            return None
-
-        return metadata
+        return metadata if metadata.is_active() else None
 
     def authorize_request(
         self,
@@ -604,465 +262,169 @@ class EnhancedApiKeyManager:
         uses_tools: bool = False,
         reservation_id: str | None = None,
     ) -> ApiKeyMetadata:
-        """Run the full authorisation pipeline for an incoming request.
-
-        Sequentially applies, in order: :meth:`validate_key`, IP
-        allow/blocklist (:meth:`_check_ip_permissions`), endpoint
-        allowlist (:meth:`_check_endpoint_permissions`), model
-        allowlist (:meth:`_check_model_permissions`), rate limits
-        (:meth:`_check_rate_limits`), cumulative quotas
-        (:meth:`_check_quotas`), and finally the per-request token
-        ceiling. Each rejection is recorded in the audit log with the
-        specific ``reason`` so downstream observability tools can map
-        denials back to the failing check.
-
-        Args:
-            raw_key: Bearer token presented by the client. ``None`` /
-                empty fails immediately with :class:`PermissionDenied`.
-            ip_address: Client IP for allow/blocklist enforcement.
-                ``None`` skips IP checks (e.g. intra-process callers).
-            endpoint: Path being accessed; matched against the key's
-                ``allowed_endpoints``.
-            model: Model name being requested; matched against the
-                key's ``allowed_models``.
-            requested_tokens: Estimated token cost; checked against the
-                key's per-request cap and rate-limit / quota windows.
-            stream: Whether the request asks for a streaming response;
-                rejected when the key has ``enable_streaming=False``.
-            uses_tools: Whether the request uses function / tool calling;
-                rejected when the key has ``enable_function_calling=False``.
-            reservation_id: Optional request identifier for exact completion/cancellation.
-                Omitted identifiers use FIFO accounting for backward compatibility.
-
-        Returns:
-            ApiKeyMetadata: The authorising key's metadata, with
-            ``last_used_at`` updated to ``time.time()``.
-
-        Raises:
-            PermissionDenied: For invalid keys, IP / endpoint / model
-                rejections, streaming / function-calling restrictions, or
-                per-request token-ceiling violations.
-            RateLimitExceeded: When a sliding-window limit fires.
-            QuotaExceeded: When a cumulative quota is breached.
-        """
-        # Admission and charging must be atomic for callers sharing the manager.
+        """Run validity, permission, rate-limit, and quota checks and reserve budgets atomically."""
         with self._lock:
             metadata = self.validate_key(raw_key)
             if metadata is None:
                 self._log_audit(
-                    action="request_denied",
-                    details={"reason": "invalid_key"},
-                    ip_address=ip_address,
-                    success=False,
+                    "request_denied", ip_address=ip_address, details={"reason": "invalid_key"}, success=False
                 )
                 raise InvalidApiKey("Invalid or inactive API key")
 
             metadata.update_last_used()
+            kid, perms = metadata.key_id, metadata.permissions
 
-            if not self._check_ip_permissions(metadata, ip_address):
-                self._log_audit(
-                    action="request_denied",
-                    key_id=metadata.key_id,
-                    ip_address=ip_address,
-                    details={"reason": "ip_blocked"},
-                    success=False,
-                )
-                raise PermissionDenied(f"Access denied from IP address: {ip_address}")
+            def deny(msg: str, reason: str, extra: dict[str, tp.Any] | None = None) -> tp.NoReturn:
+                details = {"reason": reason, **(extra or {})}
+                self._log_audit("request_denied", key_id=kid, ip_address=ip_address, details=details, success=False)
+                raise PermissionDenied(msg)
 
-            if metadata.role == ApiKeyRole.READONLY and not self._check_readonly_permissions(
-                endpoint=endpoint,
-                requested_tokens=requested_tokens,
-                stream=stream,
-                uses_tools=uses_tools,
+            if ip_address is not None and (
+                (perms.blocked_ip_addresses and ip_address in perms.blocked_ip_addresses)
+                or (perms.allowed_ip_addresses is not None and ip_address not in perms.allowed_ip_addresses)
             ):
-                self._log_audit(
-                    action="request_denied",
-                    key_id=metadata.key_id,
-                    ip_address=ip_address,
-                    details={"reason": "readonly_role_restricted", "endpoint": endpoint},
-                    success=False,
+                deny(f"Access denied from IP address: {ip_address}", "ip_blocked")
+            if metadata.role == ApiKeyRole.READONLY and (
+                requested_tokens > 0
+                or stream
+                or uses_tools
+                or not endpoint
+                or not self._endpoint_allowed(self._READONLY_ALLOWED_ENDPOINTS, endpoint)
+            ):
+                deny(
+                    f"Read-only API key is not permitted to access endpoint: {endpoint or 'unknown'}",
+                    "readonly_role_restricted",
+                    {"endpoint": endpoint},
                 )
-                raise PermissionDenied(f"Read-only API key is not permitted to access endpoint: {endpoint or 'unknown'}")
-
-            if not self._check_endpoint_permissions(metadata, endpoint):
-                self._log_audit(
-                    action="request_denied",
-                    key_id=metadata.key_id,
-                    ip_address=ip_address,
-                    details={"reason": "endpoint_blocked", "endpoint": endpoint},
-                    success=False,
-                )
-                raise PermissionDenied(f"Access denied to endpoint: {endpoint}")
-
-            if model and not self._check_model_permissions(metadata, model):
-                self._log_audit(
-                    action="request_denied",
-                    key_id=metadata.key_id,
-                    ip_address=ip_address,
-                    details={"reason": "model_blocked", "model": model},
-                    success=False,
-                )
-                raise PermissionDenied(f"Access denied to model: {model}")
-
-            if stream and not metadata.permissions.enable_streaming:
-                self._log_audit(
-                    action="request_denied",
-                    key_id=metadata.key_id,
-                    ip_address=ip_address,
-                    details={"reason": "streaming_disabled"},
-                    success=False,
-                )
-                raise PermissionDenied("Streaming responses are not permitted for this API key")
-
-            if uses_tools and not metadata.permissions.enable_function_calling:
-                self._log_audit(
-                    action="request_denied",
-                    key_id=metadata.key_id,
-                    ip_address=ip_address,
-                    details={"reason": "function_calling_disabled"},
-                    success=False,
-                )
-                raise PermissionDenied("Function calling is not permitted for this API key")
+            if (
+                endpoint is not None
+                and perms.allowed_endpoints is not None
+                and not self._endpoint_allowed(perms.allowed_endpoints, endpoint)
+            ):
+                deny(f"Access denied to endpoint: {endpoint}", "endpoint_blocked", {"endpoint": endpoint})
+            if model and perms.allowed_models is not None and model not in perms.allowed_models:
+                deny(f"Access denied to model: {model}", "model_blocked", {"model": model})
+            if stream and not perms.enable_streaming:
+                deny("Streaming responses are not permitted for this API key", "streaming_disabled")
+            if uses_tools and not perms.enable_function_calling:
+                deny("Function calling is not permitted for this API key", "function_calling_disabled")
 
             requested_tokens = max(requested_tokens, 0)
-            if metadata.permissions.max_tokens_per_request is not None:
-                if requested_tokens > metadata.permissions.max_tokens_per_request:
-                    raise PermissionDenied(
-                        f"Requested tokens ({requested_tokens}) exceeds limit ({metadata.permissions.max_tokens_per_request})"
-                    )
+            if perms.max_tokens_per_request is not None and requested_tokens > perms.max_tokens_per_request:
+                raise PermissionDenied(
+                    f"Requested tokens ({requested_tokens}) exceeds limit ({perms.max_tokens_per_request})"
+                )
 
             reservation_id = reservation_id if reservation_id is not None else secrets.token_hex(16)
-            if reservation_id in self._reservations[metadata.key_id]:
+            if reservation_id in self._reservations[kid]:
                 raise ValueError("reservation_id is already in flight")
+
             self._check_rate_limits(metadata, requested_tokens)
             self._check_quotas(metadata, requested_tokens)
-
-            # Reserve all projected budgets atomically, only after every check passes.
-            self._charge_request_windows(metadata)
-            self._reservations[metadata.key_id][reservation_id] = requested_tokens
-
+            now = time.time()
+            for attr, win_key, _, _ in self._REQUEST_WINDOWS:
+                if getattr(metadata.rate_limits, attr) is not None:
+                    self._rate_limit_windows[kid][win_key].append(now)
+            self._reservations[kid][reservation_id] = requested_tokens
             self._log_audit(
-                action="request_authorized",
-                key_id=metadata.key_id,
-                ip_address=ip_address,
-                details={"endpoint": endpoint, "model": model},
-                success=True,
+                "request_authorized", key_id=kid, ip_address=ip_address, details={"endpoint": endpoint, "model": model}
             )
-
             return metadata
-
-    def _check_ip_permissions(self, metadata: ApiKeyMetadata, ip_address: str | None) -> bool:
-        """Decide whether ``ip_address`` is permitted to use the key.
-
-        Args:
-            metadata: The key being checked.
-            ip_address: Client IP. ``None`` always passes (e.g. for
-                process-local clients).
-
-        Returns:
-            bool: ``True`` when the IP is not in the blocklist and either
-            no allowlist is set or the IP is on it.
-        """
-        if ip_address is None:
-            return True
-
-        permissions = metadata.permissions
-
-        if permissions.blocked_ip_addresses:
-            if ip_address in permissions.blocked_ip_addresses:
-                return False
-
-        if permissions.allowed_ip_addresses is not None:
-            return ip_address in permissions.allowed_ip_addresses
-
-        return True
-
-    _READONLY_ALLOWED_ENDPOINTS: tp.ClassVar[frozenset[str]] = frozenset(
-        {
-            "/health",
-            "/liveness",
-            "/readiness",
-            "/metrics",
-            "/v1/models",
-            "/v1/models/{model_id}",
-            "/v1/tools",
-        }
-    )
 
     @staticmethod
     def _endpoint_matches(pattern: str, endpoint: str) -> bool:
-        """Return True if ``endpoint`` matches ``pattern`` (exact or ``{param}`` template)."""
         if pattern == endpoint:
             return True
         if "{" not in pattern:
             return False
-        pattern_parts = pattern.split("/")
-        endpoint_parts = endpoint.split("/")
-        if len(pattern_parts) != len(endpoint_parts):
-            return False
-        for p_part, e_part in zip(pattern_parts, endpoint_parts, strict=True):
-            if p_part.startswith("{") and p_part.endswith("}") and len(p_part) > 2:
-                if not e_part:
-                    return False
-                continue
-            if p_part != e_part:
-                return False
-        return True
+        p_parts, e_parts = pattern.split("/"), endpoint.split("/")
+        return len(p_parts) == len(e_parts) and all(
+            bool(e) if (p.startswith("{") and p.endswith("}") and len(p) > 2) else p == e
+            for p, e in zip(p_parts, e_parts, strict=True)
+        )
 
-    def _check_readonly_permissions(
-        self,
-        *,
-        endpoint: str | None,
-        requested_tokens: int,
-        stream: bool,
-        uses_tools: bool,
-    ) -> bool:
-        """Restrict ``ApiKeyRole.READONLY`` keys to read-only metadata/monitoring endpoints."""
-        if requested_tokens > 0 or stream or uses_tools:
-            return False
-        if not endpoint:
-            return False
-        return any(self._endpoint_matches(pattern, endpoint) for pattern in self._READONLY_ALLOWED_ENDPOINTS)
-
-    def _check_endpoint_permissions(self, metadata: ApiKeyMetadata, endpoint: str | None) -> bool:
-        """Decide whether ``endpoint`` is permitted by the key.
-
-        Args:
-            metadata: The key being checked.
-            endpoint: Endpoint path. ``None`` always passes.
-
-        Returns:
-            bool: ``True`` when no allowlist is configured or the endpoint
-            is on it.
-        """
-        if endpoint is None:
-            return True
-
-        permissions = metadata.permissions
-        if permissions.allowed_endpoints is None:
-            return True
-
-        return any(self._endpoint_matches(pattern, endpoint) for pattern in permissions.allowed_endpoints)
-
-    def _check_model_permissions(self, metadata: ApiKeyMetadata, model: str | None) -> bool:
-        """Decide whether ``model`` is permitted by the key.
-
-        Args:
-            metadata: The key being checked.
-            model: Requested model name. ``None`` always passes.
-
-        Returns:
-            bool: ``True`` when no allowlist is configured or the model is
-            on it.
-        """
-        if model is None:
-            return True
-
-        permissions = metadata.permissions
-        if permissions.allowed_models is None:
-            return True
-
-        return model in permissions.allowed_models
+    @classmethod
+    def _endpoint_allowed(cls, patterns: tp.Iterable[str], endpoint: str) -> bool:
+        return any(cls._endpoint_matches(p, endpoint) for p in patterns)
 
     def _check_rate_limits(self, metadata: ApiKeyMetadata, requested_tokens: int = 0) -> None:
-        """Validate every configured rolling-window rate limit for a key.
-
-        Walks the per-key request and token sliding windows
-        (minute / hour / day) maintained in
-        ``_rate_limit_windows`` and ``_token_usage_windows``. This method
-        only *checks*: request windows are charged by
-        :meth:`_charge_request_windows` once the whole authorisation
-        pipeline admits the request (so rejected requests burn no
-        budget). In-flight estimates remain reserved until :meth:`record_usage`
-        replaces them with actual token counts, or :meth:`release_reservation`
-        releases them after cancellation/failure.
-
-        Args:
-            metadata: Live metadata for the key being charged. Its
-                ``rate_limits`` (a :class:`RateLimitConfig`) drives which
-                windows are inspected.
-            requested_tokens: Estimated upper bound on tokens this
-                request will consume; clamped to ``>= 0`` before use.
-                Pass ``0`` when the request has no token component.
-
-        Raises:
-            RateLimitExceeded: When any of the configured windows would
-                be saturated by serving this request. The first breached
-                window wins; the message identifies it
-                (e.g. ``"... 1000 requests/hour"``).
-        """
-        rate_limits = metadata.rate_limits
-        current_time = time.time()
-        key_id = metadata.key_id
-        requested_tokens = max(requested_tokens, 0)
-
-        if rate_limits.requests_per_minute is not None:
-            window = self._rate_limit_windows[key_id]["requests_minute"]
-            self._clean_window(window, current_time, 60)
-            if len(window) >= rate_limits.requests_per_minute:
-                raise RateLimitExceeded(f"Rate limit exceeded: {rate_limits.requests_per_minute} requests/minute")
-
-        if rate_limits.requests_per_hour is not None:
-            window = self._rate_limit_windows[key_id]["requests_hour"]
-            self._clean_window(window, current_time, 3600)
-            if len(window) >= rate_limits.requests_per_hour:
-                raise RateLimitExceeded(f"Rate limit exceeded: {rate_limits.requests_per_hour} requests/hour")
-
-        if rate_limits.requests_per_day is not None:
-            window = self._rate_limit_windows[key_id]["requests_day"]
-            self._clean_window(window, current_time, 86400)
-            if len(window) >= rate_limits.requests_per_day:
-                raise RateLimitExceeded(f"Rate limit exceeded: {rate_limits.requests_per_day} requests/day")
-
-        # Check token rate limits (pre-check using requested_tokens)
-        if rate_limits.tokens_per_minute is not None:
-            window = self._token_usage_windows[key_id]["tokens_minute"]
-            self._clean_window(window, current_time, 60)
-            used = sum(tokens for _, tokens in window) + sum(self._reservations[key_id].values())
-            if used + requested_tokens > rate_limits.tokens_per_minute:
-                raise RateLimitExceeded(f"Rate limit exceeded: {rate_limits.tokens_per_minute} tokens/minute")
-
-        if rate_limits.tokens_per_hour is not None:
-            window = self._token_usage_windows[key_id]["tokens_hour"]
-            self._clean_window(window, current_time, 3600)
-            used = sum(tokens for _, tokens in window) + sum(self._reservations[key_id].values())
-            if used + requested_tokens > rate_limits.tokens_per_hour:
-                raise RateLimitExceeded(f"Rate limit exceeded: {rate_limits.tokens_per_hour} tokens/hour")
-
-        if rate_limits.tokens_per_day is not None:
-            window = self._token_usage_windows[key_id]["tokens_day"]
-            self._clean_window(window, current_time, 86400)
-            used = sum(tokens for _, tokens in window) + sum(self._reservations[key_id].values())
-            if used + requested_tokens > rate_limits.tokens_per_day:
-                raise RateLimitExceeded(f"Rate limit exceeded: {rate_limits.tokens_per_day} tokens/day")
-
-    def _charge_request_windows(self, metadata: ApiKeyMetadata) -> None:
-        """Record one admitted request in every configured request window.
-
-        Called by :meth:`authorize_request` only after all checks passed.
-
-        Args:
-            metadata: Live metadata for the admitted key.
-        """
-        rate_limits = metadata.rate_limits
-        current_time = time.time()
-        windows = self._rate_limit_windows[metadata.key_id]
-        if rate_limits.requests_per_minute is not None:
-            windows["requests_minute"].append(current_time)
-        if rate_limits.requests_per_hour is not None:
-            windows["requests_hour"].append(current_time)
-        if rate_limits.requests_per_day is not None:
-            windows["requests_day"].append(current_time)
+        rl, now, kid = metadata.rate_limits, time.time(), metadata.key_id
+        pending_tokens = sum(self._reservations[kid].values())
+        for is_tokens, specs, store in (
+            (False, self._REQUEST_WINDOWS, self._rate_limit_windows[kid]),
+            (True, self._TOKEN_WINDOWS, self._token_usage_windows[kid]),
+        ):
+            for attr, win_key, duration, label in specs:
+                if (limit := getattr(rl, attr)) is not None:
+                    window = store[win_key]
+                    self._clean_window(window, now, duration)
+                    used = (
+                        (sum(t for _, t in window) + pending_tokens + max(requested_tokens, 0))
+                        if is_tokens
+                        else len(window)
+                    )
+                    if (used > limit) if is_tokens else (used >= limit):
+                        raise RateLimitExceeded(f"Rate limit exceeded: {limit} {label}")
 
     def _check_quotas(self, metadata: ApiKeyMetadata, requested_tokens: int) -> None:
-        """Validate every configured cumulative quota for a key.
-
-        Calls :meth:`ApiKeyMetadata.reset_monthly_counters_if_needed`
-        first so the monthly counters reflect the current calendar
-        month, then compares the projected totals against the limits in
-        ``metadata.quota`` (:class:`QuotaConfig`). Lifetime token / request
-        limits and monthly token / request limits are all checked; the
-        first breach raises.
-
-        Unlike rate limits, quotas are not sliding windows - they only
-        recover via the monthly reset (or never, for lifetime limits).
-
-        Args:
-            metadata: Live metadata for the key being charged.
-            requested_tokens: Token cost projected for this request.
-
-        Raises:
-            QuotaExceeded: When any quota would be breached by serving
-                this request. The message names the quota
-                (e.g. ``"Monthly token quota exceeded: 1_000_000"``).
-        """
         metadata.reset_monthly_counters_if_needed()
-        quota = metadata.quota
-        pending = self._reservations[metadata.key_id]
+        quota, pending = metadata.quota, self._reservations[metadata.key_id]
         pending_tokens = sum(pending.values())
+        total_tokens = metadata.total_prompt_tokens + metadata.total_completion_tokens
+        for limit, used, strict, label in (
+            (quota.max_total_tokens, total_tokens + pending_tokens + requested_tokens, False, "Total token"),
+            (quota.max_total_requests, metadata.total_requests + len(pending), True, "Total request"),
+            (
+                quota.monthly_token_limit,
+                metadata.monthly_tokens + pending_tokens + requested_tokens,
+                False,
+                "Monthly token",
+            ),
+            (quota.monthly_request_limit, metadata.monthly_requests + len(pending), True, "Monthly request"),
+        ):
+            if limit is not None and (used >= limit if strict else used > limit):
+                raise QuotaExceeded(f"{label} quota exceeded: {limit}")
 
-        if quota.max_total_tokens is not None:
-            if (
-                metadata.total_prompt_tokens + metadata.total_completion_tokens + pending_tokens + requested_tokens
-                > quota.max_total_tokens
-            ):
-                raise QuotaExceeded(f"Total token quota exceeded: {quota.max_total_tokens}")
-
-        if quota.max_total_requests is not None:
-            if metadata.total_requests + len(pending) >= quota.max_total_requests:
-                raise QuotaExceeded(f"Total request quota exceeded: {quota.max_total_requests}")
-
-        if quota.monthly_token_limit is not None:
-            if metadata.monthly_tokens + pending_tokens + requested_tokens > quota.monthly_token_limit:
-                raise QuotaExceeded(f"Monthly token quota exceeded: {quota.monthly_token_limit}")
-
-        if quota.monthly_request_limit is not None:
-            if metadata.monthly_requests + len(pending) >= quota.monthly_request_limit:
-                raise QuotaExceeded(f"Monthly request quota exceeded: {quota.monthly_request_limit}")
-
-    def _clean_window(self, window: deque, current_time: float, window_size: int) -> None:
-        """Drop entries older than ``current_time - window_size`` from a deque.
-
-        Supports both bare-timestamp deques (for request rate limits) and
-        ``(timestamp, tokens)`` deques (for token rate limits).
-
-        Args:
-            window: Sliding-window deque to prune in-place.
-            current_time: Reference time, typically ``time.time()``.
-            window_size: Window length in seconds.
-        """
+    @staticmethod
+    def _clean_window(window: deque, current_time: float, window_size: int) -> None:
         cutoff = current_time - window_size
-        while window:
-            head = window[0]
-            timestamp = head[0] if isinstance(head, (tuple, list)) else head
-            if timestamp < cutoff:
-                window.popleft()
-            else:
-                break
+        while window and (window[0][0] if isinstance(window[0], (tuple, list)) else window[0]) < cutoff:
+            window.popleft()
+
+    def _metadata_for_accounting(self, raw_key: str) -> ApiKeyMetadata | None:
+        hashed_key = self._hash_key(raw_key)
+        metadata = self._keys.get(hashed_key)
+        if (
+            metadata is None
+            and (key_id := self._retired_key_hashes.get(hashed_key)) is not None
+            and self._reservations.get(key_id)
+        ):
+            return self.get_key_by_id(key_id)
+        return metadata
+
+    def _forget_retired_hashes(self, key_id: str) -> None:
+        if not self._reservations.get(key_id):
+            for h in [k for k, owner in self._retired_key_hashes.items() if owner == key_id]:
+                del self._retired_key_hashes[h]
 
     def record_usage(
-        self,
-        raw_key: str | None,
-        prompt_tokens: int,
-        completion_tokens: int,
-        reservation_id: str | None = None,
+        self, raw_key: str | None, prompt_tokens: int, completion_tokens: int, reservation_id: str | None = None
     ) -> None:
-        """Bump per-key counters after a successfully served request.
-
-        Updates lifetime and monthly request / token totals on the
-        :class:`ApiKeyMetadata`, appends an entry to the appropriate
-        rolling token rate-limit window, and marks storage dirty so the
-        next auto-save flushes the new totals to disk. Negative inputs
-        are clamped to zero. Silently no-ops when ``raw_key`` is empty
-        or no metadata is found (e.g. the key was deleted between
-        authorisation and accounting).
-
-        Args:
-            raw_key: The raw secret used for the served request; rebuilt
-                back into a metadata record via :meth:`validate_key`.
-            prompt_tokens: Number of input tokens consumed.
-            completion_tokens: Number of output tokens generated.
-            reservation_id: Identifier passed at admission. Explicit completions are
-                idempotent; None reconciles the oldest pending legacy admission.
-        """
+        """Record actual token/request usage and reconcile the matching in-flight reservation."""
         if not raw_key:
             return
-
-        prompt_tokens = max(prompt_tokens, 0)
-        completion_tokens = max(completion_tokens, 0)
+        prompt_tokens, completion_tokens = max(prompt_tokens, 0), max(completion_tokens, 0)
         total_tokens = prompt_tokens + completion_tokens
         with self._lock:
-            # Complete accounting even if the key was suspended/revoked during the request.
             metadata = self._metadata_for_accounting(raw_key)
             if metadata is None:
                 return
             pending = self._reservations[metadata.key_id]
             if reservation_id is not None:
                 if reservation_id not in pending:
-                    return  # Explicit completion is idempotent, including after cancellation.
+                    return
                 del pending[reservation_id]
             elif pending:
-                # Legacy callers do not pass an id; consume their oldest admission.
                 del pending[next(iter(pending))]
             self._forget_retired_hashes(metadata.key_id)
             metadata.reset_monthly_counters_if_needed()
@@ -1071,36 +433,15 @@ class EnhancedApiKeyManager:
             metadata.total_completion_tokens += completion_tokens
             metadata.monthly_requests += 1
             metadata.monthly_tokens += total_tokens
-            self._record_token_rate_limit(metadata, total_tokens)
+            now, windows = time.time(), self._token_usage_windows[metadata.key_id]
+            for attr, win_key, duration, _ in self._TOKEN_WINDOWS:
+                if getattr(metadata.rate_limits, attr) is not None:
+                    self._clean_window(windows[win_key], now, duration)
+                    windows[win_key].append((now, total_tokens))
             self._mark_dirty_and_save(durable=False)
 
-    def _metadata_for_accounting(self, raw_key: str) -> ApiKeyMetadata | None:
-        """Resolve a live secret or a retired hash with outstanding reservations."""
-        hashed_key = self._hash_key(raw_key)
-        metadata = self._keys.get(hashed_key)
-        if metadata is None:
-            key_id = self._retired_key_hashes.get(hashed_key)
-            if key_id is not None and self._reservations.get(key_id):
-                metadata = self.get_key_by_id(key_id)
-        return metadata
-
-    def _forget_retired_hashes(self, key_id: str) -> None:
-        """Forget rotated credentials when no work remains (or the key is deleted)."""
-        if not self._reservations.get(key_id):
-            for hashed_key, owner in list(self._retired_key_hashes.items()):
-                if owner == key_id:
-                    del self._retired_key_hashes[hashed_key]
-
     def release_reservation(self, raw_key: str | None, reservation_id: str | None = None) -> bool:
-        """Release unconsumed quota/token budgets after failure or cancellation.
-
-        Args:
-            raw_key: Key used at admission, including an inactive key.
-            reservation_id: Admission identifier; None releases the oldest legacy admission.
-
-        Returns:
-            Whether a pending reservation was removed. Request-rate charges are retained.
-        """
+        """Release an unconsumed quota/token reservation after request failure or cancellation."""
         if not raw_key:
             return False
         with self._lock:
@@ -1108,256 +449,73 @@ class EnhancedApiKeyManager:
             if metadata is None:
                 return False
             pending = self._reservations[metadata.key_id]
-            if reservation_id is None:
-                reservation_id = next(iter(pending), None)
-            if reservation_id not in pending:
+            target_id = next(iter(pending), None) if reservation_id is None else reservation_id
+            if target_id not in pending:
                 return False
-            del pending[reservation_id]
+            del pending[target_id]
             self._forget_retired_hashes(metadata.key_id)
             return True
 
-    def _record_token_rate_limit(self, metadata: ApiKeyMetadata, tokens: int) -> None:
-        """Append a ``(timestamp, tokens)`` entry to the active token windows.
-
-        Args:
-            metadata: Key whose rate-limit windows are updated.
-            tokens: Token count for this request, used by future
-                :meth:`_check_rate_limits` calls.
-        """
-        rate_limits = metadata.rate_limits
-        current_time = time.time()
-        key_id = metadata.key_id
-
-        if rate_limits.tokens_per_minute is not None:
-            window = self._token_usage_windows[key_id]["tokens_minute"]
-            self._clean_window(window, current_time, 60)
-            window.append((current_time, tokens))
-
-        if rate_limits.tokens_per_hour is not None:
-            window = self._token_usage_windows[key_id]["tokens_hour"]
-            self._clean_window(window, current_time, 3600)
-            window.append((current_time, tokens))
-
-        if rate_limits.tokens_per_day is not None:
-            window = self._token_usage_windows[key_id]["tokens_day"]
-            self._clean_window(window, current_time, 86400)
-            window.append((current_time, tokens))
-
     def _set_key_status(
-        self,
-        key_id: str,
-        *,
-        status: ApiKeyStatus,
-        action: str,
-        verb: str,
-        actor: str | None = None,
-        disallow_statuses: tuple[ApiKeyStatus, ...] = (),
+        self, key_id: str, status: ApiKeyStatus, action: str, actor: str | None, disallow: tuple[ApiKeyStatus, ...] = ()
     ) -> bool:
-        """Transition a managed key's status under the lock, audit it, and persist."""
         with self._lock:
-            hashed_key = self._key_id_to_hash.get(key_id)
-            if hashed_key is None:
+            metadata = self.get_key_by_id(key_id)
+            if metadata is None or metadata.status in disallow:
                 return False
-
-            metadata = self._keys.get(hashed_key)
-            if metadata is None or metadata.status in disallow_statuses:
-                return False
-
             metadata.status = status
-
-            self._log_audit(
-                action=action,
-                key_id=key_id,
-                actor=actor,
-                details={"name": metadata.name},
-                success=True,
-            )
-
-            logger.info(f"{verb} API key: {key_id} by {actor}")
+            self._log_audit(action, key_id=key_id, actor=actor, details={"name": metadata.name})
             self._mark_dirty_and_save()
             return True
 
     def revoke_key(self, key_id: str, revoked_by: str | None = None) -> bool:
-        """Permanently disable an API key.
-
-        Marks the key's status as :data:`ApiKeyStatus.REVOKED`; revoked
-        keys are kept on disk for auditability but :meth:`validate_key`
-        will refuse them and they cannot be reactivated (use
-        :meth:`reactivate_key` only on suspended keys). The action is
-        recorded in the audit log under ``"key_revoked"``.
-
-        Args:
-            key_id: Internal key identifier returned by
-                :meth:`generate_api_key` / :meth:`create_api_key` (e.g.
-                ``"key_abc..."``); not the raw secret.
-            revoked_by: Optional actor (user or service name) recorded in
-                the audit log. ``None`` leaves the actor unset.
-
-        Returns:
-            bool: ``True`` when the key existed and was revoked,
-            ``False`` when no key with the given id was found.
-        """
-        return self._set_key_status(
-            key_id,
-            status=ApiKeyStatus.REVOKED,
-            action="key_revoked",
-            verb="Revoked",
-            actor=revoked_by,
-        )
+        """Permanently disable an API key."""
+        return self._set_key_status(key_id, ApiKeyStatus.REVOKED, "key_revoked", revoked_by)
 
     def suspend_key(self, key_id: str, suspended_by: str | None = None) -> bool:
-        """Temporarily disable an API key.
-
-        Sets the status to :data:`ApiKeyStatus.SUSPENDED` so subsequent
-        :meth:`validate_key` calls refuse the key, but unlike
-        :meth:`revoke_key` the action is reversible via
-        :meth:`reactivate_key`. Logged as ``"key_suspended"``.
-
-        Args:
-            key_id: Internal key identifier.
-            suspended_by: Optional actor recorded in the audit log.
-
-        Returns:
-            bool: ``True`` when the key existed and was suspended,
-            ``False`` otherwise.
-        """
-        return self._set_key_status(
-            key_id,
-            status=ApiKeyStatus.SUSPENDED,
-            action="key_suspended",
-            verb="Suspended",
-            actor=suspended_by,
-        )
+        """Temporarily suspend an API key (reversible with :meth:`reactivate_key`)."""
+        return self._set_key_status(key_id, ApiKeyStatus.SUSPENDED, "key_suspended", suspended_by)
 
     def reactivate_key(self, key_id: str, reactivated_by: str | None = None) -> bool:
-        """Move a suspended key back to :data:`ApiKeyStatus.ACTIVE`.
-
-        Refuses to act on keys that were :meth:`revoke_key`-d (revocation
-        is permanent) or that no longer exist. Logged as
-        ``"key_reactivated"``.
-
-        Args:
-            key_id: Internal key identifier.
-            reactivated_by: Optional actor recorded in the audit log.
-
-        Returns:
-            bool: ``True`` when the key existed, was not revoked, and
-            was reactivated; ``False`` otherwise.
-        """
+        """Move a suspended key back to ``ACTIVE`` (refuses revoked keys)."""
         return self._set_key_status(
-            key_id,
-            status=ApiKeyStatus.ACTIVE,
-            action="key_reactivated",
-            verb="Reactivated",
-            actor=reactivated_by,
-            disallow_statuses=(ApiKeyStatus.REVOKED,),
+            key_id, ApiKeyStatus.ACTIVE, "key_reactivated", reactivated_by, (ApiKeyStatus.REVOKED,)
         )
 
     def delete_key(self, key_id: str, deleted_by: str | None = None) -> bool:
-        """Hard-delete a key from the manager and forget all of its state.
-
-        Unlike :meth:`revoke_key`, deletion drops the metadata record
-        from in-memory storage, removes the raw-key cache entry, and
-        clears the per-key rate-limit windows. Audit log entries
-        previously logged for the key remain so the operation is still
-        traceable. Logged as ``"key_deleted"``.
-
-        Args:
-            key_id: Internal key identifier.
-            deleted_by: Optional actor recorded in the audit log.
-
-        Returns:
-            bool: ``True`` when the key existed and was removed,
-            ``False`` otherwise.
-        """
+        """Hard-delete a key and clear its rate-limit windows and pending reservations."""
         with self._lock:
             hashed_key = self._key_id_to_hash.get(key_id)
-            if hashed_key is None:
+            metadata = self._keys.get(hashed_key) if hashed_key is not None else None
+            if metadata is None or hashed_key is None:
                 return False
-
-            metadata = self._keys.get(hashed_key)
-            if metadata is None:
-                return False
-
-            del self._keys[hashed_key]
-            del self._key_id_to_hash[key_id]
+            del self._keys[hashed_key], self._key_id_to_hash[key_id]
             self._reservations.pop(key_id, None)
             self._forget_retired_hashes(key_id)
-
-            if key_id in self._rate_limit_windows:
-                del self._rate_limit_windows[key_id]
-            if key_id in self._token_usage_windows:
-                del self._token_usage_windows[key_id]
-
-            self._log_audit(
-                action="key_deleted",
-                key_id=key_id,
-                actor=deleted_by,
-                details={"name": metadata.name},
-                success=True,
-            )
-
-            logger.info(f"Deleted API key: {key_id} by {deleted_by}")
+            self._rate_limit_windows.pop(key_id, None)
+            self._token_usage_windows.pop(key_id, None)
+            self._log_audit("key_deleted", key_id=key_id, actor=deleted_by, details={"name": metadata.name})
             self._mark_dirty_and_save()
             return True
 
     def get_key_by_id(self, key_id: str) -> ApiKeyMetadata | None:
-        """Fetch the in-memory metadata record for a managed key.
-
-        Lookup goes through the ``key_id -> hashed_key -> metadata``
-        index maintained alongside the raw key cache, so this is O(1).
-        Does not validate the key's lifecycle status; use
-        :meth:`validate_key` (with the raw key) when authorising
-        requests.
-
-        Args:
-            key_id: Internal key identifier (``"key_..."``).
-
-        Returns:
-            ApiKeyMetadata | None: The live metadata object, or ``None``
-            if no key with that id is registered.
-        """
+        """Return the in-memory :class:`ApiKeyMetadata` for ``key_id``, or ``None``."""
         hashed_key = self._key_id_to_hash.get(key_id)
-        if hashed_key is None:
-            return None
-        return self._keys.get(hashed_key)
+        return self._keys.get(hashed_key) if hashed_key is not None else None
 
     def list_keys(
-        self,
-        role: ApiKeyRole | None = None,
-        status: ApiKeyStatus | None = None,
-        tags: list[str] | None = None,
+        self, role: ApiKeyRole | None = None, status: ApiKeyStatus | None = None, tags: list[str] | None = None
     ) -> list[ApiKeyMetadata]:
-        """Snapshot all keys, optionally filtered by role / status / tags.
-
-        Iterates the in-memory key store under the manager lock and
-        returns a list copy so callers can mutate the result without
-        affecting live state. Filters are AND-ed together; tag filtering
-        requires the candidate key to carry every tag in ``tags``.
-
-        Args:
-            role: Restrict to keys with this :class:`ApiKeyRole`. ``None``
-                disables role filtering.
-            status: Restrict to keys with this :class:`ApiKeyStatus`.
-                ``None`` disables status filtering.
-            tags: Restrict to keys whose ``tags`` list is a superset of
-                this iterable. ``None`` or empty disables tag filtering.
-
-        Returns:
-            list[ApiKeyMetadata]: Matching key records, in the same
-            order they appear in the in-memory store.
-        """
+        """List managed keys, optionally filtered by role, status, and required tags."""
         with self._lock:
             keys = list(self._keys.values())
-
-        if role:
-            keys = [k for k in keys if k.role == role]
-        if status:
-            keys = [k for k in keys if k.status == status]
-        if tags:
-            keys = [k for k in keys if all(tag in k.tags for tag in tags)]
-
-        return keys
+        return [
+            k
+            for k in keys
+            if (not role or k.role == role)
+            and (not status or k.status == status)
+            and (not tags or all(t in k.tags for t in tags))
+        ]
 
     def update_key(
         self,
@@ -1374,246 +532,96 @@ class EnhancedApiKeyManager:
         updated_by: str | None = None,
         clear_expiry: bool = False,
     ) -> bool:
-        """Apply a partial update to a key's metadata.
-
-        Each ``None`` argument is treated as "leave alone"; non-``None``
-        values overwrite the corresponding field on the key's
-        :class:`ApiKeyMetadata`. The ``metadata`` dict is *merged*
-        rather than replaced so callers can layer additional context
-        without clobbering existing entries. The applied changes are
-        captured in the audit log under ``"key_updated"``.
-
-        Args:
-            key_id: Internal key identifier to update.
-            name: New display name; ``None`` keeps the existing one.
-            description: New description.
-            role: New :class:`ApiKeyRole`.
-            expires_in_days: New TTL in days; converted to an absolute
-                Unix timestamp relative to ``time.time()``.
-            rate_limits: New :class:`RateLimitConfig` (full replacement).
-            quota: New :class:`QuotaConfig` (full replacement).
-            permissions: New :class:`ApiKeyPermissions` (full replacement).
-            tags: New tag list (full replacement).
-            metadata: User metadata patch merged into the existing dict.
-            updated_by: Optional actor recorded in the audit log.
-            clear_expiry: Remove the expiration when true, taking precedence
-                over ``expires_in_days``. False preserves partial-update behavior.
-
-        Returns:
-            bool: ``True`` when the key existed and was updated,
-            ``False`` when no key with the given id is registered.
-        """
+        """Apply a partial update to a managed key's metadata and audit the changes."""
         with self._lock:
             key_meta = self.get_key_by_id(key_id)
             if key_meta is None:
                 return False
-
-            changes = {}
-            if name is not None:
-                key_meta.name = name
-                changes["name"] = name
-            if description is not None:
-                key_meta.description = description
-                changes["description"] = description
+            changes: dict[str, tp.Any] = {}
+            for attr, val, masked in (
+                ("name", name, False),
+                ("description", description, False),
+                ("tags", tags, False),
+                ("rate_limits", rate_limits, True),
+                ("quota", quota, True),
+                ("permissions", permissions, True),
+            ):
+                if val is not None:
+                    setattr(key_meta, attr, val)
+                    changes[attr] = "updated" if masked else val
             if role is not None:
-                key_meta.role = role
-                changes["role"] = role.value
+                key_meta.role, changes["role"] = role, role.value
             if clear_expiry:
-                key_meta.expires_at = None
-                changes["expires_at"] = None
+                key_meta.expires_at, changes["expires_at"] = None, None
             elif expires_in_days is not None:
-                key_meta.expires_at = time.time() + (expires_in_days * 86400)
-                changes["expires_at"] = key_meta.expires_at
-            if rate_limits is not None:
-                key_meta.rate_limits = rate_limits
-                changes["rate_limits"] = "updated"
-            if quota is not None:
-                key_meta.quota = quota
-                changes["quota"] = "updated"
-            if permissions is not None:
-                key_meta.permissions = permissions
-                changes["permissions"] = "updated"
-            if tags is not None:
-                key_meta.tags = tags
-                changes["tags"] = tags
+                key_meta.expires_at = changes["expires_at"] = time.time() + (expires_in_days * 86400)
             if metadata is not None:
                 key_meta.metadata.update(metadata)
                 changes["metadata"] = "updated"
-
-            self._log_audit(
-                action="key_updated",
-                key_id=key_id,
-                actor=updated_by,
-                details=changes,
-                success=True,
-            )
-
-            logger.info(f"Updated API key: {key_id} by {updated_by}")
+            self._log_audit("key_updated", key_id=key_id, actor=updated_by, details=changes)
             self._mark_dirty_and_save()
             return True
 
     def rotate_key(self, key_id: str, rotated_by: str | None = None) -> tuple[str, ApiKeyMetadata] | None:
-        """Issue a fresh secret for an existing key while preserving its metadata.
-
-        Generates a new ``sk-...`` token, replaces the in-memory
-        hashed-key index entry, updates the display prefix and
-        ``last_rotated_at`` timestamp, and audits as ``"key_rotated"``.
-        Lifetime / monthly counters, quotas, permissions and audit
-        history are all preserved so rotation does not reset usage
-        accounting.
-
-        Args:
-            key_id: Internal key identifier to rotate.
-            rotated_by: Optional actor recorded in the audit log.
-
-        Returns:
-            tuple[str, ApiKeyMetadata] | None: ``(new_raw_key, metadata)``
-            when rotation succeeded; ``None`` when no key with the
-            given id is registered. The new raw key must be returned
-            to the caller immediately - only its hash is retained.
-        """
+        """Issue a fresh secret for ``key_id`` while preserving counters, quotas, and permissions."""
         with self._lock:
             old_metadata = self.get_key_by_id(key_id)
             if old_metadata is None:
                 return None
-
             new_raw_key = f"sk-{secrets.token_urlsafe(48)}"
             new_hashed_key = self._hash_key(new_raw_key)
-            old_hashed_key = self._key_id_to_hash.get(key_id)
-            if old_hashed_key:
+            if old_hashed_key := self._key_id_to_hash.get(key_id):
                 if self._reservations.get(key_id):
                     self._retired_key_hashes[old_hashed_key] = key_id
                 del self._keys[old_hashed_key]
-
             old_metadata.hashed_key = new_hashed_key
             old_metadata.key_prefix = new_raw_key[:12] + "..."
             old_metadata.last_rotated_at = time.time()
-
             self._keys[new_hashed_key] = old_metadata
             self._key_id_to_hash[key_id] = new_hashed_key
-
-            self._log_audit(
-                action="key_rotated",
-                key_id=key_id,
-                actor=rotated_by,
-                details={"name": old_metadata.name},
-                success=True,
-            )
-
-            logger.info(f"Rotated API key: {key_id} by {rotated_by}")
+            self._log_audit("key_rotated", key_id=key_id, actor=rotated_by, details={"name": old_metadata.name})
             self._mark_dirty_and_save()
             return new_raw_key, old_metadata
 
     def get_audit_logs(
-        self,
-        limit: int = 100,
-        key_id: str | None = None,
-        action: str | None = None,
+        self, limit: int = 100, key_id: str | None = None, action: str | None = None
     ) -> list[AuditLogEntry]:
-        """Return audit log entries newest-first, optionally filtered.
-
-        Reads from the bounded ``deque`` populated by
-        :meth:`_log_audit`. Filtering happens after reversal so the
-        ``limit`` always counts entries that match the predicates.
-
-        Args:
-            limit: Maximum number of entries to return after filtering.
-                Pass a large value to dump the full window.
-            key_id: When set, keep only entries whose ``key_id`` matches
-                this id (e.g. for per-key audit trails).
-            action: When set, keep only entries whose ``action`` matches
-                exactly (e.g. ``"request_authorized"``,
-                ``"key_revoked"``).
-
-        Returns:
-            list[AuditLogEntry]: Filtered entries ordered from newest to
-            oldest, truncated to ``limit``.
-        """
-        logs = list(reversed(self._audit_log))
-
-        if key_id:
-            logs = [log for log in logs if log.key_id == key_id]
-        if action:
-            logs = [log for log in logs if log.action == action]
-
-        return logs[:limit]
+        """Return newest-first audit log entries, optionally filtered by ``key_id`` and ``action``."""
+        return [
+            e
+            for e in reversed(self._audit_log)
+            if (not key_id or e.key_id == key_id) and (not action or e.action == action)
+        ][:limit]
 
     def get_statistics(self) -> dict[str, tp.Any]:
-        """Aggregate per-key counters into a server-wide statistics blob.
-
-        Walks every registered key under the manager lock to compute
-        lifecycle counts (active / suspended / revoked / expired),
-        cumulative request and token totals, and a per-role breakdown.
-        Useful for emission via the ``/admin/stats`` endpoint and for
-        the periodic snapshot persisted by :class:`AuthStorage`.
-
-        Returns:
-            dict[str, Any]: Aggregate statistics with the following keys:
-            ``total_keys``, ``active_keys``, ``suspended_keys``,
-            ``revoked_keys``, ``expired_keys``,
-            ``total_requests_all_keys``, ``total_tokens_all_keys``,
-            ``keys_by_role`` (``role_name -> count``),
-            ``audit_log_entries``.
-        """
+        """Return aggregate key counts, cumulative request/token totals, and role breakdown."""
         with self._lock:
-            total_keys = len(self._keys)
-            active_keys = sum(1 for k in self._keys.values() if k.status == ApiKeyStatus.ACTIVE)
-            suspended_keys = sum(1 for k in self._keys.values() if k.status == ApiKeyStatus.SUSPENDED)
-            revoked_keys = sum(1 for k in self._keys.values() if k.status == ApiKeyStatus.REVOKED)
-            expired_keys = sum(1 for k in self._keys.values() if k.is_expired())
-
-            total_requests = sum(k.total_requests for k in self._keys.values())
-            total_tokens = sum(k.total_prompt_tokens + k.total_completion_tokens for k in self._keys.values())
-
-            keys_by_role = defaultdict(int)
-            for k in self._keys.values():
-                keys_by_role[k.role.value] += 1
-
-        return {
-            "total_keys": total_keys,
-            "active_keys": active_keys,
-            "suspended_keys": suspended_keys,
-            "revoked_keys": revoked_keys,
-            "expired_keys": expired_keys,
-            "total_requests_all_keys": total_requests,
-            "total_tokens_all_keys": total_tokens,
-            "keys_by_role": dict(keys_by_role),
-            "audit_log_entries": len(self._audit_log),
-        }
+            vals = list(self._keys.values())
+            by_role: dict[str, int] = defaultdict(int)
+            for k in vals:
+                by_role[k.role.value] += 1
+            return {
+                "total_keys": len(vals),
+                "active_keys": sum(k.status == ApiKeyStatus.ACTIVE for k in vals),
+                "suspended_keys": sum(k.status == ApiKeyStatus.SUSPENDED for k in vals),
+                "revoked_keys": sum(k.status == ApiKeyStatus.REVOKED for k in vals),
+                "expired_keys": sum(k.is_expired() for k in vals),
+                "total_requests_all_keys": sum(k.total_requests for k in vals),
+                "total_tokens_all_keys": sum(k.total_prompt_tokens + k.total_completion_tokens for k in vals),
+                "keys_by_role": dict(by_role),
+                "audit_log_entries": len(self._audit_log),
+            }
 
     def get_persisted_statistics(self) -> dict[str, tp.Any]:
-        """Return the last aggregate statistics snapshot written to disk.
-
-        :meth:`_save_to_storage` persists :meth:`get_statistics` on every
-        flush; this exposes that snapshot (e.g. to inspect the totals as of the
-        previous run before the in-memory state diverges).
-
-        Returns:
-            dict[str, tp.Any]: The saved statistics blob, or ``{}`` when
-            persistence is disabled or nothing has been saved yet.
-        """
-        if not self.storage:
-            return {}
-        return self.storage.load_usage_stats()
+        """Return the last usage statistics snapshot written to disk, or ``{}``."""
+        return self.storage.load_usage_stats() if self.storage else {}
 
     def clear_persisted_data(self) -> None:
-        """Delete every persisted auth file (keys, audit logs, statistics).
-
-        Intended for explicit factory resets. Only on-disk state is removed;
-        the in-memory keys keep serving until the process restarts, and the
-        next flush will rewrite the files from memory. No-op when persistence
-        is disabled.
-        """
-        if not self.storage:
-            return
-        self.storage.clear_all()
+        """Delete all persisted auth files (keys, audit logs, usage statistics)."""
+        if self.storage:
+            self.storage.clear_all()
 
     @property
     def enabled(self) -> bool:
-        """Whether API key management is active.
-
-        Returns:
-            bool: ``True`` when keys are required (``require_api_key`` is
-            set) or when at least one key has been registered.
-        """
+        """Whether API key management is active."""
         return self.require_api_key or bool(self._keys)

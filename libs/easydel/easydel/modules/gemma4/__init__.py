@@ -12,18 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gemma4 model implementation for EasyDeL.
-
-Gemma4 extends Gemma3 with:
-- Per-layer input embeddings
-- KV sharing across layers
-- Mixture of Experts (MoE) blocks
-- V-normalization (without learnable scale)
-- Key-equals-value attention (k_eq_v)
-- Different head dimensions for global vs local layers
-- Double-wide MLP for KV-shared layers
-- Per-layer scalar weighting
-"""
+"""Gemma4 model implementation for EasyDeL."""
 
 from .gemma4_configuration import Gemma4Config, Gemma4TextConfig, Gemma4VisionConfig
 from .modeling_gemma4 import (

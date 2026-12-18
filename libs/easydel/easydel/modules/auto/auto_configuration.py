@@ -11,23 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Auto-discovery utilities for EasyDeL configurations and shard/gather plans.
 
-This module exposes:
-
-- :func:`get_modules_by_type` — resolve ``(config_cls, module_cls)`` from a
-  registered ``model_type`` and :class:`TaskType`.
-- :func:`infer_task_from_config` — infer a :class:`TaskType` from an already-loaded
-  HuggingFace configuration mapping or object.
-- :func:`infer_task_from_hf_config` — read a HuggingFace ``config.json`` (local
-  or hub) and infer its :class:`TaskType`.
-- :func:`normalize_task` — normalize loose strings/aliases to :class:`TaskType`.
-- :class:`AutoEasyDeLConfig` — load the correct ``EasyDeLBaseConfig`` subclass
-  for a HuggingFace identifier or local path.
-- :class:`AutoShardAndGatherFunctions` — build per-leaf shard/gather closures
-  from a config, a lazy-initialized module, or raw params + mesh; used to move
-  HF/PyTorch tensors onto the JAX device mesh and back.
-"""
+"""Auto-discovery utilities for EasyDeL configurations and shard/gather plans."""
 
 import json
 import typing as tp
@@ -52,9 +37,6 @@ from easydel.utils.instrumentation import phase_timer
 from easydel.utils.traversals import flatten_dict, unflatten_dict
 
 logger = get_logger(name=__name__)
-
-# Tagged variant of the shared phase timer; preserves the prior log prefix
-# (``[AutoShardAndGatherFunctions] ...``) at every existing call site.
 _shardgen_phase = partial(phase_timer, tag="AutoShardAndGatherFunctions")
 
 
@@ -62,25 +44,7 @@ def get_modules_by_type(
     model_type: str,
     task_type: TaskType,
 ) -> tuple[type[EasyDeLBaseConfig], type[EasyDeLBaseModule] | tp.Any]:
-    """Resolve a registered ``(config, module)`` pair for ``(model_type, task)``.
-
-    Looks the registration up in :data:`easydel.infra.factory.registry`, the
-    same registry populated by :func:`register_config` and
-    :func:`register_module` decorators on each model file.
-
-    Args:
-        model_type (str): HuggingFace-style ``model_type`` string (e.g.
-            ``"llama"``, ``"deepseek_v3"``).
-        task_type (TaskType): Task slot to fetch (``CAUSAL_LM``,
-            ``SEQUENCE_CLASSIFICATION``, …).
-
-    Returns:
-        tuple: ``(config_cls, module_cls)`` — for example,
-        ``(LlamaConfig, LlamaForCausalLM)``.
-
-    Raises:
-        KeyError: If no registration exists for the requested pair.
-    """
+    """Resolve the registered ``(config_cls, module_cls)`` pair for ``(model_type, task_type)``."""
     registred_module = registry.get_module_registration(
         task_type=task_type,
         model_type=model_type,
@@ -89,21 +53,7 @@ def get_modules_by_type(
 
 
 def is_flatten(pytree: dict):
-    """Detect whether ``pytree`` is in the flattened-keys form used here.
-
-    The shard/gather code paths above represent pytrees in two equivalent
-    layouts: nested dicts (``{"layers": {"0": {"q_proj": ...}}}``) and
-    flattened dicts whose keys are tuples of path components
-    (``{("layers", "0", "q_proj"): ...}``). The check inspects the first key
-    only — both flatten / unflatten in this module guarantee homogeneous keys.
-
-    Args:
-        pytree (dict): Either a nested or flattened pytree dict.
-
-    Returns:
-        bool: ``True`` if the first key is a ``tuple`` (flattened form),
-        ``False`` otherwise.
-    """
+    """Return True if ``pytree`` uses tuple-keyed flattened paths."""
     mpl = next(iter(pytree.keys()))
     return True if isinstance(mpl, tuple) else False
 
@@ -148,26 +98,7 @@ def infer_task_from_config(
     *,
     conditional_generation_task: TaskType = TaskType.IMAGE_TEXT_TO_TEXT,
 ) -> TaskType | None:
-    """Infer a registry task from an already-loaded HuggingFace configuration.
-
-    Examines all architectures as well as ``model_type`` and
-    ``is_encoder_decoder`` without loading weights, executing remote code, or
-    accessing the network. Specific multimodal/speech families take precedence
-    over generic language-model architecture names and encoder-decoder flags.
-
-    Args:
-        config: A configuration mapping or an object such as ``PretrainedConfig``.
-        conditional_generation_task: Task for an otherwise ambiguous
-            ``ForConditionalGeneration`` architecture. Defaults to image-to-text
-            for compatibility with ``infer_task_from_hf_config``. Conversion
-            callers that historically treated this ambiguous name as a causal
-            LM may pass ``TaskType.CAUSAL_LM``; specific families and explicit
-            encoder-decoder configurations are unaffected.
-
-    Returns:
-        Inferred registry ``TaskType``, or ``None`` when no supported task can
-        be identified. Callers may apply their own causal-LM fallback.
-    """
+    """Infer a registry ``TaskType`` from an already-loaded HuggingFace configuration."""
     get = config.get if isinstance(config, Mapping) else lambda name, default=None: getattr(config, name, default)
     architectures = get("architectures", None) or []
     if isinstance(architectures, str):
@@ -175,7 +106,6 @@ def infer_task_from_config(
     joined = " ".join(str(architecture) for architecture in architectures).lower()
     model_type = str(get("model_type", "") or "").lower()
 
-    # Explicit tower/task architectures must win over dual-encoder family defaults.
     if "forimageclassification" in joined:
         return TaskType.IMAGE_CLASSIFICATION
     if "cliptextmodelwithprojection" in joined:
@@ -219,25 +149,8 @@ def infer_task_from_config(
 
 
 def infer_task_from_hf_config(model_name_or_path: str) -> TaskType | None:
-    """Infer task type from HuggingFace model config without downloading the model.
-
-    Fetches the config.json from HuggingFace Hub and determines the task type
-    based on the model architecture. Supports gated models through HF authentication.
-
-    Args:
-        model_name_or_path: HuggingFace model ID or local path
-
-    Returns:
-        Inferred TaskType, or None if unable to determine (will trigger fallback to CAUSAL_LM)
-
-    Example:
-        >>> infer_task_from_hf_config("meta-llama/Llama-2-7b")
-        <TaskType.CAUSAL_LM: 'causal-language-model'>
-        >>> infer_task_from_hf_config("Qwen/Qwen2-VL-7B")
-        <TaskType.IMAGE_TEXT_TO_TEXT: 'image-text-to-text'>
-    """
+    """Read ``config.json`` from a local path or HuggingFace Hub and infer its ``TaskType``."""
     try:
-        # Try loading from local path first
         local_path = ePath(model_name_or_path)
         if local_path.is_dir():
             config_file = local_path / "config.json"
@@ -249,7 +162,6 @@ def infer_task_from_hf_config(model_name_or_path: str) -> TaskType | None:
                 )
                 return None
         else:
-            # Try using huggingface_hub first (handles authentication for gated models)
             try:
                 from huggingface_hub import hf_hub_download
 
@@ -260,7 +172,6 @@ def infer_task_from_hf_config(model_name_or_path: str) -> TaskType | None:
                 )
                 config = json.loads(ePath(config_path).read_text())
             except Exception as hf_error:
-                # Fallback to requests (for non-gated models)
                 try:
                     import requests
                 except ImportError:
@@ -277,7 +188,6 @@ def infer_task_from_hf_config(model_name_or_path: str) -> TaskType | None:
                     response.raise_for_status()
                     config = response.json()
                 except requests.exceptions.RequestException as req_error:
-                    # Check if it's a gated model (401 error)
                     if "401" in str(hf_error) or "gated" in str(hf_error).lower():
                         logger.warning(
                             f"Cannot access config for {model_name_or_path}: Model is gated and requires authentication. "
@@ -306,43 +216,11 @@ def infer_task_from_hf_config(model_name_or_path: str) -> TaskType | None:
 
 
 class AutoEasyDeLConfig:
-    """Factory class for automatically loading EasyDeL model configurations.
-
-    Provides ``from_pretrained`` to load a model config from a HuggingFace Hub
-    identifier or local checkpoint path, automatically resolving the correct
-    config class based on the model type and task. Supports auto-binding of
-    task types from model architectures, sharding configuration, and
-    conversion from PyTorch configs.
-
-    Example::
-
-        config = AutoEasyDeLConfig.from_pretrained(
-            "meta-llama/Llama-2-7b",
-            sharding_axis_dims=(1, 1, -1, 1, 1, 1),
-        )
-    """
+    """Factory for loading registered EasyDeL model configurations."""
 
     @staticmethod
     def bind_model_task(model_task: TaskType, architectures: list[str] | str):
-        """Resolve ``TaskType.AUTO_BIND`` to the concrete task of an EasyDeL class.
-
-        When ``model_task`` is :attr:`TaskType.AUTO_BIND`, looks up the named
-        architecture in the top-level ``easydel`` namespace and returns its
-        ``_model_task``. Otherwise returns ``model_task`` unchanged.
-
-        Args:
-            model_task (TaskType): Requested task. ``AUTO_BIND`` triggers lookup;
-                any other value is returned as-is.
-            architectures (list[str] | str): HF architecture name(s) from the
-                model config. A list must contain exactly one entry.
-
-        Returns:
-            TaskType: The resolved task type.
-
-        Raises:
-            AssertionError: If ``architectures`` is a list of length != 1, or
-                if the architecture name cannot be resolved on ``easydel``.
-        """
+        """Resolve ``TaskType.AUTO_BIND`` to the concrete task of the named EasyDeL class."""
         if model_task == TaskType.AUTO_BIND:
             if isinstance(architectures, list):
                 assert len(architectures) == 1, "AutoBind is not supported for multi architecture loading!"
@@ -369,68 +247,7 @@ class AutoEasyDeLConfig:
         trust_remote_code: bool | None = None,
         **kwargs,
     ) -> EasyDeLBaseConfig:
-        """Load and finalize an :class:`EasyDeLBaseConfig` for a HF identifier or local path.
-
-        Pipeline:
-
-        1. Read the upstream HF ``config.json`` (via ``EasyDeLBaseConfig`` or
-           ``transformers.AutoConfig``, depending on ``from_torch``).
-        2. Cross-check against the ``trust_remote_code`` HF config in case the
-           dynamic ``model_type`` differs from the static one.
-        3. Resolve ``model_task`` (``AUTO_BIND`` infers it from
-           ``architectures[0]``; otherwise the value is honoured as-is).
-        4. Look up the registered EasyDeL config class via
-           :func:`get_modules_by_type` and reload through it so
-           model-specific defaults run.
-        5. Apply ``add_basic_configurations`` to attach the mesh / sharding
-           layout, then splat ``**kwargs`` as attribute overrides.
-
-        Args:
-            pretrained_model_name_or_path (str): HF Hub repo id or local
-                directory containing a ``config.json``.
-            sharding_axis_dims (Sequence[int], optional): Mesh shape across
-                ``(pp, dp, fsdp, ep, tp, sp)``. Defaults to
-                ``(1, 1, -1, 1, 1, 1)``.
-            sharding_dcn_axis_dims (Sequence[int] | None, optional): Optional
-                outer DCN mesh shape. Defaults to ``None``.
-            sharding_axis_names (Sequence[str], optional): Axis names paired
-                with ``sharding_axis_dims``.
-            partition_axis (PartitionAxis | None, optional): Per-tensor
-                sharding policy; default :class:`PartitionAxis` is used when
-                ``None``.
-            backend (EasyDeLBackends | None, optional): Custom-kernel backend
-                hint forwarded to the config.
-            platform (EasyDeLPlatforms | None, optional): Target platform
-                hint forwarded to the config.
-            model_task (TaskType, optional): Task slot to register against.
-                ``AUTO_BIND`` triggers architecture-based inference. Defaults
-                to ``TaskType.AUTO_BIND``.
-            from_torch (bool, optional): Bypass the EasyDeL config registry and
-                read with ``transformers.AutoConfig`` directly. Defaults to
-                ``False``.
-            trust_remote_code (bool | None, optional): Whether ``transformers`` may execute Python code shipped
-                with the Hub repo (``auto_map``) while cross-checking the config. ``None`` is treated as
-                ``False``. When given explicitly it is also recorded on the returned config. Defaults to ``None``.
-            **kwargs: Additional attributes copied onto the resulting config
-                via ``setattr`` (overrides any value set above). Hub options
-                ``subfolder``, ``cache_dir``, ``force_download``, ``local_files_only``,
-                ``token``, ``revision`` and ``proxies`` are forwarded to each
-                configuration-loading stage, but are not stored as config attributes.
-
-        Returns:
-            EasyDeLBaseConfig: The fully resolved, mesh-aware model config.
-
-        Note:
-            Step 1 reads ``model_type`` and ``architectures`` off the raw JSON
-            rather than instantiating the generic base config, because picking
-            the concrete class only needs those two strings. Instantiating the
-            base config first ran ``transformers``' generic validators against a
-            model-SPECIFIC config -- DeepSeek-V4's ``mlp_layer_types`` is
-            ``["hash_moe", ...]``, which the generic ``validate_layer_type``
-            rejects, so EasyDeL could not read back a config it had just
-            written. The class resolved in step 4 loads it properly, with the
-            family's own validation.
-        """
+        """Load and configure the registered :class:`EasyDeLBaseConfig` for a repo or path."""
         if pretrained_model_name_or_path is not None and not isinstance(pretrained_model_name_or_path, str):
             pretrained_model_name_or_path = str(pretrained_model_name_or_path)
         _caller_partition_axis = partition_axis
@@ -438,8 +255,6 @@ class AutoEasyDeLConfig:
             partition_axis = PartitionAxis()
         from transformers import AutoConfig
 
-        # Every resolution stage must read the same checkpoint metadata. In
-        # particular, a root config must never shadow a selected subfolder.
         config_loading_kwargs = {
             name: kwargs[name]
             for name in ("subfolder", "cache_dir", "force_download", "local_files_only", "token", "revision", "proxies")
@@ -463,10 +278,6 @@ class AutoEasyDeLConfig:
             return bool(candidate) and any(candidate in models for models in registry.task_registry.values())
 
         if not _registered(model_type):
-            # Generic base-class loads can lose the concrete model_type
-            # (nested-config models like dbrx serialize sub-configs whose
-            # model_type is empty); the raw config.json field is
-            # authoritative for natively-saved checkpoints.
             try:
                 from transformers import PretrainedConfig
 
@@ -486,11 +297,6 @@ class AutoEasyDeLConfig:
             ovo_model_type: str = hf_config.model_type
 
             if model_type != ovo_model_type and not _registered(model_type):
-                # Trust the transformers resolution only when the native
-                # lookup would fail anyway: transformers can remap types
-                # EasyDeL supports natively (e.g. v5.5 resolves a saved
-                # "mistral" config to MinistralConfig/"ministral", which
-                # would break the registry lookup below).
                 model_type = ovo_model_type
                 config = hf_config
                 architectures = hf_config.architectures
@@ -498,7 +304,6 @@ class AutoEasyDeLConfig:
             ...
 
         if isinstance(model_task, str) and not isinstance(model_task, TaskType):
-            # Accept loose task strings ("causal_lm", "seq2seq", ...) as documented by ``normalize_task``.
             try:
                 model_task = TaskType(model_task)
             except ValueError:
@@ -507,8 +312,6 @@ class AutoEasyDeLConfig:
                     raise ValueError(f"Unknown model_task {model_task!r}.") from None
                 model_task = resolved_task
         if model_task == TaskType.AUTO_BIND:
-            # Infer from the metadata already resolved with the selected Hub
-            # options rather than reading the checkpoint root again.
             model_task = infer_task_from_config(config if config is not None else config_dict) or TaskType.CAUSAL_LM
         config_class = get_modules_by_type(
             model_type,
@@ -592,22 +395,7 @@ def place_leaf_on_sharding(
     *,
     from_host: bool | None = None,
 ) -> jax.Array:
-    """Place one checkpoint leaf on ``target``.
-
-    On multi-process runs a leaf that is local to this process (a host array, or a device array living on one local
-    device) is assembled from host memory one addressable shard at a time. ``jax.device_put`` of such a leaf onto a
-    global sharding lowers to an identity program whose temporaries can exceed HBM for vocab-sized tensors
-    (issue #290); building from host never puts the full tensor on any device.
-
-    Args:
-        x: Array-like leaf.
-        target: Destination sharding.
-        from_host: Force (``True``) or skip (``False``) the host-assembly path; ``None`` uses it exactly when the
-            run spans several processes and ``x`` is not already a global array.
-
-    Returns:
-        The leaf placed on ``target``.
-    """
+    """Place a single checkpoint leaf onto ``target``, assembling from host on multi-process runs."""
     if from_host is None:
         is_global = isinstance(x, jax.Array) and not x.is_fully_addressable
         from_host = jax.process_count() > 1 and not is_global
@@ -621,95 +409,27 @@ def _shard_gather_fns_from_named_shardings(
     named_shardings: tp.Any,
     mesh: MeshLike,
 ) -> tuple[tp.Any, tp.Any]:
-    """Build per-leaf shard/gather closures from a tree of ``NamedShardings``.
-
-    MPMD-safe analogue of :func:`spectrax.make_shard_and_gather_fns`: the
-    spectrax helper rebinds every leaf to the *full* mesh inside its
-    ``_named`` wrapper, which collapses per-stage submeshes.  This helper
-    trusts the per-leaf NamedShardings as-is, so PP placements (where each
-    leaf may live on a different submesh) survive.
-    """
+    """Build MPMD-safe per-leaf shard/gather closures preserving per-stage ``NamedSharding`` submeshes."""
     replicated = replicated_named_sharding(mesh)
 
     def _resolve_target(ns):
-        """Pick the placement to use for one leaf of the sharding tree.
-
-        Args:
-            ns: The leaf entry from the input ``named_shardings`` tree —
-                typically a ``jax.sharding.NamedSharding``, ``None``, or a
-                ``SingleDeviceSharding``.
-
-        Returns:
-            jax.sharding.NamedSharding: ``ns`` unchanged when it is already a
-            ``NamedSharding`` (preserves any PP-stage submesh placement);
-            otherwise a fully replicated sharding over ``mesh``.
-        """
-        # NamedSharding -> trust it (PP-stage submesh preserved).
-        # None / SingleDeviceSharding / anything else -> replicate to the mesh.
         return ns if isinstance(ns, jax.sharding.NamedSharding) else replicated
 
     def _make_shard(ns):
-        """Build a per-leaf shard closure that ``device_put``s to ``ns``.
-
-        Args:
-            ns: The leaf entry from the sharding tree, forwarded to
-                :func:`_resolve_target` to derive the actual placement.
-
-        Returns:
-            Callable[[Any], Any]: A function ``_shard(x)`` that calls
-            ``jax.device_put(x, target)`` when ``x`` looks like an array
-            (has a ``shape`` attribute) and returns ``x`` unchanged
-            otherwise.
-        """
         target = _resolve_target(ns)
 
         def _shard(x, _ns=target):
-            """Shard one parameter onto the resolved target placement.
-
-            Args:
-                x: A parameter leaf (array or anything else).
-                _ns: Bound default — the resolved target NamedSharding.
-
-            Returns:
-                The array placed on ``_ns``, or ``x`` unchanged if it is
-                not array-like (no ``shape`` attribute).
-            """
             if not hasattr(x, "shape"):
                 return x
             return place_leaf_on_sharding(x, _ns)
 
-        # Signal to StateDictConverter that this shard closure slices host
-        # NumPy arrays directly onto the target sharding without an
-        # intermediate unsharded copy on device 0.
         _shard._accepts_host_array = True  # type: ignore[attr-defined]
         return _shard
 
     def _make_gather(ns):
-        """Build a per-leaf gather closure that replicates onto the full mesh.
-
-        Args:
-            ns: The leaf entry from the sharding tree (ignored — every gather
-                replicates to the full mesh).
-
-        Returns:
-            Callable[[Any], Any]: A function ``_gather(x)`` that calls
-            ``jax.device_put(x, replicated)`` for array-like inputs and
-            returns ``x`` unchanged otherwise.
-        """
-        # Always replicate to the full mesh on gather, regardless of input sharding.
         del ns
 
         def _gather(x, _r=replicated):
-            """Gather one parameter back to the fully replicated mesh sharding.
-
-            Args:
-                x: A parameter leaf (array or anything else).
-                _r: Bound default — the fully replicated NamedSharding.
-
-            Returns:
-                The array placed on ``_r``, or ``x`` unchanged if it is
-                not array-like (no ``shape`` attribute).
-            """
             return jax.device_put(x, _r) if hasattr(x, "shape") else x
 
         return _gather
@@ -730,28 +450,7 @@ def _add_parameter_collection_aliases(fns: Mapping[tp.Any, tp.Any]) -> dict[tp.A
 
 
 class AutoShardAndGatherFunctions:
-    """Factory of per-leaf shard / gather closures for an EasyDeL model.
-
-    Used during checkpoint loading to move HF / PyTorch tensors onto the JAX
-    device mesh (``shard_fns``) and during checkpoint saving / extraction to
-    pull them back to the host (``gather_fns``). The closures are organised in
-    a pytree mirroring the model's parameter pytree, optionally flattened to a
-    ``{(path,): fn}`` dict via :func:`is_flatten`.
-
-    Three entry points cover the common loading flows:
-
-    * :meth:`from_config` — given an :class:`EasyDeLBaseConfig`, performs a
-      full ``module.lazy_init`` to derive shapes/shardings (slow on large
-      models but the most common path).
-    * :meth:`from_model` — cheap path when a ``lazy_init`` already happened;
-      resolves the intended metadata-driven ``NamedSharding`` for each
-      Variable, preserving pipeline-stage submeshes (MPMD-safe).
-    * :meth:`from_params` — derive from raw params + a mesh, replicating
-      every leaf with a default ``PartitionSpec()``.
-
-    See also :func:`_shard_gather_fns_from_named_shardings` for the MPMD-aware
-    builder used internally.
-    """
+    """Factory building per-leaf shard and gather closures for EasyDeL models."""
 
     @classmethod
     def from_config(
@@ -761,26 +460,7 @@ class AutoShardAndGatherFunctions:
         model_task: TaskType = TaskType.CAUSAL_LM,
         depth_target: list[str] | None = None,
     ):
-        """
-        Generates shard and gather functions based on a provided `EasyDeLBaseConfig` object.
-
-        Args:
-            config: An `EasyDeLBaseConfig` object containing the model configuration.
-            flatten: Whether to flatten the shard and gather functions. Defaults to True.
-                        model_task (TaskType): Task type of model load and find.
-            depth_target: Pad the sharding to depth, for example make {params:tensor} with
-                depth_target = ["row"] to {row:{params:tensor}}. Defaults to None.
-
-        Returns:
-            A tuple containing the shard and gather functions.
-
-        Note:
-            This performs a full ``module.lazy_init`` to derive parameter
-            shapes. For large models that lazy_init dominates the cost
-            (often minutes for 27B+). If you already have a lazy-initialized
-            model instance, prefer :meth:`from_model` to avoid the duplicate
-            traversal.
-        """
+        """Generate shard and gather functions via ``module.lazy_init`` from ``config``."""
         _, module = get_modules_by_type(config.model_type, model_task)
         with _shardgen_phase("from_config: module.lazy_init"):
             model = module.lazy_init(config=config, rngs=spx.Rngs(0))
@@ -792,18 +472,7 @@ class AutoShardAndGatherFunctions:
         model: EasyDeLBaseModule,
         flatten: bool = True,
     ):
-        """Derive shard/gather functions from an already lazy-initialized model.
-
-        This is the cheap path used by ``from_pretrained`` after it has
-        already paid the lazy_init cost — it avoids running ``lazy_init`` a
-        second time just to compute parameter shapes.
-
-        Uses the MPMD-aware path: resolve the model's metadata-derived
-        sharding tree instead of reading the lazy arrays' current placement.
-        Lazy-initialized parameters commonly start on a single default device,
-        and using that live placement would make checkpoint loading keep large
-        weights unsharded.
-        """
+        """Derive MPMD-aware shard/gather functions from an already lazy-initialized model."""
         with _shardgen_phase("from_model: resolve_sharding_for_tree"):
             named_shardings = model.resolve_sharding_for_tree(model.graphstate_shape).raw()
         with _shardgen_phase("from_model: build per-leaf shard/gather fns"):
@@ -822,16 +491,7 @@ class AutoShardAndGatherFunctions:
 
     @staticmethod
     def from_params(params, mesh):
-        """
-        Generates shard and gather functions directly from model parameters and a mesh.
-
-        Args:
-            params: The model parameters (pytree) to generate functions for.
-            mesh: The JAX device mesh to use for sharding.
-
-        Returns:
-            A tuple containing the shard and gather functions.
-        """
+        """Generate replicated shard and gather functions directly from ``params`` and ``mesh``."""
         partition_specs = jax.tree_util.tree_map(lambda x: PartitionSpec() if hasattr(x, "shape") else None, params)
         return make_shard_and_gather_fns(
             partition_specs=partition_specs,
@@ -854,23 +514,7 @@ class AutoShardAndGatherFunctions:
         from_torch: bool = False,
         trust_remote_code: bool = False,
     ) -> tuple[Mapping[str, Callable], Mapping[str, Callable]]:
-        """
-        Generates shard and gather functions based on a pretrained model name or path.
-
-        Args:
-            pretrained_model_name_or_path: The name or path of the pretrained model.
-            sharding_axis_dims: The dimensions of the sharding axes. Defaults to (1, 1, -1, 1, 1, 1).
-            sharding_axis_names: The names of the sharding axes. Defaults to ("pp", "dp", "fsdp",  "ep", "tp", "sp").
-            partition_axis (PartitionAxis) : PartitionAxis is new module used for partitioning arrays in easydel.
-            backend: The backend to use for custom kernels. Defaults to None.
-            flatten: Whether to flatten the shard and gather functions. Defaults to True.
-            config_kwargs: Additional keyword arguments to pass to the `AutoEasyDeLConfig` constructor. Defaults to None.
-                        model_task (TaskType): Task type of model load and find.
-                        from_torch: should config be loaded from torch models or not.
-            trust_remote_code (bool): whenever to trust remote code loaded from HF.
-        Returns:
-            A tuple containing the shard and gather functions.
-        """
+        """Generate shard and gather functions for a pretrained model name or path."""
         if pretrained_model_name_or_path is not None and not isinstance(pretrained_model_name_or_path, str):
             pretrained_model_name_or_path = str(pretrained_model_name_or_path)
         cfg_kwargs = dict(config_kwargs) if config_kwargs is not None else {}

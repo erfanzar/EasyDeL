@@ -71,3 +71,97 @@ def test_compat_wrapper_forwards_metadata_exactness_flag():
             return False
 
     assert _DropFieldsShardedSource(Inexact([{"id": 1}]), ["x"]).delivers_all_metadata_rows is False
+
+
+def test_dataclass_transforms_are_hashable_immutable_and_generator_safe():
+    import dataclasses
+    import pickle
+
+    from easydel.data.transforms.base import ChainedTransform
+    from easydel.data.transforms.field_ops import (
+        AddField,
+        CombineFields,
+        DropFields,
+        ExtractField,
+        RenameFields,
+        SelectFields,
+    )
+    from easydel.data.transforms.filter_ops import FilterByField, FilterNonEmpty, FilterTransform
+    from easydel.data.transforms.map_ops import MapField, MapTransform
+
+    sf1 = SelectFields(["a", "b"])
+    sf2 = SelectFields(["b", "a"])
+    assert sf1 == sf2
+    assert hash(sf1) == hash(sf2)
+    assert pickle.loads(pickle.dumps(sf1)) == sf1
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        sf1.fields = ["x"]  # type: ignore[misc]
+    assert dataclasses.replace(SelectFields(k for k in ["a", "b"]))({"a": 1, "b": 2, "c": 3}) == {"a": 1, "b": 2}
+
+    df1 = DropFields(["a", "b"])
+    df2 = DropFields(["b", "a"])
+    assert df1 == df2
+    assert hash(df1) == hash(df2)
+    assert dataclasses.replace(DropFields(k for k in ["a"]))({"a": 1, "b": 2}) == {"b": 2}
+
+    mf1 = MapField("x", str.upper, None)
+    mf2 = MapField("x", str.upper, "x")
+    assert mf1 == mf2
+    assert hash(mf1) == hash(mf2)
+    assert dataclasses.replace(mf1, output_field="y")({"x": "hi"}) == {"x": "hi", "y": "HI"}
+
+    for transform in (
+        ChainedTransform([]),
+        RenameFields({"a": "b"}),
+        ExtractField("a", "b", default=[]),
+        CombineFields(["a"], "b"),
+        AddField("a", {"k": 1}),
+        FilterTransform(bool),
+        FilterByField("a", bool),
+        FilterNonEmpty(["a"]),
+        MapTransform(dict),
+    ):
+        hash(transform)
+
+
+def test_delegating_source_blocks_len_and_estimated_length_on_filtering():
+    from easydel.data.execution.pipeline import _ParallelTransformedShardedSource
+    from easydel.data.transforms.filter_ops import FilterTransform
+
+    class _EstimatedRows(_Rows):
+        @property
+        def estimated_length(self) -> int:
+            return len(self._rows)
+
+    source = _EstimatedRows([{"id": i} for i in range(6)])
+    filtered = source.filter(lambda row: row["id"] % 2 == 0)
+    assert filtered.estimated_length is None
+    with pytest.raises(TypeError):
+        len(filtered)
+
+    parallel = _ParallelTransformedShardedSource(source, FilterTransform(lambda row: row["id"] % 2 == 0), num_workers=1)
+    assert parallel.estimated_length is None
+    with pytest.raises(TypeError):
+        len(parallel)
+
+    renamed = source.rename_fields({"id": "k"})
+    assert renamed.estimated_length == 6
+    assert len(renamed) == 6
+
+
+def test_json_sharded_source_clamps_negative_open_shard_at_row(tmp_path):
+    import json
+
+    from easydel.data.sources.base import JsonShardedSource
+
+    list_path = tmp_path / "list.json"
+    obj_path = tmp_path / "obj.json"
+    list_path.write_text(json.dumps([{"id": 0}, {"id": 1}, {"id": 2}]))
+    obj_path.write_text(json.dumps({"id": 99}))
+
+    assert list(JsonShardedSource(str(list_path), jsonl=False).open_shard_at_row(str(list_path), -1)) == [
+        {"id": 0},
+        {"id": 1},
+        {"id": 2},
+    ]
+    assert list(JsonShardedSource(str(obj_path), jsonl=False).open_shard_at_row(str(obj_path), -1)) == [{"id": 99}]
