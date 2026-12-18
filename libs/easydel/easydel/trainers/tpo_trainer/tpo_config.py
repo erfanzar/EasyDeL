@@ -53,6 +53,18 @@ class TPOConfig(DPOConfig):
             self.loss_type = self.loss_type[0]
         if self.loss_type not in {"sigmoid", "hinge", "ipo", "tpo-l"}:
             raise ValueError("TPO `loss_type` must be one of 'sigmoid', 'hinge', 'ipo', or 'tpo-l'.")
+        if (
+            self.use_weighting
+            or self.loss_weights is not None
+            or self.ld_alpha is not None
+            or self.f_divergence_type != "reverse_kl"
+            or self.rpo_alpha is not None
+            or self.sync_ref_model
+        ):
+            raise ValueError(
+                "TPO does not support DPO use_weighting, loss_weights, ld_alpha, alternative f_divergence_type, "
+                "rpo_alpha or sync_ref_model."
+            )
         if self.beta <= 0.0:
             raise ValueError(f"`beta` must be positive; got {self.beta}.")
         if self.tpo_alpha < 0.0:

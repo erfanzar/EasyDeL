@@ -451,9 +451,10 @@ class DistillationConfig(TrainingArguments):
             quantization_block: Legacy alias for the quantization group
                 size.
         """
-        if self.completion_only_loss is not None:
-            self.assistant_only_loss = bool(self.completion_only_loss)
-        self.completion_only_loss = bool(self.assistant_only_loss)
+        from ..training_utils import resolve_mask_prompt
+
+        self.assistant_only_loss = resolve_mask_prompt(self)
+        self.completion_only_loss = self.assistant_only_loss
         if self.teacher_model_revision is not None:
             raise ValueError("`teacher_model_revision` is not used by EasyDeL trainers; pass an initialized teacher.")
         if self.lmbda != 0.0:
@@ -471,6 +472,8 @@ class DistillationConfig(TrainingArguments):
         self.loss_top_k = int(self.loss_top_k)
         if self.loss_top_k < 0:
             raise ValueError("`loss_top_k` must be non-negative.")
+        if self.loss_top_k == 1 and not self.loss_add_tail:
+            raise ValueError("`loss_top_k=1` requires `loss_add_tail=True` to avoid a zero distillation loss.")
         if self.loss_add_tail and self.loss_top_k <= 0:
             raise ValueError("`loss_add_tail=True` requires `loss_top_k > 0`.")
         if self.cakld_gamma is not None and self.loss_top_k > 0:
@@ -545,6 +548,26 @@ class DistillationConfig(TrainingArguments):
             )
 
     __hash__ = hash_fn
+
+    def _validate_rollout_distillation(self, *, allow_divergence_selectors: bool) -> None:
+        """Reject offline terms that the rollout steps cannot compute."""
+        unsupported = [
+            field
+            for field in (
+                "hidden_state_loss_weight",
+                "attention_loss_weight",
+                "mtp_distillation",
+                "teacher_from_cache",
+                "self_distill_bypass_loop_core",
+            )
+            if getattr(self, field)
+        ]
+        if not allow_divergence_selectors:
+            unsupported.extend(key for key in ("beta", "cakld_gamma") if getattr(self, key) is not None)
+            if self.loss_top_k:
+                unsupported.append("loss_top_k")
+        if unsupported:
+            raise ValueError(f"{type(self).__name__} cannot use {', '.join(unsupported)} in this distillation mode.")
 
     def _validate_teacher_cache_fields(self) -> None:
         """Validate the offline-teacher-cache fields.

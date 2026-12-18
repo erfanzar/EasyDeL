@@ -390,12 +390,13 @@ class SpeculativeDecodingTrainer(AssistantOnlyMaskMixin, Trainer):
             bool(self.arguments.target_output_hidden_states),
             bool(self.arguments.pass_target_outputs),
             straight_through_emulator,
+            self.arguments.draft_logits_layout,
         )
         self._eval_shared_fn_static_args = (
             self.arguments.loss_config,
             self.scheduler,
             self.arguments.step_partition_spec,
-            self.arguments.gradient_accumulation_steps,
+            1,
             False,
             self.arguments.temperature,
             self.arguments.alpha,
@@ -409,9 +410,10 @@ class SpeculativeDecodingTrainer(AssistantOnlyMaskMixin, Trainer):
             bool(self.arguments.target_output_hidden_states),
             bool(self.arguments.pass_target_outputs),
             None,
+            self.arguments.draft_logits_layout,
         )
 
-        static_argnums = tuple(range(3, 20))
+        static_argnums = tuple(range(3, 21))
         in_shardings = (self.state_shardings, empty_sharding, self.target_state.shardings)
 
         # xla_compiler_options must reach the direct spx.jit branches too; the

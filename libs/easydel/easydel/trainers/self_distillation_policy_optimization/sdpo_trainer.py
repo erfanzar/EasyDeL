@@ -56,6 +56,8 @@ from easydel.utils import Registry
 from easydel.utils.helpers import capture_time, get_logger  # pyright: ignore[reportPrivateLocalImportUsage]
 
 from .._shared import copy_frozen_policy
+from .._shared.reward_scores import reward_scores
+from .._shared.rollout_consistency import check_reward_rows
 from ..group_relative_policy_optimization._fn import get_per_token_logps
 from ..group_relative_policy_optimization.grpo_trainer import GRPOTrainer
 from ..metrics import _host_mean_float, _host_scalar_float
@@ -493,7 +495,6 @@ class SDPOTrainer(GRPOTrainer):
         )
 
         shared_static_prefix = (
-            self.num_generations,
             self.teacher_prompt_length,
             self.arguments.beta,
             self.arguments.distillation_type,
@@ -516,6 +517,7 @@ class SDPOTrainer(GRPOTrainer):
         static_argnames = tuple(range(3, 22)) if uses_ema_teacher else tuple(range(2, 21))
 
         self._train_shared_fn_static_args = (
+            self.num_generations,
             *shared_static_prefix,
             self.arguments.gradient_accumulation_steps,
             True,
@@ -546,6 +548,7 @@ class SDPOTrainer(GRPOTrainer):
         self._runtime_trace("train.compile_wrapper.end")
 
         self._eval_shared_fn_static_args = (
+            getattr(self, "eval_num_generations", self.num_generations),
             *shared_static_prefix,
             1,
             False,
@@ -729,6 +732,11 @@ class SDPOTrainer(GRPOTrainer):
                 feedback_texts.append(sep)
 
         return feedback_texts, env_feedbacks
+
+    @property
+    def _uses_rich_feedback(self) -> bool:
+        """Whether to request per-completion feedback in addition to scalar rewards."""
+        return self.feedback_func is not None
 
     def _get_rich_feedback(
         self,
@@ -1026,6 +1034,9 @@ class SDPOTrainer(GRPOTrainer):
                     empty_prompt_rows,
                 )
 
+            group_size = (
+                self.num_generations if is_train else getattr(self, "eval_num_generations", self.num_generations)
+            )
             with capture_time() as generation_time_fn:
                 results = self.rollout(
                     input_ids=prompt_ids,
@@ -1034,7 +1045,7 @@ class SDPOTrainer(GRPOTrainer):
                     apply_chat_template=False,
                     shard_inputs=False,
                     all_gather=False,
-                    config_overrides={"num_return_sequences": int(self.num_generations)},
+                    config_overrides={"num_return_sequences": int(group_size)},
                 )
                 sequences = results.sequences
                 prompt_ids = results.prompt_ids
@@ -1042,6 +1053,14 @@ class SDPOTrainer(GRPOTrainer):
                 completion_ids = results.completion_ids
                 completion_prompts = results.completion_prompts
             generation_time = generation_time_fn()
+            old_logps = None
+            if self.arguments.distillation_is_clip is not None:
+                old_logps = getattr(results, "sampling_per_token_logps", None)
+                if old_logps is None or old_logps.shape != completion_ids.shape:
+                    raise ValueError(
+                        "`distillation_is_clip` requires rollout log probabilities for every completion token. "
+                        "Use an eSurge rollout with sampled token log probabilities."
+                    )
 
             completion_mask = self._make_attn_mask(completion_ids)
             if results.completion_mask is not None:
@@ -1137,7 +1156,7 @@ class SDPOTrainer(GRPOTrainer):
             )
             with capture_time() as rewarding_time_fn:
                 for i, (reward_func, reward_processing_class) in enumerate(
-                    zip(self.reward_funcs, self.reward_processing_classes, strict=False)
+                    zip(self.reward_funcs, self.reward_processing_classes, strict=True)
                 ):
                     if isinstance(reward_func, EasyDeLState):
                         if is_conv:
@@ -1166,7 +1185,7 @@ class SDPOTrainer(GRPOTrainer):
                                 f"{_prompt_to_text(p)}{c if isinstance(c, str) else str(c)}"
                                 for p, c in zip(completion_prompts, completions, strict=False)
                             ]
-                        rew = reward_func.apply_fn(
+                        reward_outputs = reward_func.apply_fn(
                             reward_func.graphdef,
                             reward_func.graphstate,
                             reward_func.graphother,
@@ -1182,7 +1201,8 @@ class SDPOTrainer(GRPOTrainer):
                                     max_length=self.arguments.max_length,
                                 )
                             ),
-                        ).logits[:, 0]
+                        )
+                        rew = reward_scores(reward_outputs.logits)
                     else:
                         reward_call_kwargs = self._build_reward_call_kwargs(
                             reward_func,
@@ -1202,11 +1222,12 @@ class SDPOTrainer(GRPOTrainer):
                             dtype="f4",
                         )
                     rewards_per_func = rewards_per_func.at[:, i].set(rew.reshape(-1))
+            check_reward_rows(self, rewards_per_func)
             rewarding_time = rewarding_time_fn()
 
             rewards = jnp.nansum(rewards_per_func * self.reward_weights[None, :], axis=1)
 
-            if self.feedback_func is not None:
+            if self._uses_rich_feedback:
                 feedback_texts = self._get_rich_feedback(
                     completion_prompts=completion_prompts,
                     completions=completions_text,
@@ -1278,6 +1299,8 @@ class SDPOTrainer(GRPOTrainer):
             completion_ids = self._all_gather(completion_ids)
             completion_mask = self._all_gather(completion_mask)
             unmasked_completion_mask = self._all_gather(unmasked_completion_mask)
+            if old_logps is not None:
+                old_logps = self._all_gather(old_logps)
             teacher_ids = self._all_gather(teacher_ids)
             teacher_mask = self._all_gather(teacher_mask)
             rewards_per_func = self._all_gather(rewards_per_func)
@@ -1324,6 +1347,8 @@ class SDPOTrainer(GRPOTrainer):
         }
         if ref_per_token_logps is not None:
             out_batch["ref_per_token_logps"] = ref_per_token_logps
+        if old_logps is not None:
+            out_batch["old_per_token_logps"] = old_logps
 
         if is_train and not getattr(self, "_sdft_in_preprocess", False):
             return self._store_buffered_grpo_batch(out_batch, metrics_dict)

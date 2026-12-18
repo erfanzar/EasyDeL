@@ -745,3 +745,151 @@ def test_gmpo_row_without_kept_tokens_has_zero_loss():
     np.testing.assert_array_equal(np.asarray(loss[0]), [0.0, 0.0])
     # Row 1: A = -1, the kept token's log ratio -0.6 is clipped up to log(0.6), so the loss is -A * 0.6.
     np.testing.assert_allclose(np.asarray(loss[1]), [0.6, 0.6], rtol=1e-5)
+
+
+@pytest.mark.parametrize("chunk_size", [None, 2])
+def test_dppo_applies_current_over_sampler_once(chunk_size):
+    batch, bias, policy, _, _, mask = _loss_batch()
+    batch["old_per_token_logps"] = jnp.asarray(policy, dtype=jnp.float32)
+    batch["sampling_per_token_logps"] = jnp.asarray(policy - np.log(1.5), dtype=jnp.float32)
+    batch["importance_sampling_ratio"] = jnp.full((len(mask), 1), 1.5)
+    batch["num_items_in_batch"] = jnp.asarray(mask.sum())
+    loss = _scheduled_loss_fn(
+        _State(bias, _mesh()),
+        batch,
+        loss_type="dppo",
+        dppo_divergence_type="binary_tv",
+        epsilon=1.0,
+        epsilon_high=1.0,
+        completion_chunk_size=chunk_size,
+    )(bias, batch)
+    expected = -(np.asarray(batch["advantages"])[:, None] * 1.5 * policy * mask).sum() / mask.sum()
+    np.testing.assert_allclose(loss, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("chunk_size", [None, 2])
+def test_luspo_uses_one_geometric_mean_ratio_per_row(chunk_size):
+    batch, bias, policy, _, _, mask = _loss_batch()
+    ratios = np.array([[2, 0.5, 1], [1, 1, 1], [0.5, 2, 1], [1, 1, 1]])
+    batch["old_per_token_logps"] = jnp.asarray(policy - np.log(ratios), dtype=jnp.float32)
+    # Each active product is one, even though individual tokens exceed the clip interval.
+    loss = _scheduled_loss_fn(
+        _State(bias, _mesh()), batch, loss_type="luspo", epsilon=0.2, epsilon_high=0.2, completion_chunk_size=chunk_size
+    )(bias, batch)
+    expected = -(np.asarray(batch["advantages"]) * mask.sum(axis=1)).mean()
+    np.testing.assert_allclose(loss, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_reward_head_and_filtered_group_ranking():
+    from easydel.trainers._shared.reward_scores import reward_scores
+    from easydel.trainers.group_filtered_policy_optimization import GFPOConfig, GFPOTrainer
+
+    np.testing.assert_array_equal(reward_scores(jnp.array([[-2.0, 2.0], [2.0, -2.0]])), [4.0, -4.0])
+    trainer = object.__new__(GFPOTrainer)
+    trainer.arguments = GFPOConfig(num_generations=4, num_remains_in_group=2)
+    trainer.group_filter_func = None
+    ids = jnp.ones((8, 2), dtype=jnp.int32)
+    rows = trainer._select_rollout_indices(ids, ids, jnp.array([jnp.nan] * 4 + [0.0, 1.0, 2.0, 3.0]), 4)
+    np.testing.assert_array_equal(rows[2:], [7, 6])
+
+
+def test_buffered_scores_follow_current_reference_without_changing_behavior():
+    trainer = object.__new__(GRPOTrainer)
+    trainer.arguments = SimpleNamespace(sync_ref_model=True)
+    trainer.ref_state = SimpleNamespace(model=lambda input_ids: input_ids, graphstate=2.0, graphother=None)
+    trainer.ref_logps_chunk_size = 2
+    trainer._call_compute_refmodel_logps = lambda tree, other, ids, mask, kwargs, prompt_length: (
+        tree * ids[:, prompt_length:] * mask[:, prompt_length:]
+    )
+    batch, _, _, old, _, _ = _loss_batch()
+    batch["completion_attention_mask"] = batch["completion_mask"]
+    trainer._buffered_grpo_queue = [(batch, {})]
+    trainer._buffered_grpo_remaining = 1
+    reused, _ = trainer._take_buffered_grpo_batch()
+    np.testing.assert_array_equal(reused["ref_per_token_logps"], 2 * batch["completion_ids"] * batch["completion_mask"])
+    np.testing.assert_allclose(reused["old_per_token_logps"], old, rtol=1e-6)
+
+
+@pytest.mark.parametrize("efficiency_weight", [0.0, 0.5])
+def test_gfpo_efficiency_filter_with_nan_rewards_avoids_nan_scores(efficiency_weight):
+    from easydel.trainers.group_filtered_policy_optimization import GFPOConfig, GFPOTrainer
+
+    trainer = object.__new__(GFPOTrainer)
+    trainer.arguments = GFPOConfig(
+        num_generations=4,
+        num_remains_in_group=2,
+        filter_by_efficiency=True,
+        efficiency_weight=efficiency_weight,
+    )
+    trainer.group_filter_func = None
+    ids = jnp.ones((4, 3), dtype=jnp.int32)
+    mask = jnp.array([[1, 1, 1], [1, 1, 0], [1, 0, 0], [1, 1, 1]], dtype=jnp.int32)
+    rewards = jnp.array([jnp.nan, 0.0, 2.0, 1.0], dtype=jnp.float32)
+    scores = trainer._default_filter_func(ids, mask, rewards)
+    assert not bool(jnp.any(jnp.isnan(scores)))
+    assert float(scores[0]) == float("-inf")
+    selected = trainer._select_rollout_indices(ids, mask, rewards, 4)
+    assert 0 not in np.asarray(selected).tolist()
+    np.testing.assert_array_equal(selected, [2, 3])
+
+
+def test_grpo_eval_allows_single_generation_while_train_rejects_it():
+    from easydel.trainers.base_trainer import GenerationResults
+
+    trainer = object.__new__(GRPOTrainer)
+    trainer.arguments = GRPOConfig(
+        num_generations=2,
+        num_generations_eval=1,
+        beta=0.0,
+        mask_truncated_completions=False,
+    )
+    trainer.scale_rewards = "group"
+    trainer.multi_objective_aggregation = "sum_then_normalize"
+    trainer.reward_funcs = [lambda **kw: [1.0] * len(kw["completions"])]
+    trainer.reward_processing_classes = [None]
+    trainer.reward_func_names = ["unit"]
+    trainer.reward_weights = jnp.ones((1,), dtype=jnp.float32)
+    trainer.processing_class = SimpleNamespace(pad_token_id=0, eos_token_id=2)
+    trainer._pad_token_id = 0
+    trainer._eos_token_id = [2]
+    trainer.num_generations = 2
+    trainer.num_generations_eval = 1
+    trainer.ref_state = None
+    trainer.train_is_conversational = False
+    trainer.eval_is_conversational = False
+    trainer._apply_user_data_collator = lambda b: b
+    trainer._purify_batch = lambda b: b
+    trainer._make_attn_mask = lambda ids: jnp.ones_like(ids, dtype=jnp.int32)
+    trainer._all_gather = lambda x: x
+    trainer._log_training_generations_to_wandb = lambda **kw: None
+    trainer.compute_state_logps = lambda *a, **kw: jnp.zeros((1, 2), dtype=jnp.float32)
+
+    prompt = jnp.asarray([[1, 2]], dtype=jnp.int32)
+    pmask = jnp.asarray([[1, 1]], dtype=jnp.int32)
+    comp = jnp.asarray([[3, 2]], dtype=jnp.int32)
+    cmask = jnp.asarray([[1, 1]], dtype=jnp.int32)
+    trainer.rollout = lambda **kw: GenerationResults(
+        generation_results=["ok"],
+        prompt_ids=prompt,
+        prompt_mask=pmask,
+        sequences=jnp.concatenate([prompt, comp], axis=1),
+        completion_ids=comp,
+        completion_mask=cmask,
+        decoded_prompts=["p"],
+        completion_prompts=["p"],
+        text=["ok"],
+        raw_text=["ok"],
+    )
+    state = SimpleNamespace(
+        step=jnp.asarray(0, dtype=jnp.int32),
+        graphstate=None,
+        graphother=None,
+        model=SimpleNamespace(forward=lambda input_ids, attention_mask: None),
+    )
+    batch = {"input_ids": prompt, "attention_mask": pmask}
+
+    with pytest.raises(ValueError, match="at least two completions"):
+        trainer._generate_and_score_batch(state, batch, is_train=True)
+
+    eval_out = trainer._generate_and_score_batch(state, batch, is_train=False)
+    assert eval_out.model_batch["completion_ids"].shape == (1, 2)

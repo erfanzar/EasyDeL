@@ -18,6 +18,7 @@ from __future__ import annotations
 from easydel.utils import Registry
 
 from ..group_relative_policy_optimization import GRPOTrainer
+from .dppo_config import DPPOConfig
 
 
 @Registry.register("trainer", "dppo")
@@ -29,3 +30,5 @@ class DPPOTrainer(GRPOTrainer):
     implementation supports sampled-token binary divergence masks and does not
     rely on external inference servers.
     """
+
+    _required_config = DPPOConfig

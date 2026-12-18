@@ -404,7 +404,7 @@ class SparseDistillationTrainer(Trainer):
             self.arguments.loss_config,
             self.scheduler,
             self.arguments.step_partition_spec,
-            self.arguments.gradient_accumulation_steps,
+            1,
             False,  # is_training
             self.arguments.temperature,
             self.arguments.alpha,

@@ -173,9 +173,16 @@ class AgenticMoshPitConfig(GRPOConfig):
                 raise ValueError(f"`{field_name}` must be a positive integer; got {value!r}.")
 
         gamma = self.step_reward_gamma
-        if isinstance(gamma, bool) or not isinstance(gamma, int | float) or not math.isfinite(gamma) or not (0.0 <= gamma <= 1.0):
+        if (
+            isinstance(gamma, bool)
+            or not isinstance(gamma, int | float)
+            or not math.isfinite(gamma)
+            or not (0.0 <= gamma <= 1.0)
+        ):
             raise ValueError(f"`step_reward_gamma` must be a finite float in [0.0, 1.0]; got {gamma!r}.")
 
+        if self.scale_rewards == "batch_advantage" and self.advantage_estimator != "grpo":
+            raise ValueError("AgenticMoshPit batch_advantage scaling requires the grpo episode estimator.")
         if self.num_iterations > 1:
             raise ValueError(
                 f"AgenticMoshPit does not support `num_iterations > 1` (got {self.num_iterations}); "
@@ -192,8 +199,7 @@ class AgenticMoshPitConfig(GRPOConfig):
             )
         if self.off_policy_mask_threshold is not None:
             raise ValueError(
-                "AgenticMoshPit does not support `off_policy_mask_threshold`; "
-                f"got {self.off_policy_mask_threshold!r}."
+                f"AgenticMoshPit does not support `off_policy_mask_threshold`; got {self.off_policy_mask_threshold!r}."
             )
         divergence_type = getattr(self, "divergence_type", None)
         if self.loss_type == "dppo" and divergence_type in {"topk_tv", "topk_kl"}:

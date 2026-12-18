@@ -452,7 +452,8 @@ def test_pre_tokenize_writes_multi_inform_datasets_to_separate_folders(tmp_path)
         ("distillation", "SFTPreprocessTransform"),
         ("gold", "SFTPreprocessTransform"),
         ("dpo", "DPOPreprocessTransform"),
-        ("online_dpo", "DPOPreprocessTransform"),
+        ("online_dpo", "GRPOPreprocessTransform"),
+        ("bema_dpo", "DPOPreprocessTransform"),
         ("orpo", "ORPOPreprocessTransform"),
         ("cpo", "DPOPreprocessTransform"),
         ("kto", "KTOPreprocessTransform"),
@@ -529,3 +530,34 @@ def test_elarge_resolves_new_trainer_families(trainer_type, expected_class, expe
 
     assert get_trainer_class(trainer_config["trainer_type"]).__name__ == expected_class
     assert get_training_arguments_class(trainer_config["trainer_type"]).__name__ == expected_args
+
+
+def test_online_dpo_export_accepts_prompt_without_generated_pair():
+    elm = _elm_with_tokenizer(
+        {"model": {"name_or_path": "unused"}, "trainer": {"trainer_type": "online_dpo", "max_prompt_length": 8}}
+    )
+    row = elm._build_pre_tokenize_transform()({"prompt": "hello"})
+    assert sum(row["attention_mask"]) == 5
+    assert "chosen_input_ids" not in row
+
+
+def test_sft_export_keeps_selected_truncation_side():
+    class Tokenizer(SimpleTokenizer):
+        truncation_side = "right"
+
+        def _encode_one(self, text, max_length=None, truncation=True):
+            ids = super()._encode_one(text, truncation=False)
+            if truncation and max_length:
+                return ids[-max_length:] if self.truncation_side == "left" else ids[:max_length]
+            return ids
+
+    elm = _elm_with_tokenizer(
+        {
+            "model": {"name_or_path": "unused"},
+            "trainer": {"trainer_type": "sft", "max_length": 6, "truncation_mode": "keep_end"},
+        }
+    )
+    elm._tokenizer = Tokenizer()
+    row = elm._build_pre_tokenize_transform()({"text": "abcdefgh</s>"})
+    assert row["input_ids"] == [ord(c) % 100 for c in "gh</s>"]
+    assert elm._tokenizer.truncation_side == "right"

@@ -135,6 +135,19 @@ class PAPOTrainer(GRPOTrainer):
             keep_mask = samples >= mask_ratio
         return completion_mask * keep_mask.astype(completion_mask.dtype)
 
+    def _has_independent_advantages(self) -> bool:
+        pending = getattr(self, "_papo_pending_shaping", None)
+        if pending is None:
+            return False
+        return any(
+            key in pending[0] and weight != 0
+            for key, weight in (
+                ("perception", self.arguments.perception_loss_weight),
+                ("der1", self.arguments.der_loss_weight1),
+                ("der2", self.arguments.der_loss_weight2),
+            )
+        )
+
     def _apply_papo_reward_columns(
         self,
         model_batch: dict[str, jax.Array],

@@ -35,6 +35,7 @@ from jax import numpy as jnp
 
 from easydel.utils import Registry
 
+from .._shared.rollout_consistency import check_replicated_rows
 from .._shared.sequence_bucketing import resolve_dynamic_sequence_widths
 from ..eyvan_tracker import (
     EYVAN_CONFIG_FIELDS,
@@ -736,6 +737,7 @@ class AgentFlowTrainer:
             else:
                 self.arguments.async_mode = bool(self.trainer.arguments.async_mode)
 
+        self.arguments.validate_inner_config(getattr(self.trainer, "arguments", None))
         self._env_factory = self._resolve_env_factory(self._env_spec)
         try:
             self._env_accepted_keys = self._resolve_accepted_env_keys(self._env_spec)
@@ -2042,11 +2044,14 @@ class AgentFlowTrainer:
             inner_args = getattr(self.trainer, "arguments", None)
             val = getattr(inner_args, "generation_num_return_sequences", None)
             return max(2, int(val)) if val is not None else 2
+        inner_args = getattr(self.trainer, "arguments", None)
         if not is_train:
-            return 1
+            if getattr(inner_args, "advantage_estimator", None) != "leave_one_out":
+                return 1
+            if getattr(inner_args, "num_generations_eval", None) is not None:
+                return int(inner_args.num_generations_eval)
         if self.arguments.group_size is not None:
             return int(self.arguments.group_size)
-        inner_args = getattr(self.trainer, "arguments", None)
         for attr in ("num_generations", "num_return_sequences"):
             val = getattr(inner_args, attr, None)
             if val is not None and int(val) > 0:
@@ -2105,6 +2110,25 @@ class AgentFlowTrainer:
                 f"Invalid value for scale_rewards: {scale_rewards}. "
                 "Must be 'batch', 'batch_advantage', 'group', or 'none'."
             )
+
+        if getattr(self.trainer.arguments, "advantage_estimator", None) == "leave_one_out":
+            if group_size < 2 or rewards.size % group_size:
+                raise ValueError("AgentFlow RLOO requires complete groups with at least two episodes each.")
+            scored = np.zeros(rewards.shape, dtype=bool)
+            for start in range(0, rewards.size, group_size):
+                idx = np.flatnonzero(valid[start : start + group_size]) + start
+                if idx.size < 2:
+                    continue
+                vals = rewards[idx]
+                out[idx] = vals - (vals.sum() - vals) / (idx.size - 1)
+                if scale_rewards == "group":
+                    out[idx] /= vals.std() + 1e-4
+                scored[idx] = True
+            if scored.any() and scale_rewards == "batch":
+                out[scored] /= rewards[valid].std() + 1e-4
+            if scored.sum() >= 2 and scale_rewards == "batch_advantage":
+                out[scored] = (out[scored] - out[scored].mean()) / (out[scored].std() + 1e-4)
+            return out.astype(np.float32)
 
         def _normalize(idx: np.ndarray, *, scale: bool) -> None:
             sel = idx[valid[idx]]
@@ -2329,12 +2353,6 @@ class AgentFlowTrainer:
         comp_mask_np = _pad_right_2d(act_rows, width=comp_width, pad_value=0, dtype=np.int32)
         comp_attn_np = _pad_right_2d(comp_attn_rows, width=comp_width, pad_value=0, dtype=np.int32)
 
-        prompt_ids = self._gather_array(prompt_ids_np)
-        prompt_mask = self._gather_array(prompt_mask_np)
-        completion_ids = self._gather_array(comp_ids_np)
-        completion_mask = self._gather_array(comp_mask_np)
-        completion_attention_mask = self._gather_array(comp_attn_np)
-
         rewards_np = np.asarray([ep.episode_reward for ep in episodes], dtype=np.float32)
         finite_rewards = np.isfinite(rewards_np)
         valid_np = np.asarray(
@@ -2445,6 +2463,22 @@ class AgentFlowTrainer:
             if has_lps
             else None
         )
+        check_replicated_rows(
+            getattr(self.trainer, "mesh", None),
+            prompt_ids=prompt_ids_np,
+            prompt_mask=prompt_mask_np,
+            completion_ids=comp_ids_np,
+            completion_mask=comp_mask_np,
+            completion_attention_mask=comp_attn_np,
+            rewards=rewards_safe_np,
+            advantages=advantages_np,
+            logprobs=lp_np,
+        )
+        prompt_ids = self._gather_array(prompt_ids_np)
+        prompt_mask = self._gather_array(prompt_mask_np)
+        completion_ids = self._gather_array(comp_ids_np)
+        completion_mask = self._gather_array(comp_mask_np)
+        completion_attention_mask = self._gather_array(comp_attn_np)
         lp_arr = self._gather_array(lp_np) if lp_np is not None else None
 
         final_batch: dict[str, tp.Any]
@@ -2762,6 +2796,13 @@ class AgentFlowTrainer:
             if grpo_lp_arr is not None:
                 out["sampling_per_token_logps"] = grpo_lp_arr
                 out["old_per_token_logps"] = grpo_lp_arr
+                if is_train and getattr(inner_args, "esurge_importance_sampling_correction", False):
+                    out["behavior_per_token_logps"] = grpo_lp_arr.astype(jnp.float32)
+            elif is_train and any(
+                getattr(inner_args, key, None) is not None
+                for key in ("off_policy_k3_threshold", "off_policy_min_acceptance", "startup_behavior_k3_max")
+            ):
+                raise ValueError("AgentFlow off-policy checks require sampling log probabilities for every action.")
 
             needs_esurge_is = (
                 bool(getattr(inner_args, "esurge_importance_sampling_correction", False)) and grpo_lp_arr is not None
@@ -4123,7 +4164,8 @@ class AgentFlowTrainer:
             if callable(take_buffered):
                 cached = take_buffered()
                 if cached is not None:
-                    return cached
+                    attach_gate = getattr(self.trainer, "_with_behavior_parity_gate", None)
+                    return attach_gate(*cached) if callable(attach_gate) else cached
 
             check_eyvan_reclaim = getattr(self.trainer, "_should_save_eyvan_reclaim_checkpoint", None)
             if callable(check_eyvan_reclaim):
@@ -4227,7 +4269,10 @@ class AgentFlowTrainer:
         if is_train:
             store_buffered = getattr(self.trainer, "_store_buffered_grpo_batch", None)
             if callable(store_buffered):
-                return store_buffered(final_batch, metrics)
+                final_batch, metrics = store_buffered(final_batch, metrics)
+                attach_gate = getattr(self.trainer, "_with_behavior_parity_gate", None)
+                if callable(attach_gate):
+                    return attach_gate(final_batch, metrics)
         return final_batch, metrics
 
     def _record_difficulty_feedback(

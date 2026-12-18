@@ -26,7 +26,7 @@ from ..group_relative_policy_optimization import GRPOConfig
 @Registry.register("trainer-arguments", "dppo")
 @dataclass
 class DPPOConfig(GRPOConfig):
-    """Configuration for Direct Preference Policy Optimization on GRPO batches.
+    """Configuration for Divergence-based Policy Optimization on GRPO batches.
 
     EasyDeL wires DPPO into the GRPO rollout/loss path. Binary variants compare
     the sampled-token probability under the generation-time policy and the
@@ -45,12 +45,19 @@ class DPPOConfig(GRPOConfig):
         DPPO is implemented as a GRPO loss branch, so this method pins
         ``loss_type`` to ``"dppo"`` before delegating to ``GRPOConfig``. It then
         validates the DPPO-only knobs that affect divergence computation:
-        ``divergence_topk`` must select at least one vocabulary entry for top-k
+        ``divergence_topk`` must select at least two vocabulary entries for top-k
         TV/KL modes, and ``clip_ratio_c`` must be positive because it bounds the
         probability-ratio correction.
         """
         self.loss_type = "dppo"
         super().__post_init__(max_sequence_length=max_sequence_length, quantization_block=quantization_block)
+        if self.divergence_type not in {"binary_tv", "binary_kl", "topk_tv", "topk_kl"}:
+            raise ValueError(f"Unknown DPPO divergence_type {self.divergence_type!r}.")
+        if self.divergence_type.startswith("topk_"):
+            if self.divergence_topk < 2:
+                raise ValueError("Top-k DPPO requires divergence_topk >= 2.")
+            if self.top_entropy_quantile < 1.0:
+                raise ValueError("Top-k DPPO does not support top_entropy_quantile < 1.")
         if self.divergence_topk < 1:
             raise ValueError("`divergence_topk` must be >= 1.")
         if self.clip_ratio_c <= 0:

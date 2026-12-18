@@ -396,7 +396,7 @@ class OnPolicyDistillationTrainer(AsyncRolloutMixin, Trainer):
             self.arguments.loss_config,
             self.scheduler,
             self.arguments.step_partition_spec,
-            self.arguments.gradient_accumulation_steps,
+            1,
             False,  # is_training
             self.arguments.temperature,
             self.arguments.alpha,
@@ -478,8 +478,13 @@ class OnPolicyDistillationTrainer(AsyncRolloutMixin, Trainer):
             else:
                 gen_state = state
 
+            # Apply the same effective temperature to compiled generation and eSurge.
+            rollout_overrides = None
+            if getattr(self.arguments, "distillation_mode", None) == "trust_region":
+                rollout_overrides = {"temperature": self.arguments.trust_region_sampling_temperature, "do_sample": True}
             with capture_time() as generation_time_fn:
                 results = self.rollout(
+                    config_overrides=rollout_overrides,
                     input_ids=prompt_ids,
                     attention_mask=prompt_mask,
                     state=gen_state,

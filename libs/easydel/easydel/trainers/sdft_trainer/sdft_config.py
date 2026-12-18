@@ -23,29 +23,16 @@ from easydel.utils.compiling_utils import hash_fn
 from ..self_distillation_policy_optimization import SDPOConfig
 
 
-@Registry.register("trainer-arguments", "self_distillation")
-@dataclass
-class SelfDistillationConfig(SDPOConfig):
-    """Self-distillation config alias for SDPO-compatible training.
-
-    The alias exposes a broader self-distillation registry name while retaining
-    SDPO's actual fields and validation. It does not introduce a separate loss
-    path.
-    """
-
-    trainer_prefix: str | None = field(default="SelfDistillation")
-
-    __hash__ = hash_fn
-
-
 @Registry.register("trainer-arguments", "sdft")
 @dataclass
-class SDFTConfig(SelfDistillationConfig):
+class SDFTConfig(SDPOConfig):
     """Configuration for supervised self-distillation fine-tuning.
 
     SDFT can format teacher prompts, optionally generate teacher-side content,
     and skip a fixed number of completion loss tokens before applying the
-    SDPO-compatible self-distillation objective.
+    SDPO-compatible self-distillation objective. With a context column and
+    no explicit template the teacher receives the prompt, a demonstration
+    and optional feedback. Without either, the SDPO feedback path is used.
     """
 
     trainer_prefix: str | None = field(default="SDFT")
@@ -68,5 +55,15 @@ class SDFTConfig(SelfDistillationConfig):
             "{prompt}" not in self.teacher_prompt_template or "{privileged_context}" not in self.teacher_prompt_template
         ):
             raise ValueError("`teacher_prompt_template` must contain `{prompt}` and `{privileged_context}`.")
+
+    __hash__ = hash_fn
+
+
+@Registry.register("trainer-arguments", "self_distillation")
+@dataclass
+class SelfDistillationConfig(SDFTConfig):
+    """Registry alias with the same behavior as SDFTConfig."""
+
+    trainer_prefix: str | None = field(default="SelfDistillation")
 
     __hash__ = hash_fn

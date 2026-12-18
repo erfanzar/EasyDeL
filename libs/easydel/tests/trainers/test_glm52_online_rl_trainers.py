@@ -183,6 +183,23 @@ def test_provider_recompute_scores_the_explicit_rollout_state():
     np.testing.assert_array_equal(np.asarray(normalized["behavior_logps"]), [[9.0, 9.0]])
 
 
+def test_provider_whitens_only_action_rewards_before_gae():
+    trainer = OnlineActorCriticTrainer.__new__(OnlineActorCriticTrainer)
+    trainer.arguments = SimpleNamespace(rollout_logprob_source="engine", kl_coef=0.0, whiten_rewards=True)
+    trainer._prepare_target_batch = lambda batch: batch
+    result = trainer._normalize_provider_batch(
+        {
+            "input_ids": np.asarray([[1, 2, 3, 4]], dtype=np.int32),
+            "attention_mask": np.ones((1, 4), dtype=np.int32),
+            "target_action_mask": np.asarray([[1, 0, 1]], dtype=np.int32),
+            "target_behavior_logps": np.asarray([[-0.1, 0, -0.2]], dtype=np.float32),
+            "target_rewards": np.asarray([[2.0, 0, 6.0]], dtype=np.float32),
+        },
+        scoring_state=SimpleNamespace(step=0),
+    )
+    np.testing.assert_allclose(result["rewards"], [[1.0, 0.0, 3.0]])
+
+
 def test_provider_rejects_multiple_causal_context_segments_in_one_row():
     trajectory = OnlineRLTrajectory(
         input_ids=np.arange(10, 18, dtype=np.int32),
@@ -638,6 +655,35 @@ def test_public_exports_registry_and_argument_roundtrip(tmp_path, config_cls, tr
     loaded = TrainingArguments.load_arguments(path)
     assert type(loaded) is config_cls
     assert loaded.to_dict() == config.to_dict()
+
+
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize("config", [SAOConfig, CompactionRLConfig])
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"generation_num_return_sequences": 2}, "generation_num_return_sequences"),
+        ({"generation_kwargs": {"n": 2}}, "sampling n"),
+        ({"generation_extra_kwargs": {"num_return_sequences": 2}}, "num_return_sequences"),
+        ({"cliprange_high": 0.5}, "cliprange_high"),
+        ({"value_pretrain_steps": 10}, "critic_pretrain_steps"),
+        ({"positive_nll_coef": 0.1}, "positive_nll_coef"),
+        ({"gae_lambda_critic": 0.4}, "critic_gae_lambda"),
+        ({"length_adaptive_gae": True}, "policy_gae_mode"),
+    ],
+)
+def test_online_critic_rejects_conflicting_ppo_options(config, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        config(**kwargs)
+
+
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize("config", [SAOConfig, CompactionRLConfig])
+def test_single_rollout_configs_resolve_to_one_sample(config):
+    from easydel.trainers._shared.esurge_generation import resolve_sampling
+
+    assert resolve_sampling(config()).n == 1
+    assert resolve_sampling(config(generation_num_return_sequences=1, generation_kwargs={"n": 1})).n == 1
 
 
 def test_sao_rejects_more_than_one_rollout():

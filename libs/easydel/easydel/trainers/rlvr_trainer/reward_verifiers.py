@@ -55,8 +55,9 @@ import typing as tp
 
 _BOXED_RE = re.compile(r"\\boxed\{([^}]+)\}")
 _NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
-_HASH_ANSWER_RE = re.compile(r"####\s*(-?\d[\d,]*(?:\.\d+)?)")
+_HASH_ANSWER_RE = re.compile(r"####[ \t]*([^\r\n#]+)")
 _FRAC_RE = re.compile(r"^([+-]?)\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}$")
+_SQRT_RE = re.compile(r"^([+-]?)\\sqrt\{([^{}]+)\}$")
 _SIMPLE_FRAC_RE = re.compile(r"^([+-]?\d[\d,]*(?:\.\d+)?)/([+-]?\d[\d,]*(?:\.\d+)?)$")
 _TEXT_WRAPPER_RE = re.compile(r"^\\(?:text|mathrm|mathbf|operatorname)\{([^{}]+)\}$")
 
@@ -115,6 +116,15 @@ def _normalize_number(text: str) -> str | None:
         cleaned = wrapper.group(1).strip()
 
     compact = cleaned.replace(" ", "")
+    root_match = _SQRT_RE.fullmatch(compact)
+    if root_match:
+        sign, radicand = root_match.groups()
+        normalized = _normalize_number(radicand)
+        if normalized is None or float(normalized) < 0:
+            return None
+        value = math.sqrt(float(normalized))
+        return str(-value if sign == "-" else value)
+
     frac_match = _FRAC_RE.match(compact)
     if frac_match:
         sign_str, num_str, den_str = frac_match.groups()
@@ -153,34 +163,102 @@ def _normalize_number(text: str) -> str | None:
     return str(val) if math.isfinite(val) else None
 
 
-def _extract_answer(text: str) -> str | None:
-    """Extract a numeric answer from model output.
+_MATH_IDENTIFIERS = frozenset({"pi", "sin", "cos", "tan", "cot", "sec", "csc", "log", "ln", "exp", "sqrt", "inf"})
+_INLINE_DOLLAR_RE = re.compile(r"\$([^$\n]+)\$")
+_INLINE_PAREN_MATH_RE = re.compile(r"\\\((.+?)\\\)")
+_TRAILING_MATH_SPAN_RE = re.compile(
+    r"([+-]?(?:\\(?:d|t)?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\d[\d,]*(?:\.\d+)?/\d[\d,]*(?:\.\d+)?))"
+)
 
-    Tries three strategies in order: the *last* parseable balanced-brace
-    ``\\boxed{...}`` (LaTeX), the *last* GSM8K-style ``#### <number>`` marker,
-    and finally the *last* digit-leading number anywhere in the text. Falls
-    through if an earlier marker is empty or unparseable.
 
-    Args:
-        text: Raw model completion to scan.
+def _is_standalone_math_expr(text: str) -> bool:
+    """Return True when ``text`` looks like a standalone math expression rather than prose."""
+    cleaned = text.strip().rstrip(".")
+    if not cleaned:
+        return False
+    if _normalize_number(cleaned) is not None:
+        return True
+    stripped = cleaned
+    if len(stripped) >= 2 and stripped[0] == "$" and stripped[-1] == "$":
+        stripped = stripped[1:-1].strip()
+    elif stripped.startswith(r"\(") and stripped.endswith(r"\)"):
+        stripped = stripped[2:-2].strip()
+    # Remove LaTeX command names (\frac, \sqrt, \pi, \text, ...) before checking for prose words.
+    without_cmds = re.sub(r"\\[A-Za-z]+", " ", stripped)
+    words = [w.lower() for w in re.findall(r"[A-Za-z]{2,}", without_cmds)]
+    if any(w not in _MATH_IDENTIFIERS for w in words):
+        return False
+    return bool(re.search(r"[0-9\\]", stripped))
 
-    Returns:
-        The extracted canonical number string, or ``None`` if no
-        candidate matched.
-    """
-    for boxed in reversed(_extract_boxed_contents(text)):
-        normalized = _normalize_number(boxed)
-        if normalized is not None:
-            return normalized
-    for hash_num in reversed(_HASH_ANSWER_RE.findall(text)):
-        normalized = _normalize_number(hash_num)
-        if normalized is not None:
-            return normalized
-    for num in reversed(_NUMBER_RE.findall(text)):
+
+def _marked_answer(text: str) -> str | None:
+    """Preserve the complete marked expression, including nested LaTeX and fractions."""
+    boxes = _extract_boxed_contents(text)
+    for raw_box in reversed(boxes):
+        answer = raw_box.strip()
+        if answer:
+            return answer
+    for match in reversed(list(_HASH_ANSWER_RE.finditer(text))):
+        candidate = match.group(1).strip()
+        if not candidate:
+            continue
+        trailing_text = text[match.end() :].strip()
+        # Markdown H4 headings such as "#### Final Answer\n..." or "#### Step 3\n..."
+        # precede body lines and are not GSM8K answer markers.
+        if trailing_text and not _is_standalone_math_expr(candidate):
+            continue
+        return candidate
+    return None
+
+
+def _extract_unmarked_answer(line: str) -> str | None:
+    """Extract a standalone math expression, equation RHS, or trailing number from one line."""
+    candidate = line.strip()
+    if not candidate:
+        return None
+    numeric = _normalize_number(candidate)
+    if numeric is not None:
+        return numeric
+    trimmed = candidate.rstrip(".")
+    numeric_trimmed = _normalize_number(trimmed)
+    if numeric_trimmed is not None:
+        return numeric_trimmed
+    if _is_standalone_math_expr(trimmed):
+        return trimmed
+    if "=" in candidate:
+        rhs = candidate.rsplit("=", 1)[-1].strip()
+        rhs_answer = _extract_unmarked_answer(rhs)
+        if rhs_answer is not None:
+            return rhs_answer
+    for pat in (_INLINE_DOLLAR_RE, _INLINE_PAREN_MATH_RE):
+        spans = [m.strip() for m in pat.findall(candidate) if m.strip()]
+        if spans:
+            span = spans[-1].rstrip(".")
+            return _normalize_number(span) or span
+    math_spans = _TRAILING_MATH_SPAN_RE.findall(candidate)
+    if math_spans:
+        span = math_spans[-1].strip()
+        return _normalize_number(span) or span
+    for num in reversed(_NUMBER_RE.findall(candidate)):
         normalized = _normalize_number(num)
         if normalized is not None:
             return normalized
     return None
+
+
+def _extract_answer(text: str) -> str | None:
+    """Use a complete math expression before falling back to a number in prose."""
+    marked = _marked_answer(text)
+    if marked is not None:
+        # A placeholder such as "invalid" can precede a later answer in prose.
+        # Never salvage a number from the inside of a mathematical expression.
+        if not marked.isalpha() or not _NUMBER_RE.search(text.rsplit(marked, 1)[-1]):
+            return marked
+        text = text.rsplit(marked, 1)[-1]
+    # For unmarked completions inspect the final line, so mathematical
+    # working on earlier lines cannot override an explicit final answer.
+    last_line = text.strip().rsplit("\n", 1)[-1]
+    return _extract_unmarked_answer(last_line)
 
 
 def _symbolic_math_equivalent(predicted: str, gold: str, *, tolerance: float = 1e-6) -> bool:
@@ -301,23 +379,8 @@ class MathVerifier:
                 rewards.append(0.0)
                 continue
 
-            gold_num = _normalize_number(gold)
-            if gold_num is not None:
-                predicted = _extract_answer(text)
-                if predicted is None:
-                    boxed = _extract_boxed_contents(text)
-                    candidate = boxed[-1].strip() if boxed else ""
-                    correct = bool(candidate) and _symbolic_math_equivalent(candidate, gold, tolerance=self._tolerance)
-                else:
-                    try:
-                        correct = abs(float(predicted) - float(gold_num)) <= self._tolerance
-                    except (ValueError, TypeError):
-                        correct = predicted == gold_num
-            else:
-                boxed = _extract_boxed_contents(text)
-                candidate = boxed[-1].strip() if boxed else text.strip()
-                correct = _symbolic_math_equivalent(candidate, gold, tolerance=self._tolerance)
-
+            candidate = _extract_answer(text) if _normalize_number(gold) is not None else _marked_answer(text) or text
+            correct = candidate is not None and _symbolic_math_equivalent(candidate, gold, tolerance=self._tolerance)
             rewards.append(1.0 if correct else 0.0)
 
         return rewards
@@ -347,22 +410,8 @@ class MathVerifier:
             if ans is None:
                 result.append(None)
             elif isinstance(ans, str):
-                normalized: str | None = None
-                for boxed in reversed(_extract_boxed_contents(ans)):
-                    normalized = _normalize_number(boxed)
-                    if normalized is not None:
-                        break
-                if normalized is None:
-                    for hash_num in reversed(_HASH_ANSWER_RE.findall(ans)):
-                        normalized = _normalize_number(hash_num)
-                        if normalized is not None:
-                            break
-                if normalized is None:
-                    normalized = _normalize_number(ans)
-                if normalized is None:
-                    boxed_raw = _extract_boxed_contents(ans)
-                    raw_symbolic = boxed_raw[-1].strip() if boxed_raw else ans.strip()
-                    normalized = raw_symbolic or None
+                answer = _marked_answer(ans) or ans.strip()
+                normalized = _normalize_number(answer) or answer or None
                 result.append(normalized)
             else:
                 result.append(_normalize_number(str(ans)))

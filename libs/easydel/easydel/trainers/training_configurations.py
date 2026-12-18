@@ -76,7 +76,7 @@ from easydel.utils.eyvan_helpers import (
     set_eyvan_auto_track_enabled as set_eyvan_auto_track_enabled,
 )
 
-from .eyvan_tracker import EyvanTracker, histogram_tuple_to_samples
+from .eyvan_tracker import EyvanTracker, histogram_tuple_to_samples, trainer_logging_config
 from .metrics import LogWatcher, MetricsHistogram, compute_weight_stats, run_watchers
 from .training_utils import (
     AFFINE_SUPPORTED_BITS as AFFINE_SUPPORTED_BITS,
@@ -393,7 +393,7 @@ class TrainingArguments:
 
     auto_shard_states: bool = field(
         default=True,
-        metadata={"help": "Whether to automatically shard model states across devices."},
+        metadata={"help": "Compatibility metadata. State placement follows the model mesh and sharding configuration."},
     )
     aux_loss_enabled: bool = field(
         default=False,
@@ -472,7 +472,7 @@ class TrainingArguments:
     )
     dataloader_pin_memory: bool | None = field(
         default=False,
-        metadata={"help": "Whether to pin memory for the dataloader."},
+        metadata={"help": "Compatibility metadata. The built-in loaders do not pin host memory."},
     )
     dataloader_prefetch: bool = field(
         default=True,
@@ -559,7 +559,7 @@ class TrainingArguments:
     )
     frozen_parameters: str | None = field(
         default=None,
-        metadata={"help": "A regex pattern of parameters to freeze (not train)."},
+        metadata={"help": "Unsupported legacy regex. Use trainable_selector to select trainable parameters."},
     )
     grain_shard_index: int | None = field(
         default=None,
@@ -762,7 +762,7 @@ class TrainingArguments:
     )
     is_fine_tuning: bool = field(
         default=True,
-        metadata={"help": "Whether the training is a fine-tuning run."},
+        metadata={"help": "Run metadata for callbacks. Does not select a training objective."},
     )
     init_tx: bool = field(
         default=True,
@@ -892,7 +892,7 @@ class TrainingArguments:
     )
     low_mem_usage: bool = field(
         default=True,
-        metadata={"help": "Whether to try to minimize memory usage."},
+        metadata={"help": "Compatibility metadata. Does not enable memory optimizations in built-in trainers."},
     )
     max_evaluation_steps: int | None = field(
         default=None,
@@ -922,7 +922,7 @@ class TrainingArguments:
     )
     model_parameters: dict | None = field(
         default=None,
-        metadata={"help": "Model architecture config"},
+        metadata={"help": "Optional model metadata for callbacks. Configure the model before constructing the trainer."},
     )
     metrics_to_show_in_rich_pbar: list[str] | None = field(
         default=None,
@@ -1198,6 +1198,7 @@ class TrainingArguments:
     )
     esurge_distributed_auth_token: str | None = field(
         default=None,
+        repr=False,
         metadata={
             "help": (
                 "Optional shared auth token for `esurge_distributed_coordination='zmq'`. When None, a "
@@ -1427,7 +1428,7 @@ class TrainingArguments:
     )
     remove_unused_columns: bool = field(
         default=True,
-        metadata={"help": "Whether to remove unused columns from the dataset."},
+        metadata={"help": "Compatibility metadata. Built-in trainers use their own collators and column filters."},
     )
     report_steps: int = field(
         default=5,
@@ -1496,15 +1497,15 @@ class TrainingArguments:
     )
     sparsify_module: bool = field(
         default=False,
-        metadata={"help": "Whether to sparsify the model."},
+        metadata={"help": "Compatibility metadata. Sparsify the model before passing it to a trainer."},
     )
     sparse_module_type: AVAILABLE_SPARSE_MODULE_TYPES = field(
         default="bcoo",
-        metadata={"help": "The type of sparse module to use."},
+        metadata={"help": "Sparse format metadata. Does not convert the model."},
     )
     state_apply_fn_kwarguments_to_model: dict | None = field(
         default=None,
-        metadata={"help": "Keyword arguments to pass to the state apply function."},
+        metadata={"help": "Compatibility metadata. Built-in trainers do not forward this mapping."},
     )
     step_partition_spec: PartitionSpec = field(
         default=PartitionSpec(("dp", "fsdp"), "sp"),
@@ -1686,7 +1687,7 @@ class TrainingArguments:
     )
     verbose: bool = field(
         default=True,
-        metadata={"help": "Whether to print verbose output."},
+        metadata={"help": "Compatibility metadata. Does not configure the built-in logger."},
     )
     wandb_entity: str | None = field(
         default=None,
@@ -2860,8 +2861,9 @@ class TrainingArguments:
             else:
                 wandb_name = wandb_name + "-" + safe_model_name
             return wandb.init(
-                project=f"EasyDeL{project_suffix}",
-                config=self.to_dict(),
+                project=getattr(self, "wandb_project", None) or f"EasyDeL{project_suffix}",
+                group=getattr(self, "wandb_run_group", None),
+                config=trainer_logging_config(self.to_dict()),
                 save_code=True,
                 name=wandb_name,
                 tags=["EasyDeL", "Jax", "Train", "LLM", "VLM"],

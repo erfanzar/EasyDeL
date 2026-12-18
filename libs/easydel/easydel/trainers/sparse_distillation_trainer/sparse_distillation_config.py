@@ -197,5 +197,6 @@ class SparseDistillationConfig(DistillationConfig):
             self.max_completion_length = sparse_fields["max_completion_length"]
             self.top_p = sparse_fields["top_p"]
             self.top_k = sparse_fields["top_k"]
+        self._validate_rollout_distillation(allow_divergence_selectors=False)
 
     __hash__ = hash_fn

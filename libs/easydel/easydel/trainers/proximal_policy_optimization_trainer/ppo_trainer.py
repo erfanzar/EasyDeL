@@ -55,6 +55,8 @@ from .._logprob_utils import (
 )
 from .._shared import copy_frozen_policy, drop_optimizer_state
 from .._shared.policy_losses import _MAX_SAFE_LOG_RATIO, _MIN_SAFE_LOG_RATIO
+from .._shared.reward_scores import reward_scores
+from .._shared.rollout_consistency import check_reward_rows
 from ..async_rollout_mixin import AsyncRolloutMixin
 from ..metrics import _host_mean_float, _host_scalar_float
 from ..model_loading import reject_string_model_id
@@ -77,6 +79,38 @@ if tp.TYPE_CHECKING:
 
 logger = get_logger(__name__)
 RewardFunc = EasyDeLBaseModule | EasyDeLState | RewardProtocol | tp.Callable[[list, list], list[float]]
+
+
+def _materialize_like_rollout(host: np.ndarray, template: jax.Array | np.ndarray) -> jax.Array:
+    """Place a host mask array onto ``template``'s global replicated mesh sharding when present."""
+    sharding = getattr(template, "sharding", None)
+    mesh = getattr(sharding, "mesh", None)
+    if mesh is not None and not getattr(mesh, "empty", False):
+        target = replicated_named_sharding(mesh)
+        return jax.make_array_from_callback(host.shape, target, lambda index: host[index])
+    return jnp.asarray(host)
+
+
+def _ppo_rollout_masks(
+    completion_ids: jax.Array,
+    rollout_mask: jax.Array | None,
+    eos_ids: jax.Array | tp.Sequence[int],
+    finish_reasons: list[str | None],
+) -> tuple[jax.Array, jax.Array]:
+    """Keep generated tokens through the first active stop, excluding EOS-valued padding."""
+    comp_np = np.asarray(jax.device_get(completion_ids))
+    active_np = (
+        np.ones(comp_np.shape, dtype=bool) if rollout_mask is None else np.asarray(jax.device_get(rollout_mask)) > 0
+    )
+    eos_np = np.asarray(jax.device_get(eos_ids), dtype=comp_np.dtype).reshape(-1)
+    stops_np = active_np & np.isin(comp_np, eos_np) if eos_np.size > 0 else np.zeros(comp_np.shape, dtype=bool)
+    # A stop string may be consumed by the engine without appearing in token IDs.
+    engine_stop_np = np.asarray([reason == "stop" for reason in finish_reasons], dtype=bool)
+    length_limit_np = np.asarray([reason == "length" for reason in finish_reasons], dtype=bool)
+    ended_np = (np.any(stops_np, axis=1) | engine_stop_np) & ~length_limit_np & np.any(active_np, axis=1)
+    previous_stops_np = np.cumsum(stops_np.astype(np.int32), axis=1) - stops_np.astype(np.int32)
+    mask_np = (active_np & (previous_stops_np == 0)).astype(np.int32)
+    return _materialize_like_rollout(mask_np, completion_ids), _materialize_like_rollout(ended_np, completion_ids)
 
 
 @Registry.register("trainer", "ppo")
@@ -130,6 +164,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
 
     supports_sequence_packing: tp.ClassVar[bool] = False  # RL/online or paired-preference: warn-and-ignore packing
     requires_value_head: tp.ClassVar[bool] = True
+    config_class: tp.ClassVar[type[PPOConfig]] = PPOConfig
 
     arguments: PPOConfig
 
@@ -190,8 +225,10 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
         """
         if arguments is None:
             raise ValueError("PPOTrainer requires `arguments`.")
-        if not isinstance(arguments, PPOConfig):
-            raise TypeError(f"arguments type must be `PPOConfig` but got {type(arguments)}")
+        if not isinstance(arguments, self.config_class):
+            raise TypeError(
+                f"{type(self).__name__} requires {self.config_class.__name__}, got {type(arguments).__name__}."
+            )
         self.arguments = arguments
 
         model = self._resolve_policy_model(model, arguments)
@@ -1147,11 +1184,17 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
 
             generation_time = generation_time_fn()
 
-            completion_mask = self._make_attn_mask(completion_ids)
+            stop_ids = list(self._eos_token_id)
+            if self.arguments.stop_token_id is not None:
+                stop_ids.append(self.arguments.stop_token_id)
+            finish_reasons = self._coerce_generation_metadata_list(
+                getattr(results, "finish_reason", None), target_len=int(completion_ids.shape[0])
+            )
+            completion_mask, ended = _ppo_rollout_masks(
+                completion_ids, getattr(results, "completion_mask", None), stop_ids, finish_reasons
+            )
             if self.arguments.mask_truncated_completions:
-                eos_tokens = jnp.asarray(self._eos_token_id).reshape(-1)
-                has_eos = jnp.any(jnp.isin(completion_ids, eos_tokens), axis=1)
-                completion_mask = completion_mask * has_eos[:, None].astype(completion_mask.dtype)
+                completion_mask = completion_mask * ended[:, None].astype(completion_mask.dtype)
 
             generation_factor = completion_ids.shape[0] // max(prompt_mask.shape[0], 1)
             generation_factor = max(generation_factor, 1)
@@ -1278,7 +1321,8 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                                     max_length=self.arguments.max_length,
                                 )
                             ),
-                        ).logits[:, 0]
+                        ).logits
+                        rew = reward_scores(rew)
                     else:
                         reward_call_kwargs = self._build_reward_call_kwargs(
                             reward_func,
@@ -1298,6 +1342,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                             dtype="f4",
                         )
                     rewards_per_func = rewards_per_func.at[:, i].set(rew.reshape(-1))
+            check_reward_rows(self, rewards_per_func)
             rewarding_time = rewarding_time_fn()
             log_completion_length = jnp.sum(completion_mask, axis=1)
 
@@ -1305,6 +1350,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
             prompt_mask = self._all_gather(prompt_mask)
             completion_ids = self._all_gather(completion_ids)
             completion_mask = self._all_gather(completion_mask)
+            ended = self._all_gather(ended)
             input_ids = self._all_gather(input_ids)
             attention_mask = self._all_gather(attention_mask)
             old_logps = self._all_gather(old_logps)
@@ -1315,9 +1361,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
 
             scores = jnp.nansum(rewards_per_func * self.reward_weights[None, :], axis=1)
             if self.arguments.missing_eos_penalty is not None:
-                eos_tokens = jnp.asarray(self._eos_token_id).reshape(-1)
-                has_eos = jnp.any(jnp.isin(completion_ids, eos_tokens), axis=1)
-                scores = scores - (~has_eos).astype(scores.dtype) * float(self.arguments.missing_eos_penalty)
+                scores = scores - (~ended).astype(scores.dtype) * float(self.arguments.missing_eos_penalty)
 
             mask_bool = completion_mask.astype(jnp.bool_)
             old_logps = jnp.where(mask_bool, old_logps.astype(jnp.float32), 0.0)
@@ -1335,8 +1379,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
             non_score_reward = -float(self.arguments.kl_coef) * kl
             rewards = non_score_reward
 
-            lengths = jnp.sum(completion_mask, axis=1).astype(jnp.int32)
-            last_idx = jnp.maximum(lengths - 1, 0)
+            last_idx = jnp.max(jnp.where(mask_bool, jnp.arange(completion_mask.shape[1]), 0), axis=1)
             batch_idx = jnp.arange(rewards.shape[0])
             rewards = rewards.at[batch_idx, last_idx].add(scores.astype(rewards.dtype))
             rewards = rewards * completion_mask
@@ -1368,13 +1411,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
         scores_np = np.asarray(jax.device_get(scores), dtype=np.float32).reshape(-1)
         finite_scores = scores_np[np.isfinite(scores_np)]
         rl_pass_rate = float(np.mean(finite_scores > 0.0)) if finite_scores.size > 0 else 0.0
-        raw_completion_mask = (
-            self._make_attn_mask(completion_ids) if self.arguments.mask_truncated_completions else completion_mask
-        )
-        truncated_flags = self._compute_ppo_truncated_flags(
-            completion_ids=completion_ids,
-            raw_completion_mask=raw_completion_mask,
-        )
+        truncated_flags = np.asarray(jax.device_get(~ended), dtype=bool).tolist()
         rl_truncation_rate = float(np.mean(truncated_flags)) if truncated_flags else 0.0
         metrics_dict: dict[str, float | int | str] = {
             "score_mean": _host_scalar_float(jnp.nanmean(scores)),
@@ -1435,37 +1472,6 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
             },
             metrics_dict,
         )
-
-    def _compute_ppo_truncated_flags(
-        self,
-        *,
-        completion_ids: jax.Array | np.ndarray,
-        raw_completion_mask: jax.Array | np.ndarray,
-    ) -> list[bool]:
-        """Return per-completion truncation flags (length >= max_completion_length without EOS)."""
-        comp_ids_np = np.asarray(jax.device_get(completion_ids))
-        raw_mask_np = np.asarray(jax.device_get(raw_completion_mask), dtype=np.float32) > 0
-        if comp_ids_np.ndim != 2 or comp_ids_np.shape[0] == 0:
-            return []
-        max_comp_len = int(getattr(self.arguments, "max_completion_length", None) or comp_ids_np.shape[1])
-        eos_raw = getattr(self, "_eos_token_id", None)
-        if eos_raw is None:
-            proc = getattr(self, "processing_class", None)
-            eos_raw = getattr(proc, "eos_token_id", None)
-        eos_arr = (
-            np.asarray(jax.device_get(eos_raw), dtype=np.int64).reshape(-1)
-            if eos_raw is not None
-            else np.asarray([], dtype=np.int64)
-        )
-        raw_lengths = raw_mask_np.sum(axis=-1)
-        flags: list[bool] = []
-        for idx in range(comp_ids_np.shape[0]):
-            active_tokens = comp_ids_np[idx][raw_mask_np[idx]]
-            has_eos = (
-                bool(np.any(np.isin(active_tokens, eos_arr))) if eos_arr.size > 0 and active_tokens.size > 0 else False
-            )
-            flags.append(bool(int(raw_lengths[idx]) >= max_comp_len and not has_eos))
-        return flags
 
     def _log_eyvan_ppo_rl_metrics(
         self,

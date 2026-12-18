@@ -96,6 +96,10 @@ def resolve_mask_prompt(arguments: tp.Any) -> bool:
         Whether prompt tokens should be excluded from the loss.
     """
     completion_only_loss = getattr(arguments, "completion_only_loss", None)
+    if not getattr(arguments, "train_on_inputs", True):
+        if completion_only_loss is False:
+            raise ValueError("train_on_inputs=False conflicts with completion_only_loss=False.")
+        return True
     if completion_only_loss is not None:
         return bool(completion_only_loss)
     return bool(getattr(arguments, "assistant_only_loss", False))
@@ -154,6 +158,27 @@ def normalize_completion_masks_and_labels(
             if attention_mask is not None:
                 completion_mask_np = completion_mask_np * np.asarray(attention_mask)
             batch["completion_mask"] = completion_mask_np
+    return batch
+
+
+def mask_input_labels(batch: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    """Enforce completion supervision on host batches, including pretokenized rows."""
+    has_explicit_mask = batch.get("completion_mask") is not None or batch.get("assistant_masks") is not None
+    batch = normalize_completion_masks_and_labels(batch)
+    if "completion_mask" not in batch or "labels" not in batch:
+        raise ValueError("train_on_inputs=False requires completion_mask, assistant_masks or prompt-masked labels.")
+    labels = np.asarray(batch["labels"], dtype=np.int32).copy()
+    keep = np.asarray(batch["completion_mask"], dtype=bool)
+    active = np.asarray(batch.get("attention_mask", np.ones_like(keep)), dtype=bool)
+    if labels.shape != keep.shape or active.shape != keep.shape:
+        raise ValueError("train_on_inputs=False requires aligned causal labels and masks.")
+    # Padding alone is insufficient evidence of an input/response boundary on label-only batches.
+    # Explicit completion/assistant masks (e.g. keep_end truncation or packed continuation chunks)
+    # may legitimately mark every active token in a row as completion.
+    if not has_explicit_mask and np.any(active.any(axis=-1) & ~(active & (~keep | (labels == -100))).any(axis=-1)):
+        raise ValueError("train_on_inputs=False requires a masked prompt in every nonempty row.")
+    labels[~keep] = -100
+    batch["labels"] = labels
     return batch
 
 

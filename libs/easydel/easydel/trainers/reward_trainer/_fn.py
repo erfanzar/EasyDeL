@@ -43,6 +43,7 @@ from spectrax import with_sharding_constraint
 from easydel.infra.base_state import EasyDeLState
 from easydel.infra.loss_utils import LossConfig, LossMetrics
 
+from .._shared.reward_scores import reward_scores as _reward_scores_from_logits
 from ..training_utils import (
     ScheduledLossAdapter,
     bind_scheduled_module,
@@ -55,17 +56,6 @@ from ..training_utils import (
     update_metrics,
     update_state_respectfully,
 )
-
-
-def _reward_scores_from_logits(logits: jax.Array) -> jax.Array:
-    """Return one scalar reward per row from sequence-classification logits."""
-    if logits.ndim == 1:
-        return logits
-    if logits.shape[-1] == 1:
-        return jax.numpy.squeeze(logits, axis=-1)
-    if logits.shape[-1] == 2:
-        return logits[..., 1] - logits[..., 0]
-    raise ValueError(f"Reward trainer expects scalar or binary classifier logits; got shape {logits.shape}.")
 
 
 def _align_sequence_pair(

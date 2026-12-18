@@ -319,7 +319,7 @@ class GKDTrainer(AsyncRolloutMixin, SFTTrainer):
             self.arguments.loss_config,
             self.scheduler,
             self.arguments.step_partition_spec,
-            self.arguments.gradient_accumulation_steps,
+            1,
             False,
             float(self.arguments.beta),
             float(self.arguments.temperature),

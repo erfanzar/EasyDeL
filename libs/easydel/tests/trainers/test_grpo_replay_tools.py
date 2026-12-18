@@ -206,3 +206,95 @@ def test_grpo_shared_tool_environment_dispatches_and_preserves_plain_actions():
     assert result.observation == '[regex]: ["one", "two"]'
     assert not result.terminated
     assert wrapper.step("answer").observation == "final:answer"
+
+
+def test_replay_reinstates_implicit_unit_weights_after_a_discard(host_replay):
+    useful = rollout_batch(3, useful=True)
+    host_replay._apply_replay_buffer(useful)
+    discarded = rollout_batch(3, useful=False)
+    discarded["difficulty_weights"] = host_array([0.0, 0.0])
+    discarded["completion_mask"][:] = 0
+    restored, metrics = host_replay._apply_replay_buffer(discarded)
+    assert metrics["replay_groups_replaced"] == 1
+    np.testing.assert_array_equal(restored["difficulty_weights"], [1.0, 1.0])
+    np.testing.assert_array_equal(restored["advantages"], [1.0, -1.0])
+    np.testing.assert_array_equal(restored["completion_mask"], useful["completion_mask"])
+
+
+def test_replay_to_batch_array_replicates_onto_template_mesh(monkeypatch):
+    class FakeArray:
+        def __init__(self, mesh):
+            self.sharding = SimpleNamespace(mesh=mesh)
+
+    fake_mesh = SimpleNamespace(empty=False)
+    calls = []
+
+    def fake_make_array(shape, sharding, callback):
+        calls.append((shape, sharding))
+        return callback((slice(None), slice(None)))
+
+    monkeypatch.setattr(replay_module.jax, "Array", FakeArray)
+    monkeypatch.setattr(replay_module, "replicated_named_sharding", lambda mesh: ("replicated", mesh))
+    monkeypatch.setattr(replay_module.jax, "make_array_from_callback", fake_make_array)
+
+    value = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    out = replay_module.GRPOWithReplayBufferTrainer._to_batch_array(value, FakeArray(fake_mesh))
+    assert calls == [((2, 2), ("replicated", fake_mesh))]
+    np.testing.assert_array_equal(out, value)
+
+
+def test_ppo_rollout_masks_replicates_onto_completion_mesh(monkeypatch):
+    from easydel.trainers.proximal_policy_optimization_trainer import ppo_trainer as ppo_module
+
+    class FakeArray:
+        def __init__(self, data, mesh):
+            self._data = np.asarray(data, dtype=np.int32)
+            self.sharding = SimpleNamespace(mesh=mesh)
+
+    fake_mesh = SimpleNamespace(empty=False)
+    calls = []
+
+    def fake_make_array(shape, sharding, callback):
+        calls.append((shape, sharding))
+        return callback(tuple(slice(None) for _ in shape))
+
+    monkeypatch.setattr(ppo_module.jax, "Array", FakeArray)
+    monkeypatch.setattr(
+        ppo_module.jax, "device_get", lambda value: value._data if isinstance(value, FakeArray) else value
+    )
+    monkeypatch.setattr(ppo_module, "replicated_named_sharding", lambda mesh: ("replicated", mesh))
+    monkeypatch.setattr(ppo_module.jax, "make_array_from_callback", fake_make_array)
+
+    completion_ids = FakeArray([[5, 9, 6], [5, 6, 7]], fake_mesh)
+    rollout_mask = FakeArray([[1, 1, 1], [1, 1, 0]], fake_mesh)
+    mask, ended = ppo_module._ppo_rollout_masks(completion_ids, rollout_mask, [9], [None, "stop"])
+    assert calls == [((2, 3), ("replicated", fake_mesh)), ((2,), ("replicated", fake_mesh))]
+    np.testing.assert_array_equal(mask, [[1, 1, 0], [1, 1, 0]])
+    np.testing.assert_array_equal(ended, [True, True])
+
+
+def test_check_replicated_rows_handles_scalar_arrays(monkeypatch):
+    from easydel.trainers._shared import rollout_consistency
+    from jax.experimental import multihost_utils
+
+    mesh = SimpleNamespace(
+        is_mpmd=False,
+        devices=np.array([SimpleNamespace(process_index=0), SimpleNamespace(process_index=1)], dtype=object),
+    )
+    monkeypatch.setattr(rollout_consistency.jax, "process_count", lambda: 2)
+    monkeypatch.setattr(multihost_utils, "process_allgather", lambda local, tiled=False: np.stack([local, local]))
+
+    rollout_consistency.check_replicated_rows(mesh, step=np.int64(7), scale=np.float32(1.5))
+
+
+def test_call_compute_refmodel_logps_supports_sdpo_five_arg_prompt_length_signature():
+    seen = {}
+
+    def sdpo_ref_logps(graphtree, graphother, ids, mask, prompt_length=None):
+        seen["args"] = (graphtree, graphother, ids, mask, prompt_length)
+        return "ok"
+
+    trainer = object.__new__(GRPOTrainer)
+    trainer.compute_refmodel_logps = sdpo_ref_logps
+    assert trainer._call_compute_refmodel_logps("gs", "go", "ids", "mask", {"extra": 1}, prompt_length=7) == "ok"
+    assert seen["args"] == ("gs", "go", "ids", "mask", 7)

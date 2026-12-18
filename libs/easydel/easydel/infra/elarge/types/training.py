@@ -278,8 +278,7 @@ class BaseTrainerCfg(TypedDict, total=False):
             dataloader forward by the restored global step before the first step.
             Defaults to True; set False when the source is already positioned or
             seeking is prohibitively expensive.
-        dataloader_pin_memory: Whether to pin memory in data loaders for faster
-            GPU transfer.
+        dataloader_pin_memory: Compatibility metadata. The built-in loaders do not pin host memory.
         dataloader_prefetch: Whether to overlap host-side batch fetching with
             the compiled training step.
         dataloader_prefetch_workers: Parallel host producer threads for the batch
@@ -290,8 +289,7 @@ class BaseTrainerCfg(TypedDict, total=False):
             prefetcher (per bucket when buckets are enabled). Defaults to
             ``dataloader_prefetch_workers``; each queued batch holds one full
             global batch in host memory.
-        remove_unused_columns: Whether to remove columns not used by the model
-            from the dataset.
+        remove_unused_columns: Compatibility metadata. Built-in trainers use their own collators and column filters.
         ids_to_pop_from_dataset: List of column names to explicitly remove from dataset.
         shuffle_train_dataset: Whether to shuffle the training dataset.
         shuffle_seed_train: Random seed for dataset shuffling.
@@ -305,7 +303,7 @@ class BaseTrainerCfg(TypedDict, total=False):
         do_train: Whether to run training.
         do_eval: Whether to run evaluation.
         do_last_save: Whether to save checkpoint at training completion.
-        is_fine_tuning: Whether this is a fine-tuning run (vs pre-training).
+        is_fine_tuning: Run metadata for callbacks. Does not select a training objective.
         init_tx: Whether to initialize the optimizer (transformer) state.
         train_on_inputs: Whether to compute loss on input tokens in addition
             to target tokens.
@@ -357,7 +355,7 @@ class BaseTrainerCfg(TypedDict, total=False):
         watchers: List of LogWatcher instances for custom per-parameter metric logging.
         weight_distribution_pattern: Regex pattern for selecting weights to log distributions.
         weight_distribution_log_steps: Log weight distributions every N steps.
-        verbose: Whether to enable verbose logging output.
+        verbose: Compatibility metadata. Does not configure the built-in logger.
         process_zero_is_admin: Whether process 0 has admin privileges for logging/saving.
         use_wandb: Whether to use Weights & Biases for experiment tracking.
         wandb_entity: WandB entity (team or user) for logging.
@@ -382,7 +380,7 @@ class BaseTrainerCfg(TypedDict, total=False):
         eyvan_report_progress: Whether rank 0 forwards scalar step progress to ``eyvan.report_progress``.
         trainer_prefix: Prefix for the trainer name in logging and checkpoints.
         backend: JAX backend to use (e.g., "gpu", "tpu").
-        auto_shard_states: Whether to automatically shard model states across devices.
+        auto_shard_states: Compatibility metadata. State placement follows the model mesh and sharding configuration.
         performance_mode: Whether to enable performance optimizations.
         profiler_path: Optional output directory for the JAX profiler trace. When set,
             the trainer calls ``jax.profiler.start_trace(profiler_path)`` immediately
@@ -398,23 +396,22 @@ class BaseTrainerCfg(TypedDict, total=False):
         profiler_python_tracer_level: Optional ``ProfileOptions().python_tracer_level``
             override for Python function-level profiling.
         track_memory: Whether to track memory usage. Can be bool or float threshold.
-        low_mem_usage: Whether to enable low memory usage optimizations.
+        low_mem_usage: Compatibility metadata. Does not enable memory optimizations in built-in trainers.
         quantization_mode: QAT/STE quantization mode for forward-pass emulation.
         quantization_group_size: Group size for group-wise quantizers.
         quantization_bits: Bit-width for configurable quantizers (e.g. affine).
         tensor_straight_through: Optional per-tensor STE transform callable.
         straight_through_emulator: Optional graphstate-level STE transform callable.
         model_name: Name of the model being trained.
-        model_parameters: Dictionary of model configuration parameters.
-        frozen_parameters: Regex pattern for parameters to freeze during training.
+        model_parameters: Optional model metadata for callbacks. Configure the model before constructing the trainer.
+        frozen_parameters: Unsupported legacy regex. Use trainable_selector instead.
         loss_config: Configuration for loss computation.
         lmhead_chunksize: Optional token chunk size for LM-head projection during training/inference.
         jax_distributed_config: Configuration for JAX distributed setup.
         step_partition_spec: PartitionSpec for step function sharding.
-        state_apply_fn_kwarguments_to_model: Keyword arguments passed to model
-            during state application.
-        sparsify_module: Whether to enable module sparsification.
-        sparse_module_type: Type of sparse representation (e.g., "bcoo").
+        state_apply_fn_kwarguments_to_model: Compatibility metadata. Built-in trainers do not forward this mapping.
+        sparsify_module: Compatibility metadata. Sparsify the model before passing it to a trainer.
+        sparse_module_type: Sparse format metadata. Does not convert the model.
         pruning_module: Pruning module or configuration.
         tx_mu_dtype: Data type for optimizer momentum terms.
         generation_top_p: Top-p (nucleus) sampling probability for generation preview.
@@ -721,6 +718,13 @@ class BaseTrainerCfg(TypedDict, total=False):
     benchmark_interval: NotRequired[int | None]
     benchmarks: NotRequired[list[BenchmarkConfig] | BenchmarkConfig | None]
 
+    continuous_batching: NotRequired[bool]
+    esurge_distributed_coordination: NotRequired[Literal["replicated", "zmq"]]
+    esurge_distributed_control_port: NotRequired[int]
+    esurge_distributed_auth_token: NotRequired[str | None]
+    straggler_cutoff_ratio: NotRequired[float | None]
+    straggler_grace_seconds: NotRequired[float]
+    turn_timeout_seconds: NotRequired[float | None]
     esurge_use_tqdm: NotRequired[bool]
     esurge_hbm_utilization: NotRequired[float | None]
     esurge_max_cache_tokens: NotRequired[int | None]
@@ -1202,12 +1206,12 @@ class RLVRTrainerCfg(GRPOTrainerCfg):
     """
 
     answer_key: NotRequired[str]
-    test_key: NotRequired[str]
+    test_key: NotRequired[str | None]
     format_pattern: NotRequired[str | None]
     format_reward_weight: NotRequired[float]
     length_penalty_target: NotRequired[int | None]
     length_penalty_weight: NotRequired[float]
-    max_len_mask: NotRequired[bool]
+    max_len_mask: NotRequired[bool | None]
     reward_clip_range: NotRequired[float | None]
     difficulty_key: NotRequired[str | None]
     difficulty_loss_weight: NotRequired[bool]
@@ -1721,7 +1725,8 @@ class SpeculativeDecodingTrainerCfg(BaseTrainerCfg):
 
     temperature: NotRequired[float]
     alpha: NotRequired[float]
-    num_draft_tokens: NotRequired[int]
+    num_draft_tokens: NotRequired[int | None]
+    draft_logits_layout: NotRequired[Literal["auto", "KBSV", "BKSV", "BSKV"]]
     draft_target_offset: NotRequired[int]
     target_logits_attr: NotRequired[str]
     draft_logits_attr: NotRequired[str | None]
@@ -2558,7 +2563,7 @@ TRAINER_SPECIFIC_DEFAULTS: dict[str, TrainerConfig] = {
         "ref_model_mixup_alpha": 0.9,
         "ref_model_sync_steps": 64,
         "skip_apply_chat_template": False,
-        "num_return_sequences": 1,
+        "num_return_sequences": 4,
         "ref_logps_chunk_size": None,
         "completion_chunk_size": None,
         "max_loss_completion_tokens": None,
@@ -2599,7 +2604,7 @@ TRAINER_SPECIFIC_DEFAULTS: dict[str, TrainerConfig] = {
         "remove_unused_columns": False,
         "max_prompt_length": 512,
         "max_completion_length": 256,
-        "beta": 0.04,
+        "beta": 0.0,
         "sync_ref_model": False,
         "ref_model_mixup_alpha": 0.9,
         "ref_model_sync_steps": 64,
@@ -2653,11 +2658,11 @@ TRAINER_SPECIFIC_DEFAULTS: dict[str, TrainerConfig] = {
         "beta": 0.04,
         "num_return_sequences": 8,
         "answer_key": "answer",
-        "test_key": "tests",
+        "test_key": None,
         "format_reward_weight": 0.0,
         "length_penalty_target": None,
         "length_penalty_weight": 0.0,
-        "max_len_mask": True,
+        "max_len_mask": None,
         "reward_clip_range": None,
         "difficulty_loss_weight": False,
         "ref_logps_chunk_size": None,
@@ -2689,12 +2694,12 @@ TRAINER_SPECIFIC_DEFAULTS: dict[str, TrainerConfig] = {
         "completion_chunk_size": None,
         "max_loss_completion_tokens": None,
         "logprob_vocab_chunk_size": None,
-        "top_p": 0.95,
-        "top_k": 50,
+        "top_p": 1.0,
+        "top_k": 0,
         "presence_penalty": 0.0,
         "frequency_penalty": 0.0,
         "repetition_penalty": 1.0,
-        "temperature": 0.7,
+        "temperature": 1.0,
     },
     "ppo": {
         "trainer_prefix": "PPO",
@@ -2727,6 +2732,7 @@ TRAINER_SPECIFIC_DEFAULTS: dict[str, TrainerConfig] = {
     },
     "sft": {
         "trainer_prefix": "SFT",
+        "truncation_mode": "keep_start",
         "learning_rate": 2e-5,
         "add_special_tokens": False,
         "packing": False,
@@ -2751,7 +2757,8 @@ TRAINER_SPECIFIC_DEFAULTS: dict[str, TrainerConfig] = {
         "trainer_prefix": "SpeculativeDecoding",
         "temperature": 1.0,
         "alpha": 1.0,
-        "num_draft_tokens": 1,
+        "num_draft_tokens": None,
+        "draft_logits_layout": "auto",
         "draft_target_offset": 0,
         "target_logits_attr": "logits",
         "draft_logits_attr": None,
@@ -2865,6 +2872,7 @@ TRAINER_SPECIFIC_DEFAULTS: dict[str, TrainerConfig] = {
     },
     "gkd": {
         "trainer_prefix": "GKD",
+        "truncation_mode": "keep_start",
         "learning_rate": 2e-5,
         "temperature": 0.9,
         "lmbda": 0.5,
@@ -2894,12 +2902,12 @@ TRAINER_SPECIFIC_DEFAULTS: dict[str, TrainerConfig] = {
         "completion_chunk_size": None,
         "max_loss_completion_tokens": None,
         "logprob_vocab_chunk_size": None,
-        "top_p": 0.95,
-        "top_k": 50,
+        "top_p": 1.0,
+        "top_k": 0,
         "presence_penalty": 0.0,
         "frequency_penalty": 0.0,
         "repetition_penalty": 1.0,
-        "temperature": 0.7,
+        "temperature": 1.0,
     },
     "xpo": {
         "trainer_prefix": "XPO",
@@ -3048,7 +3056,6 @@ TRAINER_SPECIFIC_DEFAULTS.update(
             **TRAINER_SPECIFIC_DEFAULTS["grpo"],
             "trainer_prefix": "GDPO",
             "decouple_reward_normalization": True,
-            "multi_objective_aggregation": "normalize_then_sum",
         },
         "reinforce_plus_plus": {
             **TRAINER_SPECIFIC_DEFAULTS["grpo"],
@@ -3077,7 +3084,7 @@ TRAINER_SPECIFIC_DEFAULTS.update(
             "rkl_advantage": True,
             "single_step_decomposition": False,
             "kd_temperature": 1.0,
-            "gamma": 0.0,
+            "gamma": 1.0,
             "length_normalization": True,
         },
         "nemo_gym": {
@@ -3109,6 +3116,7 @@ TRAINER_SPECIFIC_DEFAULTS.update(
         "prm": {
             **TRAINER_SPECIFIC_DEFAULTS["reward"],
             "trainer_prefix": "PRM",
+            "center_rewards_coefficient": None,
             "step_separator": "\n",
             "train_on_last_step_only": False,
         },
@@ -3116,7 +3124,7 @@ TRAINER_SPECIFIC_DEFAULTS.update(
             **TRAINER_SPECIFIC_DEFAULTS["grpo"],
             "trainer_prefix": "RLOO",
             "num_return_sequences": 2,
-            "num_generations": 2,
+            "beta": 0.05,
             "advantage_estimator": "leave_one_out",
             "scale_rewards": "none",
         },
@@ -3161,8 +3169,9 @@ TRAINER_SPECIFIC_DEFAULTS.update(
             "num_loss_tokens_to_skip": 0,
         },
         "ssd": {
-            **TRAINER_SPECIFIC_DEFAULTS["sdpo"],
+            **TRAINER_SPECIFIC_DEFAULTS["grpo"],
             "trainer_prefix": "SSD",
+            "beta": 0.0,
             "num_generations": 1,
             "num_return_sequences": 1,
             "filter_empty": True,
@@ -3361,6 +3370,25 @@ def normalize_trainer_config(config: dict[str, Any]) -> TrainerConfig:
 
     defaults = get_trainer_defaults(trainer_type)
 
+    if trainer_type == "ssd":
+        unsupported = {"distillation_type", "max_feedback_length"} & config.keys()
+        if unsupported:
+            raise ValueError(f"SSD uses completion cross-entropy and does not support {sorted(unsupported)}.")
+    if trainer_type == "gdpo" and "multi_objective_aggregation" in config:
+        agg = str(config["multi_objective_aggregation"]).strip().lower()
+        if agg not in {"normalize_then_sum", "sum_then_normalize"}:
+            raise ValueError(
+                "multi_objective_aggregation must be 'normalize_then_sum' or 'sum_then_normalize', "
+                f"got {config['multi_objective_aggregation']!r}."
+            )
+        config["multi_objective_aggregation"] = agg
+        decouple = agg == "normalize_then_sum"
+        if config.setdefault("decouple_reward_normalization", decouple) != decouple:
+            raise ValueError("Conflicting multi_objective_aggregation and decouple_reward_normalization.")
+    if trainer_type in {"ssd", "sao", "compaction_rl"}:
+        for count in ("num_generations", "num_return_sequences"):
+            if config.get(count) not in (None, 1):
+                raise ValueError(f"{trainer_type} requires {count}=1.")
     # Apply defaults (config values take precedence)
     for key, value in defaults.items():
         config.setdefault(key, value)

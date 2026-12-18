@@ -207,10 +207,7 @@ class CompactionRLConfig(OnlineActorCriticConfig):
             max_sequence_length=max_sequence_length,
             quantization_block=quantization_block,
         )
-        if self.num_return_sequences != 1 or self.num_generations != 1:
-            raise ValueError(
-                "CompactionRL uses group size one: `num_return_sequences` and `num_generations` must both be 1."
-            )
+        self._validate_single_rollout("CompactionRL")
         if self.context_budget <= 0:
             raise ValueError("`context_budget` must be positive.")
         if not 0 < self.compaction_threshold < self.context_budget:

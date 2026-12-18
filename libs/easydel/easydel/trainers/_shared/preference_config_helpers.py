@@ -46,4 +46,14 @@ def normalize_logprob_vocab_chunk_size(value: int | None) -> int | None:
     return coerced if coerced > 0 else None
 
 
-__all__ = ["normalize_logprob_vocab_chunk_size"]
+def validate_online_pair_config(config) -> None:
+    """Pairwise trainers draw fresh pairs and optimize their complete sequence scores."""
+    if config.steps_per_generation != 1 or config.num_iterations != 1:
+        raise ValueError("Online pairwise training requires steps_per_generation=1 and num_iterations=1.")
+    if config.mask_truncated_completions or config.top_entropy_quantile != 1.0:
+        raise ValueError(
+            "Online pairwise training does not support mask_truncated_completions or top_entropy_quantile filtering."
+        )
+
+
+__all__ = ["normalize_logprob_vocab_chunk_size", "validate_online_pair_config"]

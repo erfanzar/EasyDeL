@@ -29,6 +29,9 @@ from easydel.utils import Registry
 from easydel.utils.helpers import capture_time
 
 from .._shared import drop_optimizer_state
+from .._shared.preference_forward_helpers import preference_rewards, require_scored_pairs
+from .._shared.reward_scores import reward_scores
+from .._shared.rollout_consistency import check_reward_rows
 from ..async_rollout_mixin import AsyncRolloutMixin
 from ..direct_preference_optimization_trainer import DPOTrainer
 from ..metrics import _host_mean_float, _host_scalar_float
@@ -305,7 +308,7 @@ class OnlineDPOTrainer(AsyncRolloutMixin, DPOTrainer):
                     reward_func.graphother,
                     reward_inputs,
                 )
-                reward_values = reward_output.logits[:, 0]
+                reward_values = reward_scores(reward_output.logits)
             else:
                 reward_call_kwargs = self._build_reward_call_kwargs(
                     reward_func,
@@ -320,10 +323,8 @@ class OnlineDPOTrainer(AsyncRolloutMixin, DPOTrainer):
             reward_rows.append(
                 jnp.asarray([jnp.nan if value is None else value for value in reward_values], dtype=jnp.float32)
             )
-        rewards_per_func = jnp.stack(reward_rows, axis=1)
-        weighted = rewards_per_func * self.reward_weights[None, :]
-        has_valid_reward = jnp.any(~jnp.isnan(weighted), axis=1)
-        return jnp.where(has_valid_reward, jnp.nansum(weighted, axis=1), jnp.nan)
+        check_reward_rows(self, *reward_rows)
+        return preference_rewards(reward_rows, self.reward_weights)
 
     def _build_online_dpo_batch(
         self,
@@ -356,13 +357,8 @@ class OnlineDPOTrainer(AsyncRolloutMixin, DPOTrainer):
         second_indices = first_indices + 1
         first_rewards = adjusted_rewards[first_indices]
         second_rewards = adjusted_rewards[second_indices]
-        first_valid = ~jnp.isnan(first_rewards)
-        second_valid = ~jnp.isnan(second_rewards)
-        choose_first = jnp.where(
-            first_valid & second_valid,
-            first_rewards >= second_rewards,
-            first_valid,
-        )
+        require_scored_pairs(first_rewards, second_rewards)
+        choose_first = first_rewards >= second_rewards
         chosen_indices = jnp.where(choose_first, first_indices, second_indices)
         rejected_indices = jnp.where(choose_first, second_indices, first_indices)
 

@@ -175,6 +175,22 @@ class OnlineActorCriticConfig(PPOConfig):
         metadata={"help": "Optional per-rollout timeout in seconds."},
     )
 
+    def _validate_single_rollout(self, algorithm: str) -> None:
+        """Check both PPO aliases and the final kwargs used by the rollout sampler."""
+        extra = self.generation_extra_kwargs or {}
+        counts = (
+            self.num_return_sequences,
+            self.num_generations,
+            self.generation_num_return_sequences,
+            extra.get("n", 1),
+            extra.get("num_return_sequences", 1),
+        )
+        if any(count != 1 for count in counts):
+            raise ValueError(
+                f"{algorithm} is single-rollout (group size one). num_generations, num_return_sequences, "
+                "generation_num_return_sequences and sampling n must all be 1."
+            )
+
     def __post_init__(
         self,
         max_sequence_length: int | None,
@@ -185,6 +201,16 @@ class OnlineActorCriticConfig(PPOConfig):
             max_sequence_length=max_sequence_length,
             quantization_block=quantization_block,
         )
+        if self.value_pretrain_steps:
+            raise ValueError("Use critic_pretrain_steps instead of value_pretrain_steps for a separate critic.")
+        if self.positive_nll_coef:
+            raise ValueError("Online actor-critic trainers do not support positive_nll_coef.")
+        if self.cliprange_high is not None:
+            raise ValueError("Online actor-critic trainers do not support PPO cliprange_high.")
+        if self.gae_lambda_critic is not None:
+            raise ValueError("Use critic_gae_lambda instead of gae_lambda_critic for a separate critic.")
+        if self.length_adaptive_gae:
+            raise ValueError("Use policy_gae_mode and length_adaptive_alpha instead of length_adaptive_gae.")
         if self.critic_learning_rate <= 0:
             raise ValueError("`critic_learning_rate` must be positive.")
         if self.critic_learning_rate_end is not None and self.critic_learning_rate_end < 0:

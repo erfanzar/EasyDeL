@@ -338,6 +338,19 @@ class AgentFlowConfig(TrainingArguments):
                 "(or any compatible registered subclass of those trainers)."
             )
 
+        self.validate_inner_config(self.base_config)
+
+    def validate_inner_config(self, config: tp.Any) -> None:
+        """Reject sampling and baseline combinations the episode adapter cannot represent."""
+        get = config.get if isinstance(config, collections.abc.Mapping) else lambda key: getattr(config, key, None)
+        if get("divergence_type") in {"topk_tv", "topk_kl"}:
+            raise ValueError(
+                "AgentFlow does not collect top-k behavior distributions for DPPO. Use binary_tv or binary_kl."
+            )
+        if self.base_trainer_type == "rloo" or get("advantage_estimator") == "leave_one_out":
+            if self.group_size is not None and self.group_size < 2:
+                raise ValueError("AgentFlow RLOO requires group_size >= 2.")
+
     def to_dict(self) -> dict[str, tp.Any]:
         """Serialize this config, normalizing Prime Hub specs and omitting non-JSON-serializable runtime objects."""
         result = super().to_dict()
@@ -392,15 +405,11 @@ AGENT_FLOW_BASE_TRAINER_TYPES: frozenset[str] = frozenset(
         "async_grpo",
         "dppo",
         "gdpo",
-        "gfpo",
         "gmpo",
         "grpo",
-        "grpo_with_replay_buffer",
         "gspo",
         "gspo_token",
-        "minillm",
         "nemo_gym",
-        "papo",
         "reinforce_plus_plus",
         "rloo",
         "rlvr",
@@ -422,12 +431,21 @@ def _unsupported_base_trainer_classes() -> tuple[type, ...]:
     """Return concrete trainer base classes whose custom steps/constructors are incompatible with AgentFlow."""
     from .._online_rl.trainer import OnlineActorCriticTrainer
     from ..agentic_moshpit import AgenticMoshPitTrainer
+    from ..group_filtered_policy_optimization import GFPOTrainer
+    from ..grpo_replay_buffer_trainer import GRPOWithReplayBufferTrainer
+    from ..minillm_trainer import MiniLLMTrainer
     from ..nash_md_trainer import NashMDTrainer
+    from ..papo_trainer import PAPOTrainer
     from ..self_distillation_policy_optimization import SDPOTrainer
     from ..xpo_trainer import XPOTrainer
 
     return (
         AgenticMoshPitTrainer,
+        # AgentFlow replaces preprocessing, which would bypass these objectives.
+        GFPOTrainer,
+        GRPOWithReplayBufferTrainer,
+        MiniLLMTrainer,
+        PAPOTrainer,
         NashMDTrainer,
         XPOTrainer,
         SDPOTrainer,

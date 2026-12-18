@@ -341,7 +341,7 @@ def xpo_step(
     with jax.named_scope(scope_root + "/prepare_batch"):
         _batch_size, minibatch_size, partition_spec = make_assertions_and_get_sizes(
             batch=batch,
-            gradient_accumulation_steps=gradient_accumulation_steps,
+            gradient_accumulation_steps=gradient_accumulation_steps if is_train else 1,
             batch_partition_spec=partition_spec,
         )
         batch = with_sharding_constraint(batch, partition_spec, mesh=state.model.mesh, ignore_mpmd=True)
@@ -440,7 +440,7 @@ def xpo_step(
         with jax.named_scope(scope_root + "/loss_fn/compute_xpo_loss"):
             loss_type = minibatch["loss_type"][0]
             sigmoid_losses = -jnn.log_sigmoid(beta * logits)
-            safe_beta = jnp.where(beta == 0, jnp.ones_like(beta), beta)
+            safe_beta = jnp.where(loss_type == 0, jnp.ones_like(beta), beta)
             ipo_losses = (logits - 1.0 / (2.0 * safe_beta)) ** 2
             dpo_losses = jnp.where(loss_type == 0, sigmoid_losses, ipo_losses)
 
@@ -553,7 +553,7 @@ def _xpo_loss_from_logps(
     rejected_log_ratio = rejected_policy_logps - rejected_ref_logps
     logits = chosen_log_ratio - rejected_log_ratio
     sigmoid_losses = -jnn.log_sigmoid(beta * logits)
-    safe_beta = jnp.where(beta == 0, jnp.ones_like(beta), beta)
+    safe_beta = jnp.where(loss_type == 0, jnp.ones_like(beta), beta)
     ipo_losses = (logits - 1.0 / (2.0 * safe_beta)) ** 2
     dpo_losses = jnp.where(loss_type == 0, sigmoid_losses, ipo_losses)
     xpo_losses = alpha * policy_logps_ref

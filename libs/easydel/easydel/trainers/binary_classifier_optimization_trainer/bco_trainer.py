@@ -93,8 +93,8 @@ class BCOTrainer(Trainer):
     cousin of KTO): each row carries a single binary ``label``
     (desirable vs. undesirable) and the loss treats the implicit
     reward ``r = beta * (logp - logp_ref)`` as the score of an
-    implicit binary classifier whose decision boundary is the running
-    in-batch reward mean ``delta``. The trainer maintains ``delta``
+    implicit binary classifier whose decision boundary ``delta`` is
+    the midpoint of the two running class means. The trainer maintains it
     across steps via :class:`RunningMoments` and (optionally) trains a
     UDM (Unbiased Data Marginalization) density-ratio classifier on
     prompt embeddings to correct for distribution mismatch between
@@ -180,6 +180,7 @@ class BCOTrainer(Trainer):
         self.embedding_tokenizer = embedding_tokenizer
         self.beta = arguments.beta
         self.running = RunningMoments()
+        self._class_moments: dict[str, RunningMoments] = {}
         seed = getattr(arguments, "seed", None)
         self._rng = np.random.default_rng(seed)
 
@@ -976,11 +977,9 @@ class BCOTrainer(Trainer):
     ) -> tuple[EasyDeLState, MetricsType]:
         """Fold this step's implicit rewards into the running BCO ``delta``.
 
-        The compiled training step reports the sum, sum of squares and count of the
-        per-example implicit rewards (``reward_moments/*``). They are merged into
-        :attr:`running` so the next batch's ``running_mean`` (the BCO ``delta``
-        classifier threshold) tracks the mean reward as documented. Steps that do not
-        report reward moments leave the statistics unchanged.
+        BCO Eq. 7 places the boundary midway between the two cumulative
+        class means regardless of prevalence. With only one observed class,
+        use that class until the other has been observed as well.
 
         Args:
             state: Policy state after the optimizer update.
@@ -992,26 +991,39 @@ class BCOTrainer(Trainer):
         """
         state, metrics = super().on_step_end(state, metrics, step)
         other = getattr(metrics, "other_metrics", None) or {}
-        count = other.get("reward_moments/count")
-        total_val = other.get("reward_moments/sum")
-        total_sq_val = other.get("reward_moments/sumsq")
-        if count is not None and total_val is not None and total_sq_val is not None:
-            # ``minibatch_call`` averages metrics over the accumulation microbatches, so all three
-            # reported moments are the true totals divided by ``gradient_accumulation_steps``.
-            # Ratios (mean, variance) are therefore exact; only the count needs rescaling.
-            reported_count, total, total_sq = (
-                float(value) for value in jax.device_get((count, total_val, total_sq_val))
-            )
-            if (
-                math.isfinite(reported_count)
-                and reported_count > 0.0
-                and math.isfinite(total)
-                and math.isfinite(total_sq)
-            ):
-                mean = total / reported_count
-                variance = total_sq / reported_count - mean * mean
-                true_count = reported_count * max(int(self.arguments.gradient_accumulation_steps), 1)
-                self.running.update_from_moments(mean, variance, true_count)
+        keys = ("count", "sum", "sumsq")
+        names = ("chosen", "rejected")
+        if "reward_moments/chosen/count" in other:
+            prefixes = {name: f"reward_moments/{name}" for name in names}
+        else:
+            # Older compiled steps report only pooled moments.
+            prefixes = {"pooled": "reward_moments"}
+        moments = {name: tuple(other.get(f"{prefix}/{key}") for key in keys) for name, prefix in prefixes.items()}
+        if any(value is None for triple in moments.values() for value in triple):
+            return state, metrics
+        values = {name: tuple(map(float, triple)) for name, triple in jax.device_get(moments).items()}
+        if not all(math.isfinite(x) for triple in values.values() for x in triple):
+            return state, metrics
+        # Both execution paths average statistics across accumulation steps.
+        steps = max(int(self.arguments.gradient_accumulation_steps), 1)
+        if "pooled" not in values and not getattr(self, "_class_moments", None):
+            self._class_moments = {name: RunningMoments() for name in names}
+            if self.running.count >= 1:
+                # Legacy checkpoints stored no class split. Seed both classes
+                # with the saved mean so resuming preserves the boundary.
+                for stats in self._class_moments.values():
+                    stats.update_from_moments(self.running.mean, self.running.var, self.running.count / 2)
+        for name, (count, total, squares) in values.items():
+            if count > 0:
+                stats = self.running if name == "pooled" else self._class_moments[name]
+                mean = total / count
+                stats.update_from_moments(mean, squares / count - mean * mean, count * steps)
+        if "pooled" not in values:
+            seen = [stats for stats in self._class_moments.values() if stats.count >= 0.5]
+            if seen:
+                self.running.mean = sum(stats.mean for stats in seen) / len(seen)
+                self.running.var = sum(stats.var + (stats.mean - self.running.mean) ** 2 for stats in seen) / len(seen)
+                self.running.count = sum(stats.count for stats in seen)
         return state, metrics
 
     def _save_state(self, state: EasyDeLState, save_directory: str | None = None, *args, **kwargs) -> str:
@@ -1028,7 +1040,10 @@ class BCOTrainer(Trainer):
         """
         directory = super()._save_state(state, save_directory, *args, **kwargs)
         if not is_remote_path(directory) or jax.process_index() == 0:
-            (ePath(directory) / BCO_RUNNING_MOMENTS_FILE).write_text(json.dumps(self.running.as_dict()))
+            data: dict[str, tp.Any] = dict(self.running.as_dict())
+            if classes := getattr(self, "_class_moments", None):
+                data["classes"] = {name: stats.as_dict() for name, stats in classes.items()}
+            (ePath(directory) / BCO_RUNNING_MOMENTS_FILE).write_text(json.dumps(data))
         return directory
 
     def _load_auxiliary_states(self, checkpoint_path: str) -> None:
@@ -1042,7 +1057,13 @@ class BCOTrainer(Trainer):
         """
         moments_path = ePath(checkpoint_path) / BCO_RUNNING_MOMENTS_FILE
         if moments_path.exists():
-            self.running.load_dict(json.loads(moments_path.read_text()))
+            data = json.loads(moments_path.read_text())
+            self.running.load_dict(data)
+            self._class_moments = {}
+            for name, values in data.get("classes", {}).items():
+                stats = RunningMoments()
+                stats.load_dict(values)
+                self._class_moments[name] = stats
 
     def _preprocess_batch_input(
         self,

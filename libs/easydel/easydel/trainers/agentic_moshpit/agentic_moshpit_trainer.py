@@ -63,6 +63,8 @@ from .._shared.esurge_generation import (
     generation_length_bound,
     resolve_sampling,
 )
+from .._shared.reward_scores import reward_scores
+from .._shared.rollout_consistency import check_replicated_rows
 from ..eyvan_tracker import (
     EYVAN_MAX_OBS_PREVIEW_CHARS,
     EYVAN_MAX_TEXT_LEN,
@@ -912,23 +914,25 @@ class AgenticMoshPitTrainer(GRPOTrainer):
                 ]
                 values = np.asarray(
                     jax.device_get(
-                        reward_func.apply_fn(
-                            reward_func.graphdef,
-                            reward_func.graphstate,
-                            reward_func.graphother,
-                            dict(
-                                reward_processing_class(
-                                    texts,
-                                    return_tensors="np",
-                                    padding="max_length",
-                                    padding_side="right",
-                                    add_special_tokens=False,
-                                    truncation=True,
-                                    return_attention_mask=True,
-                                    max_length=self.arguments.max_length,
-                                )
-                            ),
-                        ).logits[:, 0]
+                        reward_scores(
+                            reward_func.apply_fn(
+                                reward_func.graphdef,
+                                reward_func.graphstate,
+                                reward_func.graphother,
+                                dict(
+                                    reward_processing_class(
+                                        texts,
+                                        return_tensors="np",
+                                        padding="max_length",
+                                        padding_side="right",
+                                        add_special_tokens=False,
+                                        truncation=True,
+                                        return_attention_mask=True,
+                                        max_length=self.arguments.max_length,
+                                    )
+                                ),
+                            ).logits
+                        )
                     ),
                     dtype=np.float32,
                 )
@@ -994,6 +998,12 @@ class AgenticMoshPitTrainer(GRPOTrainer):
             ``(aux_rewards, breakdown)`` from the underlying scorer for
             downstream logging.
         """
+        # RolloutManager preserves the cumulative return for GiGPO. Select
+        # the final (including deferred) task score before adding any judge.
+        if getattr(self.arguments, "reward_mode", None) == "episode":
+            for traj in trajectories:
+                if len(traj.step_rewards):
+                    traj.episode_reward = float(traj.step_rewards[-1])
         aux_rewards, reward_breakdown = self._score_auxiliary_rewards(trajectories)
         if not trajectories or not reward_breakdown:
             return aux_rewards, reward_breakdown
@@ -1097,6 +1107,16 @@ class AgenticMoshPitTrainer(GRPOTrainer):
                 max_completion_length=self.arguments.max_completion_length,
             )
 
+            check_replicated_rows(
+                getattr(self, "mesh", None),
+                prompt_ids=collated["prompt_ids"],
+                prompt_mask=collated["prompt_mask"],
+                completion_ids=collated["completion_ids"],
+                completion_mask=collated["completion_mask"],
+                completion_attention_mask=collated["completion_attention_mask"],
+                rewards=collated["rewards"],
+                logprobs=collated.get("sampling_per_token_logps"),
+            )
             prompt_ids = self._to_global_replicated_array(collated["prompt_ids"])
             prompt_mask = self._to_global_replicated_array(collated["prompt_mask"])
             completion_ids = self._to_global_replicated_array(collated["completion_ids"])
@@ -1362,11 +1382,20 @@ class AgenticMoshPitTrainer(GRPOTrainer):
         }
         if rollout_logps is not None:
             model_batch["sampling_per_token_logps"] = rollout_logps
+            if is_train and getattr(self.arguments, "esurge_importance_sampling_correction", False):
+                model_batch["behavior_per_token_logps"] = rollout_logps
+        elif is_train and any(
+            getattr(self.arguments, key, None) is not None
+            for key in ("off_policy_k3_threshold", "off_policy_min_acceptance", "startup_behavior_k3_max")
+        ):
+            raise ValueError("AgenticMoshPit off-policy checks require sampling log probabilities for every action.")
         if old_per_token_logps is not None:
             model_batch["old_per_token_logps"] = old_per_token_logps
         if importance_sampling_ratio is not None:
             model_batch["importance_sampling_ratio"] = importance_sampling_ratio
 
+        if is_train:
+            return self._with_behavior_parity_gate(model_batch, metrics_dict)
         return model_batch, metrics_dict
 
     def _log_trajectories_to_wandb(

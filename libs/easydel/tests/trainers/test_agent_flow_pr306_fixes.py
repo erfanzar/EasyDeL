@@ -1704,7 +1704,8 @@ def test_pr306_f34_elarge_forwards_gamma_teacher_model_runtime_overrides_and_ali
     assert AgentFlowConfig(base_trainer_type="reinforce++").base_trainer_type == "reinforce_plus_plus"
     assert AgentFlowConfig(base_trainer_type="online-dpo").base_trainer_type == "online_dpo"
     assert AgentFlowConfig(base_trainer_type="async-grpo").base_trainer_type == "async_grpo"
-    assert AgentFlowConfig(base_trainer_type="grpo_replay_buffer").base_trainer_type == "grpo_with_replay_buffer"
+    with pytest.raises(ValueError, match="grpo_with_replay_buffer"):
+        AgentFlowConfig(base_trainer_type="grpo_replay_buffer")
 
 
 # ---------------------------------------------------------------------------

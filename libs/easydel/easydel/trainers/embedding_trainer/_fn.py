@@ -206,6 +206,8 @@ def matryoshka_loss(
     if any(isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0 for dim in dims):
         raise ValueError("`matryoshka_dims` must contain only positive integers.")
 
+    if max(dims) > query_embeds.shape[-1]:
+        raise ValueError(f"matryoshka_dims cannot exceed the embedding width {query_embeds.shape[-1]}.")
     total_loss = jnp.float32(0.0)
     all_metrics: dict[str, jax.Array] = {}
 
@@ -256,6 +258,16 @@ def _embed_batch(
     if normalize:
         embeds = _l2_normalize(embeds)
     return embeds
+
+
+def _validate_training_candidates(batch, loss_type: str, rows: int) -> None:
+    if batch.get("negative_input_ids") is None:
+        if loss_type == "triplet":
+            raise ValueError(
+                "Triplet training requires explicit negatives. Set negative_field or pass negative_input_ids."
+            )
+        if rows < 2:
+            raise ValueError("In-batch negatives require at least two rows per microbatch or explicit negatives.")
 
 
 def embedding_training_step(
@@ -320,6 +332,7 @@ def embedding_training_step(
             gradient_accumulation_steps=gradient_accumulation_steps,
             batch_partition_spec=partition_spec,
         )
+        _validate_training_candidates(batch, loss_type, minibatch_size)
         batch = with_sharding_constraint(batch, partition_spec, mesh=state.model.mesh, ignore_mpmd=True)
 
     loss_fns = {
@@ -543,6 +556,8 @@ def embedding_evaluation_step(
     # eval() even on an eval-mode module mutates SpectraX's structural epoch.
     if getattr(module, "training", True):
         module.eval()
+    if loss_type != "triplet":
+        _validate_training_candidates(batch, loss_type, batch["query_input_ids"].shape[0])
     batch = with_sharding_constraint(batch, partition_spec, mesh=module.mesh, ignore_mpmd=True)
     loss, extra_metrics = _embedding_loss_values(
         module=module,
@@ -610,6 +625,7 @@ def _make_embedding_scheduled_loss(call):
                 module = bind_module(tree)
                 batch = constrain_scheduled_batch(module, batch, partition_spec)
             with jax.named_scope("easydel/trainer/embedding/scheduled_loss/compute_contrastive_loss"):
+                _validate_training_candidates(batch, loss_type, batch["query_input_ids"].shape[0])
                 loss, _extra_metrics = _embedding_loss_values(
                     module=module,
                     batch=batch,

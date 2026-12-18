@@ -19,6 +19,7 @@ selection, and an inherited (defaulted-to-zero) ``beta`` for the
 optional reference KL penalty.
 """
 
+import math
 from dataclasses import dataclass, field
 
 from easydel.utils import Registry
@@ -56,8 +57,8 @@ class SDPOConfig(GRPOConfig):
     - ``max_feedback_length``: maximum tokens reserved for the feedback
       separator that is inserted between the prompt and the original
       completion in the teacher context.
-    - ``beta``: optional KL penalty toward a frozen reference model (same as
-      GRPO; default 0 because the self-teacher already acts as a regulariser).
+    - ``beta``: optional KL penalty toward the reference model (frozen by default,
+      updated with the teacher when EMA synchronization is enabled).
 
     Attributes:
         trainer_prefix (str | None): Default prefix for trainer logs,
@@ -69,15 +70,12 @@ class SDPOConfig(GRPOConfig):
             ``completion_ids[:, 0]`` is always conditioned on a real token.
             Defaults to ``256``.
         distillation_type (str): Loss used to match the student to the
-            self-teacher. Either ``"kl"`` (forward KL approximated at the
-            sampled token) or ``"jsd"`` (symmetric JSD approximated at the
-            sampled token, bounded in ``[-log 2, 0]`` and more stable than
-            KL). Defaults to ``"jsd"``.
-        beta (float): KL-divergence penalty toward the frozen reference
-            model (inherited from :class:`GRPOConfig`). Defaults to ``0.0``
-            because the self-distillation objective already regularises the
-            policy; set ``> 0`` to additionally penalise deviation from the
-            initial model.
+            self-teacher. Sampled ``"kl"`` estimates reverse KL, while full
+            logits use forward KL. Default ``"jsd"`` estimates symmetric JSD.
+            The full divergence is in [0, log 2]. The sampled score uses a
+            signed log ratio bounded above by log 2 with no lower bound.
+        beta (float): KL penalty toward the reference model. With EMA enabled
+            this follows the moving teacher. Defaults to ``0.0``.
     """
 
     trainer_prefix: str | None = field(
@@ -103,12 +101,9 @@ class SDPOConfig(GRPOConfig):
         metadata={
             "help": (
                 "Loss used to match the student to the self-teacher. "
-                "'kl'  - forward KL(student || teacher) approximated at the "
-                "         sampled token: loss = student_logp - teacher_logp. "
-                "'jsd' - (recommended, Section 2.3) symmetric JSD approximated "
-                "         at the sampled token using the log-sum-exp mixture: "
-                "         loss = student_logp - log((student_prob + teacher_prob)/2). "
-                "         Bounded in [-log 2, 0] per token; more stable than KL."
+                "Sampled KL uses stop_gradient(log S - log T) * log S. Full KL uses KL(T || S). "
+                "Sampled JSD uses stop_gradient(0.5 * log(S / M)) * log S for M=(S+T)/2. "
+                "The ratio log(S / M) is bounded above by log 2 and unbounded below."
             )
         },
     )
@@ -136,7 +131,7 @@ class SDPOConfig(GRPOConfig):
     )
     distillation_is_clip: float | None = field(
         default=None,
-        metadata={"help": "Optional per-token SDPO loss/importance clip."},
+        metadata={"help": "Upper bound on the detached current-to-rollout token probability ratio."},
     )
     distillation_add_tail: bool = field(
         default=False,
@@ -211,10 +206,8 @@ class SDPOConfig(GRPOConfig):
         default=0.0,
         metadata={
             "help": (
-                "KL-divergence penalty toward the frozen reference model "
-                "(inherited from GRPOConfig). Defaults to 0 for SDPO because "
-                "the self-distillation objective already regularises the policy. "
-                "Set >0 to additionally penalise deviation from the initial model."
+                "KL penalty toward the reference model, frozen unless reference updates are enabled. "
+                "With teacher_regularization='ema', this is the moving teacher. Defaults to 0."
             )
         },
     )
@@ -259,11 +252,13 @@ class SDPOConfig(GRPOConfig):
             if self.distillation_topk <= 0:
                 raise ValueError("`distillation_topk` must be positive when set.")
             self.distillation_topk = int(self.distillation_topk)
+            if self.distillation_topk == 1 and not self.distillation_add_tail:
+                raise ValueError("`distillation_topk=1` requires `distillation_add_tail=True` to avoid zero loss.")
             self.full_logit_distillation = True
         if self.distillation_is_clip is not None:
-            if self.distillation_is_clip <= 0.0:
-                raise ValueError("`distillation_is_clip` must be positive when set.")
             self.distillation_is_clip = float(self.distillation_is_clip)
+            if not math.isfinite(self.distillation_is_clip) or self.distillation_is_clip <= 0.0:
+                raise ValueError("`distillation_is_clip` must be finite and positive when set.")
         if self.distillation_add_tail and self.distillation_topk is None:
             raise ValueError(
                 "`distillation_add_tail=True` requires `distillation_topk` so the non-top-k mass has a tail bucket."
@@ -292,6 +287,12 @@ class SDPOConfig(GRPOConfig):
             max_sequence_length=max_sequence_length,
             quantization_block=quantization_block,
         )
+        if self.steps_per_generation != 1 or self.num_iterations != 1:
+            raise ValueError("SDPO requires steps_per_generation=1 and num_iterations=1 for fresh teacher feedback.")
+        if self.ref_bypass_loop_core:
+            raise ValueError("SDPO does not support ref_bypass_loop_core. Use a separate reference state.")
+        if not self.full_logit_distillation or self.distillation_is_clip is not None:
+            self._validate_sampling_policy()
         if self.max_completion_length is not None and self.max_completion_length <= 0:
             raise ValueError("SDPO requires a positive completion budget (`max_completion_length` > 0).")
         if self.max_prompt_length is None or self.max_feedback_length is None or self.max_completion_length is None:
@@ -316,5 +317,46 @@ class SDPOConfig(GRPOConfig):
                     "`max_prompt_length` and `max_feedback_length`."
                 )
             self.max_completion_length = remaining_completion_length
+        self.generation_max_new_tokens = min(self.generation_max_new_tokens, self.max_completion_length)
+        for mapping in (self.generation_extra_kwargs, self.generation_config_overrides):
+            for key in ("max_new_tokens", "max_tokens"):
+                if mapping and mapping.get(key) is not None and int(mapping[key]) > self.max_completion_length:
+                    raise ValueError(f"SDPO {key} exceeds the available teacher completion budget.")
+
+    def _validate_sampling_policy(self) -> None:
+        """The sampled score estimator requires draws from the unmodified model distribution."""
+        # An unset sampling option would inherit eSurge's 0.7/64/0.95 defaults.
+        if self.generation_temperature is None:
+            self.generation_temperature = 1.0
+        if self.generation_top_k is None:
+            self.generation_top_k = 0
+        if self.generation_top_p is None:
+            self.generation_top_p = 1.0
+        neutral = {
+            "temperature": 1.0,
+            "top_k": 0,
+            "top_p": 1.0,
+            "min_p": 0.0,
+            "min_tokens": 0,
+            "bad_words": [],
+            "logit_bias": {},
+            "allowed_token_ids": None,
+            "guided_decoding": None,
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+            "repetition_penalty": 1.0,
+            "do_sample": True,
+        }
+        for name, required in neutral.items():
+            settings = (
+                getattr(self, f"generation_{name}", None),
+                (self.generation_extra_kwargs or {}).get(name),
+                (self.generation_config_overrides or {}).get(name),
+            )
+            if any(value is not None and value != required for value in settings):
+                raise ValueError(
+                    f"Sampled SDPO requires {name}={required} to match the scored policy. "
+                    "Use full_logit_distillation=True without importance clipping for other sampling settings."
+                )
 
     __hash__ = hash_fn

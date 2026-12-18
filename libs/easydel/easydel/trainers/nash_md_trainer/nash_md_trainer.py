@@ -53,6 +53,9 @@ from easydel.utils import Registry
 from easydel.utils.helpers import capture_time
 
 from .._shared import copy_frozen_policy, drop_optimizer_state
+from .._shared.preference_forward_helpers import preference_rewards, require_scored_pairs
+from .._shared.reward_scores import reward_scores
+from .._shared.rollout_consistency import check_reward_rows
 from ..base_trainer import GenerationResults
 from ..group_relative_policy_optimization._fn import get_per_token_logps
 from ..group_relative_policy_optimization.grpo_trainer import GRPOTrainer
@@ -393,7 +396,7 @@ class NashMDTrainer(GRPOTrainer):
             self.arguments.loss_config,
             self.scheduler,
             self.arguments.step_partition_spec,
-            self.arguments.gradient_accumulation_steps,
+            1,
             False,
             straight_through_emulator,
         )
@@ -575,8 +578,8 @@ class NashMDTrainer(GRPOTrainer):
                     reward_func.graphstate,
                     reward_func.graphother,
                     dict(tokenized),
-                ).logits[:, 0]
-                values = jnp.asarray(logits, dtype=jnp.float32)
+                ).logits
+                values = jnp.asarray(reward_scores(logits), dtype=jnp.float32)
             else:
                 reward_call_kwargs = self._build_reward_call_kwargs(
                     reward_func,
@@ -596,13 +599,8 @@ class NashMDTrainer(GRPOTrainer):
             rewards.append(values)
             breakdown[name] = values
 
-        if not rewards:
-            zeros = jnp.zeros((len(prompts),), dtype=jnp.float32)
-            return zeros, {}
-
-        stacked = jnp.stack(rewards, axis=1)
-        totals = stacked.sum(axis=1)
-        return totals, breakdown
+        check_reward_rows(self, *rewards)
+        return preference_rewards(rewards, getattr(self, "reward_weights", None)), breakdown
 
     def _clear_mixture_generate_cache(self) -> None:
         """Clear cached compiled mixture-generation executables."""
@@ -970,10 +968,9 @@ class NashMDTrainer(GRPOTrainer):
         if do_sample:
             if temperature > 0.0:
                 extra_gen_kwargs["temperature"] = float(temperature)
-            if top_k > 0:
-                extra_gen_kwargs["top_k"] = int(top_k)
-            if 0.0 < top_p < 1.0:
-                extra_gen_kwargs["top_p"] = float(top_p)
+            # Override model-level generation defaults even for unfiltered draws.
+            extra_gen_kwargs["top_k"] = max(int(top_k), 0)
+            extra_gen_kwargs["top_p"] = float(top_p)
 
         if config_copy is not None:
             for attr_key in list(extra_gen_kwargs.keys()):
@@ -1208,7 +1205,9 @@ class NashMDTrainer(GRPOTrainer):
         """
         self._sync_current_step(state)
         batch = self._apply_user_data_collator(batch)
+        reward_sidechannels = self._extract_reward_batch_sidechannels(batch)
         batch = self._purify_batch(batch)
+        reward_batch = {**batch, **reward_sidechannels}
         with capture_time() as preprocessing_time_fn:
             prompt_ids = batch["input_ids"]
             prompt_mask = batch["attention_mask"]
@@ -1376,7 +1375,7 @@ class NashMDTrainer(GRPOTrainer):
             raw_text=model_raw_texts,
             reasoning=model_reasoning,
             tool_calls=model_tool_calls,
-            batch=batch,
+            batch=reward_batch,
         )
         mixture_scores, _ = self._score_rewards(
             prompts_text,
@@ -1384,7 +1383,7 @@ class NashMDTrainer(GRPOTrainer):
             raw_text=mixture_raw_texts,
             reasoning=mixture_reasoning,
             tool_calls=mixture_tool_calls,
-            batch=batch,
+            batch=reward_batch,
         )
 
         penalty = self.missing_eos_penalty
@@ -1399,6 +1398,7 @@ class NashMDTrainer(GRPOTrainer):
             model_scores = model_scores - jnp.where(policy_contains_eos, 0.0, penalty)
             mixture_scores = mixture_scores - jnp.where(mixture_contains_eos, 0.0, penalty)
 
+        require_scored_pairs(model_scores, mixture_scores)
         probabilities = jax.nn.sigmoid(model_scores - mixture_scores)
         completion_lengths = completion_mask.sum(axis=1)
         beta_value = float(self._current_beta_value())

@@ -317,10 +317,29 @@ def _chain_method_name(module: tp.Any, method_name: str | None, num_draft_tokens
     if method_name in (None, ""):
         return None
     if method_name == "auto":
-        if num_draft_tokens > 1 and hasattr(module, "compute_mtp_chain"):
-            return "compute_mtp_chain"
-        return None
+        if num_draft_tokens <= 1 or not callable(getattr(module, "compute_mtp_chain", None)):
+            return None
+        method_name = "compute_mtp_chain"
+    if method_name == "compute_mtp_chain":
+        # Qwen3.5 exposes this method even when no MTP head was instantiated.
+        has_mtp = getattr(module, "has_mtp", None)
+        if callable(has_mtp) and not has_mtp():
+            return None
     return method_name
+
+
+def _draft_step_counts(module: tp.Any, requested: int | None, method: str | None, layout: str) -> tuple[int, int]:
+    """Resolve the requested cap and the step count used for gradient accumulation.
+
+    A plain causal LM without a chain method returns only next-token logits.
+    Explicit four-axis layouts let direct multi-head outputs declare their
+    step count. The loss checks the actual result against this count before
+    using precomputed accumulation weights.
+    """
+    default = getattr(getattr(module, "config", None), "ttt_length", None)
+    cap = int(requested if requested is not None else default or 1)
+    multi_head = layout != "auto" or _chain_method_name(module, method, cap) is not None
+    return cap, cap if multi_head else 1
 
 
 def _call_chain_method(
@@ -379,6 +398,7 @@ def _resolve_draft_logits(
     draft_logits_attr: str | None,
     draft_chain_method: str | None,
     num_draft_tokens: int,
+    draft_logits_layout: str = "auto",
 ) -> jax.Array:
     """Resolve drafter logits from either explicit outputs or chain methods.
 
@@ -393,6 +413,7 @@ def _resolve_draft_logits(
         batch: Training batch mapping.
         target_logits: Frozen target logits used for shape normalization.
         draft_logits_attr: Explicit dotted attribute path for drafter logits.
+        draft_logits_layout: Explicit multi-step axis order, or auto for unambiguous shapes.
         draft_chain_method: Configured chain method name.
         num_draft_tokens: Number of draft tokens requested.
 
@@ -403,9 +424,13 @@ def _resolve_draft_logits(
     if chain_name is not None:
         chain_logits = _call_chain_method(module, chain_name, drafter_outputs, batch, num_draft_tokens)
         if chain_logits is not None:
-            return _normalize_draft_logits(chain_logits, target_logits, num_draft_tokens=num_draft_tokens)
+            return _normalize_draft_logits(
+                chain_logits, target_logits, num_draft_tokens=num_draft_tokens, draft_logits_layout=draft_logits_layout
+            )
     logits = _extract_logits(drafter_outputs, attr=draft_logits_attr, role="drafter")
-    return _normalize_draft_logits(logits, target_logits, num_draft_tokens=num_draft_tokens)
+    return _normalize_draft_logits(
+        logits, target_logits, num_draft_tokens=num_draft_tokens, draft_logits_layout=draft_logits_layout
+    )
 
 
 def _normalize_draft_logits(
@@ -413,6 +438,7 @@ def _normalize_draft_logits(
     target_logits: jax.Array,
     *,
     num_draft_tokens: int,
+    draft_logits_layout: str = "auto",
 ) -> jax.Array:
     """Convert drafter logits to ``[draft_steps, batch, sequence, vocab]``.
 
@@ -425,6 +451,7 @@ def _normalize_draft_logits(
         draft_logits: Raw drafter logits array.
         target_logits: Target logits used as the shape reference for
             ``[batch, sequence, vocab]``.
+        draft_logits_layout: Explicit multi-step axis order, or auto for unambiguous shapes.
         num_draft_tokens: Maximum number of draft steps to keep after
             normalization.
 
@@ -443,18 +470,21 @@ def _normalize_draft_logits(
             f"got {draft_logits.shape} vs target {target_logits.shape}."
         )
 
-    batch, sequence, vocab = target_logits.shape
-    if draft_logits.shape[1:] == (batch, sequence, vocab):
-        chain = draft_logits
-    elif draft_logits.shape[0] == batch and draft_logits.shape[2:] == (sequence, vocab):
-        chain = jnp.swapaxes(draft_logits, 0, 1)
-    elif draft_logits.shape[:2] == (batch, sequence) and draft_logits.shape[-1] == vocab:
-        chain = jnp.transpose(draft_logits, (2, 0, 1, 3))
-    else:
+    # Removing the proposed step axis must recover the target shape. The
+    # shape alone cannot disambiguate B == K or S == K.
+    layouts = {"KBSV": 0, "BKSV": 1, "BSKV": 2}
+    shape = draft_logits.shape
+    valid = [name for name, axis in layouts.items() if shape[:axis] + shape[axis + 1 :] == target_logits.shape]
+    if draft_logits_layout == "auto" and valid:
+        if len(valid) > 1 and any(shape[layouts[name]] != 1 for name in valid):
+            raise ValueError(f"Ambiguous draft logits {shape}. Set draft_logits_layout to one of {valid}.")
+        draft_logits_layout = valid[0]
+    if draft_logits_layout not in valid:
         raise ValueError(
-            "Could not identify the draft-step axis in drafter logits; expected [K,B,S,V], [B,K,S,V], "
-            f"or [B,S,K,V], got {draft_logits.shape}."
+            f"Draft logits {shape} with draft_logits_layout={draft_logits_layout!r} "
+            f"do not match target shape {target_logits.shape}."
         )
+    chain = jnp.moveaxis(draft_logits, layouts[draft_logits_layout], 0)
     return chain[: int(num_draft_tokens)]
 
 
@@ -938,6 +968,7 @@ def speculative_draft_loss(
     temperature: float = 1.0,
     alpha: float = 1.0,
     num_draft_tokens: int = 1,
+    draft_logits_layout: str = "auto",
     draft_target_offset: int = 0,
     step_loss_decay: float | None = None,
     segment_ids: jax.Array | None = None,
@@ -959,6 +990,7 @@ def speculative_draft_loss(
         loss_mask: Optional loss mask.
         temperature: Softmax temperature for KL and acceptance terms.
         alpha: Interpolation weight between KL and CE losses.
+        draft_logits_layout: Explicit multi-step axis order, or auto for unambiguous shapes.
         num_draft_tokens: Number of draft tokens to evaluate.
         draft_target_offset: Offset between drafter and target positions.
         step_loss_decay: Optional geometric decay weight per draft step
@@ -971,7 +1003,9 @@ def speculative_draft_loss(
         Tuple of ``(loss, metrics)`` where ``loss`` is the scalar speculative
         loss and ``metrics`` is a ``LossMetrics`` object with per-step breakdowns.
     """
-    chain_logits = _normalize_draft_logits(draft_logits, target_logits, num_draft_tokens=num_draft_tokens)
+    chain_logits = _normalize_draft_logits(
+        draft_logits, target_logits, num_draft_tokens=num_draft_tokens, draft_logits_layout=draft_logits_layout
+    )
     steps = int(chain_logits.shape[0])
     totals: dict[str, jax.Array] = {
         "weight_sum": jnp.asarray(0.0, dtype=jnp.float32),
@@ -1082,17 +1116,13 @@ def _target_forward_bundle_from_module(
     cached_logits = batch.get("_target_logits", batch.get("target_logits"))
     cached_hidden_states = batch.get("_target_hidden_states", batch.get("target_hidden_states"))
     cached_last_hidden = batch.get("_target_last_hidden_state", batch.get("target_last_hidden_state"))
-    use_last_hidden_as_context = _target_layer_ids_are_final(
-        target_module, target_layer_ids, target_num_hidden_layers
-    )
+    use_last_hidden_as_context = _target_layer_ids_are_final(target_module, target_layer_ids, target_num_hidden_layers)
     has_cached_logits = cached_logits is not None
-    has_cached_context = (
-        cached_hidden_states is not None
-        or (use_last_hidden_as_context and cached_last_hidden is not None)
+    has_cached_context = cached_hidden_states is not None or (
+        use_last_hidden_as_context and cached_last_hidden is not None
     )
     can_use_cache = (
-        has_cached_logits
-        and (not target_output_hidden_states or has_cached_context or cached_last_hidden is not None)
+        has_cached_logits and (not target_output_hidden_states or has_cached_context or cached_last_hidden is not None)
     ) or (
         not require_logits
         and (cached_hidden_states is not None or cached_last_hidden is not None)
@@ -1199,6 +1229,8 @@ def _speculative_loss_for_module(
     num_draft_tokens: int,
     draft_target_offset: int,
     pass_target_outputs: bool,
+    draft_logits_layout: str = "auto",
+    expected_draft_steps: int | None = None,
 ) -> tuple[jax.Array, LossMetrics]:
     """Run the drafter against a target bundle and compute the loss.
 
@@ -1217,9 +1249,11 @@ def _speculative_loss_for_module(
         draft_logits_attr: Dotted attribute path for drafter logits.
         draft_chain_method: Configured chain method name.
         drafter_forward_method: Optional custom drafter forward method name.
+        draft_logits_layout: Explicit multi-step axis order, or auto for unambiguous shapes.
         num_draft_tokens: Number of draft tokens to evaluate.
         draft_target_offset: Offset between drafter and target positions.
         pass_target_outputs: Whether to pass target outputs to the drafter.
+        expected_draft_steps: Draft steps counted by the microbatch weight, if applicable.
 
     Returns:
         Tuple of ``(loss, metrics)`` where ``loss`` is the scalar speculative
@@ -1232,8 +1266,6 @@ def _speculative_loss_for_module(
     del target_logits_attr
     target_logits = target_bundle.get("logits")
     module_config = getattr(module, "config", None)
-    if int(num_draft_tokens) == 1 and getattr(module_config, "ttt_length", None) is not None:
-        num_draft_tokens = int(module_config.ttt_length)
     extra_kwargs: dict[str, tp.Any] = {}
     if "hidden_states" in target_bundle:
         extra_kwargs["target_hidden_states"] = target_bundle["hidden_states"]
@@ -1272,7 +1304,13 @@ def _speculative_loss_for_module(
         draft_logits_attr=draft_logits_attr,
         draft_chain_method=draft_chain_method,
         num_draft_tokens=num_draft_tokens,
+        draft_logits_layout=draft_logits_layout,
     )
+    if expected_draft_steps is not None and draft_logits.shape[0] != expected_draft_steps:
+        raise ValueError(
+            f"Accumulation expected {expected_draft_steps} draft steps but got {draft_logits.shape[0]}. "
+            "Set draft_logits_layout and num_draft_tokens to match the drafter output."
+        )
     draft_loss_mask = _first_present(batch.get("completion_mask"), batch.get("loss_mask"), batch.get("assistant_masks"))
     loss, metrics = speculative_draft_loss(
         draft_logits,
@@ -1285,6 +1323,7 @@ def _speculative_loss_for_module(
         alpha=alpha,
         num_draft_tokens=num_draft_tokens,
         draft_target_offset=draft_target_offset,
+        draft_logits_layout="KBSV",  # already normalized by _resolve_draft_logits
         step_loss_decay=getattr(module_config, "step_loss_decay", None),
         segment_ids=batch.get("segment_ids"),
         mask_info=batch.get("mask_info"),
@@ -1358,11 +1397,12 @@ def speculative_decoding_step(
     draft_chain_method: str | None = "auto",
     drafter_forward_method: str | None = None,
     target_forward_method: str | None = None,
-    num_draft_tokens: int = 1,
+    num_draft_tokens: int | None = None,
     draft_target_offset: int = 0,
     target_output_hidden_states: bool = False,
     pass_target_outputs: bool = False,
     straight_through_emulator: tp.Callable[[tp.Any], tp.Any] | None = None,
+    draft_logits_layout: str = "auto",
 ) -> tuple[EasyDeLState, LossMetrics] | LossMetrics:
     """Execute one compiled speculative-decoding train or eval step.
 
@@ -1388,6 +1428,7 @@ def speculative_decoding_step(
         draft_chain_method: Configured chain method name.
         drafter_forward_method: Optional custom drafter forward method.
         target_forward_method: Optional custom target forward method.
+        draft_logits_layout: Explicit multi-step axis order, or auto for unambiguous shapes.
         num_draft_tokens: Number of draft tokens to evaluate.
         draft_target_offset: Offset between drafter and target positions.
         target_output_hidden_states: Whether to request target hidden states.
@@ -1401,18 +1442,15 @@ def speculative_decoding_step(
     """
     _batch_size, minibatch_size, partition_spec = make_assertions_and_get_sizes(
         batch=batch,
-        gradient_accumulation_steps=gradient_accumulation_steps,
+        gradient_accumulation_steps=gradient_accumulation_steps if is_training else 1,
         batch_partition_spec=partition_spec,
     )
     # Per-leaf placement: a tree-wide spec replicates rank-1 / rank-3 leaves (e.g. mRoPE position ids) across dp.
     batch = constrain_batch_sharding(batch, partition_spec, mesh=drafter_state.model.mesh, ignore_mpmd=True)
     batch = dict(batch)
 
-    drafter_cfg = getattr(drafter_state.model, "config", None)
-    effective_num_draft_tokens = (
-        int(drafter_cfg.ttt_length)
-        if int(num_draft_tokens) == 1 and getattr(drafter_cfg, "ttt_length", None) is not None
-        else int(num_draft_tokens)
+    num_draft_tokens, effective_num_draft_tokens = _draft_step_counts(
+        drafter_state.model, num_draft_tokens, draft_chain_method, draft_logits_layout
     )
     use_weighted_ga = is_training and gradient_accumulation_steps > 1
 
@@ -1465,6 +1503,8 @@ def speculative_decoding_step(
             target_logits_attr=target_logits_attr,
             draft_logits_attr=draft_logits_attr,
             draft_chain_method=draft_chain_method,
+            draft_logits_layout=draft_logits_layout,
+            expected_draft_steps=effective_num_draft_tokens if use_weighted_ga else None,
             drafter_forward_method=drafter_forward_method,
             num_draft_tokens=num_draft_tokens,
             draft_target_offset=draft_target_offset,
@@ -1539,6 +1579,8 @@ def _speculative_scheduled_loss_cache_key(call) -> tuple[tp.Any, ...]:
             "target_logits_attr",
             "draft_logits_attr",
             "draft_chain_method",
+            "draft_logits_layout",
+            "gradient_accumulation_steps",
             "drafter_forward_method",
             "target_forward_method",
             "num_draft_tokens",
@@ -1552,12 +1594,13 @@ def _speculative_scheduled_loss_cache_key(call) -> tuple[tp.Any, ...]:
 
 def _make_speculative_microbatch_weight(call):
     """Build the per-microbatch token-weight callable for scheduled MPMD."""
-    num_draft_tokens = int(call.get("num_draft_tokens", 1))
+    _, num_draft_tokens = _draft_step_counts(
+        call.state.model,
+        call.get("num_draft_tokens"),
+        call.get("draft_chain_method", "auto"),
+        call.get("draft_logits_layout", "auto"),
+    )
     draft_target_offset = int(call.get("draft_target_offset", 0))
-    drafter_cfg = getattr(getattr(call, "state", None), "model", None)
-    drafter_cfg = getattr(drafter_cfg, "config", None)
-    if num_draft_tokens == 1 and getattr(drafter_cfg, "ttt_length", None) is not None:
-        num_draft_tokens = int(drafter_cfg.ttt_length)
 
     def _weight(_tree, batch):
         return _speculative_token_mass(
@@ -1592,7 +1635,13 @@ def _make_speculative_scheduled_loss(call):
     draft_chain_method = call.get("draft_chain_method", "auto")
     drafter_forward_method = call.get("drafter_forward_method")
     target_forward_method = call.get("target_forward_method")
-    num_draft_tokens = int(call.get("num_draft_tokens", 1))
+    draft_logits_layout = call.get("draft_logits_layout", "auto")
+    num_draft_tokens, effective_num_draft_tokens = _draft_step_counts(
+        call.state.model, call.get("num_draft_tokens"), draft_chain_method, draft_logits_layout
+    )
+    use_weighted_microbatches = (
+        int(call.get("gradient_accumulation_steps", 1)) > 1 or int(getattr(call.schedule, "microbatches", 1) or 1) > 1
+    )
     draft_target_offset = int(call.get("draft_target_offset", 0))
     target_output_hidden_states = bool(call.get("target_output_hidden_states", False))
     pass_target_outputs = bool(call.get("pass_target_outputs", False))
@@ -1650,6 +1699,8 @@ def _make_speculative_scheduled_loss(call):
             target_logits_attr=target_logits_attr,
             draft_logits_attr=draft_logits_attr,
             draft_chain_method=draft_chain_method,
+            draft_logits_layout=draft_logits_layout,
+            expected_draft_steps=effective_num_draft_tokens if use_weighted_microbatches else None,
             drafter_forward_method=drafter_forward_method,
             num_draft_tokens=num_draft_tokens,
             draft_target_offset=draft_target_offset,

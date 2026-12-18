@@ -29,6 +29,7 @@ from __future__ import annotations
 import typing as tp
 
 import jax
+from jax import numpy as jnp
 
 _MULTIMODAL_BATCH_KEYS: tuple[str, ...] = ("pixel_values", "pixel_attention_mask", "image_sizes")
 
@@ -108,7 +109,85 @@ def apply_paired_truncation(
     raise ValueError(f"Unknown truncation mode: {truncation_mode!r}. Expected 'keep_end' or 'keep_start'.")
 
 
+def _forward_options(forward: tp.Callable) -> dict:
+    """Find the static scoring options on the trainer's partial forward."""
+    while forward is not None:
+        options = getattr(forward, "keywords", None)
+        if options is not None:
+            return options
+        forward = getattr(forward, "__wrapped__", None)
+    return {}
+
+
+def with_nll_weights(
+    batch: dict,
+    forward: tp.Callable,
+    *,
+    branch: str = "chosen",
+    packed_labels: bool = False,
+    default_truncation_mode: str = "keep_end",
+) -> dict:
+    """Give each supervised token equal weight across accumulation and pipeline splits.
+
+    A pair loss is averaged over rows, while a supervised NLL is averaged over
+    tokens. Attach B * tokens_i / total_tokens before splitting. Multiplying
+    only the local NLL by the microbatch mean of this field restores the full
+    token denominator without changing the pair or auxiliary objectives.
+    """
+    options = _forward_options(forward)
+    max_length = options.get("max_length")
+    encoder_decoder = options.get("is_encoder_decoder", False)
+    if packed_labels:
+        # ORPO packs prompts and completions, with prompt/padding labels ignored.
+        labels = batch["chosen_labels"][:, :max_length]
+        mask = labels != options.get("label_pad_token_id", -100)
+        if not encoder_decoder:
+            mask = mask[:, 1:] & (batch["chosen_attention_mask"][:, 1:max_length] == 1)
+    else:
+        mask = batch[f"{branch}_attention_mask"]
+        if not encoder_decoder:
+            width = max(
+                mask.shape[1], batch["chosen_attention_mask"].shape[1], batch["rejected_attention_mask"].shape[1]
+            )
+            mask = jnp.pad(mask, ((0, 0), (0, width - mask.shape[1])))
+            mask = jnp.concatenate((jnp.zeros_like(batch["prompt_attention_mask"]), mask), axis=1)
+            (mask,) = apply_paired_truncation(
+                mask,
+                max_length=max_length,
+                truncation_mode=options.get("truncation_mode", default_truncation_mode),
+            )
+            mask = mask[:, 1:]
+    tokens = mask.astype(bool).sum(axis=1, dtype=jnp.float32)
+    return {**batch, "_nll_weight": tokens * (tokens.shape[0] / jnp.maximum(tokens.sum(), 1.0))}
+
+
+def nll_weight(batch: dict) -> jax.Array | float:
+    """Return this microbatch's token weight, or unity for an unsplit batch."""
+    return batch["_nll_weight"].mean() if "_nll_weight" in batch else 1.0
+
+
+def preference_rewards(rows: list[jax.Array], weights: jax.Array | None) -> jax.Array:
+    """Combine reward columns, preserving an absent judgment when all columns are missing."""
+    if not rows:
+        raise ValueError("A pairwise preference requires a reward function.")
+    values = jnp.stack(rows, axis=1)
+    if values.ndim != 2:
+        raise ValueError("Each reward function must return one score per candidate.")
+    weighted = values if weights is None else values * weights[None, :]
+    return jnp.where(jnp.any(~jnp.isnan(weighted), axis=1), jnp.nansum(weighted, axis=1), jnp.nan)
+
+
+def require_scored_pairs(first: jax.Array, second: jax.Array) -> None:
+    """Reject unjudged candidates before host-side ranking or probability computation."""
+    if not bool(jax.device_get(jnp.all(jnp.isfinite(first) & jnp.isfinite(second)))):
+        raise ValueError("A pairwise preference requires a finite reward for both candidates.")
+
+
 __all__ = [
     "apply_paired_truncation",
     "gather_multimodal_kwargs",
+    "nll_weight",
+    "preference_rewards",
+    "require_scored_pairs",
+    "with_nll_weights",
 ]

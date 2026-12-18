@@ -45,8 +45,14 @@ class SSDConfig(GRPOConfig):
         and then lets the GRPO parent normalize lengths, sharding, and optimizer
         configuration without reserving unused SDPO feedback headroom.
         """
+        if self.generation_num_return_sequences not in (None, 1) or self.num_generations_eval not in (None, 1):
+            raise ValueError("SSD requires generation_num_return_sequences=1 and num_generations_eval=1.")
         self.num_generations = 1
         self.num_return_sequences = 1
         super().__post_init__(max_sequence_length=max_sequence_length, quantization_block=quantization_block)
+        for mapping in (self.generation_extra_kwargs, self.generation_config_overrides):
+            for name in ("n", "num_return_sequences"):
+                if mapping and mapping.get(name) not in (None, 1):
+                    raise ValueError(f"SSD requires one completion per prompt, got {name}={mapping[name]!r}.")
 
     __hash__ = hash_fn

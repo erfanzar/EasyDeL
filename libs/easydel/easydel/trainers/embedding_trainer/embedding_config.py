@@ -22,6 +22,7 @@ text pairs. The class is registered in the EasyDeL trainer-arguments
 registry so it can be instantiated by name.
 """
 
+import math
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -71,7 +72,7 @@ class EmbeddingConfig(TrainingArguments):
         query_field: Dataset column carrying anchor/query strings.
         positive_field: Dataset column carrying positive strings.
         negative_field: Optional dataset column carrying hard
-            negatives. ``None`` falls back to in-batch negatives only.
+            negatives. Triplet requires explicit negatives. Other losses can use in-batch negatives.
         max_length: Maximum tokenized sequence length.
         matryoshka_dims: Optional list of embedding sub-dimensions for
             MRL. The loss is computed at each dimension and averaged.
@@ -129,7 +130,11 @@ class EmbeddingConfig(TrainingArguments):
 
     negative_field: str | None = field(
         default=None,
-        metadata={"help": ("Dataset column containing hard negative texts. If None, only in-batch negatives are used.")},
+        metadata={
+            "help": (
+                "Dataset column containing hard negative texts. Required for triplet unless the batch already contains negatives."
+            )
+        },
     )
 
     max_length: int | None = field(
@@ -173,6 +178,10 @@ class EmbeddingConfig(TrainingArguments):
         max_sequence_length: int | None,
         quantization_block: int | None,
     ):
+        if self.loss_type not in {"infonce", "mnrl", "triplet"}:
+            raise ValueError(f"Unknown embedding loss_type {self.loss_type!r}.")
+        if self.loss_type != "triplet" and (not math.isfinite(self.temperature) or self.temperature <= 0):
+            raise ValueError("Contrastive temperature must be finite and positive.")
         if self.pooling_strategy is not None and self.pooling_strategy not in {
             "last",
             "first",

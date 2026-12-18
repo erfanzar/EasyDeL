@@ -41,6 +41,8 @@ import numpy as np
 from eformer.loggings import get_logger
 from jax import numpy as jnp
 
+from .rollout_consistency import check_replicated_rows
+
 if tp.TYPE_CHECKING:
     from easydel.inference.sampling_params import SamplingParams
 
@@ -773,28 +775,29 @@ def outputs_to_arrays(
     if not prompt_id_rows or not prompt_mask_rows:
         raise RuntimeError("Could not determine prompt token metadata for eSurge generation")
 
-    prompt_ids = _materialize_rollout_array(np.asarray(prompt_id_rows, dtype=np.int32), mesh)
-    prompt_mask = _materialize_rollout_array(np.asarray(prompt_mask_rows, dtype=np.int32), mesh)
-    sequences = _materialize_rollout_array(np.asarray(sequence_rows, dtype=np.int32), mesh)
-    completion_ids = _materialize_rollout_array(np.asarray(completion_id_rows, dtype=np.int32), mesh)
-    completion_mask = _materialize_rollout_array(np.asarray(completion_mask_rows, dtype=np.int32), mesh)
-    total_seq_len = prompt_ids.shape[-1] + completion_ids.shape[-1]
-    sequences = sequences[:, :total_seq_len]
-    sampling_per_token_logps = None
+    host_columns = {
+        "prompt_ids": np.asarray(prompt_id_rows, dtype=np.int32),
+        "prompt_mask": np.asarray(prompt_mask_rows, dtype=np.int32),
+        "completion_ids": np.asarray(completion_id_rows, dtype=np.int32),
+        "completion_mask": np.asarray(completion_mask_rows, dtype=np.int32),
+    }
     if any(row is not None for row in sampling_logps_rows):
         if any(row is None for row in sampling_logps_rows):
             raise ValueError("eSurge returned sampled-token log probabilities for only some completions.")
-        sampling_per_token_logps = _materialize_rollout_array(
-            np.asarray(sampling_logps_rows, dtype=np.float32),
-            mesh,
-        )
-    completion_weight_versions = None
+        host_columns["sampling_per_token_logps"] = np.asarray(sampling_logps_rows, dtype=np.float32)
     if any(row is not None for row in weight_version_rows):
         filled = [row if row is not None else [-1] * max_new_tokens for row in weight_version_rows]
-        completion_weight_versions = _materialize_rollout_array(
-            np.asarray(filled, dtype=np.int32),
-            mesh,
-        )
+        host_columns["completion_weight_versions"] = np.asarray(filled, dtype=np.int32)
+    check_replicated_rows(mesh, **host_columns)
+    arrays = {name: _materialize_rollout_array(value, mesh) for name, value in host_columns.items()}
+    prompt_ids = arrays["prompt_ids"]
+    prompt_mask = arrays["prompt_mask"]
+    completion_ids = arrays["completion_ids"]
+    completion_mask = arrays["completion_mask"]
+    sequences = _materialize_rollout_array(np.asarray(sequence_rows, dtype=np.int32), mesh)
+    sequences = sequences[:, : prompt_ids.shape[-1] + completion_ids.shape[-1]]
+    sampling_per_token_logps = arrays.get("sampling_per_token_logps")
+    completion_weight_versions = arrays.get("completion_weight_versions")
     return EsurgeGenerationArrays(
         prompt_ids=prompt_ids,
         prompt_mask=prompt_mask,

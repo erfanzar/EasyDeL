@@ -142,14 +142,16 @@ class PRMPreprocessTransform:
             emitted_steps: list[tuple[list[int], int]] = []
             for completion_ids, step_label in zip(completion_pieces, step_labels, strict=True):
                 if remaining is not None:
-                    if remaining <= 0:
+                    # A prefix cannot inherit the verdict for a complete step.
+                    if len(completion_ids) > remaining:
                         break
-                    completion_ids = completion_ids[:remaining]
                     remaining -= len(completion_ids)
                 if not completion_ids:
                     continue
                 emitted_steps.append((completion_ids, step_label))
 
+            if not emitted_steps:
+                raise ValueError("PRM requires room for at least one complete step including its separator.")
             out_completion_ids: list[int] = []
             out_labels: list[int] = []
             mask_non_final = bool(train_on_last_step_only and not is_eval)

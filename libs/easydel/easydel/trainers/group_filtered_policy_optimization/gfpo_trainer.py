@@ -115,13 +115,19 @@ class GFPOTrainer(GRPOTrainer):
         """Score completions by weighted reward-per-token and brevity."""
         lengths = jnp.sum(completion_mask, axis=-1)
         scores = jnp.zeros_like(rewards)
-        if self.arguments.filter_by_efficiency:
+        valid_rewards = jnp.isfinite(rewards)
+        if self.arguments.filter_by_efficiency and self.arguments.efficiency_weight != 0.0:
             efficiency = rewards / jnp.maximum(lengths, 1.0)
-            efficiency_norm = efficiency / (jnp.abs(efficiency).max() + 1e-8)
+            valid = jnp.isfinite(efficiency)
+            scale = jnp.max(jnp.where(valid, jnp.abs(efficiency), 0.0))
+            efficiency_norm = jnp.where(valid, efficiency / (scale + 1e-8), 0.0)
             scores = scores + self.arguments.efficiency_weight * efficiency_norm
+            valid_rewards = valid_rewards & valid
         if self.arguments.filter_by_length:
             length_score = 1.0 - lengths / completion_mask.shape[-1]
             scores = scores + self.arguments.length_weight * length_score
+        if self.arguments.filter_by_efficiency:
+            scores = jnp.where(valid_rewards, scores, -jnp.inf)
         return scores
 
     def _select_rollout_indices(self, completion_ids, completion_mask, rewards, generation_factor):

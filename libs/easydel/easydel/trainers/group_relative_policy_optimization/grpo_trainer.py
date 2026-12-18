@@ -59,6 +59,8 @@ from .._shared import copy_frozen_policy, drop_optimizer_state, polyak_update_re
 from .._shared.environment import ToolEnvWrapper, create_tool_call_parser
 from .._shared.esurge_generation import clamp_new_tokens_to_bound, generation_length_bound
 from .._shared.off_policy import check_startup_behavior_parity
+from .._shared.reward_scores import reward_scores
+from .._shared.rollout_consistency import check_reward_rows
 from .._shared.tools import function_to_json, make_tool
 from ..async_rollout_mixin import AsyncRolloutMixin
 from ..base_trainer import BaseTrainer, GenerationResults
@@ -611,7 +613,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
 
     supports_sequence_packing: tp.ClassVar[bool] = False  # RL/online or paired-preference: warn-and-ignore packing
 
-    arguments: GRPOConfig  # type hinting
+    _required_config: tp.ClassVar[type[GRPOConfig]] = GRPOConfig
+    arguments: GRPOConfig
     reward_processing_classes: list | None
 
     def __init__(
@@ -659,8 +662,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             raise ValueError(
                 "You Have to pass `arguments` that will be used for training, but you have passed `arguments=None`"
             )
-        if not isinstance(arguments, GRPOConfig):
-            raise TypeError(f"arguments type must be `GRPOConfig` but got {type(arguments)}")
+        if not isinstance(arguments, self._required_config):
+            raise TypeError(f"arguments type must be `{self._required_config.__name__}` but got {type(arguments)}")
         self.arguments = arguments
         self.truncation_mode = arguments.truncation_mode
         self.loss_type = arguments.loss_type.lower() if isinstance(arguments.loss_type, str) else arguments.loss_type
@@ -740,14 +743,14 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         if reward_processing_classes is None:
             reward_processing_classes = [None] * len(reward_funcs)
         elif not isinstance(reward_processing_classes, list):
-            reward_processing_classes = [reward_processing_classes]
+            reward_processing_classes = [reward_processing_classes] * len(reward_funcs)
         else:
             if len(reward_processing_classes) != len(reward_funcs):
                 raise ValueError("The number of reward processing classes must match the number of reward functions.")
 
         empty_sharding = replicated_named_sharding(model.model.mesh)
         for i, (reward_processing_class, reward_func) in enumerate(
-            zip(reward_processing_classes, reward_funcs, strict=False)
+            zip(reward_processing_classes, reward_funcs, strict=True)
         ):
             reward_func = self._resolve_reward_func_model(reward_func)
             if isinstance(reward_func, EasyDeLBaseModule | EasyDeLState):
@@ -1139,7 +1142,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         reused_metrics = dict(metrics)
         reused_metrics["generation_reused"] = 1
         reused_metrics["generation_reuse_remaining"] = buffered_remaining
-        return dict(model_batch), reused_metrics
+        return self._refresh_cached_reference(dict(model_batch)), reused_metrics
 
     def _store_buffered_grpo_batch(
         self,
@@ -2819,6 +2822,10 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             ratio = jnp.where(completion_mask > 0, ratio, 1.0)
         return jax.lax.stop_gradient(ratio)
 
+    def _has_independent_advantages(self) -> bool:
+        """Whether the objective adds a signal independent of the group baseline."""
+        return bool(getattr(self.arguments, "rkl_advantage", False))
+
     def _select_rollout_indices(self, completion_ids, completion_mask, rewards, generation_factor):
         """Optionally select completion rows before computing final advantages."""
         return None
@@ -2876,7 +2883,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             prompt_param = sig.parameters.get("prompt_length")
 
             if prompt_param is not None:
-                if prompt_param.kind is inspect.Parameter.KEYWORD_ONLY:
+                if len(positional_params) == 5 and positional_params[4].name == "prompt_length":
+                    call_mode = "no_kwargs"
+                elif prompt_param.kind is inspect.Parameter.KEYWORD_ONLY:
                     call_mode = "keyword"
                 elif len(positional_params) >= 6 and positional_params[5].name == "prompt_length":
                     call_mode = "positional"
@@ -2888,6 +2897,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 call_mode = "positional"
             else:
                 call_mode = "legacy5"
+
+        if call_mode == "no_kwargs":
+            return fn(graphstate, graphother, ids, mask, prompt_length=prompt_length)
 
         if call_mode == "legacy5":
             return fn(graphstate, graphother, ids, mask, model_kwargs)
@@ -3019,6 +3031,73 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             topk_logps_chunks.append(c_topk_logps)
         cat = np.concatenate if isinstance(logps_chunks[0], np.ndarray) else jnp.concatenate
         return cat(logps_chunks, axis=0), cat(idx_chunks, axis=0), cat(topk_logps_chunks, axis=0)
+
+    def _reference_logps(
+        self,
+        active_ref_state,
+        prompt_completion_ids,
+        prompt_completion_mask,
+        repeated_prompt_model_kwargs,
+        prompt_length,
+    ):
+        """Score the current reference, including chunking for reused rollouts."""
+        normalized_repeated_model_kwargs = normalize_generation_model_kwargs(
+            repeated_prompt_model_kwargs,
+            model_callable=getattr(active_ref_state.model, "forward", active_ref_state.model),
+        )
+        if self.ref_logps_chunk_size is not None and prompt_completion_ids.shape[0] > self.ref_logps_chunk_size:
+            ref_chunks: list[jax.Array] = []
+            full_batch_size = int(prompt_completion_ids.shape[0])
+            for start in range(0, full_batch_size, self.ref_logps_chunk_size):
+                end = min(start + self.ref_logps_chunk_size, full_batch_size)
+                ref_chunks.append(
+                    self._call_compute_refmodel_logps(
+                        active_ref_state.graphstate,
+                        active_ref_state.graphother,
+                        prompt_completion_ids[start:end],
+                        prompt_completion_mask[start:end],
+                        slice_prompt_aligned_model_kwargs(
+                            normalized_repeated_model_kwargs,
+                            start,
+                            end,
+                            prompt_batch_size=full_batch_size,
+                        ),
+                        prompt_length=prompt_length,
+                    )
+                )
+            ref_per_token_logps = jnp.concatenate(ref_chunks, axis=0)
+        else:
+            ref_per_token_logps = self._call_compute_refmodel_logps(
+                active_ref_state.graphstate,
+                active_ref_state.graphother,
+                prompt_completion_ids,
+                prompt_completion_mask,
+                normalized_repeated_model_kwargs,
+                prompt_length=prompt_length,
+            )
+        return ref_per_token_logps
+
+    def _refresh_cached_reference(self, batch):
+        """Refresh only reference scores. Behavior scores stay tied to generation."""
+        if batch.get("ref_per_token_logps") is None:
+            return batch
+        if not getattr(getattr(self, "arguments", None), "sync_ref_model", False) or self.ref_state is None:
+            return batch
+        prompts = batch["prompt_ids"]
+        completions = batch["completion_ids"]
+        repeats = completions.shape[0] // prompts.shape[0]
+        ids = jnp.concatenate([prompts.repeat(repeats, 0), completions], axis=-1)
+        attention = batch.get("completion_attention_mask", batch["completion_mask"])
+        mask = jnp.concatenate([batch["prompt_mask"].repeat(repeats, 0), attention], axis=-1)
+        model = self.ref_state.model
+        kwargs = extract_generation_model_kwargs(batch, model_callable=getattr(model, "forward", model))
+        repeated = repeat_prompt_aligned_model_kwargs(
+            strip_prompt_only_scoring_model_kwargs(kwargs), repeats, prompt_batch_size=prompts.shape[0]
+        )
+        return {
+            **batch,
+            "ref_per_token_logps": self._reference_logps(self.ref_state, ids, mask, repeated, prompts.shape[-1]),
+        }
 
     def _make_replicated_uint32_scalar(self, value: int) -> jax.Array:
         """Create a globally replicated uint32 scalar safe for multi-host SPMD JIT calls."""
@@ -3433,7 +3512,12 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 completion_mask = completion_mask * not_truncated[:, None].astype(completion_mask.dtype)
             # Derive how many completions we have per prompt instead of trusting config-only value.
             generation_factor = completion_ids.shape[0] // max(prompt_mask.shape[0], 1)
-            generation_factor = max(generation_factor, 1)
+            if completion_ids.shape[0] != prompt_mask.shape[0] * generation_factor or generation_factor < 1:
+                raise ValueError("Rollouts must contain equally sized, nonempty prompt groups.")
+            if is_train and generation_factor < 2 and not self._has_independent_advantages():
+                raise ValueError(
+                    "Group-relative rewards require at least two completions per prompt. Check num_generations."
+                )
             prompt_length = int(prompt_ids.shape[-1])
             prompt_completion_ids = jnp.concatenate([prompt_ids.repeat(generation_factor, 0), completion_ids], axis=-1)
             difficulty_weights = None
@@ -3468,43 +3552,13 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                         dtype=jnp.float32,
                     )
                 else:
-                    normalized_repeated_model_kwargs = normalize_generation_model_kwargs(
+                    ref_per_token_logps = self._reference_logps(
+                        active_ref_state,
+                        prompt_completion_ids,
+                        prompt_completion_mask,
                         repeated_prompt_model_kwargs,
-                        model_callable=getattr(active_ref_state.model, "forward", active_ref_state.model),
+                        prompt_length,
                     )
-                    if (
-                        self.ref_logps_chunk_size is not None
-                        and prompt_completion_ids.shape[0] > self.ref_logps_chunk_size
-                    ):
-                        ref_chunks: list[jax.Array] = []
-                        full_batch_size = int(prompt_completion_ids.shape[0])
-                        for start in range(0, full_batch_size, self.ref_logps_chunk_size):
-                            end = min(start + self.ref_logps_chunk_size, full_batch_size)
-                            ref_chunks.append(
-                                self._call_compute_refmodel_logps(
-                                    active_ref_state.graphstate,
-                                    active_ref_state.graphother,
-                                    prompt_completion_ids[start:end],
-                                    prompt_completion_mask[start:end],
-                                    slice_prompt_aligned_model_kwargs(
-                                        normalized_repeated_model_kwargs,
-                                        start,
-                                        end,
-                                        prompt_batch_size=full_batch_size,
-                                    ),
-                                    prompt_length=prompt_length,
-                                )
-                            )
-                        ref_per_token_logps = jnp.concatenate(ref_chunks, axis=0)
-                    else:
-                        ref_per_token_logps = self._call_compute_refmodel_logps(
-                            active_ref_state.graphstate,
-                            active_ref_state.graphother,
-                            prompt_completion_ids,
-                            prompt_completion_mask,
-                            normalized_repeated_model_kwargs,
-                            prompt_length=prompt_length,
-                        )
             token_logps_time = token_logps_time_fn()
             old_token_logps_time = 0.0
             sampling_topk_indices = None
@@ -3549,7 +3603,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                         logprob_vocab_chunk_size=self.arguments.logprob_vocab_chunk_size,
                     )
                 old_token_logps_time = old_token_logps_time_fn()
-            elif self._should_compute_old_per_token_logps(
+            elif needs_dppo_topk or self._should_compute_old_per_token_logps(
                 is_train=is_train,
                 needs_dppo=needs_dppo,
                 needs_esurge_correction=needs_esurge_correction,
@@ -3692,7 +3746,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             )
             with capture_time() as rewarding_time_fn:
                 for i, (reward_func, reward_processing_class) in enumerate(
-                    zip(self.reward_funcs, self.reward_processing_classes, strict=False)
+                    zip(self.reward_funcs, self.reward_processing_classes, strict=True)
                 ):
                     if isinstance(reward_func, EasyDeLState):
                         if is_conversational:
@@ -3711,23 +3765,25 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                         else:
                             texts = [p + c for p, c in zip(completion_prompts, clean_completions, strict=False)]
 
-                        rew = reward_func.apply_fn(
-                            reward_func.graphdef,
-                            reward_func.graphstate,
-                            reward_func.graphother,
-                            dict(
-                                reward_processing_class(
-                                    texts,
-                                    return_tensors="np",
-                                    padding="max_length",
-                                    padding_side="right",
-                                    add_special_tokens=False,
-                                    truncation=True,
-                                    return_attention_mask=True,
-                                    max_length=self.arguments.max_length,
-                                )
-                            ),
-                        ).logits[:, 0]
+                        rew = reward_scores(
+                            reward_func.apply_fn(
+                                reward_func.graphdef,
+                                reward_func.graphstate,
+                                reward_func.graphother,
+                                dict(
+                                    reward_processing_class(
+                                        texts,
+                                        return_tensors="np",
+                                        padding="max_length",
+                                        padding_side="right",
+                                        add_special_tokens=False,
+                                        truncation=True,
+                                        return_attention_mask=True,
+                                        max_length=self.arguments.max_length,
+                                    )
+                                ),
+                            ).logits
+                        )
                     else:
                         in_prompts = completion_prompts
                         reward_call_kwargs = self._build_reward_call_kwargs(
@@ -3758,6 +3814,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                         -1, 1
                     )
                     rewards_per_func = jnp.concatenate([rewards_per_func, environment_rewards], axis=1)
+            check_reward_rows(self, rewards_per_func)
             rewarding_time = rewarding_time_fn()
             log_completion_length = jnp.sum(unmasked_completion_mask, -1)
 
@@ -3945,8 +4002,6 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             source="policy",
         )
 
-        # i don't care who you are and what you do.
-        # ill find you and ill gather u...
         model_batch = {
             "prompt_ids": prompt_ids,
             "prompt_mask": prompt_mask,

@@ -21,6 +21,7 @@ import jax
 import numpy as np
 from jax import numpy as jnp
 
+from easydel.infra.sharding import replicated_named_sharding
 from easydel.utils import Registry
 
 from ..group_relative_policy_optimization import GRPOTrainer
@@ -93,7 +94,13 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
     def _to_batch_array(value: tp.Any, template: tp.Any) -> tp.Any:
         """Convert a host-buffered replay tensor back to match the active batch array type."""
         if isinstance(template, jax.Array) and not isinstance(value, jax.Array):
-            return jnp.asarray(value)
+            host = np.asarray(value)
+            sharding = getattr(template, "sharding", None)
+            mesh = getattr(sharding, "mesh", None)
+            if mesh is not None and not getattr(mesh, "empty", False):
+                target = replicated_named_sharding(mesh)
+                return jax.make_array_from_callback(host.shape, target, lambda index: host[index])
+            return jnp.asarray(host)
         return value
 
     @staticmethod
@@ -225,6 +232,12 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
             }
 
         updated_batch = dict(model_batch)
+        # Missing weights mean one, including when a discarded group is replaced.
+        if updated_batch.get("difficulty_weights") is None and any("difficulty_weights" in g for g in sampled_groups):
+            updated_batch["difficulty_weights"] = self._to_batch_array(
+                np.ones((model_batch["completion_ids"].shape[0],), dtype=np.float32),
+                model_batch["completion_ids"],
+            )
         pad_token_id = int(getattr(self, "_pad_token_id", 0) or 0)
         target_prompt_len = max(
             int(updated_batch["prompt_ids"].shape[1]),
@@ -332,6 +345,8 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
                 "ref_per_token_logps",
                 "sampling_per_token_logps",
             ):
+                if key == "difficulty_weights" and key not in sampled_group and updated_batch.get(key) is not None:
+                    updated_batch[key] = updated_batch[key].at[start:end].set(1.0)
                 if updated_batch.get(key) is None or key not in sampled_group:
                     continue
                 sampled_value = self._to_batch_array(sampled_group[key], updated_batch[key])
@@ -371,5 +386,7 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
         passed to the parent GRPO reuse cache unchanged.
         """
         model_batch, replay_metrics = self._apply_replay_buffer(model_batch)
+        if replay_metrics["replay_groups_replaced"]:
+            model_batch = self._refresh_cached_reference(model_batch)
         merged_metrics = {**metrics, **replay_metrics}
         return super()._store_buffered_grpo_batch(model_batch, merged_metrics)

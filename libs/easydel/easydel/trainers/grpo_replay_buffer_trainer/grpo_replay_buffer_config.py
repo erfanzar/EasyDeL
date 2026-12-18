@@ -23,7 +23,7 @@ from easydel.utils.compiling_utils import hash_fn
 from ..group_relative_policy_optimization import GRPOConfig
 
 
-@Registry.register("trainer-arguments", "grpo_with_replay_buffer")
+@Registry.register("trainer-arguments", ["grpo_with_replay_buffer", "grpo_replay_buffer"])
 @dataclass
 class GRPOWithReplayBufferConfig(GRPOConfig):
     """GRPO configuration with bounded in-process replay-buffer reuse.

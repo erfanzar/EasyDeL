@@ -291,7 +291,9 @@ class _ThinkStrippingTokenizer:
                 content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
             parts.append(f"<|im_start|>{m['role']}\n{content}<|im_end|>\n")
         if add_generation_prompt:
-            parts.append("<|im_start|>assistant\n<think>\n" if self.inject_think_gen_prompt else "<|im_start|>assistant\n")
+            parts.append(
+                "<|im_start|>assistant\n<think>\n" if self.inject_think_gen_prompt else "<|im_start|>assistant\n"
+            )
         return "".join(parts)
 
     def encode(self, text, **kwargs):
@@ -330,14 +332,24 @@ def test_reasoning_template_think_stripping_and_think_gen_prompt_preserve_exact_
         def step(self, action):
             self.step_num += 1
             if self.step_num == 1:
-                return StepResult("TOOL_OBSERVATION_TEXT", reward=0.0, terminated=False, info={"tool_calls": [{"name": "t"}]})
+                return StepResult(
+                    "TOOL_OBSERVATION_TEXT", reward=0.0, terminated=False, info={"tool_calls": [{"name": "t"}]}
+                )
             return StepResult("", reward=1.0, terminated=True)
 
     def generate_rich(prompts, **kwargs):
         prompts_seen.extend(prompts)
         if len(prompts_seen) == 1:
-            return [GenerationStepOutput(text="call_tool", raw_text=turn0_raw, token_ids=turn0_ids, sampling_logps=turn0_logps)]
-        return [GenerationStepOutput(text="final_answer", raw_text=turn1_raw, token_ids=turn1_ids, sampling_logps=turn1_logps)]
+            return [
+                GenerationStepOutput(
+                    text="call_tool", raw_text=turn0_raw, token_ids=turn0_ids, sampling_logps=turn0_logps
+                )
+            ]
+        return [
+            GenerationStepOutput(
+                text="final_answer", raw_text=turn1_raw, token_ids=turn1_ids, sampling_logps=turn1_logps
+            )
+        ]
 
     manager = RolloutManager(tok, max_steps=3)
     assert manager._pad_token_id == 999  # falls back to eos_token_id, not 0
@@ -372,7 +384,9 @@ def test_reasoning_template_think_stripping_and_think_gen_prompt_preserve_exact_
     resp_ids = tok_think_prompt.encode("step</think>42<|im_end|>")
     traj_think = manager_think.run_grouped_episodes(
         TextEnvironment,
-        lambda prompts, **kwargs: [GenerationStepOutput(text="42", raw_text="step</think>42<|im_end|>", token_ids=resp_ids)],
+        lambda prompts, **kwargs: [
+            GenerationStepOutput(text="42", raw_text="step</think>42<|im_end|>", token_ids=resp_ids)
+        ],
         group_size=1,
     )[0]
     assert int(traj_think.response_mask.sum()) == len(resp_ids)
@@ -407,7 +421,9 @@ def test_bpe_cross_boundary_merge_preserves_exact_sampled_completion_ids():
     sampled_logps = [-0.1, -0.2, -0.3]
 
     def generate(prompts, **kwargs):
-        return [GenerationStepOutput(text="hello", raw_text="hello", token_ids=sampled_ids, sampling_logps=sampled_logps)]
+        return [
+            GenerationStepOutput(text="hello", raw_text="hello", token_ids=sampled_ids, sampling_logps=sampled_logps)
+        ]
 
     manager = RolloutManager(tok, max_steps=1)
     traj = manager.run_grouped_episodes(TextEnvironment, generate, group_size=1)[0]
@@ -567,13 +583,17 @@ def test_agentic_trainer_make_generate_fn_preserves_tokens_and_multihost_rpc_loc
 
     monkeypatch.setattr(jax, "process_count", lambda: 2)
     monkeypatch.setattr(jax, "process_index", lambda: 0)
-    monkeypatch.setattr(AgenticMoshPitTrainer, "_broadcast_object_from_host0", classmethod(lambda cls, obj: (wire.append(obj), obj)[1]))
+    monkeypatch.setattr(
+        AgenticMoshPitTrainer, "_broadcast_object_from_host0", classmethod(lambda cls, obj: (wire.append(obj), obj)[1])
+    )
     t0 = make_host_trainer(rank0_rollouts, lambda: _TwoTurnEnv())
     trajs0 = t0._run_grouped_episodes_coordinated(state=SimpleNamespace(), base_seed=5)
 
     wire_iter = iter(wire)
     monkeypatch.setattr(jax, "process_index", lambda: 1)
-    monkeypatch.setattr(AgenticMoshPitTrainer, "_broadcast_object_from_host0", classmethod(lambda cls, obj: next(wire_iter)))
+    monkeypatch.setattr(
+        AgenticMoshPitTrainer, "_broadcast_object_from_host0", classmethod(lambda cls, obj: next(wire_iter))
+    )
 
     def forbidden_env():
         nonlocal rank1_env_calls
@@ -677,7 +697,9 @@ def test_agentic_trainer_does_not_mutate_arguments_tool_schemas(monkeypatch):
         self.arguments = kwargs["arguments"]
         self.processing_class = kwargs["processing_class"]
 
-    monkeypatch.setattr("easydel.trainers.group_relative_policy_optimization.grpo_trainer.GRPOTrainer.__init__", fake_grpo_init)
+    monkeypatch.setattr(
+        "easydel.trainers.group_relative_policy_optimization.grpo_trainer.GRPOTrainer.__init__", fake_grpo_init
+    )
     trainer = AgenticMoshPitTrainer(
         arguments=cfg,
         model=None,
@@ -736,9 +758,9 @@ def test_agentic_trainer_wires_esurge_is_correction_and_multihost_global_arrays(
             attention_mask=np.ones(4, dtype=np.int32),
             prompt_mask=np.array([1, 1, 0, 0], dtype=np.int32),
             response_mask=np.array([0, 0, 1, 1], dtype=np.int32),
-            episode_reward=r,
-            step_rewards=[r],
-            num_steps=1,
+            episode_reward=r + (2 if r == 0 else 0),
+            step_rewards=[2 if r == 0 else 0, r],
+            num_steps=2,
             turns=[TurnRecord(role="user", content="q"), TurnRecord(role="assistant", content="a", is_response=True)],
             info={},
             turn_ids=np.array([-1, -1, 0, 0], dtype=np.int32),
@@ -751,17 +773,24 @@ def test_agentic_trainer_wires_esurge_is_correction_and_multihost_global_arrays(
 
     model_batch, _ = AgenticMoshPitTrainer._preprocess_batch_input(trainer, state=state, batch={}, is_train=True)
     assert state_logps_called == [((2, 8), 4)]
+    # Only the terminal task scores [0, 1] enter episode-level credit.
+    np.testing.assert_allclose(np.asarray(model_batch["advantages"]), [-0.5 / 0.5001, 0.5 / 0.5001], rtol=1e-6)
     assert "sampling_per_token_logps" in model_batch
+    np.testing.assert_array_equal(model_batch["behavior_per_token_logps"], model_batch["sampling_per_token_logps"])
     assert "old_per_token_logps" in model_batch
     assert "importance_sampling_ratio" in model_batch
     # Identical policy & sampling logps -> importance ratio == 1.0!
-    np.testing.assert_allclose(np.asarray(model_batch["importance_sampling_ratio"]), np.ones((2, 1), dtype=np.float32), atol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(model_batch["importance_sampling_ratio"]), np.ones((2, 1), dtype=np.float32), atol=1e-5
+    )
 
     # 2) Multi-host _to_global_replicated_array routes local arrays through host_local_array_to_global_array instead of _all_gather.
     routed: list[tuple] = []
     fake_mesh = object()
     trainer._model = SimpleNamespace(mesh=fake_mesh)
-    trainer._all_gather = lambda x: (_ for _ in ()).throw(AssertionError("_all_gather must not receive local array on multi-host"))
+    trainer._all_gather = lambda x: (_ for _ in ()).throw(
+        AssertionError("_all_gather must not receive local array on multi-host")
+    )
     monkeypatch.setattr(jax, "process_count", lambda: 2)
     monkeypatch.setattr(
         multihost_utils,

@@ -524,6 +524,11 @@ class BaseTrainer(BaseTrainerProtocol):
         self._runtime_trace("__init__.begin")
         if arguments is None:
             raise ValueError("training argument must be passed to Trainers.")
+        if getattr(arguments, "frozen_parameters", None) is not None:
+            raise ValueError(
+                "frozen_parameters regexes are unsupported. Use trainable_selector or pass a state "
+                "partitioned with only trainable parameters in graphstate."
+            )
         if bool(getattr(arguments, "async_mode", False)) and not self.supports_async_rollout:
             raise ValueError(
                 f"{type(self).__name__} does not support `async_mode=True`. "

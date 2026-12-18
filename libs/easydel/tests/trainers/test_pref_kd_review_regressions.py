@@ -445,7 +445,7 @@ def test_pkd_c8_eagle3_speculative_step_passes_return_logits_and_trains():
         target_state = target.to_state()
         lr_fn = optax.constant_schedule(1e-2)
 
-        # Default draft_chain_method="auto" + num_draft_tokens=1 -> promotes to ttt_length=3 and runs compute_mtp_chain.
+        # Automatic draft length uses ttt_length=3 and runs compute_mtp_chain.
         new_state, metrics = spec_fn.speculative_decoding_step(
             drafter_state=drafter_state,
             batch=batch,
@@ -457,6 +457,16 @@ def test_pkd_c8_eagle3_speculative_step_passes_return_logits_and_trains():
         assert jnp.isfinite(metrics.loss)
         assert int(metrics.other_metrics["draft_steps"]) == 3
         assert int(new_state.step) == 1
+
+        capped = spec_fn.speculative_decoding_step(
+            drafter_state=new_state,
+            batch=batch,
+            target_state=target_state,
+            is_training=False,
+            num_draft_tokens=1,
+            target_output_hidden_states=True,
+        )
+        assert int(capped.other_metrics["draft_steps"]) == 1
 
         # draft_chain_method=None -> extracts draft_logits from Eagle3ForwardOutput (not bare hidden_states).
         eval_metrics = spec_fn.speculative_decoding_step(
@@ -690,7 +700,8 @@ def test_pkd_h12_m4_l3_speculative_block_metrics_call_inspection_segments_decay_
     assert "hidden_states" in bundle
 
 
-def test_pkd_m4_speculative_ga2_weighted_loss_grads_and_pooled_metrics():
+@pytest.mark.parametrize("requested_tokens", [1, 2])
+def test_pkd_m4_speculative_ga2_weighted_loss_grads_and_pooled_metrics(requested_tokens):
     """PKD-M4: speculative_decoding_step GA=2 matches GA=1 on loss, grads, AND pooled metrics."""
     cfg, drafter = _make_tiny_llama(0)
     _, target = _make_tiny_llama(1)
@@ -706,8 +717,12 @@ def test_pkd_m4_speculative_ga2_weighted_loss_grads_and_pooled_metrics():
         ds = EasyDeLState.create(model=drafter, tx=optax.sgd(0.0), init_opt_state=True)
         ts = target.to_state()
         lr_fn = optax.constant_schedule(0.0)
-        _, ga1 = spec_fn.speculative_decoding_step(ds, batch, ts, None, lr_fn, None, 1, True)
-        _, ga2 = spec_fn.speculative_decoding_step(ds, batch, ts, None, lr_fn, None, 2, True)
+        _, ga1 = spec_fn.speculative_decoding_step(
+            ds, batch, ts, None, lr_fn, None, 1, True, num_draft_tokens=requested_tokens
+        )
+        _, ga2 = spec_fn.speculative_decoding_step(
+            ds, batch, ts, None, lr_fn, None, 2, True, num_draft_tokens=requested_tokens
+        )
     np.testing.assert_allclose(float(ga2.loss), float(ga1.loss), rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(
         float(ga2.other_metrics["draft_accept_rate"]),
@@ -1743,6 +1758,65 @@ def test_pkd_h10_bco_udm_vectorize_and_pop_embedding_keys():
     assert "embedding_input_ids" in raw_batch
 
 
+@pytest.mark.parametrize("kind", ["dpo", "dpo_mix", "cpo", "orpo", "tpo"])
+def test_preference_nll_preserves_full_batch_loss_and_update_with_unequal_lengths(kind):
+    mesh = _single_device_mesh()
+    state = EasyDeLState.create(model=_SimpleParamLM(mesh=mesh), tx=optax.sgd(0.1), init_opt_state=True)
+    mask = jnp.array([[1, 0, 0], [1, 1, 1]], dtype=jnp.int32)
+    tokens = jnp.array([[3, 0, 0], [4, 5, 6]], dtype=jnp.int32)
+    batch = {
+        "prompt_input_ids": jnp.array([[1], [2]]),
+        "prompt_attention_mask": jnp.ones((2, 1), dtype=jnp.int32),
+        "chosen_input_ids": tokens,
+        "chosen_attention_mask": mask,
+        "rejected_input_ids": jnp.array([[6, 5, 4], [3, 2, 1]]),
+        "rejected_attention_mask": jnp.ones_like(mask),
+    }
+    options = dict(is_encoder_decoder=False, label_pad_token_id=-100, padding_value=0)
+    if kind == "orpo":
+        for branch in ("chosen", "rejected"):
+            ids = batch[f"{branch}_input_ids"]
+            attention = batch[f"{branch}_attention_mask"]
+            batch[f"{branch}_labels"] = jnp.concatenate(
+                [jnp.full((2, 1), -100), jnp.where(attention, ids, -100)], axis=1
+            )
+            batch[f"{branch}_input_ids"] = jnp.concatenate([batch["prompt_input_ids"], ids], axis=1)
+            batch[f"{branch}_attention_mask"] = jnp.concatenate([batch["prompt_attention_mask"], attention], axis=1)
+        step = functools.partial(
+            orpo_fn.orpo_training_step, concatenated_forward=functools.partial(orpo_fn.concatenated_forward, **options)
+        )
+    elif kind == "tpo":
+        batch.update(reference_input_ids=tokens, reference_attention_mask=mask)
+        step = functools.partial(
+            tpo_fn.tpo_training_step, concatenated_forward=functools.partial(tpo_fn.tpo_concatenated_forward, **options)
+        )
+    elif kind == "cpo":
+        step = functools.partial(
+            cpo_fn.training_step,
+            concatenated_forward_fn=functools.partial(cpo_fn.concatenated_forward, **options),
+            beta=0.1,
+            label_smoothing=0.0,
+            loss_type="sigmoid",
+            cpo_alpha=1.0,
+            simpo_gamma=0.5,
+            alpha=0.0,
+        )
+    else:
+        step = functools.partial(
+            dpo_fn.training_step,
+            concatenated_forward=functools.partial(dpo_fn.concatenated_forward, **options),
+            reference_state=None,
+            reference_free=True,
+            loss_type="sft" if kind == "dpo" else ("sft", "sigmoid"),
+        )
+    args = dict(learning_rate_fn=lambda _: 0.1, partition_spec=PartitionSpec())
+    full, full_metrics = step(state, batch, **args)
+    split, split_metrics = step(state, batch, gradient_accumulation_steps=2, **args)
+    np.testing.assert_allclose(split_metrics.loss, full_metrics.loss, rtol=1e-5)
+    for expected, actual in zip(jax.tree.leaves(full.graphstate), jax.tree.leaves(split.graphstate), strict=True):
+        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+
 def test_pkd_h10_dpo_microbatches_reference_forward_under_ga():
     mesh = _single_device_mesh()
     policy_model = _SimpleParamLM(vocab_size=6, mesh=mesh)
@@ -1902,6 +1976,8 @@ def test_pkd_m1_tpo_ste_and_scheduled_loss_adapter_and_kto_vocab_shard_stage(mon
         "rejected_attention_mask": jnp.ones((1, 2), dtype=jnp.int32),
     }
 
+    batch["reference_input_ids"] = batch["chosen_input_ids"]
+    batch["reference_attention_mask"] = batch["chosen_attention_mask"]
     tpo_fn.tpo_training_step(
         state,
         batch,
@@ -2490,7 +2566,7 @@ def test_online_dpo_batch_does_not_double_prompts_in_dpo_concatenated_forward(mo
     assert float(output["chosen_logps"][0]) > float(output["rejected_logps"][0])
 
 
-def test_online_dpo_eos_penalty_masks_pad_equals_eos_and_nan_never_beats_negative(monkeypatch):
+def test_online_dpo_rejects_missing_judgments_and_masks_eos_padding(monkeypatch):
     monkeypatch.setattr(DPOTrainer, "__init__", lambda self, **kwargs: None)
     cfg = OnlineDPOConfig(missing_eos_penalty=5.0)
     # Also verifies PKD-M2 tuple reward_funcs & PKD-L2 removal of dead _bound_reward_forward.
@@ -2512,13 +2588,23 @@ def test_online_dpo_eos_penalty_masks_pad_equals_eos_and_nan_never_beats_negativ
     assert np.isnan(float(rewards[0])), "All-NaN completion must stay NaN, not become 0.0."
     assert float(rewards[1]) == pytest.approx(-1.0)
 
-    # Pair 0: candidate 0 is NaN, candidate 1 is -1.0 -> valid candidate 1 must win!
+    # An unscored candidate invalidates the pair even when the other score is finite.
     # Pair 1: candidate 2 has EOS only in masked pad slot (mask=0) -> penalized; candidate 3 has real EOS (mask=1) -> wins!
     prompt_ids = jnp.array([[1], [2]], dtype=jnp.int32)
     prompt_mask = jnp.ones_like(prompt_ids)
     completion_ids = jnp.array([[7, 99], [8, 99], [9, 99], [10, 99]], dtype=jnp.int32)
     completion_mask = jnp.array([[1, 1], [1, 1], [1, 0], [1, 1]], dtype=jnp.int32)
 
+    for missing in (rewards, rewards.at[1].set(jnp.nan)):
+        with pytest.raises(ValueError, match="finite reward for both"):
+            trainer._build_online_dpo_batch(
+                prompt_ids=prompt_ids,
+                prompt_mask=prompt_mask,
+                completion_ids=completion_ids,
+                completion_mask=completion_mask,
+                rewards=missing,
+            )
+    rewards = rewards.at[0].set(-2.0)
     dpo_batch, metrics = trainer._build_online_dpo_batch(
         prompt_ids=prompt_ids,
         prompt_mask=prompt_mask,
@@ -2679,7 +2765,8 @@ def test_nash_md_multitoken_trajectory_kl_gradient_matches_exact_kl(scheduled):
             "probabilities": jnp.array([0.5], dtype=jnp.float32),
         }
         state = State(theta)
-        args = (state, batch, beta, None, None, None, PartitionSpec(), 1, False)
+        # Evaluation's single trajectory need not be divisible by the training factor.
+        args = (state, batch, beta, None, None, None, PartitionSpec(), 2, False)
         if not scheduled:
             return nash_md_step(*args).loss
         bound = inspect.signature(nash_md_step).bind(*args)
@@ -3284,10 +3371,8 @@ def test_nash_md_beta_cache_key_stable_and_kv_mixture_matches_processor():
     trainer.arguments = NashMDConfig(
         max_prompt_length=3,
         max_completion_length=3,
-        temperature=0.0,
-        top_k=0,
-        top_p=1.0,
     )
+    # Exercise deterministic opponent decoding in isolation from training.
     trainer.arguments.generation_do_sample = False
     trainer.processing_class = tok
     trainer.tokenizer = tok
@@ -3471,7 +3556,7 @@ def test_xpo_symmetric_kl_unequal_widths_true_rewards_and_scheduled_vocab_stage(
         None,
         None,
         PartitionSpec(),
-        1,
+        3,  # Training accumulation must not constrain the two-row evaluation batch.
         False,
     )
     expected_kl_pol = float(jax.nn.log_softmax(pol_logits)[0] - jax.nn.log_softmax(ref_logits)[0])
@@ -4105,10 +4190,8 @@ def test_leak_11_nash_md_mixture_cache_lru_identity_release_and_compiled_fallbac
     trainer.arguments = NashMDConfig(
         max_prompt_length=3,
         max_completion_length=2,
-        temperature=0.0,
-        top_k=0,
-        top_p=1.0,
     )
+    # Exercise deterministic opponent decoding in isolation from training.
     trainer.arguments.generation_do_sample = False
     trainer.processing_class = tok
     trainer.tokenizer = tok
@@ -4748,11 +4831,16 @@ def test_leak_32_xpo_eval_rollout_uses_eval_ref_graphdef():
     trainer.loss_type_id = 0
     trainer.ref_state = _MiniRefState(graphdef=sentinel_train_gd)
     trainer._eval_ref_graphdef = sentinel_eval_gd
-    trainer.reward_funcs = [lambda prompts, completions, **kw: [1.0] * len(completions)]
+
+    def judge(prompts, completions, batch, **kwargs):
+        assert batch["answer"] == ["gold"]
+        return [1.0] * len(completions)
+
+    trainer.reward_funcs = [judge]
     trainer.reward_processing_classes = [None]
     trainer.processing_class = _TinyTokenizer()
     trainer._apply_user_data_collator = lambda b: b
-    trainer._purify_batch = lambda b: b
+    trainer._purify_batch = lambda b: {k: v for k, v in b.items() if k != "answer"}
     trainer._all_gather = lambda x: x
     trainer._log_training_generations_to_wandb = lambda **kw: None
 
@@ -4780,7 +4868,11 @@ def test_leak_32_xpo_eval_rollout_uses_eval_ref_graphdef():
 
     trainer.rollout = _fake_rollout
     policy_state = SimpleNamespace(step=jnp.asarray(0, dtype=jnp.int32))
-    batch = {"input_ids": jnp.array([[1, 2]], dtype=jnp.int32), "attention_mask": jnp.array([[1, 1]], dtype=jnp.int32)}
+    batch = {
+        "answer": ["gold"],
+        "input_ids": jnp.array([[1, 2]], dtype=jnp.int32),
+        "attention_mask": jnp.array([[1, 1]], dtype=jnp.int32),
+    }
 
     # Eval rollout must pass ref_state with _eval_ref_graphdef.
     trainer._preprocess_batch_input(policy_state, batch, is_train=False)
@@ -4830,3 +4922,25 @@ def test_leak_32_xpo_eval_rollout_uses_eval_ref_graphdef():
     assert opd_seen[-1].graphdef is sentinel_eval_gd
     opd._preprocess_batch_input(policy_state, batch, is_train=True)
     assert opd_seen[-1].graphdef is sentinel_train_gd
+
+
+def test_tpo_with_nll_weights_defaults_to_keep_start_truncation():
+    import functools
+
+    from easydel.trainers._shared.preference_forward_helpers import with_nll_weights
+    from easydel.trainers.tpo_trainer._fn import tpo_concatenated_forward
+
+    # Prompt length 2 + completion length 4 = 6, truncated to max_length=4.
+    # Row 0 reference has active tokens at start [1, 1, 0, 0];
+    # Row 1 reference has active tokens at end   [0, 0, 1, 1].
+    # Under TPO's default truncation_mode="keep_start", positions [0..3] keep
+    # row 0's 2 reference tokens and 0 of row 1's reference tokens!
+    batch = {
+        "prompt_attention_mask": jnp.ones((2, 2), dtype=jnp.int32),
+        "chosen_attention_mask": jnp.ones((2, 4), dtype=jnp.int32),
+        "rejected_attention_mask": jnp.ones((2, 4), dtype=jnp.int32),
+        "reference_attention_mask": jnp.array([[1, 1, 0, 0], [0, 0, 1, 1]], dtype=jnp.int32),
+    }
+    forward = functools.partial(tpo_concatenated_forward, is_encoder_decoder=False, max_length=4)
+    weighted = with_nll_weights(batch, forward, branch="reference", default_truncation_mode="keep_start")
+    np.testing.assert_allclose(np.asarray(weighted["_nll_weight"]), [2.0, 0.0], rtol=1e-6, atol=1e-6)
