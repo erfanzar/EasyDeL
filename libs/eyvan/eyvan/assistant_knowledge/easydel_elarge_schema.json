@@ -10,10 +10,58 @@
   "eval": {
    "aliases": [],
    "params": {
+    "agent": {
+     "required": false
+    },
+    "anthropic_url": {
+     "required": false
+    },
+    "api_key": {
+     "required": false
+    },
+    "claude_max_output_tokens": {
+     "required": false
+    },
+    "concurrency": {
+     "required": false
+    },
+    "eyvan_track_experiment": {
+     "required": false
+    },
+    "eyvan_track_group": {
+     "required": false
+    },
+    "eyvan_track_name": {
+     "required": false
+    },
+    "eyvan_track_project": {
+     "required": false
+    },
     "eyvan_track_tags": {
      "required": false
     },
+    "eyvan_track_uri": {
+     "required": false
+    },
+    "eyvan_track_url": {
+     "required": false
+    },
+    "k": {
+     "required": false
+    },
+    "max_retries": {
+     "required": false
+    },
+    "max_tokens": {
+     "required": false
+    },
     "num_fewshot": {
+     "required": false
+    },
+    "openai_url": {
+     "required": false
+    },
+    "output_dir": {
      "required": false
     },
     "output_path": {
@@ -21,6 +69,12 @@
     },
     "print_results": {
      "default": false,
+     "required": false
+    },
+    "reasoning_effort": {
+     "required": false
+    },
+    "served_model": {
      "required": false
     },
     "tasks": {
@@ -1413,7 +1467,7 @@
    }
   ]
  },
- "easydel_revision": "29f8b63ae",
+ "easydel_revision": "0907698cc",
  "elarge_environment_trainer_keys": [
   "environment",
   "environment_backend",
@@ -1653,6 +1707,10 @@
      "gateway",
      "files",
      "repo_dir",
+     "repo_archive",
+     "repo_subdir",
+     "base_commit",
+     "bug_patch",
      "test_patch",
      "fail_to_pass",
      "pass_to_pass",
@@ -1755,7 +1813,10 @@
      "problem_statement",
      "files",
      "repo_dir",
+     "repo_archive",
+     "repo_subdir",
      "base_commit",
+     "bug_patch",
      "test_patch",
      "fail_to_pass",
      "pass_to_pass",
@@ -1829,7 +1890,7 @@
    "class": "DeepSeekR1ReasoningParser",
    "id": "deepseek_r1",
    "module": "easydel.inference.reasoning.parsers.deepseek_r1_reasoning_parser",
-   "summary": "Reasoning parser for DeepSeek-R1 chain-of-thought outputs."
+   "summary": "Reasoning parser for DeepSeek-R1 ``<think>...</think>`` outputs."
   },
   {
    "aliases": [
@@ -1840,21 +1901,21 @@
    "class": "DeepSeekV3ReasoningParser",
    "id": "deepseek_v3",
    "module": "easydel.inference.reasoning.parsers.deepseek_v3_reasoning_parser",
-   "summary": "Conditional reasoning parser that delegates based on tokenizer config."
+   "summary": "Conditional reasoning parser delegating to DeepSeek-R1 or Identity."
   },
   {
    "aliases": [],
    "class": "Ernie45ReasoningParser",
    "id": "ernie45",
    "module": "easydel.inference.reasoning.parsers.ernie45_reasoning_parser",
-   "summary": "Reasoning parser for Baidu ERNIE-4.5 chain-of-thought outputs."
+   "summary": "Reasoning parser for Baidu ERNIE-4.5 ``<think>...</think>`` outputs."
   },
   {
    "aliases": [],
    "class": "Gemma4ReasoningParser",
    "id": "gemma4",
    "module": "easydel.inference.reasoning.parsers.gemma4_reasoning_parser",
-   "summary": "Extract reasoning content from Gemma4 model outputs."
+   "summary": "Extract reasoning content from native inline and header-tag Gemma4 channels."
   },
   {
    "aliases": [],
@@ -1868,7 +1929,7 @@
    "class": "HunyuanA13BReasoningParser",
    "id": "hunyuan_a13b",
    "module": "easydel.inference.reasoning.parsers.hunyuan_a13b_reasoning_parser",
-   "summary": "Reasoning parser for Tencent Hunyuan-A13B chain-of-thought outputs."
+   "summary": "Reasoning parser for Tencent Hunyuan-A13B ``<think>...</think>`` outputs."
   },
   {
    "aliases": [
@@ -1892,21 +1953,21 @@
    "class": "MiniMaxM2AppendThinkReasoningParser",
    "id": "minimax_m2_append_think",
    "module": "easydel.inference.reasoning.parsers.minimax_m2_reasoning_parser",
-   "summary": "MiniMax M2 reasoning parser that synthesises a missing ``<think>`` tag."
+   "summary": "MiniMax M2 reasoning parser synthesizing a missing ``<think>`` tag in batch mode."
   },
   {
    "aliases": [],
    "class": "MistralReasoningParser",
    "id": "mistral",
    "module": "easydel.inference.reasoning.parsers.mistral_reasoning_parser",
-   "summary": "Reasoning parser for Mistral thinking models using bracketed delimiters."
+   "summary": "Reasoning parser for Mistral ``[THINK]...[/THINK]`` outputs."
   },
   {
    "aliases": [],
    "class": "Olmo3ReasoningParser",
    "id": "olmo3",
    "module": "easydel.inference.reasoning.parsers.olmo3_reasoning_parser",
-   "summary": "Reasoning parser for AI2 OLMo-3 chain-of-thought outputs."
+   "summary": "Reasoning parser for AI2 OLMo-3 ``<think>...</think>`` outputs."
   },
   {
    "aliases": [
@@ -1915,7 +1976,7 @@
    "class": "GptOssReasoningParser",
    "id": "openai_gptoss",
    "module": "easydel.inference.reasoning.parsers.gptoss_reasoning_parser",
-   "summary": "Reasoning parser for GptOss models using channel/message marker tags."
+   "summary": "Reasoning parser for GptOss ``<|channel|>...<|message|>`` outputs."
   },
   {
    "aliases": [
@@ -1924,21 +1985,21 @@
    "class": "Qwen3ReasoningParser",
    "id": "qwen3",
    "module": "easydel.inference.reasoning.parsers.qwen3_reasoning_parser",
-   "summary": "Reasoning parser for Qwen3 chain-of-thought outputs."
+   "summary": "Reasoning parser for Qwen3 ``<think>...</think>`` outputs."
   },
   {
    "aliases": [],
    "class": "SeedOSSReasoningParser",
    "id": "seed_oss",
    "module": "easydel.inference.reasoning.parsers.seedoss_reasoning_parser",
-   "summary": "Reasoning parser for Seed-OSS chain-of-thought outputs."
+   "summary": "Reasoning parser for Seed-OSS ``<seed:think>`` and ``<think>`` outputs."
   },
   {
    "aliases": [],
    "class": "Step3ReasoningParser",
    "id": "step3",
    "module": "easydel.inference.reasoning.parsers.step3_reasoning_parser",
-   "summary": "Reasoning parser for Step3 chain-of-thought outputs (asymmetric grammar)."
+   "summary": "Asymmetric reasoning parser for Step3 ``</think>``-delimited outputs."
   },
   {
    "aliases": [
@@ -1947,47 +2008,39 @@
    "class": "Step3p5ReasoningParser",
    "id": "step3p5",
    "module": "easydel.inference.reasoning.parsers.step3p5_reasoning_parser",
-   "summary": "Reasoning parser for Step-3.5 outputs (same grammar as Step-3)."
+   "summary": "Asymmetric reasoning parser for Step-3.5 outputs."
   }
  ],
  "root_keys": {
   "base_config": {
-   "help": "Base model configuration values and operation overrides.",
    "required": false,
    "type": "BaseCfg"
   },
   "esurge": {
-   "help": "eSurge inference engine configuration.",
    "required": false,
    "type": "eSurgeCfg"
   },
   "eval": {
-   "help": "Default evaluation keyword arguments for lm-evaluation-harness.",
    "required": false,
    "type": "EvalKwargs"
   },
   "loader": {
-   "help": "Data type, precision, and device settings for model loading.",
    "required": false,
    "type": "LoaderCfg"
   },
   "mixture": {
-   "help": "Dataset mixture and data pipeline configuration.",
    "required": false,
    "type": "DataMixtureCfg"
   },
   "model": {
-   "help": "Model identification and source configuration (required).",
    "required": true,
    "type": "ModelCfg"
   },
   "platform": {
-   "help": "Hardware backend and platform selection.",
    "required": false,
    "type": "PlatformCfg"
   },
   "quantization": {
-   "help": "Weight and KV cache quantization settings.",
    "required": false,
    "type": "QuantizationCfg"
   },
@@ -2000,7 +2053,6 @@
    "type": "LoaderCfg"
   },
   "reference_model": {
-   "help": "Reference model config for preference optimization (DPO, ORPO, etc.).",
    "required": false,
    "type": "ModelCfg"
   },
@@ -2026,7 +2078,6 @@
    "type": "ShardingCfg"
   },
   "sharding": {
-   "help": "Distributed sharding and mesh configuration.",
    "required": false,
    "type": "ShardingCfg"
   },
@@ -2039,7 +2090,6 @@
    "type": "LoaderCfg"
   },
   "target_model": {
-   "help": "Frozen target/verifier model config for speculative-decoding drafter training.",
    "required": false,
    "type": "ModelCfg"
   },
@@ -2052,22 +2102,18 @@
    "type": "BaseCfg"
   },
   "teacher_loader": {
-   "help": "Optional loader overrides for the distillation teacher; falls back to ``loader`` when absent.",
    "required": false,
    "type": "LoaderCfg"
   },
   "teacher_model": {
-   "help": "Teacher model config for knowledge distillation workflows.",
    "required": false,
    "type": "ModelCfg"
   },
   "teacher_sharding": {
-   "help": "Optional sharding overrides for the distillation teacher; falls back to ``sharding`` when absent. The same ``<role>_loader`` / ``<role>_sharding`` pattern applies to the target, reference, and reward auxiliary models. Overrides may change partitioning (``partition_axis``) but must keep the primary mesh (same ``axis_dims`` / ``axis_names``).",
    "required": false,
    "type": "ShardingCfg"
   },
   "trainer": {
-   "help": "Training configuration (trainer type, hyperparameters, loss settings).",
    "required": false,
    "type": "TrainerConfig"
   }
@@ -2077,72 +2123,59 @@
    "class": "BaseCfg",
    "fields": {
     "operation_configs": {
-     "help": "Per-operation kernel configuration overrides. Maps operation names to their custom settings. ``None`` keeps the default kernel configurations.",
      "required": false,
      "type": "OperationConfigsDict | None"
     },
     "values": {
-     "help": "Base model configuration dictionary. Accepts an ``EasyDeLBaseConfigDict`` or a plain ``dict`` of key-value overrides applied during model initialization.",
      "required": false,
      "type": "EasyDeLBaseConfigDict | dict[str, Any]"
     }
    },
    "operation_configs_fields": {
     "blocksparse": {
-     "help": "Config for block-sparse attention.",
      "required": false,
-     "type": "'BaseOperationConfig | None'"
+     "type": "BaseOperationConfig | None"
     },
     "flash_attn2": {
-     "help": "Config for Flash Attention 2 implementation.",
      "required": false,
-     "type": "'BaseOperationConfig | None'"
+     "type": "BaseOperationConfig | None"
     },
     "multi_latent_ragged_page_attention_v1": {
-     "help": "Config for MLA ragged paged attention.",
      "required": false,
-     "type": "'BaseOperationConfig | None'"
+     "type": "BaseOperationConfig | None"
     },
     "paged_flash_attention": {
-     "help": "Config for paged flash attention.",
      "required": false,
-     "type": "'BaseOperationConfig | None'"
+     "type": "BaseOperationConfig | None"
     },
     "ragged_page_attention_v2": {
-     "help": "Config for ragged paged attention v2 (TPU).",
      "required": false,
-     "type": "'BaseOperationConfig | None'"
+     "type": "BaseOperationConfig | None"
     },
     "ragged_page_attention_v3": {
-     "help": "Config for ragged paged attention v3 (TPU).",
      "required": false,
-     "type": "'BaseOperationConfig | None'"
+     "type": "BaseOperationConfig | None"
     },
     "ring": {
-     "help": "Config for ring attention (sequence parallelism).",
      "required": false,
-     "type": "'BaseOperationConfig | None'"
+     "type": "BaseOperationConfig | None"
     },
     "sdpa": {
-     "help": "Config for scaled dot-product attention (JAX default).",
      "required": false,
-     "type": "'BaseOperationConfig | None'"
+     "type": "BaseOperationConfig | None"
     },
     "unified_attention": {
-     "help": "Config for unified attention dispatcher.",
      "required": false,
-     "type": "'BaseOperationConfig | None'"
+     "type": "BaseOperationConfig | None"
     },
     "vanilla": {
-     "help": "Config for naive reference attention implementation.",
      "required": false,
-     "type": "'BaseOperationConfig | None'"
+     "type": "BaseOperationConfig | None"
     }
    },
-   "summary": "Container for base model configuration values and ejkernel operation overrides.",
+   "summary": "Base model config overrides and ejkernel operation overrides.",
    "values_fields": {
     "attn_dtype": {
-     "help": "Dtype used for attention activations. Defaults to ``bfloat16``.",
      "required": false,
      "type": "jnp.dtype"
     },
@@ -2169,17 +2202,14 @@
       "unified_attention",
       "paged_flash_attention"
      ],
-     "help": "Attention implementation used during training/forward passes (e.g. ``\"flash_attn2\"``, ``\"ring\"``, ``\"vanilla\"``).",
      "required": false,
      "type": "AVAILABLE_ATTENTION_MECHANISMS"
     },
     "attn_softmax_dtype": {
-     "help": "Dtype used for the softmax accumulator inside attention. Defaults to ``float32`` for numerical stability.",
      "required": false,
      "type": "jnp.dtype"
     },
     "axis_policy": {
-     "help": "Optional ``AxisPolicy`` (or dict that constructs one) controlling EasyDeL's semantic-axis sharding scope.",
      "required": false,
      "type": "AxisPolicy"
     },
@@ -2188,7 +2218,6 @@
       "none",
       "str"
      ],
-     "help": "Explicit JAX backend (``\"tpu\"``, ``\"gpu\"``, ``\"cpu\"``). ``None`` defers to ``jax.default_backend()``.",
      "required": false,
      "suggested_choices": [
       "cpu",
@@ -2203,7 +2232,6 @@
       "int",
       "none"
      ],
-     "help": "Optional bit-width for weight quantization. ``None`` disables.",
      "required": false,
      "type": "int | None"
     },
@@ -2211,7 +2239,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Batch/block tile size used by some attention backends.",
      "required": false,
      "type": "int"
     },
@@ -2219,7 +2246,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Key-axis block size used by tiled attention kernels.",
      "required": false,
      "type": "int"
     },
@@ -2227,7 +2253,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Query-axis block size used by tiled attention kernels.",
      "required": false,
      "type": "int"
     },
@@ -2235,7 +2260,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Engine for explicit-collective parallel matmuls installed via ``wire_distributed_matmul()`` — ``\"auto\"`` (default; best measured engine, with a decline protocol falling back to the GSPMD einsum), ``\"none\"``, ``\"xla\"``, or ``\"pallas_ring\"``.",
      "required": false,
      "type": "str"
     },
@@ -2243,7 +2267,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Serving only (inference mode, decode layout): the eSurge decode reductions that sum fp32 partials over every expert-parallel and tensor-parallel device (the deferred MoE dispatch's replicated output and the head-split KDA ``o_proj``) round each device's partial to the activation dtype before the all-reduce, so the collective moves and adds activation-dtype values. Opt-in (default ``False``) and APPROXIMATE: the partial sums are rounded before they are added.",
      "required": false,
      "type": "bool"
     },
@@ -2270,7 +2293,6 @@
       "unified_attention",
       "paged_flash_attention"
      ],
-     "help": "Attention implementation used during autoregressive decoding. ``None`` re-uses ``attn_mechanism``.",
      "required": false,
      "type": "AVAILABLE_ATTENTION_MECHANISMS"
     },
@@ -2279,7 +2301,6 @@
       "none",
       "str"
      ],
-     "help": "Attention kernel of ``dsa_pool_training``: ``\"bitmap\"`` (block-sparse ``dsa_pool_sparse_attention``; heads split over tensor parallelism) or ``\"gather\"`` (per-query ``dsa_gather_attention``; each query DMA-gathers exactly its selected pools, the query sequence split over tensor parallelism). Model families add their own constraints (GLM-5-Next: ``\"gather\"`` needs an even ``index_kpool``). ``None`` (default) picks ``\"gather\"`` on TPU where that kernel applies and ``\"bitmap\"`` otherwise (see :func:`easydel.layers.indexer.resolve_dsa_pool_kernel`). A saved ``\"bitmap\"`` loads as ``None``.",
      "required": false,
      "type": "str | None"
     },
@@ -2287,7 +2308,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Queries scored per chunk by the ``dsa_pool_training`` selection. Default ``2048``.",
      "required": false,
      "type": "int"
     },
@@ -2295,7 +2315,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Run DSA layers with a pooled indexer (GLM-5-Next) through query-chunked pool selection and the ``dsa_pool_kernel`` attention on stateless forwards, so no ``[seq, seq]`` mask or ``[seq, heads, pools]`` score tensor is built. Handles any per-row padding; calls that need the dense path (packed documents or custom masks, shared indexers, indexer aux loss, attention outputs, dropout) keep it and warn once. DSA layers with a token indexer (GLM-MoE-DSA) warn once and keep the dense path. DeepSeek-V4 / V4.1 compressed-window attention and models without DSA layers do not read it (nor ``dsa_pool_query_chunk`` / ``dsa_pool_kernel``). Default ``False``.",
      "required": false,
      "type": "bool"
     },
@@ -2303,7 +2322,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Serving only (inference mode, default ``False``), APPROXIMATE: with ``dsa_serving_ep_split`` each expert-parallel shard attends one early and one late token window of a prefill step instead of one contiguous window, balancing causal work across shards. Not bitwise in the served program.",
      "required": false,
      "type": "bool"
     },
@@ -2312,7 +2330,6 @@
       "bool",
       "none"
      ],
-     "help": "Serving only (ragged-pages MLA cache): split the sparse MLA attention of DSA layers (GLM-5-Next, GLM-MoE-DSA) over the expert-parallel mesh axis. That axis only replicates attention and the MLA pages, so without the split every expert-parallel shard attends for all of a step's query tokens; with it each shard attends for ``1 / ep`` of them (the step's token count is padded to a multiple of ``ep``), every shard still writes all tokens into its cache replica, and the attention output comes back token-sharded over ``ep``. Results are unchanged. No effect with ``ep == 1``, on dense MLA calls and in training. ``True`` applies it and warns once where it cannot (data-parallel KV pages); ``None`` (default) applies it wherever it can except decode steps whose per-shard window is under 4 tokens (faster unsplit), silently otherwise; ``False`` never does. A saved ``false`` loads as ``None`` (see :meth:`from_dict`).",
      "required": false,
      "type": "bool | None"
     },
@@ -2321,7 +2338,6 @@
       "bool",
       "none"
      ],
-     "help": "DeepSeek-Sparse-Attention stateless forwards: ``True`` / ``False`` force the tiled sparse-selected kernel / the dense masked path; ``None`` (default) picks the sparse kernel on TPU for sequences of at least ``AUTO_SPARSE_MIN_SEQ`` tokens and the dense path otherwise. Read by the MLA layers with a learned indexer (GLM-5-Next, GLM-MoE-DSA); DeepSeek-V4 / V4.1 compressed-window attention and models without DSA layers do not read it.",
      "required": false,
      "type": "bool | None"
     },
@@ -2334,7 +2350,6 @@
       "serve",
       "convert"
      ],
-     "help": "Workflow context tag — one of ``\"train\"``, ``\"serve\"``, ``\"convert\"``. Some kernels and code paths branch on this.",
      "required": false,
      "type": "Literal['train', 'serve', 'convert']"
     },
@@ -2343,7 +2358,6 @@
       "float",
       "int"
      ],
-     "help": "Upper bound on the forgetful-causal-mask sampling ratio used during training augmentation.",
      "required": false,
      "type": "float"
     },
@@ -2352,7 +2366,6 @@
       "float",
       "int"
      ],
-     "help": "Lower bound on the forgetful-causal-mask sampling ratio used during training augmentation.",
      "required": false,
      "type": "float"
     },
@@ -2364,7 +2377,6 @@
       "triton",
       "xla"
      ],
-     "help": "Backend used for the flash attention backward kernel (``\"triton\"`` or ``\"xla\"``).",
      "required": false,
      "type": "Literal['triton', 'xla']"
     },
@@ -2372,7 +2384,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Maximum sequence length for which RoPE frequencies are precomputed and cached on-mesh.",
      "required": false,
      "type": "int"
     },
@@ -2380,7 +2391,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Fold the FSDP axis into the expert axis when building the per-stage expert mesh.",
      "required": false,
      "type": "bool"
     },
@@ -2389,7 +2399,6 @@
       "bool",
       "none"
      ],
-     "help": "All-gather a hidden state that several column-parallel projections read (for example the KDA ``q/k/v``, beta and gate projections) over tensor parallelism once, so the rematerialized backward does not re-gather it for every projection's weight gradient (see :func:`easydel.layers.linears.gather_shared_input`). Projections keep their own module calls (quantized / LoRA layers unaffected) and parameters and checkpoints do not change; layers that do not call the helper ignore the flag. ``None`` (default) leaves the choice to those layers: gathered in inference mode wherever the input is sharded on its feature axis, not gathered in training (as with ``False``). A saved ``false`` loads as ``None`` (see :meth:`from_dict`).",
      "required": false,
      "type": "bool | None"
     },
@@ -2397,7 +2406,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Gradient-checkpointing policy enum/string used by SpectraX remat. ``\"none\"`` disables checkpointing.",
      "required": false,
      "suggested_choices": [
       "everything_saveable",
@@ -2490,7 +2498,6 @@
       "visual_projection_output"
      ],
      "choices_allow_list": true,
-     "help": "Optional list of submodule labels to include or exclude from selective checkpointing.",
      "required": false,
      "type": "list[AVAILABLE_GRADIENT_CHECKPOINT_TARGETS] | None"
     },
@@ -2498,7 +2505,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Serving only (inference mode, TPU, more than 128 tokens per device): run each manifold hyper-connection site's stream projection, gates + collapse and residual write as eJKernel's ``mhc_prefill_project`` / ``mhc_prefill_read`` / ``mhc_prefill_write`` Pallas kernels instead of the XLA ops. Opt-in (default ``False``) and APPROXIMATE: the projection, its sum of squares and the write accumulate in another order, so outputs differ from the XLA path by bf16 rounding.",
      "required": false,
      "type": "bool"
     },
@@ -2507,7 +2513,6 @@
       "none",
       "str"
      ],
-     "help": "Dense multi-query scoring of every learned sparse-attention indexer that has a fused path (GLM-5-Next's pooled indexer, DeepSeek-V4's compressed and DeepSeek-V4.1's shared-key indexers): ``\"xla\"`` (per-head logits as XLA ops) or ``\"pallas\"`` (the fused ``indexer_scores`` operation; Pallas on TPU, its XLA reference elsewhere). Indexers without a fused path (GLM-MoE-DSA's token indexer, the block-max and block-top-k indexers) keep ``\"xla\"`` and warn once when ``\"pallas\"`` is set. ``None`` (default) picks ``\"pallas\"`` on TPU and ``\"xla\"`` elsewhere (see :func:`easydel.layers.indexer.resolve_index_scoring_kernel`). A saved ``\"xla\"`` loads as ``None``.",
      "required": false,
      "type": "str | None"
     },
@@ -2516,7 +2521,6 @@
       "none",
       "str"
      ],
-     "help": "Chunked (multi-token) implementation of every Kernel Delta Attention layer (:class:`easydel.layers.linear_attention.KernelDeltaAttention`: Kimi-Linear, GLM-5-Next): ``\"scan\"`` (XLA per-channel chunk scan) or ``\"kda_chunk\"`` (fused ejkernel ``kda_chunk`` kernel; Pallas forward + backward on TPU, its XLA implementation elsewhere). ``None`` (default) picks ``\"kda_chunk\"`` where its Pallas TPU path runs (a bounded gate, 128-wide heads, a power-of-two chunk of 8 to 128 tokens) and ``\"scan\"`` elsewhere (see :func:`easydel.layers.linear_attention.resolve_kda_chunk_impl`). A saved ``\"scan\"`` loads as ``None``.",
      "required": false,
      "type": "str | None"
     },
@@ -2524,7 +2528,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Precision of the non-inverse dots of ``kda_chunk_impl=\"kda_chunk\"``: ``\"highest\"`` or ``\"default\"`` (bf16 MXU passes). Default ``\"highest\"``.",
      "required": false,
      "type": "str"
     },
@@ -2532,7 +2535,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Serving only: run every eSurge KDA pure-decode step (conv window update, conv, SiLU, L2 norm, recurrence) as eJKernel's fused ``ragged_kda_conv_decode`` Pallas TPU kernel instead of the XLA conv glue plus the ``ragged_kda_decode`` kernel. Opt-in (default ``False``): the kernel matches the glue bit for bit in a standalone program, but a 16-chip serve was not bitwise (it passed the bf16 quality gate).",
      "required": false,
      "type": "bool"
     },
@@ -2540,7 +2542,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Store the two low-rank gate input projections of every Kernel Delta Attention layer (``f_a_proj`` and ``g_a_proj``, ``hidden_size x gate_low_rank_dim`` each) replicated instead of column-parallel. Every device then computes the whole low-rank inputs that ``f_b_proj`` / ``g_b_proj`` read, so eSurge's head-split steps (``kda_serving_ep_split``) no longer all-gather the pair in every layer (GLM-5.3-Flash at ep8 x tp8, cc=128 decode: 34 such all-gathers per step, 0.63 ms). Each output column is the same dot product as before (recurrent states unchanged; layer outputs may differ by bf16 rounding from a different accumulation order); the cost is ``2 * hidden_size * gate_low_rank_dim`` more parameters per device per layer (GLM-5.3-Flash: 2 MiB per layer, 68 MiB over its 34 KDA layers). Default ``False``.",
      "required": false,
      "type": "bool"
     },
@@ -2549,12 +2550,10 @@
       "bool",
       "none"
      ],
-     "help": "Serving only (eSurge KDA cache views): split the heads of every Kernel Delta Attention layer (GLM-5-Next, Kimi-Linear) over the head (tensor-parallel) axis and the expert-parallel axis together, head axis major. The expert-parallel axis otherwise only replicates KDA, so every expert-parallel group runs the same heads; with the split each device advances ``heads / (tp * ep)`` heads and holds that share of the conv windows and recurrent states, the layer input is gathered over tp once and ``o_proj``'s partial sums are reduced over all ``tp * ep`` devices. Used only when the expert-parallel axis has more than one device and ``tp * ep`` divides the head count; training and non-eSurge caches never split. ``True`` splits where it can and warns once where the heads do not divide; ``None`` (default) splits where it can, silently otherwise; ``False`` never splits. A saved ``false`` loads as ``None`` (see :meth:`from_dict`).",
      "required": false,
      "type": "bool | None"
     },
     "kv_cache_quantization_config": {
-     "help": "Quantization config applied to KV-cache tensors. ``None`` disables KV-cache quantization.",
      "required": false,
      "type": "QuantizationConfig | None"
     },
@@ -2563,12 +2562,10 @@
       "list",
       "str"
      ],
-     "help": "Mesh axis (or tuple of axes) used when sharding KV pages along the sequence dimension.",
      "required": false,
      "type": "str | tuple[str, ...]"
     },
     "kvdtype": {
-     "help": "Dtype used for stored KV pages. ``None`` re-uses ``attn_dtype``.",
      "required": false,
      "type": "jnp.dtype"
     },
@@ -2577,7 +2574,6 @@
       "dict",
       "none"
      ],
-     "help": "Lowering options for lowered repeated-layer scans (``block_scan``, ``barrier``, ``prefetch_axes``, ``prefetch_exclude``, ``prefetch_defer_dw``, ``unroll``); top-level keys apply to every scan, ``\"text\"`` / ``\"vision\"`` / ``\"audio\"`` keys hold per-tower overrides. ``None`` prefetches fsdp-sharded weights in training text scans when fsdp > 1; ``{}`` keeps the plain lowering (see :mod:`easydel.infra.layer_scan`).",
      "required": false,
      "type": "dict[str, Any] | None"
     },
@@ -2586,9 +2582,16 @@
       "int",
       "none"
      ],
-     "help": "Optional chunk size for chunked LM-head projection. When set, the LM head materializes logits in sequence chunks instead of a single full-sequence matmul.",
      "required": false,
      "type": "int | None"
+    },
+    "loop_aux_step_loss_weight": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "required": false,
+     "type": "float"
     },
     "loop_bypass_core": {
      "accepts": [
@@ -2690,6 +2693,25 @@
      "required": false,
      "type": "Literal['shared', 'expanded']"
     },
+    "loop_reentry_init_bias": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "required": false,
+     "type": "float"
+    },
+    "loop_reentry_mode": {
+     "accepts": [
+      "str"
+     ],
+     "choices": [
+      "none",
+      "gated"
+     ],
+     "required": false,
+     "type": "Literal['none', 'gated']"
+    },
     "loop_source_start_layer": {
      "accepts": [
       "int",
@@ -2731,12 +2753,10 @@
      "accepts": [
       "int"
      ],
-     "help": "Maximum sequence length for which causal masks are precomputed and cached on-mesh.",
      "required": false,
      "type": "int"
     },
     "mla_attn_dtype": {
-     "help": "Activation dtype for MLA attention. ``None`` falls back to ``attn_dtype``. A saved value equal to the saved ``attn_dtype`` loads as ``None`` (see :meth:`_unpin_saved_mla_dtypes`), so pin a different dtype, or pass it again when loading, to keep it fixed.",
      "required": false,
      "type": "jnp.dtype | str | None"
     },
@@ -2763,12 +2783,10 @@
       "unified_attention",
       "paged_flash_attention"
      ],
-     "help": "MLA-specific attention override; ``\"auto\"`` lets EasyDeL pick the best MLA kernel for the current platform.",
      "required": false,
      "type": "AVAILABLE_ATTENTION_MECHANISMS"
     },
     "mla_attn_softmax_dtype": {
-     "help": "Softmax accumulator dtype for MLA attention. ``None`` falls back to ``attn_softmax_dtype``; loads like ``mla_attn_dtype``.",
      "required": false,
      "type": "jnp.dtype | str | None"
     },
@@ -2776,7 +2794,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Name the fused-MoE ``shard_map`` batch axes in the runtime resolver's ``HiddenStateSharding`` order (fsdp mapped to ep when ``fsdp_is_ep_bound``) so the block-boundary specs match the residual stream and GSPMD emits no whole-shard collective-permute at MoE entry/exit. Default ``False``.",
      "required": false,
      "type": "bool"
     },
@@ -2785,7 +2802,6 @@
       "int",
       "none"
      ],
-     "help": "Token chunk size of the fused-MoE dispatch pipeline. The per-shard token stream inside the fused MoE ``shard_map`` is processed in chunks of this many tokens under a gradient-checkpointed scan, capping the peak dispatch buffer at ``moe_chunk_size * num_experts_per_tok * hidden_size`` elements per core regardless of batch/sequence size. ``0`` keeps the single-pass dispatch. ``None`` (default) decides per call: on TPU outside inference mode, on the regular dispatch (not ``moe_ep_carries_batch``, not ``moe_local_expert_ffn``), a shard whose single-pass dispatch buffer exceeds 2 GiB runs in the fewest equal chunks of at most 2 GiB (:func:`easydel.layers.moe.auto_moe_chunk_size`); every other call keeps the single pass.",
      "required": false,
      "type": "int | None"
     },
@@ -2793,7 +2809,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Serving only (inference mode, decode layout, TPU): the deferred MoE dispatch runs one expert shard's whole decode segment between the router's top-k and the MoE output all-reduce (active-expert list, row quantization, W8A8 gate/up, combine, down, top-k weighting and the folded W8A8 shared expert) as one eJKernel ``moe_decode_fused_w8a8`` Pallas kernel instead of ~45 XLA ops. Needs int8 routed experts with 8-bit activations, no biases and a declared routed combine (``fused_act_name`` on the expert module). Opt-in (default ``False``) and APPROXIMATE: the expert sum order and in-kernel float32 lowering differ from the XLA dispatch.",
      "required": false,
      "type": "bool"
     },
@@ -2801,7 +2816,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Serving only (inference mode, decode layout): when the deferred MoE dispatch combines through the XLA ``moe_row_gather_sum`` entry in one row window, it sums each token's weighted expert rows as one fp32 matmul (a ``[tokens, rows]`` weight matrix with up to ``k`` nonzeros per row, ``Precision.HIGHEST``) instead of a row gather, select and sum over ``k``. Opt-in (default ``False``) and APPROXIMATE: the fp32 summation order differs from the gather-sum's.",
      "required": false,
      "type": "bool"
     },
@@ -2810,7 +2824,6 @@
       "bool",
       "none"
      ],
-     "help": "In the chunked fused-MoE dispatch (see ``moe_chunk_size``; tp > 1, ep == 1, no ring, no down-projection bias), apply the tensor-parallel ``psum_scatter`` to the combined ``[chunk, H]`` output instead of the top-k-expanded ``[chunk * top_k, H]`` rows. The combine is linear, so only the summation order changes while the reduction moves ``1 / top_k`` of the bytes. Under inference mode only, it also switches the single-pass dispatch with tokens replicated over the expert axis (no ring / expert-tensor mode / ep-carries-batch, no down-projection bias) to one sort per layer, an expert FFN and combine over this shard's local (token, expert) rows only (in static row windows, see ``moe_local_ffn_window_rows``) and a single reduction of the combined ``[tokens, H]`` partial over (ep, tp). ``True`` applies both wherever their conditions hold and warns once where they do not; ``False`` keeps both off. ``None`` (default) applies the chunked one on TPU wherever its conditions hold and the inference-mode one wherever its conditions hold with an expert axis of more than one device (at ep == 1 it measured neutral), and skips both silently elsewhere. A saved ``false`` loads as ``None`` (see :meth:`from_dict`).",
      "required": false,
      "type": "bool | None"
     },
@@ -2818,7 +2831,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Shard the token batch over the expert axis as well (MaxText-style \"ep carries batch\"). Activations resolve the logical BATCH axis to ``(fsdp, dp, ep)`` instead of ``(fsdp, dp)``, and the fused-MoE dispatch sends each token to the expert shard that owns its expert via a ragged all-to-all (dispatch + combine) instead of replicating the batch over ep and computing at home. Cuts per-core MoE dispatch buffers and non-MoE activation memory by the ep degree at the cost of two ragged all-to-alls per MoE layer. Only takes effect when ``ep > 1``, ``use_ring_of_experts=False``, ``fsdp_is_ep_bound=False`` and either ``sp_is_ep_bound=False`` or a size-1 sp axis, on the SPMD stage-mesh path, with ``n_routed_experts`` divisible by ep and the batch divisible by ``dp*fsdp*ep``. Default ``False``.",
      "required": false,
      "type": "bool"
     },
@@ -2826,7 +2838,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Force XLA grouped-matmul kernels for MoE even when fused Pallas/Triton kernels are available.",
      "required": false,
      "type": "bool"
     },
@@ -2834,7 +2845,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Shard the expert (leading) dimension of MoE expert weights over the FSDP axis at rest and all-gather them over FSDP inside the fused-MoE ``shard_map`` right before use (ZeRO-3 style). Only takes effect when the FSDP axis is not expert-bound (``fsdp_is_ep_bound=False``). In expert tensor mode the FSDP axis shards each expert kernel's second (feature) dimension instead (expert counts rarely divide tp * fsdp). Default ``False``.",
      "required": false,
      "type": "bool"
     },
@@ -2842,7 +2852,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "In expert tensor mode (experts sharded over tp), run each shard's own experts over its tp-replicated tokens through ejkernel's ``moe_local_ffn`` op: one custom VJP over dropless dynamic row windows (empty windows are skipped) with in-place weight gradients, then reduce-scatter the partial sums over tp on the hidden dim. ``moe_chunk_size`` sets its token chunk. The op picks its own kernels (Pallas TPU row gathers and grouped matmuls on TPU, XLA under ``moe_force_xla_gmm`` or elsewhere), and it always reduces the combined ``[tokens, H]`` output, so ``moe_row_gather_kernel``, ``moe_defer_tp_reduce`` and the ``moe_tiling_size_*`` tiles do not apply on this path. Warns once and keeps the regular dispatch where it cannot run (expert tensor mode off, quantized kernels, biases, ungated experts, ring of experts, ...). Default ``False``.",
      "required": false,
      "type": "bool"
     },
@@ -2851,7 +2860,6 @@
       "int",
       "none"
      ],
-     "help": "Rows per ``moe_local_expert_ffn`` row window; ``None`` picks ``9/8`` of a chunk's expected local rows (rounded up to the kernel's 1024-row step on TPU). Also sizes the local-row windows of the inference-mode ``moe_defer_tp_reduce`` dispatch; there ``None`` picks ``5/4`` of one expert shard's expected ``tokens * top_k / ep`` local rows rounded up to 1024, and no windows when that covers all ``tokens * top_k`` rows. Later windows run only while local rows remain (dropless).",
      "required": false,
      "type": "int | None"
     },
@@ -2864,7 +2872,6 @@
       "standard_moe",
       "dense_moe"
      ],
-     "help": "Mixture-of-experts dispatch implementation (e.g. ``\"gmm\"``, ``\"ragged\"``).",
      "required": false,
      "type": "AVAILABLE_MOE_METHODS"
     },
@@ -2872,7 +2879,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Serving only (inference mode, prefill layout): the deferred MoE dispatch's expert-axis reduce-scatter moves activation-dtype rows (the TP reduction rounded once) instead of fp32, halving its cross-host bytes. Opt-in (default ``False``) and APPROXIMATE.",
      "required": false,
      "type": "bool"
     },
@@ -2881,7 +2887,6 @@
       "bool",
       "none"
      ],
-     "help": "In the fused-MoE path, run the token dispatch gather and the expert-output unsort + top-k combine through the ejkernel Pallas TPU row-gather kernels (``moe_row_gather`` / ``moe_row_gather_sum``) instead of XLA gathers. Forward dispatch is bit-identical; the combine accumulates in fp32 like the XLA path. Needs TPU, bfloat16 rows with a hidden width that is a multiple of 2048 and ``tokens * top_k`` a multiple of 1024; first-order reverse mode only. ``None`` (default) uses the kernels wherever they apply and the XLA path elsewhere; ``True`` also warns once where they do not apply; ``False`` keeps the XLA path (needed for forward-mode or higher-order derivatives). A saved ``false`` loads as ``None``.",
      "required": false,
      "type": "bool | None"
     },
@@ -2889,7 +2894,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Serving only (inference mode, TPU): run the W8A8 shared expert folded into the inference-mode ``moe_defer_tp_reduce`` dispatch as eJKernel's ``shared_expert_w8a8`` Pallas kernel instead of two XLA int8 ragged dots. Opt-in (default ``False``) and APPROXIMATE: bitwise equal to the XLA composition in a standalone program, but not in the served graph, where XLA fuses that glue differently (measured on v5p: max |d| 0.08 on the shared-expert rows).",
      "required": false,
      "type": "bool"
     },
@@ -2897,7 +2901,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Batch tile size used by MoE GEMM kernels.",
      "required": false,
      "type": "int"
     },
@@ -2905,7 +2908,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Hidden-dim tile size used by MoE GEMM kernels.",
      "required": false,
      "type": "int"
     },
@@ -2913,7 +2915,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Sequence-axis tile size used by MoE GEMM kernels.",
      "required": false,
      "type": "int"
     },
@@ -2929,12 +2930,10 @@
       "dict",
       "none"
      ],
-     "help": "Mapping from ejkernel operation name to a ``BaseOperationConfig`` override. Empty mapping or ``None`` keeps ejkernel's autotune behavior.",
      "required": false,
      "type": "dict[str, BaseOperationConfig] | None"
     },
     "partition_axis": {
-     "help": "``PartitionAxis`` instance describing how logical model tensors map onto the named mesh axes.",
      "required": false,
      "type": "PartitionAxis"
     },
@@ -2947,7 +2946,6 @@
       "interleaved",
       "loop"
      ],
-     "help": "Layout strategy for assigning layers to pipeline stages (``\"contiguous\"``, ``\"interleaved\"``, ``\"loop\"``).",
      "required": false,
      "type": "Literal['contiguous', 'interleaved', 'loop']"
     },
@@ -2955,7 +2953,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "When True, partition the forward graph into pipeline regions according to declared stage boundaries.",
      "required": false,
      "type": "bool"
     },
@@ -2963,7 +2960,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Extra logical layer slots reserved for the terminal stage's non-transformer work (norm, LM head, loss) when assigning transformer layers to PP stages.",
      "required": false,
      "type": "int"
     },
@@ -2971,7 +2967,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Number of virtual pipeline stages per physical stage (interleaved 1F1B / loop schedules).",
      "required": false,
      "type": "int"
     },
@@ -2980,7 +2975,6 @@
       "none",
       "str"
      ],
-     "help": "Hardware/kernel platform hint (e.g. ``\"triton\"``, ``\"pallas\"``, ``\"jax\"``). ``None`` selects the platform-default.",
      "required": false,
      "suggested_choices": [
       "jax",
@@ -2993,7 +2987,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to precompute and cache causal masks at module construction time.",
      "required": false,
      "type": "bool"
     },
@@ -3002,7 +2995,6 @@
       "none",
       "str"
      ],
-     "help": "Force a specific quantized-matmul platform (``\"pallas\"``, ``\"xla\"``, ``\"triton\"``). ``None`` keeps the platform-default.",
      "required": false,
      "type": "str | None"
     },
@@ -3011,12 +3003,10 @@
       "none",
       "str"
      ],
-     "help": "Force a specific quantized-matmul TPU code path (``\"hybrid\"``, ``\"packed\"``, ``\"predecode\"``). ``None`` keeps the default.",
      "required": false,
      "type": "str | None"
     },
     "quantization_config": {
-     "help": "Quantization config applied to linear layers. ``None`` disables weight quantization.",
      "required": false,
      "type": "QuantizationConfig | None"
     },
@@ -3024,7 +3014,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Apply ``jax.lax.scan`` over attention blocks to trade compute for memory.",
      "required": false,
      "type": "bool"
     },
@@ -3032,7 +3021,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Apply ``jax.lax.scan`` over identical model layers. Models that opt in expose a stack-of-layers pytree.",
      "required": false,
      "type": "bool"
     },
@@ -3040,7 +3028,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Chunk size used when scanning MLPs.",
      "required": false,
      "type": "int"
     },
@@ -3048,7 +3035,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Use scanned ring-attention implementation when available.",
      "required": false,
      "type": "bool"
     },
@@ -3056,7 +3042,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Logical mesh axis name treated as the sequence / attention axis.",
      "required": false,
      "type": "str"
     },
@@ -3064,7 +3049,6 @@
      "accepts": [
       "list"
      ],
-     "help": "Per-axis device counts for the model mesh, in the canonical ``(pp, dp, fsdp, ep, tp, sp)`` order. ``-1`` consumes all remaining devices on that axis.",
      "required": false,
      "type": "collections.abc.Sequence[int]"
     },
@@ -3072,7 +3056,6 @@
      "accepts": [
       "list"
      ],
-     "help": "Logical names for each mesh axis. Must agree in length with ``sharding_axis_dims``.",
      "required": false,
      "type": "collections.abc.Sequence[str]"
     },
@@ -3081,7 +3064,6 @@
       "list",
       "none"
      ],
-     "help": "Optional outer (DCN-slice) mesh sizes for multi-host / multi-slice topologies; ``None`` keeps a single-slice mesh.",
      "required": false,
      "type": "collections.abc.Sequence[int] | None"
     },
@@ -3089,7 +3071,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Fold the sequence-parallel axis into the expert axis when building the per-stage expert mesh.",
      "required": false,
      "type": "bool"
     },
@@ -3097,7 +3078,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Treat the expert axis as an additional tensor-parallel axis (Mixtral-style sharding).",
      "required": false,
      "type": "bool"
     },
@@ -3112,7 +3092,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether quantized matmul kernels should request ejkernel's tuned block configuration.",
      "required": false,
      "type": "bool"
     },
@@ -3120,7 +3099,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Use ring-topology dispatch for MoE expert communication.",
      "required": false,
      "type": "bool"
     },
@@ -3128,7 +3106,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Apply ``jax.lax.scan`` over MLP rows to save memory.",
      "required": false,
      "type": "bool"
     },
@@ -3136,7 +3113,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "When True, KV-cache tensors are sharded across mesh axes instead of replicated.",
      "required": false,
      "type": "bool"
     },
@@ -3144,7 +3120,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "When True, EasyDeL inserts explicit ``with_sharding_constraint`` calls during forward construction.",
      "required": false,
      "type": "bool"
     }
@@ -3154,12 +3129,10 @@
    "class": "eSurgeCfg",
    "fields": {
     "cache": {
-     "help": "KV-cache / paging settings (page_size, hbm_utilization, enable_prefix_caching, cache_capacity_margin, ...).",
      "required": false,
      "type": "eSurgeCacheRuntimeConfig"
     },
     "context": {
-     "help": "Prompt / context-window handling (auto_truncate_prompt, truncate_mode, reserve_tokens, strict_context, ...).",
      "required": false,
      "type": "eSurgeContextConfig"
     },
@@ -3172,12 +3145,10 @@
      "type": "str | None"
     },
     "distributed": {
-     "help": "Multi-host step coordination (coordination, auth token, world_size, rank, control plane settings).",
      "required": false,
      "type": "eSurgeDistributedConfig"
     },
     "drafter": {
-     "help": "Speculative drafter construction settings passed through to ``model.drafter(...)`` by eSurge.",
      "required": false,
      "type": "eSurgeDrafterConfig"
     },
@@ -3193,22 +3164,18 @@
      "type": "dict[str, Any]"
     },
     "parsing": {
-     "help": "Generation parsing & stop-handling (extra_eos_token_ids, extra_stops, tool_parser, reasoning_parser, silent_mode).",
      "required": false,
      "type": "eSurgeParsingConfig"
     },
     "runtime": {
-     "help": "Runtime / scheduler / runner settings (max_model_len, max_num_seqs, async_scheduling, compile_runner, AOT options, ...).",
      "required": false,
      "type": "eSurgeRuntimeConfig"
     },
     "vision": {
-     "help": "Multimodal / vision settings (resolution_buckets, vision_cache_capacity_mb).",
      "required": false,
      "type": "eSurgeVisionConfig"
     },
     "workers": {
-     "help": "Tokenizer / detokenizer worker settings (detokenizer_max_states, worker_startup_timeout, idle reset, ...).",
      "required": false,
      "type": "eSurgeWorkerConfig"
     }
@@ -3698,7 +3665,7 @@
        "accepts": [
         "bool"
        ],
-       "default": false,
+       "default": true,
        "help": "Allow waiting prompts to span multiple scheduler steps when they exceed the remaining step token budget. Defaults to ``False``.",
        "required": false,
        "type": "bool"
@@ -4041,7 +4008,7 @@
      "summary": "Tokenizer worker, native detokenizer and idle-reset configuration."
     }
    },
-   "summary": "Configuration for the eSurge inference engine, organized by sub-system."
+   "summary": "Sectioned configuration for :class:`~easydel.inference.esurge.eSurge`."
   },
   "eval": {
    "benchmark_fields": {
@@ -4055,7 +4022,6 @@
       "mini-swe-agent",
       "terminus-2"
      ],
-     "help": "Harbor agent harness for agentic benchmarks (``\"claude-code\"``, ``\"mini-swe-agent\"``, or ``\"terminus-2\"``).",
      "required": false,
      "type": "Literal['claude-code', 'mini-swe-agent', 'terminus-2'] | None"
     },
@@ -4064,7 +4030,6 @@
       "none",
       "str"
      ],
-     "help": "Base URL of a live Anthropic Messages API endpoint (used by Harbor ``claude-code``; derived from ``openai_url`` when omitted).",
      "required": false,
      "type": "str | None"
     },
@@ -4073,7 +4038,6 @@
       "none",
       "str"
      ],
-     "help": "Bearer / API key used when querying ``openai_url`` or ``anthropic_url``.",
      "required": false,
      "type": "str | None"
     },
@@ -4082,7 +4046,6 @@
       "bool",
       "str"
      ],
-     "help": "Whether to apply chat template formatting. Can be bool or template name string.",
      "required": false,
      "type": "bool | str"
     },
@@ -4092,7 +4055,6 @@
       "none",
       "str"
      ],
-     "help": "Evaluation batch size. Can be int or ``\"auto\"``. None for engine default.",
      "required": false,
      "type": "int | str | None"
     },
@@ -4100,7 +4062,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Number of bootstrap iterations for confidence intervals.",
      "required": false,
      "type": "int"
     },
@@ -4108,7 +4069,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to cache individual evaluation requests.",
      "required": false,
      "type": "bool"
     },
@@ -4117,7 +4077,6 @@
       "dict",
       "none"
      ],
-     "help": "Extra arguments passed to the chat template formatter. None for defaults.",
      "required": false,
      "type": "dict[str, Any] | None"
     },
@@ -4125,7 +4084,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to verify dataset integrity before evaluation.",
      "required": false,
      "type": "bool"
     },
@@ -4134,7 +4092,6 @@
       "int",
       "none"
      ],
-     "help": "Maximum output tokens exported via ``CLAUDE_CODE_MAX_OUTPUT_TOKENS`` when running Harbor with ``claude-code``.",
      "required": false,
      "type": "int | None"
     },
@@ -4143,7 +4100,6 @@
       "int",
       "none"
      ],
-     "help": "Number of parallel workers for code evaluation tasks. None for auto.",
      "required": false,
      "type": "int | None"
     },
@@ -4153,7 +4109,6 @@
       "int",
       "none"
      ],
-     "help": "Per-sample timeout in seconds for code execution. None for default.",
      "required": false,
      "type": "float | int | None"
     },
@@ -4163,7 +4118,6 @@
       "int",
       "none"
      ],
-     "help": "Per-test subprocess timeout in seconds for execution- graded API coding benchmarks (LiveCodeBench, HumanEval+, MBPP+).",
      "required": false,
      "type": "float | int | None"
     },
@@ -4172,7 +4126,6 @@
       "int",
       "none"
      ],
-     "help": "Maximum concurrent requests (API benchmarks) or concurrent Docker containers (Harbor benchmarks).",
      "required": false,
      "type": "int | None"
     },
@@ -4180,7 +4133,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to allow execution of untrusted code in evaluation.",
      "required": false,
      "type": "bool"
     },
@@ -4188,7 +4140,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to delete the request cache after evaluation.",
      "required": false,
      "type": "bool"
     },
@@ -4197,7 +4148,6 @@
       "none",
       "str"
      ],
-     "help": "Device string for lm-eval (e.g., ``\"cpu\"``). None for default.",
      "required": false,
      "type": "str | None"
     },
@@ -4207,7 +4157,6 @@
       "int",
       "none"
      ],
-     "help": "Seconds between periodic Docker prune sweeps.",
      "required": false,
      "type": "float | int | None"
     },
@@ -4215,7 +4164,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Enable periodic Docker image and BuildKit cache pruning during Harbor runs.",
      "required": false,
      "type": "bool"
     },
@@ -4223,12 +4171,10 @@
      "accepts": [
       "bool"
      ],
-     "help": "Enable chain-of-thought reasoning mode during evaluation.",
      "required": false,
      "type": "bool"
     },
     "evaluation_tracker": {
-     "help": "Optional evaluation tracker object for logging. None to disable.",
      "required": false,
      "type": "Any | None"
     },
@@ -4237,7 +4183,6 @@
       "list",
       "none"
      ],
-     "help": "Explicit sequence of Harbor task names to skip.",
      "required": false,
      "type": "collections.abc.Sequence[str] | None"
     },
@@ -4246,7 +4191,6 @@
       "none",
       "str"
      ],
-     "help": "Optional Eyvan experiment name or ID to attach this evaluation run to.",
      "required": false,
      "type": "str | None"
     },
@@ -4256,7 +4200,6 @@
       "int",
       "none"
      ],
-     "help": "Background Eyvan segment flush interval in seconds.",
      "required": false,
      "type": "float | int | None"
     },
@@ -4265,7 +4208,6 @@
       "none",
       "str"
      ],
-     "help": "Optional Eyvan tracking group label.",
      "required": false,
      "type": "str | None"
     },
@@ -4274,7 +4216,6 @@
       "none",
       "str"
      ],
-     "help": "Human-readable Eyvan tracking run name.",
      "required": false,
      "type": "str | None"
     },
@@ -4283,7 +4224,6 @@
       "none",
       "str"
      ],
-     "help": "Optional owner/researcher attribution on the Eyvan run.",
      "required": false,
      "type": "str | None"
     },
@@ -4292,7 +4232,6 @@
       "none",
       "str"
      ],
-     "help": "Eyvan project slug (defaults to ``\"easydel-eval\"``).",
      "required": false,
      "type": "str | None"
     },
@@ -4301,7 +4240,6 @@
       "list",
       "none"
      ],
-     "help": "Optional tags attached to the Eyvan evaluation run.",
      "required": false,
      "type": "collections.abc.Sequence[str] | None"
     },
@@ -4310,7 +4248,6 @@
       "none",
       "str"
      ],
-     "help": "Optional explicit Eyvan tracking store URI (alias for ``eyvan_track_url`` taking precedence when both are provided).",
      "required": false,
      "type": "str | None"
     },
@@ -4319,7 +4256,6 @@
       "none",
       "str"
      ],
-     "help": "Optional ``eyvan-tracker`` HTTP URL (``http://...``) or tracking store URI (``gs://...``, ``file://...``, or local path).",
      "required": false,
      "type": "str | None"
     },
@@ -4333,7 +4269,6 @@
       "shared",
       "team"
      ],
-     "help": "Optional visibility (``\"private\"``, ``\"shared\"``, or ``\"team\"``) for the Eyvan run.",
      "required": false,
      "type": "Literal['private', 'shared', 'team'] | None"
     },
@@ -4341,7 +4276,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Format few-shot examples as multi-turn conversation.",
      "required": false,
      "type": "bool"
     },
@@ -4350,7 +4284,6 @@
       "int",
       "none"
      ],
-     "help": "Seed for few-shot example selection. None inherits from *random_seed*.",
      "required": false,
      "type": "int | None"
     },
@@ -4359,7 +4292,6 @@
       "none",
       "str"
      ],
-     "help": "Optional local or remote (``gs://...``) directory prefix for archiving Harbor summary JSON files via ``ePath``.",
      "required": false,
      "type": "str | None"
     },
@@ -4369,7 +4301,6 @@
       "none",
       "str"
      ],
-     "help": "Additional generation kwargs as string or dict. None for defaults.",
      "required": false,
      "type": "str | dict[str, Any] | None"
     },
@@ -4378,7 +4309,6 @@
       "none",
       "str"
      ],
-     "help": "Optional explicit path to the ``harbor`` executable.",
      "required": false,
      "type": "str | None"
     },
@@ -4386,7 +4316,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "If True, strictly enforce *max_new_tokens* even if the task requests more.",
      "required": false,
      "type": "bool"
     },
@@ -4394,7 +4323,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Ignore EOS flags from the benchmark task definitions.",
      "required": false,
      "type": "bool"
     },
@@ -4402,7 +4330,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to include default lm-eval task definitions.",
      "required": false,
      "type": "bool"
     },
@@ -4411,7 +4338,6 @@
       "none",
       "str"
      ],
-     "help": "Path to additional lm-eval task definitions. None for built-in tasks only.",
      "required": false,
      "type": "str | None"
     },
@@ -4420,7 +4346,6 @@
       "list",
       "none"
      ],
-     "help": "Explicit sequence of Harbor task names to run.",
      "required": false,
      "type": "collections.abc.Sequence[str] | None"
     },
@@ -4429,7 +4354,6 @@
       "int",
       "none"
      ],
-     "help": "Number of samples (API ``avg@k``/``maj@k``/``pass@k``) or attempts (Harbor ``--n-attempts``) per problem. None uses each benchmark's registered default.",
      "required": false,
      "type": "int | None"
     },
@@ -4439,7 +4363,6 @@
       "int",
       "none"
      ],
-     "help": "Limit the number of evaluation examples. Float for fraction, int for count. None for all.",
      "required": false,
      "type": "int | float | None"
     },
@@ -4447,7 +4370,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to log individual sample results.",
      "required": false,
      "type": "bool"
     },
@@ -4457,7 +4379,6 @@
       "none",
       "str"
      ],
-     "help": "Task name patterns that indicate math answer normalization should apply.",
      "required": false,
      "type": "collections.abc.Sequence[str] | str | None"
     },
@@ -4466,7 +4387,6 @@
       "int",
       "none"
      ],
-     "help": "Upper bound on auto batch size. None for no limit.",
      "required": false,
      "type": "int | None"
     },
@@ -4474,7 +4394,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Maximum tokens to generate per evaluation prompt.",
      "required": false,
      "type": "int"
     },
@@ -4483,7 +4402,6 @@
       "int",
       "none"
      ],
-     "help": "Retry attempts for transient HTTP errors (API benchmarks) or container/pull ``RuntimeError``s (Harbor ``--max-retries``).",
      "required": false,
      "type": "int | None"
     },
@@ -4492,7 +4410,6 @@
       "int",
       "none"
      ],
-     "help": "Maximum output tokens per generation for frontier API benchmarks. None uses each benchmark's registered default.",
      "required": false,
      "type": "int | None"
     },
@@ -4501,7 +4418,6 @@
       "dict",
       "none"
      ],
-     "help": "Additional metadata dict attached to evaluation results. None for none.",
      "required": false,
      "type": "dict[str, Any] | None"
     },
@@ -4509,7 +4425,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Human-readable name for this benchmark suite.",
      "required": false,
      "type": "str"
     },
@@ -4517,7 +4432,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to normalize mathematical answers before comparison.",
      "required": false,
      "type": "bool"
     },
@@ -4526,7 +4440,6 @@
       "int",
       "none"
      ],
-     "help": "Number of few-shot examples. None for task default.",
      "required": false,
      "type": "int | None"
     },
@@ -4535,7 +4448,6 @@
       "int",
       "none"
      ],
-     "help": "Optional total worker shard count (>1 enables deterministic round-robin Harbor task sharding).",
      "required": false,
      "type": "int | None"
     },
@@ -4544,7 +4456,6 @@
       "int",
       "none"
      ],
-     "help": "NumPy random seed. None inherits from *random_seed*.",
      "required": false,
      "type": "int | None"
     },
@@ -4553,7 +4464,6 @@
       "none",
       "str"
      ],
-     "help": "Base URL of a live OpenAI-compatible ``/v1`` endpoint. When provided for API/Harbor benchmarks, ``eLargeModel.eval()`` attaches directly to this endpoint without loading local model weights.",
      "required": false,
      "type": "str | None"
     },
@@ -4562,7 +4472,6 @@
       "none",
       "str"
      ],
-     "help": "Directory for resumable API JSONL checkpoints, Harbor job artifacts, and per-benchmark summary JSON files.",
      "required": false,
      "type": "str | None"
     },
@@ -4570,7 +4479,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "When True, ignore existing resumable API checkpoint/summary files and recompute from scratch.",
      "required": false,
      "type": "bool"
     },
@@ -4580,7 +4488,6 @@
       "int",
       "none"
      ],
-     "help": "Seconds between live Harbor trial-progress polls.",
      "required": false,
      "type": "float | int | None"
     },
@@ -4588,7 +4495,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "If True, only run prediction without scoring.",
      "required": false,
      "type": "bool"
     },
@@ -4597,7 +4503,6 @@
       "int",
       "none"
      ],
-     "help": "Global random seed. None for non-deterministic.",
      "required": false,
      "type": "int | None"
     },
@@ -4613,7 +4518,7 @@
       "high",
       "xhigh"
      ],
-     "help": "Reasoning effort level forwarded to frontier API and Harbor evaluations (``\"none\"``, ``\"low\"``, ``\"medium\"``, ``\"high\"``, or ``\"xhigh\"``).",
+     "help": "Frontier OpenAI-API & Harbor agentic evaluation options",
      "required": false,
      "type": "Literal['none', 'low', 'medium', 'high', 'xhigh'] | None"
     },
@@ -4621,7 +4526,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to overwrite existing request cache.",
      "required": false,
      "type": "bool"
     },
@@ -4630,12 +4534,10 @@
       "dict",
       "none"
      ],
-     "help": "Pre-computed samples dict. None to generate fresh samples.",
      "required": false,
      "type": "dict[str, Any] | None"
     },
     "sampling_params": {
-     "help": "Optional fixed SamplingParams template used for all benchmark generations. When provided, request-local sampling overrides are ignored except benchmark stop strings, which are merged into SamplingParams.stop.",
      "required": false,
      "type": "SamplingParams | dict[str, Any] | None"
     },
@@ -4644,7 +4546,6 @@
       "none",
       "str"
      ],
-     "help": "Served model identifier sent in API/Harbor requests. Defaults to the local engine name or ``model.name_or_path``.",
      "required": false,
      "type": "str | None"
     },
@@ -4653,7 +4554,6 @@
       "int",
       "none"
      ],
-     "help": "Optional 0-based worker shard index for distributed Harbor runs.",
      "required": false,
      "type": "int | None"
     },
@@ -4662,17 +4562,14 @@
       "none",
       "str"
      ],
-     "help": "System instruction prepended to all prompts. None for none.",
      "required": false,
      "type": "str | None"
     },
     "task_manager": {
-     "help": "Custom lm-eval TaskManager instance. None to create automatically.",
      "required": false,
      "type": "Any | None"
     },
     "tasks": {
-     "help": "Task specification(s) to evaluate.",
      "required": false,
      "type": "BenchmarkTasks"
     },
@@ -4681,7 +4578,6 @@
       "float",
       "int"
      ],
-     "help": "Sampling temperature for generation (0.0 = greedy).",
      "required": false,
      "type": "float"
     },
@@ -4690,7 +4586,6 @@
       "none",
       "str"
      ],
-     "help": "Token marking the end of a thinking block. None for model default.",
      "required": false,
      "type": "str | None"
     },
@@ -4699,7 +4594,6 @@
       "none",
       "str"
      ],
-     "help": "Token marking the start of a thinking block. None for model default.",
      "required": false,
      "type": "str | None"
     },
@@ -4708,7 +4602,6 @@
       "float",
       "int"
      ],
-     "help": "Nucleus sampling probability threshold.",
      "required": false,
      "type": "float"
     },
@@ -4717,7 +4610,6 @@
       "int",
       "none"
      ],
-     "help": "PyTorch random seed. None inherits from *random_seed*.",
      "required": false,
      "type": "int | None"
     },
@@ -4726,7 +4618,6 @@
       "none",
       "str"
      ],
-     "help": "Path to cache evaluation requests. None to disable caching.",
      "required": false,
      "type": "str | None"
     },
@@ -4735,7 +4626,7 @@
       "bool",
       "none"
      ],
-     "help": "Enable real-time metric streaming to Eyvan tracking (``eyvan-tracker`` / ``eyvan dashboard``).",
+     "help": "Live Eyvan experiment tracking options",
      "required": false,
      "type": "bool | None"
     },
@@ -4743,12 +4634,10 @@
      "accepts": [
       "bool"
      ],
-     "help": "Prefix Harbor and Docker cleanup commands with ``sudo -n`` when running without root privileges.",
      "required": false,
      "type": "bool"
     },
     "verbosity": {
-     "help": "Logging verbosity level for lm-eval.",
      "required": false,
      "type": "Any"
     },
@@ -4756,7 +4645,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to write detailed evaluation outputs.",
      "required": false,
      "type": "bool"
     }
@@ -4773,7 +4661,6 @@
       "mini-swe-agent",
       "terminus-2"
      ],
-     "help": "Harbor agent harness for agentic benchmarks (``\"claude-code\"``, ``\"mini-swe-agent\"``, or ``\"terminus-2\"``).",
      "required": false,
      "type": "Literal['claude-code', 'mini-swe-agent', 'terminus-2'] | None"
     },
@@ -4782,7 +4669,6 @@
       "none",
       "str"
      ],
-     "help": "Base URL of a live Anthropic Messages API endpoint (used by Harbor ``claude-code``; derived from ``openai_url`` when omitted).",
      "required": false,
      "type": "str | None"
     },
@@ -4791,7 +4677,6 @@
       "none",
       "str"
      ],
-     "help": "Bearer / API key used when querying ``openai_url`` or ``anthropic_url``.",
      "required": false,
      "type": "str | None"
     },
@@ -4800,7 +4685,6 @@
       "bool",
       "str"
      ],
-     "help": "Whether to apply chat template formatting. Can be bool or template name string.",
      "required": false,
      "type": "bool | str"
     },
@@ -4810,7 +4694,6 @@
       "none",
       "str"
      ],
-     "help": "Evaluation batch size. Can be int or ``\"auto\"``. None for engine default.",
      "required": false,
      "type": "int | str | None"
     },
@@ -4818,7 +4701,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Number of bootstrap iterations for confidence intervals.",
      "required": false,
      "type": "int"
     },
@@ -4826,7 +4708,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to cache individual evaluation requests.",
      "required": false,
      "type": "bool"
     },
@@ -4835,7 +4716,6 @@
       "dict",
       "none"
      ],
-     "help": "Extra arguments passed to the chat template formatter. None for defaults.",
      "required": false,
      "type": "dict[str, Any] | None"
     },
@@ -4843,7 +4723,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to verify dataset integrity before evaluation.",
      "required": false,
      "type": "bool"
     },
@@ -4852,7 +4731,6 @@
       "int",
       "none"
      ],
-     "help": "Maximum output tokens exported via ``CLAUDE_CODE_MAX_OUTPUT_TOKENS`` when running Harbor with ``claude-code``.",
      "required": false,
      "type": "int | None"
     },
@@ -4861,7 +4739,6 @@
       "int",
       "none"
      ],
-     "help": "Number of parallel workers for code evaluation tasks. None for auto.",
      "required": false,
      "type": "int | None"
     },
@@ -4871,7 +4748,6 @@
       "int",
       "none"
      ],
-     "help": "Per-sample timeout in seconds for code execution. None for default.",
      "required": false,
      "type": "float | int | None"
     },
@@ -4881,7 +4757,6 @@
       "int",
       "none"
      ],
-     "help": "Per-test subprocess timeout in seconds for execution- graded API coding benchmarks (LiveCodeBench, HumanEval+, MBPP+).",
      "required": false,
      "type": "float | int | None"
     },
@@ -4890,7 +4765,6 @@
       "int",
       "none"
      ],
-     "help": "Maximum concurrent requests (API benchmarks) or concurrent Docker containers (Harbor benchmarks).",
      "required": false,
      "type": "int | None"
     },
@@ -4898,7 +4772,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to allow execution of untrusted code in evaluation.",
      "required": false,
      "type": "bool"
     },
@@ -4906,7 +4779,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to delete the request cache after evaluation.",
      "required": false,
      "type": "bool"
     },
@@ -4915,7 +4787,6 @@
       "none",
       "str"
      ],
-     "help": "Device string for lm-eval (e.g., ``\"cpu\"``). None for default.",
      "required": false,
      "type": "str | None"
     },
@@ -4925,7 +4796,6 @@
       "int",
       "none"
      ],
-     "help": "Seconds between periodic Docker prune sweeps.",
      "required": false,
      "type": "float | int | None"
     },
@@ -4933,7 +4803,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Enable periodic Docker image and BuildKit cache pruning during Harbor runs.",
      "required": false,
      "type": "bool"
     },
@@ -4941,12 +4810,10 @@
      "accepts": [
       "bool"
      ],
-     "help": "Enable chain-of-thought reasoning mode during evaluation.",
      "required": false,
      "type": "bool"
     },
     "evaluation_tracker": {
-     "help": "Optional evaluation tracker object for logging. None to disable.",
      "required": false,
      "type": "Any | None"
     },
@@ -4955,7 +4822,6 @@
       "list",
       "none"
      ],
-     "help": "Explicit sequence of Harbor task names to skip.",
      "required": false,
      "type": "collections.abc.Sequence[str] | None"
     },
@@ -4964,7 +4830,6 @@
       "none",
       "str"
      ],
-     "help": "Optional Eyvan experiment name or ID to attach this evaluation run to.",
      "required": false,
      "type": "str | None"
     },
@@ -4974,7 +4839,6 @@
       "int",
       "none"
      ],
-     "help": "Background Eyvan segment flush interval in seconds.",
      "required": false,
      "type": "float | int | None"
     },
@@ -4983,7 +4847,6 @@
       "none",
       "str"
      ],
-     "help": "Optional Eyvan tracking group label.",
      "required": false,
      "type": "str | None"
     },
@@ -4992,7 +4855,6 @@
       "none",
       "str"
      ],
-     "help": "Human-readable Eyvan tracking run name.",
      "required": false,
      "type": "str | None"
     },
@@ -5001,7 +4863,6 @@
       "none",
       "str"
      ],
-     "help": "Optional owner/researcher attribution on the Eyvan run.",
      "required": false,
      "type": "str | None"
     },
@@ -5010,7 +4871,6 @@
       "none",
       "str"
      ],
-     "help": "Eyvan project slug (defaults to ``\"easydel-eval\"``).",
      "required": false,
      "type": "str | None"
     },
@@ -5019,7 +4879,6 @@
       "list",
       "none"
      ],
-     "help": "Optional tags attached to the Eyvan evaluation run.",
      "required": false,
      "type": "collections.abc.Sequence[str] | None"
     },
@@ -5028,7 +4887,6 @@
       "none",
       "str"
      ],
-     "help": "Optional explicit Eyvan tracking store URI (alias for ``eyvan_track_url`` taking precedence when both are provided).",
      "required": false,
      "type": "str | None"
     },
@@ -5037,7 +4895,6 @@
       "none",
       "str"
      ],
-     "help": "Optional ``eyvan-tracker`` HTTP URL (``http://...``) or tracking store URI (``gs://...``, ``file://...``, or local path).",
      "required": false,
      "type": "str | None"
     },
@@ -5051,7 +4908,6 @@
       "shared",
       "team"
      ],
-     "help": "Optional visibility (``\"private\"``, ``\"shared\"``, or ``\"team\"``) for the Eyvan run.",
      "required": false,
      "type": "Literal['private', 'shared', 'team'] | None"
     },
@@ -5059,7 +4915,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Format few-shot examples as multi-turn conversation.",
      "required": false,
      "type": "bool"
     },
@@ -5068,7 +4923,6 @@
       "int",
       "none"
      ],
-     "help": "Seed for few-shot example selection. None inherits from *random_seed*.",
      "required": false,
      "type": "int | None"
     },
@@ -5077,7 +4931,6 @@
       "none",
       "str"
      ],
-     "help": "Optional local or remote (``gs://...``) directory prefix for archiving Harbor summary JSON files via ``ePath``.",
      "required": false,
      "type": "str | None"
     },
@@ -5087,7 +4940,6 @@
       "none",
       "str"
      ],
-     "help": "Additional generation kwargs as string or dict. None for defaults.",
      "required": false,
      "type": "str | dict[str, Any] | None"
     },
@@ -5096,7 +4948,6 @@
       "none",
       "str"
      ],
-     "help": "Optional explicit path to the ``harbor`` executable.",
      "required": false,
      "type": "str | None"
     },
@@ -5104,7 +4955,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "If True, strictly enforce *max_new_tokens* even if the task requests more.",
      "required": false,
      "type": "bool"
     },
@@ -5112,7 +4962,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Ignore EOS flags from the benchmark task definitions.",
      "required": false,
      "type": "bool"
     },
@@ -5120,7 +4969,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to include default lm-eval task definitions.",
      "required": false,
      "type": "bool"
     },
@@ -5129,7 +4977,6 @@
       "none",
       "str"
      ],
-     "help": "Path to additional lm-eval task definitions. None for built-in tasks only.",
      "required": false,
      "type": "str | None"
     },
@@ -5138,7 +4985,6 @@
       "list",
       "none"
      ],
-     "help": "Explicit sequence of Harbor task names to run.",
      "required": false,
      "type": "collections.abc.Sequence[str] | None"
     },
@@ -5147,7 +4993,6 @@
       "int",
       "none"
      ],
-     "help": "Number of samples (API ``avg@k``/``maj@k``/``pass@k``) or attempts (Harbor ``--n-attempts``) per problem. None uses each benchmark's registered default.",
      "required": false,
      "type": "int | None"
     },
@@ -5157,7 +5002,6 @@
       "int",
       "none"
      ],
-     "help": "Limit the number of evaluation examples. Float for fraction, int for count. None for all.",
      "required": false,
      "type": "int | float | None"
     },
@@ -5165,7 +5009,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to log individual sample results.",
      "required": false,
      "type": "bool"
     },
@@ -5175,7 +5018,6 @@
       "none",
       "str"
      ],
-     "help": "Task name patterns that indicate math answer normalization should apply.",
      "required": false,
      "type": "collections.abc.Sequence[str] | str | None"
     },
@@ -5184,7 +5026,6 @@
       "int",
       "none"
      ],
-     "help": "Upper bound on auto batch size. None for no limit.",
      "required": false,
      "type": "int | None"
     },
@@ -5192,7 +5033,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Maximum tokens to generate per evaluation prompt.",
      "required": false,
      "type": "int"
     },
@@ -5201,7 +5041,6 @@
       "int",
       "none"
      ],
-     "help": "Retry attempts for transient HTTP errors (API benchmarks) or container/pull ``RuntimeError``s (Harbor ``--max-retries``).",
      "required": false,
      "type": "int | None"
     },
@@ -5210,7 +5049,6 @@
       "int",
       "none"
      ],
-     "help": "Maximum output tokens per generation for frontier API benchmarks. None uses each benchmark's registered default.",
      "required": false,
      "type": "int | None"
     },
@@ -5219,7 +5057,6 @@
       "dict",
       "none"
      ],
-     "help": "Additional metadata dict attached to evaluation results. None for none.",
      "required": false,
      "type": "dict[str, Any] | None"
     },
@@ -5227,7 +5064,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to normalize mathematical answers before comparison.",
      "required": false,
      "type": "bool"
     },
@@ -5236,7 +5072,6 @@
       "int",
       "none"
      ],
-     "help": "Number of few-shot examples. None for task default.",
      "required": false,
      "type": "int | None"
     },
@@ -5245,7 +5080,6 @@
       "int",
       "none"
      ],
-     "help": "Optional total worker shard count (>1 enables deterministic round-robin Harbor task sharding).",
      "required": false,
      "type": "int | None"
     },
@@ -5254,7 +5088,6 @@
       "int",
       "none"
      ],
-     "help": "NumPy random seed. None inherits from *random_seed*.",
      "required": false,
      "type": "int | None"
     },
@@ -5263,7 +5096,6 @@
       "none",
       "str"
      ],
-     "help": "Base URL of a live OpenAI-compatible ``/v1`` endpoint. When provided for API/Harbor benchmarks, ``eLargeModel.eval()`` attaches directly to this endpoint without loading local model weights.",
      "required": false,
      "type": "str | None"
     },
@@ -5272,7 +5104,6 @@
       "none",
       "str"
      ],
-     "help": "Directory for resumable API JSONL checkpoints, Harbor job artifacts, and per-benchmark summary JSON files.",
      "required": false,
      "type": "str | None"
     },
@@ -5280,7 +5111,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "When True, ignore existing resumable API checkpoint/summary files and recompute from scratch.",
      "required": false,
      "type": "bool"
     },
@@ -5290,7 +5120,6 @@
       "int",
       "none"
      ],
-     "help": "Seconds between live Harbor trial-progress polls.",
      "required": false,
      "type": "float | int | None"
     },
@@ -5298,7 +5127,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "If True, only run prediction without scoring.",
      "required": false,
      "type": "bool"
     },
@@ -5307,7 +5135,6 @@
       "int",
       "none"
      ],
-     "help": "Global random seed. None for non-deterministic.",
      "required": false,
      "type": "int | None"
     },
@@ -5323,7 +5150,7 @@
       "high",
       "xhigh"
      ],
-     "help": "Reasoning effort level forwarded to frontier API and Harbor evaluations (``\"none\"``, ``\"low\"``, ``\"medium\"``, ``\"high\"``, or ``\"xhigh\"``).",
+     "help": "Frontier OpenAI-API & Harbor agentic evaluation options",
      "required": false,
      "type": "Literal['none', 'low', 'medium', 'high', 'xhigh'] | None"
     },
@@ -5331,7 +5158,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to overwrite existing request cache.",
      "required": false,
      "type": "bool"
     },
@@ -5340,12 +5166,10 @@
       "dict",
       "none"
      ],
-     "help": "Pre-computed samples dict. None to generate fresh samples.",
      "required": false,
      "type": "dict[str, Any] | None"
     },
     "sampling_params": {
-     "help": "Optional fixed SamplingParams template used for all benchmark generations. When provided, request-local sampling overrides are ignored except benchmark stop strings, which are merged into SamplingParams.stop.",
      "required": false,
      "type": "SamplingParams | dict[str, Any] | None"
     },
@@ -5354,7 +5178,6 @@
       "none",
       "str"
      ],
-     "help": "Served model identifier sent in API/Harbor requests. Defaults to the local engine name or ``model.name_or_path``.",
      "required": false,
      "type": "str | None"
     },
@@ -5363,7 +5186,6 @@
       "int",
       "none"
      ],
-     "help": "Optional 0-based worker shard index for distributed Harbor runs.",
      "required": false,
      "type": "int | None"
     },
@@ -5372,12 +5194,10 @@
       "none",
       "str"
      ],
-     "help": "System instruction prepended to all prompts. None for none.",
      "required": false,
      "type": "str | None"
     },
     "task_manager": {
-     "help": "Custom lm-eval TaskManager instance. None to create automatically.",
      "required": false,
      "type": "Any | None"
     },
@@ -5386,7 +5206,6 @@
       "float",
       "int"
      ],
-     "help": "Sampling temperature for generation (0.0 = greedy).",
      "required": false,
      "type": "float"
     },
@@ -5395,7 +5214,6 @@
       "none",
       "str"
      ],
-     "help": "Token marking the end of a thinking block. None for model default.",
      "required": false,
      "type": "str | None"
     },
@@ -5404,7 +5222,6 @@
       "none",
       "str"
      ],
-     "help": "Token marking the start of a thinking block. None for model default.",
      "required": false,
      "type": "str | None"
     },
@@ -5413,7 +5230,6 @@
       "float",
       "int"
      ],
-     "help": "Nucleus sampling probability threshold.",
      "required": false,
      "type": "float"
     },
@@ -5422,7 +5238,6 @@
       "int",
       "none"
      ],
-     "help": "PyTorch random seed. None inherits from *random_seed*.",
      "required": false,
      "type": "int | None"
     },
@@ -5431,7 +5246,6 @@
       "none",
       "str"
      ],
-     "help": "Path to cache evaluation requests. None to disable caching.",
      "required": false,
      "type": "str | None"
     },
@@ -5440,7 +5254,7 @@
       "bool",
       "none"
      ],
-     "help": "Enable real-time metric streaming to Eyvan tracking (``eyvan-tracker`` / ``eyvan dashboard``).",
+     "help": "Live Eyvan experiment tracking options",
      "required": false,
      "type": "bool | None"
     },
@@ -5448,12 +5262,10 @@
      "accepts": [
       "bool"
      ],
-     "help": "Prefix Harbor and Docker cleanup commands with ``sudo -n`` when running without root privileges.",
      "required": false,
      "type": "bool"
     },
     "verbosity": {
-     "help": "Logging verbosity level for lm-eval.",
      "required": false,
      "type": "Any"
     },
@@ -5461,12 +5273,11 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to write detailed evaluation outputs.",
      "required": false,
      "type": "bool"
     }
    },
-   "summary": "Keyword arguments passed to EasyDeL's unified evaluation pipeline."
+   "summary": "Keyword arguments for lm-eval, frontier API, Harbor, and Eyvan-tracked evaluations."
   },
   "loader": {
    "class": "LoaderCfg",
@@ -5476,7 +5287,6 @@
       "int",
       "none"
      ],
-     "help": "Optional TensorStore array batch size. ``None`` lets TensorStore schedule the whole checkpoint in one async call.",
      "required": false,
      "type": "int | None"
     },
@@ -5484,7 +5294,6 @@
      "accepts": [
       "int"
      ],
-     "help": "In-flight TensorStore read budget in decimal gigabytes.",
      "required": false,
      "type": "int"
     },
@@ -5493,7 +5302,6 @@
       "bool",
       "none"
      ],
-     "help": "Optional override for checkpoint tensor-load progress display. ``None`` follows ``verbose``.",
      "required": false,
      "type": "bool | None"
     },
@@ -5501,7 +5309,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Prefetch zarr metadata and pass it to TensorStore with ``assume_metadata=True``.",
      "required": false,
      "type": "bool"
     },
@@ -5510,7 +5317,6 @@
       "int",
       "none"
      ],
-     "help": "TensorStore cache-pool size in decimal gigabytes.",
      "required": false,
      "type": "int | None"
     },
@@ -5519,7 +5325,6 @@
       "int",
       "none"
      ],
-     "help": "TensorStore data-copy concurrency override.",
      "required": false,
      "type": "int | None"
     },
@@ -5528,7 +5333,6 @@
       "int",
       "none"
      ],
-     "help": "TensorStore file I/O concurrency override.",
      "required": false,
      "type": "int | None"
     },
@@ -5536,17 +5340,14 @@
      "accepts": [
       "int"
      ],
-     "help": "Worker count for zarr metadata prefetch.",
      "required": false,
      "type": "int"
     },
     "device": {
-     "help": "Target device for model placement (e.g., ``\"tpu\"``).",
      "required": false,
      "type": "Any"
     },
     "dtype": {
-     "help": "Data type for model parameters (e.g., ``\"bf16\"``, ``\"fp32\"``).",
      "required": false,
      "suggested_choices": [
       "fp8",
@@ -5564,12 +5365,10 @@
       "bool",
       "none"
      ],
-     "help": "Force loading from PyTorch checkpoint. ``None`` for auto detection.",
      "required": false,
      "type": "bool | None"
     },
     "param_dtype": {
-     "help": "Separate dtype for stored parameters when different from compute dtype.",
      "required": false,
      "suggested_choices": [
       "fp8",
@@ -5583,7 +5382,6 @@
      "type": "DTypeLike"
     },
     "precision": {
-     "help": "JAX matmul precision level (``\"DEFAULT\"``, ``\"HIGH\"``, ``\"HIGHEST\"``).",
      "required": false,
      "suggested_choices": [
       "HIGH",
@@ -5603,7 +5401,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Allow executing remote code from HuggingFace Hub model repositories.",
      "required": false,
      "type": "bool"
     },
@@ -5611,12 +5408,11 @@
      "accepts": [
       "bool"
      ],
-     "help": "Enable verbose logging during model loading.",
      "required": false,
      "type": "bool"
     }
    },
-   "summary": "Model loading configuration for dtype, precision, and device settings."
+   "summary": "Model loading configuration for dtypes, precision, device, and TensorStore I/O."
   },
   "mixture": {
    "class": "DataMixtureCfg",
@@ -5626,7 +5422,6 @@
       "bool",
       "none"
      ],
-     "help": "Mixture-wide default per-dataset assistant-only choice.",
      "required": false,
      "type": "bool | None"
     },
@@ -5634,7 +5429,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Stamp ``_dataset_id`` (inform position) on rows.",
      "required": false,
      "type": "bool"
     },
@@ -5642,7 +5436,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Batch size for iterating over the mixture.",
      "required": false,
      "type": "int"
     },
@@ -5650,12 +5443,10 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to use block-deterministic mixture sampling.",
      "required": false,
      "type": "bool"
     },
     "cache_dir": {
-     "help": "Directory for caching downloaded datasets.",
      "required": false,
      "type": "str | ePathLike"
     },
@@ -5663,7 +5454,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Time in seconds before cached files expire.",
      "required": false,
      "type": "int"
     },
@@ -5671,7 +5461,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to cache remote files locally.",
      "required": false,
      "type": "bool"
     },
@@ -5679,7 +5468,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Maximum retry attempts for cloud storage operations.",
      "required": false,
      "type": "int"
     },
@@ -5688,7 +5476,6 @@
       "float",
       "int"
      ],
-     "help": "Delay in seconds between retry attempts.",
      "required": false,
      "type": "float"
     },
@@ -5697,7 +5484,6 @@
       "dict",
       "none"
      ],
-     "help": "Storage options for Dask-based dataset loading. None for defaults.",
      "required": false,
      "type": "dict[str, Any] | None"
     },
@@ -5705,7 +5491,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "(Legacy) Whether to enable dataset caching.",
      "required": false,
      "type": "bool"
     },
@@ -5713,7 +5498,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Default open row groups for ``rowgroup_shuffle``.",
      "required": false,
      "type": "int"
     },
@@ -5721,7 +5505,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Target field name for image content after mixing.",
      "required": false,
      "type": "str"
     },
@@ -5729,7 +5512,6 @@
      "accepts": [
       "list"
      ],
-     "help": "List of dataset source configurations to mix (required).",
      "required": true,
      "type": "list[TextDatasetInformCfg | VisualDatasetInformCfg]"
     },
@@ -5746,7 +5528,6 @@
       "none",
       "str"
      ],
-     "help": "Durable parquet footer / row-group sidecar root.",
      "required": false,
      "type": "str | None"
     },
@@ -5754,7 +5535,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Number of examples per mixture block.",
      "required": false,
      "type": "int"
     },
@@ -5763,7 +5543,6 @@
       "dict",
       "none"
      ],
-     "help": "Per-dataset sampling weights. None for uniform mixing.",
      "required": false,
      "type": "dict[str, float] | None"
     },
@@ -5771,7 +5550,6 @@
      "accepts": [
       "int"
      ],
-     "help": "(Legacy) Number of data loading worker processes.",
      "required": false,
      "type": "int"
     },
@@ -5779,7 +5557,6 @@
      "accepts": [
       "int"
      ],
-     "help": "EOS token ID inserted between packed sequences.",
      "required": false,
      "type": "int"
     },
@@ -5787,7 +5564,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to pack tokens during iteration rather than preprocessing.",
      "required": false,
      "type": "bool"
     },
@@ -5796,7 +5572,6 @@
       "int",
       "none"
      ],
-     "help": "Target sequence length for packed sequences. None uses max_length.",
      "required": false,
      "type": "int | None"
     },
@@ -5804,7 +5579,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to shuffle sequences before packing.",
      "required": false,
      "type": "bool"
     },
@@ -5812,7 +5586,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Multiplier for shuffle buffer size during packing.",
      "required": false,
      "type": "int"
     },
@@ -5828,7 +5601,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to pack multiple sequences into fixed-length chunks.",
      "required": false,
      "type": "bool"
     },
@@ -5841,7 +5613,6 @@
       "random_access",
       "rowgroup_shuffle"
      ],
-     "help": "Default parquet reader (``\"stream\"``, ``\"random_access\"``, ``\"rowgroup_shuffle\"``).",
      "required": false,
      "type": "Literal['stream', 'random_access', 'rowgroup_shuffle']"
     },
@@ -5849,7 +5620,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Number of batches to prefetch.",
      "required": false,
      "type": "int"
     },
@@ -5857,7 +5627,6 @@
      "accepts": [
       "int"
      ],
-     "help": "(Legacy) Prefetch buffer size.",
      "required": false,
      "type": "int"
     },
@@ -5865,7 +5634,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Number of worker threads for data prefetching.",
      "required": false,
      "type": "int"
     },
@@ -5873,12 +5641,10 @@
      "accepts": [
       "bool"
      ],
-     "help": "Visit a restarted constituent's shards in a fresh per-epoch permutation (sharded lane). Off by default; enable it only for a fresh run, since a run checkpointed without it resumes onto a different order.",
      "required": false,
      "type": "bool"
     },
     "save": {
-     "help": "Configuration for saving the processed dataset.",
      "required": false,
      "type": "DatasetSaveCfg | None"
     },
@@ -5887,7 +5653,6 @@
       "int",
       "none"
      ],
-     "help": "Random seed for reproducible shuffling. None for non-deterministic.",
      "required": false,
      "type": "int | None"
     },
@@ -5903,7 +5668,6 @@
       "int",
       "none"
      ],
-     "help": "Buffer size for streaming shuffle. None to disable shuffle.",
      "required": false,
      "type": "int | None"
     },
@@ -5911,7 +5675,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Strategy when a dataset source is exhausted (e.g., \"restart\", \"stop\").",
      "required": false,
      "type": "str"
     },
@@ -5919,7 +5682,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to stream data instead of downloading entirely.",
      "required": false,
      "type": "bool"
     },
@@ -5927,17 +5689,14 @@
      "accepts": [
       "str"
      ],
-     "help": "Target field name for text content after mixing.",
      "required": false,
      "type": "str"
     },
     "tokenization": {
-     "help": "Tokenization configuration to apply during data loading.",
      "required": false,
      "type": "TokenizationCfg | None"
     },
     "tokenize_callback": {
-     "help": "Callback to tokenize raw text during on-the-fly packing.",
      "required": false,
      "type": "Callable[[dict[str, Any]], list[int]] | None"
     },
@@ -5945,7 +5704,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Field name containing token IDs for packing.",
      "required": false,
      "type": "str"
     },
@@ -5953,7 +5711,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "(Legacy) Whether to use the fast data loader.",
      "required": false,
      "type": "bool"
     },
@@ -5961,7 +5718,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to use ShardedDataSource for efficient streaming.",
      "required": false,
      "type": "bool"
     }
@@ -5972,7 +5728,6 @@
       "list",
       "none"
      ],
-     "help": "Extra fields to include from each example beyond content_field.",
      "required": false,
      "type": "list[str] | None"
     },
@@ -5981,7 +5736,6 @@
       "bool",
       "none"
      ],
-     "help": "Per-dataset assistant-only loss choice (``True`` opt in, ``False`` opt out, absent/``None`` inherit the trainer flag).",
      "required": false,
      "type": "bool | None"
     },
@@ -5989,87 +5743,23 @@
      "accepts": [
       "str"
      ],
-     "help": "Name of the field containing the text content.",
      "required": false,
      "type": "str"
-    },
-    "data_files": {
-     "help": "Path(s) to the data files. Can be a single path or list of paths.",
-     "required": false,
-     "type": "str | os.PathLike | list[str | os.PathLike] | None"
-    },
-    "dataset_split_name": {
-     "accepts": [
-      "none",
-      "str"
-     ],
-     "help": "Name of the dataset split to use (e.g., \"train\", \"validation\").",
-     "required": false,
-     "type": "str | None"
-    },
-    "filter_fn": {
-     "required": false,
-     "type": "Callable[[dict[str, Any]], bool] | None"
-    },
-    "format_callback": {
-     "help": "Callback function to transform each example dict after loading.",
-     "required": false,
-     "type": "Callable[[dict[str, Any]], dict[str, Any]] | None"
-    },
-    "format_fields": {
-     "accepts": [
-      "dict",
-      "none"
-     ],
-     "help": "Mapping of source field names to target field names for renaming.",
-     "required": false,
-     "type": "dict[str, str] | None"
     },
     "group_pool_size": {
      "accepts": [
       "int"
      ],
-     "help": "Open row groups interleaved by ``rowgroup_shuffle``.",
      "required": false,
      "type": "int"
-    },
-    "map_fn": {
-     "required": false,
-     "type": "Callable[[dict[str, Any]], dict[str, Any]] | None"
-    },
-    "max_samples": {
-     "accepts": [
-      "int",
-      "none"
-     ],
-     "required": false,
-     "type": "int | None"
     },
     "metadata_cache_dir": {
      "accepts": [
       "none",
       "str"
      ],
-     "help": "Durable parquet footer / row-group sidecar root.",
      "required": false,
      "type": "str | None"
-    },
-    "name": {
-     "accepts": [
-      "none",
-      "str"
-     ],
-     "required": false,
-     "type": "str | None"
-    },
-    "num_rows": {
-     "accepts": [
-      "int",
-      "none"
-     ],
-     "help": "Maximum number of rows to load. None for all rows.",
-     "required": false,
-     "type": "int | None"
     },
     "parquet_access": {
      "accepts": [
@@ -6080,51 +5770,8 @@
       "random_access",
       "rowgroup_shuffle"
      ],
-     "help": "Parquet reader for this inform (``\"stream\"``, ``\"random_access\"``, ``\"rowgroup_shuffle\"``); inherits the mixture.",
      "required": false,
      "type": "Literal['stream', 'random_access', 'rowgroup_shuffle']"
-    },
-    "preprocessing_fn": {
-     "help": "Preprocessing function applied to each example before tokenization.",
-     "required": false,
-     "type": "Callable[[dict[str, Any]], dict[str, Any]] | None"
-    },
-    "split": {
-     "accepts": [
-      "str"
-     ],
-     "help": "HuggingFace dataset split string (e.g., \"train[:1000]\").",
-     "required": false,
-     "type": "str"
-    },
-    "type": {
-     "accepts": [
-      "none",
-      "str"
-     ],
-     "help": "Dataset format type (e.g., \"json\", \"parquet\", \"huggingface\"). None for auto-detection.",
-     "required": false,
-     "suggested_choices": [
-      "json",
-      "jsonl",
-      "parquet",
-      "csv",
-      "arrow",
-      "huggingface",
-      "hf",
-      "tsv",
-      "txt",
-      "text"
-     ],
-     "type": "DatasetTypeLike | str | None"
-    },
-    "weight": {
-     "accepts": [
-      "float",
-      "int"
-     ],
-     "required": false,
-     "type": "float"
     }
    },
    "inform_visual_fields": {
@@ -6133,129 +5780,23 @@
       "none",
       "str"
      ],
-     "help": "Name of the field containing associated text content. None if image-only.",
      "required": false,
      "type": "str | None"
-    },
-    "data_files": {
-     "help": "Path(s) to the data files.",
-     "required": false,
-     "type": "str | os.PathLike | list[str | os.PathLike] | None"
-    },
-    "dataset_split_name": {
-     "accepts": [
-      "none",
-      "str"
-     ],
-     "help": "Name of the dataset split.",
-     "required": false,
-     "type": "str | None"
-    },
-    "filter_fn": {
-     "required": false,
-     "type": "Callable[[dict[str, Any]], bool] | None"
-    },
-    "format_callback": {
-     "help": "Callback function to transform each example dict.",
-     "required": false,
-     "type": "Callable[[dict[str, Any]], dict[str, Any]] | None"
-    },
-    "format_fields": {
-     "accepts": [
-      "dict",
-      "none"
-     ],
-     "help": "Mapping of source to target field names.",
-     "required": false,
-     "type": "dict[str, str] | None"
     },
     "image_size": {
      "accepts": [
       "list",
       "none"
      ],
-     "help": "Target image dimensions as (height, width). None to keep original size.",
      "required": false,
      "type": "tuple[int, int] | None"
-    },
-    "map_fn": {
-     "required": false,
-     "type": "Callable[[dict[str, Any]], dict[str, Any]] | None"
-    },
-    "max_samples": {
-     "accepts": [
-      "int",
-      "none"
-     ],
-     "required": false,
-     "type": "int | None"
-    },
-    "name": {
-     "accepts": [
-      "none",
-      "str"
-     ],
-     "required": false,
-     "type": "str | None"
-    },
-    "num_rows": {
-     "accepts": [
-      "int",
-      "none"
-     ],
-     "help": "Maximum number of rows to load. None for all rows.",
-     "required": false,
-     "type": "int | None"
     },
     "pixel_field": {
      "accepts": [
       "str"
      ],
-     "help": "Name of the field containing pixel/image data.",
      "required": false,
      "type": "str"
-    },
-    "preprocessing_fn": {
-     "help": "Preprocessing function for each example.",
-     "required": false,
-     "type": "Callable[[dict[str, Any]], dict[str, Any]] | None"
-    },
-    "split": {
-     "accepts": [
-      "str"
-     ],
-     "help": "HuggingFace dataset split string.",
-     "required": false,
-     "type": "str"
-    },
-    "type": {
-     "accepts": [
-      "none",
-      "str"
-     ],
-     "help": "Dataset format type. None for auto-detection.",
-     "required": false,
-     "suggested_choices": [
-      "json",
-      "jsonl",
-      "parquet",
-      "csv",
-      "arrow",
-      "huggingface",
-      "hf",
-      "tsv",
-      "txt",
-      "text"
-     ],
-     "type": "DatasetTypeLike | str | None"
-    },
-    "weight": {
-     "accepts": [
-      "float",
-      "int"
-     ],
-     "required": false,
-     "type": "float"
     }
    },
    "save_fields": {
@@ -6270,7 +5811,6 @@
       "lz4",
       "zstd"
      ],
-     "help": "Compression algorithm for the output files. None for no compression.",
      "required": false,
      "type": "Literal['snappy', 'gzip', 'lz4', 'zstd'] | None"
     },
@@ -6284,7 +5824,6 @@
       "json",
       "jsonl"
      ],
-     "help": "Output file format (\"parquet\", \"arrow\", \"json\", \"jsonl\").",
      "required": false,
      "type": "Literal['parquet', 'arrow', 'json', 'jsonl']"
     },
@@ -6292,7 +5831,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether the Hub repository should be private.",
      "required": false,
      "type": "bool"
     },
@@ -6301,7 +5839,6 @@
       "none",
       "str"
      ],
-     "help": "HuggingFace Hub repository ID for upload. None requires push_to_hub=False.",
      "required": false,
      "type": "str | None"
     },
@@ -6310,7 +5847,6 @@
       "none",
       "str"
      ],
-     "help": "HuggingFace authentication token. None uses cached credentials.",
      "required": false,
      "type": "str | None"
     },
@@ -6319,7 +5855,6 @@
       "int",
       "str"
      ],
-     "help": "Maximum size per shard (e.g., \"500MB\" or bytes as int).",
      "required": false,
      "type": "str | int"
     },
@@ -6328,7 +5863,6 @@
       "int",
       "none"
      ],
-     "help": "Number of shards to split the output into. None for single file.",
      "required": false,
      "type": "int | None"
     },
@@ -6336,7 +5870,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Destination path for the saved dataset (required).",
      "required": true,
      "type": "str"
     },
@@ -6344,7 +5877,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to overwrite existing files at output_path.",
      "required": false,
      "type": "bool"
     },
@@ -6352,18 +5884,16 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to upload the saved dataset to HuggingFace Hub.",
      "required": false,
      "type": "bool"
     }
    },
-   "summary": "Extended dataset mixture configuration with EasyDeL-specific extras.",
+   "summary": "Extended dataset mixture configuration with tokenization, saving, and sharded-source knobs.",
    "tokenization_fields": {
     "add_special_tokens": {
      "accepts": [
       "bool"
      ],
-     "help": "Whether to add special tokens (BOS, EOS) during tokenization.",
      "required": false,
      "type": "bool"
     },
@@ -6371,7 +5901,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Number of examples per tokenization batch.",
      "required": false,
      "type": "int"
     },
@@ -6379,7 +5908,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to tokenize in batches for efficiency.",
      "required": false,
      "type": "bool"
     },
@@ -6387,7 +5915,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to keep the tokenized dataset in memory.",
      "required": false,
      "type": "bool"
     },
@@ -6395,7 +5922,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Maximum token sequence length.",
      "required": false,
      "type": "int"
     },
@@ -6404,7 +5930,6 @@
       "int",
       "none"
      ],
-     "help": "Number of parallel processes for tokenization. None for sequential.",
      "required": false,
      "type": "int | None"
     },
@@ -6412,7 +5937,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Name of the output field for tokenized IDs.",
      "required": false,
      "type": "str"
     },
@@ -6425,7 +5949,6 @@
       "max_length",
       "longest"
      ],
-     "help": "Padding strategy: True/False, \"max_length\", or \"longest\".",
      "required": false,
      "type": "bool | Literal['max_length', 'longest']"
     },
@@ -6434,7 +5957,6 @@
       "list",
       "none"
      ],
-     "help": "Columns to remove after tokenization. None to keep all.",
      "required": false,
      "type": "list[str] | None"
     },
@@ -6442,7 +5964,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to include attention mask in the output.",
      "required": false,
      "type": "bool"
     },
@@ -6450,7 +5971,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Name of the input text field in the dataset.",
      "required": false,
      "type": "str"
     },
@@ -6459,7 +5979,6 @@
       "none",
       "str"
      ],
-     "help": "HuggingFace tokenizer name or path. None to use the model's tokenizer.",
      "required": false,
      "type": "str | None"
     },
@@ -6467,7 +5986,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Whether to truncate sequences exceeding max_length.",
      "required": false,
      "type": "bool"
     }
@@ -6480,7 +5998,6 @@
      "accepts": [
       "dict"
      ],
-     "help": "Additional keyword arguments forwarded to ``from_pretrained``.",
      "required": false,
      "type": "dict[str, Any]"
     },
@@ -6488,7 +6005,6 @@
      "accepts": [
       "str"
      ],
-     "help": "HuggingFace Hub model ID or local filesystem path (required).",
      "required": true,
      "type": "str"
     },
@@ -6496,7 +6012,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Model task type controlling which architecture head to use (e.g., ``\"causal-language-model\"``). ``\"auto-bind\"`` infers from the HuggingFace config.",
      "required": false,
      "suggested_choices": [
       "causal-language-model",
@@ -6523,12 +6038,11 @@
      "accepts": [
       "str"
      ],
-     "help": "HuggingFace tokenizer name or path. Defaults to ``name_or_path`` when omitted.",
      "required": false,
      "type": "str"
     }
    },
-   "summary": "Model configuration section for identifying and loading models."
+   "summary": "Model source, tokenizer, task binding, and extra ``from_pretrained`` kwargs."
   },
   "platform": {
    "class": "PlatformCfg",
@@ -6544,7 +6058,6 @@
       "tpu",
       "tt"
      ],
-     "help": "JAX backend to use (e.g., ``\"tpu\"``, ``\"gpu\"``, ``\"cpu\"``). ``None`` for auto-detection.",
      "required": false,
      "type": "EasyDeLBackends | None"
     },
@@ -6558,12 +6071,11 @@
       "triton",
       "pallas"
      ],
-     "help": "Target hardware platform. ``None`` for auto-detection.",
      "required": false,
      "type": "EasyDeLPlatforms | None"
     }
    },
-   "summary": "Platform and backend configuration for hardware selection."
+   "summary": "Hardware backend and platform selection configuration."
   },
   "quantization": {
    "class": "QuantizationCfg",
@@ -6572,7 +6084,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Master switch to enable/disable quantization.",
      "required": false,
      "type": "bool"
     },
@@ -6584,7 +6095,6 @@
      "type": "int"
     },
     "kv_cache": {
-     "help": "Quantization config applied to the KV cache for memory savings during inference. ``None`` to disable KV cache quantization.",
      "required": false,
      "type": "QuantizationConfig | EasyDeLQuantizationCfg | None"
     },
@@ -6613,7 +6123,6 @@
      "type": "str | None"
     },
     "model": {
-     "help": "Quantization config applied to model weights. ``None`` to disable weight quantization.",
      "required": false,
      "type": "QuantizationConfig | EasyDeLQuantizationCfg | None"
     },
@@ -6627,7 +6136,6 @@
       "triton",
       "pallas"
      ],
-     "help": "Target platform for quantization kernel selection. ``None`` for auto-detection.",
      "required": false,
      "type": "EasyDeLPlatforms | None"
     },
@@ -6636,7 +6144,6 @@
       "none",
       "str"
      ],
-     "help": "Override the detected platform for QMM kernel selection (e.g., ``\"xla\"``).",
      "required": false,
      "type": "str | None"
     },
@@ -6645,7 +6152,6 @@
       "none",
       "str"
      ],
-     "help": "Override the TPU QMM code path (e.g., ``\"packed\"``).",
      "required": false,
      "type": "str | None"
     },
@@ -6653,7 +6159,6 @@
      "accepts": [
       "str"
      ],
-     "help": "The numeric regime. A preset name (``\"int8\"``, ``\"int4\"``, ``\"fp8\"``, ``\"fp4\"``, ``\"w4a16\"``, ``\"w8a16\"``, ``\"nf4\"``), or ``\"intmp\"`` to read per-module rules from ``training_config_path``. Absent or empty leaves training in full precision.",
      "required": false,
      "type": "str"
     },
@@ -6661,7 +6166,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Path to a mixed-precision JSON file mapping module-path patterns to ``{w_bits, a_bits, w_scale, a_scale, tile_size}`` entries. Required when ``training`` is ``\"intmp\"``. MaxText's files are read verbatim.",
      "required": false,
      "type": "str"
     },
@@ -6669,7 +6173,6 @@
      "accepts": [
       "str"
      ],
-     "help": "Regex narrowing which modules the preset applies to. Defaults to every projection except embeddings, norms, the language-model head, and mixture-of-experts routers.",
      "required": false,
      "type": "str"
     },
@@ -6677,7 +6180,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Subchannel tile size on the contracted axis. Use 64-256; smaller tiles spend more on scales than they save on values.",
      "required": false,
      "type": "int"
     },
@@ -6685,7 +6187,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Use QMM (Quantized Matrix Multiply) best-known configuration for the target platform.",
      "required": false,
      "type": "bool"
     }
@@ -6700,7 +6201,6 @@
       8,
       16
      ],
-     "help": "Activation precision (4, 8 or 16) for channelwise integer matmuls; used with ``activation_policy=\"explicit\"``.",
      "required": false,
      "type": "Literal[4, 8, 16]"
     },
@@ -6712,7 +6212,6 @@
       "auto",
       "explicit"
      ],
-     "help": "``\"explicit\"`` makes kernels honor ``activation_bits``; ``\"auto\"`` keeps legacy selection.",
      "required": false,
      "type": "Literal['auto', 'explicit']"
     },
@@ -6720,7 +6219,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Number of bits for quantized representation.",
      "required": false,
      "type": "int"
     },
@@ -6745,7 +6243,6 @@
       "w4a4",
       "w8a8"
      ],
-     "help": "Quantization format for model weights (e.g., ``\"nf4\"``, ``\"int8\"``, ``\"mxfp8\"``).",
      "required": false,
      "type": "Literal['nf4', 'int8', 'affine', 'ternary', 'binary', 'mxfp8', 'nvfp8', 'mxfp4', 'nvfp4', 'channelwise', 'w4a16', 'w8a16', 'w4a8', 'w4a4', 'w8a8']"
     },
@@ -6753,7 +6250,6 @@
      "accepts": [
       "int"
      ],
-     "help": "Number of elements per quantization group for block-wise quantization.",
      "required": false,
      "type": "int"
     },
@@ -6761,17 +6257,16 @@
      "accepts": [
       "bool"
      ],
-     "help": "Use JAX-native quantization kernels instead of custom implementations.",
      "required": false,
      "type": "bool"
     },
     "pattern": {
      "accepts": [
+      "none",
       "str"
      ],
-     "help": "Regex pattern to select which layers to quantize (e.g., ``\".*dense.*\"``).",
      "required": false,
-     "type": "str"
+     "type": "str | None"
     },
     "runtime_dtype": {
      "accepts": [
@@ -6789,7 +6284,6 @@
       "nvfp4",
       "channelwise"
      ],
-     "help": "Quantization format used at inference time, allowing a different format than the stored weights.",
      "required": false,
      "type": "Literal['nf4', 'int8', 'affine', 'ternary', 'binary', 'mxfp8', 'nvfp8', 'mxfp4', 'nvfp4', 'channelwise']"
     },
@@ -6797,12 +6291,11 @@
      "accepts": [
       "bool"
      ],
-     "help": "If ``True``, simulate quantization without actually quantizing (for debugging).",
      "required": false,
      "type": "bool"
     }
    },
-   "summary": "Quantization configuration for model compression and efficiency."
+   "summary": "Top-level quantization configuration for weights, KV cache, QMM, and QT/QAT."
   },
   "serve": {
    "deprecated_fields": [
@@ -6901,7 +6394,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Automatically shard the model using partition rules.",
      "required": false,
      "type": "bool"
     },
@@ -6909,7 +6401,6 @@
      "accepts": [
       "list"
      ],
-     "help": "Dimensions for each mesh axis (e.g., ``(1, 1, 1, -1)`` where ``-1`` means auto-compute from device count).",
      "required": false,
      "type": "collections.abc.Sequence[int]"
     },
@@ -6917,7 +6408,6 @@
      "accepts": [
       "list"
      ],
-     "help": "Names for each mesh axis (e.g., ``(\"dp\", \"fsdp\", \"ep\", \"tp\")``).",
      "required": false,
      "type": "collections.abc.Sequence[str]"
     },
@@ -6925,7 +6415,6 @@
      "accepts": [
       "list"
      ],
-     "help": "Data-center network axis dimensions for multi-slice TPU topologies.",
      "required": false,
      "type": "collections.abc.Sequence[int]"
     },
@@ -6933,12 +6422,10 @@
      "accepts": [
       "bool"
      ],
-     "help": "Bind FSDP axis to expert parallelism axis.",
      "required": false,
      "type": "bool"
     },
     "partition_axis": {
-     "help": "``PartitionAxis`` instance defining how model tensors map to mesh axes. ``None`` for default partitioning.",
      "required": false,
      "type": "PartitionAxis | None"
     },
@@ -6946,7 +6433,6 @@
      "accepts": [
       "dict"
      ],
-     "help": "Custom sharding functions keyed by parameter path tuples.",
      "required": false,
      "type": "collections.abc.Mapping[tuple, Callable[..., Any]] | dict"
     },
@@ -6954,7 +6440,6 @@
      "accepts": [
       "bool"
      ],
-     "help": "Bind sequence parallelism axis to expert parallelism.",
      "required": false,
      "type": "bool"
     },
@@ -6962,12 +6447,11 @@
      "accepts": [
       "bool"
      ],
-     "help": "Use ring-based expert parallelism for MoE layers.",
      "required": false,
      "type": "bool"
     }
    },
-   "summary": "Model sharding configuration for distributed training and inference."
+   "summary": "Distributed mesh and tensor-partitioning configuration."
   }
  },
  "tool_parsers": [
@@ -6976,49 +6460,49 @@
    "class": "DeepSeekV3ToolParser",
    "id": "deepseek_v3",
    "module": "easydel.inference.tools.parsers.deepseekv3_tool_parser",
-   "summary": "Tool parser for DeepSeek V3 models."
+   "summary": "Tool parser for DeepSeek V3 sectioned tool calls with ``json`` code fences."
   },
   {
    "aliases": [],
    "class": "DeepSeekV31ToolParser",
    "id": "deepseek_v31",
    "module": "easydel.inference.tools.parsers.deepseekv31_tool_parser",
-   "summary": "Tool parser for DeepSeek V3.1 models."
+   "summary": "Tool parser for DeepSeek V3.1 sectioned tool calls without a type prefix."
   },
   {
    "aliases": [],
    "class": "DeepSeekV32ToolParser",
    "id": "deepseek_v32",
    "module": "easydel.inference.tools.parsers.deepseekv32_tool_parser",
-   "summary": "Tool parser for DeepSeek V3.2 models using DSML format."
+   "summary": "Tool parser for DeepSeek V3.2 models using DSML XML markup."
   },
   {
    "aliases": [],
    "class": "Ernie45ToolParser",
    "id": "ernie45",
    "module": "easydel.inference.tools.parsers.ernie45_tool_parser",
-   "summary": "Tool parser for ERNIE 4.5 (Baidu) model outputs."
+   "summary": "Tool parser for ERNIE 4.5 ``<tool_call>{...}</tool_call>`` outputs."
   },
   {
    "aliases": [],
    "class": "FunctionGemmaToolParser",
    "id": "functiongemma",
    "module": "easydel.inference.tools.parsers.functiongemma_tool_parser",
-   "summary": "Tool parser for Google's FunctionGemma model."
+   "summary": "Tool parser for Google FunctionGemma escape-delimited tool calls."
   },
   {
    "aliases": [],
    "class": "Gemma4ToolParser",
    "id": "gemma4",
    "module": "easydel.inference.tools.parsers.gemma4_tool_parser",
-   "summary": "Parse Gemma4 ``<|tool_call>call:...<tool_call|>`` tool invocations."
+   "summary": "Parse Gemma 4 ``<|tool_call>call:...<tool_call|>`` tool invocations."
   },
   {
    "aliases": [],
    "class": "GigaChat3ToolParser",
    "id": "gigachat3",
    "module": "easydel.inference.tools.parsers.gigachat3_tool_parser",
-   "summary": "Tool parser for GigaChat3 model outputs."
+   "summary": "Tool parser for GigaChat3 ``function call<|role_sep|>{...}`` outputs."
   },
   {
    "aliases": [
@@ -7027,7 +6511,7 @@
    "class": "Glm4MoeModelToolParser",
    "id": "glm45",
    "module": "easydel.inference.tools.parsers.glm4_moe_tool_parser",
-   "summary": "Tool parser for GLM-4 MoE (Mixture of Experts) models."
+   "summary": "Tool parser for GLM-4 MoE ``<tool_call>`` + ``<arg_key>``/``<arg_value>`` calls."
   },
   {
    "aliases": [
@@ -7036,56 +6520,56 @@
    "class": "Glm47MoeModelToolParser",
    "id": "glm47",
    "module": "easydel.inference.tools.parsers.glm47_moe_tool_parser",
-   "summary": "Tool parser for GLM-4.7 MoE (Mixture of Experts) models."
+   "summary": "Tool parser for GLM-4.7 MoE models."
   },
   {
    "aliases": [],
    "class": "GraniteToolParser",
    "id": "granite",
    "module": "easydel.inference.tools.parsers.granite_tool_parser",
-   "summary": "Tool call parser for Granite 3.0 models."
+   "summary": "Tool call parser for Granite 3.0 ``<|tool_call|>[...]`` / ``<tool_call>[...]`` outputs."
   },
   {
    "aliases": [],
    "class": "Granite20bFCToolParser",
    "id": "granite-20b-fc",
    "module": "easydel.inference.tools.parsers.granite_20b_fc_tool_parser",
-   "summary": "Tool call parser for Granite 20B function calling model."
+   "summary": "Tool call parser for Granite 20B ``<function_call>{...}`` outputs."
   },
   {
    "aliases": [],
    "class": "HermesToolParser",
    "id": "hermes",
    "module": "easydel.inference.tools.parsers.hermes_tool_parser",
-   "summary": "Tool call parser for NousResearch Hermes models."
+   "summary": "Tool call parser for NousResearch Hermes ``<tool_call>{...}</tool_call>`` outputs."
   },
   {
    "aliases": [],
    "class": "HunyuanA13BToolParser",
    "id": "hunyuan_a13b",
    "module": "easydel.inference.tools.parsers.hunyuan_a13b_tool_parser",
-   "summary": "Tool parser for Hunyuan A13B model outputs."
+   "summary": "Tool parser for Hunyuan A13B ``<tool_calls>[...]</tool_calls>`` outputs."
   },
   {
    "aliases": [],
    "class": "Internlm2ToolParser",
    "id": "internlm",
    "module": "easydel.inference.tools.parsers.internlm2_tool_parser",
-   "summary": "Tool parser for InternLM2 models."
+   "summary": "Tool parser for InternLM2 action/plugin calls."
   },
   {
    "aliases": [],
    "class": "JambaToolParser",
    "id": "jamba",
    "module": "easydel.inference.tools.parsers.jamba_tool_parser",
-   "summary": "Tool parser for Jamba models."
+   "summary": "Tool parser for Jamba models using ``<tool_calls>[...]</tool_calls>``."
   },
   {
    "aliases": [],
    "class": "KimiK2ToolParser",
    "id": "kimi_k2",
    "module": "easydel.inference.tools.parsers.kimi_k2_tool_parser",
-   "summary": "Tool parser for Kimi K2 model outputs."
+   "summary": "Tool parser for Kimi K2 hierarchical sectioned ``namespace.fn:id`` calls."
   },
   {
    "aliases": [
@@ -7094,98 +6578,98 @@
    "class": "Llama3JsonToolParser",
    "id": "llama3_json",
    "module": "easydel.inference.tools.parsers.llama_tool_parser",
-   "summary": "Tool call parser for Llama 3.x and 4 models with JSON format."
+   "summary": "Tool call parser for Llama 3.x / 4 JSON function calling."
   },
   {
    "aliases": [],
    "class": "Llama4PythonicToolParser",
    "id": "llama4_pythonic",
    "module": "easydel.inference.tools.parsers.llama4_pythonic_tool_parser",
-   "summary": "Tool call parser for Llama 4 models with Pythonic syntax."
+   "summary": "Tool parser for Llama 4 pythonic tool calls with optional delimiters."
   },
   {
    "aliases": [],
    "class": "LongcatFlashToolParser",
    "id": "longcat",
    "module": "easydel.inference.tools.parsers.longcat_tool_parser",
-   "summary": "Tool parser for Longcat Flash models."
+   "summary": "Tool parser for Longcat Flash ``<longcat_tool_call>{...}</longcat_tool_call>`` outputs."
   },
   {
    "aliases": [],
    "class": "MinimaxToolParser",
    "id": "minimax",
    "module": "easydel.inference.tools.parsers.minimax_tool_parser",
-   "summary": "Tool parser for Minimax models."
+   "summary": "Tool parser for Minimax ``<tool_calls>...</tool_calls>`` outputs."
   },
   {
    "aliases": [],
    "class": "MinimaxM2ToolParser",
    "id": "minimax_m2",
    "module": "easydel.inference.tools.parsers.minimax_m2_tool_parser",
-   "summary": "Tool parser for Minimax M2 models with XML-style tool calls."
+   "summary": "Tool parser for MiniMax M2 ``<minimax:tool_call>`` XML invocations."
   },
   {
    "aliases": [],
    "class": "MistralToolParser",
    "id": "mistral",
    "module": "easydel.inference.tools.parsers.mistral_tool_parser",
-   "summary": "Tool call parser for Mistral models (7B Instruct v0.3+)."
+   "summary": "Tool call parser for Mistral models (``[TOOL_CALLS][...]`` and v11+ ``fn{...}``)."
   },
   {
    "aliases": [],
    "class": "Olmo3PythonicToolParser",
    "id": "olmo3",
    "module": "easydel.inference.tools.parsers.olmo3_tool_parser",
-   "summary": "Parser for OLMo-3 models that emit newline-separated pythonic tool calls."
+   "summary": "Parser for OLMo-3 newline-separated and ``<function_calls>`` pythonic calls."
   },
   {
    "aliases": [],
    "class": "OpenAIToolParser",
    "id": "openai",
    "module": "easydel.inference.tools.parsers.openai_tool_parser",
-   "summary": "Best-effort OpenAI-style tool call parser for local model outputs."
+   "summary": "Best-effort OpenAI-style JSON / code-fenced JSON tool call parser."
   },
   {
    "aliases": [],
    "class": "Phi4MiniJsonToolParser",
    "id": "phi4_mini_json",
    "module": "easydel.inference.tools.parsers.phi4mini_tool_parser",
-   "summary": "Tool call parser for Phi-4-mini models."
+   "summary": "Tool call parser for Phi-4-mini ``functools[...]`` outputs."
   },
   {
    "aliases": [],
    "class": "PythonicToolParser",
    "id": "pythonic",
    "module": "easydel.inference.tools.parsers.pythonic_tool_parser",
-   "summary": "Tool call parser for models using Python-style function call syntax."
+   "summary": "Tool parser for models emitting bare Python list function invocations."
   },
   {
    "aliases": [],
    "class": "Qwen3CoderToolParser",
    "id": "qwen3_coder",
    "module": "easydel.inference.tools.parsers.qwen3coder_tool_parser",
-   "summary": "Tool parser for Qwen3 Coder XML tool calls."
+   "summary": "Tool parser for Qwen3 Coder wrapped and bare ``<function=...>`` XML calls."
   },
   {
    "aliases": [],
    "class": "Qwen3XMLToolParser",
    "id": "qwen3_xml",
    "module": "easydel.inference.tools.parsers.qwen3xml_tool_parser",
-   "summary": "Dedicated parser for Qwen3 XML outputs."
+   "summary": "Qwen3 XML parser accepting both ``=`` and ``name=\"...\"`` forms without vocab checks."
   },
   {
    "aliases": [],
    "class": "SeedOssToolParser",
    "id": "seed_oss",
    "module": "easydel.inference.tools.parsers.seed_oss_tool_parser",
-   "summary": "Tool parser for Seed OSS model outputs."
+   "summary": "Tool parser for Seed OSS outputs with thinking suppression and bare/wrapped XML calls."
   },
   {
    "aliases": [],
    "class": "Step3ToolParser",
    "id": "step3",
    "module": "easydel.inference.tools.parsers.step3_tool_parser",
-   "summary": "Tool parser for Step3 models with XML-like format."
+   "summary": "Tool parser for Step3 models using ``<｜tool_calls_begin｜>`` / ``<steptml:invoke>``."
   },
   {
    "aliases": [
@@ -7194,14 +6678,14 @@
    "class": "Step3p5ToolParser",
    "id": "step3p5",
    "module": "easydel.inference.tools.parsers.step3p5_tool_parser",
-   "summary": "Tool parser for Step 3.5 models."
+   "summary": "Tool parser for Step 3.5 models using Qwen3 Coder XML format."
   },
   {
    "aliases": [],
    "class": "xLAMToolParser",
    "id": "xlam",
    "module": "easydel.inference.tools.parsers.xlam_tool_parser",
-   "summary": "Tool parser for xLAM and similar models with flexible JSON formats."
+   "summary": "Tool parser for xLAM models with flexible JSON wrapper formats."
   }
  ]
 }

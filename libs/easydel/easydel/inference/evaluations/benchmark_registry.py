@@ -12,15 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Declarative benchmark registry for EasyDeL evaluations.
+"""Pure-Python declarative benchmark registry for EasyDeL evaluations.
 
-This module is intentionally pure Python (standard library only, no JAX or
-optional evaluation dependencies) so both runtime callers and static AST
-catalog generators (such as Eyvan's ``generate_easydel_catalog.py``) can read
-every benchmark specification cleanly without importing heavy runtimes.
-
-Every built-in benchmark is declared as a literal :class:`BenchmarkSpec` call
-inside :data:`BENCHMARK_SPECS`.
+Every built-in benchmark is declared as a keyword-only literal :class:`BenchmarkSpec`
+call inside :data:`BENCHMARK_SPECS` for static AST catalog extraction.
 """
 
 from __future__ import annotations
@@ -46,33 +41,7 @@ BenchmarkGrader = tp.Literal[
 
 @dataclass(frozen=True, slots=True)
 class BenchmarkSpec:
-    """Declarative metadata for a registered EasyDeL evaluation benchmark.
-
-    Attributes:
-        id: Canonical snake_case benchmark identifier (e.g. ``"aime25"``).
-        display_name: Human-readable display title (e.g. ``"AIME 2025"``).
-        category: Benchmark family (``"math"``, ``"science"``, ``"coding"``,
-            ``"agentic"``, or ``"lm_eval"``).
-        runner: Execution backend (``"api"``, ``"harbor"``, or ``"lm_eval"``).
-        dataset: Primary upstream dataset identifier (HuggingFace repo, Harbor
-            dataset slug, or lm-eval task name).
-        description: Concise description of what the benchmark evaluates.
-        num_items: Nominal item or task count in the official full split, or
-            ``None`` when dynamic/variable.
-        default_k: Default number of samples or attempts per problem.
-        default_max_tokens: Default maximum generation token budget per sample,
-            or ``None`` when governed by the agent harness or lm-eval task.
-        default_temperature: Default sampling temperature for this benchmark.
-        default_top_p: Default nucleus sampling threshold for this benchmark.
-        default_agent: Default Harbor agent harness (e.g. ``"claude-code"``) for
-            agentic benchmarks, or ``None`` otherwise.
-        grader: Grading strategy identifier used to score completions.
-        primary_metric: Canonical headline metric key for summaries and charts.
-        aliases: Optional alternative identifiers resolving to this benchmark.
-        requires_code_execution: Whether scoring executes generated code in an
-            isolated subprocess or container.
-        requires_docker: Whether running this benchmark requires Docker.
-    """
+    """Declarative metadata for a registered EasyDeL evaluation benchmark."""
 
     id: str
     display_name: str
@@ -93,12 +62,9 @@ class BenchmarkSpec:
     requires_docker: bool = False
 
 
-# Literal tuple of BenchmarkSpec calls so pure-AST catalog generators can
-# extract every registered benchmark without importing easydel or JAX.
+# Literal tuple of keyword-only BenchmarkSpec calls for pure-AST catalog extraction.
 BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
-    # ------------------------------------------------------------------
     # Math & Competition Reasoning (runner="api")
-    # ------------------------------------------------------------------
     BenchmarkSpec(
         id="aime24",
         display_name="AIME 2024",
@@ -109,14 +75,8 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=30,
         default_k=8,
         default_max_tokens=32768,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="math_int",
-        primary_metric="avg_at_k",
         aliases=("aime_2024", "aime-2024"),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="aime25",
@@ -128,14 +88,8 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=30,
         default_k=8,
         default_max_tokens=32768,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="math_int",
-        primary_metric="avg_at_k",
         aliases=("aime_2025", "aime-2025"),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="amc23",
@@ -147,14 +101,8 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=40,
         default_k=4,
         default_max_tokens=32768,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="math_expr",
-        primary_metric="avg_at_k",
         aliases=("amc_2023", "amc-23"),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="math500",
@@ -166,14 +114,8 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=500,
         default_k=1,
         default_max_tokens=32768,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="math_expr",
-        primary_metric="avg_at_k",
         aliases=("math_500", "math-500"),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="hmmt_feb25",
@@ -185,14 +127,8 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=30,
         default_k=4,
         default_max_tokens=32768,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="math_expr",
-        primary_metric="avg_at_k",
         aliases=("hmmt_feb_2025", "hmmt25"),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="olympiadbench_math",
@@ -201,17 +137,10 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         runner="api",
         dataset="Hothan/OlympiadBench",
         description="English open-ended text-only competition mathematics problems (OE_TO_maths_en_COMP).",
-        num_items=None,
         default_k=1,
         default_max_tokens=32768,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="math_expr",
-        primary_metric="avg_at_k",
         aliases=("olympiadbench", "olympiad_bench_math"),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="gsm8k_cot",
@@ -223,18 +152,10 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=1319,
         default_k=1,
         default_max_tokens=8192,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="math_expr",
-        primary_metric="avg_at_k",
         aliases=("gsm8k-cot",),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
-    # ------------------------------------------------------------------
     # PhD Science, Knowledge & Instruction Following (runner="api")
-    # ------------------------------------------------------------------
     BenchmarkSpec(
         id="gpqa_diamond",
         display_name="GPQA Diamond",
@@ -245,14 +166,8 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=198,
         default_k=4,
         default_max_tokens=32768,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="mcqa",
-        primary_metric="avg_at_k",
         aliases=("gpqa-diamond",),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="mmlu_pro",
@@ -264,14 +179,8 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=12032,
         default_k=1,
         default_max_tokens=16384,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="mcqa",
-        primary_metric="avg_at_k",
         aliases=("mmlu-pro",),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="supergpqa",
@@ -283,14 +192,8 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=26529,
         default_k=1,
         default_max_tokens=16384,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="mcqa",
-        primary_metric="avg_at_k",
         aliases=("super_gpqa", "super-gpqa"),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="hle_text",
@@ -299,17 +202,10 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         runner="api",
         dataset="cais/hle",
         description="Text-only subset of Humanity's Last Exam frontier research questions.",
-        num_items=None,
         default_k=1,
         default_max_tokens=32768,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="short_answer",
-        primary_metric="avg_at_k",
         aliases=("hle", "hle-text"),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="ifeval",
@@ -321,18 +217,10 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=541,
         default_k=1,
         default_max_tokens=8192,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="ifeval",
-        primary_metric="avg_at_k",
         aliases=("if_eval", "if-eval"),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
-    # ------------------------------------------------------------------
     # Competitive & Practical Coding (runner="api")
-    # ------------------------------------------------------------------
     BenchmarkSpec(
         id="lcb_v6",
         display_name="LiveCodeBench v6",
@@ -343,14 +231,10 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=175,
         default_k=1,
         default_max_tokens=65536,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="livecodebench",
         primary_metric="pass_at_k",
         aliases=("livecodebench_v6", "lcb-v6"),
         requires_code_execution=True,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="livecodebench",
@@ -359,17 +243,12 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         runner="api",
         dataset="livecodebench/code_generation_lite",
         description="Combined LiveCodeBench test5.jsonl and test6.jsonl competitive programming suite with execution.",
-        num_items=None,
         default_k=1,
         default_max_tokens=65536,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="livecodebench",
         primary_metric="pass_at_k",
         aliases=("lcb", "lcb_v5_v6"),
         requires_code_execution=True,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="humaneval_plus",
@@ -381,14 +260,10 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=164,
         default_k=1,
         default_max_tokens=16384,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="evalplus",
         primary_metric="pass_at_k",
         aliases=("humaneval+", "humaneval-plus"),
         requires_code_execution=True,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="mbpp_plus",
@@ -400,18 +275,12 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=378,
         default_k=1,
         default_max_tokens=16384,
-        default_temperature=0.6,
-        default_top_p=0.95,
-        default_agent=None,
         grader="evalplus",
         primary_metric="pass_at_k",
         aliases=("mbpp+", "mbpp-plus"),
         requires_code_execution=True,
-        requires_docker=False,
     ),
-    # ------------------------------------------------------------------
     # Agentic SWE & Terminal Benchmarks (runner="harbor")
-    # ------------------------------------------------------------------
     BenchmarkSpec(
         id="deep_swe_1_1",
         display_name="DeepSWE 1.1",
@@ -422,8 +291,6 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=113,
         default_k=1,
         default_max_tokens=None,
-        default_temperature=0.6,
-        default_top_p=0.95,
         default_agent="claude-code",
         grader="harbor_verifier",
         primary_metric="pass_rate",
@@ -441,8 +308,6 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=89,
         default_k=1,
         default_max_tokens=None,
-        default_temperature=0.6,
-        default_top_p=0.95,
         default_agent="claude-code",
         grader="harbor_verifier",
         primary_metric="pass_rate",
@@ -460,8 +325,6 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=731,
         default_k=1,
         default_max_tokens=None,
-        default_temperature=0.6,
-        default_top_p=0.95,
         default_agent="claude-code",
         grader="harbor_verifier",
         primary_metric="pass_rate",
@@ -479,8 +342,6 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         num_items=500,
         default_k=1,
         default_max_tokens=None,
-        default_temperature=0.6,
-        default_top_p=0.95,
         default_agent="claude-code",
         grader="harbor_verifier",
         primary_metric="pass_rate",
@@ -488,9 +349,7 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         requires_code_execution=True,
         requires_docker=True,
     ),
-    # ------------------------------------------------------------------
     # Curated lm-evaluation-harness presets (runner="lm_eval")
-    # ------------------------------------------------------------------
     BenchmarkSpec(
         id="mmlu",
         display_name="MMLU",
@@ -502,13 +361,7 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         default_k=1,
         default_max_tokens=None,
         default_temperature=0.0,
-        default_top_p=0.95,
-        default_agent=None,
-        grader="lm_eval",
         primary_metric="acc",
-        aliases=(),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="hellaswag",
@@ -521,13 +374,7 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         default_k=1,
         default_max_tokens=None,
         default_temperature=0.0,
-        default_top_p=0.95,
-        default_agent=None,
-        grader="lm_eval",
         primary_metric="acc_norm",
-        aliases=(),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="arc_challenge",
@@ -540,13 +387,7 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         default_k=1,
         default_max_tokens=None,
         default_temperature=0.0,
-        default_top_p=0.95,
-        default_agent=None,
-        grader="lm_eval",
         primary_metric="acc_norm",
-        aliases=(),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="winogrande",
@@ -559,13 +400,7 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         default_k=1,
         default_max_tokens=None,
         default_temperature=0.0,
-        default_top_p=0.95,
-        default_agent=None,
-        grader="lm_eval",
         primary_metric="acc",
-        aliases=(),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="bbh",
@@ -578,13 +413,7 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         default_k=1,
         default_max_tokens=None,
         default_temperature=0.0,
-        default_top_p=0.95,
-        default_agent=None,
-        grader="lm_eval",
         primary_metric="exact_match",
-        aliases=(),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="truthfulqa_mc2",
@@ -597,13 +426,7 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         default_k=1,
         default_max_tokens=None,
         default_temperature=0.0,
-        default_top_p=0.95,
-        default_agent=None,
-        grader="lm_eval",
         primary_metric="acc",
-        aliases=(),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="gsm8k",
@@ -616,13 +439,7 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         default_k=1,
         default_max_tokens=None,
         default_temperature=0.0,
-        default_top_p=0.95,
-        default_agent=None,
-        grader="lm_eval",
         primary_metric="exact_match",
-        aliases=(),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="piqa",
@@ -635,13 +452,7 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         default_k=1,
         default_max_tokens=None,
         default_temperature=0.0,
-        default_top_p=0.95,
-        default_agent=None,
-        grader="lm_eval",
         primary_metric="acc_norm",
-        aliases=(),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
     BenchmarkSpec(
         id="boolq",
@@ -654,19 +465,12 @@ BENCHMARK_SPECS: tuple[BenchmarkSpec, ...] = (
         default_k=1,
         default_max_tokens=None,
         default_temperature=0.0,
-        default_top_p=0.95,
-        default_agent=None,
-        grader="lm_eval",
         primary_metric="acc",
-        aliases=(),
-        requires_code_execution=False,
-        requires_docker=False,
     ),
 )
 
 
 def _normalize_lookup_key(name: str) -> str:
-    """Normalize a benchmark name for case/hyphen-insensitive lookup."""
     return name.strip().lower().replace("-", "_")
 
 
@@ -679,18 +483,7 @@ for _spec in BENCHMARK_SPECS:
 
 
 def register_benchmark(spec: BenchmarkSpec, *, overwrite: bool = False) -> BenchmarkSpec:
-    """Register an additional :class:`BenchmarkSpec` at runtime.
-
-    Args:
-        spec: Benchmark specification to register.
-        overwrite: If ``True``, replace an existing entry with the same ``id``.
-
-    Returns:
-        The registered :class:`BenchmarkSpec`.
-
-    Raises:
-        ValueError: If ``spec.id`` is already registered and ``overwrite`` is ``False``.
-    """
+    """Register an additional :class:`BenchmarkSpec` at runtime."""
     if spec.id in BENCHMARKS_BY_ID and not overwrite:
         raise ValueError(f"Benchmark {spec.id!r} is already registered.")
     BENCHMARKS_BY_ID[spec.id] = spec
@@ -701,23 +494,14 @@ def register_benchmark(spec: BenchmarkSpec, *, overwrite: bool = False) -> Bench
 
 
 def get_benchmark_spec(name: str) -> BenchmarkSpec | None:
-    """Look up a registered :class:`BenchmarkSpec` by canonical id or alias.
-
-    Args:
-        name: Benchmark identifier or alias string.
-
-    Returns:
-        The matching :class:`BenchmarkSpec`, or ``None`` if unregistered.
-    """
+    """Look up a registered :class:`BenchmarkSpec` by canonical id or alias."""
     if not isinstance(name, str) or not name.strip():
         return None
     direct = BENCHMARKS_BY_ID.get(name)
     if direct is not None:
         return direct
     canonical = _ALIAS_TO_ID.get(_normalize_lookup_key(name))
-    if canonical is None:
-        return None
-    return BENCHMARKS_BY_ID.get(canonical)
+    return BENCHMARKS_BY_ID.get(canonical) if canonical is not None else None
 
 
 def list_benchmarks(
@@ -725,40 +509,18 @@ def list_benchmarks(
     category: BenchmarkCategory | None = None,
     runner: BenchmarkRunner | None = None,
 ) -> list[BenchmarkSpec]:
-    """Return registered benchmarks optionally filtered by category or runner.
-
-    Args:
-        category: Optional category filter (``"math"``, ``"science"``,
-            ``"coding"``, ``"agentic"``, or ``"lm_eval"``).
-        runner: Optional runner filter (``"api"``, ``"harbor"``, or ``"lm_eval"``).
-
-    Returns:
-        Ordered list of matching :class:`BenchmarkSpec` entries.
-    """
-    specs = list(BENCHMARKS_BY_ID.values())
-    if category is not None:
-        specs = [spec for spec in specs if spec.category == category]
-    if runner is not None:
-        specs = [spec for spec in specs if spec.runner == runner]
-    return specs
+    """Return registered benchmarks optionally filtered by category or runner."""
+    return [
+        spec
+        for spec in BENCHMARKS_BY_ID.values()
+        if (category is None or spec.category == category) and (runner is None or spec.runner == runner)
+    ]
 
 
 def partition_eval_tasks(
     tasks: str | collections.abc.Sequence[tp.Any],
 ) -> tuple[list[str], list[str], list[tp.Any]]:
-    """Partition heterogeneous eval tasks into ``(api_tasks, harbor_tasks, lm_eval_tasks)``.
-
-    Registered ``runner="api"`` and ``runner="harbor"`` tasks resolve to their
-    canonical benchmark IDs. Registered ``runner="lm_eval"`` presets and any
-    unregistered task strings, dicts, or lm-eval task objects are preserved
-    verbatim in ``lm_eval_tasks``.
-
-    Args:
-        tasks: Single task specification or sequence of task specifications.
-
-    Returns:
-        Three-tuple ``(api_tasks, harbor_tasks, lm_eval_tasks)``.
-    """
+    """Partition heterogeneous eval tasks into ``(api_tasks, harbor_tasks, lm_eval_tasks)``."""
     task_list = [tasks] if isinstance(tasks, str) else list(tasks)
     api_tasks: list[str] = []
     harbor_tasks: list[str] = []

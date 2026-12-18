@@ -12,38 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Row-group-granular global shuffle over parquet corpora, plus the shared row-group index.
-
-The streaming reservoir (:class:`~easydel.data.transforms.source.ShuffledShardedSource`) only
-decorrelates rows within a window of ``buffer_size`` rows; rows far apart in file order never swap,
-so batches stay local samples of each dataset. :class:`RowGroupShuffledParquetSource` is the
-practical middle ground: it enumerates every ``(file, row_group)`` pair, visits them in a seeded
-global permutation and shuffles rows within each group as it is read. I/O stays sequential per row
-group while sample order becomes globally decorrelated at row-group granularity. With
-``group_pool_size=K > 1`` rows are drawn from K open groups at once, so a batch averages ~K content
-clusters instead of draining one group at a time.
-
-Determinism: the emitted order is a pure function of ``(seed, corpus, group_pool_size)``; seeking
-(:meth:`RowGroupShuffledParquetSource.open_shard_at_row`) replays the same permutation using row
-counts only, so checkpoint fast-forward is exact and reads no skipped data. The source exposes ONE
-synthetic shard, so a mixer's per-epoch shard reshuffle cannot vary its order; build it with a
-different ``seed`` per epoch for epoch-varying permutations.
-
-Row-group index sidecar: :func:`enumerate_parquet_row_groups` footer-scans every file, which is
-latency-bound (one blocking object-store GET per file) and re-paid on every restart. Two remedies:
-
-* the cold scan runs on a bounded thread pool (``footer_scan_workers``, default 32): a
-  3.3k-file corpus at ~2.9 s per serial footer read is hours of pure latency, and the reads are
-  independent;
-* with ``metadata_cache_dir`` set, results are persisted per file set and revalidated against one
-  bulk listing per parent directory (size / mtime / generation per file), so a warm start rescans
-  only new or changed files. Remote sidecars are written by process 0 only (concurrent rewrites of
-  one object from many hosts trip object-store mutation rate limits); local sidecars are written by
-  every process. Write failures degrade to a warning.
-
-The oversized-row-group preflight (:func:`max_row_group_bytes`) is cached the same way, so a warm
-start does not pay a second full footer pass for it.
-"""
+"""Row-group-granular global shuffle over Parquet corpora and shared footer-index sidecars."""
 
 from __future__ import annotations
 
@@ -87,7 +56,6 @@ _SYNTHETIC_SHARD = "rg_shuffled_0"
 
 
 def _decode_guard_bytes(source: ParquetShardedSource) -> int:
-    """Whole-group decode guard for ``source``: its ``max_row_group_bytes`` or the 2 GiB default."""
     value = getattr(source, "_max_row_group_bytes", None)
     return DEFAULT_MAX_DECODE_GROUP_BYTES if value is None else int(value)
 
@@ -103,7 +71,6 @@ def _read_backoff(source: ParquetShardedSource) -> float:
 
 
 def _project_row(columns: list[str] | None, row: dict[str, tp.Any]) -> dict[str, tp.Any]:
-    """Apply a top-level column projection to one row dict (nested names keep their root key)."""
     if columns is None:
         return row
     projected: dict[str, tp.Any] = {}
@@ -119,15 +86,7 @@ def _is_remote(uri: str) -> bool:
 
 
 def _sidecar_writer(uri: str, process_index: int | None) -> bool:
-    """Return whether this process may rewrite the sidecar at ``uri``.
-
-    Local paths: every process writes its own copy. Remote object-store paths: process ``0`` (or an
-    unknown index, ``None``) only, because many hosts rewriting one object at launch trips the
-    per-object mutation rate limit and stalls the slow host past collective launch timeouts.
-    """
-    if not _is_remote(uri):
-        return True
-    return process_index in (None, 0)
+    return True if not _is_remote(uri) else process_index in (None, 0)
 
 
 def _sidecar_uri(base: str, kind: str, files: Sequence[str]) -> str:
@@ -136,11 +95,6 @@ def _sidecar_uri(base: str, kind: str, files: Sequence[str]) -> str:
 
 
 def _bulk_identities(source: ParquetShardedSource, files: Sequence[str]) -> tuple[dict[str, str], Callable]:
-    """Return ``({normalised path: identity}, normaliser)`` from one detail listing per parent dir.
-
-    The identity is the JSON of :func:`~easydel.data.shard_info_cache._stat_key` (size, mtime,
-    generation). Entries with no discriminator are omitted, i.e. treated as uncacheable.
-    """
     try:
         fs, _ = _fs_for(files[0], getattr(source, "_storage_options", None))
     except Exception:
@@ -151,7 +105,7 @@ def _bulk_identities(source: ParquetShardedSource, files: Sequence[str]) -> tupl
         try:
             listing = fs.ls(parent, detail=True)
         except Exception:
-            continue  # missing parent -> those files are simply rescanned
+            continue
         for entry in listing:
             try:
                 key = _stat_key(entry)
@@ -172,7 +126,7 @@ def _read_sidecar(uri: str, storage_options: dict | None, label: str) -> dict:
         if isinstance(payload, dict) and payload.get("version") == _RG_INDEX_VERSION:
             entries = payload.get("entries", {})
             return entries if isinstance(entries, dict) else {}
-    except Exception as exc:  # corrupt/unreadable sidecar -> full rescan, loudly
+    except Exception as exc:
         logger.warning("%s sidecar unreadable (%s: %s); rescanning.", label, uri, exc)
     return {}
 
@@ -193,7 +147,7 @@ def _write_sidecar(uri: str, entries: dict, storage_options: dict | None, proces
         with fs.open(path, "wb") as fh:
             fh.write(blob)
         logger.info("%s sidecar written: %s (%d files).", label, uri, len(entries))
-    except Exception as exc:  # never fatal
+    except Exception as exc:
         logger.warning("%s sidecar write failed (%s): %s", label, uri, exc)
 
 
@@ -203,8 +157,6 @@ def _footer_scan_workers(requested: int | None, n_files: int) -> int:
 
 
 def _scan_paths_parallel(paths: Sequence[str], fn: Callable[[str], tp.Any], workers: int | None) -> dict:
-    """``{path: fn(path)}`` over a bounded thread pool. A worker exception propagates (a short index is
-    worse than a loud failure: it would silently shorten the corpus)."""
     paths = list(paths)
     if not paths:
         return {}
@@ -218,7 +170,6 @@ def _scan_paths_parallel(paths: Sequence[str], fn: Callable[[str], tp.Any], work
 
 
 def _read_metadata(source: ParquetShardedSource, path: str):
-    """Footer metadata for one file with the source's transient-I/O retry budget."""
     import pyarrow.parquet as pq  # pyright: ignore[reportMissingTypeStubs]
 
     attempts = _read_attempts(source)
@@ -234,7 +185,6 @@ def _read_metadata(source: ParquetShardedSource, path: str):
 
 
 def _scan_one_file(source: ParquetShardedSource, path: str) -> list[list[int]]:
-    """Footer-scan one file -> ``[[row_group, num_rows], ...]`` for non-empty groups."""
     md = _read_metadata(source, path)
     return [[rg, int(md.row_group(rg).num_rows)] for rg in range(md.num_row_groups) if md.row_group(rg).num_rows > 0]
 
@@ -255,7 +205,6 @@ def _cached_per_file_scan(
     process_index: int | None,
     scan_workers: int | None,
 ) -> dict[str, tp.Any]:
-    """Shared engine: ``{path: scan(path)}``, served per file from a validated sidecar when possible."""
     if not cache_dir:
         return _scan_paths_parallel(files, scan, scan_workers)
 
@@ -291,7 +240,7 @@ def _cached_per_file_scan(
     for path in to_scan:
         values[path] = scanned[path]
         ident = identities.get(norm(path))
-        if ident is not None:  # unlistable files are served this run but never banked
+        if ident is not None:
             entries[path] = {"identity": ident, value_key: scanned[path]}
     _write_sidecar(uri, entries, storage_options, process_index, kind)
     return values
@@ -304,20 +253,7 @@ def enumerate_parquet_row_groups(
     process_index: int | None = None,
     scan_workers: int | None = None,
 ) -> list[tuple[str, int, int]]:
-    """Enumerate non-empty ``(path, row_group, num_rows)`` in FILE order from footer metadata.
-
-    Shared by the row-group shuffle stream and the random-access source, so both index the corpus
-    with identical retry semantics.
-
-    Args:
-        source: Parquet source whose files are indexed.
-        cache_dir: Sidecar root; defaults to the source's ``metadata_cache_dir``. Falsy disables it.
-        process_index: Writer gate for remote sidecars; defaults to the source's ``process_index``.
-        scan_workers: Footer-scan threads; defaults to the source's ``footer_scan_workers`` or 32.
-
-    Returns:
-        list[tuple[str, int, int]]: Groups in file order, then row-group order.
-    """
+    """Enumerate non-empty ``(path, row_group, num_rows)`` triples in file order from footers."""
     files = list(source._files)
     scanned = _cached_per_file_scan(
         source,
@@ -340,21 +276,7 @@ def max_row_group_bytes(
     process_index: int | None = None,
     scan_workers: int | None = None,
 ) -> dict[str, int]:
-    """``{path: largest row-group total_byte_size}``, sidecar-cached per file like the row-group index.
-
-    Without the cache this preflight would be a second full footer pass after an index served from
-    its sidecar. A changed file rescans only itself.
-
-    Args:
-        source: Parquet source the files belong to.
-        files: Paths to measure.
-        cache_dir: Sidecar root; defaults to the source's ``metadata_cache_dir``.
-        process_index: Writer gate for remote sidecars; defaults to the source's ``process_index``.
-        scan_workers: Footer-scan threads; defaults to the source's ``footer_scan_workers`` or 32.
-
-    Returns:
-        dict[str, int]: Largest row group in bytes per file.
-    """
+    """Return ``{path: largest row-group total_byte_size}`` using the sidecar cache when enabled."""
     files = list(files)
     if not files:
         return {}
@@ -384,25 +306,14 @@ def _check_group_size(source: ParquetShardedSource, pf, path: str, row_group: in
 
 
 def _readable_columns(source: ParquetShardedSource, pf) -> list[str] | None:
-    """Projection pushed to the reader: only columns the file has.
-
-    pyarrow silently drops unknown names from a projected read (0-column table, rows intact), so
-    unknown names are filtered here and projected post-read instead.
-    """
     columns = source._columns
     if columns is None:
         return None
     available = set(pf.schema_arrow.names)
-    kept = [c for c in columns if c.split(".", 1)[0] in available]
-    return kept or None
+    return [c for c in columns if c.split(".", 1)[0] in available] or None
 
 
 def _retrying_group_read(source, path: str, row_group: int, expected_rows, parquet_file, decode):
-    """Run ``decode(ParquetFile)`` with transient-I/O retries and the metadata row-count check.
-
-    ``parquet_file`` (a cached handle) serves the first attempt only; retries reopen fresh, since a
-    transient error may have poisoned the cached handle.
-    """
     import pyarrow.parquet as pq  # pyright: ignore[reportMissingTypeStubs]
 
     attempts = _read_attempts(source)
@@ -430,6 +341,21 @@ def _retrying_group_read(source, path: str, row_group: int, expected_rows, parqu
     raise last_exc
 
 
+def _decode_row_group_table(source: ParquetShardedSource, pf, path: str, row_group: int):
+    _check_group_size(source, pf, path, row_group)
+    read_columns = _readable_columns(source, pf)
+    try:
+        table = pf.read_row_group(row_group, columns=read_columns)
+        if read_columns is not None and table.num_columns == 0 and table.num_rows > 0:
+            raise RuntimeError(f"Projected read of {path} rg={row_group} returned 0 columns for {table.num_rows} rows.")
+        return table, read_columns is None and source._columns is not None
+    except Exception as exc:
+        if source._columns is not None and source._is_nested_projection_error(exc):
+            source._warn_projection_fallback_once()
+            return pf.read_row_group(row_group), True
+        raise
+
+
 def read_parquet_row_group_table(
     source: ParquetShardedSource,
     path: str,
@@ -437,39 +363,11 @@ def read_parquet_row_group_table(
     expected_rows: int | None = None,
     parquet_file=None,
 ):
-    """Read one row group as an Arrow table with the size guard, retry and row-count check.
-
-    For random-access consumers that use one row per lookup: materialising a whole group to Python
-    dicts is GIL-bound and was measured at 137 ms (2.9k-row group) to 1.4 s (20k rows) per lookup,
-    while the columnar decode releases the GIL and one ``table.slice(i, 1).to_pylist()`` is cheap.
-
-    Args:
-        source: Owning source (projection, guard and retry settings).
-        path: File path.
-        row_group: Row-group index.
-        expected_rows: Row count promised by the index; a mismatch raises.
-        parquet_file: Optional pre-opened ``pq.ParquetFile`` for the first attempt.
-
-    Returns:
-        tuple: ``(table, row_projection_needed)``; when True the caller projects each row.
-    """
+    """Read one row group as ``(Arrow Table, needs_row_projection)`` with guard and retries."""
 
     def _decode(pf):
-        _check_group_size(source, pf, path, row_group)
-        read_columns = _readable_columns(source, pf)
-        try:
-            table = pf.read_row_group(row_group, columns=read_columns)
-            if read_columns is not None and table.num_columns == 0 and table.num_rows > 0:
-                raise RuntimeError(
-                    f"Projected read of {path} rg={row_group} returned 0 columns for {table.num_rows} rows."
-                )
-            return (table, read_columns is None and source._columns is not None), table.num_rows
-        except Exception as exc:
-            if source._columns is not None and source._is_nested_projection_error(exc):
-                source._warn_projection_fallback_once()
-                table = pf.read_row_group(row_group)
-                return (table, True), table.num_rows
-            raise
+        table, needs_proj = _decode_row_group_table(source, pf, path, row_group)
+        return (table, needs_proj), table.num_rows
 
     return _retrying_group_read(source, path, row_group, expected_rows, parquet_file, _decode)
 
@@ -481,40 +379,19 @@ def read_parquet_row_group_rows(
     expected_rows: int | None = None,
     parquet_file=None,
 ) -> list[dict]:
-    """Read one row group as row dicts with the size guard, retry and row-count check.
-
-    Raises instead of skipping oversized groups: callers key seek offsets and random-access indices
-    to metadata row counts, so dropping a group would silently misalign every later lookup.
-
-    Args:
-        source: Owning source (projection, guard and retry settings).
-        path: File path.
-        row_group: Row-group index.
-        expected_rows: Row count promised by the index; a mismatch raises.
-        parquet_file: Optional pre-opened ``pq.ParquetFile`` for the first attempt.
-
-    Returns:
-        list[dict]: The group's rows in file order.
-    """
+    """Read one row group as row dicts with the size guard, retries, and row-count check."""
     columns = source._columns
 
     def _decode(pf):
-        _check_group_size(source, pf, path, row_group)
-        read_columns = _readable_columns(source, pf)
         try:
-            table = pf.read_row_group(row_group, columns=read_columns)
-            if read_columns is not None and table.num_columns == 0 and table.num_rows > 0:
-                raise RuntimeError(
-                    f"Projected read of {path} rg={row_group} returned 0 columns for {table.num_rows} rows."
-                )
+            table, needs_proj = _decode_row_group_table(source, pf, path, row_group)
             rows = list(source._table_to_rows(table))
-            if read_columns is None and columns is not None:
+            if needs_proj:
                 rows = [_project_row(columns, r) for r in rows]
         except Exception as exc:
             if columns is not None and source._is_nested_projection_error(exc):
                 source._warn_projection_fallback_once()
-                table = pf.read_row_group(row_group)
-                rows = [_project_row(columns, r) for r in source._table_to_rows(table)]
+                rows = [_project_row(columns, r) for r in source._table_to_rows(pf.read_row_group(row_group))]
             else:
                 raise
         return rows, len(rows)
@@ -523,17 +400,7 @@ def read_parquet_row_group_rows(
 
 
 class RowGroupShuffledParquetSource(ParquetShardedSource):
-    """:class:`ParquetShardedSource` variant emitting a globally permuted row-group stream.
-
-    Exposes a single synthetic shard (``"rg_shuffled_0"``) whose order is a seeded permutation over
-    every row group of every file, with optional within-group row shuffling and K-way group
-    interleaving. ``open_shard_at_row`` walks the same permutation, so resume is exact.
-
-    Example:
-        >>> src = RowGroupShuffledParquetSource("gs://bucket/data/*.parquet", seed=0, group_pool_size=32)
-        >>> for row in src.open_shard(src.shard_names[0]):
-        ...     process(row)
-    """
+    """:class:`ParquetShardedSource` streaming globally permuted row groups with optional K-way pooling."""
 
     def __init__(
         self,
@@ -552,24 +419,7 @@ class RowGroupShuffledParquetSource(ParquetShardedSource):
         process_index: int | None = None,
         footer_scan_workers: int | None = None,
     ):
-        """Capture the shuffle settings; the corpus is indexed lazily on first use.
-
-        Args:
-            data_files: Glob, path list or directory (see :func:`expand_data_files`).
-            storage_options: ``fsspec`` storage options.
-            columns: Optional column projection.
-            seed: Permutation seed; the emitted order is a pure function of it.
-            shuffle_within_group: Permute rows inside each group (seeded per group).
-            emit_original_index: Add ``__orig_row__`` (file-order corpus position) to each row.
-            group_pool_size: ``K``; ``1`` drains one group at a time, ``K > 1`` draws each row from
-                a uniformly chosen one of K open groups (memory: at most K decoded groups).
-            max_row_group_bytes: Whole-group decode guard; ``None`` uses 2 GiB, ``0`` disables.
-            max_retries: Transient-I/O retries per footer/group read (``None``: 2).
-            retry_delay: Linear backoff base in seconds between those retries (``None``: 1.5).
-            metadata_cache_dir: Root for the row-group index / shard-info sidecars (``None``: off).
-            process_index: Process index; only ``0``/``None`` writes remote sidecars.
-            footer_scan_workers: Threads for the cold footer scan (``None``: 32).
-        """
+        """Capture row-group shuffle settings; the corpus is indexed lazily on first access."""
         super().__init__(
             data_files,
             storage_options=storage_options,
@@ -585,8 +435,8 @@ class RowGroupShuffledParquetSource(ParquetShardedSource):
         self._shuffle_within_group = bool(shuffle_within_group)
         self._emit_original_index = bool(emit_original_index)
         self._group_pool_size = max(1, int(group_pool_size))
-        self._group_index: list[tuple[str, int, int]] | None = None  # permuted (path, rg, rows)
-        self._orig_starts: dict[tuple[str, int], int] = {}  # (path, rg) -> file-order corpus offset
+        self._group_index: list[tuple[str, int, int]] | None = None
+        self._orig_starts: dict[tuple[str, int], int] = {}
 
     def _groups(self) -> list[tuple[str, int, int]]:
         if self._group_index is None:
@@ -601,20 +451,17 @@ class RowGroupShuffledParquetSource(ParquetShardedSource):
 
     @property
     def shard_names(self) -> Sequence[str]:
-        """The single synthetic shard name."""
         return [_SYNTHETIC_SHARD]
 
     def num_shards(self) -> int:
-        """Return 1 (a method, per the :class:`ShardedDataSource` contract)."""
         return 1
 
     @property
     def delivers_all_metadata_rows(self) -> bool:
-        """Always ``True``: oversized groups raise instead of being skipped."""
         return True
 
     def get_shard_info(self, shard_name: str) -> ShardInfo:
-        """Return the synthetic shard's info (total corpus row count)."""
+        del shard_name
         return ShardInfo(shard_id=0, shard_name=_SYNTHETIC_SHARD, num_rows=len(self))
 
     def _read_group_rows(self, path: str, row_group: int, expected_rows: int | None = None) -> list[dict]:
@@ -626,11 +473,12 @@ class RowGroupShuffledParquetSource(ParquetShardedSource):
         return np.random.default_rng((self._rg_seed, 0x5247, int(group_idx))).permutation(n_rows)
 
     def open_shard(self, shard_name: str) -> Iterator[dict]:
-        """Iterate the whole permuted stream."""
+        """Iterate the full permuted row-group stream."""
         yield from self.open_shard_at_row(shard_name, 0)
 
     def open_shard_at_row(self, shard_name: str, row: int) -> Iterator[dict]:
-        """Iterate the permuted stream, skipping exactly the first ``row`` rows without reading them."""
+        """Iterate the permuted stream starting at ``row`` without reading skipped groups."""
+        del shard_name
         skip = max(int(row), 0)
         if self._group_pool_size > 1:
             yield from self._open_pooled_at_row(skip)
@@ -650,17 +498,10 @@ class RowGroupShuffledParquetSource(ParquetShardedSource):
             skip = 0
 
     def _open_pooled_at_row(self, skip: int) -> Iterator[dict]:
-        """K-way group-pool interleave over the same permuted deck.
-
-        Per emitted row: draw a uniform slot, emit that group's next (within-group shuffled) row,
-        and when a group empties pop it and refill from the deck in order. One ``rng.integers`` draw
-        per row makes the order a pure function of ``(seed, deck, K)``; seeking replays the
-        draw/pop/refill sequence on counts alone and decodes nothing for skipped rows.
-        """
         deck = self._groups()
         pool_k = min(self._group_pool_size, len(deck))
         rng = np.random.default_rng((self._rg_seed, 0x504F4F4C))
-        slots: list[list] = []  # [deck_idx, taken, rows | None, order | None, base]; rows lazy
+        slots: list[list] = []
         next_deck = 0
 
         def _refill() -> None:

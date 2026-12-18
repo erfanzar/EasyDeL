@@ -12,14 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Worker processes for handling external dependencies.
-
-This package contains internal worker implementations that are not exposed
-in EasyDeL's public API. These workers are designed to handle tasks that
-depend on external processes, such as tokenization and detokenization services.
-
-Note:
-    This module is for internal use only and is not part of EasyDeL's public API.
-    It is only accessible to EasyDeL modules that require external worker processes
-    to handle specific tasks.
-"""
+"""Internal worker processes for EasyDeL (tokenization, auth, response store)."""

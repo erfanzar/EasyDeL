@@ -12,34 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen3OmniMoe - Multimodal MoE model with audio, vision, and text.
-
-This module implements the Qwen3OmniMoe architecture, which combines:
-
-**Thinker** (Multimodal Understanding):
-- Audio encoder for processing mel-spectrogram inputs
-- Vision encoder for processing images and videos
-- MoE text decoder for text generation
-
-**Talker** (Speech Generation):
-- Code predictor for acoustic token prediction
-- MoE text model with shared experts for speech generation
-
-**Code2Wav** (Vocoder):
-- Transformer with LayerScale for codec-to-waveform conversion
-- ConvNeXt upsampling blocks
-
-Example:
-    >>> from easydel.modules.qwen3_omni_moe import (
-    ...     Qwen3OmniMoeConfig,
-    ...     Qwen3OmniMoeForConditionalGeneration,
-    ... )
-    >>> config = Qwen3OmniMoeConfig()
-    >>> model = Qwen3OmniMoeForConditionalGeneration(
-    ...     config=config,
-    ...     dtype=jnp.bfloat16,
-    ... )
-"""
+"""Qwen3OmniMoe - Multimodal MoE model with audio, vision, and text."""
 
 from .modeling_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoder,

@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DFlash speculative drafter model family.
-
-DFlash shares DSpark's block drafter shape while disabling Markov and
-confidence branches for CE-only draft training.
-"""
+"""DFlash speculative drafter model family."""
 
 from .dflash_configuration import DFlashConfig
 from .modeling_dflash import DFlashAttention, DFlashDecoderLayer, DFlashForwardOutput, DFlashModel

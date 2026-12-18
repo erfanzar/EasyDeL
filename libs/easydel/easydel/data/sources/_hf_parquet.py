@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Synchronous table iteration for early-stopped HF streaming Parquet sources.
-
-Arrow dataset scanners may retain native I/O work against Python-backed files
-until interpreter teardown. ParquetFile.iter_batches(use_threads=False) avoids
-that scanner lifetime, while HF still owns discovery, sharding and transforms.
-"""
+"""Synchronous Parquet table iteration for early-stopped HF streaming datasets."""
 
 import typing as tp
 from dataclasses import dataclass
@@ -25,33 +20,14 @@ from dataclasses import dataclass
 
 @dataclass
 class SynchronousParquetTables:
-    """Pickleable HF table producer without a reference cycle through its builder.
-
-    Args:
-        config: Resolved HF Parquet builder configuration.
-        info: Builder metadata; HF may infer its features during split discovery.
-        download_config: HF credentials and filesystem options for opening files.
-    """
+    """Pickleable HF Parquet table producer avoiding Arrow async scanner lifetimes."""
 
     config: tp.Any
     info: tp.Any
     download_config: tp.Any
 
     def __call__(self, files, row_groups_list):
-        """Yield HF table keys and feature-cast tables synchronously.
-
-        Args:
-            files: Files selected by HF's shard iterator.
-            row_groups_list: Selected row-group indices per file, or None entries.
-
-        Yields:
-            Pairs of HF Key and Arrow Table, in file and batch order.
-
-        Raises:
-            ValueError: Features and projected columns disagree.
-            OSError: A file cannot be read.
-            pyarrow.ArrowInvalid: Invalid Parquet when on_bad_files is 'error'.
-        """
+        """Yield ``(Key, Arrow Table)`` pairs synchronously with HF feature casting."""
         import pyarrow as pa
         import pyarrow.parquet as pq
         from datasets.builder import Key
@@ -86,7 +62,6 @@ class SynchronousParquetTables:
                             continue
                         first_group = row_groups[0] if row_groups else 0
                         batch_size = config.batch_size or max(1, reader.metadata.row_group(first_group).num_rows)
-                        # Filter fields can be outside the requested projection.
                         columns = config.columns if predicate is None else None
                         for batch_idx, batch in enumerate(
                             reader.iter_batches(

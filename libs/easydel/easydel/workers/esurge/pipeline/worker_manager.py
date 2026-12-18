@@ -21,71 +21,37 @@ import os
 import subprocess
 import sys
 import time
-import weakref
 from pathlib import Path
 from typing import Any
 
 from surgecore import Detokenizer
 
 from easydel.utils import flags
-from easydel.workers._ipc_utils import (
-    build_cpu_worker_env,
-    default_ipc_dir,
-    make_ipc_endpoint,
-    terminate_process,
-    unlink_ipc_file,
-    wait_for_endpoint,
-)
+from easydel.workers._zmq_rpc import ZmqWorkerSupervisor, cleanup_supervised_worker, supervisor_attr
 from easydel.workers.loggers import get_logger
 
 from .zmq_workers import TokenizerWorkerClient
 
 logger = get_logger(__name__)
-
 DEFAULT_WORKER_STARTUP_TIMEOUT = float(
     next(spec.default for spec in flags.registered_flags() if spec.name == flags.EASYDEL_WORKER_STARTUP_TIMEOUT)
 )
 
 
-def _terminate_and_reap_process(
-    process: subprocess.Popen | None,
-    *,
-    grace_timeout: float = 0.0,
-    terminate_timeout: float = 5.0,
-) -> None:
-    """Terminate and reap a subprocess (optional grace wait -> SIGTERM -> bounded wait -> SIGKILL -> wait)."""
-    terminate_process(
-        process,
-        worker_name="tokenizer",
-        grace_timeout=grace_timeout,
-        terminate_timeout=terminate_timeout,
-        log=logger,
-    )
-
-
-def _unlink_ipc_file(endpoint: str | None) -> None:
-    """Remove an owned IPC socket file if it still exists."""
-    unlink_ipc_file(endpoint)
-
-
 def _cleanup_owned_worker(process: subprocess.Popen | None, endpoint: str | None) -> None:
-    """Best-effort GC/atexit cleanup for an owned tokenizer subprocess."""
-    try:
-        _terminate_and_reap_process(process)
-    except Exception:
-        pass
-    try:
-        _unlink_ipc_file(endpoint)
-    except Exception:
-        pass
+    cleanup_supervised_worker(process, endpoint, "tokenizer")
 
 
 class WorkerManager:
-    """Own one tokenizer ZMQ worker and one native batched detokenizer.
+    """Own one tokenizer ZMQ worker and one native batched :class:`surgecore.Detokenizer`."""
 
-    The tokenizer may be attached to an external endpoint. Detokenization always runs in this process through
-    :class:`surgecore.Detokenizer`; there is no detokenizer endpoint, subprocess or alternate implementation.
-    """
+    _startup_timeout = supervisor_attr("startup_timeout")
+    _ipc_dir = supervisor_attr("ipc_dir")
+    _tokenizer_client = supervisor_attr("client")
+    _tokenizer_process = supervisor_attr("process")
+    _tokenizer_owned = supervisor_attr("owned")
+    _tokenizer_endpoint = supervisor_attr("endpoint")
+    _process_finalizer = supervisor_attr("finalizer")
 
     def __init__(
         self,
@@ -98,114 +64,60 @@ class WorkerManager:
         """Store tokenizer loading and subprocess lifecycle configuration."""
         self._tokenizer_source = tokenizer_source
         self._tokenizer_kwargs = tokenizer_kwargs or {}
-        self._startup_timeout = self._resolve_startup_timeout(startup_timeout)
-        self._ipc_dir = ipc_dir or default_ipc_dir(probe_prefix="tokenizer")
-        self._tokenizer_client: TokenizerWorkerClient | None = None
+        self._supervisor: ZmqWorkerSupervisor[TokenizerWorkerClient] = ZmqWorkerSupervisor(
+            worker_name="tokenizer",
+            ipc_prefix="tokenizer",
+            startup_timeout=self._resolve_startup_timeout(startup_timeout),
+            ipc_dir=ipc_dir,
+            timeout_hint="Increase `worker_startup_timeout` or set `EASYDEL_WORKER_STARTUP_TIMEOUT`.",
+            use_finalizer=True,
+            log=logger,
+        )
         self._detokenizer_client: Detokenizer | None = None
-        self._tokenizer_process: subprocess.Popen | None = None
-        self._tokenizer_owned = False
-        self._tokenizer_endpoint: str | None = None
-        self._process_finalizer: weakref.finalize | None = None
 
     @property
     def tokenizer_endpoint(self) -> str | None:
         """The owned or attached tokenizer endpoint, or ``None`` before startup."""
-        return self._tokenizer_endpoint
+        return self._supervisor.endpoint
 
     @property
     def is_running(self) -> bool:
         """Whether tokenizer/detokenizer clients or an owned tokenizer subprocess are active."""
-        if self._tokenizer_client is not None or self._detokenizer_client is not None:
-            return True
-        return self._tokenizer_process is not None and self._tokenizer_process.poll() is None
-
-    def _detach_process_finalizer(self) -> None:
-        """Cancel any pending GC/atexit finalizer once the subprocess has been reaped."""
-        finalizer = self._process_finalizer
-        self._process_finalizer = None
-        if finalizer is not None:
-            finalizer.detach()
+        return self._detokenizer_client is not None or self._supervisor.is_running
 
     def start(
-        self,
-        *,
-        detokenizer_max_states: int,
-        tokenizer_endpoint: str | None,
+        self, *, detokenizer_max_states: int, tokenizer_endpoint: str | None
     ) -> tuple[TokenizerWorkerClient, Detokenizer]:
         """Start the tokenizer client and construct the native detokenizer."""
         if self.is_running:
             raise RuntimeError("WorkerManager has already started clients.")
         if not self._tokenizer_source:
             raise ValueError("Tokenizer identifier must be provided.")
-
-        needs_spawn = tokenizer_endpoint is None
-        if needs_spawn:
-            tokenizer_endpoint = self._make_ipc_endpoint("tokenizer")
-            self._tokenizer_process = self._spawn_worker(tokenizer_endpoint)
-            self._tokenizer_owned = True
-            self._process_finalizer = weakref.finalize(
-                self,
-                _cleanup_owned_worker,
-                self._tokenizer_process,
-                tokenizer_endpoint,
-            )
-            try:
-                self._wait_for_endpoint("tokenizer", tokenizer_endpoint, self._tokenizer_process)
-            except BaseException:
-                self._terminate_tokenizer_process()
-                self._cleanup_ipc_file(tokenizer_endpoint)
-                self._detach_process_finalizer()
-                self._tokenizer_owned = False
-                self._tokenizer_endpoint = None
-                raise
-        else:
-            self._tokenizer_owned = False
-        self._tokenizer_endpoint = tokenizer_endpoint
-
+        tok_client = self._supervisor.start(
+            endpoint=tokenizer_endpoint,
+            spawn_fn=self._spawn_worker,
+            client_factory=TokenizerWorkerClient,
+            wait_fn=lambda ep, proc: self._wait_for_endpoint("tokenizer", ep, proc),
+            owner=self,
+            already_started_msg="WorkerManager has already started clients.",
+        )
         try:
-            self._tokenizer_client = TokenizerWorkerClient(tokenizer_endpoint)
-            tokenizer_kwargs = dict(self._tokenizer_kwargs)
-            if "trust_remote_code" not in tokenizer_kwargs:
-                tokenizer_kwargs["trust_remote_code"] = flags.get_bool(flags.ESURGE_WORKER_TRUST_REMOTE_CODE)
+            kwargs = dict(self._tokenizer_kwargs)
+            kwargs.setdefault("trust_remote_code", flags.get_bool(flags.ESURGE_WORKER_TRUST_REMOTE_CODE))
             from easydel.utils.tokenizer_utils import load_tokenizer
 
-            tokenizer = load_tokenizer(self._tokenizer_source, **tokenizer_kwargs)
             self._detokenizer_client = Detokenizer(
-                tokenizer,
+                load_tokenizer(self._tokenizer_source, **kwargs),
                 context_window=max(0, flags.get_int(flags.ESURGE_DETOKENIZER_CONTEXT_WINDOW)),
                 max_states=detokenizer_max_states,
             )
         except BaseException:
-            if self._tokenizer_client is not None:
-                try:
-                    self._tokenizer_client.close()
-                except Exception:
-                    pass
-                self._tokenizer_client = None
-            self._terminate_tokenizer_process()
-            if self._tokenizer_owned:
-                self._cleanup_ipc_file(tokenizer_endpoint)
-            self._detach_process_finalizer()
-            self._tokenizer_owned = False
-            self._tokenizer_endpoint = None
+            self._supervisor.shutdown(graceful=False)
             raise
-        return self._tokenizer_client, self._detokenizer_client
+        return tok_client, self._detokenizer_client
 
     def shutdown(self) -> None:
         """Release native decode state and reliably stop and reap an owned tokenizer worker."""
-        if (
-            self._detokenizer_client is None
-            and self._tokenizer_client is None
-            and self._tokenizer_process is None
-            and not self._tokenizer_owned
-            and self._tokenizer_endpoint is None
-        ):
-            self._detach_process_finalizer()
-            return
-
-        owned = self._tokenizer_owned
-        endpoint = self._tokenizer_endpoint
-        sent_graceful_shutdown = False
         try:
             if self._detokenizer_client is not None:
                 try:
@@ -214,48 +126,24 @@ class WorkerManager:
                     logger.debug("Detokenizer shutdown encountered an error", exc_info=True)
                 finally:
                     self._detokenizer_client = None
-            if self._tokenizer_client is not None:
-                try:
-                    process_alive = self._tokenizer_process is None or self._tokenizer_process.poll() is None
-                    if owned and process_alive:
-                        self._tokenizer_client.shutdown()
-                        sent_graceful_shutdown = True
-                    else:
-                        self._tokenizer_client.close()
-                except Exception:
-                    logger.debug("Tokenizer client shutdown encountered an error", exc_info=True)
-                finally:
-                    self._tokenizer_client = None
         finally:
-            self._terminate_tokenizer_process(grace_timeout=1.0 if sent_graceful_shutdown else 0.0)
-            if owned:
-                self._cleanup_ipc_file(endpoint)
-            self._detach_process_finalizer()
-            self._tokenizer_owned = False
-            self._tokenizer_endpoint = None
+            self._supervisor.shutdown(grace_timeout=1.0)
 
     def drain_workers(self) -> None:
         """Flush native detokenization state and acknowledge the stateless tokenizer worker."""
-        for name, client in (
-            ("tokenizer", self._tokenizer_client),
-            ("detokenizer", self._detokenizer_client),
-        ):
-            if client is None:
-                continue
-            try:
-                client.drain()
-            except Exception as exc:
-                logger.warning("Failed to drain %s worker: %s", name, exc)
+        for name, client in (("tokenizer", self._supervisor.client), ("detokenizer", self._detokenizer_client)):
+            if client is not None:
+                try:
+                    client.drain()
+                except Exception as exc:
+                    logger.warning("Failed to drain %s worker: %s", name, exc)
 
     def _resolve_startup_timeout(self, startup_timeout: float | None) -> float:
-        """Resolve and validate the tokenizer subprocess startup timeout."""
         if startup_timeout is not None:
-            timeout = float(startup_timeout)
-            if timeout <= 0:
+            if (timeout := float(startup_timeout)) <= 0:
                 raise ValueError("startup_timeout must be greater than 0.")
             return timeout
-        timeout = flags.get_float(flags.EASYDEL_WORKER_STARTUP_TIMEOUT)
-        if timeout <= 0:
+        if (timeout := flags.get_float(flags.EASYDEL_WORKER_STARTUP_TIMEOUT)) <= 0:
             logger.warning(
                 "Ignoring invalid %s=%r; expected a positive timeout in seconds.",
                 flags.EASYDEL_WORKER_STARTUP_TIMEOUT,
@@ -265,55 +153,20 @@ class WorkerManager:
         return timeout
 
     def _spawn_worker(self, endpoint: str) -> subprocess.Popen:
-        """Launch the CPU-isolated tokenizer subprocess."""
-        worker_main_path = Path(__file__).with_name("worker_main.py")
         cmd = [
             sys.executable,
-            str(worker_main_path),
+            str(Path(__file__).with_name("worker_main.py")),
             "tokenizer",
             "--endpoint",
             endpoint,
             "--tokenizer-path",
-            self._tokenizer_source,
+            str(self._tokenizer_source),
             "--tokenizer-kwargs",
             json.dumps(self._tokenizer_kwargs),
             "--parent-pid",
             str(os.getpid()),
         ]
-        env = build_cpu_worker_env()
-        return subprocess.Popen(cmd, env=env)
+        return self._supervisor.spawn(cmd)
 
     def _wait_for_endpoint(self, worker_name: str, endpoint: str, process: subprocess.Popen | None) -> None:
-        """Block until the tokenizer binds or the configured deadline expires."""
-        wait_for_endpoint(
-            endpoint,
-            process,
-            timeout=self._startup_timeout,
-            worker_name=worker_name,
-            timeout_hint="Increase `worker_startup_timeout` or set `EASYDEL_WORKER_STARTUP_TIMEOUT`.",
-            clock=time.time,
-            sleep=time.sleep,
-        )
-
-    def _make_ipc_endpoint(self, prefix: str) -> str:
-        """Build a unique IPC endpoint in the configured temporary directory."""
-        return make_ipc_endpoint(self._ipc_dir, prefix)
-
-    def _terminate_tokenizer_process(self, *, grace_timeout: float = 0.0, terminate_timeout: float = 5.0) -> None:
-        """Terminate and reap an owned tokenizer subprocess, escalating after ``terminate_timeout`` seconds."""
-        process = self._tokenizer_process
-        if process is None:
-            return
-        try:
-            _terminate_and_reap_process(
-                process,
-                grace_timeout=grace_timeout,
-                terminate_timeout=terminate_timeout,
-            )
-        finally:
-            self._tokenizer_process = None
-
-    @staticmethod
-    def _cleanup_ipc_file(endpoint: str | None) -> None:
-        """Remove an owned IPC socket file if it still exists."""
-        _unlink_ipc_file(endpoint)
+        self._supervisor.wait_ready(endpoint, process, worker_name=worker_name, clock=time.time, sleep=time.sleep)

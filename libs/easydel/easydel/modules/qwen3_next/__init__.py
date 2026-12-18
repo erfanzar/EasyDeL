@@ -12,22 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen3Next - Hybrid attention model with GatedDeltaRule and MoE.
-
-This module implements the Qwen3Next architecture, which combines:
-- Full attention layers with sigmoid gating and partial RoPE
-- Linear attention layers using GatedDeltaNet
-- MoE FFN with routed and shared experts
-
-Example:
-    >>> from easydel.modules.qwen3_next import Qwen3NextConfig, Qwen3NextForCausalLM
-    >>> config = Qwen3NextConfig(
-    ...     hidden_size=2048,
-    ...     num_hidden_layers=24,
-    ...     num_attention_heads=16,
-    ... )
-    >>> model = Qwen3NextForCausalLM(config=config, dtype=jnp.bfloat16)
-"""
+"""Qwen3Next - Hybrid attention model with GatedDeltaRule and MoE."""
 
 from easydel.modules.qwen3_next.modeling_qwen3_next import (
     Qwen3NextForCausalLM,
