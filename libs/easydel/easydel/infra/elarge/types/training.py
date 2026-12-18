@@ -1073,7 +1073,9 @@ class GRPOTrainerCfg(BaseTrainerCfg):
     epsilon: NotRequired[float]
     epsilon_high: NotRequired[float | None]
     delta: NotRequired[float | None]
-    loss_type: NotRequired[Literal["grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo", "vespo", "dppo", "gmpo"]]
+    loss_type: NotRequired[
+        Literal["grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo", "vespo", "dppo", "gmpo", "sn_bridge"]
+    ]
     importance_sampling_level: NotRequired[Literal["token", "sequence", "sequence_token"]]
     num_iterations: NotRequired[int]
     num_generations: NotRequired[int | None]
@@ -1119,6 +1121,8 @@ class GRPOTrainerCfg(BaseTrainerCfg):
     vespo_k_pos: NotRequired[float]
     vespo_lambda_neg: NotRequired[float]
     vespo_lambda_pos: NotRequired[float]
+    sn_bridge_gamma: NotRequired[float]
+    sn_bridge_num_shadows: NotRequired[int]
 
 
 class AgenticMoshPitTrainerCfg(GRPOTrainerCfg):

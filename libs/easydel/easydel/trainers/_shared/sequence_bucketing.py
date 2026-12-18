@@ -72,6 +72,8 @@ _COMPLETION_ALIGNED_KEYS: frozenset[str] = frozenset(
         "importance_sampling_ratio",
         "sampling_topk_indices",
         "sampling_topk_logps",
+        "sn_bridge_shadow_ids",
+        "sn_bridge_shadow_deltas",
         "old_logps",
         "old_values",
         "returns",

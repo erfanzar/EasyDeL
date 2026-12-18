@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import re
 import typing as tp
-from functools import partial
 
 import jax
 import numpy as np
@@ -578,55 +577,58 @@ class SDPOTrainer(GRPOTrainer):
         )
         self._runtime_trace("eval.compile_wrapper.end")
 
-        def _compute_refmodel_logps(graphtree, graphother, ids, mask, graphdef, prompt_length=None):
-            """Compute frozen reference-model per-token log probabilities.
-
-            Args:
-                graphtree: Reference-model graph state (parameters).
-                graphother: Reference-model auxiliary state.
-                ids (jax.Array): Concatenated prompt+completion token ids.
-                mask (jax.Array): Concatenated attention mask.
-                graphdef: Reference-model graph definition for binding.
-                prompt_length (int | None): Dynamic prompt width. Defaults to
-                    ``self.arguments.max_prompt_length``.
-
-            Returns:
-                jax.Array: Per-token log probabilities for the completion
-                portion only.
-            """
-            graphother = jax.tree_util.tree_map(
-                lambda x: jax.lax.stop_gradient(x) if hasattr(x, "shape") else x,
-                graphother,
-            )
-            apply = spx.bind(graphdef, graphtree.merge(graphother, copy=False))
-            effective_prompt_length = self.arguments.max_prompt_length if prompt_length is None else int(prompt_length)
-            with apply.mesh:
-                ids = with_sharding_constraint(
-                    ids,
-                    self.arguments.step_partition_spec,
-                    mesh=apply.mesh,
-                    ignore_mpmd=True,
-                )
-                mask = with_sharding_constraint(
-                    mask,
-                    self.arguments.step_partition_spec,
-                    mesh=apply.mesh,
-                    ignore_mpmd=True,
-                )
-                return get_per_token_logps(
-                    apply,
-                    ids,
-                    mask,
-                    effective_prompt_length,
-                    logprob_vocab_chunk_size=self.arguments.logprob_vocab_chunk_size,
-                )
-
         ref_state = getattr(self, "ref_state", None)
         if ref_state is not None and self.arguments.beta != 0.0:
-            self.compute_refmodel_logps = compile_trainer_step(
-                partial(_compute_refmodel_logps, graphdef=ref_state.graphdef),
+            ref_graphdef = ref_state.graphdef
+
+            def _compute_refmodel_logps(graphtree, graphother, ids, mask, prompt_length: int):
+                """Compute frozen reference-model per-token log probabilities.
+
+                Args:
+                    graphtree: Reference-model graph state (parameters).
+                    graphother: Reference-model auxiliary state.
+                    ids (jax.Array): Concatenated prompt+completion token ids.
+                    mask (jax.Array): Concatenated attention mask.
+                    prompt_length (int): Static runtime prompt width.
+
+                Returns:
+                    jax.Array: Per-token log probabilities for the completion
+                    portion only.
+                """
+                graphtree = jax.tree_util.tree_map(
+                    lambda x: jax.lax.stop_gradient(x) if hasattr(x, "shape") else x,
+                    graphtree,
+                )
+                graphother = jax.tree_util.tree_map(
+                    lambda x: jax.lax.stop_gradient(x) if hasattr(x, "shape") else x,
+                    graphother,
+                )
+                apply = spx.bind(ref_graphdef, graphtree.merge(graphother, copy=False))
+                with apply.mesh:
+                    ids = with_sharding_constraint(
+                        ids,
+                        self.arguments.step_partition_spec,
+                        mesh=apply.mesh,
+                        ignore_mpmd=True,
+                    )
+                    mask = with_sharding_constraint(
+                        mask,
+                        self.arguments.step_partition_spec,
+                        mesh=apply.mesh,
+                        ignore_mpmd=True,
+                    )
+                    return get_per_token_logps(
+                        apply,
+                        ids,
+                        mask,
+                        int(prompt_length),
+                        logprob_vocab_chunk_size=self.arguments.logprob_vocab_chunk_size,
+                    )
+
+            compiled_refmodel_logps = compile_trainer_step(
+                _compute_refmodel_logps,
                 mesh=mesh,
-                static_argnames=("graphdef", "prompt_length"),
+                static_argnums=(4,),
                 in_shardings=(
                     ref_state.shardings.graphstate,
                     ref_state.shardings.graphother,
@@ -635,6 +637,26 @@ class SDPOTrainer(GRPOTrainer):
                 ),
                 out_shardings=empty_sharding,
             )
+
+            def _call_refmodel_logps(
+                graphtree,
+                graphother,
+                ids,
+                mask,
+                prompt_length: int | None = None,
+            ):
+                resolved_prompt_length = (
+                    self.arguments.max_prompt_length if prompt_length is None else int(prompt_length)
+                )
+                return compiled_refmodel_logps(
+                    graphtree,
+                    graphother,
+                    ids,
+                    mask,
+                    resolved_prompt_length,
+                )
+
+            self.compute_refmodel_logps = _call_refmodel_logps
         else:
             self.compute_refmodel_logps = None
 
@@ -991,6 +1013,10 @@ class SDPOTrainer(GRPOTrainer):
             tuple[dict[str, jax.Array], dict[str, float | int | str]]:
             ``(processed_batch, metrics_dict)``.
         """
+        if is_train and not getattr(self, "_sdft_in_preprocess", False):
+            cached = self._take_buffered_grpo_batch()
+            if cached is not None:
+                return cached
         batch = self._apply_user_data_collator(batch)
         reward_sidechannels = self._extract_reward_batch_sidechannels(batch)
         batch = self._purify_batch(batch)
@@ -1234,13 +1260,35 @@ class SDPOTrainer(GRPOTrainer):
             prompt_completion_ids = sequences
             with capture_time() as token_logps_time_fn:
                 if self.arguments.beta != 0.0 and self.compute_refmodel_logps is not None:
-                    ref_per_token_logps = self.compute_refmodel_logps(
-                        self.ref_state.graphstate,
-                        self.ref_state.graphother,
-                        prompt_completion_ids,
-                        jnp.concatenate([ridmask, completion_mask], -1),
-                        prompt_length=int(prompt_ids.shape[-1]),
-                    )
+                    prompt_completion_mask = jnp.concatenate([ridmask, completion_mask], -1)
+                    ref_prompt_length = int(prompt_ids.shape[-1])
+                    ref_chunk_size = getattr(self, "ref_logps_chunk_size", None)
+                    if ref_chunk_size is None:
+                        ref_chunk_size = getattr(self.arguments, "ref_logps_chunk_size", None)
+                    if ref_chunk_size is not None and int(prompt_completion_ids.shape[0]) > int(ref_chunk_size):
+                        ref_chunks: list[jax.Array] = []
+                        full_batch_size = int(prompt_completion_ids.shape[0])
+                        step_chunk = int(ref_chunk_size)
+                        for start in range(0, full_batch_size, step_chunk):
+                            end = min(start + step_chunk, full_batch_size)
+                            ref_chunks.append(
+                                self.compute_refmodel_logps(
+                                    self.ref_state.graphstate,
+                                    self.ref_state.graphother,
+                                    prompt_completion_ids[start:end],
+                                    prompt_completion_mask[start:end],
+                                    prompt_length=ref_prompt_length,
+                                )
+                            )
+                        ref_per_token_logps = jnp.concatenate(ref_chunks, axis=0)
+                    else:
+                        ref_per_token_logps = self.compute_refmodel_logps(
+                            self.ref_state.graphstate,
+                            self.ref_state.graphother,
+                            prompt_completion_ids,
+                            prompt_completion_mask,
+                            prompt_length=ref_prompt_length,
+                        )
                 else:
                     ref_per_token_logps = None
             token_logps_time = token_logps_time_fn()
@@ -1302,4 +1350,6 @@ class SDPOTrainer(GRPOTrainer):
         if old_logps is not None:
             out_batch["old_per_token_logps"] = old_logps
 
+        if is_train and not getattr(self, "_sdft_in_preprocess", False):
+            return self._store_buffered_grpo_batch(out_batch, metrics_dict)
         return out_batch, metrics_dict

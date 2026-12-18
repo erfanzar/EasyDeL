@@ -285,3 +285,16 @@ def test_check_replicated_rows_handles_scalar_arrays(monkeypatch):
     monkeypatch.setattr(multihost_utils, "process_allgather", lambda local, tiled=False: np.stack([local, local]))
 
     rollout_consistency.check_replicated_rows(mesh, step=np.int64(7), scale=np.float32(1.5))
+
+
+def test_call_compute_refmodel_logps_supports_sdpo_five_arg_prompt_length_signature():
+    seen = {}
+
+    def sdpo_ref_logps(graphtree, graphother, ids, mask, prompt_length=None):
+        seen["args"] = (graphtree, graphother, ids, mask, prompt_length)
+        return "ok"
+
+    trainer = object.__new__(GRPOTrainer)
+    trainer.compute_refmodel_logps = sdpo_ref_logps
+    assert trainer._call_compute_refmodel_logps("gs", "go", "ids", "mask", {"extra": 1}, prompt_length=7) == "ok"
+    assert seen["args"] == ("gs", "go", "ids", "mask", 7)

@@ -302,6 +302,10 @@ class SDFTTrainer(SDPOTrainer):
         logging even when ``generate_from_teacher=True``, and computes
         ``num_items_in_batch`` after applying ``num_loss_tokens_to_skip``.
         """
+        if is_train:
+            cached = self._take_buffered_grpo_batch()
+            if cached is not None:
+                return cached
         batch = self._apply_user_data_collator(batch)
         context = batch.get("privileged_context")
         if context is None:
@@ -360,6 +364,8 @@ class SDFTTrainer(SDPOTrainer):
                     skip_tokens = int(getattr(self.arguments, "num_loss_tokens_to_skip", 0) or 0)
                     effective_mask = _apply_completion_loss_token_skip(out_batch["completion_mask"], skip_tokens)
                     out_batch["num_items_in_batch"] = jnp.sum(effective_mask)
+            if is_train and isinstance(out_batch, dict):
+                return self._store_buffered_grpo_batch(out_batch, metrics_dict)
             return out_batch, metrics_dict
         finally:
             self._sdft_privileged_context = None

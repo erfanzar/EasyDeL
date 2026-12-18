@@ -89,6 +89,12 @@ from ..training_utils import (
     update_metrics,
     update_state_respectfully,
 )
+from ._sn_bridge import (
+    compute_sn_bridge_loss_and_logps_from_hidden_states,
+    compute_sn_bridge_per_token_loss,
+    sample_shadow_tokens_and_deltas,
+    sample_sn_bridge_shadows_and_logps_from_hidden_states,
+)
 
 RewardFunc = EasyDeLState | RewardProtocol | tp.Callable[[list, list], list[float]]
 
@@ -135,7 +141,7 @@ def _resolve_grpo_loss_denominator(
         return weighted_denominator(jnp.sum(completion_mask * difficulty_weights))
     if loss_type == "dr_grpo":
         return weighted_denominator(jnp.sum(difficulty_weights) * completion_mask.shape[1])
-    if loss_type in {"cispo", "dapo", "vespo", "dppo"}:
+    if loss_type in {"cispo", "dapo", "vespo", "dppo", "sn_bridge"}:
         if has_difficulty_weights:
             return weighted_denominator(jnp.sum(completion_mask * difficulty_weights))
         return normalizer
@@ -172,6 +178,11 @@ def _init_grpo_chunk_metric_acc(
     elif loss_type == "dppo" and dppo_divergence_type is not None:
         acc["dppo_mask_num"] = z
         acc["dppo_mask_den"] = z
+    elif loss_type == "sn_bridge":
+        acc["sn_bridge_alpha0_num"] = z
+        acc["sn_bridge_alpha0_den"] = z
+        acc["sn_bridge_eff_w_num"] = z
+        acc["sn_bridge_eff_w_den"] = z
     if off_policy_mask_threshold is not None:
         acc["off_policy_keep_num"] = z
         acc["off_policy_keep_den"] = z
@@ -213,6 +224,13 @@ def _finalize_grpo_chunk_metrics(
         other_metrics["cispo_clip_ratio"] = acc["cispo_clip_num"] / jnp.maximum(acc["cispo_clip_den"], 1.0)
     elif loss_type == "dppo" and dppo_divergence_type is not None:
         other_metrics["dppo_mask_ratio/overall_mean"] = acc["dppo_mask_num"] / jnp.maximum(acc["dppo_mask_den"], 1.0)
+    elif loss_type == "sn_bridge":
+        other_metrics["sn_bridge/alpha_0_mean"] = acc["sn_bridge_alpha0_num"] / jnp.maximum(
+            acc["sn_bridge_alpha0_den"], 1.0
+        )
+        other_metrics["sn_bridge/eff_weight_mean"] = acc["sn_bridge_eff_w_num"] / jnp.maximum(
+            acc["sn_bridge_eff_w_den"], 1.0
+        )
     if off_policy_mask_threshold is not None:
         other_metrics["off_policy_keep_ratio"] = acc["off_policy_keep_num"] / jnp.maximum(
             acc["off_policy_keep_den"], 1.0
@@ -275,6 +293,8 @@ def _slice_grpo_chunk(
         ),
         "sampling_topk_indices": slice_leading_axis(prepared["sampling_topk_indices"], start, size, dynamic=dynamic),
         "sampling_topk_logps": slice_leading_axis(prepared["sampling_topk_logps"], start, size, dynamic=dynamic),
+        "sn_bridge_shadow_ids": slice_leading_axis(prepared["sn_bridge_shadow_ids"], start, size, dynamic=dynamic),
+        "sn_bridge_shadow_deltas": slice_leading_axis(prepared["sn_bridge_shadow_deltas"], start, size, dynamic=dynamic),
         "importance_sampling_ratio": slice_leading_axis(
             prepared["importance_sampling_ratio"], start, size, dynamic=dynamic
         ),
@@ -1307,6 +1327,185 @@ def get_per_token_logps_and_topk(
     return token_log_probs.astype(logits.dtype), topk_indices, topk_logps.astype(logits.dtype)
 
 
+def get_per_token_logps_and_sn_bridge_shadows(
+    model,
+    input_ids,
+    attention_mask,
+    prompt_length: int,
+    rng_key: jax.Array,
+    *,
+    num_shadows: int = 8,
+    temperature: float = 1.0,
+    model_kwargs=None,
+    logprob_vocab_chunk_size: int | None = None,
+    vocab_shard_stage: int | None = None,
+):
+    """Return behavior-policy per-token log-probs plus SN-Bridge shadow tokens and logit deltas.
+
+    Uses ``apply_lm_head=False`` and sequence-chunked LM-head projection whenever the model
+    exposes ``lmhead_chunksize`` so long-context rollouts never materialize ``[B, T, V]``.
+    """
+    model_kwargs = compact_generation_model_kwargs(
+        normalize_generation_model_kwargs(model_kwargs, model_callable=getattr(model, "forward", model)),
+    )
+    model_kwargs = prepare_generation_model_kwargs_for_call(
+        model_kwargs,
+        target_sequence_length=input_ids.shape[-1],
+        prompt_length=prompt_length,
+    )
+    model_kwargs = _maybe_extend_inputs_embeds_for_scoring(
+        model,
+        input_ids,
+        model_kwargs,
+        prompt_length=prompt_length,
+    )
+    call_kwargs = {
+        "attention_mask": attention_mask,
+        **model_kwargs,
+    }
+    if model_kwargs.get("inputs_embeds", None) is None:
+        call_kwargs["input_ids"] = input_ids
+    lmhead_chunksize = resolve_lmhead_chunksize(model)
+    if lmhead_chunksize is not None:
+        call_kwargs["apply_lm_head"] = False
+    with capture_loop_aux_states(False):
+        outputs = model(**call_kwargs)
+    targets = input_ids[:, prompt_length:]
+    if outputs.logits is None and lmhead_chunksize is not None:
+        hidden_states = outputs.last_hidden_state
+        if hidden_states is None:
+            raise TypeError(
+                f"{type(model).__name__} was called with `apply_lm_head=False` but did not return `last_hidden_state`."
+            )
+        hidden_states = hidden_states[:, prompt_length - 1 : -1, :]
+        return sample_sn_bridge_shadows_and_logps_from_hidden_states(
+            model,
+            hidden_states,
+            targets,
+            rng_key=rng_key,
+            token_chunk_size=lmhead_chunksize,
+            num_shadows=num_shadows,
+            temperature=temperature,
+            vocab_chunk_size=logprob_vocab_chunk_size,
+            vocab_shard_stage=vocab_shard_stage,
+        )
+    logits = outputs.logits
+    if logits is None:
+        raise TypeError(f"{type(model).__name__} did not return logits.")
+    logits = logits[:, prompt_length - 1 : -1, :]
+    token_log_probs, _ = compute_token_logps_and_entropies_chunked(
+        logits,
+        targets,
+        return_entropy=False,
+        chunk_size=logprob_vocab_chunk_size,
+    )
+    shadow_ids, shadow_deltas = sample_shadow_tokens_and_deltas(
+        logits,
+        targets,
+        rng_key=rng_key,
+        num_shadows=num_shadows,
+        temperature=temperature,
+    )
+    return (
+        jax.lax.stop_gradient(token_log_probs.astype(jnp.float32)),
+        shadow_ids,
+        shadow_deltas,
+    )
+
+
+def get_per_token_sn_bridge_loss_and_logps(
+    model,
+    input_ids,
+    attention_mask,
+    prompt_length: int,
+    shadow_ids: jax.Array,
+    shadow_logp_deltas: jax.Array,
+    advantages: jax.Array,
+    *,
+    gamma: float = 0.5,
+    temperature: float = 1.0,
+    return_logps: bool = False,
+    model_kwargs=None,
+    logprob_vocab_chunk_size: int | None = None,
+    vocab_shard_stage: int | None = None,
+):
+    """Compute per-token SN-Bridge loss (and optional emitted log-probs) for ``grpo_step``.
+
+    When ``lmhead_chunksize`` is configured, projects hidden states in rematerialized sequence
+    chunks and avoids full-vocabulary logit materialization.
+    """
+    model_kwargs = compact_generation_model_kwargs(
+        normalize_generation_model_kwargs(model_kwargs, model_callable=getattr(model, "forward", model)),
+    )
+    model_kwargs = prepare_generation_model_kwargs_for_call(
+        model_kwargs,
+        target_sequence_length=input_ids.shape[-1],
+        prompt_length=prompt_length,
+    )
+    model_kwargs = _maybe_extend_inputs_embeds_for_scoring(
+        model,
+        input_ids,
+        model_kwargs,
+        prompt_length=prompt_length,
+    )
+    call_kwargs = {
+        "attention_mask": attention_mask,
+        **model_kwargs,
+    }
+    if model_kwargs.get("inputs_embeds", None) is None:
+        call_kwargs["input_ids"] = input_ids
+    lmhead_chunksize = resolve_lmhead_chunksize(model)
+    if lmhead_chunksize is not None:
+        call_kwargs["apply_lm_head"] = False
+    with capture_loop_aux_states(False):
+        outputs = model(**call_kwargs)
+    targets = input_ids[:, prompt_length:]
+    if outputs.logits is None and lmhead_chunksize is not None:
+        hidden_states = outputs.last_hidden_state
+        if hidden_states is None:
+            raise TypeError(
+                f"{type(model).__name__} was called with `apply_lm_head=False` but did not return `last_hidden_state`."
+            )
+        hidden_states = hidden_states[:, prompt_length - 1 : -1, :]
+        return compute_sn_bridge_loss_and_logps_from_hidden_states(
+            model,
+            hidden_states,
+            targets,
+            shadow_ids,
+            shadow_logp_deltas,
+            advantages,
+            token_chunk_size=lmhead_chunksize,
+            gamma=gamma,
+            temperature=temperature,
+            return_logps=return_logps,
+            vocab_chunk_size=logprob_vocab_chunk_size,
+            vocab_shard_stage=vocab_shard_stage,
+        )
+    logits = outputs.logits
+    if logits is None:
+        raise TypeError(f"{type(model).__name__} did not return logits.")
+    logits = logits[:, prompt_length - 1 : -1, :]
+    all_ids = jnp.concatenate([targets[..., None], shadow_ids], axis=-1)
+    gathered = jnp.take_along_axis(logits, all_ids, axis=-1).astype(jnp.float32)
+    if float(temperature) != 1.0:
+        gathered = gathered * jnp.asarray(1.0 / float(temperature), dtype=jnp.float32)
+    sn_loss, sn_aux = compute_sn_bridge_per_token_loss(
+        gathered_logits=gathered,
+        shadow_logp_deltas=shadow_logp_deltas,
+        advantages=advantages,
+        gamma=gamma,
+    )
+    token_log_probs = None
+    if return_logps:
+        token_log_probs, _ = compute_token_logps_and_entropies_chunked(
+            logits,
+            targets,
+            return_entropy=False,
+            chunk_size=logprob_vocab_chunk_size,
+        )
+    return sn_loss, token_log_probs, sn_aux
+
+
 def compute_per_token_logps(logits, input_ids, prompt_length):
     """Compute per-token log probabilities in a vectorized way.
 
@@ -1598,6 +1797,8 @@ def grpo_step(
     startup_behavior_tail_fraction_max: float = 0.01,
     prefix_shared_forward: bool = False,
     loop_rltt_aux_weight: float = 0.0,
+    sn_bridge_gamma: float = 0.5,
+    sn_bridge_temperature: float = 1.0,
 ) -> tuple[EasyDeLState, LossMetrics] | LossMetrics:
     """Perform a single GRPO training or evaluation step.
 
@@ -1804,6 +2005,12 @@ def grpo_step(
         sampling_topk_logps = minibatch.get("sampling_topk_logps")
         if sampling_topk_logps is not None and sampling_topk_logps.shape[1] != completion_len:
             sampling_topk_logps = sampling_topk_logps[:, :completion_len]
+        sn_bridge_shadow_ids = minibatch.get("sn_bridge_shadow_ids")
+        if sn_bridge_shadow_ids is not None and sn_bridge_shadow_ids.shape[1] != completion_len:
+            sn_bridge_shadow_ids = sn_bridge_shadow_ids[:, :completion_len]
+        sn_bridge_shadow_deltas = minibatch.get("sn_bridge_shadow_deltas")
+        if sn_bridge_shadow_deltas is not None and sn_bridge_shadow_deltas.shape[1] != completion_len:
+            sn_bridge_shadow_deltas = sn_bridge_shadow_deltas[:, :completion_len]
         completion_token_count = jnp.sum(completion_mask)
         completion_lengths = jnp.sum(completion_mask, axis=1)
         importance_sampling_ratio = minibatch.get("importance_sampling_ratio")
@@ -1850,6 +2057,8 @@ def grpo_step(
             "sampling_per_token_logps": sampling_per_token_logps,
             "sampling_topk_indices": sampling_topk_indices,
             "sampling_topk_logps": sampling_topk_logps,
+            "sn_bridge_shadow_ids": sn_bridge_shadow_ids,
+            "sn_bridge_shadow_deltas": sn_bridge_shadow_deltas,
             "completion_token_count": completion_token_count,
             "completion_lengths": completion_lengths,
             "importance_sampling_ratio": importance_sampling_ratio,
@@ -1873,11 +2082,43 @@ def grpo_step(
         chunk_attention_mask = jnp.concatenate([chunk["prompt_mask"], chunk["completion_attention_mask"]], axis=1)
         chunk_model_kwargs = chunk["model_kwargs"]
         chunk_topk_indices = chunk["sampling_topk_indices"]
+        chunk_advantages = chunk["advantages"]
+        chunk_difficulty_weights = chunk["difficulty_weights"]
+        chunk_importance_sampling_ratio = chunk["importance_sampling_ratio"]
 
         with jax.named_scope(scope_root + "/loss_fn/chunked/policy_logps"):
             chunk_current_topk_logps = None
             chunk_aux_per_token_logps: tuple[jax.Array, ...] = ()
-            if dppo_divergence_type in {"topk_tv", "topk_kl"} and chunk_topk_indices is not None:
+            chunk_sn_bridge_loss = None
+            chunk_sn_bridge_aux: dict[str, jax.Array] | None = None
+            if loss_type == "sn_bridge":
+                chunk_shadow_ids = chunk["sn_bridge_shadow_ids"]
+                chunk_shadow_deltas = chunk["sn_bridge_shadow_deltas"]
+                if chunk_shadow_ids is None or chunk_shadow_deltas is None:
+                    raise ValueError(
+                        "`loss_type='sn_bridge'` requires 'sn_bridge_shadow_ids' and 'sn_bridge_shadow_deltas' "
+                        "in the batch."
+                    )
+                need_sn_logps = (
+                    beta != 0.0 or chunk["behavior_per_token_logps"] is not None or off_policy_mask_threshold is not None
+                )
+                chunk_sn_bridge_loss, chunk_per_token_logps, chunk_sn_bridge_aux = (
+                    get_per_token_sn_bridge_loss_and_logps(
+                        module,
+                        chunk_input_ids,
+                        chunk_attention_mask,
+                        prompt_len,
+                        chunk_shadow_ids,
+                        chunk_shadow_deltas,
+                        chunk_advantages,
+                        gamma=sn_bridge_gamma,
+                        temperature=sn_bridge_temperature,
+                        return_logps=need_sn_logps,
+                        model_kwargs=chunk_model_kwargs,
+                        logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                    )
+                )
+            elif dppo_divergence_type in {"topk_tv", "topk_kl"} and chunk_topk_indices is not None:
                 chunk_per_token_logps, chunk_current_topk_logps = get_per_token_logps_and_selected_logps(
                     module,
                     chunk_input_ids,
@@ -1910,10 +2151,12 @@ def grpo_step(
         chunk_old_per_token_logps = (
             chunk["old_per_token_logps"]
             if chunk["old_per_token_logps"] is not None
-            else jax.lax.stop_gradient(chunk_per_token_logps)
+            else (jax.lax.stop_gradient(chunk_per_token_logps) if chunk_per_token_logps is not None else None)
         )
         chunk_ref_per_token_logps = (
-            chunk["ref_per_token_logps"] if beta != 0.0 else jnp.zeros_like(chunk_per_token_logps)
+            chunk["ref_per_token_logps"]
+            if beta != 0.0
+            else jnp.zeros_like(chunk_per_token_logps if chunk_per_token_logps is not None else chunk_sn_bridge_loss)
         )
         if beta != 0.0:
             chunk_per_token_kl = _compute_per_token_kl(
@@ -1931,11 +2174,10 @@ def grpo_step(
                 )
                 chunk_per_token_kl = chunk_per_token_kl * chunk_importance_weights
         else:
-            chunk_per_token_kl = jnp.zeros_like(chunk_per_token_logps)
+            chunk_per_token_kl = jnp.zeros_like(
+                chunk_per_token_logps if chunk_per_token_logps is not None else chunk_sn_bridge_loss
+            )
 
-        chunk_advantages = chunk["advantages"]
-        chunk_difficulty_weights = chunk["difficulty_weights"]
-        chunk_importance_sampling_ratio = chunk["importance_sampling_ratio"]
         chunk_behavior_accept = None
         deltas: dict[str, jax.Array] = {}
         if chunk["behavior_per_token_logps"] is not None:
@@ -1959,7 +2201,11 @@ def grpo_step(
             else chunk_old_per_token_logps
         )
         chunk_divergence_mask = None
-        if dppo_divergence_type is not None:
+        coef_1 = None
+        if loss_type == "sn_bridge":
+            assert chunk_sn_bridge_loss is not None and chunk_sn_bridge_aux is not None
+            chunk_per_token_loss = chunk_sn_bridge_loss
+        elif dppo_divergence_type is not None:
             log_ratio = jnp.where(
                 chunk_completion_mask > 0,
                 chunk_per_token_logps - chunk_sampling_per_token_logps,
@@ -1998,7 +2244,11 @@ def grpo_step(
                 importance_sampling_ratio=chunk_importance_sampling_ratio,
             )
 
-        if _apply_rollout_is_ratio_post_hoc(loss_type, chunk_importance_sampling_ratio, chunk_per_token_logps):
+        if _apply_rollout_is_ratio_post_hoc(
+            loss_type,
+            chunk_importance_sampling_ratio,
+            chunk_per_token_logps if chunk_per_token_logps is not None else chunk_per_token_loss,
+        ):
             chunk_per_token_loss = chunk_per_token_loss * jax.lax.stop_gradient(chunk_importance_sampling_ratio)
 
         chunk_off_policy_mask = None
@@ -2112,6 +2362,15 @@ def grpo_step(
             is_masked = (chunk_divergence_mask == 0) & (chunk_completion_mask > 0)
             deltas["dppo_mask_num"], deltas["dppo_mask_den"] = _masked_sum_and_count(
                 is_masked.astype(jnp.float32),
+                chunk_completion_mask,
+            )
+        elif loss_type == "sn_bridge" and chunk_sn_bridge_aux is not None:
+            deltas["sn_bridge_alpha0_num"], deltas["sn_bridge_alpha0_den"] = _masked_sum_and_count(
+                chunk_sn_bridge_aux["alpha_0"].astype(jnp.float32),
+                chunk_completion_mask,
+            )
+            deltas["sn_bridge_eff_w_num"], deltas["sn_bridge_eff_w_den"] = _masked_sum_and_count(
+                chunk_sn_bridge_aux["eff_weight"].astype(jnp.float32),
                 chunk_completion_mask,
             )
 
@@ -2254,6 +2513,8 @@ def grpo_step(
         old_per_token_logps = prepared["old_per_token_logps"]
         sampling_topk_indices = prepared["sampling_topk_indices"]
         sampling_topk_logps = prepared["sampling_topk_logps"]
+        sn_bridge_shadow_ids = prepared["sn_bridge_shadow_ids"]
+        sn_bridge_shadow_deltas = prepared["sn_bridge_shadow_deltas"]
         completion_token_count = prepared["completion_token_count"]
         completion_lengths = prepared["completion_lengths"]
         importance_sampling_ratio = prepared["importance_sampling_ratio"]
@@ -2266,8 +2527,35 @@ def grpo_step(
         entropies = None
         current_topk_logps = None
         aux_per_token_logps: tuple[jax.Array, ...] = ()
+        sn_bridge_loss = None
+        sn_bridge_aux: dict[str, jax.Array] | None = None
         with jax.named_scope(scope_root + "/loss_fn/policy_logps"):
-            if prefix_shared_forward:
+            if loss_type == "sn_bridge":
+                if prefix_shared_forward:
+                    raise NotImplementedError("prefix_shared_forward does not support loss_type='sn_bridge'.")
+                if sn_bridge_shadow_ids is None or sn_bridge_shadow_deltas is None:
+                    raise ValueError(
+                        "`loss_type='sn_bridge'` requires 'sn_bridge_shadow_ids' and 'sn_bridge_shadow_deltas' "
+                        "in the batch."
+                    )
+                need_sn_logps = (
+                    beta != 0.0 or behavior_per_token_logps is not None or off_policy_mask_threshold is not None
+                )
+                sn_bridge_loss, per_token_logps, sn_bridge_aux = get_per_token_sn_bridge_loss_and_logps(
+                    module,
+                    input_ids,
+                    attention_mask,
+                    prompt_len,
+                    sn_bridge_shadow_ids,
+                    sn_bridge_shadow_deltas,
+                    advantages,
+                    gamma=sn_bridge_gamma,
+                    temperature=sn_bridge_temperature,
+                    return_logps=need_sn_logps,
+                    model_kwargs=completion_model_kwargs,
+                    logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                )
+            elif prefix_shared_forward:
                 if (dppo_divergence_type in {"topk_tv", "topk_kl"} and sampling_topk_indices is not None) or (
                     top_entropy_quantile < 1.0
                 ):
@@ -2336,7 +2624,7 @@ def grpo_step(
                     logprob_vocab_chunk_size=logprob_vocab_chunk_size,
                 )
 
-        if old_per_token_logps is None:
+        if old_per_token_logps is None and per_token_logps is not None:
             old_per_token_logps = jax.lax.stop_gradient(per_token_logps)
 
         with jax.named_scope(scope_root + "/loss_fn/kl_to_reference"):
@@ -2358,7 +2646,7 @@ def grpo_step(
                     )
                     per_token_kl = per_token_kl * importance_weights
             else:
-                per_token_kl = jnp.zeros_like(per_token_logps)
+                per_token_kl = jnp.zeros_like(per_token_logps if per_token_logps is not None else sn_bridge_loss)
 
         behavior_terms = None
         if behavior_per_token_logps is not None:
@@ -2378,7 +2666,11 @@ def grpo_step(
 
         with jax.named_scope(scope_root + "/loss_fn/policy_objective"):
             dppo_divergence_mask = None
-            if dppo_divergence_type is not None:
+            coef_1 = None
+            if loss_type == "sn_bridge":
+                assert sn_bridge_loss is not None and sn_bridge_aux is not None
+                per_token_loss = sn_bridge_loss
+            elif dppo_divergence_type is not None:
                 sampling_per_token_logps = minibatch.get("sampling_per_token_logps")
                 if sampling_per_token_logps is None:
                     sampling_per_token_logps = old_per_token_logps
@@ -2419,7 +2711,11 @@ def grpo_step(
                     entropy_mask=entropy_mask,
                 )
 
-        if _apply_rollout_is_ratio_post_hoc(loss_type, importance_sampling_ratio, per_token_logps):
+        if _apply_rollout_is_ratio_post_hoc(
+            loss_type,
+            importance_sampling_ratio,
+            per_token_logps if per_token_logps is not None else per_token_loss,
+        ):
             per_token_loss = per_token_loss * jax.lax.stop_gradient(importance_sampling_ratio)
 
         off_policy_mask = None
@@ -2511,7 +2807,9 @@ def grpo_step(
 
         other_metrics: dict[str, jax.Array] = {
             "mean_entropy": (
-                masked_mean(entropies) if entropies is not None else jnp.array(jnp.nan, dtype=per_token_logps.dtype)
+                masked_mean(entropies)
+                if entropies is not None
+                else jnp.array(jnp.nan, dtype=per_token_logps.dtype if per_token_logps is not None else jnp.float32)
             ),
             "advantages": jnp.mean(advantages),
         }
@@ -2538,6 +2836,9 @@ def grpo_step(
         elif loss_type == "dppo" and dppo_divergence_mask is not None:
             is_masked = (dppo_divergence_mask == 0) & (completion_mask > 0)
             other_metrics["dppo_mask_ratio/overall_mean"] = masked_mean(is_masked.astype(jnp.float32))
+        elif loss_type == "sn_bridge" and sn_bridge_aux is not None:
+            other_metrics["sn_bridge/alpha_0_mean"] = masked_mean(sn_bridge_aux["alpha_0"].astype(jnp.float32))
+            other_metrics["sn_bridge/eff_weight_mean"] = masked_mean(sn_bridge_aux["eff_weight"].astype(jnp.float32))
         if off_policy_mask is not None:
             other_metrics["off_policy_keep_ratio"] = jnp.mean(off_policy_mask)
         if loop_rltt_aux_weight > 0.0:
@@ -2688,6 +2989,8 @@ def _grpo_scheduled_loss_cache_key(call) -> tuple[tp.Any, ...]:
             "startup_behavior_tail_fraction_max",
             "prefix_shared_forward",
             "loop_rltt_aux_weight",
+            "sn_bridge_gamma",
+            "sn_bridge_temperature",
         ),
         object_fields=("loss_config", "learning_rate_fn", "straight_through_emulator"),
     )
@@ -2700,7 +3003,14 @@ def _grpo_scheduled_weighted(call) -> bool:
     """Whether the scheduled GRPO call weights its microbatches by their loss denominators."""
     if "difficulty_weights" in call.batch:
         return True
-    return call.schedule is not None and call.get("loss_type") in {"bnpo", "cispo", "dapo", "vespo", "dppo"}
+    return call.schedule is not None and call.get("loss_type") in {
+        "bnpo",
+        "cispo",
+        "dapo",
+        "vespo",
+        "dppo",
+        "sn_bridge",
+    }
 
 
 def _grpo_local_denominator_correction(denominator: jax.Array) -> jax.Array:
@@ -2816,6 +3126,8 @@ def _make_grpo_scheduled_loss(call):
     off_policy_k3_threshold = call.get("off_policy_k3_threshold", None)
     prefix_shared_forward = call.get("prefix_shared_forward", False)
     loop_rltt_aux_weight = call.get("loop_rltt_aux_weight", 0.0)
+    sn_bridge_gamma = call.get("sn_bridge_gamma", 0.5)
+    sn_bridge_temperature = call.get("sn_bridge_temperature", 1.0)
     # With an update gate configured the loss also returns additive gate sums as aux; the
     # adapter's ``finalize_aux`` turns them into the scheduled update gate.
     gated = _grpo_update_gate_active(call)
@@ -2879,6 +3191,8 @@ def _make_grpo_scheduled_loss(call):
                 off_policy_k3_threshold=off_policy_k3_threshold,
                 prefix_shared_forward=prefix_shared_forward,
                 loop_rltt_aux_weight=loop_rltt_aux_weight,
+                sn_bridge_gamma=sn_bridge_gamma,
+                sn_bridge_temperature=sn_bridge_temperature,
             )
             loss = metrics.loss
             denominator = None

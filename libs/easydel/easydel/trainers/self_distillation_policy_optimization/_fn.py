@@ -41,6 +41,7 @@ import typing as tp
 
 import jax
 import optax  # pyright: ignore[reportMissingTypeStubs]
+from jax import lax
 from jax import numpy as jnp
 from jax.sharding import PartitionSpec
 from spectrax import with_sharding_constraint
@@ -48,6 +49,7 @@ from spectrax import with_sharding_constraint
 from easydel.infra.base_state import EasyDeLState
 from easydel.infra.loss_utils import LossConfig, LossMetrics
 
+from .._logprob_utils import resolve_lmhead_chunksize, resolve_lmhead_projection_module
 from ..group_relative_policy_optimization._fn import _global_token_normalizer, get_per_token_logps
 from ..training_utils import (
     make_assertions_and_get_sizes,
@@ -240,6 +242,160 @@ def _full_vocab_sdpo_loss(
         per_token,
         _gather_token_logps(student_log_probs, completion_ids),
         _gather_token_logps(teacher_log_probs, completion_ids),
+    )
+
+
+def _full_vocab_sdpo_loss_from_models(
+    *,
+    student_module: tp.Any,
+    teacher_module: tp.Any,
+    student_input_ids: jax.Array,
+    student_attn_mask: jax.Array,
+    prompt_len: int,
+    teacher_ids: jax.Array,
+    teacher_mask: jax.Array,
+    actual_teacher_prompt_length: int,
+    completion_ids: jax.Array,
+    distillation_type: str,
+    distillation_topk: int | None,
+    distillation_add_tail: bool,
+    distillation_clip: float | None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Compute full-vocabulary or top-k SDPO loss with optional LM-head sequence chunking.
+
+    When ``config.lmhead_chunksize`` is configured and both student and teacher
+    expose ``compute_lm_logits``, runs both backbones with ``apply_lm_head=False``
+    and streams LM-head projection + divergence in rematerialized sequence chunks
+    so long-context (e.g. 32K-64K) full-logit/top-k SDPO/SDFT never materializes
+    full ``[batch, seq_len, vocab_size]`` logits.
+    """
+    lmhead_chunksize = resolve_lmhead_chunksize(student_module)
+    student_proj = resolve_lmhead_projection_module(student_module)
+    teacher_proj = resolve_lmhead_projection_module(teacher_module)
+    seq_len = int(completion_ids.shape[1])
+
+    if (
+        lmhead_chunksize is not None
+        and student_proj is not None
+        and teacher_proj is not None
+        and seq_len > 0
+        and lmhead_chunksize < seq_len
+    ):
+        student_outputs = student_module(
+            input_ids=student_input_ids,
+            attention_mask=student_attn_mask,
+            apply_lm_head=False,
+        )
+        teacher_outputs = teacher_module(
+            input_ids=teacher_ids,
+            attention_mask=teacher_mask,
+            apply_lm_head=False,
+        )
+        student_hidden = student_outputs.last_hidden_state
+        teacher_hidden = teacher_outputs.last_hidden_state
+        if student_hidden is None or teacher_hidden is None:
+            raise TypeError(
+                f"{type(student_module).__name__} was called with `apply_lm_head=False` "
+                "for chunked full-logit SDPO but did not return `last_hidden_state`."
+            )
+        student_hidden = student_hidden[:, prompt_len - 1 : -1, :]
+        teacher_hidden = jax.lax.stop_gradient(teacher_hidden[:, actual_teacher_prompt_length - 1 : -1, :])
+
+        s_lm_head_fn = (
+            student_proj.make_lm_head_fn()
+            if hasattr(student_proj, "make_lm_head_fn")
+            else student_proj.compute_lm_logits
+        )
+        t_lm_head_fn = (
+            teacher_proj.make_lm_head_fn()
+            if hasattr(teacher_proj, "make_lm_head_fn")
+            else teacher_proj.compute_lm_logits
+        )
+        s_has_prepare = hasattr(student_proj, "prepare_lm_head_inputs")
+        t_has_prepare = hasattr(teacher_proj, "prepare_lm_head_inputs")
+
+        def _score_chunk(
+            chunk_s_hidden: jax.Array,
+            chunk_t_hidden: jax.Array,
+            chunk_targets: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            if s_has_prepare:
+                chunk_s_hidden = student_proj.prepare_lm_head_inputs(chunk_s_hidden)
+            if t_has_prepare:
+                chunk_t_hidden = teacher_proj.prepare_lm_head_inputs(chunk_t_hidden)
+            chunk_s_logits = s_lm_head_fn(chunk_s_hidden)
+            chunk_t_logits = jax.lax.stop_gradient(t_lm_head_fn(chunk_t_hidden))
+            return _full_vocab_sdpo_loss(
+                student_logits=chunk_s_logits,
+                teacher_logits=chunk_t_logits,
+                completion_ids=chunk_targets,
+                distillation_type=distillation_type,
+                distillation_topk=distillation_topk,
+                distillation_add_tail=distillation_add_tail,
+                distillation_clip=distillation_clip,
+            )
+
+        _score_chunk = jax.checkpoint(_score_chunk, prevent_cse=False)
+
+        batch_size = int(completion_ids.shape[0])
+        chunk_size = max(1, min(int(lmhead_chunksize), seq_len))
+        num_full_chunks = seq_len // chunk_size
+        tail = seq_len % chunk_size
+
+        out_loss = jnp.zeros((batch_size, seq_len), dtype=jnp.float32)
+        out_s_logps = jnp.zeros((batch_size, seq_len), dtype=jnp.float32)
+        out_t_logps = jnp.zeros((batch_size, seq_len), dtype=jnp.float32)
+
+        def _write_chunk(
+            start: int | jax.Array,
+            length: int,
+            carry: tuple[jax.Array, jax.Array, jax.Array],
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            cur_loss, cur_s_lp, cur_t_lp = carry
+            c_s_h = lax.dynamic_slice_in_dim(student_hidden, start, length, axis=1)
+            c_t_h = lax.dynamic_slice_in_dim(teacher_hidden, start, length, axis=1)
+            c_ids = lax.dynamic_slice_in_dim(completion_ids, start, length, axis=1)
+            c_loss, c_s_lp, c_t_lp = _score_chunk(c_s_h, c_t_h, c_ids)
+            return (
+                lax.dynamic_update_slice(cur_loss, c_loss.astype(jnp.float32), (0, start)),
+                lax.dynamic_update_slice(cur_s_lp, c_s_lp.astype(jnp.float32), (0, start)),
+                lax.dynamic_update_slice(cur_t_lp, c_t_lp.astype(jnp.float32), (0, start)),
+            )
+
+        carry = (out_loss, out_s_logps, out_t_logps)
+        if num_full_chunks > 0:
+            carry = lax.fori_loop(
+                0,
+                num_full_chunks,
+                lambda i, c: _write_chunk(i * chunk_size, chunk_size, c),
+                carry,
+            )
+        if tail > 0:
+            carry = _write_chunk(num_full_chunks * chunk_size, tail, carry)
+        return carry
+
+    student_logits = _completion_logits(
+        student_module,
+        student_input_ids,
+        student_attn_mask,
+        prompt_len,
+    )
+    teacher_logits = jax.lax.stop_gradient(
+        _completion_logits(
+            teacher_module,
+            teacher_ids,
+            teacher_mask,
+            actual_teacher_prompt_length,
+        )
+    )
+    return _full_vocab_sdpo_loss(
+        student_logits=student_logits,
+        teacher_logits=teacher_logits,
+        completion_ids=completion_ids,
+        distillation_type=distillation_type,
+        distillation_topk=distillation_topk,
+        distillation_add_tail=distillation_add_tail,
+        distillation_clip=distillation_clip,
     )
 
 
@@ -512,25 +668,16 @@ def sdpo_step(
         chunk_student_input_ids = jnp.concatenate([chunk["prompt_ids"], chunk_completion_ids], axis=1)
         chunk_student_attn_mask = jnp.concatenate([chunk["prompt_mask"], chunk["completion_attn_mask"]], axis=1)
         if use_full_vocab_loss:
-            with jax.named_scope(scope_root + "/loss_fn/chunked/full_vocab_logits"):
-                chunk_student_logits = _completion_logits(
-                    module,
-                    chunk_student_input_ids,
-                    chunk_student_attn_mask,
-                    prompt_len,
-                )
-                chunk_teacher_logits = jax.lax.stop_gradient(
-                    _completion_logits(
-                        teacher_module,
-                        chunk["teacher_ids"],
-                        chunk["teacher_mask"],
-                        actual_teacher_prompt_length,
-                    )
-                )
             with jax.named_scope(scope_root + "/loss_fn/chunked/full_vocab_sdpo_loss"):
-                chunk_per_token_loss, chunk_student_logps, chunk_teacher_logps = _full_vocab_sdpo_loss(
-                    student_logits=chunk_student_logits,
-                    teacher_logits=chunk_teacher_logits,
+                chunk_per_token_loss, chunk_student_logps, chunk_teacher_logps = _full_vocab_sdpo_loss_from_models(
+                    student_module=module,
+                    teacher_module=teacher_module,
+                    student_input_ids=chunk_student_input_ids,
+                    student_attn_mask=chunk_student_attn_mask,
+                    prompt_len=prompt_len,
+                    teacher_ids=chunk["teacher_ids"],
+                    teacher_mask=chunk["teacher_mask"],
+                    actual_teacher_prompt_length=actual_teacher_prompt_length,
                     completion_ids=chunk_completion_ids,
                     distillation_type=distillation_type,
                     distillation_topk=distillation_topk,
@@ -681,25 +828,16 @@ def sdpo_step(
         student_input_ids = jnp.concatenate([prompt_ids, completion_ids], axis=1)
         student_attn_mask = jnp.concatenate([prompt_mask, completion_attn_mask], axis=1)
         if use_full_vocab_loss:
-            with jax.named_scope(scope_root + "/loss_fn/full_vocab_logits"):
-                student_logits = _completion_logits(
-                    module,
-                    student_input_ids,
-                    student_attn_mask,
-                    prompt_len,
-                )
-                teacher_logits = jax.lax.stop_gradient(
-                    _completion_logits(
-                        teacher_module,
-                        teacher_ids,
-                        teacher_mask,
-                        actual_teacher_prompt_length,
-                    )
-                )
             with jax.named_scope(scope_root + "/loss_fn/full_vocab_sdpo_loss"):
-                per_token_loss, student_logps, teacher_logps = _full_vocab_sdpo_loss(
-                    student_logits=student_logits,
-                    teacher_logits=teacher_logits,
+                per_token_loss, student_logps, teacher_logps = _full_vocab_sdpo_loss_from_models(
+                    student_module=module,
+                    teacher_module=teacher_module,
+                    student_input_ids=student_input_ids,
+                    student_attn_mask=student_attn_mask,
+                    prompt_len=prompt_len,
+                    teacher_ids=teacher_ids,
+                    teacher_mask=teacher_mask,
+                    actual_teacher_prompt_length=actual_teacher_prompt_length,
                     completion_ids=completion_ids,
                     distillation_type=distillation_type,
                     distillation_topk=distillation_topk,
