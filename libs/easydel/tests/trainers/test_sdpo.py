@@ -528,5 +528,195 @@ class TestSDPOPromptGuard:
         assert int(jnp.sum(new_mask[1])) == 2
 
 
+class TestSDPOChunkedFullVocab:
+    """Verify LM-head sequence-chunked full-vocab/top-k SDPO parity vs dense logits."""
+
+    @pytest.mark.parametrize(
+        ("distillation_type", "distillation_topk", "distillation_add_tail"),
+        [
+            ("jsd", None, False),
+            ("kl", None, False),
+            ("jsd", 4, True),
+            ("kl", 4, True),
+        ],
+    )
+    def test_chunked_matches_dense_value_and_grad(
+        self,
+        distillation_type: str,
+        distillation_topk: int | None,
+        distillation_add_tail: bool,
+    ):
+        key = jax.random.PRNGKey(17)
+        k1, k2, k3, k4 = jax.random.split(key, 4)
+        vocab_size, hidden_dim = 12, 8
+        batch_size, prompt_len, teacher_prompt_len, comp_len = 2, 3, 5, 7
+
+        s_emb = jax.random.normal(k1, (vocab_size, hidden_dim), dtype=jnp.float32) * 0.5
+        s_head = jax.random.normal(k2, (hidden_dim, vocab_size), dtype=jnp.float32) * 0.5
+        t_emb = jax.random.normal(k3, (vocab_size, hidden_dim), dtype=jnp.float32) * 0.5
+        t_head = jax.random.normal(k4, (hidden_dim, vocab_size), dtype=jnp.float32) * 0.5
+
+        student_ids = jax.random.randint(k1, (batch_size, prompt_len + comp_len), 0, vocab_size)
+        teacher_ids = jax.random.randint(k2, (batch_size, teacher_prompt_len + comp_len), 0, vocab_size)
+        completion_ids = student_ids[:, prompt_len:]
+        student_mask = jnp.ones_like(student_ids)
+        teacher_mask = jnp.ones_like(teacher_ids)
+
+        class _ToyLM:
+            def __init__(self, emb, head, chunksize):
+                self.emb = emb
+                self.head = head
+                self.config = SimpleNamespace(lmhead_chunksize=chunksize)
+
+            def compute_lm_logits(self, hidden):
+                return hidden @ self.head
+
+            def __call__(self, input_ids, attention_mask, apply_lm_head=True):
+                del attention_mask
+                hidden = self.emb[input_ids]
+                if not apply_lm_head:
+                    return SimpleNamespace(logits=None, last_hidden_state=hidden)
+                return SimpleNamespace(logits=self.compute_lm_logits(hidden), last_hidden_state=hidden)
+
+        def _run(params, chunksize):
+            emb, head = params
+            student = _ToyLM(emb, head, chunksize=chunksize)
+            teacher = _ToyLM(t_emb, t_head, chunksize=chunksize)
+            loss_tok, s_lp, t_lp = sdpo_fn._full_vocab_sdpo_loss_from_models(
+                student_module=student,
+                teacher_module=teacher,
+                student_input_ids=student_ids,
+                student_attn_mask=student_mask,
+                prompt_len=prompt_len,
+                teacher_ids=teacher_ids,
+                teacher_mask=teacher_mask,
+                actual_teacher_prompt_length=teacher_prompt_len,
+                completion_ids=completion_ids,
+                distillation_type=distillation_type,
+                distillation_topk=distillation_topk,
+                distillation_add_tail=distillation_add_tail,
+                distillation_clip=2.0,
+            )
+            return jnp.mean(loss_tok), (loss_tok, s_lp, t_lp)
+
+        (dense_val, dense_aux), dense_grads = jax.value_and_grad(_run, has_aux=True)((s_emb, s_head), None)
+        (chunk_val, chunk_aux), chunk_grads = jax.value_and_grad(_run, has_aux=True)((s_emb, s_head), 3)
+
+        assert jnp.allclose(chunk_val, dense_val, atol=1e-5, rtol=1e-5)
+        for c_arr, d_arr in zip(chunk_aux, dense_aux, strict=True):
+            assert jnp.allclose(c_arr, d_arr, atol=1e-5, rtol=1e-5)
+        for c_g, d_g in zip(chunk_grads, dense_grads, strict=True):
+            assert jnp.allclose(c_g, d_g, atol=1e-5, rtol=1e-5)
+
+
+class TestSDPORefLogpsAndBuffering:
+    """Verify ref-logp positional pjit compilation/chunking and steps_per_generation buffering."""
+
+    def test_refmodel_logps_chunked_call_and_buffered_reuse(self):
+        trainer = object.__new__(SDPOTrainer)
+        trainer.arguments = SDPOConfig(
+            max_prompt_length=3,
+            max_completion_length=4,
+            max_feedback_length=2,
+            beta=0.1,
+            ref_logps_chunk_size=2,
+            total_batch_size=2,
+            num_generations=2,
+            steps_per_generation=2,
+        )
+        trainer.num_generations = 2
+        trainer.steps_per_generation = 2
+        trainer.num_iterations = 1
+        trainer.ref_logps_chunk_size = 2
+        trainer._effective_feedback_length = 2
+        trainer.teacher_prompt_length = 5
+        trainer._pad_token_id = 0
+        trainer._eos_token_id = [1]
+        trainer.train_is_conversational = False
+        trainer.eval_is_conversational = False
+        trainer.feedback_func = None
+        trainer.reward_funcs = [lambda completions, **kw: [0.0 for _ in completions]]
+        trainer.reward_processing_classes = [None]
+        trainer.reward_func_names = ["zero"]
+        trainer.reward_weights = jnp.asarray([1.0], dtype=jnp.float32)
+        trainer.ref_state = SimpleNamespace(graphstate="gs", graphother="go")
+        trainer._buffered_grpo_batch = None
+        trainer._buffered_grpo_queue = []
+        trainer._buffered_grpo_remaining = 0
+        trainer._grpo_active_reuse_span = 1
+        trainer._grpo_fetch_cycle_pos = 0
+        trainer._pending_grpo_step_rows = None
+
+        rollout_calls = 0
+
+        def _fake_rollout(input_ids, attention_mask, **kw):
+            nonlocal rollout_calls
+            del kw
+            rollout_calls += 1
+            b = int(input_ids.shape[0])
+            comp = jnp.full((b * 2, 4), 5, dtype=jnp.int32)
+            rep_p = input_ids.repeat(2, axis=0)
+            return SimpleNamespace(
+                sequences=jnp.concatenate([rep_p, comp], axis=1),
+                prompt_ids=input_ids,
+                prompt_mask=attention_mask,
+                completion_ids=comp,
+                completion_mask=jnp.ones((b * 2, 4), dtype=jnp.int32),
+                completion_prompts=["p"] * (b * 2),
+                raw_text=["ans"] * (b * 2),
+                text=["ans"] * (b * 2),
+                reasoning=None,
+                tool_calls=None,
+            )
+
+        ref_chunk_shapes: list[tuple[tuple[int, int], int]] = []
+
+        def _fake_compute_ref(gs, go, ids, mask, prompt_length=None):
+            assert gs == "gs" and go == "go"
+            assert mask.shape == ids.shape
+            ref_chunk_shapes.append((tuple(ids.shape), int(prompt_length)))
+            return jnp.full((ids.shape[0], ids.shape[1] - int(prompt_length)), -0.5, dtype=jnp.float32)
+
+        trainer._apply_user_data_collator = lambda b: b
+        trainer._extract_reward_batch_sidechannels = lambda b: {}
+        trainer._purify_batch = lambda b: b
+        trainer.rollout = _fake_rollout
+        trainer._make_attn_mask = lambda x: jnp.ones_like(x)
+        trainer._tokenize_feedback_separators = lambda fb: (
+            jnp.zeros((len(fb), 2), dtype=jnp.int32),
+            jnp.zeros((len(fb), 2), dtype=jnp.int32),
+        )
+        trainer.compute_refmodel_logps = _fake_compute_ref
+        trainer._all_gather = lambda x: x
+        trainer._log_training_generations_to_wandb = lambda **kw: None
+
+        raw_batch = {
+            "input_ids": jnp.arange(12, dtype=jnp.int32).reshape(4, 3) + 2,
+            "attention_mask": jnp.ones((4, 3), dtype=jnp.int32),
+        }
+        first_batch, first_metrics = trainer._preprocess_batch_input(state=None, batch=raw_batch, is_train=True)
+        # 8 completions split into 4 chunks of 2 with prompt_length=3.
+        assert ref_chunk_shapes == [((2, 7), 3)] * 4
+        assert rollout_calls == 1
+        assert first_metrics["generation_reused"] == 0
+        assert first_metrics["generation_reuse_remaining"] == 1
+        assert first_batch["prompt_ids"].shape == (2, 3)
+        assert first_batch["completion_ids"].shape == (4, 4)
+        assert first_batch["teacher_ids"].shape == (4, 9)
+        assert first_batch["ref_per_token_logps"].shape == (4, 4)
+        assert int(first_batch["num_items_in_batch"]) == 16
+
+        # Second step consumes buffered slice without triggering another rollout or ref-logp sweep.
+        second_batch, second_metrics = trainer._preprocess_batch_input(state=None, batch=raw_batch, is_train=True)
+        assert rollout_calls == 1
+        assert len(ref_chunk_shapes) == 4
+        assert second_metrics["generation_reused"] == 1
+        assert second_metrics["generation_reuse_remaining"] == 0
+        assert second_batch["prompt_ids"].shape == (2, 3)
+        assert second_batch["teacher_ids"].shape == (4, 9)
+        assert jnp.array_equal(second_batch["prompt_ids"], raw_batch["input_ids"][2:4])
+        assert int(second_batch["num_items_in_batch"]) == 16
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -349,7 +349,7 @@ class GRPOConfig(TrainingArguments):
         metadata={
             "help": (
                 "Loss variant to use. One of ['grpo', 'bnpo', 'dr_grpo', 'dapo', 'cispo', 'sapo', 'luspo', "
-                "'vespo', 'gmpo']."
+                "'vespo', 'dppo', 'gmpo', 'sn_bridge']."
             )
         },
     )
@@ -389,6 +389,19 @@ class GRPOConfig(TrainingArguments):
     vespo_lambda_neg: float = field(
         default=2.0,
         metadata={"help": "VESPO gamma-weight decay for negative advantages."},
+    )
+    sn_bridge_gamma: float = field(
+        default=0.5,
+        metadata={
+            "help": (
+                "Geometric bridge temperature in [0.0, 1.0] for loss_type='sn_bridge'. "
+                "0.5 is the Hellinger geometric bridge default."
+            )
+        },
+    )
+    sn_bridge_num_shadows: int = field(
+        default=8,
+        metadata={"help": "Number of i.i.d. shadow tokens M >= 1 sampled per position for loss_type='sn_bridge'."},
     )
     importance_sampling_level: str = field(
         default="token",
@@ -844,12 +857,35 @@ class GRPOConfig(TrainingArguments):
             self.generation_temperature = self.temperature
 
         self.loss_type = self.loss_type.lower() if isinstance(self.loss_type, str) else self.loss_type
-        if self.loss_type not in {"grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo", "vespo", "dppo", "gmpo"}:
+        if self.loss_type not in {
+            "grpo",
+            "bnpo",
+            "dr_grpo",
+            "dapo",
+            "cispo",
+            "sapo",
+            "luspo",
+            "vespo",
+            "dppo",
+            "gmpo",
+            "sn_bridge",
+        }:
             raise ValueError(
                 "`loss_type` must be one of 'grpo', 'bnpo', 'dr_grpo', 'dapo', 'cispo', 'sapo', "
-                "'luspo', 'vespo', 'dppo', or 'gmpo'. "
+                "'luspo', 'vespo', 'dppo', 'gmpo', or 'sn_bridge'. "
                 f"Got {self.loss_type!r}."
             )
+        if not (0.0 <= float(self.sn_bridge_gamma) <= 1.0):
+            raise ValueError(f"`sn_bridge_gamma` must lie in [0.0, 1.0]; got {self.sn_bridge_gamma}.")
+        if int(self.sn_bridge_num_shadows) < 1:
+            raise ValueError(f"`sn_bridge_num_shadows` must be >= 1; got {self.sn_bridge_num_shadows}.")
+        if self.loss_type == "sn_bridge":
+            if self.prefix_shared_forward:
+                raise ValueError("`loss_type='sn_bridge'` does not support `prefix_shared_forward=True`.")
+            if self.top_entropy_quantile < 1.0:
+                raise ValueError("`loss_type='sn_bridge'` requires `top_entropy_quantile == 1.0`.")
+            if float(self.loop_rltt_aux_weight) > 0.0:
+                raise ValueError("`loss_type='sn_bridge'` does not support `loop_rltt_aux_weight > 0`.")
         if self.loss_type == "gmpo":
             level = self.importance_sampling_level.lower() if isinstance(self.importance_sampling_level, str) else None
             if level != "token":
