@@ -811,7 +811,7 @@ class GRPOTrainer(PolicyGradientTrainer):
         self, *, action_texts: list[str], tool_calls: list[object | None]
     ) -> dict[str, list[object]] | None:
         """Step opt-in environments with generated completions."""
-        if self.environment_factory is None:
+        if getattr(self, "environment_factory", None) is None:
             return None
         observations, rewards, terminated, truncated, infos = [], [], [], [], []
         for idx, action_text in enumerate(action_texts):

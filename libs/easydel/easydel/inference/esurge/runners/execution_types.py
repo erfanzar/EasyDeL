@@ -131,10 +131,12 @@ class BatchMetadata:
         valid_pos = live & (handoff_positions >= 0) & (handoff_positions < buf_len)
         target_positions = jnp.where(valid_pos, handoff_positions, buf_len)
         input_ids_buf = jnp.asarray(self.input_ids_buf)
-        return input_ids_buf.at[target_positions].set(
-            jnp.asarray(self.input_token_handoff_ids, dtype=input_ids_buf.dtype),
-            mode="drop",
-        )
+        handoff_ids = jnp.asarray(self.input_token_handoff_ids, dtype=input_ids_buf.dtype)
+        if hasattr(input_ids_buf, "at"):
+            return input_ids_buf.at[target_positions].set(handoff_ids, mode="drop")
+        out = input_ids_buf.copy()
+        out[handoff_positions[valid_pos]] = handoff_ids[valid_pos]
+        return out
 
     @property
     def query_start_loc(self) -> jax.Array:
