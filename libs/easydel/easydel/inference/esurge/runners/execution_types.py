@@ -130,8 +130,9 @@ class BatchMetadata:
         handoff_positions = self.input_token_handoff_positions - offset
         valid_pos = live & (handoff_positions >= 0) & (handoff_positions < buf_len)
         target_positions = jnp.where(valid_pos, handoff_positions, buf_len)
-        return self.input_ids_buf.at[target_positions].set(
-            self.input_token_handoff_ids.astype(self.input_ids_buf.dtype),
+        input_ids_buf = jnp.asarray(self.input_ids_buf)
+        return input_ids_buf.at[target_positions].set(
+            jnp.asarray(self.input_token_handoff_ids, dtype=input_ids_buf.dtype),
             mode="drop",
         )
 

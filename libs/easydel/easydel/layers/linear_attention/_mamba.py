@@ -331,13 +331,13 @@ class Mamba1Mixer(spx.Module):
         if config.time_step_init_scheme == "constant":
             init_kernel_dt = jax.nn.initializers.constant(dt_init_std, dtype=param_dtype)
         elif config.time_step_init_scheme == "random":
-            init_kernel_dt = lambda key, shape, dt=param_dtype: (  # noqa: E731
-                jax.nn.initializers.uniform(scale=dt_init_std * 2, dtype=param_dtype)(key, shape, dt) - dt_init_std
+            init_kernel_dt = lambda key, shape, dtype=param_dtype: (  # noqa: E731
+                jax.nn.initializers.uniform(scale=dt_init_std * 2, dtype=param_dtype)(key, shape, dtype) - dt_init_std
             )
         else:
             init_kernel_dt = jax.nn.initializers.normal(config.initializer_range, param_dtype)
 
-        def init_bias_dt(key, shape, dt=param_dtype):
+        def init_bias_dt(key, shape, dtype=param_dtype):
             v = jax.lax.clamp(
                 config.time_step_floor,
                 jnp.exp(
@@ -347,7 +347,7 @@ class Mamba1Mixer(spx.Module):
                 ),
                 config.time_step_max,
             )
-            return (v + jnp.log(-jnp.expm1(-v))).astype(dt)
+            return (v + jnp.log(-jnp.expm1(-v))).astype(dtype)
 
         column_linear = functools.partial(
             ColumnParallelLinear, dtype=dtype, param_dtype=param_dtype, precision=precision

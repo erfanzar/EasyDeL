@@ -448,7 +448,8 @@ class GRPOTrainer(PolicyGradientTrainer):
         if not isinstance(model, EasyDeLState):
             effective_selector = (
                 model.trainable_selector
-                if arguments.trainable_selector == "parameters" and model.trainable_selector != "parameters"
+                if arguments.trainable_selector == "parameters"
+                and getattr(model, "trainable_selector", "parameters") != "parameters"
                 else arguments.trainable_selector
             )
             model = model.to_state(trainable_selector=effective_selector)
@@ -863,7 +864,7 @@ class GRPOTrainer(PolicyGradientTrainer):
         }
 
     def _tool_call_loop_enabled(self) -> bool:
-        return bool(self._environment_tools) and self.arguments.max_tool_calling_iterations != 0
+        return bool(getattr(self, "_environment_tools", None)) and self.arguments.max_tool_calling_iterations != 0
 
     def _encode_tool_loop_fragment(self, text: str) -> list[int]:
         processor = self.processing_class

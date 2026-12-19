@@ -418,7 +418,7 @@ class SparseIndexer(BaseIndexer):
             attention_mask = attention_mask & (segment_ids >= 0)
 
         has_explicit_1d = any(v is not None for v in (key_valid_mask, query_positions, key_positions, segment_ids))
-        default_positions = query_positions is None and key_positions is None
+        use_default_positions = query_positions is None and key_positions is None
         eff_q_pos, eff_k_pos, eff_k_valid = query_positions, key_positions, key_valid_mask
         if self.config.kind == IndexerKind.POOL or has_explicit_1d:
             eff_q_pos = (
@@ -459,7 +459,7 @@ class SparseIndexer(BaseIndexer):
                     key_valid_mask=eff_k_valid,
                     segment_ids=segment_ids,
                     key_segment_ids=key_segment_ids,
-                    positions_are_default=default_positions,
+                    positions_are_default=use_default_positions,
                     ordered_1d=ordered_1d,
                     compute_mask=compute_mask,
                     build_dense_visibility=_build_dense_visibility,

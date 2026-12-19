@@ -1606,7 +1606,7 @@ def run_spmd_preference_step(
 
     if not is_train:
         with jax.named_scope(scope_root + "/eval_call"):
-            _, metrics = loss_fn(state.graphstate, batch)
+            _, metrics = loss_fn(getattr(state, "graphstate", None), batch)
         return metrics
 
     with jax.named_scope(scope_root + "/grad_and_minibatch"):
