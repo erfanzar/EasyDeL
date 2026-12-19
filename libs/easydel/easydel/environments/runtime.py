@@ -338,7 +338,8 @@ class _HTTPResponse:
 class _DeadlineRawIO(io.RawIOBase):
     """RawIO adapter over a socket enforcing a single monotonic deadline on every recv."""
 
-    def __init__(self, sock: socket.socket, deadline: float):
+    def __init__(self, owner: _DeadlineSocket, sock: socket.socket, deadline: float):
+        self._owner = owner
         self._sock = sock
         self._deadline = deadline
 
@@ -352,6 +353,11 @@ class _DeadlineRawIO(io.RawIOBase):
         self._sock.settimeout(remaining)
         return self._sock.recv_into(b)
 
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            self._owner._release()
+
 
 class _DeadlineSocket:
     """Socket proxy enforcing one monotonic deadline across sends and ``http.client`` reads."""
@@ -359,9 +365,17 @@ class _DeadlineSocket:
     def __init__(self, sock: socket.socket, deadline: float):
         self._sock = sock
         self._deadline = deadline
+        self._refs = 1
+        self._closed = False
+
+    def _release(self) -> None:
+        self._refs -= 1
+        if self._refs <= 0:
+            self._sock.close()
 
     def makefile(self, mode: str = "rb", buffering: int | None = None) -> tp.Any:
-        raw = _DeadlineRawIO(self._sock, self._deadline)
+        self._refs += 1
+        raw = _DeadlineRawIO(self, self._sock, self._deadline)
         return raw if buffering == 0 else io.BufferedReader(raw, buffer_size=65536)
 
     def sendall(self, data: bytes | bytearray | memoryview) -> None:
@@ -377,7 +391,9 @@ class _DeadlineSocket:
         self._sock.settimeout(max(0.001, eff))
 
     def close(self) -> None:
-        self._sock.close()
+        if not self._closed:
+            self._closed = True
+            self._release()
 
 
 class _EngineHTTPResponse(http.client.HTTPResponse):
@@ -564,6 +580,7 @@ class EngineSocketClient:
         except OSError as exc:
             raise SandboxInfraError(f"Failed to connect to container engine at {self.endpoint}: {exc}") from exc
 
+        resp: http.client.HTTPResponse | None = None
         try:
             conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
             conn.putheader("Host", "kiri")
@@ -583,6 +600,8 @@ class EngineSocketClient:
         except (OSError, http.client.HTTPException) as exc:
             raise SandboxInfraError(f"Container engine I/O error on {method} {path}: {exc}") from exc
         finally:
+            if resp is not None:
+                resp.close()
             conn.close()
 
     @staticmethod

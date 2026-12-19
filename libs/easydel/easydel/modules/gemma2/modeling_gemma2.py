@@ -161,6 +161,10 @@ class Gemma2DecoderLayer(TransformerDecoderLayer):
     _apply_norm_sharding = True
     _apply_mid_sharding = True
 
+    def _post_init(self, config, layer_idx, dtype, param_dtype, precision, rngs):
+        del dtype, param_dtype, precision, rngs
+        self.is_sliding = config.layer_types is not None and config.layer_types[layer_idx] == "sliding_attention"
+
     def _build_norm(self, config, dtype, param_dtype, rngs, *, role):
         del param_dtype, rngs, role
         return Gemma2RMSNorm(config, dtype=dtype)

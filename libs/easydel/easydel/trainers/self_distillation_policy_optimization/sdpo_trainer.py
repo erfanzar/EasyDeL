@@ -79,6 +79,16 @@ def _strip_thinking_blocks(text: str) -> str:
     return _THINK_BLOCK_RE.sub("", text).strip()
 
 
+def _resolve_feedback_template_kwargs(args: tp.Any) -> dict[str, tp.Any]:
+    return {
+        "dont_reprompt_on_self_success": bool(getattr(args, "dont_reprompt_on_self_success", False)),
+        "solution_template": getattr(args, "solution_template", _FEEDBACK_TEMPLATE_SOLUTION),
+        "feedback_template": getattr(args, "feedback_template", _FEEDBACK_TEMPLATE_ENV),
+        "reprompt_template": getattr(args, "reprompt_template", "{solution}{feedback}" + _FEEDBACK_TEMPLATE_SOLVE),
+        "remove_thinking_from_demonstration": bool(getattr(args, "remove_thinking_from_demonstration", False)),
+    }
+
+
 def _build_feedback_separator(
     *,
     is_successful: bool,
@@ -347,14 +357,7 @@ class SDPOTrainer(GRPOTrainer):
         )
 
     def _feedback_template_kwargs(self) -> dict[str, tp.Any]:
-        args = getattr(self, "arguments", None)
-        return {
-            "dont_reprompt_on_self_success": bool(getattr(args, "dont_reprompt_on_self_success", False)),
-            "solution_template": getattr(args, "solution_template", _FEEDBACK_TEMPLATE_SOLUTION),
-            "feedback_template": getattr(args, "feedback_template", _FEEDBACK_TEMPLATE_ENV),
-            "reprompt_template": getattr(args, "reprompt_template", "{solution}{feedback}" + _FEEDBACK_TEMPLATE_SOLVE),
-            "remove_thinking_from_demonstration": bool(getattr(args, "remove_thinking_from_demonstration", False)),
-        }
+        return _resolve_feedback_template_kwargs(getattr(self, "arguments", None))
 
     def _get_self_feedback(
         self, completions: list[str], rewards: jax.Array, generation_factor: int
@@ -362,7 +365,8 @@ class SDPOTrainer(GRPOTrainer):
         rewards_np = np.asarray(jax.device_get(rewards))
         args = getattr(self, "arguments", None)
         threshold = float(getattr(args, "success_reward_threshold", 0.0))
-        use_succ, tpl_kw = bool(getattr(args, "use_successful_as_teacher", True)), self._feedback_template_kwargs()
+        use_succ = bool(getattr(args, "use_successful_as_teacher", True))
+        tpl_kw = _resolve_feedback_template_kwargs(args)
         feedback_texts: list[str] = []
         for i in range(len(completions) // generation_factor):
             sl = slice(i * generation_factor, (i + 1) * generation_factor)
@@ -392,7 +396,8 @@ class SDPOTrainer(GRPOTrainer):
         threshold = float(getattr(args, "success_reward_threshold", 0.0))
         include_env = bool(getattr(args, "include_environment_feedback", True))
         fb_only_no_sol = bool(getattr(args, "environment_feedback_only_without_solution", False))
-        use_succ, tpl_kw = bool(getattr(args, "use_successful_as_teacher", True)), self._feedback_template_kwargs()
+        use_succ = bool(getattr(args, "use_successful_as_teacher", True))
+        tpl_kw = _resolve_feedback_template_kwargs(args)
 
         raw_fbs = self.feedback_func(
             prompts=[p if isinstance(p, str) else str(p) for p in completion_prompts],

@@ -796,7 +796,7 @@ def _map_positions(
     def _split(x: Array) -> Array:
         if pad:
             x = jnp.pad(x, ((0, 0), (0, pad)) + ((0, 0),) * (x.ndim - 2))
-        return jnp.moveaxis(x.reshape(b, n_s, c, *x.shape[2:]), 1, 0).reshape(n_s, b * c, *x.shape[3:])
+        return jnp.moveaxis(x.reshape(b, n_s, c, *x.shape[2:]), 1, 0).reshape(n_s, b * c, *x.shape[2:])
 
     _, ys = jax.lax.scan(
         lambda carry, chunk_xs: (carry, fn(*chunk_xs)),
@@ -804,7 +804,7 @@ def _map_positions(
         (_split(h_s), _split(h_t), None if targets is None else _split(targets)),
     )
     return jax.tree_util.tree_map(
-        lambda y: jnp.moveaxis(y.reshape(n_s, b, c, *y.shape[2:]), 0, 1).reshape(b, n_s * c, *y.shape[3:])[:, :t], ys
+        lambda y: jnp.moveaxis(y.reshape(n_s, b, c, *y.shape[2:]), 0, 1).reshape(b, n_s * c, *y.shape[2:])[:, :t], ys
     )
 
 

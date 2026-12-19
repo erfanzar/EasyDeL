@@ -18,6 +18,7 @@ from typing import Any
 
 import jax.numpy as jnp
 import spectrax as spx
+from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jaxtyping import Array, Float
 
 
@@ -133,6 +134,8 @@ class SequenceLengthPoolingFeature:
     ) -> Float[Array, "batch hidden"]:
         """Pool ``hidden_states`` along the sequence axis using ``self.strategy``."""
         batch_size = hidden_states.shape[0]
+        if attention_mask is not None and attention_mask.ndim > 2:
+            attention_mask = MaskInfo.dynamic_init(attention_mask=attention_mask).q_segment_ids >= 0
 
         if self.strategy == "first":
             return hidden_states[:, 0]
