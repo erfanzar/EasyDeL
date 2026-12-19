@@ -17,94 +17,39 @@ import jax
 import jax.numpy as jnp
 from ejkernel.modules.operations import ragged_kda_head_sharded  # pyright: ignore[reportMissingTypeStubs]
 from jaxtyping import Array, Float
-from spectrax import common_types
 
 from easydel.caching import KDACacheView
-from easydel.infra.sharding import mesh_axis_size
 
-from .._operation_impl import OperationImpl, OperationRegistry
+from .._operation_impl import OperationRegistry
 from .._operation_meta import OperationMetadata
-from ..requirements import CacheType, MetadataField
+from ._recurrent_common import (
+    RECURRENT_METADATA,
+    KDAOperationBase,
+    conv_compute_dtype,
+    is_lowfloat,
+    prep_kda_stream,
+    resolve_head_axis_from_metadata,
+    resolve_registered_op,
+    validate_ragged_rows,
+)
 from .inference_conv1d import ragged_causal_conv1d_head_sharded
 
-_KDA_METADATA = (
-    MetadataField.SEQ_LENS | MetadataField.POSITIONS | MetadataField.HAS_INITIAL_STATE | MetadataField.STATE_INDICES
-)
+_KDA_METADATA = RECURRENT_METADATA
 
-
-def _is_lowfloat(dtype: jnp.dtype) -> bool:
-    """Whether ``dtype`` is an 8- or 4-bit float (one byte per element), which JAX never promotes implicitly."""
-    dtype = jnp.dtype(dtype)
-    return bool(jnp.issubdtype(dtype, jnp.floating) and dtype.itemsize <= 1)
-
-
-def _conv_compute_dtype(stream_dtype: jnp.dtype, pool_dtype: jnp.dtype) -> jnp.dtype:
-    """Common compute dtype for the ragged conv stream and carried windows."""
-    if _is_lowfloat(stream_dtype) or _is_lowfloat(pool_dtype):
-        return jnp.dtype(jnp.float32)
-    return jnp.promote_types(stream_dtype, pool_dtype)
-
-
-def _resolve_kda_head_axis(metadata: OperationMetadata, num_heads: int, num_tokens: int) -> str | tuple[str, ...] | None:
-    """Return the mesh axis the heads split over, or ``None`` for an unsharded call."""
-    mesh = metadata.mesh
-    if mesh is None:
-        return None
-    mode = common_types.MODE_DECODE if int(num_tokens) == 1 else common_types.MODE_TRAIN
-    query_spec = metadata.get_shardings(mode, layout="bthd").query
-    if query_spec is None or len(query_spec) < 3 or query_spec[2] is None:
-        return None
-    head_axis = query_spec[2]
-    shards = mesh_axis_size(mesh, head_axis)
-    return None if (shards <= 1 or int(num_heads) % shards) else head_axis
-
-
-def _validate_kda_rows(
-    fn_name: str,
-    query_start_loc: Array,
-    cache_view: KDACacheView,
-    state_indices: Array | None,
-) -> tuple[int, int, Array | None]:
-    """Validate 1-D ``query_start_loc`` and ``state_indices`` against the recurrent state pool."""
-    if query_start_loc.ndim != 1:
-        raise ValueError(
-            f"{fn_name} requires 1-D query_start_loc [rows + 1]; rank-major DP metadata "
-            f"(got shape {tuple(query_start_loc.shape)}) is not supported for per-channel KDA layers."
-        )
-    rows = int(query_start_loc.shape[0]) - 1
-    if rows < 1:
-        raise ValueError(f"{fn_name} needs at least one row, got query_start_loc {query_start_loc.shape}")
-    num_slots = int(cache_view.recurrent_state.shape[0])
-    if state_indices is None:
-        if num_slots < rows:
-            raise ValueError(
-                f"{fn_name}: without state_indices row r owns pool slot r, so the pool needs at least "
-                f"{rows} slots, got {num_slots}"
-            )
-        return rows, num_slots, None
-    state_indices = jnp.asarray(state_indices, dtype=jnp.int32).reshape(-1)
-    if state_indices.shape[0] < rows:
-        raise ValueError(
-            f"{fn_name}: state_indices needs one pool slot per row ({rows}), got shape {tuple(state_indices.shape)}"
-        )
-    return rows, num_slots, state_indices[:rows]
+_is_lowfloat = is_lowfloat
+_conv_compute_dtype = conv_compute_dtype
+_resolve_kda_head_axis = resolve_head_axis_from_metadata
+_validate_kda_rows = validate_ragged_rows
 
 
 @OperationRegistry.register
-class RaggedKDAOp(OperationImpl):
+class RaggedKDAOp(KDAOperationBase):
     """Ragged per-channel-decay KDA over a flat packed token stream and a recurrent-state pool."""
 
     impl_name = "ragged_kda"
-    required_metadata = _KDA_METADATA
-    supported_cache = CacheType.RECURRENT | CacheType.HYBRID
-    cache_view_class = KDACacheView
+    scope_name = "easydel-ragged-kda"
 
-    def resolve_head_axis(self, num_heads: int, num_tokens: int) -> str | tuple[str, ...] | None:
-        """Return the mesh axis the heads are split over, or ``None`` for an unsharded call."""
-        return _resolve_kda_head_axis(self.get_impl_metadata(), num_heads, num_tokens)
-
-    @jax.named_scope("easydel-ragged-kda")
-    def forward_native(
+    def _run(
         self,
         query: Float[Array, "num_tokens num_heads head_dim"],
         key: Float[Array, "num_tokens num_heads head_dim"],
@@ -112,58 +57,6 @@ class RaggedKDAOp(OperationImpl):
         beta: Float[Array, "num_tokens num_heads"],
         decay: Float[Array, "num_tokens num_heads head_dim"],
         recurrent_state: Float[Array, "num_slots num_heads head_dim v_dim"],
-        query_start_loc: Array,
-        state_indices: Array | None,
-        has_initial_state: Array | None = None,
-        *,
-        chunk_size: int = 64,
-        use_qk_l2norm: bool = True,
-        decay_lower_bound: float | None = None,
-        precision: str = "highest",
-        head_axis: str | tuple[str, ...] | None = None,
-        read_offset: Array | None = None,
-        commit_lens: Array | None = None,
-        conv_weights: tuple[Array, Array, Array] | None = None,
-        conv_states: tuple[Array, Array, Array] | None = None,
-        short_row_max: int = 1,
-    ) -> tuple[Array, ...]:
-        """Run ragged KDA through ``ejkernel.modules.operations.ragged_kda_head_sharded`` on XLA."""
-        return self._forward(
-            query,
-            key,
-            value,
-            beta,
-            decay,
-            recurrent_state,
-            query_start_loc,
-            state_indices,
-            has_initial_state,
-            chunk_size=chunk_size,
-            use_qk_l2norm=use_qk_l2norm,
-            decay_lower_bound=decay_lower_bound,
-            precision=precision,
-            head_axis=head_axis,
-            read_offset=read_offset,
-            commit_lens=commit_lens,
-            conv_weights=conv_weights,
-            conv_states=conv_states,
-            short_row_max=short_row_max,
-            platform="xla",
-        )
-
-    @jax.named_scope("easydel-ragged-kda")
-    def forward_tpu(self, *args, **kwargs) -> tuple[Array, ...]:
-        """TPU path: use the operation config's platform (default ``"auto"``: Pallas TPU kernel)."""
-        return self._forward(*args, **kwargs, platform=None)
-
-    def _forward(
-        self,
-        query: Array,
-        key: Array,
-        value: Array,
-        beta: Array,
-        decay: Array,
-        recurrent_state: Array,
         query_start_loc: Array,
         state_indices: Array | None,
         has_initial_state: Array | None = None,
@@ -231,22 +124,15 @@ def kda_ragged_rows_forward(
     head_axis: str | tuple[str, ...] | None = None,
 ) -> tuple[Float[Array, "1 seq_len num_heads d_state"], KDACacheView]:
     """Advance per-request per-channel KDA state over an eSurge flat packed token stream."""
-    rows, num_slots, state_indices = _validate_kda_rows(
+    rows, num_slots, state_indices = validate_ragged_rows(
         "kda_ragged_rows_forward", query_start_loc, cache_view, state_indices
     )
-    op = OperationRegistry.create("ragged_kda", metadata)
-    if not isinstance(op, RaggedKDAOp):
-        raise TypeError(f"'ragged_kda' resolved to {type(op).__name__}, expected a RaggedKDAOp")
+    op = resolve_registered_op("ragged_kda", metadata, RaggedKDAOp)
 
     with jax.named_scope("easydel-kda-ragged-rows"):
-        qsl = jnp.asarray(query_start_loc, dtype=jnp.int32)
-        seq_len = int(query.shape[1])
-        num_heads = int(beta.shape[-1])
-        head_k = int(query.shape[-1]) // num_heads
-        head_v = int(value.shape[-1]) // num_heads
-        lens = qsl[1:] - qsl[:-1]
-        has_prefix = (lens <= 1) if context_lens is None else (jnp.asarray(context_lens, dtype=jnp.int32)[:rows] > lens)
-        fresh = (lens > 0) & jnp.logical_not(has_prefix)
+        qsl, seq_len, num_heads, head_k, head_v, lens, _, fresh = prep_kda_stream(
+            query, value, beta, query_start_loc, context_lens, rows
+        )
         window_rows = jnp.arange(rows, dtype=jnp.int32)
         distribution = jnp.full((3,), rows, dtype=jnp.int32)
         mesh = metadata.mesh
@@ -260,13 +146,13 @@ def kda_ragged_rows_forward(
             write_slots = jnp.where((lens > 0) & in_range, state_indices, num_slots)
 
         def causal_conv(stream: Array, kernel: Array, pool_leaf: Array) -> tuple[Array, Array]:
-            compute = _conv_compute_dtype(stream.dtype, pool_leaf.dtype)
+            compute = conv_compute_dtype(stream.dtype, pool_leaf.dtype)
             live = pool_leaf[:rows] if read_slots is None else pool_leaf[read_slots]
             live = jnp.where(fresh[:, None, None], jnp.zeros((), compute), live.astype(compute))
             out, new_live = ragged_causal_conv1d_head_sharded(
                 stream[0].astype(compute),
                 live,
-                kernel.astype(jnp.float32) if _is_lowfloat(kernel.dtype) else kernel,
+                kernel.astype(jnp.float32) if is_lowfloat(kernel.dtype) else kernel,
                 qsl,
                 window_rows,
                 distribution,
@@ -291,7 +177,7 @@ def kda_ragged_rows_forward(
             q_conv.reshape(seq_len, num_heads, head_k),
             k_conv.reshape(seq_len, num_heads, head_k),
             v_conv.reshape(seq_len, num_heads, head_v),
-            beta[0].astype(jnp.float32) if _is_lowfloat(beta.dtype) else beta[0],
+            beta[0].astype(jnp.float32) if is_lowfloat(beta.dtype) else beta[0],
             decay[0],
             cache_view.recurrent_state,
             qsl,
@@ -303,13 +189,7 @@ def kda_ragged_rows_forward(
             precision=precision,
             head_axis=head_axis,
         )
-    new_cache_view = cache_view.update_kda_states(
-        new_q_conv_state=q_pool,
-        new_k_conv_state=k_pool,
-        new_v_conv_state=v_pool,
-        new_recurrent_state=recurrent_pool,
-    )
-    return out.astype(jnp.float32)[None], new_cache_view
+    return out.astype(jnp.float32)[None], cache_view.update_kda_states(q_pool, k_pool, v_pool, recurrent_pool)
 
 
 def kda_verify_rows_forward(
@@ -340,27 +220,19 @@ def kda_verify_rows_forward(
             f"kda_verify_rows_forward requires 1-D query_start_loc [rows + 1], got shape {tuple(query_start_loc.shape)}"
         )
     rows = int(query_start_loc.shape[0]) - 1
+    per_row = lambda x: None if x is None else jnp.asarray(x, dtype=jnp.int32).reshape(-1)[:rows]  # noqa: E731
+    op = resolve_registered_op("ragged_kda", metadata, RaggedKDAOp)
 
-    def per_row(x):
-        return None if x is None else jnp.asarray(x, dtype=jnp.int32).reshape(-1)[:rows]
-
-    op = OperationRegistry.create("ragged_kda", metadata)
-    if not isinstance(op, RaggedKDAOp):
-        raise TypeError(f"'ragged_kda' resolved to {type(op).__name__}, expected a RaggedKDAOp")
     with jax.named_scope("easydel-kda-verify-rows"):
-        qsl = jnp.asarray(query_start_loc, dtype=jnp.int32)
-        seq_len = int(query.shape[1])
-        num_heads = int(beta.shape[-1])
-        head_k = int(query.shape[-1]) // num_heads
-        head_v = int(value.shape[-1]) // num_heads
-        lens = qsl[1:] - qsl[:-1]
-        has_prefix = jnp.asarray(context_lens, dtype=jnp.int32)[:rows] > lens
-        kernels = tuple(w.astype(jnp.float32) if _is_lowfloat(w.dtype) else w for w in conv_kernels)
+        qsl, seq_len, num_heads, head_k, head_v, lens, has_prefix, _ = prep_kda_stream(
+            query, value, beta, query_start_loc, context_lens, rows
+        )
+        kernels = tuple(w.astype(jnp.float32) if is_lowfloat(w.dtype) else w for w in conv_kernels)
         out, q_pool, k_pool, v_pool, recurrent_pool = op(
             query[0].reshape(seq_len, num_heads, head_k),
             key[0].reshape(seq_len, num_heads, head_k),
             value[0].reshape(seq_len, num_heads, head_v),
-            beta[0].astype(jnp.float32) if _is_lowfloat(beta.dtype) else beta[0],
+            beta[0].astype(jnp.float32) if is_lowfloat(beta.dtype) else beta[0],
             decay[0],
             cache_view.recurrent_state,
             qsl,
@@ -378,13 +250,7 @@ def kda_verify_rows_forward(
             short_row_max=int(short_row_max),
         )
     del conv_dtype
-    new_cache_view = cache_view.update_kda_states(
-        new_q_conv_state=q_pool,
-        new_k_conv_state=k_pool,
-        new_v_conv_state=v_pool,
-        new_recurrent_state=recurrent_pool,
-    )
-    return out.astype(jnp.float32)[None], new_cache_view
+    return out.astype(jnp.float32)[None], cache_view.update_kda_states(q_pool, k_pool, v_pool, recurrent_pool)
 
 
 __all__ = ("RaggedKDAOp", "kda_ragged_rows_forward", "kda_verify_rows_forward")

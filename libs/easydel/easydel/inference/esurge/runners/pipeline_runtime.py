@@ -31,14 +31,7 @@ _MAX_LOGGED_PLAN_KEYS = 256
 
 @dataclasses.dataclass(frozen=True)
 class PipelineDispatchStats:
-    """Per-call SpectraX PP dispatch counters surfaced in eSurge perf logs.
-
-    The execution manager treats these values as host-side scheduling metrics:
-    they describe how many physical stage calls were launched and how much wall
-    time was spent preparing, submitting, waiting for, and assembling an MPMD
-    pipeline call. They intentionally do not replace device-side XLA profiling;
-    they make the eSurge decode loop explainable from normal verbose logs.
-    """
+    """Host-side per-call SpectraX PP dispatch counters surfaced in eSurge perf logs."""
 
     stage_launches: int
     stage_dispatch_time: float
@@ -54,38 +47,12 @@ class PipelineDispatchStats:
 class PipelineStageRuntime:
     """EasyDeL-facing adapter over ``spx.MpmdPipelineExecutor``.
 
-    SpectraX owns the generic MPMD mechanics: preparing an ``sxjit`` stage
-    plan, routing activations, entering stage submeshes, and running resident
-    per-rank workers. EasyDeL owns the inference-specific semantics around it:
-    which model function to call, how KV-cache state is carried, and how the
-    final hidden states are projected and sampled.
-
-    The runtime keeps two executors:
-        * an inline executor for a single logical decode batch, where worker
-          futures cannot create overlap and only add a host rendezvous;
-        * a resident-worker executor for true multi-microbatch wavefronts,
-          where each physical stage needs its own queue to overlap with the
-          other stages.
+    Keeps an inline executor for single-microbatch steps and a resident-worker
+    executor for multi-microbatch wavefront overlap.
     """
 
     def __init__(self, *, plan: PipelineInferencePlan) -> None:
-        """Build the inline / wavefront SpectraX executors for an enabled PP plan.
-
-        Two executors are eagerly constructed so callers do not pay the
-        ``MpmdPipelineExecutor`` setup cost on the dispatch path: an inline
-        executor (``use_workers=False``) for one-microbatch decode steps where
-        worker futures only add a host rendezvous, and a resident-worker
-        executor (``use_workers=True``) for true multi-microbatch wavefronts
-        where each stage needs its own queue to overlap with the others.
-
-        Args:
-            plan: Frozen :class:`PipelineInferencePlan` describing the active
-                stage meshes and topology. Must be enabled — disabled plans
-                indicate SPMD-only execution and are rejected immediately.
-
-        Raises:
-            ValueError: If ``plan.is_enabled`` is ``False``.
-        """
+        """Build inline and wavefront SpectraX executors for an enabled :class:`PipelineInferencePlan`."""
         if not plan.is_enabled:
             raise ValueError("PipelineStageRuntime requires an enabled PipelineInferencePlan.")
         self.plan = plan
@@ -112,35 +79,8 @@ class PipelineStageRuntime:
         self._wavefront_executor.clear_prepare_cache()
         self._logged_plan_keys.clear()
 
-    def dispatch(
-        self,
-        sxjit_fn: tp.Callable[..., tp.Any],
-        *args: tp.Any,
-        prepare_cache_key: tp.Hashable | None = None,
-        runtime_static_argnums: tp.Iterable[int] | None = None,
-    ) -> tp.Any:
-        """Run one prepared ``sxjit`` backbone call through the PP executor.
-
-        Args:
-            sxjit_fn: The prepared SpectraX-jitted function to dispatch.
-            *args: Positional arguments forwarded verbatim to ``sxjit_fn``.
-            prepare_cache_key: Optional hashable cache key used by SpectraX's
-                ``MpmdPipelineExecutor`` to reuse a previously-prepared plan
-                for the same input shapes / static config.
-            runtime_static_argnums: Optional iterable of argnums to treat as
-                runtime statics (compile constants); forwarded to SpectraX.
-
-        Returns:
-            The result of the dispatched call. Also updates
-            :attr:`last_stats` with per-stage and overall dispatch metrics.
-        """
-        result = self._inline_executor.dispatch_many(
-            sxjit_fn,
-            (args,),
-            prepare_cache_key=prepare_cache_key,
-            runtime_static_argnums=runtime_static_argnums,
-        )[0]
-        stats = self._inline_executor.last_stats
+    def _record_stats(self, stats: tp.Any) -> None:
+        """Copy executor dispatch statistics into ``self._last_stats``."""
         self._last_stats = PipelineDispatchStats(
             stage_launches=int(stats.stage_launches),
             stage_dispatch_time=float(stats.stage_dispatch_time),
@@ -152,8 +92,52 @@ class PipelineStageRuntime:
             stage_assemble_times_ms=tuple(float(x) for x in getattr(stats, "stage_assemble_times_ms", ())),
             stage_execute_times_ms=tuple(float(x) for x in getattr(stats, "stage_execute_times_ms", ())),
         )
-        self._maybe_log_cached_plan("single", self._inline_executor, prepare_cache_key)
-        return result
+
+    def _dispatch_with_executor(
+        self,
+        mode: str,
+        executor: spx.MpmdPipelineExecutor,
+        sxjit_fn: tp.Callable[..., tp.Any],
+        arg_batches: tuple[tuple, ...],
+        *,
+        carry_input_output_map: tp.Mapping[int, tp.Mapping[int, int]] | None = None,
+        prepare_cache_key: tp.Hashable | None = None,
+        runtime_static_argnums: tp.Iterable[int] | None = None,
+    ) -> list[tp.Any]:
+        """Dispatch ``arg_batches`` through ``executor``, recording stats and audit logs."""
+        kwargs: dict[str, tp.Any] = {
+            "prepare_cache_key": prepare_cache_key,
+            "runtime_static_argnums": runtime_static_argnums,
+        }
+        if carry_input_output_map is not None:
+            kwargs["carry_input_output_map"] = carry_input_output_map
+        results = executor.dispatch_many(sxjit_fn, arg_batches, **kwargs)
+        self._record_stats(executor.last_stats)
+        if mode == "wavefront":
+            logger.debug(
+                "SpectraX MPMD wavefront dispatched %s microbatches over %s stage launches",
+                int(executor.last_stats.microbatches),
+                int(executor.last_stats.stage_launches),
+            )
+        self._maybe_log_cached_plan(mode, executor, prepare_cache_key)
+        return results
+
+    def dispatch(
+        self,
+        sxjit_fn: tp.Callable[..., tp.Any],
+        *args: tp.Any,
+        prepare_cache_key: tp.Hashable | None = None,
+        runtime_static_argnums: tp.Iterable[int] | None = None,
+    ) -> tp.Any:
+        """Run one prepared ``sxjit`` call through the inline PP executor."""
+        return self._dispatch_with_executor(
+            "single",
+            self._inline_executor,
+            sxjit_fn,
+            (args,),
+            prepare_cache_key=prepare_cache_key,
+            runtime_static_argnums=runtime_static_argnums,
+        )[0]
 
     def dispatch_many(
         self,
@@ -164,57 +148,18 @@ class PipelineStageRuntime:
         prepare_cache_key: tp.Hashable | None = None,
         runtime_static_argnums: tp.Iterable[int] | None = None,
     ) -> list[tp.Any]:
-        """Run same-shaped microbatches through SpectraX's wavefront executor.
-
-        This is the building block for overlapped PP decode. The caller is
-        still responsible for ensuring KV-cache updates are independent or
-        stage-local before submitting multiple microbatches concurrently.
-
-        Args:
-            sxjit_fn: The prepared SpectraX-jitted function to dispatch.
-            arg_batches: Iterable of argument tuples, one per microbatch. All
-                batches must share the same flat input shape.
-            carry_input_output_map: Optional ``{stage_idx -> {input_leaf_idx ->
-                output_leaf_idx}}`` mapping that tells SpectraX to carry
-                stage-local cache leaves from one microbatch's output back to
-                the next microbatch's input.
-            prepare_cache_key: Optional hashable cache key used by SpectraX
-                to reuse a prepared wavefront plan across calls.
-            runtime_static_argnums: Optional iterable of argnums to treat as
-                runtime statics; forwarded to SpectraX.
-
-        Returns:
-            List of per-microbatch results in submission order. Also updates
-            :attr:`last_stats` with the executor's per-stage metrics.
-        """
-        arg_batches = tuple(arg_batches)
-        executor = self._inline_executor if len(arg_batches) <= 1 else self._wavefront_executor
-        results = executor.dispatch_many(
+        """Run same-shaped microbatches through SpectraX's wavefront executor."""
+        batches = tuple(arg_batches)
+        executor = self._inline_executor if len(batches) <= 1 else self._wavefront_executor
+        return self._dispatch_with_executor(
+            "wavefront",
+            executor,
             sxjit_fn,
-            arg_batches,
+            batches,
             carry_input_output_map=carry_input_output_map,
             prepare_cache_key=prepare_cache_key,
             runtime_static_argnums=runtime_static_argnums,
         )
-        stats = executor.last_stats
-        self._last_stats = PipelineDispatchStats(
-            stage_launches=int(stats.stage_launches),
-            stage_dispatch_time=float(stats.stage_dispatch_time),
-            queue_wait_time=float(stats.queue_wait_time),
-            prepare_time=float(stats.prepare_time),
-            assemble_time=float(stats.assemble_time),
-            submit_time=float(stats.submit_time),
-            stage_submit_times_ms=tuple(float(x) for x in getattr(stats, "stage_submit_times_ms", ())),
-            stage_assemble_times_ms=tuple(float(x) for x in getattr(stats, "stage_assemble_times_ms", ())),
-            stage_execute_times_ms=tuple(float(x) for x in getattr(stats, "stage_execute_times_ms", ())),
-        )
-        logger.debug(
-            "SpectraX MPMD wavefront dispatched %s microbatches over %s stage launches",
-            int(stats.microbatches),
-            int(stats.stage_launches),
-        )
-        self._maybe_log_cached_plan("wavefront", executor, prepare_cache_key)
-        return results
 
     def _maybe_log_cached_plan(
         self,
@@ -222,27 +167,16 @@ class PipelineStageRuntime:
         executor: spx.MpmdPipelineExecutor,
         prepare_cache_key: tp.Hashable | None,
     ) -> None:
-        """Log one compact audit of a cached SpectraX PP plan.
-
-        eSurge's split backbone calls pass
-        ``(graphdef, graphstate, graphother, kv_pages, metadata)`` while the
-        fused PP model-step path passes ``(graphstate, graphother, kv_pages,
-        metadata)``. Decode performance depends on SpectraX keeping KV/cache
-        leaves stage-local and treating metadata as ordinary dynamic inputs, so
-        the audit chooses the correct argument slots per cached executable
-        shape and reports only compact counts.
-        """
+        """Log one compact audit summary for a cached SpectraX PP plan."""
         if prepare_cache_key is None:
             return
         logged_key = (str(mode), prepare_cache_key)
         if logged_key in self._logged_plan_keys:
             return
-        if isinstance(prepare_cache_key, tuple) and len(prepare_cache_key) >= 1 and prepare_cache_key[0] == "model_step":
-            kv_argnum = 2
-            metadata_argnum = 3
-        else:
-            kv_argnum = 3
-            metadata_argnum = 4
+        is_model_step = (
+            isinstance(prepare_cache_key, tuple) and len(prepare_cache_key) >= 1 and prepare_cache_key[0] == "model_step"
+        )
+        kv_argnum, metadata_argnum = (2, 3) if is_model_step else (3, 4)
 
         summary = executor.get_prepared_plan_summary(
             prepare_cache_key, kv_argnum=kv_argnum, metadata_argnum=metadata_argnum

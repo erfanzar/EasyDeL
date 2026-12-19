@@ -12,15 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The serving API key: one stable key held in a file, which is the only source of truth.
-
-The file is read when it exists and created (mode 0600) when it does not, so relaunching the server keeps the same
-key and clients and dashboards never need updating. Rotating the key means replacing the file and restarting. The
-auth manager runs without persistence, so keys from earlier launches cannot accumulate and stay valid.
-"""
+"""Private, atomic, stable API-key file storage for eSurge serving."""
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import secrets
@@ -29,13 +25,11 @@ import tempfile
 from pathlib import Path
 
 MIN_KEY_LENGTH = 32
-"""Shortest accepted key; generated keys are 64 URL-safe characters after the ``sk-`` prefix."""
-
 _HARDLINK_UNSUPPORTED_ERRNOS = frozenset({errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV, errno.EINVAL})
 
 
 class ApiKeyFileError(RuntimeError):
-    """The API-key file is unusable: unreadable, empty, too short or readable by other users."""
+    """Raised when the API-key file is unreadable, insecure, empty, or too short."""
 
 
 def _check_private(path: Path) -> None:
@@ -49,67 +43,45 @@ def _check_private(path: Path) -> None:
         raise ApiKeyFileError(f"{path} is accessible to other users (mode {stat.S_IMODE(mode):o}); chmod 600 it")
 
 
+def _write_and_sync(fd: int, key: str) -> None:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(key + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _create_key_file(path: Path) -> bool:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = f"sk-{secrets.token_urlsafe(48)}"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        _write_and_sync(fd, key)
+        try:
+            os.link(tmp_name, path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError as link_exc:
+            if link_exc.errno not in _HARDLINK_UNSUPPORTED_ERRNOS:
+                raise
+            try:
+                excl_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                return False
+            _write_and_sync(excl_fd, key)
+            return True
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name)
+
+
 def load_or_create_api_key(path: str | Path) -> tuple[str, bool]:
-    """Return the serving API key from ``path``, creating the file with a fresh key when it is absent.
-
-    Creation is atomic and exclusive: the key is written and flushed to a private temporary file in the same
-    directory, then hard-linked into place, which fails when ``path`` already exists. On filesystems that do not
-    support hard links (for example GCS-fuse), creation falls back to ``O_CREAT | O_EXCL`` with mode ``0600``.
-    Two processes racing on a missing file therefore cannot end up with different keys (the loser reads the
-    winner's key), and no reader can ever see the file empty or half-written on hardlink-capable filesystems.
-
-    Args:
-        path: Key file location (``~`` is expanded). Parent directories are created with mode 0700.
-
-    Returns:
-        ``(key, created)``.
-
-    Raises:
-        ApiKeyFileError: When the file is not a private regular file, cannot be created or read, or holds no usable key.
-    """
+    """Read the serving API key from ``path``, creating it atomically (mode 0600) if absent."""
     path = Path(path).expanduser()
     created = False
     if not path.exists():
         try:
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            key = f"sk-{secrets.token_urlsafe(48)}"
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)  # mode 0600
-            fd_owned = True
-            try:
-                fd_owned = False
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(key + "\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                try:
-                    os.link(tmp_name, path)
-                except FileExistsError:
-                    pass  # another process won the race; read its key below
-                except OSError as link_exc:
-                    if link_exc.errno not in _HARDLINK_UNSUPPORTED_ERRNOS:
-                        raise
-                    try:
-                        excl_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    except FileExistsError:
-                        pass  # another process won the race; read its key below
-                    else:
-                        with os.fdopen(excl_fd, "w", encoding="utf-8") as handle:
-                            handle.write(key + "\n")
-                            handle.flush()
-                            os.fsync(handle.fileno())
-                        created = True
-                else:
-                    created = True
-            finally:
-                if fd_owned:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                try:
-                    os.unlink(tmp_name)
-                except FileNotFoundError:
-                    pass
+            created = _create_key_file(path)
         except OSError as exc:
             raise ApiKeyFileError(f"cannot create API key file {path}: {exc}") from exc
     try:

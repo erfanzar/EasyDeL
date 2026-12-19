@@ -22,6 +22,7 @@ import collections
 import collections.abc
 import concurrent.futures
 import json
+import operator
 import pickle
 import random
 import re
@@ -37,7 +38,6 @@ from pathlib import Path
 from eformer.loggings import get_logger
 
 from ._math_utils import (
-    _EXACT_ANSWER_RE,
     _GSM_HASH_RE,
     _THOUSANDS_RE,
     ProgressCallback,
@@ -46,8 +46,10 @@ from ._math_utils import (
     extract_last_boxed,
     extract_math_answer,
     extract_math_int,
+    extract_short_answer,
     grade_math_expr,
     normalize_math_expr,
+    resolve_eval_output_dir,
 )
 from .benchmark_registry import BenchmarkSpec, get_benchmark_spec
 
@@ -74,6 +76,7 @@ _MATH_INT_SUFFIX = "\n\nSolve this problem step by step. Put your final integer 
 _MATH_EXPR_SUFFIX = "\n\nSolve this problem step by step. Put your final answer inside \\boxed{}."
 _MATH_NUM_SUFFIX = "\n\nSolve this problem step by step. Put your final numerical answer inside \\boxed{}."
 _SHORT_ANS_SUFFIX = "\n\nReason carefully and put your concise final answer inside \\boxed{}."
+_CODE_FENCE_SUFFIX = "inside a single ```python ... ``` code block."
 
 
 @dataclass(slots=True)
@@ -105,34 +108,15 @@ def extract_mcqa_letter(text: str, valid_letters: str = "ABCDEFGHIJ") -> str | N
     """Extract a single multiple-choice option letter from a model completion."""
     if not text:
         return None
-    boxed = extract_last_boxed(text)
-    if boxed:
-        match = re.search(rf"(?<![A-Z])([{valid_letters}])(?![A-Z])", normalize_math_expr(boxed).upper())
-        if match:
-            return match.group(1)
-    matches = _ANSWER_LETTER_RE.findall(text)
-    if matches and matches[-1].upper() in valid_letters:
+    if (boxed := extract_last_boxed(text)) and (
+        m := re.search(rf"(?<![A-Z])([{valid_letters}])(?![A-Z])", normalize_math_expr(boxed).upper())
+    ):
+        return m.group(1)
+    if (matches := _ANSWER_LETTER_RE.findall(text)) and matches[-1].upper() in valid_letters:
         return matches[-1].upper()
     for line in reversed(text.strip().splitlines()[-5:]):
-        match = re.search(rf"(?:^|[\s\(\[\*])([{valid_letters}])(?:[\.\)\]\*:]|\s*$)", line.strip().upper())
-        if match:
-            return match.group(1)
-    return None
-
-
-def extract_short_answer(text: str) -> str | None:
-    """Extract a concise final answer string for short-answer benchmarks like HLE."""
-    if not text:
-        return None
-    boxed = extract_last_boxed(text)
-    if boxed is not None and boxed.strip():
-        return boxed.strip()
-    explicit = _EXACT_ANSWER_RE.findall(text)
-    if explicit:
-        return explicit[-1].strip().splitlines()[0].strip()
-    for line in reversed(text.strip().splitlines()[-5:]):
-        if line.strip():
-            return line.strip()
+        if m := re.search(rf"(?:^|[\s\(\[\*])([{valid_letters}])(?:[\.\)\]\*:]|\s*$)", line.strip().upper()):
+            return m.group(1)
     return None
 
 
@@ -142,15 +126,10 @@ def _clean_short(value: tp.Any) -> str:
 
 def grade_short_answer(pred: str | None, gold: str | collections.abc.Sequence[str]) -> bool:
     """Grade a short-answer response via normalized string match and math fallback."""
-    if pred is None:
+    if pred is None or not (clean_pred := _clean_short(pred)):
         return False
     gold_candidates = [gold] if isinstance(gold, str) else list(gold)
-    clean_pred = _clean_short(pred)
-    if not clean_pred:
-        return False
-    if any(clean_pred == _clean_short(c) for c in gold_candidates):
-        return True
-    return grade_math_expr(pred, gold_candidates)
+    return any(clean_pred == _clean_short(c) for c in gold_candidates) or grade_math_expr(pred, gold_candidates)
 
 
 def extract_python_code(text: str) -> str:
@@ -163,16 +142,16 @@ def extract_python_code(text: str) -> str:
 # Programmatic Google IFEval instruction-following grader
 # ---------------------------------------------------------------------------
 
+_REL_OPS: dict[str, tp.Callable[[int, int], bool]] = {
+    **dict.fromkeys(("less than", "strictly less than", "<"), operator.lt),
+    **dict.fromkeys(("at most", "less than or equal to", "<="), operator.le),
+    **dict.fromkeys(("more than", "greater than", ">"), operator.gt),
+    **dict.fromkeys(("equal to", "exactly", "=="), operator.eq),
+}
+
 
 def _check_relation(actual: int, target: int, relation: str) -> bool:
-    rel = str(relation or "at least").strip().lower()
-    if rel in {"less than", "strictly less than", "<"}:
-        return actual < target
-    if rel in {"at most", "less than or equal to", "<="}:
-        return actual <= target
-    if rel in {"more than", "greater than", ">"}:
-        return actual > target
-    return actual == target if rel in {"equal to", "exactly", "=="} else actual >= target
+    return _REL_OPS.get(str(relation or "at least").strip().lower(), operator.ge)(actual, target)
 
 
 def _rel(actual: int, kw: dict[str, tp.Any], val_k: str, rel_k: str = "relation", default: int = 1) -> bool:
@@ -185,6 +164,10 @@ def _word_presence(lower: str, words: tp.Any, *, present: bool) -> bool:
         for w in (words or [])
         if str(w).strip()
     )
+
+
+def _count_check(pat: re.Pattern[str], key: str, op: tp.Callable[[int, int], bool] = operator.ge):
+    return lambda t, s, lo, kw: op(len(pat.findall(t)), int(kw.get(key, 1)))
 
 
 def _ifeval_lang(stripped: str, kw: dict[str, tp.Any]) -> bool:
@@ -232,22 +215,16 @@ def _ifeval_case(t: str, upper: bool) -> bool:
 
 _IFEVAL_CHECKS: dict[str, tp.Callable[[str, str, str, dict[str, tp.Any]], bool]] = {
     "punctuation:no_comma": lambda t, s, lo, kw: "," not in t,
-    "detectable_format:number_highlighted_sections": lambda t, s, lo, kw: (
-        len(_HIGHLIGHT_RE.findall(t)) >= int(kw.get("num_highlights", 1))
-    ),
+    "detectable_format:number_highlighted_sections": _count_check(_HIGHLIGHT_RE, "num_highlights"),
     "detectable_format:multiple_sections": lambda t, s, lo, kw: (
         len(re.findall(rf"\b{re.escape(str(kw.get('section_spliter') or 'SECTION').strip())}\s+\d+", t, re.IGNORECASE))
         >= int(kw.get("num_sections", 1))
     ),
     "detectable_format:json_format": lambda t, s, lo, kw: _ifeval_json(s),
     "detectable_format:title": lambda t, s, lo, kw: bool(_TITLE_RE.search(t)),
-    "detectable_format:number_bullet_lists": lambda t, s, lo, kw: (
-        len(_BULLET_RE.findall(t)) == int(kw.get("num_bullets", 1))
-    ),
+    "detectable_format:number_bullet_lists": _count_check(_BULLET_RE, "num_bullets", operator.eq),
     "detectable_format:constrained_response": lambda t, s, lo, kw: any(o in lo for o in _CONSTRAINED_RESPONSES),
-    "detectable_content:number_placeholders": lambda t, s, lo, kw: (
-        len(_PLACEHOLDER_RE.findall(t)) >= int(kw.get("num_placeholders", 1))
-    ),
+    "detectable_content:number_placeholders": _count_check(_PLACEHOLDER_RE, "num_placeholders"),
     "detectable_content:postscript": lambda t, s, lo, kw: _ifeval_postscript(t, kw),
     "length_constraints:number_words": lambda t, s, lo, kw: _rel(len(_WORD_RE.findall(t)), kw, "num_words", default=0),
     "length_constraints:number_sentences": lambda t, s, lo, kw: _rel(
@@ -291,8 +268,7 @@ _IFEVAL_CHECKS: dict[str, tp.Callable[[str, str, str, dict[str, tp.Any]], bool]]
 
 def grade_ifeval_instruction(response: str, instruction_id: str, kwargs: collections.abc.Mapping[str, tp.Any]) -> bool:
     """Programmatically verify a single Google IFEval constraint."""
-    fn = _IFEVAL_CHECKS.get(instruction_id)
-    if fn is None:
+    if (fn := _IFEVAL_CHECKS.get(instruction_id)) is None:
         logger.debug("Unrecognized IFEval instruction_id %r; marking False.", instruction_id)
         return False
     t = response or ""
@@ -301,8 +277,7 @@ def grade_ifeval_instruction(response: str, instruction_id: str, kwargs: collect
 
 def grade_ifeval(response: str, item: collections.abc.Mapping[str, tp.Any]) -> tuple[bool, float, list[bool]]:
     """Grade an IFEval item, returning ``(strict_prompt_ok, inst_level_acc, per_inst_flags)``."""
-    inst_ids = list(item.get("instruction_id_list") or [])
-    kw_list = list(item.get("kwargs") or [])
+    inst_ids, kw_list = list(item.get("instruction_id_list") or []), list(item.get("kwargs") or [])
     if not inst_ids:
         return False, 0.0, []
     flags = [
@@ -345,8 +320,7 @@ def grade_livecodebench_code(code: str, item: collections.abc.Mapping[str, tp.An
     tests = item.get("tests") or []
     if not code.strip() or not tests:
         return False
-    starter = str(item.get("starter_code") or "").strip()
-    fn_name = (item.get("metadata") or {}).get("func_name")
+    starter, fn_name = str(item.get("starter_code") or "").strip(), (item.get("metadata") or {}).get("func_name")
 
     with tempfile.TemporaryDirectory(prefix="easydel_lcb_") as td:
         if starter and fn_name:
@@ -366,13 +340,13 @@ def grade_livecodebench_code(code: str, item: collections.abc.Mapping[str, tp.An
             )
             return res is not None and res.returncode == 0
 
-        for test_case in tests:
-            res = _run_python_script(code, cwd=td, stdin=str(test_case.get("input", "")), timeout_s=timeout_s)
+        for tc in tests:
+            res = _run_python_script(code, cwd=td, stdin=str(tc.get("input", "")), timeout_s=timeout_s)
             if res is None or res.returncode != 0:
                 return False
-            got_lines = [line.rstrip() for line in res.stdout.strip().splitlines()]
-            exp_lines = [line.rstrip() for line in str(test_case.get("output", "")).strip().splitlines()]
-            if got_lines != exp_lines:
+            got = [line.rstrip() for line in res.stdout.strip().splitlines()]
+            exp = [line.rstrip() for line in str(tc.get("output", "")).strip().splitlines()]
+            if got != exp:
                 return False
         return True
 
@@ -381,30 +355,31 @@ def grade_evalplus_code(code: str, item: collections.abc.Mapping[str, tp.Any], *
     """Execute generated Python code in an isolated temp directory against HumanEval+ / MBPP+ tests."""
     if not code.strip():
         return False
-    entry_point = str(item.get("entry_point") or "").strip()
-    starter_prompt = str(item.get("starter_code") or "")
-    test_list = item.get("test_list") or []
-    test_script = str(item.get("test") or "")
+    entry = str(item.get("entry_point") or "").strip()
+    starter, test_list, test_script = (
+        str(item.get("starter_code") or ""),
+        item.get("test_list") or [],
+        str(item.get("test") or ""),
+    )
     if not test_script.strip() and not test_list:
         return False
 
     parts = [str(imp) for imp in (item.get("test_imports") or []) if str(imp).strip()]
-    if entry_point and starter_prompt:
-        if re.search(rf"^\s*def\s+{re.escape(entry_point)}\b", code, re.MULTILINE):
-            imports = [line for line in starter_prompt.splitlines() if line.lstrip().startswith(("import ", "from "))]
-            if imports:
+    if entry and starter:
+        if re.search(rf"^\s*def\s+{re.escape(entry)}\b", code, re.MULTILINE):
+            if imports := [line for line in starter.splitlines() if line.lstrip().startswith(("import ", "from "))]:
                 parts.append("\n".join(imports))
             parts.append(code)
         else:
-            parts.append(starter_prompt.rstrip() + "\n" + code)
+            parts.append(f"{starter.rstrip()}\n{code}")
     else:
         parts.append(code)
 
     if test_script.strip():
         parts.append(test_script)
-        if entry_point and re.search(r"^\s*def\s+check\s*\(", test_script, re.MULTILINE):
-            parts.append(f"check({entry_point})")
-    parts.extend(str(assertion) for assertion in test_list if str(assertion).strip())
+        if entry and re.search(r"^\s*def\s+check\s*\(", test_script, re.MULTILINE):
+            parts.append(f"check({entry})")
+    parts.extend(str(a) for a in test_list if str(a).strip())
 
     with tempfile.TemporaryDirectory(prefix="easydel_evalplus_") as td:
         res = _run_python_script("\n\n".join(p for p in parts if p.strip()) + "\n", cwd=td, timeout_s=timeout_s)
@@ -412,30 +387,28 @@ def grade_evalplus_code(code: str, item: collections.abc.Mapping[str, tp.Any], *
 
 
 def grade_completion(
-    benchmark: str,
-    text: str,
-    item: collections.abc.Mapping[str, tp.Any],
-    *,
-    code_timeout_s: float = 6.0,
+    benchmark: str, text: str, item: collections.abc.Mapping[str, tp.Any], *, code_timeout_s: float = 6.0
 ) -> tuple[tp.Any, bool, dict[str, tp.Any]]:
     """Grade a single completion text according to the benchmark's registered grader."""
     spec = get_benchmark_spec(benchmark)
     grader = spec.grader if spec is not None else str(item.get("grader") or "math_expr")
-
     if grader == "math_int":
-        pred_int = extract_math_int(text)
-        return pred_int, pred_int is not None and pred_int == int(item["answer"]), {}
+        pred = extract_math_int(text)
+        return pred, pred is not None and pred == int(item["answer"]), {}
     if grader == "math_expr":
-        pred_expr = extract_math_answer(text)
-        ok = grade_math_expr(pred_expr, item["answer"])
-        return (normalize_math_expr(pred_expr) if pred_expr is not None else None) or pred_expr, ok, {}
+        pred = extract_math_answer(text)
+        return (
+            (normalize_math_expr(pred) if pred is not None else None) or pred,
+            grade_math_expr(pred, item["answer"]),
+            {},
+        )
     if grader == "mcqa":
-        valid_letters = "ABCDEFGHIJ"[: max(2, min(10, int(item.get("num_options") or 10)))]
-        pred_let = extract_mcqa_letter(text, valid_letters=valid_letters)
-        return pred_let, pred_let is not None and pred_let == str(item["answer"]).strip().upper(), {}
+        valid = "ABCDEFGHIJ"[: max(2, min(10, int(item.get("num_options") or 10)))]
+        pred = extract_mcqa_letter(text, valid_letters=valid)
+        return pred, pred is not None and pred == str(item["answer"]).strip().upper(), {}
     if grader == "short_answer":
-        pred_str = extract_short_answer(text)
-        return pred_str, grade_short_answer(pred_str, item["answer"]), {}
+        pred = extract_short_answer(text)
+        return pred, grade_short_answer(pred, item["answer"]), {}
     if grader == "ifeval":
         strict_ok, inst_acc, flags = grade_ifeval(text, item)
         return f"ifeval_{sum(flags)}/{len(flags)}", strict_ok, {"inst_level_acc": inst_acc, "inst_flags": flags}
@@ -446,14 +419,15 @@ def grade_completion(
     return None, False, {}
 
 
+_MAJ_GRADERS: dict[str, tp.Callable[[tp.Any, tp.Any], bool]] = {
+    "math_int": lambda p, g: p == int(g),
+    "mcqa": lambda p, g: str(p).strip().upper() == str(g).strip().upper(),
+    "short_answer": lambda p, g: grade_short_answer(str(p), g),
+}
+
+
 def _grade_majority_prediction(grader: str, maj_pred: tp.Any, gold: tp.Any) -> bool:
-    if grader == "math_int":
-        return maj_pred == int(gold)
-    if grader == "mcqa":
-        return str(maj_pred).strip().upper() == str(gold).strip().upper()
-    if grader == "short_answer":
-        return grade_short_answer(str(maj_pred), gold)
-    return grade_math_expr(str(maj_pred), gold)
+    return _MAJ_GRADERS.get(grader, lambda p, g: grade_math_expr(str(p), g))(maj_pred, gold)
 
 
 # ---------------------------------------------------------------------------
@@ -468,16 +442,25 @@ def _parse_int_answer(raw: tp.Any) -> int:
     return int(match.group(0))
 
 
+_ANS_PARSERS: dict[str, tp.Callable[[tp.Any], tp.Any]] = {
+    "int": _parse_int_answer,
+    "upper": lambda v: str(v).strip().upper(),
+    "gsm8k": lambda v: (_GSM_HASH_RE.findall(str(v)) or [str(v)])[-1].strip(),
+    "list_or_str": lambda v: (
+        [str(a).strip() for a in v if str(a).strip()] if isinstance(v, list) else str(v or "").strip()
+    ),
+}
+
+
 def _decode_lcb_private_tests(raw: str) -> list[dict[str, tp.Any]]:
     if not raw:
         return []
     for decoder in (
-        lambda s: json.loads(s),
+        json.loads,
         lambda s: json.loads(pickle.loads(zlib.decompress(base64.b64decode(s.encode("utf-8"))))),
     ):
         try:
-            parsed = decoder(raw)
-            if isinstance(parsed, list):
+            if isinstance(parsed := decoder(raw), list):
                 return parsed
         except Exception:
             pass
@@ -485,9 +468,8 @@ def _decode_lcb_private_tests(raw: str) -> list[dict[str, tp.Any]]:
 
 
 def _format_mcqa_prompt(question: str, options: collections.abc.Sequence[str]) -> tuple[str, int]:
-    letters = "ABCDEFGHIJ"
-    capped = list(options)[: len(letters)]
-    opt_block = "\n".join(f"({letters[idx]}) {opt}" for idx, opt in enumerate(capped))
+    capped = list(options)[:10]
+    opt_block = "\n".join(f"({'ABCDEFGHIJ'[idx]}) {opt}" for idx, opt in enumerate(capped))
     prompt = (
         f"Question:\n{question}\n\nOptions:\n{opt_block}\n\n"
         "Reason carefully and give the single correct option letter inside \\boxed{} (e.g. \\boxed{A})."
@@ -522,8 +504,8 @@ def _build_humaneval_row(row: dict[str, tp.Any], idx: int, _subset: str | None) 
         "starter_code": starter,
         "test": str(row["test"]),
         "prompt": (
-            "Complete the following Python function so it passes all test cases. "
-            f"Return the complete Python solution inside a single ```python ... ``` code block.\n\n```python\n{starter}\n```"
+            f"Complete the following Python function so it passes all test cases. "
+            f"Return the complete Python solution {_CODE_FENCE_SUFFIX}\n\n```python\n{starter}\n```"
         ),
     }
 
@@ -539,7 +521,7 @@ def _build_mbpp_row(row: dict[str, tp.Any], idx: int, _subset: str | None) -> di
         "test_imports": list(row.get("test_imports") or []),
         "test_list": test_list,
         "test": str(row.get("test") or ""),
-        "prompt": f"{body}{extra}\n\nWrite a complete Python 3 solution inside a single ```python ... ``` code block.",
+        "prompt": f"{body}{extra}\n\nWrite a complete Python 3 solution {_CODE_FENCE_SUFFIX}",
     }
 
 
@@ -629,7 +611,7 @@ def _build_hf_row(
     if not spec.id_prefix and subset:
         item_id = f"{subset}_{idx + 1}"
     else:
-        raw_id = next((row[k] for k in spec.id_keys if row.get(k) is not None and row.get(k) != ""), None)
+        raw_id = next((row[k] for k in spec.id_keys if row.get(k) not in (None, "")), None)
         item_id = (
             str(raw_id)
             if (spec.id_raw and raw_id is not None)
@@ -638,26 +620,14 @@ def _build_hf_row(
     body = next((row[k] for k in spec.prompt_keys if row.get(k)), "")
     item: dict[str, tp.Any] = {"id": item_id, "benchmark": bench, **{k: row.get(k, "") for k in spec.extra_keys}}
     if spec.mcqa:
-        prompt, num_opts = _format_mcqa_prompt(str(body), row["options"])
-        item["prompt"], item["num_options"] = prompt, num_opts
+        item["prompt"], item["num_options"] = _format_mcqa_prompt(str(body), row["options"])
     else:
         item["prompt"] = f"{body}{spec.prompt_suffix}"
-    ans_parsers: dict[str, tp.Callable[[tp.Any], tp.Any]] = {
-        "int": _parse_int_answer,
-        "upper": lambda v: str(v).strip().upper(),
-        "gsm8k": lambda v: (_GSM_HASH_RE.findall(str(v)) or [str(v)])[-1].strip(),
-        "list_or_str": lambda v: (
-            [str(a).strip() for a in v if str(a).strip()] if isinstance(v, list) else str(v or "").strip()
-        ),
-    }
-    raw_ans = row.get(spec.ans_key)
-    item["answer"] = ans_parsers.get(spec.ans_kind, lambda v: str(v).strip())(raw_ans)
+    item["answer"] = _ANS_PARSERS.get(spec.ans_kind, lambda v: str(v).strip())(row.get(spec.ans_key))
     return item
 
 
 def _load_hf_benchmark(bench: str, spec: _HFDatasetSpec, *, limit: int | None = None) -> list[dict[str, tp.Any]]:
-    if limit is not None and int(limit) <= 0:
-        return []
     from datasets import load_dataset
 
     items: list[dict[str, tp.Any]] = []
@@ -670,20 +640,17 @@ def _load_hf_benchmark(bench: str, spec: _HFDatasetSpec, *, limit: int | None = 
         for idx, row in enumerate(ds):
             if (built := _build_hf_row(bench, spec, row, idx, subset)) is not None:
                 items.append(built)
-                if limit is not None and len(items) >= int(limit):
+                if limit is not None and len(items) >= limit:
                     return items
     return items
 
 
 def _load_gpqa_diamond(*, limit: int | None = None, seed: int = 42) -> list[dict[str, tp.Any]]:
-    if limit is not None and int(limit) <= 0:
-        return []
     from datasets import load_dataset
 
     items: list[dict[str, tp.Any]] = []
     try:
-        ds = load_dataset("Idavidrein/gpqa", "gpqa_diamond", split="train")
-        rng = random.Random(seed)
+        ds, rng = load_dataset("Idavidrein/gpqa", "gpqa_diamond", split="train"), random.Random(seed)
         for idx, row in enumerate(ds):
             correct = str(row["Correct Answer"]).strip()
             choices = [correct, *(str(row[f"Incorrect Answer {n}"]).strip() for n in (1, 2, 3))]
@@ -699,16 +666,13 @@ def _load_gpqa_diamond(*, limit: int | None = None, seed: int = 42) -> list[dict
                     "num_options": num_opts,
                 }
             )
-            if limit is not None and len(items) >= int(limit):
+            if limit is not None and len(items) >= limit:
                 break
         return items
-    except Exception as primary_exc:
-        logger.warning(
-            "Unable to load gated Idavidrein/gpqa (%s); falling back to hendrydong/gpqa_diamond_mc.", primary_exc
-        )
+    except Exception as exc:
+        logger.warning("Unable to load gated Idavidrein/gpqa (%s); falling back to hendrydong/gpqa_diamond_mc.", exc)
 
-    ds = load_dataset("hendrydong/gpqa_diamond_mc", split="test")
-    for idx, row in enumerate(ds):
+    for idx, row in enumerate(load_dataset("hendrydong/gpqa_diamond_mc", split="test")):
         sol = str(row["solution"])
         boxed = extract_last_boxed(sol) or sol
         match = re.search(r"([A-D])", boxed.upper())
@@ -722,21 +686,15 @@ def _load_gpqa_diamond(*, limit: int | None = None, seed: int = 42) -> list[dict
                 "num_options": 4,
             }
         )
-        if limit is not None and len(items) >= int(limit):
+        if limit is not None and len(items) >= limit:
             break
     return items
 
 
 def _load_livecodebench(
-    *,
-    files: list[str] | None = None,
-    benchmark_name: str = "livecodebench",
-    limit: int | None = None,
-    seed: int = 42,
+    *, files: list[str] | None = None, benchmark_name: str = "livecodebench", limit: int | None = None, seed: int = 42
 ) -> list[dict[str, tp.Any]]:
     del seed
-    if limit is not None and int(limit) <= 0:
-        return []
     from huggingface_hub import hf_hub_download
 
     items: list[dict[str, tp.Any]] = []
@@ -748,11 +706,11 @@ def _load_livecodebench(
             row = json.loads(line)
             starter = str(row.get("starter_code") or "")
             instr = (
-                "Complete the following Python starter code so it passes all test cases. "
-                f"Return ONLY the complete Python solution inside a single ```python ... ``` code block.\n\n```python\n{starter}\n```"
+                f"Complete the following Python starter code so it passes all test cases. "
+                f"Return ONLY the complete Python solution {_CODE_FENCE_SUFFIX}\n\n```python\n{starter}\n```"
                 if starter.strip()
                 else "Write a complete standalone Python 3 program that reads from standard input (`sys.stdin`) "
-                "and writes to standard output. Return the final solution inside a single ```python ... ``` code block."
+                f"and writes to standard output. Return the final solution {_CODE_FENCE_SUFFIX}"
             )
             items.append(
                 {
@@ -767,7 +725,7 @@ def _load_livecodebench(
                     + _decode_lcb_private_tests(row.get("private_test_cases") or ""),
                 }
             )
-            if limit is not None and len(items) >= int(limit):
+            if limit is not None and len(items) >= limit:
                 return items
     return items
 
@@ -785,11 +743,15 @@ def load_benchmark_items(name: str, *, limit: int | None = None, seed: int = 42)
     """Load official evaluation items for a registered API benchmark."""
     spec = get_benchmark_spec(name)
     canonical = spec.id if spec is not None else name
+    lim = int(limit) if limit is not None else None
     if canonical in _HF_DATASET_SPECS:
-        return _load_hf_benchmark(canonical, _HF_DATASET_SPECS[canonical], limit=limit)
-    loader = _CUSTOM_LOADERS.get(canonical)
-    if loader is not None:
-        return loader(limit=limit, seed=seed)
+        return (
+            []
+            if (lim is not None and lim <= 0)
+            else _load_hf_benchmark(canonical, _HF_DATASET_SPECS[canonical], limit=lim)
+        )
+    if (loader := _CUSTOM_LOADERS.get(canonical)) is not None:
+        return [] if (lim is not None and lim <= 0) else loader(limit=lim, seed=seed)
     supported = ", ".join(sorted({*_HF_DATASET_SPECS, *_CUSTOM_LOADERS}))
     raise ValueError(f"Unsupported API benchmark {name!r}. Supported: {supported}")
 
@@ -810,12 +772,22 @@ def _err_res(reason: str) -> dict[str, tp.Any]:
     return {"content": "", "reasoning": "", "finish_reason": reason, "usage": {}}
 
 
+def _completion_tokens(rec: collections.abc.Mapping[str, tp.Any]) -> int:
+    return int((rec.get("usage") or {}).get("completion_tokens") or 0)
+
+
+def _resolve_spec_param(val: tp.Any, spec: BenchmarkSpec | None, attr: str, fallback: tp.Any, cast: type) -> tp.Any:
+    if val is not None:
+        return cast(val)
+    spec_val = getattr(spec, attr, None) if spec is not None else None
+    return cast(spec_val if spec_val is not None else fallback)
+
+
 def _consume_choice(
     payload: dict[str, tp.Any], field: str, content: list[str], reasoning: list[str]
 ) -> tuple[str | None, dict[str, tp.Any] | None]:
     usage = payload["usage"] if isinstance(payload.get("usage"), dict) else None
-    choices = payload.get("choices") or []
-    if not choices:
+    if not (choices := payload.get("choices") or []):
         return None, usage
     c0 = choices[0]
     body = c0.get(field) or {}
@@ -875,15 +847,18 @@ async def _query_one_streaming(
                         return _err_res(f"error:http_{response.status_code}")
 
                     if "application/json" in str(response.headers.get("content-type") or "").lower():
-                        raw_json = json.loads((await response.aread()).decode("utf-8"))
-                        fr, u = _consume_choice(raw_json, "message", content_parts, reasoning_parts)
+                        fr, u = _consume_choice(
+                            json.loads((await response.aread()).decode("utf-8")),
+                            "message",
+                            content_parts,
+                            reasoning_parts,
+                        )
                         finish_reason, usage = fr or "stop", u or {}
                     else:
                         async for line in response.aiter_lines():
                             if not line or not line.startswith("data:"):
                                 continue
-                            raw = line[5:].strip()
-                            if raw == "[DONE]":
+                            if (raw := line[5:].strip()) == "[DONE]":
                                 break
                             try:
                                 fr, u = _consume_choice(json.loads(raw), "delta", content_parts, reasoning_parts)
@@ -907,12 +882,6 @@ def _is_error_finish_reason(finish_reason: str) -> bool:
     return finish_reason.startswith("error:") or finish_reason == "failed"
 
 
-def _resolve_out_dir(output_dir: str | Path | None) -> Path:
-    out = Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / "easydel_api_benchmarks"
-    out.mkdir(parents=True, exist_ok=True)
-    return out
-
-
 def _load_resumed_samples(raw_jsonl: Path) -> dict[tuple[int, int], dict[str, tp.Any]]:
     samples: dict[tuple[int, int], dict[str, tp.Any]] = {}
     if not raw_jsonl.exists():
@@ -931,6 +900,87 @@ def _load_resumed_samples(raw_jsonl: Path) -> dict[tuple[int, int], dict[str, tp
     return samples
 
 
+def _grade_and_summarize(
+    canon: str,
+    grader: str,
+    rows: list[dict[str, tp.Any]],
+    done_map: dict[tuple[int, int], dict[str, tp.Any]],
+    config: ApiBenchmarkConfig,
+    meta: dict[str, tp.Any],
+    dt: float,
+) -> tuple[list[dict[str, tp.Any]], dict[str, tp.Any]]:
+    supports_maj, k = grader not in {"livecodebench", "evalplus", "ifeval"}, int(meta["k"])
+    avg_scores, inst_accs, records = [], [], []
+    pass_k = maj_ok = total_out_toks = stopped = stopped_ok = truncated = errors = 0
+    default_out = _err_res("failed")
+
+    for i, item in enumerate(rows):
+        outs = [done_map.get((i, s), default_out) for s in range(k)]
+        preds, flags = [], []
+        for out in outs:
+            total_out_toks += _completion_tokens(out)
+            fr = str(out.get("finish_reason") or "stop")
+            is_err = _is_error_finish_reason(fr)
+            truncated, errors, stopped = (
+                truncated + (fr == "length"),
+                errors + is_err,
+                stopped + (fr != "length" and not is_err),
+            )
+            pred, ok, extra = grade_completion(
+                canon,
+                str(out.get("content") or out.get("reasoning") or ""),
+                item,
+                code_timeout_s=float(config.code_timeout_s),
+            )
+            if "inst_level_acc" in extra:
+                inst_accs.append(float(extra["inst_level_acc"]))
+            if fr != "length" and not is_err and ok:
+                stopped_ok += 1
+            preds.append(pred)
+            flags.append(bool(ok))
+
+        avg_scores.append(sum(flags) / max(1, len(flags)))
+        pass_k += any(flags)
+        if supports_maj and (non_none := [p for p in preds if p is not None]):
+            maj_ok += _grade_majority_prediction(
+                grader, collections.Counter(non_none).most_common(1)[0][0], item["answer"]
+            )
+        records.append(
+            {
+                "id": item.get("id", f"{canon}_{i}"),
+                "answer": item.get("answer"),
+                "preds": preds,
+                "correct": flags,
+                "finish_reasons": [o.get("finish_reason") for o in outs],
+                "completion_tokens": [_completion_tokens(o) for o in outs],
+            }
+        )
+
+    n_items, total_samples = len(rows), len(rows) * k
+    summary: dict[str, tp.Any] = {
+        "benchmark": canon,
+        "model": config.model,
+        "num_items": n_items,
+        **meta,
+        "reasoning_effort": config.reasoning_effort,
+        "avg_at_k": round(sum(avg_scores) / max(1, len(avg_scores)), 4) if n_items else 0.0,
+        "pass_at_k": round(pass_k / max(1, n_items), 4) if n_items else 0.0,
+        "maj_at_k": round(maj_ok / max(1, n_items), 4) if (supports_maj and n_items) else None,
+        "pass_given_stop": round(stopped_ok / stopped, 4) if stopped > 0 else None,
+        "trunc_pct": round(100.0 * truncated / max(1, total_samples), 2) if total_samples else 0.0,
+        "error_pct": round(100.0 * errors / max(1, total_samples), 2) if total_samples else 0.0,
+        "stopped_samples": stopped,
+        "truncated_samples": truncated,
+        "error_samples": errors,
+        "total_samples": total_samples,
+        "total_output_tokens": total_out_toks,
+        "elapsed_s": round(dt, 2),
+        "agg_tok_per_s": round(total_out_toks / dt, 1),
+        **({"inst_level_strict_acc": round(sum(inst_accs) / len(inst_accs), 4)} if inst_accs else {}),
+    }
+    return records, summary
+
+
 async def run_api_benchmark(
     name: str,
     *,
@@ -943,22 +993,18 @@ async def run_api_benchmark(
     """Run a single OpenAI-API benchmark asynchronously with resumable JSONL checkpointing."""
     import httpx
 
-    spec: BenchmarkSpec | None = get_benchmark_spec(name)
+    spec = get_benchmark_spec(name)
     canon = spec.id if spec is not None else name
-    k = int(config.k if config.k is not None else (spec.default_k if spec else 1))
-    max_toks = int(
-        config.max_tokens
-        if config.max_tokens is not None
-        else (spec.default_max_tokens if spec and spec.default_max_tokens is not None else 32768)
-    )
-    temp = float(config.temperature if config.temperature is not None else (spec.default_temperature if spec else 0.6))
-    top_p = float(config.top_p if config.top_p is not None else (spec.default_top_p if spec else 0.95))
+    k = _resolve_spec_param(config.k, spec, "default_k", 1, int)
+    max_toks = _resolve_spec_param(config.max_tokens, spec, "default_max_tokens", 32768, int)
+    temp = _resolve_spec_param(config.temperature, spec, "default_temperature", 0.6, float)
+    top_p = _resolve_spec_param(config.top_p, spec, "default_top_p", 0.95, float)
 
     rows = list(items) if items is not None else load_benchmark_items(canon, limit=config.limit, seed=config.seed)
     if items is not None and config.limit is not None:
         rows = rows[: int(config.limit)]
 
-    out_dir = _resolve_out_dir(config.output_dir)
+    out_dir = resolve_eval_output_dir(config.output_dir, "easydel_api_benchmarks")
     raw_jsonl, out_jsonl, summary_json = (
         out_dir / f"{canon}_{s}" for s in ("raw.jsonl", "records.jsonl", "summary.json")
     )
@@ -997,7 +1043,7 @@ async def run_api_benchmark(
 
     base_url, endpoint_path = _normalize_openai_base_and_path(config.openai_url)
     conc = max(1, int(config.concurrency))
-    out_toks = sum(int((r.get("usage") or {}).get("completion_tokens") or 0) for r in done_map.values())
+    out_toks = sum(_completion_tokens(r) for r in done_map.values())
     trunc = sum(str(r.get("finish_reason") or "") == "length" for r in done_map.values())
 
     if pending:
@@ -1035,7 +1081,7 @@ async def run_api_benchmark(
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     fh.flush()
                     done += 1
-                    out_toks += int((res.get("usage") or {}).get("completion_tokens") or 0)
+                    out_toks += _completion_tokens(res)
                     trunc += str(res.get("finish_reason") or "") == "length"
                     if done % step == 0 or done == total_samples:
                         dt = max(time.perf_counter() - t0, 1e-6)
@@ -1062,83 +1108,17 @@ async def run_api_benchmark(
                             logger=logger,
                         )
 
-    grader = spec.grader if spec is not None else "math_expr"
-    supports_maj = grader not in {"livecodebench", "evalplus", "ifeval"}
-    avg_scores: list[float] = []
-    inst_accs: list[float] = []
-    pass_k = maj_ok = total_out_toks = stopped = stopped_ok = truncated = errors = 0
-    records: list[dict[str, tp.Any]] = []
-    default_out = _err_res("failed")
-
-    for i, item in enumerate(rows):
-        outs = [done_map.get((i, s), default_out) for s in range(k)]
-        preds, flags = [], []
-        for out in outs:
-            total_out_toks += int((out.get("usage") or {}).get("completion_tokens") or 0)
-            fr = str(out.get("finish_reason") or "stop")
-            if fr == "length":
-                truncated += 1
-            elif _is_error_finish_reason(fr):
-                errors += 1
-            else:
-                stopped += 1
-            pred, ok, extra = grade_completion(
-                canon,
-                str(out.get("content") or out.get("reasoning") or ""),
-                item,
-                code_timeout_s=float(config.code_timeout_s),
-            )
-            if "inst_level_acc" in extra:
-                inst_accs.append(float(extra["inst_level_acc"]))
-            if fr != "length" and not _is_error_finish_reason(fr) and ok:
-                stopped_ok += 1
-            preds.append(pred)
-            flags.append(bool(ok))
-
-        avg_scores.append(sum(flags) / max(1, len(flags)))
-        pass_k += any(flags)
-        if supports_maj and (non_none := [p for p in preds if p is not None]):
-            maj_ok += _grade_majority_prediction(
-                grader, collections.Counter(non_none).most_common(1)[0][0], item["answer"]
-            )
-        records.append(
-            {
-                "id": item.get("id", f"{canon}_{i}"),
-                "answer": item.get("answer"),
-                "preds": preds,
-                "correct": flags,
-                "finish_reasons": [o.get("finish_reason") for o in outs],
-                "completion_tokens": [int((o.get("usage") or {}).get("completion_tokens") or 0) for o in outs],
-            }
-        )
-
+    meta = {"k": k, "max_tokens": max_toks, "temperature": temp, "top_p": top_p, "output_dir": str(out_dir)}
+    records, summary = _grade_and_summarize(
+        canon,
+        spec.grader if spec is not None else "math_expr",
+        rows,
+        done_map,
+        config,
+        meta,
+        max(time.perf_counter() - t0, 1e-6),
+    )
     out_jsonl.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
-    dt, n_items = max(time.perf_counter() - t0, 1e-6), len(rows)
-    summary: dict[str, tp.Any] = {
-        "benchmark": canon,
-        "model": config.model,
-        "num_items": n_items,
-        "k": k,
-        "max_tokens": max_toks,
-        "temperature": temp,
-        "top_p": top_p,
-        "reasoning_effort": config.reasoning_effort,
-        "avg_at_k": round(sum(avg_scores) / max(1, len(avg_scores)), 4) if n_items else 0.0,
-        "pass_at_k": round(pass_k / max(1, n_items), 4) if n_items else 0.0,
-        "maj_at_k": round(maj_ok / max(1, n_items), 4) if (supports_maj and n_items) else None,
-        "pass_given_stop": round(stopped_ok / stopped, 4) if stopped > 0 else None,
-        "trunc_pct": round(100.0 * truncated / max(1, total_samples), 2) if total_samples else 0.0,
-        "error_pct": round(100.0 * errors / max(1, total_samples), 2) if total_samples else 0.0,
-        "stopped_samples": stopped,
-        "truncated_samples": truncated,
-        "error_samples": errors,
-        "total_samples": total_samples,
-        "total_output_tokens": total_out_toks,
-        "elapsed_s": round(dt, 2),
-        "agg_tok_per_s": round(total_out_toks / dt, 1),
-        "output_dir": str(out_dir),
-        **({"inst_level_strict_acc": round(sum(inst_accs) / len(inst_accs), 4)} if inst_accs else {}),
-    }
     summary_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     logger.info("Finished API benchmark %s: %s", canon, json.dumps(summary))
     if tracker is not None:
@@ -1168,7 +1148,7 @@ def run_api_benchmarks(
     bench_list = [benchmarks] if isinstance(benchmarks, str) else list(benchmarks)
     results_map: dict[str, dict[str, tp.Any]] = {}
     summaries: list[dict[str, tp.Any]] = []
-    out_dir = _resolve_out_dir(config.output_dir)
+    out_dir = resolve_eval_output_dir(config.output_dir, "easydel_api_benchmarks")
 
     async def _run_all() -> None:
         for bench in bench_list:
@@ -1194,12 +1174,10 @@ def run_api_benchmarks(
         "results": results_map,
         "summaries": summaries,
         "config": {
-            "openai_url": config.openai_url,
-            "model": config.model,
-            "k": config.k,
-            "max_tokens": config.max_tokens,
-            "reasoning_effort": config.reasoning_effort,
-            "concurrency": config.concurrency,
+            **{
+                k: getattr(config, k)
+                for k in ("openai_url", "model", "k", "max_tokens", "reasoning_effort", "concurrency")
+            },
             "output_dir": str(out_dir),
         },
     }

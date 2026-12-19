@@ -12,69 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Execution manager for high-performance model inference with fused step functions.
-
-This module implements the ExecutionManager class, which handles compilation, caching,
-and execution of fused inference steps. The manager pre-compiles functions for multiple
-input configurations to eliminate runtime compilation overhead during serving.
-
-Architecture:
-    The manager uses a fused execution model where a single JIT-compiled function
-    combines four sequential operations:
-
-    1. Input preparation: Token gathering and position calculation
-    2. Model forward pass: Transformer execution with paged attention
-    3. Token sampling: Stochastic sampling with temperature/top-k/top-p
-    4. State updates: Token buffer updates and sequence tracking
-
-    This fusion minimizes host-device communication (single dispatch per step) and
-    maximizes kernel fusion opportunities within JAX/XLA.
-
-Compilation Modes:
-    - AOT (Ahead-of-Time): Pre-compiles all configurations using lower().compile()
-      for predictable latency and minimal warmup. Default for production.
-    - JIT (Just-in-Time): Defers compilation to first execution. Faster initial
-      setup but unpredictable first-step latency.
-
-Performance Characteristics:
-    - Single host-device round-trip per inference step
-    - Automatic kernel fusion via XLA compiler
-    - Bucketed compilation: O(log N) unique compilations for N request sizes
-    - Compiled variants are retained until the cache is explicitly cleared
-
-Example:
-    >>> from easydel.inference.esurge.runners import ExecutionManager
-    >>> executor = ExecutionManager(
-    ...     model=model,
-    ...     mesh=jax.sharding.Mesh(devices, ('dp', 'tp')),
-    ...     kv_pages=cache,
-    ...     use_aot_forward=True,
-    ... )
-    >>> executor.compile(
-    ...     num_tokens_paddings=[128, 256, 512, 1024],
-    ...     num_reqs_max_model_len=16,
-    ...     max_pages_per_req=64,
-    ...     max_num_reqs=32,
-    ...     metadata=cache_metadata,
-    ... )
-    >>> result = executor.execute(
-    ...     num_tokens=256,
-    ...     device_state=state,
-    ...     scheduled_full=scheduled,
-    ...     req_num_tokens_full=req_tokens,
-    ...     active_mask_full=active_mask,
-    ...     input_ids_buf=input_buf,
-    ...     position_ids_buf=pos_buf,
-    ...     padded_num_reqs=16,
-    ... )
-"""
+"""Execution manager orchestrating batch prep, model steps, sampling, and recurrent slot maintenance."""
 
 from __future__ import annotations
 
 import time
 import typing
 import typing as tp
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import jax
 import numpy
@@ -105,6 +50,11 @@ from ..utils import model_uses_mrope
 from .async_types import DeviceInputTokenHandoff, DeviceSpecWindowHandoff
 from .execution_types import CacheGroupInputs, ModelStepOutputs, StepFunctionInputs
 from .executors import BatchMetadataPreparer, ModelStepExecutor, SamplerExecutor, SamplerRuntime
+from .executors.batch_preparer import (
+    validate_cache_group_configs,
+    validate_cache_group_inputs,
+    validate_cache_group_rows,
+)
 from .executors.compile_orchestrator import CompileOrchestrator, _tree_hash, _tree_hash_diff
 from .executors.model_executor import resolve_model_logits_dtype, resolve_serving_vocab_size
 from .executors.pipeline_microbatch import PipelineMicrobatchExecutor
@@ -128,99 +78,97 @@ if typing.TYPE_CHECKING:
 
 logger = get_logger("eSurge-ExecutionManager")
 
-# Syncing inputs after host->device metadata transfer makes `prep_time` more accurate,
-# but it adds a device round-trip that hurts throughput. Keep it opt-in.
+# Opt-in host-device sync after prep for timing attribution.
 SYNC_INPUTS_FOR_TIMING = flags.get_bool(flags.EASYDEL_SYNC_INPUTS_FOR_TIMING)
 
+_SNAPSHOT_DROP_INDEX = 2**30
 
-def _zero_rows_body(arrays: list[jax.Array], keep_mask: jax.Array) -> list[jax.Array]:
-    """Zero masked rows of every array in ONE fused dispatch.
+_SIDECAR_SPECS: tuple[tuple[str, int], ...] = (
+    ("positions", 0),
+    ("ple_conv_state", 0),
+    ("ple_token_context", 0),
+    ("ple_segment_context", -1),
+)
 
-    Eager per-array ``jnp.where`` in a python loop over a hybrid model's ~100
-    recurrent leaves costs one host dispatch each per slot-clear event; one
-    jitted list call collapses that to a single dispatch.
-    """
-    return [jnp.where(keep_mask.reshape(-1, *([1] * (array.ndim - 1))), array, 0) for array in arrays]
+_SAMPLER_READONLY_ATTRS = tuple(
+    "_sampler_gather_positions_cpu _sampler_sampling_seeds_cpu _sampler_scatter_positions_cpu "
+    "_sampler_window_row_indices_cpu _sampler_scheduled_cpu _sampler_seq_lens_cpu "
+    "_sampler_active_mask_cpu _sampler_temperature_cpu _sampler_top_p_cpu _sampler_top_k_cpu "
+    "_sampler_min_p_cpu _sampler_frequency_penalties_cpu _sampler_presence_penalties_cpu "
+    "_sampler_repetition_penalties_cpu _sampler_prefix_cpu_by_reqs".split()
+)
+_STEP_HOST_KEYS = tuple(
+    "scheduled_full_cpu active_mask_full_cpu window_row_indices_cpu input_ids_buf position_ids_buf "
+    "token_ids_cpu num_computed_tokens_cpu temperature_cpu top_p_cpu top_k_cpu min_p_cpu "
+    "frequency_penalties_cpu presence_penalties_cpu repetition_penalties_cpu page_table_cpu "
+    "mrope_position_ids_cpu prefill_embeds_cpu prefill_embeds_mask_cpu visual_pos_masks_cpu "
+    "deepstack_visual_embeds_cpu pixel_values image_grid_thw pixel_values_videos video_grid_thw".split()
+)
+_SAMPLER_WINDOW_KEYS = tuple(
+    "scheduled_full_cpu active_mask_full_cpu window_row_indices_cpu num_computed_tokens_cpu "
+    "temperature_cpu top_p_cpu top_k_cpu min_p_cpu frequency_penalties_cpu "
+    "presence_penalties_cpu repetition_penalties_cpu".split()
+)
+_TEMP_BUFFER_CPU_FIELDS = tuple(
+    "token_ids num_computed_tokens temperature top_p top_k min_p "
+    "frequency_penalties presence_penalties repetition_penalties".split()
+)
 
 
-def _permute_rows_body(arrays: list[jax.Array], gather_idx: jax.Array, keep_mask: jax.Array) -> list[jax.Array]:
-    """Row-gather + keep-mask every array in ONE fused dispatch (see _zero_rows_body)."""
-    out = []
-    for array in arrays:
-        gathered = array[gather_idx]
-        out.append(jnp.where(keep_mask.reshape(-1, *([1] * (array.ndim - 1))), gathered, 0).astype(array.dtype))
-    return out
+def _broadcast_keep(keep: jax.Array, ndim: int) -> jax.Array:
+    return keep.reshape(-1, *([1] * (ndim - 1)))
 
 
 @lru_cache(maxsize=32)
 def _jit_zero_rows(output_shardings: tuple[jax.sharding.Sharding, ...]):
-    """Compile the slot-clear transform pinned to the live cache layout.
-
-    Pinning ``out_shardings`` to the leaves' own shardings keeps row
-    maintenance inside the layout the AOT model executable captured. The
-    row-gather in :func:`_jit_permute_rows` otherwise lets the partitioner
-    all-gather its way to a replicated ``P()`` result, which the next
-    compiled model call rejects. The clear path happens to preserve the
-    layout on its own, but pinning both is uniform and costs nothing
-    measurable.
-
-    Args:
-        output_shardings: Per-leaf shardings, in the order the leaves are
-            passed to the returned function.
-
-    Returns:
-        A jitted callable ``(arrays, keep_mask) -> arrays``.
-    """
-    return jax.jit(_zero_rows_body, out_shardings=list(output_shardings))
+    """Compile the slot-clear transform pinned to ``output_shardings``."""
+    return jax.jit(
+        lambda arrays, keep: [jnp.where(_broadcast_keep(keep, a.ndim), a, 0) for a in arrays],
+        out_shardings=list(output_shardings),
+    )
 
 
 @lru_cache(maxsize=1024)
 def _jit_permute_rows(output_shardings: tuple[jax.sharding.Sharding, ...]):
-    """Compile the slot-permute transform pinned to the live cache layout.
-
-    Args:
-        output_shardings: Per-leaf shardings, in the order the leaves are
-            passed to the returned function.
-
-    Returns:
-        A jitted callable ``(arrays, gather_idx, keep_mask) -> arrays``.
-    """
-    return jax.jit(_permute_rows_body, out_shardings=list(output_shardings))
+    """Compile the slot-permute transform pinned to ``output_shardings``."""
+    return jax.jit(
+        lambda arrays, gather, keep: [
+            jnp.where(_broadcast_keep(keep, a.ndim), a[gather], 0).astype(a.dtype) for a in arrays
+        ],
+        out_shardings=list(output_shardings),
+    )
 
 
 @lru_cache(maxsize=128)
 def _jit_slot_sidecar_rows(output_shardings, fill_values):
-    """Transform auxiliary slot leaves together while preserving AOT shardings."""
+    """Compile the auxiliary slot-sidecar row transform pinned to ``output_shardings``."""
+    return jax.jit(
+        lambda arrays, gather, keep: [
+            jnp.where(_broadcast_keep(keep, a.ndim), a[gather], fill)
+            for a, fill in zip(arrays, fill_values, strict=True)
+        ],
+        out_shardings=list(output_shardings),
+    )
 
-    def transform(arrays, gather, keep):
-        return [
-            jnp.where(keep.reshape(-1, *([1] * (array.ndim - 1))), array[gather], fill)
-            for array, fill in zip(arrays, fill_values, strict=True)
-        ]
 
-    return jax.jit(transform, out_shardings=list(output_shardings))
-
-
-_SNAPSHOT_DROP_INDEX = 2**30
+def _slot_axis_size(mesh: jax.sharding.Mesh, slot_axis: typing.Any) -> int:
+    """Return the product of mesh axis sizes along ``slot_axis``."""
+    names = slot_axis if isinstance(slot_axis, tuple) else (slot_axis,)
+    size = 1
+    for name in names:
+        size *= int(mesh.shape[name])
+    return size
 
 
 def _snapshot_sharding(array: tp.Any, num_slots: int | None = None) -> jax.sharding.Sharding:
-    """Sharding for a snapshot store of ``num_slots`` slots: the live leaf's layout.
-
-    The slot axis keeps the live pool's slot-axis sharding when ``num_slots`` divides over it, so each device holds
-    only its share of the slots (with ``dp`` ranks a replicated store held every rank's slots on every device). It
-    is replicated otherwise, or when ``num_slots`` is not given.
-    """
+    """Derive snapshot-store sharding from ``array``, keeping axis-0 sharding when ``num_slots`` divides it."""
     sharding = array.sharding
     if isinstance(sharding, NamedSharding):
         spec = tuple(sharding.spec)[: array.ndim]
         spec = spec + (None,) * (array.ndim - len(spec))
         slot_axis = spec[0]
         if slot_axis is not None and num_slots is not None:
-            names = slot_axis if isinstance(slot_axis, tuple) else (slot_axis,)
-            size = 1
-            for name in names:
-                size *= int(sharding.mesh.shape[name])
+            size = _slot_axis_size(sharding.mesh, slot_axis)
             if size <= 1 or int(num_slots) % size != 0:
                 slot_axis = None
         else:
@@ -229,48 +177,32 @@ def _snapshot_sharding(array: tp.Any, num_slots: int | None = None) -> jax.shard
     return sharding
 
 
-@lru_cache(maxsize=32)
-def _jit_snapshot_save(output_shardings: tuple[jax.sharding.Sharding, ...]):
-    """``snapshots[slots] = pools[rows]`` for every leaf; padded slots are out of range and dropped."""
-
-    def body(pools, snapshots, rows, slots):
-        return [
-            snapshot.at[slots].set(pool[rows].astype(snapshot.dtype), mode="drop")
-            for pool, snapshot in zip(pools, snapshots, strict=True)
-        ]
-
-    return jax.jit(body, out_shardings=list(output_shardings), donate_argnums=(1,))
+def _snapshot_transfer_body(pools, snapshots, rows, slots, *, restore: bool):
+    """Shared scatter body for global and rank-local DP snapshot save/restore."""
+    if restore:
+        return [p.at[rows].set(s[slots].astype(p.dtype), mode="drop") for p, s in zip(pools, snapshots, strict=True)]
+    return [s.at[slots].set(p[rows].astype(s.dtype), mode="drop") for p, s in zip(pools, snapshots, strict=True)]
 
 
-@lru_cache(maxsize=32)
-def _jit_snapshot_restore(output_shardings: tuple[jax.sharding.Sharding, ...]):
-    """``pools[rows] = snapshots[slots]`` for every leaf; padded rows are out of range and dropped."""
-
-    def body(pools, snapshots, rows, slots):
-        return [
-            pool.at[rows].set(snapshot[slots].astype(pool.dtype), mode="drop")
-            for pool, snapshot in zip(pools, snapshots, strict=True)
-        ]
-
-    return jax.jit(body, out_shardings=list(output_shardings))
+@lru_cache(maxsize=64)
+def _jit_snapshot_transfer(output_shardings: tuple[jax.sharding.Sharding, ...], *, restore: bool):
+    """Compile snapshot save (``restore=False``) or restore (``restore=True``) for global indices."""
+    return jax.jit(
+        lambda pools, snapshots, rows, slots: _snapshot_transfer_body(pools, snapshots, rows, slots, restore=restore),
+        out_shardings=list(output_shardings),
+        **({} if restore else {"donate_argnums": (1,)}),
+    )
 
 
-def _slot_axis_size(mesh: jax.sharding.Mesh, slot_axis: typing.Any) -> int:
-    """Return the product of mesh sizes along ``slot_axis``."""
-    names = slot_axis if isinstance(slot_axis, tuple) else (slot_axis,)
-    size = 1
-    for name in names:
-        size *= int(mesh.shape[name])
-    return size
+_jit_snapshot_save = partial(_jit_snapshot_transfer, restore=False)
+_jit_snapshot_restore = partial(_jit_snapshot_transfer, restore=True)
 
 
 def _dp_snapshot_leaf_key(pool_sharding: typing.Any, snap_sharding: typing.Any, n_rows: int, n_slots: int):
-    """Return ``(mesh, slot_axis, dp_size, rows_per_rank, slots_per_rank)`` if both leaves are DP-sharded on axis 0."""
+    """Return ``(mesh, slot_axis, dp_size, rows_per_rank, slots_per_rank)`` if both leaves share DP axis 0."""
     if not isinstance(pool_sharding, NamedSharding) or not isinstance(snap_sharding, NamedSharding):
         return None
-    if pool_sharding.mesh != snap_sharding.mesh:
-        return None
-    if not pool_sharding.spec or not snap_sharding.spec:
+    if pool_sharding.mesh != snap_sharding.mesh or not pool_sharding.spec or not snap_sharding.spec:
         return None
     slot_axis = pool_sharding.spec[0]
     if slot_axis is None or snap_sharding.spec[0] != slot_axis:
@@ -290,13 +222,11 @@ def _pack_dp_local_snapshot_indices(
     slots_per_rank: int,
     pad_rows: bool,
 ) -> tuple[numpy.ndarray, numpy.ndarray] | None:
-    """Pack rank-local ``(row, slot)`` pairs into ``[dp_size, per_rank_width]`` arrays, or ``None`` if cross-rank."""
-    total_rows = dp_size * rows_per_rank
-    total_slots = dp_size * slots_per_rank
+    """Pack rank-local ``(row, slot)`` pairs into ``[dp_size, width]`` arrays, or ``None`` if cross-rank."""
+    total_rows, total_slots = dp_size * rows_per_rank, dp_size * slots_per_rank
     per_rank: list[list[tuple[int, int]]] = [[] for _ in range(dp_size)]
     for raw_r, raw_s in zip(rows, slots, strict=True):
-        r = int(raw_r)
-        s = int(raw_s)
+        r, s = int(raw_r), int(raw_s)
         if not (0 <= r < total_rows and 0 <= s < total_slots):
             return None
         r_rank, r_loc = divmod(r, rows_per_rank)
@@ -309,116 +239,83 @@ def _pack_dp_local_snapshot_indices(
     slots_np = numpy.full((dp_size, width), 0 if pad_rows else _SNAPSHOT_DROP_INDEX, dtype=numpy.int32)
     for rank, items in enumerate(per_rank):
         for idx, (r_loc, s_loc) in enumerate(items):
-            rows_np[rank, idx] = r_loc
-            slots_np[rank, idx] = s_loc
+            rows_np[rank, idx], slots_np[rank, idx] = r_loc, s_loc
     return rows_np, slots_np
 
 
-@lru_cache(maxsize=32)
-def _jit_dp_snapshot_save(
+@lru_cache(maxsize=64)
+def _jit_dp_snapshot_transfer(
     pool_shardings: tuple[NamedSharding, ...],
     snapshot_shardings: tuple[NamedSharding, ...],
     slot_axis: typing.Any,
+    *,
+    restore: bool,
 ):
-    """Rank-local ``shard_map`` snapshot save; avoids cross-DP all-gather of recurrent state pools."""
-    mesh = snapshot_shardings[0].mesh
+    """Compile rank-local ``shard_map`` snapshot save or restore to avoid cross-DP all-gathers."""
+    target_shardings = pool_shardings if restore else snapshot_shardings
     pool_specs = [s.spec for s in pool_shardings]
     snap_specs = [s.spec for s in snapshot_shardings]
     idx_spec = PartitionSpec(slot_axis, None)
-
-    def _local_save(pools, snapshots, local_rows, local_slots):
-        r_loc = local_rows[0]
-        s_loc = local_slots[0]
-        return [
-            snapshot.at[s_loc].set(pool[r_loc].astype(snapshot.dtype), mode="drop")
-            for pool, snapshot in zip(pools, snapshots, strict=True)
-        ]
-
     mapped = jax.shard_map(
-        _local_save,
-        mesh=mesh,
+        lambda pools, snaps, r, s: _snapshot_transfer_body(pools, snaps, r[0], s[0], restore=restore),
+        mesh=target_shardings[0].mesh,
         in_specs=(pool_specs, snap_specs, idx_spec, idx_spec),
-        out_specs=snap_specs,
+        out_specs=pool_specs if restore else snap_specs,
         check_vma=False,
     )
-    return jax.jit(mapped, out_shardings=list(snapshot_shardings), donate_argnums=(1,))
+    return jax.jit(mapped, out_shardings=list(target_shardings), **({} if restore else {"donate_argnums": (1,)}))
 
 
-@lru_cache(maxsize=32)
-def _jit_dp_snapshot_restore(
-    pool_shardings: tuple[NamedSharding, ...],
-    snapshot_shardings: tuple[NamedSharding, ...],
-    slot_axis: typing.Any,
-):
-    """Rank-local ``shard_map`` snapshot restore; avoids cross-DP all-gather of the snapshot store."""
-    mesh = pool_shardings[0].mesh
-    pool_specs = [s.spec for s in pool_shardings]
-    snap_specs = [s.spec for s in snapshot_shardings]
-    idx_spec = PartitionSpec(slot_axis, None)
-
-    def _local_restore(pools, snapshots, local_rows, local_slots):
-        r_loc = local_rows[0]
-        s_loc = local_slots[0]
-        return [
-            pool.at[r_loc].set(snapshot[s_loc].astype(pool.dtype), mode="drop")
-            for pool, snapshot in zip(pools, snapshots, strict=True)
-        ]
-
-    mapped = jax.shard_map(
-        _local_restore,
-        mesh=mesh,
-        in_specs=(pool_specs, snap_specs, idx_spec, idx_spec),
-        out_specs=pool_specs,
-        check_vma=False,
-    )
-    return jax.jit(mapped, out_shardings=list(pool_shardings))
+_jit_dp_snapshot_save = partial(_jit_dp_snapshot_transfer, restore=False)
+_jit_dp_snapshot_restore = partial(_jit_dp_snapshot_transfer, restore=True)
 
 
 @lru_cache(maxsize=32)
 def _jit_snapshot_zeros(
     shapes: tuple[tuple[tuple[int, ...], typing.Any], ...], output_shardings: tuple[jax.sharding.Sharding, ...]
 ):
-    """Allocate a zeroed snapshot store, one ``(shape, dtype)`` per leaf, placed with ``output_shardings``."""
-
-    def make():
-        return [jnp.zeros(shape, dtype) for shape, dtype in shapes]
-
-    return jax.jit(make, out_shardings=list(output_shardings))
+    """Allocate a zeroed snapshot store placed with ``output_shardings``."""
+    return jax.jit(lambda: [jnp.zeros(shape, dtype) for shape, dtype in shapes], out_shardings=list(output_shardings))
 
 
 def _snapshot_zeros_key(leaves: list[tuple[int, str, typing.Any]], positions: list[int], num_slots: int):
-    """``(shapes, shardings)`` of the snapshot arrays for the ``leaves`` at ``positions`` (one device group)."""
+    """Return ``(shapes, shardings)`` for snapshot allocation of ``leaves`` at ``positions``."""
     shapes = tuple(((num_slots, *leaves[i][2].shape[1:]), jnp.dtype(leaves[i][2].dtype)) for i in positions)
     shardings = tuple(_snapshot_sharding(leaves[i][2], num_slots) for i in positions)
     return shapes, shardings
 
 
-def _per_slot_state_leaves(views) -> list[tuple[int, str, typing.Any]]:
-    """Every per-request recurrent leaf (state and sidecars) as ``(view_index, field_name, array)``."""
-    leaves: list[tuple[int, str, typing.Any]] = []
-    for idx, _rec, entry_leaves, _n_slots in _recurrent_leaf_entries(views):
-        leaves.extend((idx, name, array) for name, array in entry_leaves if array is not None)
+def _iter_sidecar_arrays(views):
+    """Yield ``(view_index, field_name, array, fill_value)`` for every non-None recurrent sidecar."""
     for idx, view in enumerate(views):
         rec = view.recurrent if isinstance(view, ParallelHybridCacheView) else view
-        if isinstance(rec, KDACacheView):
-            names: tuple[str, ...] = ("positions",)
-        elif isinstance(rec, RecurrentCacheView):
-            names = ("positions", "ple_conv_state", "ple_token_context", "ple_segment_context")
-        else:
-            continue
-        for name in names:
+        specs = (
+            _SIDECAR_SPECS[:1]
+            if isinstance(rec, KDACacheView)
+            else (_SIDECAR_SPECS if isinstance(rec, RecurrentCacheView) else ())
+        )
+        for name, fill in specs:
             array = getattr(rec, name, None)
             if array is not None:
-                leaves.append((idx, name, array))
+                yield idx, name, array, fill
+
+
+def _per_slot_state_leaves(views) -> list[tuple[int, str, typing.Any]]:
+    """Collect every per-slot recurrent leaf and sidecar as ``(view_index, field_name, array)``."""
+    leaves: list[tuple[int, str, typing.Any]] = [
+        (idx, name, array)
+        for idx, _rec, entry_leaves, _n_slots in _recurrent_leaf_entries(views)
+        for name, array in entry_leaves
+        if array is not None
+    ]
+    leaves.extend((idx, name, array) for idx, name, array, _fill in _iter_sidecar_arrays(views))
     return leaves
 
 
 def _reassemble_conv_state_updates(rec: typing.Any, updates: dict[str, typing.Any]) -> dict[str, typing.Any]:
-    """Fold expanded ``conv_state:{i}`` leaf replacements back into a tuple ``conv_state``."""
+    """Fold expanded ``conv_state:{i}`` leaf updates back into a tuple ``conv_state``."""
     existing_conv = getattr(rec, "conv_state", None)
-    if not isinstance(existing_conv, tuple):
-        return updates
-    if not any(name.startswith("conv_state:") for name in updates):
+    if not isinstance(existing_conv, tuple) or not any(name.startswith("conv_state:") for name in updates):
         return updates
     bufs = list(existing_conv)
     resolved: dict[str, typing.Any] = {}
@@ -432,7 +329,7 @@ def _reassemble_conv_state_updates(rec: typing.Any, updates: dict[str, typing.An
 
 
 def _replace_per_slot_leaves(views: list, updates: dict[int, dict[str, typing.Any]]) -> None:
-    """Write per-slot leaf replacements back into ``views``, keeping hybrid-wrapper mirrors in sync."""
+    """Write per-slot leaf replacements into ``views``, keeping ``ParallelHybridCacheView`` mirrors in sync."""
     for idx, values in updates.items():
         view = views[idx]
         if isinstance(view, ParallelHybridCacheView):
@@ -442,37 +339,17 @@ def _replace_per_slot_leaves(views: list, updates: dict[int, dict[str, typing.An
             }
             views[idx] = view.replace(recurrent=view.recurrent.replace(**resolved), **mirrors)
         else:
-            resolved = _reassemble_conv_state_updates(view, values)
-            views[idx] = view.replace(**resolved)
+            views[idx] = view.replace(**_reassemble_conv_state_updates(view, values))
 
 
 def _recurrent_leaf_entries(views):
-    """Collect the per-slot state leaves row maintenance must move or zero.
-
-    Returns ``(view_index, inner_view, leaves, n_slots)`` tuples where
-    ``leaves`` is an ordered ``(field_name, array)`` sequence:
-    ``conv_state``/``recurrent_state`` for a :class:`RecurrentCacheView` (or
-    its ParallelHybridCacheView wrapper) and the q/k/v conv windows plus
-    ``recurrent_state`` for a :class:`KDACacheView`, which extends
-    BaseCacheView directly and owns four per-slot leaves. Order is
-    significant: the fused dispatches bucket leaves in exactly this order and
-    results are written back positionally.
-
-    Args:
-        views: HybridCache view list to scan.
-
-    Returns:
-        Collected entries; empty when no view carries per-slot state.
-    """
+    """Collect per-slot recurrent state leaves as ``(view_index, inner_view, leaves, n_slots)`` tuples."""
     entries: list[tuple[int, typing.Any, tuple[tuple[str, jax.Array | None], ...], int]] = []
     for idx, view in enumerate(views):
-        rec = None
-        if isinstance(view, RecurrentCacheView):
+        if isinstance(view, RecurrentCacheView | KDACacheView):
             rec = view
         elif isinstance(view, ParallelHybridCacheView) and view.recurrent is not None:
             rec = view.recurrent
-        elif isinstance(view, KDACacheView):
-            rec = view
         else:
             continue
         if isinstance(rec, KDACacheView):
@@ -489,48 +366,37 @@ def _recurrent_leaf_entries(views):
             )
         else:
             leaves = (("conv_state", rec.conv_state), ("recurrent_state", rec.recurrent_state))
-        n_slots = None
-        for _name, arr in leaves:
-            if arr is not None:
-                n_slots = int(typing.cast(jax.Array, arr).shape[0])
-                break
-        if n_slots is None:
-            continue
-        entries.append((idx, rec, leaves, n_slots))
+        n_slots = next((int(typing.cast(jax.Array, arr).shape[0]) for _name, arr in leaves if arr is not None), None)
+        if n_slots is not None:
+            entries.append((idx, rec, leaves, n_slots))
     return entries
 
 
 def _sorted_device_ids(sharding: typing.Any) -> tuple[int, ...]:
+    """Return sorted integer device IDs for ``sharding``."""
     devices = getattr(sharding, "device_set", None)
-    if not devices:
-        return ()
-    return tuple(sorted(int(device.id) for device in devices))
+    return tuple(sorted(int(device.id) for device in devices)) if devices else ()
 
 
 @lru_cache(maxsize=1024)
 def _sharding_device_key(sharding: jax.sharding.Sharding) -> tuple[int, ...]:
-    """:func:`_sorted_device_ids`, memoized per sharding.
-
-    Row maintenance keys every recurrent leaf by its device set on each row-move event (a hybrid model has
-    hundreds of such leaves, all sharing a handful of shardings), so rebuilding and sorting the id tuple each time
-    was a measurable share of the host time between decode steps.
-    """
+    """Memoized :func:`_sorted_device_ids` per hashable sharding."""
     return _sorted_device_ids(sharding)
 
 
 def _device_key(array: typing.Any) -> tuple[int, ...]:
-    """Sorted device ids holding ``array``; PP stages own disjoint device sets."""
+    """Sorted device IDs holding ``array`` (separates disjoint PP stage meshes)."""
     sharding = getattr(array, "sharding", None)
     if sharding is None:
         return ()
     try:
         return _sharding_device_key(sharding)
-    except TypeError:  # an unhashable sharding: compute it uncached
+    except TypeError:
         return _sorted_device_ids(sharding)
 
 
 def _group_by_devices(leaves: list[tuple[int, str, typing.Any]]) -> dict[tuple[int, ...], list[int]]:
-    """Positions of ``leaves`` grouped by device set, so each jitted copy stays on one PP stage mesh."""
+    """Group ``leaves`` positions by device set."""
     groups: dict[tuple[int, ...], list[int]] = {}
     for position, (_idx, _name, array) in enumerate(leaves):
         groups.setdefault(_device_key(array), []).append(position)
@@ -538,11 +404,7 @@ def _group_by_devices(leaves: list[tuple[int, str, typing.Any]]) -> dict[tuple[i
 
 
 def _bucket_leaf_arrays(entries):
-    """Group entry leaves by (pool size, device set), preserving per-entry leaf order.
-
-    One jitted dispatch cannot mix arrays committed to different device sets, which is what
-    pipeline-parallel stage meshes produce.
-    """
+    """Group entry leaves by ``(n_slots, device_key)`` preserving leaf order."""
     by_pool: dict[tuple[int, tuple[int, ...]], list[jax.Array]] = {}
     for _idx, _rec, leaves, n_slots in entries:
         for _name, arr in leaves:
@@ -552,10 +414,10 @@ def _bucket_leaf_arrays(entries):
 
 
 def _write_back_leaf_results(new_views, entries, results_by_pool) -> bool:
-    """Rebuild views from transformed leaf pools; True when anything changed."""
+    """Write transformed per-pool leaf arrays back into ``new_views``."""
     cursors = dict.fromkeys(results_by_pool, 0)
-    changed = False
-    for idx, rec, leaves, n_slots in entries:
+    view_updates: dict[int, dict[str, jax.Array]] = {}
+    for idx, _rec, leaves, n_slots in entries:
         updates: dict[str, jax.Array] = {}
         for name, arr in leaves:
             if arr is None:
@@ -566,52 +428,18 @@ def _write_back_leaf_results(new_views, entries, results_by_pool) -> bool:
                 continue
             updates[name] = results[cursors[key]]
             cursors[key] += 1
-        if not updates:
-            continue
-        resolved = _reassemble_conv_state_updates(rec, updates)
-        view = new_views[idx]
-        if isinstance(view, ParallelHybridCacheView):
-            new_views[idx] = view.replace(
-                recurrent=rec.replace(**resolved),
-                conv_state=resolved.get("conv_state", view.conv_state),
-                recurrent_state=resolved.get("recurrent_state", view.recurrent_state),
-            )
-        else:
-            new_views[idx] = rec.replace(**resolved)
-        changed = True
-    return changed
+        if updates:
+            view_updates[idx] = updates
+    if view_updates:
+        _replace_per_slot_leaves(new_views, view_updates)
+    return bool(view_updates)
 
 
 def _recurrent_sidecar_pools(views) -> dict[tuple[int, tuple[int, ...]], list[tuple[int, str, typing.Any, int]]]:
-    """Per-slot sidecar leaves (positions, Qwen PLE continuation) as ``(view index, field, array, fill)``.
-
-    Grouped by (pool size, device set). Paged attention leaves are intentionally
-    excluded: their leading dimension indexes physical pages, not recurrent
-    request slots. Segment padding uses -1 rather than zero, matching the PLE
-    cache initialization contract. KDA views contribute only their
-    ``positions`` sidecar here — their state leaves ride the fused zero/permute
-    dispatches instead.
-    """
+    """Collect per-slot sidecars (positions, PLE continuations) grouped by ``(n_slots, device_key)``."""
     by_pool: dict[tuple[int, tuple[int, ...]], list[tuple[int, str, typing.Any, int]]] = {}
-    for index, view in enumerate(views):
-        rec = view.recurrent if isinstance(view, ParallelHybridCacheView) else view
-        if isinstance(rec, KDACacheView):
-            if rec.positions is not None:
-                by_pool.setdefault((int(rec.positions.shape[0]), _device_key(rec.positions)), []).append(
-                    (index, "positions", rec.positions, 0)
-                )
-            continue
-        if not isinstance(rec, RecurrentCacheView):
-            continue
-        for name, fill in (
-            ("positions", 0),
-            ("ple_conv_state", 0),
-            ("ple_token_context", 0),
-            ("ple_segment_context", -1),
-        ):
-            array = getattr(rec, name, None)
-            if array is not None:
-                by_pool.setdefault((int(array.shape[0]), _device_key(array)), []).append((index, name, array, fill))
+    for index, name, array, fill in _iter_sidecar_arrays(views):
+        by_pool.setdefault((int(array.shape[0]), _device_key(array)), []).append((index, name, array, fill))
     return by_pool
 
 
@@ -620,19 +448,16 @@ def _pool_replicated_sharding(array: typing.Any) -> jax.sharding.Sharding | None
     sharding = getattr(array, "sharding", None)
     if isinstance(sharding, NamedSharding):
         return NamedSharding(sharding.mesh, PartitionSpec())
-    if isinstance(sharding, jax.sharding.Sharding):
-        return sharding
-    return None
+    return sharding if isinstance(sharding, jax.sharding.Sharding) else None
 
 
-def _place_recurrent_host_payload(
+def _broadcast_put(
     values: typing.Any,
-    array: typing.Any,
+    sharding: jax.sharding.Sharding | None,
     *,
     host_payloads_replicated: bool | None = None,
 ) -> typing.Any:
-    """Broadcast (when required) and place recurrent slot index/mask arrays onto ``array``'s mesh."""
-    sharding = _pool_replicated_sharding(array)
+    """Broadcast ``values`` when multi-host replicated drivers need it, then place via ``put_host_payload``."""
     if host_payload_broadcast_needed(host_payloads_replicated):
         from jax.experimental import multihost_utils
 
@@ -643,9 +468,19 @@ def _place_recurrent_host_payload(
     return put_host_payload(values, sharding, host_payloads_replicated=host_payloads_replicated)
 
 
+def _place_recurrent_host_payload(
+    values: typing.Any,
+    array: typing.Any,
+    *,
+    host_payloads_replicated: bool | None = None,
+) -> typing.Any:
+    """Broadcast (when needed) and place recurrent slot index/mask arrays onto ``array``'s mesh."""
+    return _broadcast_put(values, _pool_replicated_sharding(array), host_payloads_replicated=host_payloads_replicated)
+
+
 def _transform_recurrent_sidecars(views, make_indices, *, host_payloads_replicated: bool | None = None):
-    """Apply the native slot mapping to the sidecars of :func:`_recurrent_sidecar_pools`."""
-    updates = {}
+    """Apply ``make_indices(n_slots)`` to all sidecar pools and write updates back into ``views``."""
+    updates: dict[int, dict[str, typing.Any]] = {}
     for (n_slots, _devices), entries in _recurrent_sidecar_pools(views).items():
         indices = make_indices(n_slots)
         if indices is None:
@@ -660,96 +495,15 @@ def _transform_recurrent_sidecars(views, make_indices, *, host_payloads_replicat
             arrays[0],
             host_payloads_replicated=host_payloads_replicated,
         )
-        result = transform(arrays, gather_dev, keep_dev)
-        for (index, name, _array, _fill), value in zip(entries, result, strict=True):
+        for (index, name, _array, _fill), value in zip(entries, transform(arrays, gather_dev, keep_dev), strict=True):
             updates.setdefault(index, {})[name] = value
-    for index, values in updates.items():
-        view = views[index]
-        if isinstance(view, ParallelHybridCacheView):
-            # The wrapper's post-init treats existing mirrored positions as
-            # overrides, so update that handle with the inner recurrent view.
-            mirrors = {"positions": values["positions"]} if "positions" in values else {}
-            views[index] = view.replace(recurrent=view.recurrent.replace(**values), **mirrors)
-        else:
-            views[index] = view.replace(**values)
+    if updates:
+        _replace_per_slot_leaves(views, updates)
     return bool(updates)
 
 
 class ExecutionManager:
-    """Compilation and execution manager for fused inference step functions.
-
-    The ExecutionManager pre-compiles and caches fused step functions for multiple
-    input configurations, enabling low-latency serving without runtime compilation.
-    It uses bucketed compilation (powers of 2) to reduce the number of unique
-    variants while maintaining good hardware utilization.
-
-    Architecture:
-        The manager splits the model into (graphdef, graphstate, graphother) for
-        efficient functional transformations. The graphstate (weights) can be
-        updated without recompilation. Compiled functions are retained until
-        the cache is explicitly cleared.
-
-    Compilation Strategy:
-        Request counts are bucketed into powers of 2 (up to min_input_pad, then
-        nearest power of 2 above). Token counts use explicit padding values provided
-        during compile(). This produces O(log N * M) compilations for N request
-        sizes and M token configurations.
-
-    Attributes:
-        model: EasyDeL model instance (EasyDeLBaseModule).
-        mesh: JAX sharding mesh for distributed execution across devices.
-        kv_pages: Paged KV cache storage (RaggedPagesCache).
-        use_aot_forward: If True, use AOT compilation via lower().compile().
-            If False, use JIT compilation on first call. Default: True.
-        min_input_pad: Minimum request count padding for bucketing. Default: 8.
-        max_model_len: Maximum sequence length supported by model.
-        max_num_reqs: Maximum concurrent requests.
-        max_num_tokens: Maximum tokens per batch (defaults to max_model_len).
-        metadata: KV cache config (ragged pages or unified attention).
-        graphdef: Model graph definition (static structure).
-        graphstate: Model graph state (weights, device-resident).
-        graphother: Auxiliary model state (buffers, etc.).
-        rng_key: JAX random key for sampling, threaded through steps.
-
-    Private Attributes:
-        _batch_preparer: CPU-first batch metadata builder and async transfer helper.
-        _model_executor: Model-step executor with compiled-variant cache.
-        _sampler_executor: Sampler executor with compiled-variant cache.
-        _debug_baselines: Hash baselines for debugging recompilations.
-        _empty_sharding: Default sharding (replicated across mesh).
-
-    Example:
-        >>> # Initialize manager
-        >>> executor = ExecutionManager(
-        ...     model=model,
-        ...     kv_pages=cache,
-        ...     use_aot_forward=True,
-        ...     min_input_pad=8,
-        ...     max_model_len=8192,
-        ...     max_num_reqs=32,
-        ... )
-        >>>
-        >>> # Pre-compile for expected configurations
-        >>> executor.compile(
-        ...     num_tokens_paddings=[128, 256, 512, 1024, 2048],
-        ...     num_reqs_max_model_len=16,
-        ...     max_pages_per_req=128,
-        ...     max_num_reqs=32,
-        ...     metadata=cache.metadata,
-        ... )
-        >>>
-        >>> # Execute steps during serving
-        >>> results = executor.execute(
-        ...     num_tokens=512,
-        ...     device_state=state,
-        ...     scheduled_full=scheduled,
-        ...     req_num_tokens_full=req_tokens,
-        ...     active_mask_full=active,
-        ...     input_ids_buf=input_buf,
-        ...     position_ids_buf=pos_buf,
-        ...     padded_num_reqs=16,
-        ... )
-    """
+    """Coordinates batch metadata preparation, model execution, sampling, and KV/recurrent cache lifecycle."""
 
     def __init__(
         self,
@@ -777,60 +531,16 @@ class ExecutionManager:
         recurrent_slots_pooled: bool = False,
         recurrent_slot_group_size: int = 1,
     ):
-        """Initialize the executor manager.
-
-        Args:
-            model: The EasyDeL model instance.
-            use_aot_forward: Whether to use Ahead-of-Time (AOT) compilation for model
-                execution. When True (default), functions are pre-compiled for better
-                performance. When False, uses Just-In-Time (JIT) compilation with
-                the graph definition passed as a static argument.
-            min_input_pad: Minimum padding for inputs.
-            max_model_len: Maximum model sequence length.
-            max_num_reqs: Maximum number of requests.
-            max_num_tokens: Maximum number of tokens for batching.
-            metadata: Paged KV-cache config (ragged pages or unified attention).
-            pp_microbatch_count: Expert PP decode wavefront policy. ``"auto"``
-                keeps the built-in split, ``None`` or ``0`` disables
-                microbatch wavefront execution, and a positive integer pins
-                max microbatches per active window.
-            pp_microbatch_size: Expert PP decode wavefront policy. ``"auto"``
-                keeps the built-in split, ``None`` or ``0`` disables
-                microbatch wavefront execution, and a positive integer pins
-                rows per microbatch.
-            full_hidden_state_max_tokens: Model-step buckets at or below this
-                token count carry every hidden row. Used by runner-native
-                speculative verification; standard decoding keeps compact
-                sampled-row outputs.
-            speculative_recurrent_state_tokens: Number of per-request recurrent
-                candidate rows to allocate for speculative decode. Zero keeps
-                the standard cache shape.
-            speculative_trace_tokens: Verify-window width for which per-slot
-                caches keep projection traces (replay-free speculative rollback
-                of compressed-window caches). Zero allocates none.
-            debug_mode: When true, every ``execute`` hashes the model/sampler inputs and diffs them against the
-                compile-time baselines (recompilation diagnostics). ``None`` uses the module default ``DEBUG_MODE``.
-            cache_group_configs: Independent pool configurations in runtime group order. Empty retains the
-                single-table API. Supply these before compilation so warmup and runtime have identical PyTrees.
-            layer_to_cache_group: Static model-layer to group-index mapping; required with grouped configs.
-            host_payloads_replicated: Whether this manager's coordinator already replicates host payloads.
-                Independent managers retain their own synchronization policy. Update this property between steps
-                if the coordinator is initialized after the manager.
-            request_seeds: Live mapping of global sequence-buffer rows to request seeds. Retained without copying
-                so row moves and removals are visible to the sampler.
-            recurrent_slots_pooled: Requests own stable pooled recurrent-state slots (recurrent layers that declare the
-                eSurge slot contract, where rows can leave their window-local index), shipped with every step as
-                ``cache_metadata.recurrent_state_indices``. Compressed-window caches are always pooled.
-            recurrent_slot_group_size: Recurrent slots per request, ``W`` (``1 + K_max`` for speculative verify,
-                else 1). The recurrent pools hold ``max_num_reqs * W`` slots.
-        """
+        """Initialize KV cache, graph split, preparer, model/sampler executors, and optional PP runtime."""
         if metadata is None:
             raise ValueError("ExecutionManager requires a paged cache config `metadata`.")
 
-        _attn_mech = model.config.get_text_config().attn_mechanism
-        _cache_ver = metadata.version
+        text_config = model.config.get_text_config()
         _max_tok = max_num_tokens if max_num_tokens is not None else max_model_len
-        logger.info(f"initializing eSurge-ExecutionManager {_attn_mech} (cache={_cache_ver}, max_tokens={_max_tok})")
+        logger.info(
+            f"initializing eSurge-ExecutionManager {text_config.attn_mechanism} "
+            f"(cache={metadata.version}, max_tokens={_max_tok})"
+        )
         self.model = model
         self.mesh = model.mesh
         self.host_payloads_replicated = host_payloads_replicated
@@ -844,8 +554,6 @@ class ExecutionManager:
         self.pp_microbatch_size = pp_microbatch_size
         self.speculative_recurrent_state_tokens = max(0, int(speculative_recurrent_state_tokens))
         self.recurrent_slot_group_size = max(1, int(recurrent_slot_group_size))
-        # The [2, max_num_reqs] step payload carries the candidate-row commit (GDN candidate rows) or, with slot groups
-        # of W > 1 slots, the tokens covered by every row's slot g (row 0; see _recurrent_slot_bases).
         self.enable_spec_recurrent_commit_metadata = (
             self.speculative_recurrent_state_tokens > 0 or self.recurrent_slot_group_size > 1
         )
@@ -853,8 +561,6 @@ class ExecutionManager:
         self._recurrent_base_by_slot = numpy.zeros((int(max_num_reqs) * self.recurrent_slot_group_size,), numpy.int64)
         self._pending_recurrent_base_deltas: dict[int, tuple[jax.Array, int]] = {}
         self.speculative_trace_tokens = max(0, int(speculative_trace_tokens))
-        # Requests with pooled state slots (compressed-window caches, recurrent layers that declare the slot contract)
-        # receive the per-row physical state-slot ids in the batch metadata every step.
         self._slot_indexed_state = bool(recurrent_slots_pooled) or (
             getattr(model, "esurge_cache_family", None) == "compressed_window"
         )
@@ -877,7 +583,7 @@ class ExecutionManager:
                 int(self.pipeline_plan.mpmd_dim) * int(self.min_input_pad),
                 int(self.max_num_reqs),
             )
-        self.max_num_tokens = max_num_tokens if max_num_tokens is not None else max_model_len
+        self.max_num_tokens = _max_tok
         self.metadata = metadata
         self.cache_group_configs = tuple(cache_group_configs)
         self.layer_to_cache_group = tuple(layer_to_cache_group)
@@ -886,41 +592,25 @@ class ExecutionManager:
         self._use_slot_mapping = metadata.version == "v2"
         self._use_request_distribution = not self._use_slot_mapping
 
-        text_config = model.config.get_text_config()
         kv_quant_cfg = text_config.kv_cache_quantization_config
-        _is_turboquant = isinstance(kv_quant_cfg, TurboQuantConfig)
-        quantizer = model._quant_class(quantization_config=None if _is_turboquant else kv_quant_cfg)
-        self._cache_quantizer = quantizer
+        self._cache_quantizer = model._quant_class(
+            quantization_config=None if isinstance(kv_quant_cfg, TurboQuantConfig) else kv_quant_cfg
+        )
         self._cache_masking_details = getattr(text_config, "get_mask_details", lambda: None)()
-
-        # Prefer HybridCache (per-operation cache views) as the universal container.
-        # Keep paged-cache parameters consistent with the scheduler config.
         self.kv_pages = self._init_operations_cache_with_retry(
-            quantizer=self._cache_quantizer,
-            masking_details=self._cache_masking_details,
+            quantizer=self._cache_quantizer, masking_details=self._cache_masking_details
         )
 
         self.graphdef, self.graphstate, self.graphother = model.split_module()
-        self._last_graphdef_id: int | None = id(self.graphdef) if self.graphdef is not None else None
-        self._compiled_graphstate_shardings = (
-            spx.extract_sharding_structure(self.graphstate, mesh=self.mesh)
-            if self.graphstate is not None and self.mesh is not None
-            else None
-        )
-        self._compiled_graphother_shardings = (
-            spx.extract_sharding_structure(self.graphother, mesh=self.mesh)
-            if self.graphother is not None and self.mesh is not None
-            else None
-        )
+        self._last_graphdef_id: int | None = None
+        self._compiled_graphstate_shardings: tp.Any = None
+        self._compiled_graphother_shardings: tp.Any = None
+        self._snapshot_compiled_graph_shardings()
 
         self.log_it = logger.info if verbose else logger.debug
         self._verbose = verbose
-
         self._empty_sharding = replicated_named_sharding(model.mesh)
         self._input_sharding = self._empty_sharding
-        # Greedy-fastpath dispatch caches: in steady decode the valid mask
-        # and total-token scalar are identical step over step, so the
-        # host->device transfers they'd otherwise enqueue are pure waste.
         self._greedy_mask_cache: tuple[bytes, jax.Array] | None = None
         self._greedy_total_tokens_cache: dict[int, jax.Array] = {}
         self.last_hidden_layout: tp.Literal["tokens", "requests"] | None = None
@@ -928,56 +618,47 @@ class ExecutionManager:
             resolver = getattr(metadata, "runtime_sharding_resolver", None) or text_config.runtime_sharding_resolver
             dp_jax_mesh = getattr(model.mesh, "jax_mesh", model.mesh)
             self._input_sharding = NamedSharding(
-                dp_jax_mesh,
-                PartitionSpec(resolve_attention_data_parallel_axis(resolver)),
+                dp_jax_mesh, PartitionSpec(resolve_attention_data_parallel_axis(resolver))
             )
 
         self._sampler_sharding = self._empty_sharding
         self.rng_key = jax.device_put(jax.random.PRNGKey(0), self._sampler_sharding)
-
         self._debug_baselines = {}
         self._debug_mode = DEBUG_MODE if debug_mode is None else bool(debug_mode)
 
-        self._batch_preparer = BatchMetadataPreparer(
+        shared_layout_kwargs = dict(
             metadata=self.metadata,
             empty_sharding=self._empty_sharding,
-            max_num_tokens=self.max_num_tokens,
             max_num_reqs=self.max_num_reqs,
-            max_model_len=self.max_model_len,
-            min_input_pad=self.min_input_pad,
             enable_spec_recurrent_commit=self.enable_spec_recurrent_commit_metadata,
             input_sharding=self._input_sharding,
             slot_indexed_state=self._slot_indexed_state,
             recurrent_slot_group_size=self.recurrent_slot_group_size,
             cache_group_configs=self.cache_group_configs,
             layer_to_cache_group=self.layer_to_cache_group,
+        )
+        self._batch_preparer = BatchMetadataPreparer(
+            **shared_layout_kwargs,
+            max_num_tokens=self.max_num_tokens,
+            max_model_len=self.max_model_len,
+            min_input_pad=self.min_input_pad,
             host_payloads_replicated=self.host_payloads_replicated,
         )
         self._model_executor = ModelStepExecutor(
+            **shared_layout_kwargs,
             model=self.model,
             mesh=self.mesh,
-            metadata=self.metadata,
             kv_pages_template=self.kv_pages,
             graphstate_template=self.graphstate,
             graphother_template=self.graphother,
-            max_num_reqs=self.max_num_reqs,
             graphdef=self.graphdef,
-            empty_sharding=self._empty_sharding,
             use_aot_forward=self.use_aot_forward,
             mpmd_scheduler=self.mpmd_scheduler,
             pipeline_plan=self.pipeline_plan,
             full_hidden_state_max_tokens=self.full_hidden_state_max_tokens,
             return_hidden_states=self.return_hidden_states,
-            enable_spec_recurrent_commit=self.enable_spec_recurrent_commit_metadata,
-            input_sharding=self._input_sharding,
-            slot_indexed_state=self._slot_indexed_state,
-            recurrent_slot_group_size=self.recurrent_slot_group_size,
-            cache_group_configs=self.cache_group_configs,
-            layer_to_cache_group=self.layer_to_cache_group,
         )
         self._sampler_vocab_size = resolve_serving_vocab_size(self.model)
-        # The sampler's [rows, vocab] logits arrive replicated on every device; split its rows over the whole mesh so
-        # each device samples only its own rows (SPMD meshes only: an MPMD final stage keeps the replicated sampler).
         sampler_row_sharding = None
         if self.model.mesh is not None and not bool(getattr(self.model.mesh, "is_mpmd", False)):
             sampler_jax_mesh = getattr(self.model.mesh, "jax_mesh", self.model.mesh)
@@ -985,7 +666,7 @@ class ExecutionManager:
                 sampler_row_sharding = NamedSharding(sampler_jax_mesh, PartitionSpec(tuple(sampler_jax_mesh.axis_names)))
         sampler_logits_sharding = (
             self._sampler_sharding
-            if self._model_executor._uses_mpmd_mesh()
+            if self._model_executor is None or self._model_executor._uses_mpmd_mesh()
             else self._model_executor._resolve_spmd_logits_sharding()[0]
         )
         self._sampler_executor = SamplerExecutor(
@@ -997,10 +678,6 @@ class ExecutionManager:
             logits_sharding=sampler_logits_sharding,
         )
         self._sampler_min_input_pad = 1
-        # Sampler runtime (phase 11.1): CPU scratch buffers, penalty-count state,
-        # rebuild/scatter jits, compaction, and the sample_tokens wrapper live on
-        # SamplerRuntime. ExecutionManager keeps thin delegators plus read-only
-        # back-reference properties (below) for names read inline in execute().
         self.sampler_runtime = SamplerRuntime(
             sampler_executor=self._sampler_executor,
             vocab_size=self._sampler_vocab_size,
@@ -1012,78 +689,37 @@ class ExecutionManager:
             request_seeds=request_seeds,
         )
         self._req_num_tokens_placeholder = jnp.zeros(
-            (self.max_num_reqs,),
-            dtype=jnp.int32,
-            out_sharding=self._empty_sharding,
+            (self.max_num_reqs,), dtype=jnp.int32, out_sharding=self._empty_sharding
         )
         self._model_num_tokens_paddings: list[int] = []
-        # PP decode microbatching (phase 11.2): wavefront scratch/caches and the
-        # try-execute path live on PipelineMicrobatchExecutor; only built when
-        # the pipeline plan is enabled.
-        self._pp_microbatch: PipelineMicrobatchExecutor | None = None
-        if self.pipeline_plan is not None and self.pipeline_plan.is_enabled:
-            self._pp_microbatch = PipelineMicrobatchExecutor(self)
+        self._pp_microbatch: PipelineMicrobatchExecutor | None = (
+            PipelineMicrobatchExecutor(self)
+            if self.pipeline_plan is not None and self.pipeline_plan.is_enabled
+            else None
+        )
 
     @property
     def host_payloads_replicated(self) -> bool:
-        """Whether this manager's coordinator guarantees identical host payloads (``False`` until set)."""
+        """Whether this manager's coordinator guarantees identical host payloads."""
         return getattr(self, "_host_payloads_replicated", False)
 
     @host_payloads_replicated.setter
     def host_payloads_replicated(self, enabled: bool) -> None:
-        """Update preparation and sampling policy together, between scheduler steps.
-
-        Existing grouped and asynchronous preparers inherit the change through
-        the batch preparer's policy setter. No other manager is affected.
-        """
+        """Propagate host-payload replication policy to preparer and sampler runtime."""
         self._host_payloads_replicated = bool(enabled)
-        preparer = getattr(self, "_batch_preparer", None)
-        if preparer is not None:
-            preparer.host_payloads_replicated = self._host_payloads_replicated
-        sampler = getattr(self, "sampler_runtime", None)
-        if sampler is not None:
-            sampler.host_payloads_replicated = self._host_payloads_replicated
+        for attr in ("_batch_preparer", "sampler_runtime"):
+            component = getattr(self, attr, None)
+            if component is not None:
+                component.host_payloads_replicated = self._host_payloads_replicated
 
     def _init_operations_cache_with_retry(self, *, quantizer: tp.Any, masking_details: tp.Any) -> tp.Any:
-        """Allocate the model's operations cache, shrinking pages on PP HBM-OOM.
-
-        Wraps :meth:`EasyDeLBaseModule.init_operations_cache` with a bounded
-        retry loop that only fires when (a) the active pipeline plan is
-        enabled and (b) the failure looks like an XLA OOM
-        (``RESOURCE_EXHAUSTED`` / ``RuntimeBufferAllocationFailure``). On
-        each retry the page count carried on ``self.metadata`` is multiplied
-        by 0.78 (subject to ``num_pages >= 1``) and the allocation is tried
-        again. Non-PP allocations (and non-OOM exceptions) re-raise after
-        the first attempt because their page count is already validated by
-        :class:`PipelineInferencePlan`.
-
-        Args:
-            quantizer: KV-cache quantizer instance built from the model's
-                ``kv_cache_quantization_config`` (``None`` for unquantized).
-            masking_details: Optional mask metadata returned by the model's
-                ``get_mask_details``; passed through to
-                :meth:`init_operations_cache`.
-
-        Returns:
-            The freshly-allocated KV pages cache returned by
-            :meth:`init_operations_cache`.
-
-        Raises:
-            Whatever the underlying allocation raises on the final attempt
-            (or immediately for non-OOM / non-PP failures).
-            RuntimeError: If the retry loop terminates without success or
-                a raise (defensive — should never happen).
-        """
+        """Allocate operations KV cache, shrinking ``num_pages`` by 0.78x on PP HBM OOM."""
 
         def _allocate() -> tp.Any:
-            """Single attempt at building the operations cache via the model API."""
-            # Every request owns a group of ``recurrent_slot_group_size`` recurrent-state slots.
             cache_batch_size = int(self.max_num_reqs) * int(getattr(self, "recurrent_slot_group_size", 1) or 1)
             if self.speculative_recurrent_state_tokens > 0:
                 cache_batch_size += cache_batch_size * int(self.speculative_recurrent_state_tokens)
-            extra: dict[str, tp.Any] = {}
-            if self.speculative_trace_tokens > 0:
-                extra["spec_trace_len"] = int(self.speculative_trace_tokens)
+            extra = {"spec_trace_len": int(self.speculative_trace_tokens)} if self.speculative_trace_tokens > 0 else {}
             return self.model.init_operations_cache(
                 **extra,
                 batch_size=cache_batch_size,
@@ -1111,13 +747,7 @@ class ExecutionManager:
                     preparer = getattr(self, "_batch_preparer", None)
                     if preparer is not None and hasattr(preparer, "invalidate_page_table_cache"):
                         preparer.invalidate_page_table_cache()
-                    if model_executor is not None:
-                        pipeline_runtime = getattr(model_executor, "pipeline_runtime", None)
-                        if pipeline_runtime is not None and hasattr(pipeline_runtime, "clear_prepare_cache"):
-                            pipeline_runtime.clear_prepare_cache()
-                        carry_cache = getattr(model_executor, "_pipeline_kv_carry_map_cache", None)
-                        if carry_cache is not None:
-                            carry_cache.clear()
+                    self._clear_pipeline_runtime_caches(clear_carry=True)
                 return cache
             except Exception as exc:
                 msg = str(exc)
@@ -1138,28 +768,16 @@ class ExecutionManager:
                     max_attempts,
                 )
                 set_metadata_num_pages(self.metadata, next_pages)
-                preparer = getattr(self, "_batch_preparer", None)
-                if preparer is not None and getattr(preparer, "metadata", None) is not None:
-                    if preparer.metadata is not self.metadata:
-                        set_metadata_num_pages(preparer.metadata, next_pages)
-                model_executor = getattr(self, "_model_executor", None)
-                if model_executor is not None and getattr(model_executor, "metadata", None) is not None:
-                    if model_executor.metadata is not self.metadata:
-                        set_metadata_num_pages(model_executor.metadata, next_pages)
+                for owner_attr in ("_batch_preparer", "_model_executor"):
+                    owner = getattr(self, owner_attr, None)
+                    owner_meta = getattr(owner, "metadata", None) if owner is not None else None
+                    if owner_meta is not None and owner_meta is not self.metadata:
+                        set_metadata_num_pages(owner_meta, next_pages)
 
         raise RuntimeError("unreachable: cache allocation retry loop exhausted")
 
     def clear_cache(self) -> None:
-        """Clear all cached compiled functions.
-
-        Removes all cached compiled model and sampler functions, forcing
-        recompilation on subsequent calls. Also clears debug hash baselines.
-
-        Note:
-            This is called automatically at the start of compile() when using
-            AOT mode. May be called manually when model weights change
-            significantly or when freeing memory is needed.
-        """
+        """Clear all compiled model/sampler caches, debug baselines, and PP microbatch scratch."""
         self._model_executor.clear_cache()
         self._sampler_executor.clear_cache()
         self._debug_baselines.clear()
@@ -1168,18 +786,11 @@ class ExecutionManager:
 
     @property
     def main_hidden_enabled(self) -> bool:
-        """Whether model steps include the auxiliary DSpark main-hidden rows."""
+        """Whether model steps include auxiliary DSpark main-hidden channels."""
         return bool(self._model_executor.main_hidden_enabled)
 
     def set_main_hidden_enabled(self, enabled: bool = True) -> None:
-        """Configure DSpark main-hidden output before compiling model steps.
-
-        Args:
-            enabled: Whether model steps also return the backbone's main hidden rows.
-
-        Raises:
-            RuntimeError: If changing the output layout after model compilation.
-        """
+        """Enable or disable DSpark main-hidden output before model compilation."""
         enabled = bool(enabled)
         if enabled == self._model_executor.main_hidden_enabled:
             return
@@ -1188,22 +799,7 @@ class ExecutionManager:
         self._model_executor.main_hidden_enabled = enabled
 
     def project_hidden_rows(self, hidden_rows: jax.Array) -> jax.Array:
-        """Project hidden rows through the LM head, compiling a missing row bucket.
-
-        Uses the executor's live runtime graph arguments, including packed SPMD
-        arguments and stage-local MPMD state. Callers pass only the LM-head hidden
-        channels, not any auxiliary main-hidden channels returned for a drafter.
-
-        Args:
-            hidden_rows: Hidden states shaped ``[num_rows, hidden_dim]``.
-
-        Returns:
-            Vocabulary logits shaped ``[num_rows, vocab_size]``.
-
-        Raises:
-            RuntimeError: If model state has been released.
-            ValueError: If the input is not a matrix.
-        """
+        """Project ``[num_rows, hidden_dim]`` through the LM head, compiling missing row buckets."""
         if self.model is None or self.graphstate is None or self.graphother is None:
             raise RuntimeError("Restore model state with update_graphs before projecting hidden rows")
         if hidden_rows.ndim != 2:
@@ -1212,8 +808,6 @@ class ExecutionManager:
         try:
             lm_head_fn = self._model_executor.get_lm_head(padded_num_reqs=num_rows)
         except KeyError:
-            # LM-head compilation consumes only graph state and hidden rows; it
-            # does not need a dummy KV cache, token buffer or batch metadata.
             self._model_executor.compile_lm_head(
                 padded_num_reqs=num_rows,
                 graphdef=self.graphdef,
@@ -1227,9 +821,21 @@ class ExecutionManager:
         graphstate_arg, graphother_arg = self._model_executor.runtime_graph_args()
         return lm_head_fn(graphstate_arg, graphother_arg, hidden_rows)
 
-    def destroy_kv_cache(self) -> None:
-        """Drop live KV cache pages, recurrent snapshots, bases, device caches, and cached PP prepare plans."""
-        self.kv_pages = None
+    def _clear_pipeline_runtime_caches(self, *, clear_carry: bool = False) -> None:
+        """Clear PP prepare cache (and optionally KV carry-map cache) on ``_model_executor``."""
+        model_executor = getattr(self, "_model_executor", None)
+        if model_executor is None:
+            return
+        pr = getattr(model_executor, "pipeline_runtime", None)
+        if pr is not None and hasattr(pr, "clear_prepare_cache"):
+            pr.clear_prepare_cache()
+        if clear_carry:
+            carry = getattr(model_executor, "_pipeline_kv_carry_map_cache", None)
+            if carry is not None:
+                carry.clear()
+
+    def _clear_transient_device_caches(self) -> None:
+        """Drop snapshots, preparer/sampler device caches, greedy caches, and PP prepare plans."""
         self.drop_recurrent_snapshots()
         self.last_batch_metadata = None
         self.last_spec_window_delta = None
@@ -1246,72 +852,43 @@ class ExecutionManager:
         greedy_cache = getattr(self, "_greedy_total_tokens_cache", None)
         if greedy_cache is not None:
             greedy_cache.clear()
+        self._clear_pipeline_runtime_caches()
+
+    def destroy_kv_cache(self) -> None:
+        """Drop live KV cache pages, recurrent snapshots, device caches, and PP carry/prepare caches."""
+        self.kv_pages = None
+        self._clear_transient_device_caches()
         model_executor = getattr(self, "_model_executor", None)
-        if model_executor is not None:
-            if hasattr(model_executor, "refresh_kv_pages_template"):
-                model_executor.refresh_kv_pages_template(None)
-            carry_cache = getattr(model_executor, "_pipeline_kv_carry_map_cache", None)
-            if carry_cache is not None:
-                carry_cache.clear()
-            pipeline_runtime = getattr(model_executor, "pipeline_runtime", None)
-            if pipeline_runtime is not None and hasattr(pipeline_runtime, "clear_prepare_cache"):
-                pipeline_runtime.clear_prepare_cache()
+        if model_executor is not None and hasattr(model_executor, "refresh_kv_pages_template"):
+            model_executor.refresh_kv_pages_template(None)
+        self._clear_pipeline_runtime_caches(clear_carry=True)
+
+    def _snapshot_compiled_graph_shardings(self) -> None:
+        """Capture current graphstate/graphother sharding structures and graphdef identity."""
+        mesh = getattr(self, "mesh", None)
+        if mesh is not None:
+            if self.graphstate is not None:
+                self._compiled_graphstate_shardings = spx.extract_sharding_structure(self.graphstate, mesh=mesh)
+            if self.graphother is not None:
+                self._compiled_graphother_shardings = spx.extract_sharding_structure(self.graphother, mesh=mesh)
+        if self.graphdef is not None:
+            self._last_graphdef_id = id(self.graphdef)
 
     def release_model_state(self, *, clear_compiled_cache: bool = False) -> None:
-        """Drop live model and runtime graph references from both executors.
-
-        The runner must ensure requests are idle before calling this method.
-        Restore state with :meth:`update_graphs` before executing again. Compiled
-        executables and their extracted weight shardings are retained by default
-        for reuse so a subsequent :meth:`update_graphs` can reshard restored
-        weights back onto the compiled layout.
-
-        Args:
-            clear_compiled_cache: Whether to also discard compiled variants.
-        """
-        mesh = getattr(self, "mesh", None)
+        """Drop live model and runtime graph references, optionally discarding compiled caches."""
         if clear_compiled_cache:
             self.clear_cache()
-            self._compiled_graphstate_shardings = None
-            self._compiled_graphother_shardings = None
-            self._last_graphdef_id = None
+            self._compiled_graphstate_shardings = self._compiled_graphother_shardings = self._last_graphdef_id = None
             clear_templates = getattr(self._model_executor, "clear_pipeline_templates", None)
             if callable(clear_templates):
                 clear_templates()
         else:
-            if self.graphstate is not None and mesh is not None:
-                self._compiled_graphstate_shardings = spx.extract_sharding_structure(self.graphstate, mesh=mesh)
-            if self.graphother is not None and mesh is not None:
-                self._compiled_graphother_shardings = spx.extract_sharding_structure(self.graphother, mesh=mesh)
-            if self.graphdef is not None:
-                self._last_graphdef_id = id(self.graphdef)
+            self._snapshot_compiled_graph_shardings()
 
-        self.drop_recurrent_snapshots()
-        self.last_batch_metadata = None
-        self.last_spec_window_delta = None
-        preparer = getattr(self, "_batch_preparer", None)
-        if preparer is not None:
-            if hasattr(preparer, "clear_device_caches"):
-                preparer.clear_device_caches()
-            elif hasattr(preparer, "invalidate_page_table_cache"):
-                preparer.invalidate_page_table_cache()
-        sampler_runtime = getattr(self, "sampler_runtime", None)
-        if sampler_runtime is not None and hasattr(sampler_runtime, "release_device_buffers"):
-            sampler_runtime.release_device_buffers()
-        self._greedy_mask_cache = None
-        greedy_cache = getattr(self, "_greedy_total_tokens_cache", None)
-        if greedy_cache is not None:
-            greedy_cache.clear()
-        self.model = None
-        self.graphdef = None
-        self.graphstate = None
-        self.graphother = None
-        self._model_executor.model = None
-        self._model_executor.graphdef = None
+        self._clear_transient_device_caches()
+        self.model = self.graphdef = self.graphstate = self.graphother = None
+        self._model_executor.model = self._model_executor.graphdef = None
         self._model_executor.clear_runtime_graph_args()
-        pipeline_runtime = getattr(self._model_executor, "pipeline_runtime", None)
-        if pipeline_runtime is not None and hasattr(pipeline_runtime, "clear_prepare_cache"):
-            pipeline_runtime.clear_prepare_cache()
         self._sampler_executor.model = None
 
     def invalidate_sampler_penalty_state(
@@ -1319,97 +896,19 @@ class ExecutionManager:
         token_ids_cpu: numpy.ndarray | None = None,
         seq_lens_cpu: numpy.ndarray | None = None,
     ) -> None:
-        """Delegate to :meth:`SamplerRuntime.invalidate_sampler_penalty_state`.
-
-        Kept as an ExecutionManager entrypoint because the runner calls it on
-        every SequenceBuffer row reordering (swap_rows / condense / layout
-        version change).
-        """
+        """Delegate to :meth:`SamplerRuntime.invalidate_sampler_penalty_state`."""
         self.sampler_runtime.invalidate_sampler_penalty_state(token_ids_cpu, seq_lens_cpu)
 
     def overwrite_sampler_penalty_rows(self, rows) -> None:
-        """Delegate to :meth:`SamplerRuntime.overwrite_sampler_penalty_rows`.
-
-        Args:
-            rows: ``(global_row, token_ids, counts)`` per sequence-buffer row to overwrite.
-        """
+        """Delegate to :meth:`SamplerRuntime.overwrite_sampler_penalty_rows`."""
         self.sampler_runtime.overwrite_sampler_penalty_rows(rows)
 
     def _prepare_compact_sampler_window(self, **kwargs) -> tuple[int, int, int]:
         """Delegate to :meth:`SamplerRuntime._prepare_compact_sampler_window`."""
         return self.sampler_runtime._prepare_compact_sampler_window(**kwargs)
 
-    # CPU-window helpers moved to executors/sampler_executor.py (phase 11.1);
-    # kept as staticmethod aliases for the call sites below and external users.
     _cpu_vector_size = staticmethod(_cpu_vector_size)
     _padded_cpu_window = staticmethod(_padded_cpu_window)
-
-    # SamplerRuntime back-references (phase 11.1)
-    # execute() and the PP microbatch path read the sampler scratch inline at
-    # many sites. The numpy buffers are mutated in place by the runtime and
-    # never rebound, so read-only property views preserve behavior exactly.
-    # `_sampler_token_counts` is the only rebound leaf and gets a setter; the
-    # single-writer rule (scheduler thread only) is unchanged.
-
-    @property
-    def _sampler_gather_positions_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_gather_positions_cpu
-
-    @property
-    def _sampler_sampling_seeds_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_sampling_seeds_cpu
-
-    @property
-    def _sampler_scatter_positions_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_scatter_positions_cpu
-
-    @property
-    def _sampler_window_row_indices_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_window_row_indices_cpu
-
-    @property
-    def _sampler_scheduled_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_scheduled_cpu
-
-    @property
-    def _sampler_seq_lens_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_seq_lens_cpu
-
-    @property
-    def _sampler_active_mask_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_active_mask_cpu
-
-    @property
-    def _sampler_temperature_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_temperature_cpu
-
-    @property
-    def _sampler_top_p_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_top_p_cpu
-
-    @property
-    def _sampler_top_k_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_top_k_cpu
-
-    @property
-    def _sampler_min_p_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_min_p_cpu
-
-    @property
-    def _sampler_frequency_penalties_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_frequency_penalties_cpu
-
-    @property
-    def _sampler_presence_penalties_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_presence_penalties_cpu
-
-    @property
-    def _sampler_repetition_penalties_cpu(self) -> numpy.ndarray:
-        return self.sampler_runtime._sampler_repetition_penalties_cpu
-
-    @property
-    def _sampler_prefix_cpu_by_reqs(self) -> dict[int, numpy.ndarray]:
-        return self.sampler_runtime._sampler_prefix_cpu_by_reqs
 
     @property
     def _sampler_zero_token_counts(self) -> jax.Array:
@@ -1425,86 +924,49 @@ class ExecutionManager:
     def _sampler_token_counts(self, value: jax.Array | None) -> None:
         self.sampler_runtime._sampler_token_counts = value
 
-    def _pipeline_model_logits_bucket(
-        self,
-        *,
-        padded_num_reqs: int,
-        sampler_padded_num_reqs: int,
-    ) -> int:
-        """Return the fused PP model-step request bucket for compact logits.
-
-        Sampler compaction can use tiny request buckets because top-k/top-p only
-        needs rows that can emit a token. The fused PP model step belongs to the
-        model request-bucket family, so it must still honor ``min_input_pad``.
-        Without this floor, a one-row sampler window can select dead fused PP
-        model variants such as ``8 tokens / 1 req`` even when the runner was
-        configured with ``min_input_pad=4``.
-        """
-        padded_num_reqs = int(padded_num_reqs)
-        sampler_padded_num_reqs = int(sampler_padded_num_reqs)
+    def _pipeline_model_logits_bucket(self, *, padded_num_reqs: int, sampler_padded_num_reqs: int) -> int:
+        """Return the fused PP model-step request bucket honoring ``min_input_pad``."""
+        padded_num_reqs, sampler_padded_num_reqs = int(padded_num_reqs), int(sampler_padded_num_reqs)
         if padded_num_reqs <= 0:
             return 0
         min_model_bucket = min(max(1, int(self.min_input_pad)), padded_num_reqs)
         return min(max(sampler_padded_num_reqs, min_model_bucket), padded_num_reqs)
 
     def _should_use_fused_pipeline_model_step(self, *, num_tokens: int, padded_num_reqs: int) -> bool:
-        """Return whether a bucket should use the fused PP model-step executable.
+        """Whether ``(num_tokens, padded_num_reqs)`` should use the fused MPMD PP model step."""
+        return (
+            bool(self.model.mesh.is_mpmd)
+            and bool(self._model_executor.supports_pipeline_model_step)
+            and int(num_tokens) <= int(padded_num_reqs)
+        )
 
-        The fused PP path is a decode-latency optimization: it keeps the
-        pipeline-parallel backbone, sampled hidden-row gather, and final-stage
-        LM head in one SpectraX plan. It is only a good fit for decode-shaped
-        windows where the token bucket is no wider than the request bucket
-        (usually one new token per active request). Prefill-shaped windows such
-        as ``16 tokens / 4 reqs`` carry multiple prompt tokens per request; those
-        should use the split true-PP backbone plus the final-stage LM-head
-        executable to avoid compiling a large fused prefill+projection graph.
-        """
-        if not self.model.mesh.is_mpmd:
-            return False
-        if not self._model_executor.supports_pipeline_model_step:
-            return False
-        return int(num_tokens) <= int(padded_num_reqs)
+    @staticmethod
+    def _padded_sched_active(
+        scheduled_full_cpu: numpy.ndarray, active_mask_full_cpu: numpy.ndarray, padded_num_reqs: int
+    ) -> tuple[numpy.ndarray, numpy.ndarray]:
+        pnr = int(padded_num_reqs)
+        return (
+            ExecutionManager._padded_cpu_window(
+                scheduled_full_cpu, padded_num_reqs=pnr, dtype=numpy.int32, fill_value=0
+            ),
+            ExecutionManager._padded_cpu_window(
+                active_mask_full_cpu, padded_num_reqs=pnr, dtype=numpy.bool_, fill_value=False
+            ),
+        )
 
     @staticmethod
     def _is_decode_only_window(
-        *,
-        scheduled_full_cpu: numpy.ndarray,
-        active_mask_full_cpu: numpy.ndarray,
-        padded_num_reqs: int,
+        *, scheduled_full_cpu: numpy.ndarray, active_mask_full_cpu: numpy.ndarray, padded_num_reqs: int
     ) -> bool:
-        """Return whether every active scheduled row is a one-token decode row.
-
-        Padding can make a prompt chunk look like a decode bucket: one request
-        with four scheduled prompt tokens is represented as ``4 tokens / 4
-        padded requests``. The resident PP runtime is only valid for the true
-        decode case, where every active scheduled row contributes exactly one
-        token. This predicate looks at the unpadded scheduler payload rather
-        than the compile bucket. It also selects the SPMD single-token program
-        (:func:`~easydel.infra.sharding.single_token_rows`), so every row the
-        batch builder packs (each row up to the last live one, live or not)
-        must schedule at most one token.
-        """
-        padded_num_reqs = int(padded_num_reqs)
-        scheduled_window = ExecutionManager._padded_cpu_window(
-            scheduled_full_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.int32,
-            fill_value=0,
-        )
-        active_window = ExecutionManager._padded_cpu_window(
-            active_mask_full_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.bool_,
-            fill_value=False,
+        """Return whether every packed row up to the last live row schedules at most one token."""
+        scheduled_window, active_window = ExecutionManager._padded_sched_active(
+            scheduled_full_cpu, active_mask_full_cpu, padded_num_reqs
         )
         active_scheduled = scheduled_window[active_window & (scheduled_window > 0)]
         if not (active_scheduled.size > 0 and numpy.all(active_scheduled == 1)):
             return False
-        # The batch builder packs the scheduled tokens of every row up to the last live one and zeroes the rest.
         last_live = int(numpy.flatnonzero(numpy.asarray(active_mask_full_cpu, dtype=numpy.bool_).reshape(-1))[-1])
-        if last_live >= padded_num_reqs:
-            return False
-        return bool(numpy.all(scheduled_window[: last_live + 1] <= 1))
+        return last_live < int(padded_num_reqs) and bool(numpy.all(scheduled_window[: last_live + 1] <= 1))
 
     @staticmethod
     def _window_emits_token(
@@ -1515,73 +977,62 @@ class ExecutionManager:
         num_computed_tokens_cpu: numpy.ndarray,
         padded_num_reqs: int,
     ) -> bool:
-        """Return whether this scheduler window can produce a sampled token.
-
-        Chunked prefill schedules prompt tokens before a request reaches its
-        prompt target length. Intermediate chunks only need the backbone/cache
-        update; projecting vocabulary logits and sampling them is wasted work.
-        This mirrors the sampler's device-side validity condition:
-        ``num_computed + scheduled >= req_num_tokens``.
-        """
+        """Return whether any active scheduled row reaches its target token length in this step."""
         pnr = int(padded_num_reqs)
-        scheduled_window = ExecutionManager._padded_cpu_window(
-            scheduled_full_cpu,
-            padded_num_reqs=pnr,
-            dtype=numpy.int32,
-            fill_value=0,
+        scheduled_window, active_window = ExecutionManager._padded_sched_active(
+            scheduled_full_cpu, active_mask_full_cpu, pnr
         )
-        active_window = ExecutionManager._padded_cpu_window(
-            active_mask_full_cpu,
-            padded_num_reqs=pnr,
-            dtype=numpy.bool_,
-            fill_value=False,
-        )
-        available_count = min(
+        avail = min(
             pnr,
-            ExecutionManager._cpu_vector_size(scheduled_full_cpu),
-            ExecutionManager._cpu_vector_size(active_mask_full_cpu),
-            ExecutionManager._cpu_vector_size(req_num_tokens_full_cpu),
-            ExecutionManager._cpu_vector_size(num_computed_tokens_cpu),
+            *(
+                ExecutionManager._cpu_vector_size(a)
+                for a in (scheduled_full_cpu, active_mask_full_cpu, req_num_tokens_full_cpu, num_computed_tokens_cpu)
+            ),
         )
-        if available_count < pnr:
-            active_window[available_count:] = False
+        if avail < pnr:
+            active_window[avail:] = False
         active_scheduled = active_window & (scheduled_window > 0)
         if not bool(numpy.any(active_scheduled)):
             return False
         seq_lens_now = (
             ExecutionManager._padded_cpu_window(
-                num_computed_tokens_cpu,
-                padded_num_reqs=pnr,
-                dtype=numpy.int32,
-                fill_value=0,
+                num_computed_tokens_cpu, padded_num_reqs=pnr, dtype=numpy.int32, fill_value=0
             )
             + scheduled_window
         )
         target_lens = ExecutionManager._padded_cpu_window(
-            req_num_tokens_full_cpu,
-            padded_num_reqs=pnr,
-            dtype=numpy.int32,
-            fill_value=numpy.iinfo(numpy.int32).max,
+            req_num_tokens_full_cpu, padded_num_reqs=pnr, dtype=numpy.int32, fill_value=numpy.iinfo(numpy.int32).max
         )
         return bool(numpy.any(seq_lens_now[active_scheduled] >= target_lens[active_scheduled]))
 
     def has_compiled_variants(self) -> bool:
-        """Check whether both model and sampler executors have compiled variants.
-
-        Returns:
-            True if both the model executor and the sampler executor have at
-            least one cached compiled function, False otherwise.
-        """
+        """Return whether both model and sampler executors have compiled variants cached."""
         return bool(self._model_executor.cache_keys()) and bool(self._sampler_executor.cache_keys())
 
     def _has_backbone_variant(self, num_tokens: int, *, use_pipeline_runtime: bool = True) -> bool:
         """Compatibility wrapper for checking a compiled backbone bucket."""
-        return bool(
-            self._model_executor.has_backbone(
-                int(num_tokens),
-                use_pipeline_runtime=bool(use_pipeline_runtime),
+        return bool(self._model_executor.has_backbone(int(num_tokens), use_pipeline_runtime=bool(use_pipeline_runtime)))
+
+    def _reshard_graph_part(self, new_part: tp.Any, current_part: tp.Any, saved_attr: str) -> tp.Any:
+        """Reshard ``new_part`` onto existing or saved compiled shardings and record them."""
+
+        def _same_structure(left, right) -> bool:
+            return jax.tree_util.tree_structure(left, is_leaf=lambda x: x is None) == jax.tree_util.tree_structure(
+                right, is_leaf=lambda x: x is None
             )
+
+        saved_shardings = getattr(self, saved_attr, None)
+        if current_part is not None and _same_structure(current_part, new_part):
+            shardings = spx.extract_sharding_structure(current_part, mesh=self.mesh)
+        elif saved_shardings is not None and _same_structure(saved_shardings, new_part):
+            shardings = saved_shardings
+        else:
+            shardings = spx.extract_sharding_structure(new_part, mesh=self.mesh)
+        placed = jax.tree_util.tree_map(
+            lambda x, s: jax.device_put(x, s) if hasattr(x, "dtype") else x, new_part, shardings
         )
+        setattr(self, saved_attr, shardings)
+        return placed
 
     def update_graphs(
         self,
@@ -1591,20 +1042,7 @@ class ExecutionManager:
         graphstate=None,
         graphother=None,
     ) -> None:
-        """Update the graph components (weights) used by the fused executor.
-
-        Args:
-            model: Optional EasyDeL module to source new graph parts from. When
-                provided, graphdef/graphstate/graphother are pulled from this
-                model unless explicitly overridden via the keyword arguments.
-            graphdef: Optional graph definition replacement.
-            graphstate: Optional graph state replacement (typically the weights).
-            graphother: Optional auxiliary graph data replacement.
-
-        Raises:
-            ValueError: If neither a model nor explicit graph components are
-                provided.
-        """
+        """Hot-swap model weights/graph components without recompiling executables."""
         if model is not None:
             self.model = model
             self._model_executor.model = model
@@ -1632,45 +1070,14 @@ class ExecutionManager:
                 graphdef_changed = id(self.graphdef) != prev_graphdef_id
             self._last_graphdef_id = id(self.graphdef)
 
-        def _same_structure(left, right) -> bool:
-            return jax.tree_util.tree_structure(left, is_leaf=lambda x: x is None) == jax.tree_util.tree_structure(
-                right, is_leaf=lambda x: x is None
-            )
-
         if graphstate is not None:
-            saved_shardings = getattr(self, "_compiled_graphstate_shardings", None)
-            if self.graphstate is not None and _same_structure(self.graphstate, graphstate):
-                shardings = spx.extract_sharding_structure(self.graphstate, mesh=self.mesh)
-            elif saved_shardings is not None and _same_structure(saved_shardings, graphstate):
-                shardings = saved_shardings
-            else:
-                shardings = spx.extract_sharding_structure(graphstate, mesh=self.mesh)
-            self.graphstate = jax.tree_util.tree_map(
-                lambda x, s: jax.device_put(x, s) if hasattr(x, "dtype") else x,
-                graphstate,
-                shardings,
-            )
-            self._compiled_graphstate_shardings = shardings
-
+            self.graphstate = self._reshard_graph_part(graphstate, self.graphstate, "_compiled_graphstate_shardings")
         if graphother is not None:
-            saved_shardings = getattr(self, "_compiled_graphother_shardings", None)
-            if self.graphother is not None and _same_structure(self.graphother, graphother):
-                shardings = spx.extract_sharding_structure(self.graphother, mesh=self.mesh)
-            elif saved_shardings is not None and _same_structure(saved_shardings, graphother):
-                shardings = saved_shardings
-            else:
-                shardings = spx.extract_sharding_structure(graphother, mesh=self.mesh)
-            self.graphother = jax.tree_util.tree_map(
-                lambda x, s: jax.device_put(x, s) if hasattr(x, "dtype") else x,
-                graphother,
-                shardings,
-            )
-            self._compiled_graphother_shardings = shardings
+            self.graphother = self._reshard_graph_part(graphother, self.graphother, "_compiled_graphother_shardings")
 
         refresh_templates = getattr(self._model_executor, "refresh_graph_templates", None)
         if callable(refresh_templates) and (self.graphstate is not None or self.graphother is not None):
             refresh_templates(self.graphstate, self.graphother)
-
         on_graphs_updated = getattr(self._model_executor, "on_graphs_updated", None)
         if callable(on_graphs_updated):
             on_graphs_updated(graphdef_changed=graphdef_changed)
@@ -1682,9 +1089,7 @@ class ExecutionManager:
             and self.graphother is not None
         ):
             self._model_executor.refresh_lm_head_state(
-                graphdef=self.graphdef,
-                graphstate=self.graphstate,
-                graphother=self.graphother,
+                graphdef=self.graphdef, graphstate=self.graphstate, graphother=self.graphother
             )
         if self.graphstate is not None and self.graphother is not None:
             self._model_executor.set_runtime_graph_args(self.graphstate, self.graphother)
@@ -1695,71 +1100,75 @@ class ExecutionManager:
         self._debug_baselines.clear()
 
     def _validate_cache_group_mapping(self) -> None:
-        """Reject ambiguous static layouts before compiling any group-dependent PyTree."""
-        configs = self.cache_group_configs
-        mapping = self.layer_to_cache_group
-        if bool(configs) != bool(mapping):
-            raise ValueError("cache_group_configs and layer_to_cache_group must be supplied together")
-        if any(not isinstance(index, int) or index < 0 or index >= len(configs) for index in mapping):
-            raise ValueError("layer_to_cache_group contains an invalid cache group index")
-        for config in configs:
-            if int(getattr(config, "data_parallel_size", 1)) != int(getattr(self.metadata, "data_parallel_size", 1)):
-                raise ValueError("Every cache group must use the model batch's data-parallel layout")
-            if min(int(config.get_max_num_seqs()), self.max_num_reqs) != min(
-                int(self.metadata.get_max_num_seqs()), self.max_num_reqs
-            ):
-                raise ValueError("Every cache group must use the same request-row capacity")
+        """Validate static grouped KV-cache configs and layer mapping."""
+        validate_cache_group_configs(
+            self.metadata, self.cache_group_configs, self.layer_to_cache_group, self.max_num_reqs
+        )
 
-    def prepare_batch_metadata(
-        self,
-        *,
-        cache_group_inputs: tuple[CacheGroupInputs, ...] = (),
-        **kwargs,
-    ):
-        """Prepare the model batch and complete independent pool payloads.
-
-        The legacy preparer still owns token/sampler packing. Each group uses its
-        own preparer and configuration for tables, v2 slot writes, rank-major DP,
-        local positions and lengths, including normal multi-host payload broadcasts.
-        A changed window identity creates a fresh staging/cache instance even when
-        allocator versions and row counts happen to match. Only one instance per
-        group is retained, so packed-window churn cannot grow an unbounded cache.
-
-        Args:
-            cache_group_inputs: All pool inputs in static config order. Each table
-                and optional cache-local computed vector is already in the same
-                compact window-row order as the other host vectors in ``kwargs``.
-            **kwargs: Existing BatchMetadataPreparer.prepare_batch_metadata arguments.
-
-        Returns:
-            The legacy five-element preparation result, with complete grouped
-            RaggedPagesMetadata leaves and a static layer mapping on BatchMetadata.
-
-        Raises:
-            ValueError: If a configured group is absent or table/progress rows differ.
-        """
+    def prepare_batch_metadata(self, *, cache_group_inputs: tuple[CacheGroupInputs, ...] = (), **kwargs):
+        """Validate grouped pool inputs and delegate batch metadata preparation."""
         configs = getattr(self, "cache_group_configs", ())
-        if len(cache_group_inputs) != len(configs):
-            raise ValueError("cache_group_inputs must contain one payload per configured cache group")
-        row_count = int(kwargs["token_ids_cpu"].shape[0])
-        for group in cache_group_inputs:
-            if group.page_table_cpu.ndim != 2 or group.page_table_cpu.shape[0] != row_count:
-                raise ValueError("Every group page table must align with the compact token window rows")
-            if group.window_identity is not None and len(group.window_identity) != row_count:
-                raise ValueError("Cache group window identity must identify every compact token window row")
-            if group.num_computed_tokens_cpu is not None and group.num_computed_tokens_cpu.shape != (row_count,):
-                raise ValueError("Cache group computed progress must align with the compact token window rows")
-
+        validate_cache_group_inputs(configs, cache_group_inputs)
+        validate_cache_group_rows(cache_group_inputs, int(kwargs["token_ids_cpu"].shape[0]))
         return self._batch_preparer.prepare_batch_metadata(
             **({"cache_group_inputs": cache_group_inputs} if configs else {}), **kwargs
         )
 
+    def _pack_step_inputs(
+        self, scheduled_full: jax.Array, active_mask_full: jax.Array, batch_metadata
+    ) -> StepFunctionInputs:
+        """Build ``StepFunctionInputs`` and optionally sync when ``SYNC_INPUTS_FOR_TIMING`` is enabled."""
+        inputs = StepFunctionInputs(
+            kv_pages=self.kv_pages,
+            scheduled_full=scheduled_full,
+            req_num_tokens_full=self._req_num_tokens_placeholder,
+            active_mask_full=active_mask_full,
+            rng_key=self.rng_key,
+            batch_metadata=batch_metadata,
+        )
+        return jax.block_until_ready(inputs) if (self._verbose and SYNC_INPUTS_FOR_TIMING) else inputs
+
+    def _build_step_metrics(
+        self,
+        *,
+        start_prep: float,
+        prep_took: float,
+        exec_took: float,
+        sample_took: float,
+        prep_timings: dict[str, float],
+        batch_metadata,
+        num_tokens: int,
+        padded_num_reqs: int,
+        sampler_padded_num_reqs: int,
+        sampler_num_reqs: int,
+        extra: dict[str, tp.Any],
+    ) -> tuple[dict[str, tp.Any], float, float]:
+        """Build the per-step metrics dict merged with PP and batch-preparer timings."""
+        execute_total_took = time.time() - start_prep
+        execute_overhead_took = max(0.0, float(execute_total_took - (prep_took + exec_took + sample_took)))
+        metrics: dict[str, tp.Any] = {
+            "exec_time": exec_took,
+            "sample_time": sample_took,
+            "prep_time": prep_took,
+            **prep_timings,
+            "execute_overhead_time": execute_overhead_took,
+            "buckets_processed": int(batch_metadata.input_ids_buf.shape[-1]),
+            "token_bucket": int(num_tokens),
+            "padded_num_reqs": int(padded_num_reqs),
+            "sampler_padded_num_reqs": int(sampler_padded_num_reqs),
+            "sampler_num_reqs": int(sampler_num_reqs),
+            **extra,
+            **self._model_executor.last_pipeline_stats(),
+            **self._batch_preparer.last_prep_stats,
+        }
+        return metrics, execute_overhead_took, execute_total_took
+
     def execute(
         self,
         num_tokens: int,
-        scheduled_full_cpu: numpy.ndarray,  # CPU array
+        scheduled_full_cpu: numpy.ndarray,
         req_num_tokens_full_cpu: numpy.ndarray,
-        active_mask_full_cpu: numpy.ndarray,  # CPU array
+        active_mask_full_cpu: numpy.ndarray,
         window_row_indices_cpu: numpy.ndarray,
         input_ids_buf: jax.Array,
         position_ids_buf: jax.Array,
@@ -1778,14 +1187,11 @@ class ExecutionManager:
         recurrent_slot_indices_cpu: numpy.ndarray | None = None,
         page_table_version: int | None = None,
         spec_recurrent_commit_cpu: numpy.ndarray | None = None,
-        # VLM prefill helpers (optional)
         mrope_position_ids_cpu: numpy.ndarray | None = None,
         prefill_embeds_cpu: numpy.ndarray | None = None,
         prefill_embeds_mask_cpu: numpy.ndarray | None = None,
-        # DeepStack-style visual injection (optional)
         visual_pos_masks_cpu: numpy.ndarray | None = None,
         deepstack_visual_embeds_cpu: list[numpy.ndarray] | None = None,
-        # Vision-language model data (optional)
         pixel_values: numpy.ndarray | None = None,
         image_grid_thw: numpy.ndarray | None = None,
         pixel_values_videos: numpy.ndarray | None = None,
@@ -1804,122 +1210,25 @@ class ExecutionManager:
         jax.Array | None,
         dict[str, float | int],
     ]:
-        """Execute a single fused inference step.
+        """Run one end-to-end step (metadata prep, model forward, sampling) and return outputs + metrics."""
 
-        Runs a pre-compiled function that combines input preparation, model
-        forward pass, and token sampling in a single device dispatch.
+        def _prof_log(fmt: str, *args: tp.Any) -> None:
+            if self._verbose and num_tokens > 0:
+                logger.info(fmt, *args)
 
-        Args:
-            num_tokens: Total tokens to process across all requests in this step.
-                Must match a value from num_tokens_paddings used during compile().
-            scheduled_full: Number of tokens scheduled per request [max_num_reqs].
-                Determines how many tokens from each request enter this step.
-            req_num_tokens_full_cpu: Target token count per request [max_num_reqs].
-                Packed into sampler metadata to determine when requests have
-                generated enough tokens without an extra per-step device_put.
-            active_mask_full: Boolean mask for active requests [max_num_reqs].
-                Inactive requests are skipped during processing.
-            window_row_indices_cpu: Per-row global request indices for the
-                current window. Used to map compact sampler rows back to the
-                full-table layout.
-            recurrent_slot_indices_cpu: Optional physical recurrent-state slots
-                aligned with compact window rows. Rank-major DP uses this to
-                keep GDN/Mamba state independent of movable sampler rows.
-            input_ids_buf: Contiguous token ID buffer [max_num_tokens]. Flattened
-                across requests for efficient batch processing.
-            position_ids_buf: Contiguous position ID buffer [max_num_tokens].
-                Parallel to input_ids_buf with position indices.
-            padded_num_reqs: Bucketed request count for compilation lookup. Must
-                be a power of 2 (or min_input_pad) matching a compiled variant.
-            token_ids_cpu: Host-side ``[max_num_reqs, max_model_len]`` token id
-                buffer used to fill the packed input slice.
-            num_computed_tokens_cpu: Tokens already prefilled per request.
-            temperature_cpu: Per-request sampling temperatures.
-            top_p_cpu: Per-request top-p sampling values.
-            top_k_cpu: Per-request top-k sampling values.
-            min_p_cpu: Per-request min-p sampling thresholds.
-            frequency_penalties_cpu: Per-request frequency penalty values.
-            presence_penalties_cpu: Per-request presence penalty values.
-            repetition_penalties_cpu: Per-request repetition penalty values.
-            page_table_cpu: Host-side KV-cache page-table block ids.
-            sampling_constraints: The window rows' sparse logit bias, allow-lists and banned next tokens, or
-                ``None``. They reach the sampler only, never the compiled model step.
-            page_table_version: Optional monotonic version for page-table cache
-                reuse; bump on allocator/swap/condense changes.
-            spec_recurrent_commit_cpu: Optional speculative recurrent commit
-                metadata (active mask + real prefix length per request).
-            mrope_position_ids_cpu: Optional ``[3, num_tokens]`` mRoPE positions.
-            prefill_embeds_cpu: Optional prefill embedding overrides for VLMs.
-            prefill_embeds_mask_cpu: Optional mask selecting prefill rows.
-            visual_pos_masks_cpu: Optional visual position masks for DeepStack.
-            deepstack_visual_embeds_cpu: Optional DeepStack visual embeddings.
-            pixel_values: Optional raw image pixel values for VLMs.
-            image_grid_thw: Optional image grid shape ``(T, H, W)``.
-            pixel_values_videos: Optional raw video pixel values for VLMs.
-            video_grid_thw: Optional video grid shape ``(T, H, W)``.
-            device_token_handoff: Optional device-resident sampled-token handoff
-                from the previous PP step (avoids host token materialization).
-            spec_window_handoff: Optional previous verify step's device results; the step's optimistic verify
-                windows are rewritten from them on the device (see
-                ``BatchMetadataPreparer.apply_spec_window_handoff``), and the per-row correction is left in
-                ``last_spec_window_delta``.
-            wait_for_outputs: If ``True``, block on the device-side output
-                arrays before returning so the timing metrics reflect full
-                completion; otherwise the returned arrays may still be running.
-            model_side_inputs_cpu: Optional model-declared per-token side inputs ``{name: [num_tokens, ...]}``
-                (models declaring ``esurge_side_input_specs``).
-            cache_group_inputs: Complete per-pool tables, independent versions, window identities and optional
-                cache-local progress, in the static ``cache_group_configs`` order. Empty preserves the legacy API.
-
-        Returns:
-            Tuple of 7 elements:
-                - out_tokens_full: Generated tokens [max_num_reqs], -1 for invalid.
-                - valid_mask_full: Boolean mask for valid generations [max_num_reqs].
-                - input_ids_buf: Updated input buffer (may contain new tokens).
-                - position_ids_buf: Updated position buffer.
-                - hidden_states: Last layer hidden states [num_tokens, hidden_dim].
-                - logits: Output logits [padded_num_reqs, vocab_size], or ``None``
-                  for prefill-only steps that do not sample.
-                - metrics: Execution timing + bucket info.
-
-        Raises:
-            KeyError: If no compiled function exists for (num_tokens, padded_num_reqs).
-                This indicates the configuration wasn't included in compile() call.
-
-        Note:
-            The KV cache (self.kv_pages) and random key (self.rng_key) are updated
-            in-place on self after dispatch. When ``wait_for_outputs`` is False,
-            the returned arrays may still be executing on device and the timing
-            metrics reflect host dispatch time rather than full completion time.
-
-        Example:
-            >>> results = executor.execute(
-            ...     num_tokens=256,
-            ...     device_state=state,
-            ...     scheduled_full=jnp.array([4, 8, 2, ...]),
-            ...     req_num_tokens_full=jnp.array([512, 256, 128, ...]),
-            ...     active_mask_full=jnp.array([True, True, False, ...]),
-            ...     input_ids_buf=input_buf,
-            ...     position_ids_buf=pos_buf,
-            ...     padded_num_reqs=16,
-            ... )
-            >>> new_state, tokens, valid, *rest = results
-        """
         if cache_group_inputs or getattr(self, "cache_group_configs", ()):
-            if len(cache_group_inputs) != len(self.cache_group_configs):
-                raise ValueError("cache_group_inputs must contain one payload per configured cache group")
+            validate_cache_group_inputs(self.cache_group_configs, cache_group_inputs)
             if self._pp_microbatch is not None and not getattr(self._pp_microbatch, "supports_cache_groups", False):
                 raise NotImplementedError(
                     "The PP microbatch executor must window every cache group before grouped execution"
                 )
-        if self._verbose and num_tokens > 0:
-            logger.info(
-                "[esurge-prof-exec] enter tok=%d reqs=%d wait=%s",
-                int(num_tokens),
-                int(padded_num_reqs),
-                bool(wait_for_outputs),
-            )
-        microbatch_result = None
+        _prof_log(
+            "[esurge-prof-exec] enter tok=%d reqs=%d wait=%s",
+            int(num_tokens),
+            int(padded_num_reqs),
+            bool(wait_for_outputs),
+        )
+
         recurrent_group_size = int(getattr(self, "recurrent_slot_group_size", 1) or 1)
         recurrent_fed_mask: numpy.ndarray | None = None
         if recurrent_group_size > 1 and recurrent_slot_indices_cpu is not None:
@@ -1944,15 +1253,10 @@ class ExecutionManager:
                 recurrent_slot_indices_cpu,
                 skip_host_read_mask=skip_host_read_mask,
             )
-        # The wavefront path builds per-microbatch metadata without model side inputs, physical recurrent-state slots
-        # or speculative recurrent commits; a step that needs any of them must take the full-window path instead.
-        # The runner supplies recurrent_slot_indices_cpu for every model, including ordinary attention models.
-        # BatchMetadataPreparer consumes those indices only for slot-indexed state or SPMD DP, so gate on those
-        # capabilities rather than the presence of the always-allocated bookkeeping array.
-        # Identity-layout hybrid/recurrent caches also cannot run PP decode microbatching because each chunk packs
-        # into scratch rows [0..m-1] while carrying kv_pages, overwriting earlier chunks' recurrent slots.
-        # Steps carrying spec_window_handoff, sampling constraints, or requiring full hidden states (drafter) also
-        # stay on the full-window path.
+
+        loc = locals()
+        step_host_kwargs = {k: loc[k] for k in _STEP_HOST_KEYS}
+
         has_recurrent_views = isinstance(self.kv_pages, HybridCache) and bool(
             _recurrent_leaf_entries(self.kv_pages.views)
         )
@@ -1969,96 +1273,50 @@ class ExecutionManager:
         if self._pp_microbatch is not None and not microbatch_unsupported:
             microbatch_result = self._pp_microbatch.try_execute(
                 num_tokens=num_tokens,
-                scheduled_full_cpu=scheduled_full_cpu,
-                active_mask_full_cpu=active_mask_full_cpu,
-                window_row_indices_cpu=window_row_indices_cpu,
-                input_ids_buf=input_ids_buf,
-                position_ids_buf=position_ids_buf,
                 padded_num_reqs=padded_num_reqs,
                 req_num_tokens_full_cpu=req_num_tokens_full_cpu,
-                token_ids_cpu=token_ids_cpu,
-                num_computed_tokens_cpu=num_computed_tokens_cpu,
-                temperature_cpu=temperature_cpu,
-                top_p_cpu=top_p_cpu,
-                top_k_cpu=top_k_cpu,
-                min_p_cpu=min_p_cpu,
-                frequency_penalties_cpu=frequency_penalties_cpu,
-                presence_penalties_cpu=presence_penalties_cpu,
-                repetition_penalties_cpu=repetition_penalties_cpu,
-                page_table_cpu=page_table_cpu,
-                mrope_position_ids_cpu=mrope_position_ids_cpu,
-                prefill_embeds_cpu=prefill_embeds_cpu,
-                prefill_embeds_mask_cpu=prefill_embeds_mask_cpu,
-                visual_pos_masks_cpu=visual_pos_masks_cpu,
-                deepstack_visual_embeds_cpu=deepstack_visual_embeds_cpu,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                pixel_values_videos=pixel_values_videos,
-                video_grid_thw=video_grid_thw,
                 device_token_handoff=device_token_handoff,
                 wait_for_outputs=wait_for_outputs,
+                **step_host_kwargs,
                 **({"cache_group_inputs": cache_group_inputs} if cache_group_inputs else {}),
             )
-        if microbatch_result is not None:
-            self.last_spec_window_delta = None
-            if self._verbose and num_tokens > 0:
-                logger.info("[esurge-prof-exec] microbatch path returned tok=%d", int(num_tokens))
-            return microbatch_result
+            if microbatch_result is not None:
+                self.last_spec_window_delta = None
+                _prof_log("[esurge-prof-exec] microbatch path returned tok=%d", int(num_tokens))
+                return microbatch_result
 
         start_prep = time.time()
-        prep_phase_start = start_prep
-        (
-            batch_metadata,
-            input_ids_buf,
-            position_ids_buf,
-            scheduled_full,
-            active_mask_full,
-        ) = self.prepare_batch_metadata(
+        prep_timings = dict.fromkeys(
+            (
+                "prep_batch_metadata_time",
+                "prep_handoff_time",
+                "prep_sampler_window_time",
+                "prep_ensure_variants_time",
+                "prep_pack_inputs_time",
+            ),
+            0.0,
+        )
+        batch_metadata, input_ids_buf, position_ids_buf, scheduled_full, active_mask_full = self.prepare_batch_metadata(
             cache_group_inputs=cache_group_inputs,
             num_tokens_static=num_tokens,
-            scheduled_full_cpu=scheduled_full_cpu,
-            active_mask_full_cpu=active_mask_full_cpu,
-            input_ids_buf=input_ids_buf,
-            position_ids_buf=position_ids_buf,
-            token_ids_cpu=token_ids_cpu,
-            num_computed_tokens_cpu=num_computed_tokens_cpu,
-            temperature_cpu=temperature_cpu,
-            top_p_cpu=top_p_cpu,
-            top_k_cpu=top_k_cpu,
-            min_p_cpu=min_p_cpu,
-            frequency_penalties_cpu=frequency_penalties_cpu,
-            presence_penalties_cpu=presence_penalties_cpu,
-            repetition_penalties_cpu=repetition_penalties_cpu,
-            page_table_cpu=page_table_cpu,
+            padded_num_reqs_in=padded_num_reqs,
             page_table_version=page_table_version,
-            window_row_indices_cpu=window_row_indices_cpu,
             recurrent_slot_indices_cpu=recurrent_slot_indices_cpu,
             spec_recurrent_commit_cpu=spec_recurrent_commit_cpu,
-            padded_num_reqs_in=padded_num_reqs,
-            mrope_position_ids_cpu=mrope_position_ids_cpu,
-            prefill_embeds_cpu=prefill_embeds_cpu,
-            prefill_embeds_mask_cpu=prefill_embeds_mask_cpu,
-            visual_pos_masks_cpu=visual_pos_masks_cpu,
-            deepstack_visual_embeds_cpu=deepstack_visual_embeds_cpu,
-            # Vision-language model data
-            pixel_values=pixel_values,
-            image_grid_thw=image_grid_thw,
-            pixel_values_videos=pixel_values_videos,
-            video_grid_thw=video_grid_thw,
             model_side_inputs_cpu=model_side_inputs_cpu,
+            **step_host_kwargs,
         )
-        prep_batch_metadata_took = time.time() - prep_phase_start
-        if self._verbose and num_tokens > 0:
-            logger.info("[esurge-prof-exec] prepared metadata tok=%d", int(num_tokens))
-        prep_handoff_took = 0.0
+        prep_timings["prep_batch_metadata_time"] = time.time() - start_prep
+        _prof_log("[esurge-prof-exec] prepared metadata tok=%d", int(num_tokens))
+
         if device_token_handoff is not None:
-            prep_phase_start = time.time()
+            t0 = time.time()
             batch_metadata = self._apply_device_token_handoff(batch_metadata, device_token_handoff)
             input_ids_buf = batch_metadata.input_ids_buf
-            prep_handoff_took = time.time() - prep_phase_start
+            prep_timings["prep_handoff_time"] = time.time() - t0
         self.last_spec_window_delta = None
         if spec_window_handoff is not None:
-            prep_phase_start = time.time()
+            t0 = time.time()
             batch_metadata, self.last_spec_window_delta = self._batch_preparer.apply_spec_window_handoff(
                 batch_metadata, spec_window_handoff
             )
@@ -2073,12 +1331,9 @@ class ExecutionManager:
                     delta_dev=self.last_spec_window_delta,
                     fed_mask=recurrent_fed_mask,
                 )
-            input_ids_buf = batch_metadata.input_ids_buf
-            position_ids_buf = batch_metadata.position_ids_buf
-            prep_handoff_took += time.time() - prep_phase_start
+            input_ids_buf, position_ids_buf = batch_metadata.input_ids_buf, batch_metadata.position_ids_buf
+            prep_timings["prep_handoff_time"] += time.time() - t0
 
-        # Per-request logit bias, allow-list and bad-word constraints go to the sampler only: the batch metadata is an
-        # argument of the compiled model step, whose signature has none of them.
         self.last_batch_metadata = batch_metadata
         window_emits_token = self._window_emits_token(
             scheduled_full_cpu=scheduled_full_cpu,
@@ -2087,65 +1342,45 @@ class ExecutionManager:
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             padded_num_reqs=padded_num_reqs,
         )
-        use_pipeline_runtime_for_window = bool(
-            self.model.mesh.is_mpmd
-            and self._model_executor.pipeline_runtime is not None
-            and self._is_decode_only_window(
-                scheduled_full_cpu=scheduled_full_cpu,
-                active_mask_full_cpu=active_mask_full_cpu,
-                padded_num_reqs=padded_num_reqs,
-            )
+        is_decode_window = self._is_decode_only_window(
+            scheduled_full_cpu=scheduled_full_cpu,
+            active_mask_full_cpu=active_mask_full_cpu,
+            padded_num_reqs=padded_num_reqs,
         )
+        use_pipeline_runtime_for_window = bool(
+            self.model.mesh.is_mpmd and self._model_executor.pipeline_runtime is not None and is_decode_window
+        )
+
+        # MPMD prefill-only shortcut: run backbone only, skip LM head and sampler.
         if self.model.mesh.is_mpmd and not window_emits_token:
-            prep_ensure_variants_took = 0.0
-            if not self._has_backbone_variant(
-                int(num_tokens),
-                use_pipeline_runtime=bool(use_pipeline_runtime_for_window),
-            ):
+            if not self._has_backbone_variant(int(num_tokens), use_pipeline_runtime=use_pipeline_runtime_for_window):
                 raise RuntimeError(
                     "Missing precompiled MPMD prefill backbone bucket "
-                    f"num_tokens={int(num_tokens)} use_pipeline_runtime={bool(use_pipeline_runtime_for_window)}. "
+                    f"num_tokens={int(num_tokens)} use_pipeline_runtime={use_pipeline_runtime_for_window}. "
                     "Runtime compilation is disabled; include this bucket in compile()."
                 )
-            if self._verbose and num_tokens > 0:
-                logger.info(
-                    "[esurge-prof-exec] prefill-only backbone ready tok=%d pp_runtime=%s",
-                    int(num_tokens),
-                    bool(use_pipeline_runtime_for_window),
-                )
-
-            prep_phase_start = time.time()
-            inputs = StepFunctionInputs(
-                kv_pages=self.kv_pages,
-                scheduled_full=scheduled_full,
-                req_num_tokens_full=self._req_num_tokens_placeholder,
-                active_mask_full=active_mask_full,
-                rng_key=self.rng_key,
-                batch_metadata=batch_metadata,
+            _prof_log(
+                "[esurge-prof-exec] prefill-only backbone ready tok=%d pp_runtime=%s",
+                int(num_tokens),
+                use_pipeline_runtime_for_window,
             )
-            if self._verbose and SYNC_INPUTS_FOR_TIMING:
-                inputs = jax.block_until_ready(inputs)
-            prep_pack_inputs_took = time.time() - prep_phase_start
+            t0 = time.time()
+            inputs = self._pack_step_inputs(scheduled_full, active_mask_full, batch_metadata)
+            prep_timings["prep_pack_inputs_time"] = time.time() - t0
             prep_took = time.time() - start_prep
 
             start_exec = time.time()
-            if self._verbose and num_tokens > 0:
-                logger.info("[esurge-prof-exec] launching prefill-only backbone tok=%d", int(num_tokens))
+            _prof_log("[esurge-prof-exec] launching prefill-only backbone tok=%d", int(num_tokens))
             backbone_fn = self._model_executor.get_backbone(
-                num_tokens=num_tokens,
-                use_pipeline_runtime=use_pipeline_runtime_for_window,
+                num_tokens=num_tokens, use_pipeline_runtime=use_pipeline_runtime_for_window
             )
             with forward_autotune_only():
                 backbone_outputs = backbone_fn(self.graphstate, self.graphother, inputs.kv_pages, inputs.batch_metadata)
             self.kv_pages = backbone_outputs.kv_pages
             if wait_for_outputs:
-                if self._verbose and num_tokens > 0:
-                    logger.info("[esurge-prof-exec] waiting prefill-only backbone tok=%d", int(num_tokens))
+                _prof_log("[esurge-prof-exec] waiting prefill-only backbone tok=%d", int(num_tokens))
                 jax.block_until_ready(backbone_outputs.hidden_states)
             exec_took = time.time() - start_exec
-            sample_took = 0.0
-            execute_total_took = time.time() - start_prep
-            execute_overhead_took = max(0.0, float(execute_total_took - (prep_took + exec_took + sample_took)))
             out_tokens_full, valid_mask_full = put_host_payload(
                 (
                     numpy.full((int(padded_num_reqs),), -1, dtype=numpy.int32),
@@ -2154,25 +1389,19 @@ class ExecutionManager:
                 self._empty_sharding,
                 host_payloads_replicated=self.host_payloads_replicated,
             )
-            metrics = {
-                "exec_time": exec_took,
-                "sample_time": sample_took,
-                "prep_time": prep_took,
-                "prep_batch_metadata_time": prep_batch_metadata_took,
-                "prep_handoff_time": prep_handoff_took,
-                "prep_sampler_window_time": 0.0,
-                "prep_ensure_variants_time": prep_ensure_variants_took,
-                "prep_pack_inputs_time": prep_pack_inputs_took,
-                "execute_overhead_time": execute_overhead_took,
-                "buckets_processed": int(batch_metadata.input_ids_buf.shape[-1]),
-                "token_bucket": int(num_tokens),
-                "padded_num_reqs": int(padded_num_reqs),
-                "sampler_padded_num_reqs": 0,
-                "sampler_num_reqs": 0,
-                "prefill_only": 1,
-            }
-            metrics.update(self._model_executor.last_pipeline_stats())
-            metrics.update(self._batch_preparer.last_prep_stats)
+            metrics, _, _ = self._build_step_metrics(
+                start_prep=start_prep,
+                prep_took=prep_took,
+                exec_took=exec_took,
+                sample_took=0.0,
+                prep_timings=prep_timings,
+                batch_metadata=batch_metadata,
+                num_tokens=num_tokens,
+                padded_num_reqs=padded_num_reqs,
+                sampler_padded_num_reqs=0,
+                sampler_num_reqs=0,
+                extra={"prefill_only": 1},
+            )
             self.last_hidden_layout = "tokens"
             return (
                 out_tokens_full,
@@ -2184,7 +1413,7 @@ class ExecutionManager:
                 metrics,
             )
 
-        prep_phase_start = time.time()
+        t0 = time.time()
         model_logits_padded_num_reqs = int(padded_num_reqs)
         if not self.model.mesh.is_mpmd:
             spmd_bucket_map = getattr(self, "_spmd_model_req_bucket_by_tokens", None)
@@ -2198,20 +1427,18 @@ class ExecutionManager:
             or numpy.any(presence_penalties_cpu != 0.0)
             or numpy.any(repetition_penalties_cpu != 1.0)
         )
-        # Fast host check for SPMD greedy windows: skip 14-array sampler compaction
-        # when no penalties/constraints apply and every scheduled active row is greedy.
+        sampler_window_kwargs = {"padded_num_reqs": padded_num_reqs, **{k: loc[k] for k in _SAMPLER_WINDOW_KEYS}}
+
         fast_spmd_greedy_host = False
         valid_mask_padded_cpu: numpy.ndarray | None = None
-        sampler_num_reqs = 0
-        sampler_padded_num_reqs = 0
-        sampler_total_tokens = 0
+        sampler_num_reqs = sampler_padded_num_reqs = sampler_total_tokens = 0
         if (
             not self.model.mesh.is_mpmd
             and not self._model_executor._uses_mpmd_mesh()
             and not self._debug_mode
             and not need_penalties
             and sampling_constraints is None
-            and int(model_logits_padded_num_reqs) >= int(padded_num_reqs)
+            and model_logits_padded_num_reqs >= int(padded_num_reqs)
         ):
             n_pad = int(padded_num_reqs)
             n_avail = min(
@@ -2237,18 +1464,7 @@ class ExecutionManager:
                     sampler_total_tokens = int(numpy.sum(seq_lens_avail[active_sched]))
         if not fast_spmd_greedy_host:
             sampler_num_reqs, sampler_padded_num_reqs, sampler_total_tokens = self._prepare_compact_sampler_window(
-                padded_num_reqs=padded_num_reqs,
-                scheduled_full_cpu=scheduled_full_cpu,
-                active_mask_full_cpu=active_mask_full_cpu,
-                window_row_indices_cpu=window_row_indices_cpu,
-                num_computed_tokens_cpu=num_computed_tokens_cpu,
-                temperature_cpu=temperature_cpu,
-                top_p_cpu=top_p_cpu,
-                top_k_cpu=top_k_cpu,
-                min_p_cpu=min_p_cpu,
-                frequency_penalties_cpu=frequency_penalties_cpu,
-                presence_penalties_cpu=presence_penalties_cpu,
-                repetition_penalties_cpu=repetition_penalties_cpu,
+                **sampler_window_kwargs
             )
             sampler_prefix = self._sampler_prefix_cpu_by_reqs.get(int(sampler_padded_num_reqs))
             if sampler_prefix is None:
@@ -2257,15 +1473,14 @@ class ExecutionManager:
             if self.model.mesh.is_mpmd and self._model_executor.supports_pipeline_model_step:
                 live_sampler_count = int(sampler_num_reqs)
                 if live_sampler_count == 0 or numpy.array_equal(
-                    self._sampler_gather_positions_cpu[:live_sampler_count],
-                    sampler_prefix[:live_sampler_count],
+                    self._sampler_gather_positions_cpu[:live_sampler_count], sampler_prefix[:live_sampler_count]
                 ):
                     model_logits_padded_num_reqs = self._pipeline_model_logits_bucket(
-                        padded_num_reqs=padded_num_reqs,
-                        sampler_padded_num_reqs=sampler_padded_num_reqs,
+                        padded_num_reqs=padded_num_reqs, sampler_padded_num_reqs=sampler_padded_num_reqs
                     )
-        prep_sampler_window_took = time.time() - prep_phase_start
-        prep_phase_start = time.time()
+        prep_timings["prep_sampler_window_time"] = time.time() - t0
+
+        t0 = time.time()
         self._require_precompiled_variants(
             num_tokens=num_tokens,
             padded_num_reqs=model_logits_padded_num_reqs,
@@ -2273,192 +1488,111 @@ class ExecutionManager:
             use_pipeline_runtime=use_pipeline_runtime_for_window,
             check_sampler=not fast_spmd_greedy_host,
         )
-        prep_ensure_variants_took = time.time() - prep_phase_start
-        if self._verbose and num_tokens > 0:
-            logger.info(
-                "[esurge-prof-exec] variants ready tok=%d model_reqs=%d sampler_reqs=%d pp_runtime=%s",
-                int(num_tokens),
-                int(model_logits_padded_num_reqs),
-                int(sampler_padded_num_reqs),
-                bool(use_pipeline_runtime_for_window),
-            )
-
-        prep_phase_start = time.time()
-        inputs = StepFunctionInputs(
-            kv_pages=self.kv_pages,
-            scheduled_full=scheduled_full,
-            req_num_tokens_full=self._req_num_tokens_placeholder,
-            active_mask_full=active_mask_full,
-            rng_key=self.rng_key,
-            batch_metadata=batch_metadata,
+        prep_timings["prep_ensure_variants_time"] = time.time() - t0
+        _prof_log(
+            "[esurge-prof-exec] variants ready tok=%d model_reqs=%d sampler_reqs=%d pp_runtime=%s",
+            int(num_tokens),
+            int(model_logits_padded_num_reqs),
+            int(sampler_padded_num_reqs),
+            use_pipeline_runtime_for_window,
         )
-        # Syncing inputs here improves `prep_time` accuracy but adds a device
-        # round-trip; keep it behind an explicit env flag.
-        if self._verbose and SYNC_INPUTS_FOR_TIMING:
-            inputs = jax.block_until_ready(inputs)
-        prep_pack_inputs_took = time.time() - prep_phase_start
+
+        t0 = time.time()
+        inputs = self._pack_step_inputs(scheduled_full, active_mask_full, batch_metadata)
+        prep_timings["prep_pack_inputs_time"] = time.time() - t0
         prep_took = time.time() - start_prep
-        if self._debug_mode:
-            model_hash_baseline = self._debug_baselines.get(f"{num_tokens}_hash_in_backbone")
-            if model_hash_baseline is not None:
-                _tree_hash_diff(model_hash_baseline, _tree_hash((self.graphstate, self.graphother, inputs)))
+        if self._debug_mode and (baseline := self._debug_baselines.get(f"{num_tokens}_hash_in_backbone")) is not None:
+            _tree_hash_diff(baseline, _tree_hash((self.graphstate, self.graphother, inputs)))
 
         if fast_spmd_greedy_host:
             use_greedy_argmax_fastpath = True
         else:
-            sampler_active_cpu = self._sampler_active_mask_cpu[: int(sampler_padded_num_reqs)].astype(
-                numpy.bool_,
-                copy=False,
-            )
-            req_num_tokens_for_sampler = numpy.zeros((int(sampler_padded_num_reqs),), dtype=numpy.int32)
+            spnr = int(sampler_padded_num_reqs)
+            sampler_active_cpu = self._sampler_active_mask_cpu[:spnr].astype(numpy.bool_, copy=False)
+            req_num_tokens_for_sampler = numpy.zeros((spnr,), dtype=numpy.int32)
             live_gather_positions = self._sampler_gather_positions_cpu[: int(sampler_num_reqs)]
             if int(sampler_num_reqs) > 0:
                 req_num_tokens_for_sampler[: int(sampler_num_reqs)] = req_num_tokens_full_cpu[live_gather_positions]
             valid_mask_cpu = (
                 sampler_active_cpu
-                & (self._sampler_scheduled_cpu[: int(sampler_padded_num_reqs)] > 0)
-                & (self._sampler_seq_lens_cpu[: int(sampler_padded_num_reqs)] >= req_num_tokens_for_sampler)
+                & (self._sampler_scheduled_cpu[:spnr] > 0)
+                & (self._sampler_seq_lens_cpu[:spnr] >= req_num_tokens_for_sampler)
             )
-            # The fused greedy argmax applies no logit bias, allow-list or bad-word mask; a step carrying one samples
-            # through the sampler, which does. On SPMD meshes ``model_outputs.greedy_tokens`` is already indexed by
-            # model row (0..padded_num_reqs-1), so any dense non-power-of-two or sparse window can take the fastpath
-            # directly by scattering valid_mask_cpu into model-row order without falling back to the sampler.
             use_greedy_argmax_fastpath = bool(
                 not need_penalties
                 and sampling_constraints is None
-                # Under an MPMD/PP mesh the logits live on the final stage's
-                # submesh, but the fastpath's helper tensors (valid mask, RNG
-                # fold scalar) are replicated over the full mesh — a device-set
-                # mismatch inside the jitted argmax. The standard sampler path
-                # places its inputs on the stage submesh, so fall back to it for
-                # pipeline meshes (greedy decode stays correct, just not fused).
                 and not self._model_executor._uses_mpmd_mesh()
-                and int(model_logits_padded_num_reqs) >= int(padded_num_reqs)
-                and numpy.all(
-                    numpy.where(
-                        sampler_active_cpu,
-                        self._sampler_temperature_cpu[: int(sampler_padded_num_reqs)] <= 0.0,
-                        True,
-                    )
-                )
+                and model_logits_padded_num_reqs >= int(padded_num_reqs)
+                and numpy.all(numpy.where(sampler_active_cpu, self._sampler_temperature_cpu[:spnr] <= 0.0, True))
             )
+
         start_exec = time.time()
-        if self._verbose and num_tokens > 0:
-            logger.info("[esurge-prof-exec] launching model tok=%d", int(num_tokens))
-        model_enqueue_start = time.time()
+        _prof_log("[esurge-prof-exec] launching model tok=%d", int(num_tokens))
         model_outputs = self.execute_model(
             num_tokens=num_tokens,
             padded_num_reqs=model_logits_padded_num_reqs,
             inputs=inputs,
             use_pipeline_runtime=use_pipeline_runtime_for_window,
-            decode_only=bool(
-                not self.model.mesh.is_mpmd
-                and self._is_decode_only_window(
-                    scheduled_full_cpu=scheduled_full_cpu,
-                    active_mask_full_cpu=active_mask_full_cpu,
-                    padded_num_reqs=padded_num_reqs,
-                )
-            ),
+            decode_only=bool(not self.model.mesh.is_mpmd and is_decode_window),
         )
-        model_enqueue_took = time.time() - model_enqueue_start
-        if self._verbose and num_tokens > 0:
-            logger.info("[esurge-prof-exec] model launched tok=%d", int(num_tokens))
+        model_enqueue_took = time.time() - start_exec
+        _prof_log("[esurge-prof-exec] model launched tok=%d", int(num_tokens))
 
-        if self._debug_mode:
+        if (
+            self._debug_mode
+            and (baseline := self._debug_baselines.get(f"{num_tokens}_{sampler_padded_num_reqs}_hash_in_sampler"))
+            is not None
+        ):
+            spnr = int(sampler_padded_num_reqs)
             sampler_inputs = (
                 sampler_padded_num_reqs,
                 sampler_num_reqs,
                 sampler_total_tokens,
-                self._sampler_gather_positions_cpu[:sampler_padded_num_reqs],
-                self._sampler_sampling_seeds_cpu[:sampler_padded_num_reqs],
-                self._sampler_scatter_positions_cpu[:sampler_padded_num_reqs],
-                self._sampler_window_row_indices_cpu[:sampler_padded_num_reqs],
-                self._sampler_scheduled_cpu[:sampler_padded_num_reqs],
-                self._sampler_seq_lens_cpu[:sampler_padded_num_reqs],
-                self._sampler_active_mask_cpu[:sampler_padded_num_reqs],
-                self._sampler_temperature_cpu[:sampler_padded_num_reqs],
-                self._sampler_top_p_cpu[:sampler_padded_num_reqs],
-                self._sampler_top_k_cpu[:sampler_padded_num_reqs],
-                self._sampler_min_p_cpu[:sampler_padded_num_reqs],
-                self._sampler_frequency_penalties_cpu[:sampler_padded_num_reqs],
-                self._sampler_presence_penalties_cpu[:sampler_padded_num_reqs],
-                self._sampler_repetition_penalties_cpu[:sampler_padded_num_reqs],
+                *(getattr(self, attr)[:spnr] for attr in _SAMPLER_READONLY_ATTRS[:14]),
             )
-            sampler_hash_baseline = self._debug_baselines.get(f"{num_tokens}_{sampler_padded_num_reqs}_hash_in_sampler")
-            if sampler_hash_baseline is not None:
-                _tree_hash_diff(sampler_hash_baseline, _tree_hash(sampler_inputs))
+            _tree_hash_diff(baseline, _tree_hash(sampler_inputs))
 
-        # Enqueue sampling immediately (it will run after the forward pass),
-        # then synchronize on logits to measure forward time without an extra
-        # host-side dispatch gap between the two computations.
         token_indexed_logits = (
             not self.model.mesh.is_mpmd
-            and int(num_tokens) < int(model_logits_padded_num_reqs)
+            and int(num_tokens) < model_logits_padded_num_reqs
             and int(model_outputs.logits.shape[0]) == int(num_tokens)
         )
         in_step_greedy = getattr(model_outputs, "greedy_tokens", None)
-        can_use_greedy_fastpath = bool(
+        use_greedy_argmax_fastpath = bool(
             use_greedy_argmax_fastpath
             and (
                 in_step_greedy is not None
                 or (not token_indexed_logits and int(model_outputs.logits.shape[0]) >= int(padded_num_reqs))
             )
         )
-        use_greedy_argmax_fastpath = can_use_greedy_fastpath
         greedy_argmax_took = 0.0
-        if can_use_greedy_fastpath:
+        if use_greedy_argmax_fastpath:
             sampler_enqueue_took = 0.0
-            greedy_argmax_start = time.time()
+            t0 = time.time()
             if valid_mask_padded_cpu is None:
                 valid_mask_padded_cpu = numpy.zeros((int(padded_num_reqs),), dtype=numpy.bool_)
                 if int(sampler_num_reqs) > 0:
                     valid_mask_padded_cpu[live_gather_positions] = valid_mask_cpu[: int(sampler_num_reqs)]
+            valid_mask_dev = self._greedy_valid_mask_device(valid_mask_padded_cpu)
             if in_step_greedy is not None and not wait_for_outputs:
-                # Fused SPMD model_step already computed vocab-sharded greedy argmax
-                # padded to max_num_reqs in model-row order; the async runner checks
-                # valid_mask per row on host and uses the full max_num_reqs vector
-                # for zero-copy handoff.
-                out_tokens_full = in_step_greedy
-                valid_mask_full = self._greedy_valid_mask_device(valid_mask_padded_cpu)
-                rng_key_out = self.rng_key
-            elif in_step_greedy is not None:
-                valid_mask_dev = self._greedy_valid_mask_device(valid_mask_padded_cpu)
-                rng_key_out, out_tokens_full, valid_mask_full = _mask_greedy_tokens(
-                    in_step_greedy,
-                    valid_mask_dev,
-                    self.rng_key,
-                    self._greedy_total_tokens_device(int(sampler_total_tokens)),
-                    padded_num_reqs=int(padded_num_reqs),
-                )
+                out_tokens_full, valid_mask_full, rng_key_out = in_step_greedy, valid_mask_dev, self.rng_key
             else:
-                valid_mask_dev = self._greedy_valid_mask_device(valid_mask_padded_cpu)
-                rng_key_out, out_tokens_full, valid_mask_full = _greedy_argmax_tokens(
-                    model_outputs.logits,
+                greedy_fn = _mask_greedy_tokens if in_step_greedy is not None else _greedy_argmax_tokens
+                greedy_src = in_step_greedy if in_step_greedy is not None else model_outputs.logits
+                rng_key_out, out_tokens_full, valid_mask_full = greedy_fn(
+                    greedy_src,
                     valid_mask_dev,
                     self.rng_key,
                     self._greedy_total_tokens_device(int(sampler_total_tokens)),
                     padded_num_reqs=int(padded_num_reqs),
                 )
             token_counts_out = self._sampler_token_counts
-            greedy_argmax_took = time.time() - greedy_argmax_start
-            if self._verbose and num_tokens > 0:
-                logger.info("[esurge-prof-exec] greedy argmax launched tok=%d", int(num_tokens))
+            greedy_argmax_took = time.time() - t0
+            _prof_log("[esurge-prof-exec] greedy argmax launched tok=%d", int(num_tokens))
         else:
             if fast_spmd_greedy_host:
-                # Fallback when a custom/mock model step returned token-indexed logits without greedy_tokens.
                 sampler_num_reqs, sampler_padded_num_reqs, sampler_total_tokens = self._prepare_compact_sampler_window(
-                    padded_num_reqs=padded_num_reqs,
-                    scheduled_full_cpu=scheduled_full_cpu,
-                    active_mask_full_cpu=active_mask_full_cpu,
-                    window_row_indices_cpu=window_row_indices_cpu,
-                    num_computed_tokens_cpu=num_computed_tokens_cpu,
-                    temperature_cpu=temperature_cpu,
-                    top_p_cpu=top_p_cpu,
-                    top_k_cpu=top_k_cpu,
-                    min_p_cpu=min_p_cpu,
-                    frequency_penalties_cpu=frequency_penalties_cpu,
-                    presence_penalties_cpu=presence_penalties_cpu,
-                    repetition_penalties_cpu=repetition_penalties_cpu,
+                    **sampler_window_kwargs
                 )
                 live_gather_positions = self._sampler_gather_positions_cpu[: int(sampler_num_reqs)]
                 self._require_precompiled_variants(
@@ -2477,17 +1611,13 @@ class ExecutionManager:
                         logits_gather_positions_cpu[: int(sampler_num_reqs)] = logits_indices_cpu[live_gather_positions]
                     else:
                         sched_win = self.sampler_runtime._padded_cpu_window(
-                            scheduled_full_cpu,
-                            padded_num_reqs=int(padded_num_reqs),
-                            dtype=numpy.int32,
-                            fill_value=0,
+                            scheduled_full_cpu, padded_num_reqs=int(padded_num_reqs), dtype=numpy.int32, fill_value=0
                         )
                         logits_gather_positions_cpu[: int(sampler_num_reqs)] = numpy.maximum(
-                            numpy.cumsum(sched_win)[live_gather_positions] - 1,
-                            0,
+                            numpy.cumsum(sched_win)[live_gather_positions] - 1, 0
                         )
-            sampler_enqueue_start = time.time()
-            sampler_out = self.sample_tokens(
+            t0 = time.time()
+            rng_key_out, out_tokens_full, valid_mask_full, token_counts_out = self.sample_tokens(
                 num_tokens=num_tokens,
                 padded_num_reqs=padded_num_reqs,
                 sampler_padded_num_reqs=sampler_padded_num_reqs,
@@ -2496,100 +1626,67 @@ class ExecutionManager:
                 req_num_tokens_full_cpu=req_num_tokens_full_cpu,
                 logits=model_outputs.logits,
                 rng_key=self.rng_key,
-                gather_positions_cpu=self._sampler_gather_positions_cpu,
-                sampling_seeds_cpu=self._sampler_sampling_seeds_cpu,
-                scatter_positions_cpu=self._sampler_scatter_positions_cpu,
-                compact_window_row_indices_cpu=self._sampler_window_row_indices_cpu,
-                compact_scheduled_cpu=self._sampler_scheduled_cpu,
-                compact_seq_lens_cpu=self._sampler_seq_lens_cpu,
-                compact_active_mask_cpu=self._sampler_active_mask_cpu,
-                compact_temperature_cpu=self._sampler_temperature_cpu,
-                compact_top_p_cpu=self._sampler_top_p_cpu,
-                compact_top_k_cpu=self._sampler_top_k_cpu,
-                compact_min_p_cpu=self._sampler_min_p_cpu,
-                compact_frequency_penalties_cpu=self._sampler_frequency_penalties_cpu,
-                compact_presence_penalties_cpu=self._sampler_presence_penalties_cpu,
-                compact_repetition_penalties_cpu=self._sampler_repetition_penalties_cpu,
                 need_penalties=need_penalties,
                 sampling_constraints=sampling_constraints,
                 logits_gather_positions_cpu=logits_gather_positions_cpu,
             )
-            sampler_enqueue_took = time.time() - sampler_enqueue_start
-            if self._verbose and num_tokens > 0:
-                logger.info("[esurge-prof-exec] sampler launched tok=%d", int(num_tokens))
-            rng_key_out, out_tokens_full, valid_mask_full, token_counts_out = sampler_out
+            sampler_enqueue_took = time.time() - t0
+            _prof_log("[esurge-prof-exec] sampler launched tok=%d", int(num_tokens))
+
         self.rng_key = rng_key_out
         self._sampler_token_counts = token_counts_out
         logits_wait_took = 0.0
         if wait_for_outputs:
-            if self._verbose and num_tokens > 0:
-                logger.info("[esurge-prof-exec] waiting model logits tok=%d", int(num_tokens))
-            logits_wait_start = time.time()
+            _prof_log("[esurge-prof-exec] waiting model logits tok=%d", int(num_tokens))
+            t0 = time.time()
             jax.block_until_ready(model_outputs.logits)
-            logits_wait_took = time.time() - logits_wait_start
+            logits_wait_took = time.time() - t0
             exec_took = time.time() - start_exec
-
-            start_sample = time.time()
-            if self._verbose and num_tokens > 0:
-                logger.info("[esurge-prof-exec] waiting sampler tok=%d", int(num_tokens))
+            t0 = time.time()
+            _prof_log("[esurge-prof-exec] waiting sampler tok=%d", int(num_tokens))
             jax.block_until_ready(out_tokens_full)
-            sample_took = time.time() - start_sample
+            sample_took = time.time() - t0
         else:
             exec_took = time.time() - start_exec
             sample_took = 0.0
 
-        execute_total_took = time.time() - start_prep
-        execute_overhead_took = execute_total_took - (prep_took + exec_took + sample_took)
-        execute_overhead_took = max(0.0, float(execute_overhead_took))
-        buckets_processed = batch_metadata.input_ids_buf.shape[-1]
-        metrics = {
-            "exec_time": exec_took,
-            "model_enqueue_time": model_enqueue_took,
-            "sampler_enqueue_time": sampler_enqueue_took,
-            "logits_wait_time": logits_wait_took,
-            "exec_enqueue_time": model_enqueue_took + sampler_enqueue_took,
-            "exec_wait_time": logits_wait_took,
-            "sample_time": sample_took,
-            "sampler_wait_time": sample_took,
-            "prep_time": prep_took,
-            "prep_batch_metadata_time": prep_batch_metadata_took,
-            "prep_handoff_time": prep_handoff_took,
-            "prep_sampler_window_time": prep_sampler_window_took,
-            "prep_ensure_variants_time": prep_ensure_variants_took,
-            "prep_pack_inputs_time": prep_pack_inputs_took,
-            "execute_overhead_time": execute_overhead_took,
-            "buckets_processed": buckets_processed,
-            "token_bucket": int(num_tokens),
-            "padded_num_reqs": int(padded_num_reqs),
-            "sampler_padded_num_reqs": int(sampler_padded_num_reqs),
-            "sampler_num_reqs": int(sampler_num_reqs),
-            "greedy_argmax_time": greedy_argmax_took,
-            "greedy_argmax_fastpath": int(use_greedy_argmax_fastpath),
-        }
-        metrics.update(self._model_executor.last_pipeline_stats())
-        metrics.update(self._batch_preparer.last_prep_stats)
-        if self._verbose and num_tokens > 0:
-            logger.info(
-                "[esurge-prof-exec] tok=%d reqs=%d sampler_reqs=%d prep=%.3fms "
-                "prep_batch=%.3fms handoff=%.3fms samplerwin=%.3fms ensure=%.3fms "
-                "pack=%.3fms fwd=%.3fms sample=%.3fms overhead=%.3fms total=%.3fms",
-                int(num_tokens),
-                int(padded_num_reqs),
-                int(sampler_padded_num_reqs),
-                prep_took * 1e3,
-                prep_batch_metadata_took * 1e3,
-                prep_handoff_took * 1e3,
-                prep_sampler_window_took * 1e3,
-                prep_ensure_variants_took * 1e3,
-                prep_pack_inputs_took * 1e3,
-                exec_took * 1e3,
-                sample_took * 1e3,
-                execute_overhead_took * 1e3,
-                execute_total_took * 1e3,
-            )
+        metrics, execute_overhead_took, execute_total_took = self._build_step_metrics(
+            start_prep=start_prep,
+            prep_took=prep_took,
+            exec_took=exec_took,
+            sample_took=sample_took,
+            prep_timings=prep_timings,
+            batch_metadata=batch_metadata,
+            num_tokens=num_tokens,
+            padded_num_reqs=padded_num_reqs,
+            sampler_padded_num_reqs=sampler_padded_num_reqs,
+            sampler_num_reqs=sampler_num_reqs,
+            extra={
+                "model_enqueue_time": model_enqueue_took,
+                "sampler_enqueue_time": sampler_enqueue_took,
+                "logits_wait_time": logits_wait_took,
+                "exec_enqueue_time": model_enqueue_took + sampler_enqueue_took,
+                "exec_wait_time": logits_wait_took,
+                "sampler_wait_time": sample_took,
+                "greedy_argmax_time": greedy_argmax_took,
+                "greedy_argmax_fastpath": int(use_greedy_argmax_fastpath),
+            },
+        )
+        _prof_log(
+            "[esurge-prof-exec] tok=%d reqs=%d sampler_reqs=%d prep=%.3fms "
+            "prep_batch=%.3fms handoff=%.3fms samplerwin=%.3fms ensure=%.3fms "
+            "pack=%.3fms fwd=%.3fms sample=%.3fms overhead=%.3fms total=%.3fms",
+            int(num_tokens),
+            int(padded_num_reqs),
+            int(sampler_padded_num_reqs),
+            prep_took * 1e3,
+            *(v * 1e3 for v in prep_timings.values()),
+            exec_took * 1e3,
+            sample_took * 1e3,
+            execute_overhead_took * 1e3,
+            execute_total_took * 1e3,
+        )
 
-        hidden_states = model_outputs.hidden_states
-        logits = model_outputs.logits
         self.last_logits_layout = "tokens" if token_indexed_logits else "requests"
         if self.model.mesh.is_mpmd:
             self.last_hidden_layout = (
@@ -2608,63 +1705,42 @@ class ExecutionManager:
             valid_mask_full,
             input_ids_buf,
             position_ids_buf,
-            hidden_states,
-            logits,
+            model_outputs.hidden_states,
+            model_outputs.logits,
             metrics,
         )
 
-    # Preserve the manager's existing static entry point. The shared preparer
-    # helper structurally updates handoff leaves without dropping cache groups.
     _apply_device_token_handoff = staticmethod(BatchMetadataPreparer._apply_device_token_handoff)
 
     def _greedy_valid_mask_device(self, valid_mask_cpu) -> jax.Array:
-        """Device copy of the greedy valid mask, cached by content when broadcast is not needed.
-
-        Steady-state decode presents the same mask every step; keying on the
-        raw bytes skips the per-step ``device_put`` dispatch while staying
-        correct the moment membership changes. Bypassed whenever multi-host
-        broadcast is required so every process participates symmetrically.
-        """
+        """Device copy of the greedy valid mask, cached by bytes when broadcast is not needed."""
         replicated = getattr(self, "host_payloads_replicated", False)
         if host_payload_broadcast_needed(replicated):
-            from jax.experimental import multihost_utils
-
-            broadcast_mask = multihost_utils.broadcast_one_to_all(numpy.asarray(valid_mask_cpu, dtype=numpy.bool_))
-            return put_host_payload(broadcast_mask, self._empty_sharding, host_payloads_replicated=True)
+            return _broadcast_put(
+                numpy.asarray(valid_mask_cpu, dtype=numpy.bool_),
+                self._empty_sharding,
+                host_payloads_replicated=replicated,
+            )
         key = valid_mask_cpu.tobytes()
         cached = getattr(self, "_greedy_mask_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]
-        device_mask = put_host_payload(valid_mask_cpu, self._empty_sharding, host_payloads_replicated=replicated)
-        self._greedy_mask_cache = (key, device_mask)
-        return device_mask
+        self._greedy_mask_cache = (
+            key,
+            put_host_payload(valid_mask_cpu, self._empty_sharding, host_payloads_replicated=replicated),
+        )
+        return self._greedy_mask_cache[1]
 
     def _greedy_total_tokens_device(self, total_tokens: int) -> jax.Array:
-        """Device scalar for the sampled-token RNG fold, cached per value when broadcast is not needed.
-
-        Bounded by the token-bucket ladder, so the cache stays tiny. Bypassed
-        whenever multi-host broadcast is required so every process participates
-        symmetrically.
-        """
+        """Device scalar for greedy RNG fold-in, cached per value when broadcast is not needed."""
         replicated = getattr(self, "host_payloads_replicated", False)
+        arr = numpy.asarray(total_tokens, dtype=numpy.int32)
         if host_payload_broadcast_needed(replicated):
-            from jax.experimental import multihost_utils
-
-            broadcast_total = multihost_utils.broadcast_one_to_all(numpy.asarray(total_tokens, dtype=numpy.int32))
-            return put_host_payload(broadcast_total, self._empty_sharding, host_payloads_replicated=True)
-        cache = getattr(self, "_greedy_total_tokens_cache", None)
-        if cache is None:
-            cache = {}
-            self._greedy_total_tokens_cache = cache
-        cached = cache.get(total_tokens)
-        if cached is None:
-            cached = put_host_payload(
-                numpy.asarray(total_tokens, dtype=numpy.int32),
-                self._empty_sharding,
-                host_payloads_replicated=replicated,
-            )
-            cache[total_tokens] = cached
-        return cached
+            return _broadcast_put(arr, self._empty_sharding, host_payloads_replicated=replicated)
+        cache = self.__dict__.setdefault("_greedy_total_tokens_cache", {})
+        if total_tokens not in cache:
+            cache[total_tokens] = put_host_payload(arr, self._empty_sharding, host_payloads_replicated=replicated)
+        return cache[total_tokens]
 
     def execute_model(
         self,
@@ -2674,33 +1750,7 @@ class ExecutionManager:
         use_pipeline_runtime: bool = True,
         decode_only: bool = False,
     ) -> ModelStepOutputs:
-        """Run the compiled model forward step and update self.kv_pages.
-
-        Executes the pre-compiled model step function, computing hidden states
-        and logits while updating the KV cache with new attention states.
-
-        Args:
-            num_tokens: Number of tokens for bucket selection.
-            padded_num_reqs: Padded request count for bucket selection.
-            inputs: Consolidated step function inputs containing kv_pages,
-                batch_metadata, and other required tensors.
-            use_pipeline_runtime: Select the resident PP-runtime backbone
-                variant for true decode wavefronts, or the direct SpectraX
-                variant for prompt prefill chunks.
-            decode_only: Whether every active row of the window schedules exactly one token. On SPMD meshes such
-                a window runs the decode-layout program of its bucket when one was compiled; the key that ran is
-                recorded in ``last_model_step_key``.
-
-        Returns:
-            ModelStepOutputs containing updated kv_pages, hidden_states, and
-            logits.
-
-        Note:
-            This method updates self.kv_pages in-place with the new cache state.
-            The returned outputs.kv_pages is the same reference. The method does
-            not block on completion, allowing the caller to pipeline work like
-            enqueuing sampling before synchronizing.
-        """
+        """Run the compiled model step and update ``self.kv_pages``."""
         effective_use_pipeline_runtime = bool(use_pipeline_runtime)
         if (
             getattr(self.model.mesh, "is_mpmd", False)
@@ -2717,8 +1767,6 @@ class ExecutionManager:
             self.last_model_step_key = self._model_executor.model_step_key(
                 num_tokens, padded_num_reqs, decode_only=decode_only
             )
-        # Do not block here: allow the caller to pipeline dependent work
-        # (e.g. enqueue sampling) before synchronizing.
         graphstate_arg, graphother_arg = self._model_executor.runtime_graph_args()
         with forward_autotune_only():
             outputs = model_fn(graphstate_arg, graphother_arg, inputs.kv_pages, inputs.batch_metadata)
@@ -2726,90 +1774,73 @@ class ExecutionManager:
         return outputs
 
     def shutdown(self) -> None:
-        """Release resources owned by sub-executors.
-
-        Forwards to :meth:`ModelStepExecutor.shutdown`, which joins the
-        resident PP-stage worker threads when running in MPMD mode. The
-        sampler executor has no background threads so is not touched here.
-        Safe to call multiple times.
-        """
+        """Shut down sub-executor background workers (restartable)."""
         model_executor = getattr(self, "_model_executor", None)
         if model_executor is not None and hasattr(model_executor, "shutdown"):
             model_executor.shutdown()
 
     def close(self) -> None:
-        """Terminal teardown: release caches/sub-executors and break all back-reference cycles.
-
-        Called from :meth:`eSurgeRunner.close` / :meth:`eSurge.close` (leaving
-        :meth:`shutdown` restartable across :meth:`eSurge.terminate` / :meth:`eSurge.initiate`).
-        """
+        """Terminal teardown: drop caches/sub-executors and break reference cycles."""
         if getattr(self, "_closed", False):
             return
         self._closed = True
-        try:
-            self.destroy_kv_cache()
-        except Exception:
-            logger.debug("ExecutionManager close: destroy_kv_cache failed", exc_info=True)
-        try:
-            if (
-                getattr(self, "_model_executor", None) is not None
-                and getattr(self, "_sampler_executor", None) is not None
-            ):
-                self.release_model_state(clear_compiled_cache=True)
-        except Exception:
-            logger.debug("ExecutionManager close: release_model_state failed", exc_info=True)
-        try:
-            self.shutdown()
-        except Exception:
-            logger.debug("ExecutionManager close: shutdown failed", exc_info=True)
-        pp_microbatch = getattr(self, "_pp_microbatch", None)
-        if pp_microbatch is not None:
-            if callable(getattr(pp_microbatch, "close", None)):
-                pp_microbatch.close()
-            else:
-                if callable(getattr(pp_microbatch, "clear_cache", None)):
-                    pp_microbatch.clear_cache()
-                if hasattr(pp_microbatch, "_manager"):
-                    pp_microbatch._manager = None
-            self._pp_microbatch = None
-        orchestrator = self.__dict__.pop("_compile_orchestrator", None)
-        if orchestrator is not None and hasattr(orchestrator, "_manager"):
-            orchestrator._manager = None
-        if hasattr(self, "sampler_runtime"):
-            self.sampler_runtime = None
-        if hasattr(self, "_batch_preparer"):
-            self._batch_preparer = None
-        if hasattr(self, "_model_executor"):
-            self._model_executor = None
-        if hasattr(self, "_sampler_executor"):
-            self._sampler_executor = None
+        has_executors = getattr(self, "_model_executor", None) and getattr(self, "_sampler_executor", None)
+        for label, fn in (
+            ("destroy_kv_cache", self.destroy_kv_cache),
+            (
+                "release_model_state",
+                (lambda: self.release_model_state(clear_compiled_cache=True)) if has_executors else None,
+            ),
+            ("shutdown", self.shutdown),
+        ):
+            if fn is not None:
+                try:
+                    fn()
+                except Exception:
+                    logger.debug("ExecutionManager close: %s failed", label, exc_info=True)
+        for attr in ("_pp_microbatch", "_compile_orchestrator"):
+            helper = self.__dict__.pop(attr, None) if attr == "_compile_orchestrator" else getattr(self, attr, None)
+            if helper is not None:
+                if callable(getattr(helper, "close", None)):
+                    helper.close()
+                else:
+                    if callable(getattr(helper, "clear_cache", None)):
+                        helper.clear_cache()
+                    if hasattr(helper, "_manager"):
+                        helper._manager = None
+            if attr == "_pp_microbatch" and hasattr(self, attr):
+                self._pp_microbatch = None
+        for attr in ("sampler_runtime", "_batch_preparer", "_model_executor", "_sampler_executor"):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+
+    def _apply_recurrent_pool_transform(
+        self,
+        transform_pool: tp.Callable[[int, list[jax.Array], bool], list[jax.Array] | None],
+        make_sidecar_indices: tp.Callable[[int], tuple[numpy.ndarray, numpy.ndarray] | None],
+    ) -> None:
+        """Apply a fused pool transform and matching sidecar transform to ``HybridCache`` views."""
+        cache = self.kv_pages
+        if not isinstance(cache, HybridCache):
+            return
+        new_views = list(cache.views)
+        entries = _recurrent_leaf_entries(new_views)
+        replicated = getattr(self, "host_payloads_replicated", False)
+        results_by_pool: dict[tuple[int, tuple[int, ...]], list[jax.Array]] = {}
+        for key, arrays in _bucket_leaf_arrays(entries).items():
+            transformed = transform_pool(key[0], arrays, replicated)
+            if transformed is not None:
+                results_by_pool[key] = transformed
+        changed = _write_back_leaf_results(new_views, entries, results_by_pool)
+        changed = (
+            _transform_recurrent_sidecars(new_views, make_sidecar_indices, host_payloads_replicated=replicated)
+            or changed
+        )
+        if changed:
+            self.kv_pages = HybridCache(views=new_views)
 
     def clear_recurrent_slots(self, slot_indices: list[int]) -> None:
-        """Zero recurrent/SSM state in freed slots before slot reuse.
-
-        Recurrent layers (Mamba/SSM, RWKV, parallel hybrids) keep
-        ``conv_state`` and ``recurrent_state`` per request slot. When a
-        request finishes and its row is later reassigned to a new request,
-        the new request must start from clean state — otherwise the new
-        request inherits stale activations from the previous occupant.
-        This method writes zeros into those tensors at the indicated
-        rows for every recurrent, hybrid, or KDA layer present, leaving
-        attention layers untouched. KDA layers zero all four per-slot
-        leaves (q/k/v conv windows + recurrent state); their ``positions``
-        sidecar is reset through the shared sidecar transform below.
-
-        Compressed-window caches (DeepSeek-V4) reset the freed rows across
-        every layer's ring/compressor/indexer state via
-        :meth:`~easydel.caching.CompressedWindowCache.reset_slots`.
-
-        No-op when the cache is neither a :class:`HybridCache` nor a
-        :class:`~easydel.caching.CompressedWindowCache` (purely attention
-        models have no per-slot state to clear) or when no slots were freed.
-
-        Args:
-            slot_indices: Row indices in ``[0, max_num_reqs)`` whose
-                recurrent state should be zeroed. Empty list short-circuits.
-        """
+        """Zero recurrent/SSM/compressed-window state in freed slots before reuse."""
         if not slot_indices:
             return
         by_slot = getattr(self, "_recurrent_base_by_slot", None)
@@ -2831,55 +1862,38 @@ class ExecutionManager:
         if not isinstance(cache, HybridCache):
             return
 
-        changed = False
-        new_views = list(cache.views)
         slot_indices_to_clear = list(slot_indices)
         candidate_count = max(0, int(getattr(self, "speculative_recurrent_state_tokens", 0) or 0))
         if candidate_count > 0:
             base_slots = int(self.max_num_reqs)
             for slot in slot_indices:
                 if 0 <= int(slot) < base_slots:
-                    # Prefix-major candidate layout: base + prefix * base_slots + slot.
                     slot_indices_to_clear.extend(base_slots + k * base_slots + int(slot) for k in range(candidate_count))
-        # Collect every recurrent leaf first, then zero the masked rows of all
-        # of them in ONE fused dispatch per distinct pool size (a python loop of
-        # eager wheres cost ~100 host dispatches per slot-clear event). KDA
-        # layers contribute four leaves (q/k/v conv windows + recurrent state):
-        # all four must be zeroed or the next slot occupant inherits them.
-        entries = _recurrent_leaf_entries(new_views)
-        by_pool = _bucket_leaf_arrays(entries)
-        cleared_by_pool: dict[tuple[int, tuple[int, ...]], list[jax.Array]] = {}
-        replicated = getattr(self, "host_payloads_replicated", False)
-        for key, arrays in by_pool.items():
-            n_slots = key[0]
-            filtered_slots = sorted({int(s) for s in slot_indices_to_clear if 0 <= int(s) < n_slots})
-            if not filtered_slots:
-                continue
-            keep_np = numpy.ones((n_slots,), dtype=bool)
-            keep_np[numpy.asarray(filtered_slots, dtype=numpy.int64)] = False
-            transform = _jit_zero_rows(tuple(array.sharding for array in arrays))
-            keep_dev = _place_recurrent_host_payload(keep_np, arrays[0], host_payloads_replicated=replicated)
-            cleared_by_pool[key] = list(transform(arrays, keep_dev))
 
-        changed = _write_back_leaf_results(new_views, entries, cleared_by_pool) or changed
-
-        def sidecar_clear_indices(n_slots):
-            selected = sorted({int(s) for s in slot_indices_to_clear if 0 <= int(s) < n_slots})
-            if not selected:
+        def _keep_mask(n_slots: int) -> numpy.ndarray | None:
+            filtered = sorted({int(s) for s in slot_indices_to_clear if 0 <= int(s) < n_slots})
+            if not filtered:
                 return None
             keep = numpy.ones((n_slots,), dtype=bool)
-            keep[numpy.asarray(selected, dtype=numpy.int32)] = False
-            return numpy.arange(n_slots, dtype=numpy.int32), keep
+            keep[numpy.asarray(filtered, dtype=numpy.int32)] = False
+            return keep
 
-        changed = (
-            _transform_recurrent_sidecars(new_views, sidecar_clear_indices, host_payloads_replicated=replicated)
-            or changed
-        )
-        if changed:
-            self.kv_pages = HybridCache(views=new_views)
+        def _zero_pool(n_slots: int, arrays: list[jax.Array], replicated: bool) -> list[jax.Array] | None:
+            keep_np = _keep_mask(n_slots)
+            if keep_np is None:
+                return None
+            transform = _jit_zero_rows(tuple(array.sharding for array in arrays))
+            keep_dev = _place_recurrent_host_payload(keep_np, arrays[0], host_payloads_replicated=replicated)
+            return list(transform(arrays, keep_dev))
+
+        def _sidecar_clear(n_slots: int):
+            keep = _keep_mask(n_slots)
+            return None if keep is None else (numpy.arange(n_slots, dtype=numpy.int32), keep)
+
+        self._apply_recurrent_pool_transform(_zero_pool, _sidecar_clear)
 
     def reset_recurrent_bases(self) -> None:
-        """Reset tracked verify-contract recurrent slot bases and any pending overlapped deltas."""
+        """Reset tracked verify-contract recurrent slot bases and pending overlapped deltas."""
         by_slot = getattr(self, "_recurrent_base_by_slot", None)
         if by_slot is not None:
             by_slot.fill(0)
@@ -2888,19 +1902,11 @@ class ExecutionManager:
             pending.clear()
 
     def _flush_pending_recurrent_bases(self, slots_needed: typing.Iterable[int]) -> None:
-        """Apply deferred overlapped ``-delta`` corrections for ``slots_needed`` before a host read.
-
-        Only materialized for non-fed rows whose previous overlapped step has already drained,
-        so steady-state overlapped steps incur zero device-to-host synchronization.
-        """
+        """Apply deferred overlapped ``-delta`` corrections for ``slots_needed`` before host read."""
         pending = getattr(self, "_pending_recurrent_base_deltas", None)
         if not pending:
             return
-        needed_delta_ids: set[int] = set()
-        for slot in slots_needed:
-            entry = pending.get(int(slot))
-            if entry is not None:
-                needed_delta_ids.add(id(entry[0]))
+        needed_delta_ids = {id(entry[0]) for slot in slots_needed if (entry := pending.get(int(slot))) is not None}
         if not needed_delta_ids:
             return
         by_slot = self._recurrent_base_by_slot
@@ -2955,24 +1961,7 @@ class ExecutionManager:
         *,
         skip_host_read_mask: numpy.ndarray | None = None,
     ) -> numpy.ndarray:
-        """Per window row, the tokens slot ``g`` covers before this step; then record what it covers after it.
-
-        With slot groups of ``W`` slots a row of at most ``W`` tokens writes the state after its first token into
-        slot ``g`` (and after token ``j`` into ``g + j``), a longer row its final state. So after a step slot ``g``
-        covers ``computed + 1`` tokens for a short row and ``computed + scheduled`` for a chunk row. The device reads
-        slot ``g + (context before the step - base)`` on the next step, which is the drafts the previous verify step
-        accepted; no acceptance result is needed here.
-
-        Args:
-            scheduled_cpu: Scheduled tokens per window row.
-            num_computed_cpu: Computed tokens per window row before this step.
-            slot_indices_cpu: Base slot ``g`` per window row.
-            skip_host_read_mask: Optional boolean mask of rows whose pre-step base will be overwritten on device
-                by ``apply_spec_window_handoff`` and therefore do not need any pending host-side delta flush.
-
-        Returns:
-            The ``[2, max_num_reqs]`` step payload: row 0 holds the bases, row 1 zeros.
-        """
+        """Return pre-step slot bases ``[2, max_num_reqs]`` and record post-step bases."""
         width = self.recurrent_slot_group_size
         out = self._recurrent_base_cpu
         out.fill(0)
@@ -3001,7 +1990,7 @@ class ExecutionManager:
         return out
 
     def _recurrent_snapshot_store(self, leaves: list[tuple[int, str, typing.Any]]) -> list[jax.Array]:
-        """Return (allocating on first use) the snapshot arrays matching ``leaves``."""
+        """Return (allocating on first use) snapshot device arrays matching ``leaves``."""
         signature = tuple((idx, name, tuple(array.shape[1:]), str(array.dtype)) for idx, name, array in leaves)
         store = getattr(self, "_recurrent_snapshot_arrays", None)
         if store is not None and getattr(self, "_recurrent_snapshot_signature", None) == signature:
@@ -3015,7 +2004,7 @@ class ExecutionManager:
         num_slots = int(getattr(self, "recurrent_snapshot_slots", 0) or 0)
         if num_slots <= 0:
             raise RuntimeError("Recurrent prefix snapshots were requested but no snapshot slots are configured.")
-        store: list[typing.Any] = [None] * len(leaves)
+        store = [None] * len(leaves)
         for positions in _group_by_devices(leaves).values():
             make = _jit_snapshot_zeros(*_snapshot_zeros_key(leaves, positions, num_slots))
             for i, value in zip(positions, make(), strict=True):
@@ -3027,7 +2016,7 @@ class ExecutionManager:
     def _recurrent_snapshot_index_arrays(
         self, rows: list[int], slots: list[int], *, pad_rows: bool
     ) -> tuple[numpy.ndarray, numpy.ndarray]:
-        """Fixed-width row/slot index vectors; the padded side points out of range so its writes are dropped."""
+        """Build fixed-width ``(rows, slots)`` index arrays with dropped padding."""
         width = max(int(self.max_num_reqs), len(rows))
         rows_np = numpy.full((width,), _SNAPSHOT_DROP_INDEX if pad_rows else 0, dtype=numpy.int32)
         slots_np = numpy.full((width,), 0 if pad_rows else _SNAPSHOT_DROP_INDEX, dtype=numpy.int32)
@@ -3039,13 +2028,12 @@ class ExecutionManager:
     def _group_snapshot_positions(
         leaves: list[tuple[int, str, typing.Any]],
         positions: list[int],
-        store: typing.Sequence[typing.Any],
+        store: typing.Mapping[int, typing.Any] | typing.Sequence[typing.Any],
     ) -> dict[typing.Any, list[int]]:
         """Subgroup device-colocated snapshot leaves by shared DP slot-sharding contract."""
         groups: dict[typing.Any, list[int]] = {}
         for i in positions:
-            pool = leaves[i][2]
-            snap = store[i]
+            pool, snap = leaves[i][2], store[i]
             key = _dp_snapshot_leaf_key(pool.sharding, snap.sharding, int(pool.shape[0]), int(snap.shape[0]))
             groups.setdefault(key, []).append(i)
         return groups
@@ -3059,78 +2047,15 @@ class ExecutionManager:
         *,
         replicated: bool,
     ) -> tuple[jax.Array, jax.Array]:
-        """Place ``[dp_size, per_rank_width]`` local row/slot indices onto ``PartitionSpec(slot_axis, None)``."""
-        idx_sharding = NamedSharding(mesh, PartitionSpec(slot_axis, None))
-        values: tuple[typing.Any, typing.Any] = (local_rows_np, local_slots_np)
-        placed_replicated = replicated
-        if host_payload_broadcast_needed(placed_replicated):
-            from jax.experimental import multihost_utils
+        """Place ``[dp_size, width]`` local indices onto ``PartitionSpec(slot_axis, None)``."""
+        return _broadcast_put(
+            (local_rows_np, local_slots_np),
+            NamedSharding(mesh, PartitionSpec(slot_axis, None)),
+            host_payloads_replicated=replicated,
+        )
 
-            values = multihost_utils.broadcast_one_to_all(values)
-            placed_replicated = True
-        return put_host_payload(values, idx_sharding, host_payloads_replicated=placed_replicated)
-
-    def save_recurrent_snapshots(self, rows: list[int], slots: list[int]) -> None:
-        """Copy the recurrent state of physical rows ``rows`` into snapshot slots ``slots``.
-
-        Args:
-            rows: Recurrent-state rows (sequence-buffer rows on the plain recurrent path).
-            slots: Snapshot slots to write, aligned with ``rows``.
-        """
-        cache = self.kv_pages
-        if not rows or not isinstance(cache, HybridCache):
-            return
-        leaves = _per_slot_state_leaves(list(cache.views))
-        if not leaves:
-            return
-        store = list(self._recurrent_snapshot_store(leaves))
-        global_indices: tuple[numpy.ndarray, numpy.ndarray] | None = None
-        replicated = getattr(self, "host_payloads_replicated", False)
-        for positions in _group_by_devices(leaves).values():
-            for dp_key, sub_positions in self._group_snapshot_positions(leaves, positions, store).items():
-                pools = [leaves[i][2] for i in sub_positions]
-                snapshots = [store[i] for i in sub_positions]
-                if dp_key is not None:
-                    mesh, slot_axis, dp_size, rows_per_rank, slots_per_rank = dp_key
-                    packed = _pack_dp_local_snapshot_indices(
-                        rows,
-                        slots,
-                        dp_size=dp_size,
-                        rows_per_rank=rows_per_rank,
-                        slots_per_rank=slots_per_rank,
-                        pad_rows=False,
-                    )
-                    if packed is not None:
-                        transform = _jit_dp_snapshot_save(
-                            tuple(array.sharding for array in pools),
-                            tuple(array.sharding for array in snapshots),
-                            slot_axis,
-                        )
-                        rows_dev, slots_dev = self._place_dp_snapshot_indices(
-                            packed[0], packed[1], mesh, slot_axis, replicated=replicated
-                        )
-                        saved = transform(pools, snapshots, rows_dev, slots_dev)
-                        for i, value in zip(sub_positions, saved, strict=True):
-                            store[i] = value
-                        continue
-                if global_indices is None:
-                    global_indices = self._recurrent_snapshot_index_arrays(rows, slots, pad_rows=False)
-                transform = _jit_snapshot_save(tuple(array.sharding for array in snapshots))
-                rows_dev, slots_dev = _place_recurrent_host_payload(
-                    global_indices, snapshots[0], host_payloads_replicated=replicated
-                )
-                saved = transform(pools, snapshots, rows_dev, slots_dev)
-                for i, value in zip(sub_positions, saved, strict=True):
-                    store[i] = value
-        self._recurrent_snapshot_arrays = store
-
-    def restore_recurrent_snapshots(self, rows: list[int], slots: list[int]) -> None:
-        """Overwrite the recurrent state of physical rows ``rows`` with snapshot slots ``slots``.
-
-        Args:
-            rows: Recurrent-state rows to overwrite.
-            slots: Snapshot slots to read, aligned with ``rows``.
-        """
+    def _run_recurrent_snapshot_transfer(self, rows: list[int], slots: list[int], *, restore: bool) -> None:
+        """Save (``restore=False``) or restore (``restore=True``) recurrent snapshot rows."""
         cache = self.kv_pages
         if not rows or not isinstance(cache, HybridCache):
             return
@@ -3138,14 +2063,16 @@ class ExecutionManager:
         leaves = _per_slot_state_leaves(views)
         if not leaves:
             return
-        store = self._recurrent_snapshot_store(leaves)
+        store = self._recurrent_snapshot_store(leaves) if restore else list(self._recurrent_snapshot_store(leaves))
         global_indices: tuple[numpy.ndarray, numpy.ndarray] | None = None
         replicated = getattr(self, "host_payloads_replicated", False)
         updates: dict[int, dict[str, jax.Array]] = {}
+
         for positions in _group_by_devices(leaves).values():
             for dp_key, sub_positions in self._group_snapshot_positions(leaves, positions, store).items():
                 pools = [leaves[i][2] for i in sub_positions]
                 snapshots = [store[i] for i in sub_positions]
+                packed = None
                 if dp_key is not None:
                     mesh, slot_axis, dp_size, rows_per_rank, slots_per_rank = dp_key
                     packed = _pack_dp_local_snapshot_indices(
@@ -3154,76 +2081,60 @@ class ExecutionManager:
                         dp_size=dp_size,
                         rows_per_rank=rows_per_rank,
                         slots_per_rank=slots_per_rank,
-                        pad_rows=True,
+                        pad_rows=restore,
                     )
-                    if packed is not None:
-                        transform = _jit_dp_snapshot_restore(
-                            tuple(array.sharding for array in pools),
-                            tuple(array.sharding for array in snapshots),
-                            slot_axis,
-                        )
-                        rows_dev, slots_dev = self._place_dp_snapshot_indices(
-                            packed[0], packed[1], mesh, slot_axis, replicated=replicated
-                        )
-                        restored = transform(pools, snapshots, rows_dev, slots_dev)
-                        for i, value in zip(sub_positions, restored, strict=True):
-                            idx, name, _array = leaves[i]
-                            updates.setdefault(idx, {})[name] = value
-                        continue
-                if global_indices is None:
-                    global_indices = self._recurrent_snapshot_index_arrays(rows, slots, pad_rows=True)
-                transform = _jit_snapshot_restore(tuple(array.sharding for array in pools))
-                rows_dev, slots_dev = _place_recurrent_host_payload(
-                    global_indices, pools[0], host_payloads_replicated=replicated
-                )
-                restored = transform(pools, snapshots, rows_dev, slots_dev)
-                for i, value in zip(sub_positions, restored, strict=True):
-                    idx, name, _array = leaves[i]
-                    updates.setdefault(idx, {})[name] = value
-        _replace_per_slot_leaves(views, updates)
-        self.kv_pages = HybridCache(views=views)
+                if packed is not None:
+                    mesh, slot_axis = dp_key[0], dp_key[1]
+                    transform = _jit_dp_snapshot_transfer(
+                        tuple(a.sharding for a in pools),
+                        tuple(a.sharding for a in snapshots),
+                        slot_axis,
+                        restore=restore,
+                    )
+                    rows_dev, slots_dev = self._place_dp_snapshot_indices(
+                        packed[0], packed[1], mesh, slot_axis, replicated=replicated
+                    )
+                else:
+                    if global_indices is None:
+                        global_indices = self._recurrent_snapshot_index_arrays(rows, slots, pad_rows=restore)
+                    target = pools if restore else snapshots
+                    transform = _jit_snapshot_transfer(tuple(a.sharding for a in target), restore=restore)
+                    rows_dev, slots_dev = _place_recurrent_host_payload(
+                        global_indices, target[0], host_payloads_replicated=replicated
+                    )
+                transferred = transform(pools, snapshots, rows_dev, slots_dev)
+                if restore:
+                    for i, value in zip(sub_positions, transferred, strict=True):
+                        idx, name, _array = leaves[i]
+                        updates.setdefault(idx, {})[name] = value
+                else:
+                    for i, value in zip(sub_positions, transferred, strict=True):
+                        store[i] = value
+
+        if restore:
+            _replace_per_slot_leaves(views, updates)
+            self.kv_pages = HybridCache(views=views)
+        else:
+            self._recurrent_snapshot_arrays = store
+
+    def save_recurrent_snapshots(self, rows: list[int], slots: list[int]) -> None:
+        """Copy physical recurrent rows ``rows`` into snapshot slots ``slots``."""
+        self._run_recurrent_snapshot_transfer(rows, slots, restore=False)
+
+    def restore_recurrent_snapshots(self, rows: list[int], slots: list[int]) -> None:
+        """Overwrite physical recurrent rows ``rows`` from snapshot slots ``slots``."""
+        self._run_recurrent_snapshot_transfer(rows, slots, restore=True)
 
     def drop_recurrent_snapshots(self) -> None:
-        """Release the snapshot store, reset verify-contract bases, and clear stale PP prepare cache."""
+        """Release snapshot arrays, reset verify-contract bases, and clear stale PP prepare cache."""
         self._recurrent_snapshot_arrays = None
         self._recurrent_snapshot_signature = None
         self.reset_recurrent_bases()
-        model_executor = getattr(self, "_model_executor", None)
-        if model_executor is not None:
-            pipeline_runtime = getattr(model_executor, "pipeline_runtime", None)
-            if pipeline_runtime is not None and hasattr(pipeline_runtime, "clear_prepare_cache"):
-                pipeline_runtime.clear_prepare_cache()
+        self._clear_pipeline_runtime_caches()
 
     def permute_recurrent_slots(self, perm: numpy.ndarray) -> None:
-        """Gather recurrent/SSM state rows into a new physical row layout.
-
-        On the plain-recurrent path (no per-request slot pool) the conv/GDR/SSM
-        cache is indexed by the physical ``SequenceBuffer`` row a request
-        occupies in the packed batch — the ragged conv/GDN kernels read and
-        write ``state_indices = arange(num_slots)``. When ``condense`` or
-        ``reorder_decode_first`` relocates a surviving request to a different
-        row (e.g. after a mid-stream request finishes), its device-side
-        ``conv_state``/``recurrent_state`` must move in lockstep or the request
-        reads a freed/zeroed neighbour's state and emits garbage. This method
-        applies that row permutation to every recurrent, hybrid, or KDA layer
-        (for KDA layers all four per-slot leaves move together, and their
-        ``positions`` sidecar follows through the shared sidecar transform).
-
-        No-op unless the cache is a :class:`HybridCache`. Rank-major SPMD DP and
-        slot-indexed compressed-window families never use this path — they pin
-        each request to a stable pooled slot and thread ``recurrent_state_indices``
-        to the kernel instead (see :meth:`clear_recurrent_slots`).
-
-        Args:
-            perm: Integer array of length ``max_num_reqs``. ``perm[t]`` is the
-                source row whose recurrent state should occupy destination row
-                ``t``, or ``-1`` when destination ``t`` must be zeroed (a freed
-                row, or a newly admitted request whose state is repopulated by
-                its own prefill). Any speculative-candidate rows follow their
-                owning base row automatically.
-        """
-        cache = self.kv_pages
-        if not isinstance(cache, HybridCache):
+        """Gather recurrent/SSM state rows and sidecars according to ``perm`` (``-1`` zeroes a row)."""
+        if not isinstance(self.kv_pages, HybridCache):
             return
         base_slots = int(self.max_num_reqs)
         perm = numpy.asarray(perm, dtype=numpy.int32).reshape(-1)
@@ -3233,18 +2144,7 @@ class ExecutionManager:
             perm = perm[:base_slots]
         candidate_count = max(0, int(getattr(self, "speculative_recurrent_state_tokens", 0) or 0))
 
-        changed = False
-        new_views = list(cache.views)
-        # Collect every recurrent leaf first, then apply the whole permutation
-        # in ONE fused dispatch per distinct pool size (the previous per-view
-        # python loop cost ~100 eager gather+where dispatches per row-move
-        # event, which scales with request churn and thus with concurrency).
-        # KDA layers contribute their q/k/v conv windows + recurrent state so
-        # all four leaves move in lockstep with the row permutation.
-        entries = _recurrent_leaf_entries(new_views)
-
         def _gather_keep(n_slots: int) -> tuple[numpy.ndarray, numpy.ndarray] | None:
-            """Full-pool gather index + keep mask for one pool size (or None if identity)."""
             gather = numpy.arange(n_slots, dtype=numpy.int32)
             keep = numpy.ones((n_slots,), dtype=bool)
             upper = min(base_slots, n_slots)
@@ -3252,8 +2152,6 @@ class ExecutionManager:
             gather[:upper] = numpy.where(base >= 0, base, 0)
             keep[:upper] = base >= 0
             if candidate_count > 0 and n_slots > base_slots:
-                # Prefix-major candidate layout: base + prefix * base_slots + slot.
-                # Candidate rows follow their owning base row.
                 for k in range(candidate_count):
                     lo = base_slots + k * base_slots
                     hi = min(lo + base_slots, n_slots)
@@ -3269,27 +2167,18 @@ class ExecutionManager:
                 return None
             return gather, keep
 
-        replicated = getattr(self, "host_payloads_replicated", False)
-        by_pool = _bucket_leaf_arrays(entries)
-        moved_by_pool: dict[tuple[int, tuple[int, ...]], list[jax.Array]] = {}
-        for key, arrays in by_pool.items():
-            gk = _gather_keep(key[0])
+        def _permute_pool(n_slots: int, arrays: list[jax.Array], replicated: bool) -> list[jax.Array] | None:
+            gk = _gather_keep(n_slots)
             if gk is None:
-                continue
+                return None
             gather, keep = gk
             transform = _jit_permute_rows(tuple(array.sharding for array in arrays))
             gather_dev, keep_dev = _place_recurrent_host_payload(
-                (numpy.asarray(gather, dtype=numpy.int32), keep),
-                arrays[0],
-                host_payloads_replicated=replicated,
+                (numpy.asarray(gather, dtype=numpy.int32), keep), arrays[0], host_payloads_replicated=replicated
             )
-            moved_by_pool[key] = list(transform(arrays, gather_dev, keep_dev))
+            return list(transform(arrays, gather_dev, keep_dev))
 
-        changed = _write_back_leaf_results(new_views, entries, moved_by_pool) or changed
-
-        changed = _transform_recurrent_sidecars(new_views, _gather_keep, host_payloads_replicated=replicated) or changed
-        if changed:
-            self.kv_pages = HybridCache(views=new_views)
+        self._apply_recurrent_pool_transform(_permute_pool, _gather_keep)
 
     def sample_tokens(
         self,
@@ -3297,29 +2186,11 @@ class ExecutionManager:
         padded_num_reqs: int,
         **kwargs,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Delegate to :meth:`SamplerRuntime.sample_tokens`.
-
-        The sampler step wrapper (compiled-variant lookup, packed metadata
-        assembly, compact gather/scatter) moved to
-        :class:`~easydel.inference.esurge.runners.executors.sampler_executor.SamplerRuntime`
-        in phase 11.1; see it for the full argument documentation. This
-        delegator preserves the ExecutionManager entrypoint used by
-        ``execute()`` and the PP microbatch path.
-        """
+        """Delegate to :meth:`SamplerRuntime.sample_tokens`."""
         return self.sampler_runtime.sample_tokens(num_tokens, padded_num_reqs, **kwargs)
 
-    # Compile orchestration moved to CompileOrchestrator (phase 11.4). The
-    # delegators below keep ExecutionManager's entrypoints stable: the runner
-    # calls compile() with this exact signature, and the orchestrator routes
-    # per-variant compiles back through these names so instance-level
-    # overrides (tests) still intercept them.
-
     def _get_compile_orchestrator(self) -> CompileOrchestrator:
-        """Return the compile orchestrator, creating it on first use.
-
-        Lazy so ExecutionManager instances built without ``__init__`` (tests
-        construct via ``__new__``) still route ``compile()`` correctly.
-        """
+        """Return (lazily creating) the :class:`CompileOrchestrator` bound to ``self``."""
         orchestrator = self.__dict__.get("_compile_orchestrator")
         if orchestrator is None:
             orchestrator = CompileOrchestrator(self)
@@ -3338,12 +2209,7 @@ class ExecutionManager:
         num_reqs_paddings: list[int] | None = None,
         prune_infeasible_pairs: bool = True,
     ) -> None:
-        """Delegate to :meth:`CompileOrchestrator.compile` (phase 11.4).
-
-        See the orchestrator for the full bucket-grid planning documentation.
-        The signature is kept identical because the runner calls
-        ``executor_manager.compile(...)`` directly.
-        """
+        """Delegate startup bucket compilation to :meth:`CompileOrchestrator.compile`."""
         self._get_compile_orchestrator().compile(
             num_tokens_paddings=num_tokens_paddings,
             num_reqs_max_model_len=num_reqs_max_model_len,
@@ -3363,43 +2229,32 @@ class ExecutionManager:
         use_pipeline_runtime: bool = True,
         check_sampler: bool = True,
     ) -> None:
-        """Validate that ``compile()`` already prepared the exact runtime bucket."""
+        """Verify that ``compile()`` already compiled the exact runtime bucket."""
         missing: list[str] = []
+        t, r = int(num_tokens), int(padded_num_reqs)
         if not self.model.mesh.is_mpmd:
-            if not self._model_executor.has_model_step(int(num_tokens), int(padded_num_reqs)):
-                missing.append(f"SPMD model_step({int(num_tokens)}, {int(padded_num_reqs)})")
+            if not self._model_executor.has_model_step(t, r):
+                missing.append(f"SPMD model_step({t}, {r})")
         else:
             has_fused = bool(
-                self._should_use_fused_pipeline_model_step(
-                    num_tokens=int(num_tokens),
-                    padded_num_reqs=int(padded_num_reqs),
-                )
-                and self._model_executor.has_model_step(int(num_tokens), int(padded_num_reqs))
+                self._should_use_fused_pipeline_model_step(num_tokens=t, padded_num_reqs=r)
+                and self._model_executor.has_model_step(t, r)
             )
             has_split = bool(
-                self._has_backbone_variant(
-                    int(num_tokens),
-                    use_pipeline_runtime=bool(use_pipeline_runtime),
-                )
-                and self._model_executor.has_lm_head(int(padded_num_reqs))
+                self._has_backbone_variant(t, use_pipeline_runtime=bool(use_pipeline_runtime))
+                and self._model_executor.has_lm_head(r)
             )
             if not (has_fused or has_split):
                 missing.append(
-                    "MPMD model bucket "
-                    f"tokens={int(num_tokens)} reqs={int(padded_num_reqs)} "
-                    f"use_pipeline_runtime={bool(use_pipeline_runtime)}"
+                    f"MPMD model bucket tokens={t} reqs={r} use_pipeline_runtime={bool(use_pipeline_runtime)}"
                 )
 
         if check_sampler:
-            sampler_key = self._sampler_executor.cache_key(padded_num_reqs=int(sampler_padded_num_reqs))
-            if not self._sampler_executor.has(sampler_key):
-                missing.append(f"sampler({int(sampler_padded_num_reqs)})")
-            greedy_sampler_key = self._sampler_executor.cache_key(
-                padded_num_reqs=int(sampler_padded_num_reqs),
-                greedy=True,
-            )
-            if not self._sampler_executor.has(greedy_sampler_key):
-                missing.append(f"greedy_sampler({int(sampler_padded_num_reqs)})")
+            sr = int(sampler_padded_num_reqs)
+            if not self._sampler_executor.has(self._sampler_executor.cache_key(padded_num_reqs=sr)):
+                missing.append(f"sampler({sr})")
+            if not self._sampler_executor.has(self._sampler_executor.cache_key(padded_num_reqs=sr, greedy=True)):
+                missing.append(f"greedy_sampler({sr})")
         if missing:
             raise RuntimeError(
                 "Missing precompiled eSurge bucket(s): "
@@ -3432,27 +2287,15 @@ class ExecutionManager:
         self._get_compile_orchestrator()._compile_sampler_variant(**kwargs)
 
     def _warm_step_programs(self, *, logits_buckets: list[int], sampler_buckets: list[int]) -> None:
-        """Compile, before serving, the small per-step programs around the model step for the whole bucket grid.
-
-        The sampler's row compaction (slice or gather, scatter back), the fused greedy argmax and the async token
-        handoff gather each compile once per window bucket (and sampler bucket) the first time a step reaches that
-        layout. Requests finishing at different times reach new layouts mid-run, and on a multi-host mesh the one
-        host compiling then holds every other host in the next collective. Scratch inputs only: the live RNG key,
-        token counts and cache are neither read for their values nor written, and nothing called here donates.
-
-        Args:
-            logits_buckets: Request buckets of the model step's logits rows.
-            sampler_buckets: Compiled sampler request buckets.
-        """
+        """Pre-warm sampler compaction, greedy mask, handoff gather, and recurrent maintenance programs."""
         if self._model_executor._uses_mpmd_mesh():
             logits_sharding = self._model_executor._lm_head_replicated_sharding() or self._empty_sharding
         else:
             logits_sharding, _ = self._model_executor._resolve_spmd_logits_sharding()
-        logits_dtype = resolve_model_logits_dtype(self.model)
         tokens = self.sampler_runtime.warm_compaction_programs(
             logits_buckets=logits_buckets,
             sampler_buckets=sampler_buckets,
-            logits_dtype=logits_dtype,
+            logits_dtype=resolve_model_logits_dtype(self.model),
             logits_sharding=logits_sharding,
             rng_key=self.rng_key,
         )
@@ -3461,14 +2304,12 @@ class ExecutionManager:
             key = _scratch_copy(self.rng_key)
             greedy_buf = jnp.zeros((int(self.max_num_reqs),), dtype=jnp.int32, device=self._empty_sharding)
             for m in sorted({int(b) for b in sampler_buckets if int(b) > 0}):
-                mask = put_host_payload(
-                    numpy.ones((m,), dtype=numpy.bool_), self._empty_sharding, host_payloads_replicated=replicated
-                )
-                total = put_host_payload(
-                    numpy.asarray(m, dtype=numpy.int32), self._empty_sharding, host_payloads_replicated=replicated
+                mask, total = put_host_payload(
+                    (numpy.ones((m,), dtype=numpy.bool_), numpy.asarray(m, dtype=numpy.int32)),
+                    self._empty_sharding,
+                    host_payloads_replicated=replicated,
                 )
                 tokens.append(_mask_greedy_tokens(greedy_buf, mask, key, total, padded_num_reqs=m)[1])
-        # The handoff reads a window's sampled tokens as the runner keeps them (``tokens[:rows]``), from either sampler.
         rows = put_host_payload(
             numpy.zeros((int(self.max_num_reqs),), dtype=numpy.int32),
             self._empty_sharding,
@@ -3487,20 +2328,12 @@ class ExecutionManager:
         self._warm_recurrent_slot_programs()
 
     def _warm_recurrent_slot_programs(self) -> None:
-        """Compile the recurrent slot-maintenance programs from the live cache's shapes, before serving.
-
-        Zeroing a finished request's slots, moving rows and their sidecars when the batch layout changes, and the
-        prefix-snapshot store's allocation, save and restore each run one fused program per pool, compiled the first
-        time a request finishes, moves or hits the prefix cache. They are lowered here from abstract shapes and
-        shardings (with host index vectors where serving passes host arrays): nothing is allocated, read or written.
-        """
+        """Lower and compile recurrent slot-maintenance and prefix-snapshot programs from abstract shapes."""
         cache = self.kv_pages
         if not isinstance(cache, HybridCache):
             return
 
-        def abstract(array: jax.Array) -> jax.ShapeDtypeStruct:
-            return jax.ShapeDtypeStruct(array.shape, array.dtype, sharding=array.sharding)
-
+        abstract = lambda array: jax.ShapeDtypeStruct(array.shape, array.dtype, sharding=array.sharding)  # noqa: E731
         views = list(cache.views)
         for (n_slots, _devices), arrays in _bucket_leaf_arrays(_recurrent_leaf_entries(views)).items():
             shardings = tuple(array.sharding for array in arrays)
@@ -3513,14 +2346,14 @@ class ExecutionManager:
         for (n_slots, _devices), entries in _recurrent_sidecar_pools(views).items():
             arrays = [entry[2] for entry in entries]
             pool_sharding = _pool_replicated_sharding(arrays[0])
-            transform = _jit_slot_sidecar_rows(
+            _jit_slot_sidecar_rows(
                 tuple(array.sharding for array in arrays), tuple(entry[3] for entry in entries)
-            )
-            transform.lower(
+            ).lower(
                 [abstract(array) for array in arrays],
                 jax.ShapeDtypeStruct((n_slots,), jnp.int32, sharding=pool_sharding),
                 jax.ShapeDtypeStruct((n_slots,), jnp.bool_, sharding=pool_sharding),
             ).compile()
+
         num_slots = int(getattr(self, "recurrent_snapshot_slots", 0) or 0)
         leaves = _per_slot_state_leaves(views)
         if num_slots <= 0 or not leaves or not all(isinstance(leaf[2], jax.Array) for leaf in leaves):
@@ -3528,17 +2361,11 @@ class ExecutionManager:
         for positions in _group_by_devices(leaves).values():
             shapes, snapshot_shardings = _snapshot_zeros_key(leaves, positions, num_slots)
             _jit_snapshot_zeros(shapes, snapshot_shardings).lower().compile()
-            abstract_snaps: dict[int, jax.ShapeDtypeStruct] = {
+            abstract_snaps = {
                 i: jax.ShapeDtypeStruct(shape, dtype, sharding=sharding)
                 for i, (shape, dtype), sharding in zip(positions, shapes, snapshot_shardings, strict=True)
             }
-            subgroups: dict[typing.Any, list[int]] = {}
-            for i in positions:
-                pool = leaves[i][2]
-                snap = abstract_snaps[i]
-                key = _dp_snapshot_leaf_key(pool.sharding, snap.sharding, int(pool.shape[0]), int(snap.shape[0]))
-                subgroups.setdefault(key, []).append(i)
-            for dp_key, sub_positions in subgroups.items():
+            for dp_key, sub_positions in self._group_snapshot_positions(leaves, positions, abstract_snaps).items():
                 pools = [abstract(leaves[i][2]) for i in sub_positions]
                 snapshots = [abstract_snaps[i] for i in sub_positions]
                 pool_shs = tuple(pool.sharding for pool in pools)
@@ -3546,25 +2373,20 @@ class ExecutionManager:
                 if dp_key is not None:
                     mesh, slot_axis, dp_size, rows_per_rank, _slots_per_rank = dp_key
                     idx_struct = jax.ShapeDtypeStruct(
-                        (dp_size, rows_per_rank),
-                        jnp.int32,
-                        sharding=NamedSharding(mesh, PartitionSpec(slot_axis, None)),
+                        (dp_size, rows_per_rank), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec(slot_axis, None))
                     )
-                    _jit_dp_snapshot_save(pool_shs, snap_shs, slot_axis).lower(
-                        pools, snapshots, idx_struct, idx_struct
-                    ).compile()
-                    _jit_dp_snapshot_restore(pool_shs, snap_shs, slot_axis).lower(
-                        pools, snapshots, idx_struct, idx_struct
-                    ).compile()
+                    for restore in (False, True):
+                        _jit_dp_snapshot_transfer(pool_shs, snap_shs, slot_axis, restore=restore).lower(
+                            pools, snapshots, idx_struct, idx_struct
+                        ).compile()
                 else:
-                    save_rows = jax.ShapeDtypeStruct(
-                        (int(self.max_num_reqs),), jnp.int32, sharding=_pool_replicated_sharding(snapshots[0])
-                    )
-                    restore_rows = jax.ShapeDtypeStruct(
-                        (int(self.max_num_reqs),), jnp.int32, sharding=_pool_replicated_sharding(pools[0])
-                    )
-                    _jit_snapshot_save(snap_shs).lower(pools, snapshots, save_rows, save_rows).compile()
-                    _jit_snapshot_restore(pool_shs).lower(pools, snapshots, restore_rows, restore_rows).compile()
+                    for restore, out_shs, sample_leaf in ((False, snap_shs, snapshots[0]), (True, pool_shs, pools[0])):
+                        rows_sds = jax.ShapeDtypeStruct(
+                            (int(self.max_num_reqs),), jnp.int32, sharding=_pool_replicated_sharding(sample_leaf)
+                        )
+                        _jit_snapshot_transfer(out_shs, restore=restore).lower(
+                            pools, snapshots, rows_sds, rows_sds
+                        ).compile()
 
     def get_compile_configurations(
         self,
@@ -3577,33 +2399,7 @@ class ExecutionManager:
         *,
         timing_mode: bool = False,
     ):
-        """Generate compilation arguments for step function.
-
-        Creates dummy input structures with correct shapes, dtypes, and shardings
-        for tracing the step function during AOT/JIT compilation. All arrays are
-        device-resident with appropriate sharding annotations to prevent XLA from
-        generating multiple compilation variants.
-
-        Args:
-            kv_pages: KV cache pages (used as-is in compilation args).
-            rng_key: Random key for sampling (device-placed with empty sharding).
-            num_tokens: Token count (unused, for API compatibility).
-            num_reqs_max_model_len: Max requests at model length (unused).
-            max_pages_per_req: Max pages per request (unused).
-            max_num_reqs: Maximum concurrent requests for buffer sizing.
-            padded_num_reqs: Target padded request count for this compilation variant.
-            metadata: KV cache metadata for buffer initialization.
-
-        Returns:
-            List of compilation arguments: [graphdef, graphstate, graphother, inputs]
-            where inputs is a StepFunctionInputs PyTree with dummy values.
-
-        Note:
-            Dummy values use simple patterns (ones, zeros) since compilation only
-            traces shapes/dtypes. The returned structures must match runtime
-            shardings exactly to avoid recompilation.
-        """
-
+        """Build dummy ``[graphdef, graphstate, graphother, StepFunctionInputs]`` matching runtime shardings."""
         vocab_size = resolve_serving_vocab_size(self.model)
         temp_buffer = SequenceBuffer(
             max_num_reqs=max_num_reqs,
@@ -3618,27 +2414,19 @@ class ExecutionManager:
         active_mask_full_cpu = numpy.zeros((max_num_reqs,), dtype=bool)
         window_row_indices_cpu = numpy.arange(max_num_reqs, dtype=numpy.int32)
         recurrent_slot_indices_cpu = numpy.arange(max_num_reqs, dtype=numpy.int32)
-        # Ensure the dummy schedule never exceeds the token bucket used for this
-        # compilation variant (otherwise CPU batch-prep will correctly reject it).
         active_reqs = max(1, min(padded_num_reqs, max_num_reqs, num_tokens))
         dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
         if timing_mode and dp_size == 1:
-            # Schedule ``num_tokens`` across as few sequences as fit ``max_model_len``
-            # for every token bucket so ``step_time_table`` reflects monotone
-            # prefill/verify token-bucket latency for ``trim_prefill`` and
-            # ``set_verify_budget`` (instead of comparing 256-seq decode latency
-            # against 1-seq 512-token prefill latency).
-            rem = int(num_tokens)
-            per_seq_cap = max(1, int(self.max_model_len))
-            max_pref_reqs = max(1, min(padded_num_reqs, max_num_reqs))
-            r_idx = 0
+            rem, per_seq_cap, max_pref_reqs, r_idx = (
+                int(num_tokens),
+                max(1, int(self.max_model_len)),
+                max(1, min(padded_num_reqs, max_num_reqs)),
+                0,
+            )
             while rem > 0 and r_idx < max_pref_reqs:
                 take = min(rem, per_seq_cap)
                 scheduled_full_cpu[r_idx] = take
                 active_mask_full_cpu[r_idx] = True
-                # Populate varied deterministic token IDs so MoE routers see
-                # realistic expert diversity rather than collapsing all tokens
-                # onto the single token-0 expert set during step-cost timing.
                 if vocab_size > 1:
                     temp_buffer.token_ids[r_idx, :take] = (
                         numpy.arange(take, dtype=numpy.int64) * 31 + r_idx * 97 + 17
@@ -3650,57 +2438,39 @@ class ExecutionManager:
             scheduled_full_cpu[:active_reqs] = 1
             active_mask_full_cpu[:active_reqs] = True
         if dp_size > 1 and int(max_num_reqs) % dp_size == 0:
-            # Rank-major DP gives every rank ``num_tokens / dp`` tokens and ``max_num_reqs / dp`` rows. Dealing the
-            # dummy rows round-robin over the ranks keeps each rank within both budgets for every compiled pair
-            # (``active_reqs <= num_tokens`` and ``num_tokens % dp == 0``); packing them into the first rows would
-            # put up to ``padded_num_reqs`` tokens on rank 0 alone.
             rows_per_rank = int(max_num_reqs) // dp_size
             slot_group = max(1, int(getattr(self, "recurrent_slot_group_size", 1) or 1))
             dummy = numpy.arange(active_reqs, dtype=numpy.int32)
             global_rows = (dummy % dp_size) * rows_per_rank + dummy // dp_size
             window_row_indices_cpu[:active_reqs] = global_rows
             recurrent_slot_indices_cpu[:active_reqs] = global_rows * slot_group
+
         input_ids_buf = jax.device_put(jnp.zeros((self.max_num_tokens,), dtype=jnp.int32), self._empty_sharding)
         position_ids_buf = jax.device_put(jnp.zeros((self.max_num_tokens,), dtype=jnp.int32), self._empty_sharding)
 
-        mrope_position_ids_cpu = None
-        prefill_embeds_cpu = None
-        prefill_embeds_mask_cpu = None
-        visual_pos_masks_cpu = None
-        deepstack_visual_embeds_cpu = None
-
+        mrope_position_ids_cpu = prefill_embeds_cpu = prefill_embeds_mask_cpu = None
+        visual_pos_masks_cpu = deepstack_visual_embeds_cpu = None
         cfg = getattr(self.model, "config", None)
-        task_type = getattr(self.model, "_task_type", None)
-        is_vlm_model = task_type == "image-text-to-text" or (
+        is_vlm_model = getattr(self.model, "_task_type", None) == "image-text-to-text" or (
             cfg is not None
             and (getattr(cfg, "image_token_id", None) is not None or getattr(cfg, "video_token_id", None) is not None)
             and callable(getattr(self.model, "get_image_features", None))
         )
-        uses_mrope_model = is_vlm_model and model_uses_mrope(self.model)
-
         if is_vlm_model:
             hidden_size = int(getattr(self.model.config.get_text_config(), "hidden_size", 0) or 1)
             prefill_embeds_cpu = numpy.zeros((int(num_tokens), hidden_size), dtype=prefill_embeds_dtype(self.model))
             prefill_embeds_mask_cpu = numpy.zeros((int(num_tokens),), dtype=bool)
-            if uses_mrope_model:
+            if model_uses_mrope(self.model):
                 mrope_position_ids_cpu = numpy.zeros((3, int(num_tokens)), dtype=numpy.int32)
                 deepstack_indexes = getattr(
                     getattr(self.model.config, "vision_config", None), "deepstack_visual_indexes", None
                 )
-                deepstack_layers = len(deepstack_indexes) if deepstack_indexes else 0
-                if deepstack_layers:
+                if deepstack_indexes:
                     visual_pos_masks_cpu = numpy.zeros((int(num_tokens),), dtype=bool)
                     deepstack_visual_embeds_cpu = [
-                        numpy.zeros((int(num_tokens), hidden_size), dtype=numpy.float16) for _ in range(deepstack_layers)
+                        numpy.zeros((int(num_tokens), hidden_size), dtype=numpy.float16) for _ in deepstack_indexes
                     ]
 
-        # Model-declared per-token side inputs: present in every runtime step of such models, so the compiled
-        # signature must carry them too (inert for every other model).
-        model_side_inputs_cpu = empty_side_inputs(self.model, int(num_tokens))
-
-        page_table_cpu_dummy = temp_buffer.page_table[0].page_table_cpu
-        # Every configured pool contributes the same dynamic leaves in warmup
-        # and runtime, even if its page size/slot-update layout differs.
         cache_group_inputs = tuple(
             CacheGroupInputs(
                 page_table_cpu=numpy.zeros((max_num_reqs, int(config.max_num_pages_per_req)), dtype=numpy.int32),
@@ -3708,30 +2478,14 @@ class ExecutionManager:
             )
             for config in getattr(self, "cache_group_configs", ())
         )
-
-        (
-            dummy_metadata,
-            input_ids_buf,
-            position_ids_buf,
-            scheduled_full,
-            active_mask_full,
-        ) = self.prepare_batch_metadata(
+        dummy_metadata, input_ids_buf, position_ids_buf, scheduled_full, active_mask_full = self.prepare_batch_metadata(
             cache_group_inputs=cache_group_inputs,
             num_tokens_static=num_tokens,
             scheduled_full_cpu=scheduled_full_cpu,
             active_mask_full_cpu=active_mask_full_cpu,
             input_ids_buf=input_ids_buf,
             position_ids_buf=position_ids_buf,
-            token_ids_cpu=temp_buffer.token_ids,  # NumPy arrays from SequenceBuffer
-            num_computed_tokens_cpu=temp_buffer.num_computed_tokens,
-            temperature_cpu=temp_buffer.temperature,
-            top_p_cpu=temp_buffer.top_p,
-            top_k_cpu=temp_buffer.top_k,
-            min_p_cpu=temp_buffer.min_p,
-            frequency_penalties_cpu=temp_buffer.frequency_penalties,
-            presence_penalties_cpu=temp_buffer.presence_penalties,
-            repetition_penalties_cpu=temp_buffer.repetition_penalties,
-            page_table_cpu=page_table_cpu_dummy,
+            page_table_cpu=temp_buffer.page_table[0].page_table_cpu,
             padded_num_reqs_in=padded_num_reqs,
             window_row_indices_cpu=window_row_indices_cpu,
             recurrent_slot_indices_cpu=recurrent_slot_indices_cpu,
@@ -3740,9 +2494,9 @@ class ExecutionManager:
             prefill_embeds_mask_cpu=prefill_embeds_mask_cpu,
             visual_pos_masks_cpu=visual_pos_masks_cpu,
             deepstack_visual_embeds_cpu=deepstack_visual_embeds_cpu,
-            model_side_inputs_cpu=model_side_inputs_cpu,
+            model_side_inputs_cpu=empty_side_inputs(self.model, int(num_tokens)),
+            **{f"{k}_cpu": getattr(temp_buffer, k) for k in _TEMP_BUFFER_CPU_FIELDS},
         )
-
         inputs = StepFunctionInputs(
             kv_pages=kv_pages,
             scheduled_full=scheduled_full,
@@ -3751,5 +2505,8 @@ class ExecutionManager:
             rng_key=jax.device_put(rng_key, self._empty_sharding),
             batch_metadata=dummy_metadata,
         )
-
         return [self.graphdef, self.graphstate, self.graphother, inputs]
+
+
+for _sampler_attr in _SAMPLER_READONLY_ATTRS:
+    setattr(ExecutionManager, _sampler_attr, property(lambda self, _a=_sampler_attr: getattr(self.sampler_runtime, _a)))

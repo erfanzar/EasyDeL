@@ -12,59 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sampler compilation/execution for eSurge.
-
-This module isolates the token-sampling portion of an eSurge step, separating
-it from the model forward pass. The SamplerExecutor compiles and caches
-sampler function variants keyed by (num_tokens, padded_num_reqs).
-
-The sampler handles:
-    - Temperature-based sampling (greedy when temperature <= 0)
-    - Top-k filtering (restricts to k most likely tokens)
-    - Top-p (nucleus) sampling (restricts by cumulative probability)
-    - Min-p filtering (filters tokens below a threshold)
-    - RNG state management (fold_in based on total tokens)
-    - Valid mask computation (determines which requests get tokens)
-
-Separation Benefits:
-    - Allows model forward pass and sampling to be independently optimized
-    - Enables async scheduling where sampling overlaps with next forward pass
-    - Reduces compilation variants (sampler compilation is lighter than model)
-    - Simplifies debugging and profiling of sampling behavior
-
-Classes:
-    SamplerExecutor: Manages compilation, caching, and execution of the
-        token sampling function.
-    SamplerRuntime: Owns the host-side sampler scratch buffers, penalty-count
-        state, and the per-step sampler wrapper used by ExecutionManager.
-
-Example:
-    >>> executor = SamplerExecutor(
-    ...     model=model,
-    ...     max_model_len=8192,
-    ...     empty_sharding=sharding,
-    ...     use_aot_forward=True,
-    ... )
-    >>>
-    >>> # Compile for expected configurations
-    >>> executor.compile(
-    ...     num_tokens=256,
-    ...     padded_num_reqs=16,
-    ...     inputs=dummy_inputs,
-    ...     metadata=batch_metadata,
-    ... )
-    >>>
-    >>> # Execute sampling
-    >>> sampler_fn = executor.get_compiled(num_tokens=256, padded_num_reqs=16)
-    >>> rng_key, tokens, valid_mask = sampler_fn(
-    ...     metadata,
-    ...     req_num_tokens,
-    ...     active_mask,
-    ...     logits,
-    ...     rng_key,
-    ...     token_history,
-    ... )
-"""
+"""Sampler compilation, caching, and host-side runtime execution for eSurge."""
 
 from __future__ import annotations
 
@@ -101,15 +49,41 @@ from .model_executor import resolve_model_logits_dtype, resolve_serving_vocab_si
 if tp.TYPE_CHECKING:
     from easydel.infra import EasyDeLBaseModule
 
+# (attr_name, sample_tokens_arg, dtype, neutral_fill_value) for the 14 SamplerRuntime CPU scratch vectors.
+_SAMPLER_BUFFER_SPECS: tuple[tuple[str, str, tp.Any, int | float | bool], ...] = (
+    ("_sampler_gather_positions_cpu", "gather_positions_cpu", numpy.int32, 0),
+    ("_sampler_sampling_seeds_cpu", "sampling_seeds_cpu", numpy.int32, 0),
+    ("_sampler_scatter_positions_cpu", "scatter_positions_cpu", numpy.int32, 0),
+    ("_sampler_window_row_indices_cpu", "compact_window_row_indices_cpu", numpy.int32, 0),
+    ("_sampler_scheduled_cpu", "compact_scheduled_cpu", numpy.int32, 0),
+    ("_sampler_seq_lens_cpu", "compact_seq_lens_cpu", numpy.int32, 0),
+    ("_sampler_active_mask_cpu", "compact_active_mask_cpu", numpy.bool_, False),
+    ("_sampler_temperature_cpu", "compact_temperature_cpu", numpy.float32, 1.0),
+    ("_sampler_top_p_cpu", "compact_top_p_cpu", numpy.float32, 1.0),
+    ("_sampler_top_k_cpu", "compact_top_k_cpu", numpy.int32, 0),
+    ("_sampler_min_p_cpu", "compact_min_p_cpu", numpy.float32, 0.0),
+    ("_sampler_frequency_penalties_cpu", "compact_frequency_penalties_cpu", numpy.float32, 0.0),
+    ("_sampler_presence_penalties_cpu", "compact_presence_penalties_cpu", numpy.float32, 0.0),
+    ("_sampler_repetition_penalties_cpu", "compact_repetition_penalties_cpu", numpy.float32, 1.0),
+)
+_PACKED_F32_ARGS = tuple(
+    "compact_temperature_cpu compact_top_p_cpu compact_min_p_cpu "
+    "compact_frequency_penalties_cpu compact_presence_penalties_cpu compact_repetition_penalties_cpu".split()
+)
+_PACKED_I32_ARGS = tuple(
+    "sampling_seeds_cpu compact_scheduled_cpu compact_seq_lens_cpu "
+    "compact_window_row_indices_cpu compact_active_mask_cpu compact_top_k_cpu".split()
+)
+_GATHER_SCRATCH_SPECS = tuple(
+    (attr, attr.removeprefix("_sampler_"), dtype, fill)
+    for attr, _arg, dtype, fill in (_SAMPLER_BUFFER_SPECS[3], *_SAMPLER_BUFFER_SPECS[7:])
+)
+
 
 def _sampler_row_split(
     row_sharding: jax.sharding.NamedSharding | None, batch_size: int
 ) -> tuple[jax.sharding.NamedSharding | None, jax.sharding.NamedSharding | None]:
-    """``(rows, replicated)`` shardings of a sampler step over ``batch_size`` rows, or ``(None, None)``.
-
-    The rows are split only when ``row_sharding`` is set and ``batch_size`` divides over its mesh; ``replicated`` is
-    the same mesh's fully replicated sharding, which the per-row outputs return to.
-    """
+    """Return ``(row_sharding, replicated)`` when ``batch_size`` divides the mesh, else ``(None, None)``."""
     if row_sharding is None:
         return None, None
     size = int(row_sharding.mesh.size)
@@ -118,45 +92,44 @@ def _sampler_row_split(
     return row_sharding, jax.sharding.NamedSharding(row_sharding.mesh, jax.sharding.PartitionSpec())
 
 
+def _sampler_active_mask(packed_i32: jax.Array, packed_misc_i32: jax.Array, batch_size: int) -> jax.Array:
+    """Active rows of a sampler window: inside ``num_requests`` and flagged active."""
+    i_reqs = jnp.arange(batch_size, dtype=jnp.int32)
+    return (i_reqs < packed_misc_i32[0]) & packed_i32[4][:batch_size].astype(jnp.bool_)
+
+
+def _sampler_valid_mask(
+    packed_i32: jax.Array,
+    packed_misc_i32: jax.Array,
+    batch_size: int,
+    *,
+    active_mask: jax.Array | None = None,
+) -> jax.Array:
+    """Rows that emit a token this step: active, scheduled, and past their prompt."""
+    if active_mask is None:
+        active_mask = _sampler_active_mask(packed_i32, packed_misc_i32, batch_size)
+    emits_next_token = packed_i32[2][:batch_size] >= packed_i32[6][:batch_size]
+    return active_mask & (packed_i32[1][:batch_size] > 0) & emits_next_token
+
+
+def _finalize_sampler_outputs(
+    sampled_flat: jax.Array,
+    valid_mask: jax.Array,
+    rng_key: jax.Array,
+    total_tokens: jax.Array,
+    replicated: jax.sharding.NamedSharding | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Mask invalid rows to ``-1``, optionally constrain to ``replicated``, and fold ``rng_key``."""
+    out_tokens = jnp.where(valid_mask, sampled_flat, -1)
+    if replicated is not None:
+        out_tokens = jax.lax.with_sharding_constraint(out_tokens, replicated)
+        valid_mask = jax.lax.with_sharding_constraint(valid_mask, replicated)
+    rng_key = jax.random.fold_in(rng_key, jnp.int32(total_tokens))
+    return rng_key, out_tokens, valid_mask
+
+
 class SamplerExecutor:
-    """Compile, cache, and execute the token sampling step.
-
-    The SamplerExecutor manages compilation and execution of the sampler
-    function, which converts model logits into sampled tokens. It maintains
-    compiled function variants for different input dimensions until the cache
-    is explicitly cleared.
-
-    The sampler function performs:
-        1. Extract sampling parameters (temperature, top_k, top_p, min_p)
-        2. Apply temperature scaling to logits
-        3. Apply filtering (top_k, top_p, min_p) as configured
-        4. Sample from the filtered distribution (or argmax for greedy)
-        5. Compute validity mask for active requests
-        6. Update RNG state for next iteration
-
-    Attributes:
-        model (EasyDeLBaseModule): The model instance (used for dtype/config).
-        max_model_len (int): Maximum sequence length for buffer sizing.
-        use_aot_forward (bool): Whether to use AOT compilation.
-
-    Example:
-        >>> executor = SamplerExecutor(
-        ...     model=model,
-        ...     max_model_len=8192,
-        ...     empty_sharding=sharding,
-        ...     use_aot_forward=True,
-        ... )
-        >>> sampler_fn = executor.get_compiled(num_tokens=256, padded_num_reqs=16)
-        >>> rng_key, tokens, valid = sampler_fn(
-        ...     batch_metadata,
-        ...     req_num_tokens,
-        ...     active_mask,
-        ...     logits,
-        ...     rng_key,
-    ...     token_counts_full,
-    ...     window_row_indices,
-    ... )
-    """
+    """Compile, cache, and retrieve general, greedy, and plain top-p sampler executables."""
 
     def __init__(
         self,
@@ -169,27 +142,7 @@ class SamplerExecutor:
         row_sharding: jax.sharding.NamedSharding | None = None,
         logits_sharding: jax.sharding.Sharding | None = None,
     ) -> None:
-        """Initialize the SamplerExecutor.
-
-        Args:
-            model: The EasyDeL model instance. Used to access dtype and
-                configuration (especially vocab_size).
-            max_model_len: Maximum sequence length supported. Used for
-                buffer sizing and validation.
-            empty_sharding: Default JAX sharding for replicated arrays.
-                Applied to scalar outputs and intermediate buffers.
-            use_aot_forward: If True, use ahead-of-time compilation via
-                lower().compile() for predictable latency. If False, use
-                JIT compilation on first call.
-            cache_capacity: Deprecated compatibility argument. Compiled
-                variants are retained until ``clear_cache()`` is called.
-            row_sharding: Optional sharding of the ``[rows, vocab]`` logits
-                over their rows (``P(all mesh axes)``). When the padded row
-                count divides over its mesh, every device samples only its own
-                rows of the replicated logits and the sampled tokens are
-                gathered back; each row's computation is unchanged. ``None``
-                samples every row on every device.
-        """
+        """Initialize the sampler functions and compilation caches."""
         self.model = model
         self.max_model_len = int(max_model_len)
         self._empty_sharding = empty_sharding
@@ -202,111 +155,46 @@ class SamplerExecutor:
         self._greedy_sampling_fn = self._build_greedy_sampling_fn()
         self._top_p_sampling_fn = build_top_p_sampling_fn(row_sharding)
         self._cache: OrderedDict[tuple[int, int, str, str], tp.Any] = OrderedDict()
-        # Plain top-p programs, compiled together with the general sampler of the same key (see ``compile``).
         self._top_p_cache: dict[tuple[int, int, str, str], tp.Any] = {}
 
     def clear_cache(self) -> None:
-        """Clear all cached compiled functions.
-
-        Removes all entries from the compilation cache, forcing recompilation
-        on subsequent calls. Useful when model weights change or when memory
-        needs to be freed.
-        """
+        """Drop all cached compiled sampler executables."""
         self._cache.clear()
         getattr(self, "_top_p_cache", {}).clear()
 
     def _cache_put(self, key: tuple[int, int, str, str], value: tp.Any) -> None:
-        """Add a compiled function to the cache.
-
-        Args:
-            key: Cache key tuple (num_tokens, padded_num_reqs, "sampler", mode).
-            value: Compiled function to cache.
-        """
-
+        """Store a compiled sampler under ``key`` and mark it most-recent."""
         self._cache[key] = value
         self._cache.move_to_end(key)
 
     def _cache_get(self, key: tuple[int, int, str, str]) -> tp.Any:
-        """Retrieve a compiled function from the cache.
-
-        Args:
-            key: Cache key tuple (num_tokens, padded_num_reqs, "sampler", mode).
-
-        Returns:
-            The cached compiled function.
-
-        Raises:
-            KeyError: If the key is not in the cache.
-
-        Note:
-            This method updates insertion order by moving the accessed entry
-            to the end.
-        """
+        """Retrieve a compiled sampler for ``key``, raising ``KeyError`` if absent."""
         value = self._cache[key]
         self._cache.move_to_end(key)
         return value
 
     def cache_keys(self) -> list[tuple[int, int, str, str]]:
-        """Get all keys currently in the cache.
-
-        Returns:
-            List of cache key tuples.
-        """
+        """Return all currently cached sampler keys."""
         return list(self._cache.keys())
 
     def cache_key(self, *, padded_num_reqs: int, greedy: bool = False) -> tuple[int, int, str, str]:
-        """Return the sampler cache key.
-
-        Sampler executable shapes are independent of the model token bucket:
-        every token bucket passes the same ``[padded_num_reqs, vocab]`` logits
-        and scalar ``total_tokens``.  Keying by ``num_tokens`` creates many
-        redundant compiles during startup.
-        """
+        """Return the token-bucket-independent sampler cache key."""
         mode = "aot" if self.use_aot_forward else "jit"
         variant = "sampler_greedy" if greedy else "sampler"
         return (0, int(padded_num_reqs), variant, mode)
 
     def has(self, key: tuple[int, int, str, str]) -> bool:
-        """Check if a key exists in the cache.
-
-        Args:
-            key: Cache key tuple to check.
-
-        Returns:
-            True if the key is in the cache, False otherwise.
-        """
+        """Return whether ``key`` is compiled and cached."""
         return key in self._cache
 
     def get_top_p_compiled(self, *, padded_num_reqs: int) -> tp.Any | None:
-        """The compiled plain top-p sampler of a bucket (:func:`build_top_p_sampling_fn`), or ``None``.
-
-        Args:
-            padded_num_reqs: Padded request count (for bucket selection).
-
-        Returns:
-            The compiled program with the sampler ABI returning ``(rng_key, tokens, valid_mask)``, or ``None`` when
-            the bucket's general sampler was compiled without it.
-        """
+        """Return the compiled plain top-p sampler for ``padded_num_reqs``, or ``None``."""
         return getattr(self, "_top_p_cache", {}).get(self.cache_key(padded_num_reqs=padded_num_reqs))
 
     def get_compiled(self, *, num_tokens: int, padded_num_reqs: int, greedy: bool = False) -> tp.Any:
-        """Retrieve a pre-compiled sampler function for given dimensions.
-
-        Args:
-            num_tokens: Number of tokens (for bucket selection).
-            padded_num_reqs: Padded request count (for bucket selection).
-            greedy: Return the argmax-only sampler.
-
-        Returns:
-            Compiled sampler function matching the specified dimensions.
-
-        Raises:
-            KeyError: If no compiled function exists for this configuration.
-                Call compile() first to create the cached entry.
-        """
+        """Return the pre-compiled sampler executable for ``padded_num_reqs``."""
         del num_tokens
-        key = self.cache_key(padded_num_reqs=padded_num_reqs, greedy=greedy)
-        return self._cache_get(key)
+        return self._cache_get(self.cache_key(padded_num_reqs=padded_num_reqs, greedy=greedy))
 
     def compile(
         self,
@@ -317,47 +205,23 @@ class SamplerExecutor:
         metadata,
         greedy: bool = False,
     ) -> None:
-        """Compile and cache a sampler function for specific dimensions.
-
-        Creates a compiled sampler function for the given token count and
-        request count, caching it for later retrieval via get_compiled().
-        Skips compilation if an entry already exists for this configuration.
-
-        Args:
-            num_tokens: Number of tokens for this compilation variant.
-            padded_num_reqs: Padded request count for this variant.
-            inputs: Step function inputs (used for shape/dtype inference).
-            metadata: Batch metadata (used for shape/dtype inference).
-
-        Note:
-            For AOT compilation, uses lower().compile() to produce a fully
-            compiled XLA executable. For JIT compilation, performs a warmup
-            call to trigger tracing and compilation.
-        """
+        """Compile and cache the sampler (plus plain top-p companion when ``not greedy``)."""
+        del metadata
         key = self.cache_key(padded_num_reqs=padded_num_reqs, greedy=greedy)
         if key in self._cache:
             return
 
         vocab_size = resolve_serving_vocab_size(self.model)
         logits_dtype = resolve_model_logits_dtype(self.model)
-        # ``device`` accepts the full Sharding API promised by this executor;
-        # array-creation ``out_sharding`` rejects SingleDeviceSharding.
-        dummy_logits = jnp.zeros(
-            (int(padded_num_reqs), vocab_size),
-            dtype=logits_dtype,
-            device=self._logits_sharding,
-        )
-
+        pnr = int(padded_num_reqs)
         sampler_args = (
-            jnp.ones((6, int(padded_num_reqs)), dtype=jnp.float32, device=self._empty_sharding),
-            jnp.zeros((10, int(padded_num_reqs)), dtype=jnp.int32, device=self._empty_sharding),
-            jnp.array([int(padded_num_reqs), int(num_tokens)], dtype=jnp.int32, device=self._empty_sharding),
-            dummy_logits,
+            jnp.ones((6, pnr), dtype=jnp.float32, device=self._empty_sharding),
+            jnp.zeros((10, pnr), dtype=jnp.int32, device=self._empty_sharding),
+            jnp.array([pnr, int(num_tokens)], dtype=jnp.int32, device=self._empty_sharding),
+            jnp.zeros((pnr, vocab_size), dtype=logits_dtype, device=self._logits_sharding),
             jax.device_put(inputs.rng_key, self._empty_sharding),
             jnp.zeros(
-                (int(inputs.req_num_tokens_full.shape[0]), vocab_size),
-                dtype=jnp.uint32,
-                device=self._empty_sharding,
+                (int(inputs.req_num_tokens_full.shape[0]), vocab_size), dtype=jnp.uint32, device=self._empty_sharding
             ),
         )
 
@@ -377,7 +241,7 @@ class SamplerExecutor:
         self._cache_put(key, sampling_fn)
 
     def _build_greedy_sampling_fn(self) -> tp.Callable[..., tp.Any]:
-        """Build an argmax-only sampler for all-greedy/no-penalty windows."""
+        """Build an argmax-only sampler for all-greedy, penalty-free windows."""
         row_sharding = getattr(self, "_row_sharding", None)
 
         @ejit
@@ -395,53 +259,17 @@ class SamplerExecutor:
                 split_rows, replicated = _sampler_row_split(row_sharding, batch_size)
                 if split_rows is not None:
                     logits = jax.lax.with_sharding_constraint(logits, split_rows)
-                i_reqs = jnp.arange(batch_size, dtype=jnp.int32)
-
-                scheduled = packed_i32[1]
-                seq_lens = packed_i32[2]
-                active_mask = packed_i32[4].astype(jnp.bool_)
-                req_num_tokens = packed_i32[6]
-                num_requests = packed_misc_i32[0]
-                total_tokens = packed_misc_i32[1]
-
-                active_mask = (i_reqs < num_requests) & active_mask[:batch_size]
                 sampled_flat = jnp.argmax(logits, axis=-1).astype(jnp.int32)
-
-                scheduled_slice = scheduled[:batch_size]
-                seq_lens_now = seq_lens[:batch_size]
-                req_num_tokens_slice = req_num_tokens[:batch_size]
-                emits_next_token = seq_lens_now >= req_num_tokens_slice
-                valid_mask = (i_reqs < num_requests) & active_mask & (scheduled_slice > 0) & emits_next_token
-                out_tokens = jnp.where(valid_mask, sampled_flat, -1)
-                if replicated is not None:
-                    out_tokens = jax.lax.with_sharding_constraint(out_tokens, replicated)
-                    valid_mask = jax.lax.with_sharding_constraint(valid_mask, replicated)
-                rng_key = jax.random.fold_in(rng_key, jnp.int32(total_tokens))
+                valid_mask = _sampler_valid_mask(packed_i32, packed_misc_i32, batch_size)
+                rng_key, out_tokens, valid_mask = _finalize_sampler_outputs(
+                    sampled_flat, valid_mask, rng_key, packed_misc_i32[1], replicated
+                )
                 return rng_key, out_tokens, valid_mask, token_counts_full
 
         return _greedy_sampling_fn
 
     def _build_sampling_fn(self) -> tp.Callable[..., tp.Any]:
-        """Build the JIT-compiled sampling function.
-
-        Constructs the inner sampling function that will be compiled and
-        cached. The function handles temperature scaling, filtering (top_k,
-        top_p, min_p), sampling, and validity mask computation.
-
-        Returns:
-            JIT-decorated sampling function ready for compilation.
-
-        Note:
-            The returned function signature is:
-            (
-                packed_f32,
-                packed_i32,
-                packed_misc_i32,
-                logits,
-                rng_key,
-                token_counts_full,
-            ) -> (updated_rng_key, sampled_tokens, valid_mask, updated_token_counts_full)
-        """
+        """Build the general JIT-compiled sampling step with penalties, filters, and per-row seeds."""
         row_sharding = getattr(self, "_row_sharding", None)
         logits_sharding = getattr(self, "_logits_sharding", None)
         needs_unshard_logits = logits_sharding is not None and not getattr(logits_sharding, "is_fully_replicated", True)
@@ -455,20 +283,6 @@ class SamplerExecutor:
             rng_key: jax.Array,
             token_counts_full: jax.Array,
         ):
-            """Compiled sampler core consuming packed sampler-side metadata.
-
-            Unpacks the packed float (temperature / top-p / min-p /
-            frequency / presence / repetition) and int (sampling seeds /
-            scheduled / seq lens / window row indices / active mask /
-            top-k / req_num_tokens) metadata rows, applies repetition /
-            presence / frequency penalties from the live token-count buffer,
-            runs ``sample_tokens_fn`` over the configured sampling
-            distribution, and computes the per-row ``valid_mask`` (request
-            actually emits a token this step). The token-count buffer is
-            updated for sampled tokens, and the rng key is folded with the
-            window's ``total_tokens`` so step-level randomness stays
-            deterministic and unique per window.
-            """
             with jax.named_scope("easydel/esurge/sampler_step"):
                 batch_size = logits.shape[0]
                 split_rows, replicated = _sampler_row_split(row_sharding, batch_size)
@@ -479,31 +293,25 @@ class SamplerExecutor:
                         logits,
                         jax.sharding.NamedSharding(row_sharding.mesh, jax.sharding.PartitionSpec()),
                     )
-                i_reqs = jnp.arange(batch_size, dtype=jnp.int32)
 
                 with jax.named_scope("easydel/esurge/sampler_step/unpack_metadata"):
-                    temperatures = packed_f32[0]
-                    top_ps = packed_f32[1]
-                    min_ps = packed_f32[2]
-                    frequency_penalties = packed_f32[3]
-                    presence_penalties = packed_f32[4]
-                    repetition_penalties = packed_f32[5]
-                    sampling_seeds = packed_i32[0]
-                    scheduled = packed_i32[1]
-                    seq_lens = packed_i32[2]
-                    window_row_indices = packed_i32[3]
-                    active_mask = packed_i32[4].astype(jnp.bool_)
-                    top_ks = packed_i32[5]
-                    req_num_tokens = packed_i32[6]
-                    num_requests = packed_misc_i32[0]
-                    total_tokens = packed_misc_i32[1]
-                    active_mask = (i_reqs < num_requests) & active_mask[:batch_size]
-
+                    temperatures, top_ps, min_ps, frequency_penalties, presence_penalties, repetition_penalties = (
+                        packed_f32[:6]
+                    )
+                    sampling_seeds, seq_lens, window_row_indices, top_ks = (
+                        packed_i32[0],
+                        packed_i32[2],
+                        packed_i32[3],
+                        packed_i32[5],
+                    )
+                    active_mask = _sampler_active_mask(packed_i32, packed_misc_i32, batch_size)
                     temp = temperatures[:batch_size].reshape(-1, 1).astype(logits.dtype)
                     temp = jnp.where(active_mask[:, None], temp, jnp.ones_like(temp))
-                    topp = top_ps[:batch_size].astype(logits.dtype)
-                    topk = top_ks[:batch_size].astype(jnp.int32)
-                    minp = min_ps[:batch_size].astype(logits.dtype)
+                    topp, topk, minp = (
+                        top_ps[:batch_size].astype(logits.dtype),
+                        top_ks[:batch_size].astype(jnp.int32),
+                        min_ps[:batch_size].astype(logits.dtype),
+                    )
 
                 with jax.named_scope("easydel/esurge/sampler_step/penalty_flags"):
                     is_all_greedy = jnp.all(jnp.where(active_mask[:, None], temp <= 0.0, True))
@@ -548,10 +356,7 @@ class SamplerExecutor:
                 with jax.named_scope("easydel/esurge/sampler_step/sample_tokens"):
                     per_row_rng = None
                     if packed_i32.shape[0] >= 10:
-                        # Unseeded rows retain the engine-key + original-window-row fold-in.
-                        # Seeded rows derive an independent stream from their configured
-                        # 64-bit seed and request-local position, without duplicating the
-                        # full filtering graph inside a second vmap/cond.
+
                         def _make_row_rng(row_seed, low, high, seeded, pos):
                             impl = jax.random.key_impl(rng_key)
                             seeded_key = jax.random.PRNGKey(low.astype(jnp.uint32), impl=impl)
@@ -560,8 +365,7 @@ class SamplerExecutor:
                             seeded_key = jax.random.fold_in(seeded_key, high.astype(jnp.uint32))
                             seeded_key = jax.random.fold_in(seeded_key, pos)
                             seeded_key = jax.random.fold_in(seeded_key, jnp.int32(0))
-                            unseeded_key = jax.random.fold_in(rng_key, row_seed.astype(jnp.int32))
-                            return jnp.where(seeded, seeded_key, unseeded_key)
+                            return jnp.where(seeded, seeded_key, jax.random.fold_in(rng_key, row_seed.astype(jnp.int32)))
 
                         per_row_rng = jax.vmap(_make_row_rng)(
                             sampling_seeds[:batch_size],
@@ -570,60 +374,29 @@ class SamplerExecutor:
                             packed_i32[9][:batch_size].astype(jnp.bool_) & active_mask,
                             seq_lens[:batch_size],
                         )
-                    sampled_flat = sample_tokens_fn(
-                        logits,
-                        sampling_metadata,
-                        rng_key,
-                        per_row_rng=per_row_rng,
-                    )
-                    rng_key = jax.random.fold_in(rng_key, jnp.int32(total_tokens))
+                    sampled_flat = sample_tokens_fn(logits, sampling_metadata, rng_key, per_row_rng=per_row_rng)
 
                 with jax.named_scope("easydel/esurge/sampler_step/valid_mask"):
-                    scheduled_slice = scheduled[:batch_size]
-                    seq_lens_now = seq_lens[:batch_size]
-                    req_num_tokens_slice = req_num_tokens[:batch_size]
-                    emits_next_token = seq_lens_now >= req_num_tokens_slice
-                    valid_mask = (i_reqs < num_requests) & active_mask & (scheduled_slice > 0) & emits_next_token
-                    out_tokens = jnp.where(valid_mask, sampled_flat, -1)
+                    valid_mask = _sampler_valid_mask(packed_i32, packed_misc_i32, batch_size, active_mask=active_mask)
                 with jax.named_scope("easydel/esurge/sampler_step/update_token_counts"):
                     token_counts_full = jax.lax.cond(
                         need_history_penalties,
                         lambda counts: update_token_counts(
-                            counts,
-                            row_indices=window_rows,
-                            sampled_tokens=sampled_flat,
-                            valid_mask=valid_mask,
+                            counts, row_indices=window_rows, sampled_tokens=sampled_flat, valid_mask=valid_mask
                         ),
                         lambda counts: counts,
                         token_counts_full,
                     )
-                if replicated is not None:
-                    out_tokens = jax.lax.with_sharding_constraint(out_tokens, replicated)
-                    valid_mask = jax.lax.with_sharding_constraint(valid_mask, replicated)
+                rng_key, out_tokens, valid_mask = _finalize_sampler_outputs(
+                    sampled_flat, valid_mask, rng_key, packed_misc_i32[1], replicated
+                )
                 return rng_key, out_tokens, valid_mask, token_counts_full
 
         return _sampling_fn
 
 
 def build_top_p_sampling_fn(row_sharding: jax.sharding.NamedSharding | None) -> tp.Callable[..., tp.Any]:
-    """Build the straight-line sampler for windows the host classified as plain top-p.
-
-    A plain top-p window has no history penalties, no top-k, no min-p and no seeded rows, and every live row with
-    ``temperature > 0`` uses ``top_p < 1`` (greedy rows are allowed). For such a window every batch flag of the general
-    sampler is decided, so this program takes the same branch of each of its ``lax.cond`` statically (top-p masking,
-    temperature scaling, Gumbel-max with ``fold_in(rng_key, sampling_seed)``, argmax for greedy rows) with no runtime
-    conditionals, no flag all-reduces and no copy of the token counts. The top-p threshold search is unrolled.
-
-    With a row sharding whose mesh divides the rows, each device samples its own rows inside one ``shard_map`` and the
-    tokens are all-gathered; a row's computation does not depend on the split.
-
-    Args:
-        row_sharding: Row sharding of the logits over the whole mesh, or ``None`` to sample every row everywhere.
-
-    Returns:
-        JIT-decorated function ``(packed_f32, packed_i32, packed_misc_i32, logits, rng_key, token_counts_full) ->
-        (updated_rng_key, sampled_tokens, valid_mask)``; ``token_counts_full`` is unused.
-    """
+    """Build the branch-free sampler for plain top-p windows (no penalties, top-k, min-p, or seeds)."""
 
     def _rows(logits, offset, packed_f32, packed_i32, packed_misc_i32, rng_key):
         rows = logits.shape[0]
@@ -678,24 +451,23 @@ def build_top_p_sampling_fn(row_sharding: jax.sharding.NamedSharding | None) -> 
                     check_vma=False,
                 )(logits, packed_f32, packed_i32, packed_misc_i32, rng_key)
             valid_mask = _sampler_valid_mask(packed_i32, packed_misc_i32, batch_size)
-            out_tokens = jnp.where(valid_mask, sampled, -1)
-            rng_key = jax.random.fold_in(rng_key, jnp.int32(packed_misc_i32[1]))
-            return rng_key, out_tokens, valid_mask
+            return _finalize_sampler_outputs(sampled, valid_mask, rng_key, packed_misc_i32[1])
 
     return _top_p_sampling_fn
 
 
-def _sampler_active_mask(packed_i32: jax.Array, packed_misc_i32: jax.Array, batch_size: int) -> jax.Array:
-    """Active rows of a sampler window: inside ``num_requests`` and flagged active."""
-    i_reqs = jnp.arange(batch_size, dtype=jnp.int32)
-    return (i_reqs < packed_misc_i32[0]) & packed_i32[4][:batch_size].astype(jnp.bool_)
-
-
-def _sampler_valid_mask(packed_i32: jax.Array, packed_misc_i32: jax.Array, batch_size: int) -> jax.Array:
-    """Rows that emit a token this step: active, scheduled, and past their prompt (the general sampler's mask)."""
-    active_mask = _sampler_active_mask(packed_i32, packed_misc_i32, batch_size)
-    emits_next_token = packed_i32[2][:batch_size] >= packed_i32[6][:batch_size]
-    return active_mask & (packed_i32[1][:batch_size] > 0) & emits_next_token
+def _mask_and_fold_greedy(
+    tokens: jax.Array,
+    valid_mask: jax.Array,
+    rng_key: jax.Array,
+    total_tokens: jax.Array,
+    padded_num_reqs: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Shared masking and RNG fold-in for greedy token helpers."""
+    tokens_i32 = tokens.astype(jnp.int32)
+    mask = valid_mask[:padded_num_reqs].astype(jnp.bool_)
+    out = jnp.where(mask, tokens_i32, jnp.full_like(tokens_i32, -1))
+    return jax.random.fold_in(rng_key, jnp.asarray(total_tokens, dtype=jnp.int32)), out, mask
 
 
 @partial(jax.jit, static_argnames=("padded_num_reqs",))
@@ -707,13 +479,11 @@ def _greedy_argmax_tokens(
     *,
     padded_num_reqs: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Return greedy sampled tokens for prefix-layout decode windows."""
+    """Return greedy argmax tokens for prefix-layout decode windows."""
     with jax.named_scope("easydel/esurge/greedy_argmax_tokens"):
-        tokens = jnp.argmax(logits[:padded_num_reqs], axis=-1).astype(jnp.int32)
-        valid_mask = valid_mask[:padded_num_reqs].astype(jnp.bool_)
-        tokens = jnp.where(valid_mask, tokens, jnp.full_like(tokens, -1))
-        rng_key = jax.random.fold_in(rng_key, jnp.asarray(total_tokens, dtype=jnp.int32))
-        return rng_key, tokens, valid_mask
+        return _mask_and_fold_greedy(
+            jnp.argmax(logits[:padded_num_reqs], axis=-1), valid_mask, rng_key, total_tokens, padded_num_reqs
+        )
 
 
 @partial(jax.jit, static_argnames=("padded_num_reqs",))
@@ -727,25 +497,18 @@ def _mask_greedy_tokens(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Mask precomputed in-step greedy tokens with ``valid_mask`` without touching logits."""
     with jax.named_scope("easydel/esurge/mask_greedy_tokens"):
-        tokens = greedy_tokens[:padded_num_reqs].astype(jnp.int32)
-        valid_mask = valid_mask[:padded_num_reqs].astype(jnp.bool_)
-        tokens = jnp.where(valid_mask, tokens, jnp.full_like(tokens, -1))
-        rng_key = jax.random.fold_in(rng_key, jnp.asarray(total_tokens, dtype=jnp.int32))
-        return rng_key, tokens, valid_mask
+        return _mask_and_fold_greedy(greedy_tokens[:padded_num_reqs], valid_mask, rng_key, total_tokens, padded_num_reqs)
 
 
 @jax.jit
 def _take_handoff_tokens(sampled: jax.Array, rows: jax.Array) -> jax.Array:
-    """Gather the previous step's sampled tokens at ``rows`` in one device program (int32).
-
-    A row index past the end of ``sampled`` (the padding of an unused handoff slot) yields 0.
-    """
+    """Gather previous-step sampled tokens at ``rows``, filling out-of-bounds indices with 0."""
     return jnp.take(sampled.astype(jnp.int32), rows, axis=0, mode="fill", fill_value=0)
 
 
 @jax.jit
 def _add_handoff_tokens(tokens: jax.Array, more: jax.Array) -> jax.Array:
-    """Sum of two row windows' handoff gathers (each one yields 0 on the rows the other owns)."""
+    """Sum two non-overlapping handoff token gathers."""
     return tokens + more
 
 
@@ -754,20 +517,7 @@ def gather_handoff_tokens(
     rows: tp.Sequence[jax.Array],
     sharding: jax.sharding.Sharding,
 ) -> jax.Array:
-    """The previous step's sampled token of every handoff row, placed with ``sharding``.
-
-    One gather per row window, so every program's shapes are one window bucket and the compile warm-up can reach
-    them all; concatenating the windows first would give one program per combination of window buckets.
-
-    Args:
-        parts: Each row window's sampled-token array.
-        rows: One device int32 row-index vector per window, all of one length. A row index past the end of its
-            window's tokens (a row another window owns, or padding) contributes 0.
-        sharding: Placement of the result.
-
-    Returns:
-        int32 tokens, one per entry of ``rows[0]``.
-    """
+    """Gather previous-step sampled tokens across row windows and place with ``sharding``."""
     tokens = None
     for part, part_rows in zip(parts, rows, strict=True):
         taken = _take_handoff_tokens(part, part_rows)
@@ -777,66 +527,36 @@ def gather_handoff_tokens(
 
 @partial(jax.jit, static_argnames=("rows",))
 def _logit_rows_prefix(logits: jax.Array, *, rows: int) -> jax.Array:
-    """``logits[:rows]`` in one program per ``(logits rows, rows)`` pair."""
+    """Return ``logits[:rows]`` as one compiled program per ``(logits.shape[0], rows)`` pair."""
     return logits[:rows]
 
 
 @jax.jit
 def _logit_rows_at(logits: jax.Array, positions: jax.Array) -> jax.Array:
-    """``logits[positions]`` in one program per ``(logits rows, positions)`` pair.
-
-    Eager indexing with an index array dispatches about six primitives (index normalisation, broadcasts, the gather),
-    each compiled the first time its shapes appear.
-    """
+    """Return ``logits[positions]`` as one compiled gather program."""
     return logits[positions]
 
 
 def _scratch_copy(array: jax.Array) -> jax.Array:
-    """A fresh buffer equal to ``array``, with its sharding, for warm-up calls that must leave live state alone."""
+    """Return a fresh copy of ``array`` with its sharding for non-destructive warmup calls."""
     if jax.dtypes.issubdtype(array.dtype, jax.dtypes.prng_key):
-        data = _scratch_copy(jax.random.key_data(array))
-        return jax.random.wrap_key_data(data, impl=jax.random.key_impl(array))
+        return jax.random.wrap_key_data(_scratch_copy(jax.random.key_data(array)), impl=jax.random.key_impl(array))
     return jax.device_put(jnp.array(array, copy=True), array.sharding)
 
 
 def _get_padded_num_reqs_with_upper_limit(x: int, upper_limit: int, min_input_pad: int) -> int:
-    """Calculate padded request count for compilation efficiency.
-
-    Pads the number of requests to powers of 2 (up to min_input_pad) or the nearest
-    power of 2 above min_input_pad. This reduces the number of unique compilations
-    needed while maintaining good utilization.
-
-    Args:
-        x: Actual number of requests to pad.
-        upper_limit: Maximum allowed requests, acts as a cap on the returned value.
-        min_input_pad: Minimum padding value to use when x is small.
-
-    Returns:
-        Padded request count, capped at upper_limit.
-
-    Examples:
-        >>> _get_padded_num_reqs_with_upper_limit(3, 32, 8)   # Returns 8
-        >>> _get_padded_num_reqs_with_upper_limit(10, 32, 8)  # Returns 16
-        >>> _get_padded_num_reqs_with_upper_limit(20, 16, 8)  # Returns 16
-
-    Note:
-        This function helps reduce JAX compilation overhead by bucketing
-        request counts into a smaller set of sizes.
-    """
+    """Round ``x`` up to a power of 2 (at least ``min_input_pad``), capped at ``upper_limit``."""
     res = min_input_pad if x <= min_input_pad else 1 << (x - 1).bit_length()
     return min(res, upper_limit)
 
 
 def _device_put_tree_uniform(tree, sharding):
-    """Place every array leaf of ``tree`` on devices with the same sharding."""
-    return jax.tree_util.tree_map(
-        lambda x: jax.device_put(x, sharding) if hasattr(x, "dtype") else x,
-        tree,
-    )
+    """Place every array leaf of ``tree`` on devices with ``sharding``."""
+    return jax.tree_util.tree_map(lambda x: jax.device_put(x, sharding) if hasattr(x, "dtype") else x, tree)
 
 
 def _cpu_vector_size(values: numpy.ndarray) -> int:
-    """Return the first-dimension size of a CPU scheduler vector."""
+    """Return the leading dimension of a CPU scheduler vector."""
     return int(numpy.asarray(values).shape[0])
 
 
@@ -847,13 +567,7 @@ def _padded_cpu_window(
     dtype: DTypeLike,
     fill_value: int | float | bool,
 ) -> numpy.ndarray:
-    """Return a one-dimensional CPU request vector padded to ``padded_num_reqs``.
-
-    Scheduler payloads are sometimes active-row sized while the compiled
-    model bucket is padded. Host-side predicates and sampler compaction must
-    do their NumPy math on arrays with the same length, but padded rows must
-    remain neutral.
-    """
+    """Return a 1D CPU vector padded (or truncated) to ``padded_num_reqs`` with ``fill_value``."""
     pnr = int(padded_num_reqs)
     array = numpy.asarray(values, dtype=dtype).reshape(-1)
     if array.shape[0] >= pnr:
@@ -863,19 +577,32 @@ def _padded_cpu_window(
     return out
 
 
+@jax.jit
+def _overwrite_penalty_rows_jit(
+    token_counts: jax.Array, row_indices: jax.Array, token_ids: jax.Array, counts: jax.Array
+) -> jax.Array:
+    with jax.named_scope("easydel/esurge/sampler/overwrite_penalty_rows"):
+        return overwrite_token_count_rows(token_counts, row_indices=row_indices, token_ids=token_ids, counts=counts)
+
+
+@partial(jax.jit, static_argnames=("padded_num_reqs",))
+def _scatter_sampler_outputs_jit(
+    sampled_tokens: jax.Array,
+    valid_mask: jax.Array,
+    scatter_positions: jax.Array,
+    padded_num_reqs: int,
+) -> tuple[jax.Array, jax.Array]:
+    with jax.named_scope("easydel/esurge/sampler/scatter_outputs"):
+        spill = int(scatter_positions.shape[0])
+        full_tokens = jnp.full((int(padded_num_reqs) + spill,), -1, dtype=sampled_tokens.dtype)
+        full_valid = jnp.zeros((int(padded_num_reqs) + spill,), dtype=jnp.bool_)
+        full_tokens = full_tokens.at[scatter_positions].set(jnp.where(valid_mask, sampled_tokens, -1))
+        full_valid = full_valid.at[scatter_positions].set(valid_mask)
+        return full_tokens[:padded_num_reqs], full_valid[:padded_num_reqs]
+
+
 class SamplerRuntime:
-    """Host-side sampler runtime state and step wrapper for the execution manager.
-
-    Owns the CPU scratch buffers used to compact the sampler window, the
-    incremental penalty-count device state and its rebuild jit, the
-    compact-to-window scatter jit, and the per-step ``sample_tokens`` wrapper
-    that drives a compiled :class:`SamplerExecutor` variant.
-
-    All state here was extracted verbatim from ``ExecutionManager`` (phase
-    11.1 of the eSurge modularization). Threading contract is unchanged: only
-    the scheduler thread calls into this object, and the numpy scratch buffers
-    are mutated in place (never rebound) so back-references stay valid.
-    """
+    """Host-side sampler scratch buffers, penalty-count state, and per-step ``sample_tokens`` driver."""
 
     _cpu_vector_size = staticmethod(_cpu_vector_size)
     _padded_cpu_window = staticmethod(_padded_cpu_window)
@@ -892,20 +619,7 @@ class SamplerRuntime:
         host_payloads_replicated: bool = False,
         request_seeds: tp.Mapping[int, int] | None = None,
     ) -> None:
-        """Initialize sampler runtime buffers and jit closures.
-
-        Args:
-            sampler_executor: Compiled-variant cache used by ``sample_tokens``.
-            vocab_size: Text-config vocabulary size for penalty-count shapes.
-            max_num_reqs: Maximum concurrent requests (buffer row count).
-            min_input_pad: Minimum sampler request-bucket padding.
-            sampler_sharding: Sharding for sampler-side device arrays.
-            empty_sharding: Replicated sharding fallback.
-            host_payloads_replicated: Replication guarantee of this owning runner,
-                independent of other engines in the same process.
-            request_seeds: Live mapping of global sequence-buffer rows to configured
-                request seeds. Row moves/removals must update this mapping in place.
-        """
+        """Initialize in-place CPU scratch buffers, penalty counts, and helper JIT programs."""
         self.host_payloads_replicated = bool(host_payloads_replicated)
         self.request_seeds = request_seeds
         self._sampler_executor = sampler_executor
@@ -916,34 +630,25 @@ class SamplerRuntime:
         self._sampler_min_input_pad = int(min_input_pad)
 
         self._sampler_zero_token_counts: jax.Array | None = jnp.zeros(
-            (self.max_num_reqs, self._sampler_vocab_size),
-            dtype=jnp.uint32,
-            device=self._sampler_sharding,
+            (self.max_num_reqs, self._sampler_vocab_size), dtype=jnp.uint32, device=self._sampler_sharding
         )
         self._sampler_zero_window_row_indices = jnp.zeros(
-            (self.max_num_reqs,),
-            dtype=jnp.int32,
-            device=self._sampler_sharding,
+            (self.max_num_reqs,), dtype=jnp.int32, device=self._sampler_sharding
         )
         self._sampler_token_counts: jax.Array | None = self._sampler_zero_token_counts
         self._sampler_penalty_state_dirty = True
         self._sampler_penalty_state_ready = False
         self._sampler_penalty_rebuild_token_ids_cpu: numpy.ndarray | None = None
         self._sampler_penalty_rebuild_seq_lens_cpu: numpy.ndarray | None = None
-        self._sampler_gather_positions_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.int32)
-        self._sampler_sampling_seeds_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.int32)
-        self._sampler_scatter_positions_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.int32)
-        self._sampler_window_row_indices_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.int32)
-        self._sampler_scheduled_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.int32)
-        self._sampler_seq_lens_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.int32)
-        self._sampler_active_mask_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.bool_)
-        self._sampler_temperature_cpu = numpy.ones((self.max_num_reqs,), dtype=numpy.float32)
-        self._sampler_top_p_cpu = numpy.ones((self.max_num_reqs,), dtype=numpy.float32)
-        self._sampler_top_k_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.int32)
-        self._sampler_min_p_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.float32)
-        self._sampler_frequency_penalties_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.float32)
-        self._sampler_presence_penalties_cpu = numpy.zeros((self.max_num_reqs,), dtype=numpy.float32)
-        self._sampler_repetition_penalties_cpu = numpy.ones((self.max_num_reqs,), dtype=numpy.float32)
+
+        for attr, _arg, dtype, fill in _SAMPLER_BUFFER_SPECS:
+            arr = (
+                numpy.zeros((self.max_num_reqs,), dtype=dtype)
+                if fill in (0, 0.0, False)
+                else numpy.full((self.max_num_reqs,), fill, dtype=dtype)
+            )
+            setattr(self, attr, arr)
+
         self._sampler_packed_i32_cpu_by_reqs: dict[int, numpy.ndarray] = {}
         self._sampler_packed_f32_cpu_by_reqs: dict[int, numpy.ndarray] = {}
         self._sampler_packed_misc_i32_cpu = numpy.zeros((2,), dtype=numpy.int32)
@@ -954,23 +659,6 @@ class SamplerRuntime:
 
         @jax.jit
         def _rebuild_penalty_counts(token_history: jax.Array, seq_lens: jax.Array) -> jax.Array:
-            """Rebuild per-request token-frequency counts for sampling penalties.
-
-            Closes over ``rebuild_vocab_size`` (an immutable int, not ``self``) and
-            runs the JIT-compiled :func:`build_history_token_counts` over a
-            ``[max_num_reqs, max_model_len]`` token-history buffer, treating only
-            rows with ``seq_lens > 0`` as active. Used to refresh the device-side
-            counts after a state mutation (request adds/removes, sequence drops)
-            so frequency / presence / repetition penalties stay correct.
-
-            Args:
-                token_history: Token-id buffer ``[max_num_reqs, max_model_len]``.
-                seq_lens: Active token counts per request ``[max_num_reqs]``.
-
-            Returns:
-                Count tensor ``[max_num_reqs, vocab_size]`` with frequency
-                of each token id seen in each request's history.
-            """
             with jax.named_scope("easydel/esurge/sampler/rebuild_penalty_counts"):
                 return build_history_token_counts(
                     token_history=token_history,
@@ -980,68 +668,42 @@ class SamplerRuntime:
                 )
 
         self._rebuild_penalty_counts = _rebuild_penalty_counts
+        self._overwrite_penalty_rows = _overwrite_penalty_rows_jit
+        self._scatter_sampler_outputs = _scatter_sampler_outputs_jit
 
-        @jax.jit
-        def _overwrite_penalty_rows(
-            token_counts: jax.Array, row_indices: jax.Array, token_ids: jax.Array, counts: jax.Array
-        ) -> jax.Array:
-            """Jitted :func:`overwrite_token_count_rows` over the live count matrix."""
-            with jax.named_scope("easydel/esurge/sampler/overwrite_penalty_rows"):
-                return overwrite_token_count_rows(
-                    token_counts, row_indices=row_indices, token_ids=token_ids, counts=counts
-                )
-
-        self._overwrite_penalty_rows = _overwrite_penalty_rows
-
-        @partial(jax.jit, static_argnames=("padded_num_reqs",))
-        def _scatter_sampler_outputs(
-            sampled_tokens: jax.Array,
-            valid_mask: jax.Array,
-            scatter_positions: jax.Array,
-            padded_num_reqs: int,
-        ) -> tuple[jax.Array, jax.Array]:
-            """Scatter compact sampler outputs back to the padded window layout.
-
-            The sampler runs on a compacted slice of the active window; this
-            scatter inverts the gather by writing the compact ``sampled_tokens``
-            and ``valid_mask`` into a full ``[padded_num_reqs]`` view at
-            ``scatter_positions``. Out-of-range or padded positions stay
-            ``-1`` / ``False`` to mark them invalid.
-
-            Args:
-                sampled_tokens: Compact sampled token ids ``[num_compact]``.
-                valid_mask: Compact validity flags ``[num_compact]``.
-                scatter_positions: Window-row indices for each compact entry.
-                padded_num_reqs: Window padding size used for the output.
-
-            Returns:
-                Tuple ``(full_tokens, full_valid)`` of shape
-                ``[padded_num_reqs]`` covering every window row.
-            """
-            with jax.named_scope("easydel/esurge/sampler/scatter_outputs"):
-                spill = int(scatter_positions.shape[0])
-                full_tokens = jnp.full((int(padded_num_reqs) + spill,), -1, dtype=sampled_tokens.dtype)
-                full_valid = jnp.zeros((int(padded_num_reqs) + spill,), dtype=jnp.bool_)
-                full_tokens = full_tokens.at[scatter_positions].set(jnp.where(valid_mask, sampled_tokens, -1))
-                full_valid = full_valid.at[scatter_positions].set(valid_mask)
-                return full_tokens[:padded_num_reqs], full_valid[:padded_num_reqs]
-
-        self._scatter_sampler_outputs = _scatter_sampler_outputs
+    def _broadcast_and_put(
+        self,
+        payload: tp.Any,
+        sharding: jax.sharding.Sharding,
+        *,
+        mode: tp.Literal["put", "uniform", "auto"] = "put",
+    ) -> tp.Any:
+        """Broadcast ``payload`` when multi-host replicated drivers require it, then place on ``sharding``."""
+        replicated = getattr(self, "host_payloads_replicated", False)
+        broadcast_needed = host_payload_broadcast_needed(replicated)
+        if broadcast_needed:
+            payload = multihost_utils.broadcast_one_to_all(payload)
+        if mode == "uniform":
+            return _device_put_tree_uniform(payload, sharding)
+        if mode == "auto":
+            eff_replicated = True if broadcast_needed else replicated
+            if device_put_equality_check_redundant(eff_replicated):
+                return put_host_payload(payload, sharding, host_payloads_replicated=eff_replicated)
+            return _device_put_tree_uniform(payload, sharding)
+        return put_host_payload(payload, sharding, host_payloads_replicated=replicated)
 
     def _get_zero_token_counts(self) -> jax.Array:
-        """Return the zeroed ``[max_num_reqs, vocab_size]`` device array, allocating lazily after release."""
+        """Return the zeroed ``[max_num_reqs, vocab_size]`` device array, recreating lazily if released."""
         zeros = self._sampler_zero_token_counts
         if zeros is None:
             zeros = jnp.zeros(
-                (self.max_num_reqs, self._sampler_vocab_size),
-                dtype=jnp.uint32,
-                device=self._sampler_sharding,
+                (self.max_num_reqs, self._sampler_vocab_size), dtype=jnp.uint32, device=self._sampler_sharding
             )
             self._sampler_zero_token_counts = zeros
         return zeros
 
     def release_device_buffers(self) -> None:
-        """Drop device-side token-count buffers to free HBM across KV destroy / model release."""
+        """Release device-side token-count buffers and payload caches."""
         self._sampler_token_counts = None
         self._sampler_zero_token_counts = None
         self._sampler_host_payload_cache = None
@@ -1053,23 +715,7 @@ class SamplerRuntime:
         token_ids_cpu: numpy.ndarray | None = None,
         seq_lens_cpu: numpy.ndarray | None = None,
     ) -> None:
-        """Mark sampler penalty counters dirty after host-side row reorderings.
-
-        The frequency / presence / repetition penalty kernels keep an
-        incremental device-side count of how often each token has appeared
-        per request. That counter must be rebuilt whenever the runner
-        permutes rows in :class:`SequenceBuffer` (e.g. swap_rows /
-        condense). This method records the new ground-truth host views
-        and flips the dirty flag so the next sampler call goes through
-        :meth:`_ensure_sampler_penalty_state`.
-
-        Args:
-            token_ids_cpu: ``(max_num_reqs, max_model_len)`` host array of
-                token ids per slot — the source of truth used during the
-                next rebuild. ``None`` keeps the previously-recorded view.
-            seq_lens_cpu: ``(max_num_reqs,)`` host array of effective
-                sequence lengths. ``None`` keeps the previous view.
-        """
+        """Mark device token counts dirty and optionally record updated host history views."""
         if token_ids_cpu is not None:
             self._sampler_penalty_rebuild_token_ids_cpu = token_ids_cpu
         if seq_lens_cpu is not None:
@@ -1078,21 +724,7 @@ class SamplerRuntime:
         self._sampler_penalty_state_ready = False
 
     def _ensure_sampler_penalty_state(self) -> None:
-        """Recompute device-side per-token frequency counts when dirty.
-
-        No-op when the cached counters are clean. On dirty, takes the
-        host views captured by :meth:`invalidate_sampler_penalty_state`,
-        broadcasts them across ranks under multi-host JAX, transfers
-        them onto the sampler sharding, and runs ``_rebuild_penalty_counts``
-        to rebuild the exact device-side per-token counts. Toggles the
-        dirty / ready flags on success.
-
-        Raises:
-            RuntimeError: If a rebuild is requested without a previously
-                recorded host source — indicates a missing
-                :meth:`invalidate_sampler_penalty_state` call earlier in the
-                step.
-        """
+        """Rebuild device-side per-token frequency counts when dirty."""
         if (
             self._sampler_penalty_state_ready
             and not self._sampler_penalty_state_dirty
@@ -1101,35 +733,17 @@ class SamplerRuntime:
             return
         if self._sampler_penalty_rebuild_token_ids_cpu is None or self._sampler_penalty_rebuild_seq_lens_cpu is None:
             raise RuntimeError("Sampler penalty state rebuild requested without a full-sequence source.")
-
-        _token_ids_cpu = self._sampler_penalty_rebuild_token_ids_cpu
-        _seq_lens_cpu = self._sampler_penalty_rebuild_seq_lens_cpu
-        if host_payload_broadcast_needed(self.host_payloads_replicated):
-            _token_ids_cpu, _seq_lens_cpu = multihost_utils.broadcast_one_to_all((_token_ids_cpu, _seq_lens_cpu))
-        token_history, seq_lens = put_host_payload(
-            (_token_ids_cpu, _seq_lens_cpu),
+        token_history, seq_lens = self._broadcast_and_put(
+            (self._sampler_penalty_rebuild_token_ids_cpu, self._sampler_penalty_rebuild_seq_lens_cpu),
             self._sampler_sharding,
-            host_payloads_replicated=self.host_payloads_replicated,
+            mode="put",
         )
         self._sampler_token_counts = self._rebuild_penalty_counts(token_history, seq_lens)
         self._sampler_penalty_state_dirty = False
         self._sampler_penalty_state_ready = True
 
     def overwrite_sampler_penalty_rows(self, rows: tp.Sequence[tuple[int, numpy.ndarray, numpy.ndarray]]) -> None:
-        """Replace individual device count rows with exact host-side histories.
-
-        The sampler increments a row's counts with the token it sampled. A
-        speculative verify step emits the accepted drafts plus a corrected
-        token instead, so the row of a penalised request drifts after such a
-        step. This rewrites only the listed rows (sparse ``(token, count)``
-        entries) without a full ``[max_num_reqs, max_model_len]`` rebuild.
-        A pending full rebuild runs first, so the patched rows are not
-        overwritten by it afterwards.
-
-        Args:
-            rows: ``(global_row, token_ids, counts)`` per row to overwrite;
-                ``token_ids`` are distinct ids and ``counts`` their counts.
-        """
+        """Replace individual device count rows with exact sparse ``(token_ids, counts)`` entries."""
         if not rows:
             return
         self._ensure_sampler_penalty_state()
@@ -1146,10 +760,9 @@ class SamplerRuntime:
             row_indices[i] = int(row)
             token_ids[i, :n] = ids[keep]
             counts[i, :n] = row_counts[keep]
-        payload = (row_indices, token_ids, counts)
-        if host_payload_broadcast_needed(self.host_payloads_replicated):
-            payload = multihost_utils.broadcast_one_to_all(payload)
-        row_indices_dev, token_ids_dev, counts_dev = _device_put_tree_uniform(payload, self._sampler_sharding)
+        row_indices_dev, token_ids_dev, counts_dev = self._broadcast_and_put(
+            (row_indices, token_ids, counts), self._sampler_sharding, mode="uniform"
+        )
         self._sampler_token_counts = self._overwrite_penalty_rows(
             self._sampler_token_counts, row_indices_dev, token_ids_dev, counts_dev
         )
@@ -1163,28 +776,12 @@ class SamplerRuntime:
         packed_i32: numpy.ndarray,
         num_reqs: int,
     ) -> tp.Any | None:
-        """The compiled plain top-p sampler when this window qualifies for it, else ``None``.
-
-        A window qualifies when no row uses a history penalty and every live row either is greedy (temperature
-        ``<= 0``) or samples with ``top_p < 1``, no top-k, no min-p and no configured seed. The general sampler then
-        takes exactly the branches the plain program hard-codes, so both produce the same tokens and rng key.
-
-        Args:
-            sampler_padded_num_reqs: Sampler request bucket.
-            need_penalties: Whether any request of the window uses penalties.
-            packed_f32: Host float metadata ``[6, bucket]`` (temperature, top-p, min-p, penalties).
-            packed_i32: Host int metadata ``[10, bucket]`` (top-k in row 5, seeded flag in row 9).
-            num_reqs: Live rows of the window.
-
-        Returns:
-            The compiled program, or ``None``.
-        """
+        """Return the compiled plain top-p sampler if the window qualifies, else ``None``."""
         if need_penalties or num_reqs <= 0:
             return None
         f32 = packed_f32[:3, :num_reqs]
         live = packed_i32[4, :num_reqs] != 0
         sampled = live & (f32[0] > 0.0)
-        # One pass: a live row disqualifies the window when it samples without top-p, or uses top-k, min-p or a seed.
         blocked = (sampled & (f32[1] >= 1.0)) | (packed_i32[5, :num_reqs] > 0) | (f32[2] > 0.0)
         if packed_i32.shape[0] >= 10:
             blocked |= packed_i32[9, :num_reqs] != 0
@@ -1202,31 +799,7 @@ class SamplerRuntime:
         logits_sharding: jax.sharding.Sharding,
         rng_key: jax.Array,
     ) -> list[jax.Array]:
-        """Run :meth:`sample_tokens` once per row layout the bucket grid allows, on scratch inputs.
-
-        A step's logits have a model request bucket ``m`` of rows, and the sampler compacts them to a sampler bucket
-        ``s <= m``: a slice when the sampled rows lead the window, a gather otherwise, then a scatter back to ``m`` rows
-        whenever ``s < m`` or the rows moved. Each ``(m, s)`` pair is its own program. Every pair runs here with the
-        rows leading and shifted by one, under the sampling and the greedy sampler, and once with a minimal sparse
-        constraint (8 entries per list, the smallest padded size); the penalty-count rebuild is compiled from its
-        shapes. None of these then compiles on the first step that reaches it, where on a multi-host mesh one host
-        compiling holds every other host in the next collective. Constraints with more than 8 entries per list still
-        compile once per larger power of two.
-
-        Nothing live is read or written: the logits are zeros, ``rng_key`` is copied, the token counts are a scratch
-        zero buffer, penalties are off, and no program called here donates an argument.
-
-        Args:
-            logits_buckets: Request buckets ``m`` of the model step's logits rows.
-            sampler_buckets: Compiled sampler request buckets ``s``; every pair with ``s <= m`` runs.
-            logits_dtype: Dtype of the model step's logits.
-            logits_sharding: Sharding of the model step's logits.
-            rng_key: A key with the live key's shape, dtype and sharding (copied, never consumed).
-
-        Returns:
-            The sampled-token arrays of the runs (``[m]`` int32 each, in the shardings serving produces), for warming
-            the programs that consume sampled tokens.
-        """
+        """Pre-warm sampler compaction, constraint, penalty-rebuild, and scatter programs on scratch inputs."""
         vocab = self._sampler_vocab_size
         key = _scratch_copy(rng_key)
         counts = jnp.zeros((self.max_num_reqs, vocab), dtype=jnp.uint32, device=self._sampler_sharding)
@@ -1261,56 +834,56 @@ class SamplerRuntime:
             for s in (b for b in sampler_sizes if b <= m):
                 lead = numpy.arange(s, dtype=numpy.int32)
                 shifted = (lead + 1) % m
-                runs = [(lead, 1.0, None), (shifted, 1.0, None), (lead, 0.0, None), (shifted, 0.0, None)]
-                runs.append((lead, 1.0, constraint))
-                for positions, temperature, constraints in runs:
+                ones_i32, zeros_i32 = numpy.ones((s,), dtype=numpy.int32), numpy.zeros((s,), dtype=numpy.int32)
+                ones_f32, zeros_f32 = numpy.ones((s,), dtype=numpy.float32), numpy.zeros((s,), dtype=numpy.float32)
+                base_kw: dict[str, tp.Any] = dict(
+                    sampler_padded_num_reqs=s,
+                    sampler_num_reqs=s,
+                    sampler_total_tokens=s,
+                    req_num_tokens_full_cpu=req_num_tokens,
+                    logits=logits,
+                    rng_key=key,
+                    compact_scheduled_cpu=ones_i32,
+                    compact_seq_lens_cpu=ones_i32,
+                    compact_active_mask_cpu=numpy.ones((s,), dtype=numpy.bool_),
+                    compact_top_p_cpu=ones_f32,
+                    compact_top_k_cpu=zeros_i32,
+                    compact_min_p_cpu=zeros_f32,
+                    compact_frequency_penalties_cpu=zeros_f32,
+                    compact_presence_penalties_cpu=zeros_f32,
+                    compact_repetition_penalties_cpu=ones_f32,
+                    need_penalties=False,
+                    token_counts_full=counts,
+                )
+                for positions, temperature, constraints in (
+                    (lead, 1.0, None),
+                    (shifted, 1.0, None),
+                    (lead, 0.0, None),
+                    (shifted, 0.0, None),
+                    (lead, 1.0, constraint),
+                ):
                     _, tokens, _, _ = self.sample_tokens(
                         m,
                         m,
-                        sampler_padded_num_reqs=s,
-                        sampler_num_reqs=s,
-                        sampler_total_tokens=s,
-                        req_num_tokens_full_cpu=req_num_tokens,
-                        logits=logits,
-                        rng_key=key,
                         gather_positions_cpu=positions,
                         sampling_seeds_cpu=positions,
                         scatter_positions_cpu=positions,
                         compact_window_row_indices_cpu=positions,
-                        compact_scheduled_cpu=numpy.ones((s,), dtype=numpy.int32),
-                        compact_seq_lens_cpu=numpy.ones((s,), dtype=numpy.int32),
-                        compact_active_mask_cpu=numpy.ones((s,), dtype=numpy.bool_),
                         compact_temperature_cpu=numpy.full((s,), temperature, dtype=numpy.float32),
-                        compact_top_p_cpu=numpy.ones((s,), dtype=numpy.float32),
-                        compact_top_k_cpu=numpy.zeros((s,), dtype=numpy.int32),
-                        compact_min_p_cpu=numpy.zeros((s,), dtype=numpy.float32),
-                        compact_frequency_penalties_cpu=numpy.zeros((s,), dtype=numpy.float32),
-                        compact_presence_penalties_cpu=numpy.zeros((s,), dtype=numpy.float32),
-                        compact_repetition_penalties_cpu=numpy.ones((s,), dtype=numpy.float32),
-                        need_penalties=False,
                         sampling_constraints=constraints,
-                        token_counts_full=counts,
+                        **base_kw,
                     )
                     outputs.append(tokens)
-        # Runtime windows may have padded_num_reqs < model_logits_padded_num_reqs
-        # (e.g. padded_num_reqs=16 while model logits have 256 rows). Pre-warm the
-        # tiny 1D scatter program for every reachable (req_bucket, sampler_bucket)
-        # pair (sampler_sizes is a superset of all request buckets) so sparse or
-        # non-power-of-two sampling windows never trigger a synchronous XLA
-        # compile stall on the serving hot path.
+
         replicated = getattr(self, "host_payloads_replicated", False)
         for r in sampler_sizes:
             for s in (b for b in sampler_sizes if b <= r):
-                compact_toks = jnp.zeros((s,), dtype=jnp.int32, device=self._sampler_sharding)
-                compact_valid = jnp.zeros((s,), dtype=jnp.bool_, device=self._sampler_sharding)
                 scatter_pos = put_host_payload(
-                    numpy.arange(s, dtype=numpy.int32),
-                    self._sampler_sharding,
-                    host_payloads_replicated=replicated,
+                    numpy.arange(s, dtype=numpy.int32), self._sampler_sharding, host_payloads_replicated=replicated
                 )
                 scattered_toks, _ = self._scatter_sampler_outputs(
-                    compact_toks,
-                    compact_valid,
+                    jnp.zeros((s,), dtype=jnp.int32, device=self._sampler_sharding),
+                    jnp.zeros((s,), dtype=jnp.bool_, device=self._sampler_sharding),
                     scatter_pos,
                     padded_num_reqs=r,
                 )
@@ -1334,25 +907,13 @@ class SamplerRuntime:
         presence_penalties_cpu: numpy.ndarray,
         repetition_penalties_cpu: numpy.ndarray,
     ) -> tuple[int, int, int]:
-        """Compact the sampler workload to rows that can actually emit tokens.
-
-        The model forward may still need a wider request window to preserve
-        sparse row layout, especially for async scheduling. The sampler only
-        needs rows that are both active and scheduled, so compacting here
-        avoids burning top-k/top-p work on zero-token rows.
-        """
+        """Compact active, scheduled rows in place into the 14 ``_sampler_*_cpu`` scratch buffers."""
         padded_num_reqs = int(padded_num_reqs)
         scheduled_window = self._padded_cpu_window(
-            scheduled_full_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.int32,
-            fill_value=0,
+            scheduled_full_cpu, padded_num_reqs=padded_num_reqs, dtype=numpy.int32, fill_value=0
         )
         active_window = self._padded_cpu_window(
-            active_mask_full_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.bool_,
-            fill_value=False,
+            active_mask_full_cpu, padded_num_reqs=padded_num_reqs, dtype=numpy.bool_, fill_value=False
         )
         available_count = min(
             padded_num_reqs,
@@ -1374,100 +935,31 @@ class SamplerRuntime:
             min_input_pad=int(getattr(self, "_sampler_min_input_pad", 1)),
         )
 
-        gather_positions = self._sampler_gather_positions_cpu
-        sampling_seeds = self._sampler_sampling_seeds_cpu
-        scatter_positions = self._sampler_scatter_positions_cpu
-        window_rows = self._sampler_window_row_indices_cpu
-        scheduled_out = self._sampler_scheduled_cpu
-        seq_lens_out = self._sampler_seq_lens_cpu
-        active_out = self._sampler_active_mask_cpu
-        temperature_out = self._sampler_temperature_cpu
-        top_p_out = self._sampler_top_p_cpu
-        top_k_out = self._sampler_top_k_cpu
-        min_p_out = self._sampler_min_p_cpu
-        frequency_out = self._sampler_frequency_penalties_cpu
-        presence_out = self._sampler_presence_penalties_cpu
-        repetition_out = self._sampler_repetition_penalties_cpu
+        # Reset all scratch slices in place so back-references stay valid.
+        for attr, _arg, _dtype, fill in _SAMPLER_BUFFER_SPECS:
+            getattr(self, attr)[:sampler_padded_num_reqs] = fill
+        tail_ids = padded_num_reqs + numpy.arange(sampler_padded_num_reqs, dtype=numpy.int32)
+        self._sampler_sampling_seeds_cpu[:sampler_padded_num_reqs] = tail_ids
+        self._sampler_scatter_positions_cpu[:sampler_padded_num_reqs] = tail_ids
 
-        gather_positions[:sampler_padded_num_reqs] = 0
-        window_rows[:sampler_padded_num_reqs] = 0
-        scheduled_out[:sampler_padded_num_reqs] = 0
-        seq_lens_out[:sampler_padded_num_reqs] = 0
-        active_out[:sampler_padded_num_reqs] = False
-        temperature_out[:sampler_padded_num_reqs] = 1.0
-        top_p_out[:sampler_padded_num_reqs] = 1.0
-        top_k_out[:sampler_padded_num_reqs] = 0
-        min_p_out[:sampler_padded_num_reqs] = 0.0
-        frequency_out[:sampler_padded_num_reqs] = 0.0
-        presence_out[:sampler_padded_num_reqs] = 0.0
-        repetition_out[:sampler_padded_num_reqs] = 1.0
-
-        padding_range = numpy.arange(sampler_padded_num_reqs, dtype=numpy.int32)
-        sampling_seeds[:sampler_padded_num_reqs] = padded_num_reqs + padding_range
-        scatter_positions[:sampler_padded_num_reqs] = padded_num_reqs + padding_range
-
-        gather_positions[:sample_count] = sample_positions
-        sampling_seeds[:sample_count] = sample_positions
-        scatter_positions[:sample_count] = sample_positions
-        window_rows[:sample_count] = self._padded_cpu_window(
-            window_row_indices_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.int32,
-            fill_value=0,
-        )[sample_positions]
-        scheduled_out[:sample_count] = scheduled_window[sample_positions]
+        self._sampler_gather_positions_cpu[:sample_count] = sample_positions
+        self._sampler_sampling_seeds_cpu[:sample_count] = sample_positions
+        self._sampler_scatter_positions_cpu[:sample_count] = sample_positions
+        self._sampler_scheduled_cpu[:sample_count] = scheduled_window[sample_positions]
         computed_window = self._padded_cpu_window(
-            num_computed_tokens_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.int32,
-            fill_value=0,
+            num_computed_tokens_cpu, padded_num_reqs=padded_num_reqs, dtype=numpy.int32, fill_value=0
         )
-        seq_lens_out[:sample_count] = computed_window[sample_positions] + scheduled_window[sample_positions]
-        active_out[:sample_count] = True
-        temperature_out[:sample_count] = self._padded_cpu_window(
-            temperature_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=1.0,
-        )[sample_positions]
-        top_p_out[:sample_count] = self._padded_cpu_window(
-            top_p_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=1.0,
-        )[sample_positions]
-        top_k_out[:sample_count] = self._padded_cpu_window(
-            top_k_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.int32,
-            fill_value=0,
-        )[sample_positions]
-        min_p_out[:sample_count] = self._padded_cpu_window(
-            min_p_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=0.0,
-        )[sample_positions]
-        frequency_out[:sample_count] = self._padded_cpu_window(
-            frequency_penalties_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=0.0,
-        )[sample_positions]
-        presence_out[:sample_count] = self._padded_cpu_window(
-            presence_penalties_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=0.0,
-        )[sample_positions]
-        repetition_out[:sample_count] = self._padded_cpu_window(
-            repetition_penalties_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=1.0,
-        )[sample_positions]
-        total_tokens = int(scheduled_out[:sample_count].sum())
-        return sample_count, sampler_padded_num_reqs, total_tokens
+        self._sampler_seq_lens_cpu[:sample_count] = (
+            computed_window[sample_positions] + scheduled_window[sample_positions]
+        )
+        self._sampler_active_mask_cpu[:sample_count] = True
+
+        loc = locals()
+        for attr, arg, dtype, fill in _GATHER_SCRATCH_SPECS:
+            padded = self._padded_cpu_window(loc[arg], padded_num_reqs=padded_num_reqs, dtype=dtype, fill_value=fill)
+            getattr(self, attr)[:sample_count] = padded[sample_positions]
+
+        return sample_count, sampler_padded_num_reqs, int(self._sampler_scheduled_cpu[:sample_count].sum())
 
     def sample_tokens(
         self,
@@ -1480,90 +972,42 @@ class SamplerRuntime:
         req_num_tokens_full_cpu: numpy.ndarray,
         logits: jax.Array,
         rng_key: jax.Array,
-        gather_positions_cpu: numpy.ndarray,
-        sampling_seeds_cpu: numpy.ndarray,
-        scatter_positions_cpu: numpy.ndarray,
-        compact_window_row_indices_cpu: numpy.ndarray,
-        compact_scheduled_cpu: numpy.ndarray,
-        compact_seq_lens_cpu: numpy.ndarray,
-        compact_active_mask_cpu: numpy.ndarray,
-        compact_temperature_cpu: numpy.ndarray,
-        compact_top_p_cpu: numpy.ndarray,
-        compact_top_k_cpu: numpy.ndarray,
-        compact_min_p_cpu: numpy.ndarray,
-        compact_frequency_penalties_cpu: numpy.ndarray,
-        compact_presence_penalties_cpu: numpy.ndarray,
-        compact_repetition_penalties_cpu: numpy.ndarray,
+        gather_positions_cpu: numpy.ndarray | None = None,
+        sampling_seeds_cpu: numpy.ndarray | None = None,
+        scatter_positions_cpu: numpy.ndarray | None = None,
+        compact_window_row_indices_cpu: numpy.ndarray | None = None,
+        compact_scheduled_cpu: numpy.ndarray | None = None,
+        compact_seq_lens_cpu: numpy.ndarray | None = None,
+        compact_active_mask_cpu: numpy.ndarray | None = None,
+        compact_temperature_cpu: numpy.ndarray | None = None,
+        compact_top_p_cpu: numpy.ndarray | None = None,
+        compact_top_k_cpu: numpy.ndarray | None = None,
+        compact_min_p_cpu: numpy.ndarray | None = None,
+        compact_frequency_penalties_cpu: numpy.ndarray | None = None,
+        compact_presence_penalties_cpu: numpy.ndarray | None = None,
+        compact_repetition_penalties_cpu: numpy.ndarray | None = None,
         need_penalties: bool,
         sampling_constraints: SamplingConstraints | None = None,
         token_counts_full: jax.Array | None = None,
         logits_gather_positions_cpu: numpy.ndarray | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Run the compiled sampler step over only the rows that need sampling.
+        """Run the compiled sampler over compact active rows and scatter back to ``padded_num_reqs``."""
+        loc = locals()
+        bufs = {
+            arg: (getattr(self, attr) if loc[arg] is None else loc[arg]) for attr, arg, _, _ in _SAMPLER_BUFFER_SPECS
+        }
+        gather_positions_cpu = bufs["gather_positions_cpu"]
+        scatter_positions_cpu = bufs["scatter_positions_cpu"]
+        compact_window_row_indices_cpu = bufs["compact_window_row_indices_cpu"]
 
-        Executes the pre-compiled sampler function, converting model logits
-        into sampled tokens based on per-request sampling parameters.
-
-        Args:
-            num_tokens: Number of tokens for bucket selection.
-            padded_num_reqs: Model-side padded request count for the current window.
-            sampler_padded_num_reqs: Sampler-side padded request count after
-                compacting out zero-token rows.
-            sampler_num_reqs: Actual number of compacted sampler rows.
-            sampler_total_tokens: Total scheduled tokens in the compacted sampler batch.
-            req_num_tokens_full_cpu: Target token count per request [max_num_reqs].
-            logits: Model output logits [padded_num_reqs, vocab_size].
-            rng_key: JAX random key for stochastic sampling.
-            gather_positions_cpu: Model-row indices used to gather compact logits.
-            sampling_seeds_cpu: Original model-row indices used to preserve
-                exact per-row RNG fold-ins.
-            scatter_positions_cpu: Output positions used to scatter compact
-                results back to the model-window layout.
-            compact_window_row_indices_cpu: Global request-row indices aligned
-                with the compact sampler rows.
-            compact_scheduled_cpu: Scheduled token counts for compact rows.
-            compact_seq_lens_cpu: Sequence lengths after the forward pass.
-            compact_active_mask_cpu: Active sampler rows.
-            compact_temperature_cpu: Temperature per compact row.
-            compact_top_p_cpu: Top-p per compact row.
-            compact_top_k_cpu: Top-k per compact row.
-            compact_min_p_cpu: Min-p per compact row.
-            compact_frequency_penalties_cpu: Frequency penalty per compact row.
-            compact_presence_penalties_cpu: Presence penalty per compact row.
-            compact_repetition_penalties_cpu: Repetition penalty per compact row.
-            need_penalties: Whether any request in the window uses penalties.
-            sampling_constraints: The window rows' sparse logit bias, allow-lists and banned next tokens, or
-                ``None``. Applied to the compact logits before sampling.
-            token_counts_full: Token counts to sample with instead of the live ones (the compile warm-up passes
-                scratch counts). ``None`` uses the live counts, rebuilding them first when penalties need it.
-
-        Returns:
-            Tuple of (updated_rng_key, sampled_tokens, valid_mask, updated_token_counts) where:
-            - updated_rng_key: New RNG key for next step.
-            - sampled_tokens: Generated token IDs [padded_num_reqs], -1 for invalid.
-            - valid_mask: Boolean mask indicating valid samples [padded_num_reqs].
-            - updated_token_counts: Exact device-side token counts [max_num_reqs, vocab_size].
-
-        Note:
-            This method does not block on completion, allowing the caller to
-            overlap host work while the device executes. The caller should
-            synchronize on the returned arrays when ready to use them.
-        """
-        sampler_active = compact_active_mask_cpu[:sampler_padded_num_reqs].astype(numpy.bool_, copy=False)
+        spnr = int(sampler_padded_num_reqs)
+        sampler_active = bufs["compact_active_mask_cpu"][:spnr].astype(numpy.bool_, copy=False)
         use_greedy_sampler = bool(
             not need_penalties
-            and numpy.all(
-                numpy.where(
-                    sampler_active,
-                    compact_temperature_cpu[:sampler_padded_num_reqs] <= 0.0,
-                    True,
-                )
-            )
+            and numpy.all(numpy.where(sampler_active, bufs["compact_temperature_cpu"][:spnr] <= 0.0, True))
         )
         sampler_fn = self._sampler_executor.get_compiled(
-            num_tokens=num_tokens,
-            padded_num_reqs=sampler_padded_num_reqs,
-            greedy=use_greedy_sampler,
+            num_tokens=num_tokens, padded_num_reqs=spnr, greedy=use_greedy_sampler
         )
         sampler_sharding = getattr(self, "_sampler_sharding", self._empty_sharding)
         if token_counts_full is None:
@@ -1573,64 +1017,49 @@ class SamplerRuntime:
                 token_counts_full = self._sampler_token_counts
             else:
                 token_counts_full = self._get_zero_token_counts()
-        sampler_packed_i32 = self._sampler_packed_i32_cpu_by_reqs.get(int(sampler_padded_num_reqs))
-        if sampler_packed_i32 is None:
-            sampler_packed_i32 = numpy.zeros((10, int(sampler_padded_num_reqs)), dtype=numpy.int32)
-            self._sampler_packed_i32_cpu_by_reqs[int(sampler_padded_num_reqs)] = sampler_packed_i32
-        sampler_packed_f32 = self._sampler_packed_f32_cpu_by_reqs.get(int(sampler_padded_num_reqs))
-        if sampler_packed_f32 is None:
-            sampler_packed_f32 = numpy.zeros((6, int(sampler_padded_num_reqs)), dtype=numpy.float32)
-            self._sampler_packed_f32_cpu_by_reqs[int(sampler_padded_num_reqs)] = sampler_packed_f32
 
-        sampler_packed_f32[0] = compact_temperature_cpu[:sampler_padded_num_reqs]
-        sampler_packed_f32[1] = compact_top_p_cpu[:sampler_padded_num_reqs]
-        sampler_packed_f32[2] = compact_min_p_cpu[:sampler_padded_num_reqs]
-        sampler_packed_f32[3] = compact_frequency_penalties_cpu[:sampler_padded_num_reqs]
-        sampler_packed_f32[4] = compact_presence_penalties_cpu[:sampler_padded_num_reqs]
-        sampler_packed_f32[5] = compact_repetition_penalties_cpu[:sampler_padded_num_reqs]
-        sampler_packed_i32[0] = sampling_seeds_cpu[:sampler_padded_num_reqs]
-        sampler_packed_i32[1] = compact_scheduled_cpu[:sampler_padded_num_reqs]
-        sampler_packed_i32[2] = compact_seq_lens_cpu[:sampler_padded_num_reqs]
-        sampler_packed_i32[3] = compact_window_row_indices_cpu[:sampler_padded_num_reqs]
-        sampler_packed_i32[4] = compact_active_mask_cpu[:sampler_padded_num_reqs].astype(numpy.int32)
-        sampler_packed_i32[5] = compact_top_k_cpu[:sampler_padded_num_reqs]
+        if spnr not in self._sampler_packed_i32_cpu_by_reqs:
+            self._sampler_packed_i32_cpu_by_reqs[spnr] = numpy.zeros((10, spnr), dtype=numpy.int32)
+        if spnr not in self._sampler_packed_f32_cpu_by_reqs:
+            self._sampler_packed_f32_cpu_by_reqs[spnr] = numpy.zeros((6, spnr), dtype=numpy.float32)
+        sampler_packed_i32 = self._sampler_packed_i32_cpu_by_reqs[spnr]
+        sampler_packed_f32 = self._sampler_packed_f32_cpu_by_reqs[spnr]
+        for row_idx, arg in enumerate(_PACKED_F32_ARGS):
+            sampler_packed_f32[row_idx] = bufs[arg][:spnr]
+        for row_idx, arg in enumerate(_PACKED_I32_ARGS):
+            arr = bufs[arg][:spnr]
+            sampler_packed_i32[row_idx] = arr.astype(numpy.int32) if arg == "compact_active_mask_cpu" else arr
         sampler_packed_i32[6].fill(0)
-        if int(sampler_num_reqs) > 0:
-            live_gather_positions = gather_positions_cpu[: int(sampler_num_reqs)]
-            sampler_packed_i32[6, : int(sampler_num_reqs)] = req_num_tokens_full_cpu[live_gather_positions]
-        # Preserve all 64 seed bits and use an explicit presence bit: every
-        # integer, including zero and negative seeds, is a legitimate stream.
+        live_count = int(sampler_num_reqs)
+        if live_count > 0:
+            sampler_packed_i32[6, :live_count] = req_num_tokens_full_cpu[gather_positions_cpu[:live_count]]
         sampler_packed_i32[7:10].fill(0)
         request_seeds = getattr(self, "request_seeds", None)
         if request_seeds:
             seed_words = sampler_packed_i32[7:9].view(numpy.uint32)
-            for local_row in range(int(sampler_num_reqs)):
-                global_row = int(compact_window_row_indices_cpu[local_row])
-                seed = request_seeds.get(global_row)
+            for local_row in range(live_count):
+                seed = request_seeds.get(int(compact_window_row_indices_cpu[local_row]))
                 if seed is not None:
                     unsigned_seed = int(seed) & ((1 << 64) - 1)
                     seed_words[0, local_row] = unsigned_seed & 0xFFFFFFFF
                     seed_words[1, local_row] = unsigned_seed >> 32
                     sampler_packed_i32[9, local_row] = 1
-        self._sampler_packed_misc_i32_cpu[0] = numpy.int32(sampler_num_reqs)
+        self._sampler_packed_misc_i32_cpu[0] = numpy.int32(live_count)
         self._sampler_packed_misc_i32_cpu[1] = numpy.int32(sampler_total_tokens)
 
-        top_p_fn = None
-        if not use_greedy_sampler:
-            top_p_fn = self._plain_top_p_sampler(
-                sampler_padded_num_reqs=int(sampler_padded_num_reqs),
+        top_p_fn = (
+            None
+            if use_greedy_sampler
+            else self._plain_top_p_sampler(
+                sampler_padded_num_reqs=spnr,
                 need_penalties=need_penalties,
                 packed_f32=sampler_packed_f32,
                 packed_i32=sampler_packed_i32,
-                num_reqs=int(sampler_num_reqs),
+                num_reqs=live_count,
             )
-        # Snapshot reused host scratch buffers before async device_put so an
-        # overlapped next step cannot overwrite bytes while PJRT/CPU transfer
-        # or execution is still reading them. Content-cache the steady-state
-        # packed arrays to skip redundant H2D transfers when unchanged; disable
-        # the local cache whenever multi-host broadcast is required so every
-        # process enters broadcast_one_to_all symmetrically and never reuses
-        # stale host payloads.
+        )
+
+        # Bypass local host-payload cache whenever multi-host broadcast is required.
         replicated = getattr(self, "host_payloads_replicated", False)
         broadcast_needed = host_payload_broadcast_needed(replicated)
         payload_key = None
@@ -1652,69 +1081,43 @@ class SamplerRuntime:
                 sampler_packed_i32.copy(),
                 self._sampler_packed_misc_i32_cpu.copy(),
             )
-            payload_replicated = replicated
-            if broadcast_needed:
-                sampler_host_payload = multihost_utils.broadcast_one_to_all(sampler_host_payload)
-                payload_replicated = True
             with jax.named_scope("easydel/esurge/sampler/place_metadata"):
-                if device_put_equality_check_redundant(payload_replicated):
-                    packed_f32, packed_i32, packed_misc_i32 = put_host_payload(
-                        sampler_host_payload, sampler_sharding, host_payloads_replicated=payload_replicated
-                    )
-                else:
-                    packed_f32, packed_i32, packed_misc_i32 = _device_put_tree_uniform(
-                        sampler_host_payload, sampler_sharding
-                    )
+                packed_f32, packed_i32, packed_misc_i32 = self._broadcast_and_put(
+                    sampler_host_payload, sampler_sharding, mode="auto"
+                )
             if not broadcast_needed:
                 self._sampler_host_payload_cache = (payload_key, (packed_f32, packed_i32, packed_misc_i32))
-        sampler_prefix = self._sampler_prefix_cpu_by_reqs.get(int(sampler_padded_num_reqs))
+
+        sampler_prefix = self._sampler_prefix_cpu_by_reqs.get(spnr)
         if sampler_prefix is None:
-            sampler_prefix = numpy.arange(sampler_padded_num_reqs, dtype=numpy.int32)
-            self._sampler_prefix_cpu_by_reqs[int(sampler_padded_num_reqs)] = sampler_prefix
+            sampler_prefix = numpy.arange(spnr, dtype=numpy.int32)
+            self._sampler_prefix_cpu_by_reqs[spnr] = sampler_prefix
         logits_gather_cpu = gather_positions_cpu if logits_gather_positions_cpu is None else logits_gather_positions_cpu
-        live_count = int(sampler_num_reqs)
-        # Only live rows [0:live_count] are active; padded tail slots have active=False
-        # and are masked out by the sampler, so a contiguous 0..live_count-1 prefix
-        # qualifies for zero-gather slicing / zero-scatter return even when live_count
-        # is not a power of two.
         prefix_gather_layout = live_count == 0 or (
-            int(sampler_padded_num_reqs) <= int(logits.shape[0])
-            and numpy.array_equal(
-                logits_gather_cpu[:live_count],
-                sampler_prefix[:live_count],
-            )
+            spnr <= int(logits.shape[0])
+            and numpy.array_equal(logits_gather_cpu[:live_count], sampler_prefix[:live_count])
         )
         prefix_scatter_layout = live_count == 0 or (
-            int(sampler_padded_num_reqs) <= int(padded_num_reqs)
-            and numpy.array_equal(
-                scatter_positions_cpu[:live_count],
-                sampler_prefix[:live_count],
-            )
+            spnr <= int(padded_num_reqs)
+            and numpy.array_equal(scatter_positions_cpu[:live_count], sampler_prefix[:live_count])
         )
         with jax.named_scope("easydel/esurge/sampler/gather_logits"):
             if prefix_gather_layout:
-                rows = int(sampler_padded_num_reqs)
-                compact_logits = logits if rows == int(logits.shape[0]) else _logit_rows_prefix(logits, rows=rows)
+                compact_logits = logits if spnr == int(logits.shape[0]) else _logit_rows_prefix(logits, rows=spnr)
             else:
                 logits_sharding = logits.sharding
                 gather_positions = put_host_payload(
-                    logits_gather_cpu[:sampler_padded_num_reqs].copy(),
-                    sampler_sharding,
-                    host_payloads_replicated=replicated,
+                    logits_gather_cpu[:spnr].copy(), sampler_sharding, host_payloads_replicated=replicated
                 )
-                if isinstance(logits_sharding, jax.sharding.NamedSharding):
-                    gather_sharding: jax.sharding.Sharding = jax.sharding.NamedSharding(
-                        logits_sharding.mesh, jax.sharding.PartitionSpec()
-                    )
-                else:
-                    gather_sharding = logits_sharding
-                gather_positions_for_logits = jax.device_put(gather_positions, gather_sharding)
-                compact_logits = _logit_rows_at(logits, gather_positions_for_logits)
+                gather_sharding: jax.sharding.Sharding = (
+                    jax.sharding.NamedSharding(logits_sharding.mesh, jax.sharding.PartitionSpec())
+                    if isinstance(logits_sharding, jax.sharding.NamedSharding)
+                    else logits_sharding
+                )
+                compact_logits = _logit_rows_at(logits, jax.device_put(gather_positions, gather_sharding))
 
-        constraints = compact_sampling_constraints(gather_positions_cpu[:sampler_padded_num_reqs], sampling_constraints)
+        constraints = compact_sampling_constraints(gather_positions_cpu[:spnr], sampling_constraints)
         if constraints is not None:
-            # Only steps whose requests carry a constraint pay this (a few sparse entries, one scatter program); the
-            # compiled sampler signature is unchanged.
             with jax.named_scope("easydel/esurge/sampler/constraints"):
                 placed = put_host_payload(constraints, sampler_sharding, host_payloads_replicated=replicated)
                 compact_logits = apply_sparse_sampling_constraints(compact_logits, *placed)
@@ -1725,31 +1128,20 @@ class SamplerRuntime:
 
         with jax.named_scope("easydel/esurge/sampler/run_jit"):
             if top_p_fn is not None:
-                # Penalties are off for this window, so the token counts are neither read nor updated.
                 rng_key, compact_tokens, compact_valid_mask = top_p_fn(
                     packed_f32, packed_i32, packed_misc_i32, compact_logits, rng_key, token_counts_full
                 )
             else:
                 rng_key, compact_tokens, compact_valid_mask, token_counts_full = sampler_fn(
-                    packed_f32,
-                    packed_i32,
-                    packed_misc_i32,
-                    compact_logits,
-                    rng_key,
-                    token_counts_full,
+                    packed_f32, packed_i32, packed_misc_i32, compact_logits, rng_key, token_counts_full
                 )
-        if prefix_scatter_layout and int(sampler_padded_num_reqs) == int(padded_num_reqs):
+        if prefix_scatter_layout and spnr == int(padded_num_reqs):
             return rng_key, compact_tokens, compact_valid_mask, token_counts_full
         with jax.named_scope("easydel/esurge/sampler/scatter_to_model_rows"):
             scatter_positions = put_host_payload(
-                scatter_positions_cpu[:sampler_padded_num_reqs].copy(),
-                sampler_sharding,
-                host_payloads_replicated=replicated,
+                scatter_positions_cpu[:spnr].copy(), sampler_sharding, host_payloads_replicated=replicated
             )
             out_tokens_full, valid_mask_full = self._scatter_sampler_outputs(
-                compact_tokens,
-                compact_valid_mask,
-                scatter_positions,
-                padded_num_reqs=padded_num_reqs,
+                compact_tokens, compact_valid_mask, scatter_positions, padded_num_reqs=padded_num_reqs
             )
         return rng_key, out_tokens_full, valid_mask_full, token_counts_full

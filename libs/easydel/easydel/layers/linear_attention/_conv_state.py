@@ -12,32 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Depthwise-convolution state helpers for linear-attention modules.
-
-Linear-attention architectures (GatedDeltaNet, KDA, Mamba, etc.) typically use a
-short causal depthwise convolution to inject local context before the recurrent
-kernel.  During training/prefill this convolution runs normally, but during
-single-token decode it must be implemented as a rolling state buffer plus a
-manual dot-product over the cached window.
-
-This module extracts that logic into reusable free functions so that every
-linear-attention model can share a single, tested implementation instead of
-inlining it in each ``__call__``.
-
-Key Functions:
-    ``shift_conv_state_left``
-        Shift a ``[batch, dim, d_conv]`` state buffer one position left and
-        insert the newest token at the rightmost slot.
-
-    ``apply_manual_depthwise_conv``
-        Compute the depthwise-conv output from the cached state window and
-        the conv kernel, with optional activation (default: SiLU).
-
-    ``apply_conv_with_state``
-        All-in-one helper that handles both the training path (full ``nn.Conv``)
-        and the decode path (shift + manual conv), returning the updated state
-        in both cases.
-"""
+"""Depthwise-convolution state helpers for linear-attention modules."""
 
 from __future__ import annotations
 
@@ -56,29 +31,10 @@ from easydel.infra.sequence_packing import (
 from easydel.layers.norms import lowfloats
 
 
-def shift_conv_state_left(
-    conv_state: Array,
-    new_value: Array,
-) -> Array:
-    """Shift a causal convolution cache one position left and append the newest token.
-
-    This implements the rolling-buffer update for depthwise causal convolution
-    state during autoregressive decoding.  The oldest (leftmost) time step is
-    discarded and ``new_value`` is placed at the rightmost position.
-
-    Args:
-        conv_state: Existing convolution state of shape
-            ``[batch, dim, d_conv]``.
-        new_value: The new token's features, shape ``[batch, dim]``.
-
-    Returns:
-        Updated convolution state with the same shape as ``conv_state``.
-    """
+def shift_conv_state_left(conv_state: Array, new_value: Array) -> Array:
+    """Shift a ``[batch, dim, d_conv]`` causal conv buffer one step left and append ``new_value`` ``[batch, dim]``."""
     return jnp.concatenate(
-        (
-            jax.lax.dynamic_slice_in_dim(conv_state, 1, conv_state.shape[-1] - 1, axis=-1),
-            new_value[..., None],
-        ),
+        (jax.lax.dynamic_slice_in_dim(conv_state, 1, conv_state.shape[-1] - 1, axis=-1), new_value[..., None]),
         axis=-1,
     )
 
@@ -90,34 +46,13 @@ def apply_manual_depthwise_conv(
     output_dtype: jnp.dtype,
     activation: tp.Callable[[Array], Array] | None = jax.nn.silu,
 ) -> Array:
-    """Compute a depthwise convolution from the cached state and kernel.
-
-    During decode (``seq_len == 1``), the full ``nn.Conv`` is replaced by a
-    manual element-wise multiply-and-reduce over the state buffer.  This avoids
-    the overhead of JAX's general convolution for a single output position.
-
-    Upcasts to ``float32`` when either operand is a low-precision float
-    (fp8 / fp4) to preserve numerical fidelity through the SiLU activation.
-
-    Args:
-        conv_state: Convolution state of shape ``[batch, dim, d_conv]``.
-        kernel: Depthwise convolution kernel of shape ``[dim, d_conv]``
-            (already transposed from SpecTrax's ``[kernel_size, 1, dim]`` layout).
-        output_dtype: Data type to cast the output to.
-        activation: Pointwise activation applied after the dot product.
-            Defaults to ``jax.nn.silu``.  Pass ``None`` to skip.
-
-    Returns:
-        Convolution output of shape ``[batch, dim]``, cast to ``output_dtype``.
-    """
-    if conv_state.dtype in lowfloats or kernel.dtype in lowfloats:
-        compute_dtype = jnp.float32
-    else:
-        compute_dtype = jnp.promote_types(conv_state.dtype, kernel.dtype)
-    conv_output = jnp.sum(
-        conv_state.astype(compute_dtype) * kernel.astype(compute_dtype)[None, :, :],
-        axis=-1,
+    """Compute a single-token depthwise conv over ``conv_state`` ``[B, D, K]`` and ``kernel`` ``[D, K]``."""
+    compute_dtype = (
+        jnp.float32
+        if conv_state.dtype in lowfloats or kernel.dtype in lowfloats
+        else jnp.promote_types(conv_state.dtype, kernel.dtype)
     )
+    conv_output = jnp.sum(conv_state.astype(compute_dtype) * kernel.astype(compute_dtype)[None, :, :], axis=-1)
     if activation is not None:
         conv_output = activation(conv_output)
     return conv_output.astype(output_dtype)
@@ -135,93 +70,39 @@ def apply_conv_with_state(
     reuse_partial_state: bool = False,
     segment_ids: Array | None = None,
     sp_axis: str = "sp",
-) -> tuple[
-    Float[Array, "batch seq_len dim"],
-    Float[Array, "batch dim d_conv"] | None,
-]:
-    """Run a causal depthwise convolution and maintain its rolling state.
-
-    Transparently handles two execution modes:
-
-    **Decode** (``is_inference=True`` and ``conv_state`` is not ``None``):
-        Shifts the state buffer left, inserts the single input token, then
-        computes the output via :func:`apply_manual_depthwise_conv`.
-
-    **Train / prefill** (all other cases):
-        Runs the full ``nn.Conv`` layer, then captures the trailing ``d_conv``
-        inputs as the new state for future decode steps.
-
-    The ``reuse_partial_state`` flag controls what happens when the input
-    sequence is shorter than ``d_conv`` during prefill:
-
-    - ``False`` (default, Qwen3Next convention): pad the state with zeros on
-      the left.
-    - ``True`` (KDA convention): keep the rightmost portion of the existing
-      ``conv_state`` as prefix.
-
-    Args:
-        x: Input tensor of shape ``[batch, seq_len, dim]``.
-        conv_layer: A Spectrux ``nn.Conv1d`` or ``nn.Conv2d`` module configured for depthwise causal
-            convolution.
-        conv_state: Previous convolution state of shape
-            ``[batch, dim, d_conv]``, or ``None`` if no cache exists yet.
-        is_inference: Whether the model is in single-token decode mode.
-        d_conv: Convolution kernel / state window size.
-        output_dtype: Data type for the convolution output.
-        activation: Pointwise activation applied to the convolution output.
-            Defaults to ``jax.nn.silu``.
-        reuse_partial_state: When ``True`` and ``seq_len < d_conv``, preserve
-            the rightmost cached prefix instead of zero-padding.
-        segment_ids: Optional packed segment ids. When provided, the prefill
-            convolution resets its rolling window at segment boundaries.
-
-    Returns:
-        A tuple of ``(output, new_state)`` where:
-
-        - ``output`` has shape ``[batch, seq_len, dim]``.
-        - ``new_state`` has shape ``[batch, dim, d_conv]`` (or ``None`` when
-          no cache was provided and the layer is in training mode without
-          cache).
-    """
+) -> tuple[Float[Array, "batch seq_len dim"], Float[Array, "batch dim d_conv"] | None]:
+    """Run a causal depthwise convolution and update its rolling ``[batch, dim, d_conv]`` state."""
     _, seq_len, _ = x.shape
 
     if is_inference and conv_state is not None:
         new_state = shift_conv_state_left(conv_state, x[:, 0, :].astype(conv_state.dtype))
         kernel = conv_layer.weight.value.squeeze(1).T
-        output = apply_manual_depthwise_conv(
-            new_state,
-            kernel,
-            output_dtype=output_dtype,
-            activation=activation,
-        )[:, None, :]
+        output = apply_manual_depthwise_conv(new_state, kernel, output_dtype=output_dtype, activation=activation)[
+            :, None, :
+        ]
         if segment_ids is not None:
-            # Padding tokens (negative segment id) keep the cached window and emit zeros.
             valid = normalize_packed_segment_ids(segment_ids, 1, pad_from_last=False)[:, 0] >= 0
             new_state = jnp.where(valid[:, None, None], new_state, conv_state)
             output = jnp.where(valid[:, None, None], output, 0).astype(output.dtype)
         return output, new_state
 
+    bias = getattr(conv_layer, "bias", None)
+    bias_value = None if bias is None else bias.value
+
     if segment_ids is not None:
         kernel = conv_layer.weight.value.squeeze(1).T
-        bias = getattr(conv_layer, "bias", None)
-        bias_value = None if bias is None else bias.value
-        segment_ids = normalize_packed_segment_ids(segment_ids, seq_len, pad_from_last=False)
-        output, new_state = segmented_depthwise_causal_conv1d(
+        seg = normalize_packed_segment_ids(segment_ids, seq_len, pad_from_last=False)
+        return segmented_depthwise_causal_conv1d(
             x,
             kernel,
-            segment_ids,
+            seg,
             bias=bias_value,
             initial_state=conv_state if reuse_partial_state else None,
             activation=activation,
             output_dtype=output_dtype,
             sp_axis=sp_axis,
         )
-        return output, new_state
 
-    # For a cached multi-token continuation, the first d_conv-1 outputs
-    # depend on projections from the preceding chunk. Avoid concatenating the
-    # prefix onto ``x`` (which creates an L + d_conv - 1 tensor that breaks SP
-    # divisibility) by running the length-preserving causal conv helper instead.
     has_prefix = conv_state is not None and seq_len > 1
     weight = getattr(getattr(conv_layer, "weight", None), "value", None)
     is_depthwise_1d = (
@@ -234,14 +115,9 @@ def apply_conv_with_state(
         and getattr(conv_layer, "stride", (1,)) in (1, (1,))
         and getattr(conv_layer, "dilation", (1,)) in (1, (1,))
     )
-    conv_padding = getattr(conv_layer, "padding", None)
-    is_causal_conv = is_depthwise_1d and conv_padding in (((d_conv - 1, 0),), [(d_conv - 1, 0)])
+    is_causal_conv = is_depthwise_1d and getattr(conv_layer, "padding", None) in (((d_conv - 1, 0),), [(d_conv - 1, 0)])
 
-    use_sp_length_preserving = is_depthwise_1d and (has_prefix or is_causal_conv)
-
-    if use_sp_length_preserving and weight is not None:
-        bias = getattr(conv_layer, "bias", None)
-        bias_value = None if bias is None else bias.value
+    if is_depthwise_1d and (has_prefix or is_causal_conv) and weight is not None:
         conv_dtype = getattr(conv_layer, "dtype", None) or jnp.promote_types(x.dtype, weight.dtype)
         prefix = conv_state[:, :, 1:].transpose(0, 2, 1) if has_prefix and conv_state is not None else None
         output = causal_depthwise_conv1d_sp(
@@ -261,7 +137,6 @@ def apply_conv_with_state(
         conv_input = (
             jnp.concatenate((conv_state[:, :, 1:].transpose(0, 2, 1).astype(x.dtype), x), axis=1) if has_prefix else x
         )
-        # Match the decode path by promoting the conv result before the activation.
         output = conv_layer(conv_input).astype(output_dtype)
         if activation is not None:
             output = activation(output).astype(output_dtype)
@@ -270,20 +145,8 @@ def apply_conv_with_state(
 
     if seq_len >= d_conv:
         new_state = x[:, -d_conv:, :].transpose(0, 2, 1)
+    elif conv_state is not None and (reuse_partial_state or has_prefix):
+        new_state = jnp.concatenate((conv_state[:, :, seq_len:], x.transpose(0, 2, 1)), axis=-1)
     else:
-        x_transposed = x.transpose(0, 2, 1)
-        if conv_state is not None and (reuse_partial_state or has_prefix):
-            new_state = jnp.concatenate(
-                (
-                    conv_state[:, :, seq_len:],
-                    x_transposed,
-                ),
-                axis=-1,
-            )
-        else:
-            new_state = jnp.pad(
-                x_transposed,
-                ((0, 0), (0, 0), (d_conv - seq_len, 0)),
-            )
-
+        new_state = jnp.pad(x.transpose(0, 2, 1), ((0, 0), (0, 0), (d_conv - seq_len, 0)))
     return output, new_state

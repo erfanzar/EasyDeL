@@ -12,58 +12,50 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run one host's share of an eSurge OpenAI-compatible deployment.
-
-Every host of the slice runs :func:`serve` with the same :class:`ServingConfig`. All of them build the engine (the
-model is sharded over the whole slice); the coordination leader then serves HTTP while the others replay its steps
-until it shuts the world down.
-"""
+"""Per-host entry point for multi-host OpenAI-compatible eSurge serving."""
 
 from __future__ import annotations
 
 import contextlib
+import inspect
 import signal
+import socket
+import threading
 import time
 import typing as tp
 from collections.abc import Iterator
 
+from ._common import (
+    cleanup_fronts,
+    has_dp_only_mesh,
+    init_replica_world,
+    plan_replicas_on_mesh,
+    restart_backoff,
+    terminate_processes,
+    zmq_distributed_section,
+)
 from .cluster import public_urls, resolve_bind_host, shared_coordination_token
 from .config import EASYDEL_MESH_AXES, ServingConfig
 from .keys import load_or_create_api_key
 
 ENGINE_SECTIONS = frozenset({"runtime", "cache", "context", "workers", "parsing", "vision"})
 WORKER_SHUTDOWN_WAIT_S = 20.0
-"""How long a worker that got SIGTERM waits for the leader's Shutdown before closing on its own."""
 FRONT_STABLE_S = 300.0
-"""A front that ran this long before exiting is restarted without backoff growth."""
 FRONT_MAX_BACKOFF_S = 60.0
-"""Longest wait between restarts of a front that keeps exiting."""
 FRONT_PROCESSES = 8
-"""Front processes replica 0's leader starts. They share the endpoint port (SO_REUSEPORT, the kernel spreads
-connections) and each routes over every replica, so HTTP, routing and streaming are not bound to one interpreter."""
 REPLICA_ATTACH_INTERVAL_S = 5.0
-"""How often the front retries replicas it has not attached yet (or whose engine died)."""
+_PER_REPLICA_LIMITS = (("runtime", "max_num_seqs"), ("runtime", "max_num_batched_tokens"), ("cache", "max_cache_tokens"))
 
 
 class ShutdownRequested(BaseException):
-    """Raised in the main thread by SIGTERM while serving, so the engine is closed on the way out.
-
-    A ``BaseException`` so ``except Exception`` blocks in loading or serving code cannot swallow it.
-    """
+    """Raised in the main thread by SIGTERM so serving exits cleanly through engine ``close()``."""
 
 
 @contextlib.contextmanager
 def sigterm_raises() -> Iterator[None]:
-    """Turn SIGTERM into :class:`ShutdownRequested` in the main thread while the context is open.
+    """Translate SIGTERM into :class:`ShutdownRequested` while active."""
 
-    Enter it before the engine is built: the engine installs its diagnostic SIGTERM handler only over the default
-    action, so it stays out. Uvicorn captures SIGTERM for its graceful HTTP shutdown and re-raises it afterwards with
-    the previous handler restored; with this handler the leader then leaves ``server.run()`` through an exception and
-    still closes the engine, which tells the workers to stop. With the diagnostic handler the re-raised signal killed
-    the leader before ``close()`` and left every worker replaying until libtpu lost its peer.
-    """
-
-    def _raise(signum: int, frame: tp.Any) -> None:
+    def _raise(signum: int, _frame: tp.Any) -> None:
         raise ShutdownRequested(signal.Signals(signum).name)
 
     previous = signal.signal(signal.SIGTERM, _raise)
@@ -74,36 +66,20 @@ def sigterm_raises() -> Iterator[None]:
 
 
 def _is_auto_pattern(pattern: str | None) -> bool:
-    """Return True when a serving config asks for the model's default quantization pattern."""
     return pattern is None or (isinstance(pattern, str) and pattern.strip().lower() in {"", "auto"})
 
 
 def build_loading_kwargs(
-    config: ServingConfig,
-    text_config: tp.Any | None,
-    *,
-    ed: tp.Any,
-    sharding_axis_dims: tp.Sequence[int] | None = None,
+    config: ServingConfig, text_config: tp.Any | None, *, ed: tp.Any, sharding_axis_dims: tp.Sequence[int] | None = None
 ) -> dict[str, tp.Any]:
-    """Pretrained-loader kwargs for ``config.model``.
-
-    Args:
-        config: The deployment.
-        text_config: The checkpoint's text config, needed only when quantization uses the model's default pattern.
-        ed: The ``easydel`` module (injected so this stays importable without loading JAX in tests).
-        sharding_axis_dims: Mesh dims to load with instead of the deployment's (one dp replica's dims).
-
-    Raises:
-        ValueError: When quantization asks for the model's default pattern and the model has none.
-    """
+    """Build pretrained-loader keyword arguments for ``config.model``."""
     import jax.numpy as jnp
 
     model = config.model
-    dims = tuple(sharding_axis_dims) if sharding_axis_dims is not None else model.sharding_axis_dims
     kwargs: dict[str, tp.Any] = {
         "dtype": jnp.dtype(model.dtype),
         "param_dtype": jnp.dtype(model.param_dtype),
-        "sharding_axis_dims": dims,
+        "sharding_axis_dims": model.sharding_axis_dims if sharding_axis_dims is None else tuple(sharding_axis_dims),
         "sharding_axis_names": EASYDEL_MESH_AXES,
         "auto_shard_model": True,
     }
@@ -134,13 +110,8 @@ def build_engine_sections(
     control_bind_host: str | None,
     enable_request_plane: bool = False,
 ) -> dict[str, tp.Any]:
-    """Per-section eSurge kwargs; adds the ZMQ ``distributed`` section for multi-host worlds or request-plane replicas.
-
-    Raises:
-        ValueError: On an ``esurge`` section eSurge does not accept here.
-    """
-    unknown = sorted(set(config.esurge) - ENGINE_SECTIONS)
-    if unknown:
+    """Build per-section eSurge kwargs, adding ZMQ ``distributed`` for multi-host or replica serving."""
+    if unknown := sorted(set(config.esurge) - ENGINE_SECTIONS):
         raise ValueError(f"`esurge` has unknown sections {unknown}; allowed: {sorted(ENGINE_SECTIONS)}")
     sections = {name: dict(value or {}) for name, value in config.esurge.items()}
     if world_size > 1 or enable_request_plane:
@@ -148,50 +119,26 @@ def build_engine_sections(
             raise ValueError(
                 "a multi-host world or request-plane replica needs a coordination token and a control bind host"
             )
-        sections["distributed"] = {
-            "coordination": "zmq",
-            "distributed_auth_token": token,
-            "distributed_control_port": config.coordination.control_port,
-            "distributed_control_bind_host": control_bind_host,
-            "distributed_heartbeat_timeout_s": config.coordination.heartbeat_timeout_s,
-        }
+        sections["distributed"] = zmq_distributed_section(
+            token, config.coordination.control_port, control_bind_host, config.coordination.heartbeat_timeout_s
+        )
     return sections
 
 
-# Engine limits a deployment states for the whole launch: with dp replicas each replica gets its share.
-_PER_REPLICA_LIMITS = (("runtime", "max_num_seqs"), ("runtime", "max_num_batched_tokens"), ("cache", "max_cache_tokens"))
-
-
 def per_replica_sections(sections: dict[str, tp.Any], replicas: int) -> dict[str, tp.Any]:
-    """Split launch-wide engine limits over ``replicas`` independent engines.
-
-    A dp>1 deployment states rows, batched tokens, token buckets and KV capacity for the whole launch (the rank-major
-    engine splits them over its dp ranks). Run as one engine per dp replica, each engine gets ``1/replicas`` of them,
-    rounded up, so the same config serves the same totals.
-
-    Args:
-        sections: Engine sections as built by :func:`build_engine_sections`.
-        replicas: Number of replicas.
-
-    Returns:
-        New sections; ``sections`` is not modified.
-    """
+    """Split launch-wide engine limits evenly (ceil) across ``replicas`` independent engines."""
     out = {name: dict(value) for name, value in sections.items()}
-
-    def share(value: tp.Any) -> int:
-        return max(1, -(-int(value) // replicas))
-
+    share = lambda v: max(1, -(-int(v) // replicas))  # noqa: E731
     for section, key in _PER_REPLICA_LIMITS:
         if out.get(section, {}).get(key) is not None:
             out[section][key] = share(out[section][key])
-    buckets = out.get("runtime", {}).get("max_num_seq_buckets")
-    if buckets:
+    if buckets := out.get("runtime", {}).get("max_num_seq_buckets"):
         out["runtime"]["max_num_seq_buckets"] = sorted({share(b) for b in buckets})
     return out
 
 
 def replica_dims(config: ServingConfig) -> tuple[int, ...]:
-    """One dp replica's mesh dims: the deployment's dims with ``dp`` collapsed to 1."""
+    """Return ``config.model.sharding_axis_dims`` with ``dp`` collapsed to ``1``."""
     dims = [int(v) for v in config.model.sharding_axis_dims]
     dims[EASYDEL_MESH_AXES.index("dp")] = 1
     return tuple(dims)
@@ -202,13 +149,7 @@ def _log(rank: int, message: str) -> None:
 
 
 def serve(config: ServingConfig, plan: tp.Any | None = None) -> None:
-    """Join the slice, build the engine, and serve (leader) or replay steps (workers) until shutdown.
-
-    With ``dp > 1`` and dp slices that are separate host boxes, every host first leaves the slice world and re-executes
-    the same command inside its replica's own JAX world (``plan`` is then set); see :mod:`.replicas`.
-
-    SIGTERM (``eray tpu job stop``) ends it cleanly on every rank: the engine is closed and the call returns.
-    """
+    """Join the slice, build the eSurge engine, and serve HTTP (leader) or replay steps (workers)."""
     with sigterm_raises():
         try:
             _serve(config, plan)
@@ -216,39 +157,24 @@ def serve(config: ServingConfig, plan: tp.Any | None = None) -> None:
             print(f"[esurge-serving] stopped by {exc}", flush=True)
 
 
-def _replica_port(config: ServingConfig) -> int:
-    """Port of each replica world's JAX coordination service (next to the ZMQ control port)."""
-    return int(config.coordination.control_port) + 1
-
-
 def _split_into_replicas(config: ServingConfig, rank: int, token: str | None, ed: tp.Any) -> None:
-    """In the slice world: re-execute this host inside its dp replica's own JAX world, or return to stay rank-major."""
     dims = tuple(int(v) for v in config.model.sharding_axis_dims)
-    if dims[EASYDEL_MESH_AXES.index("dp")] == 1 or dims[EASYDEL_MESH_AXES.index("pp")] != 1 or not token:
+    if not has_dp_only_mesh(dims, EASYDEL_MESH_AXES) or not token:
         return
     import jax
-    import spectrax as spx
     from jax.experimental import multihost_utils
 
-    from .replicas import plan_replicas, reexec_into_replica
+    from .replicas import reexec_into_replica
 
     if jax.default_backend() != "tpu":
         return
-    mesh = spx.to_jax_mesh(
-        ed.EasyDeLBaseConfig.create_mesh(sharding_axis_dims=dims, sharding_axis_names=EASYDEL_MESH_AXES)
-    )
-    from jax._src.distributed import global_state
-
-    planned = plan_replicas(
-        mesh.devices,
-        mesh.axis_names,
-        process_index=rank,
-        all_devices=jax.devices(),
-        local_devices=jax.local_devices(),
+    planned = plan_replicas_on_mesh(
+        dims,
+        EASYDEL_MESH_AXES,
         address=resolve_bind_host("internal"),
-        client=global_state.client,
-        port=_replica_port(config),
+        port=int(config.coordination.control_port) + 1,
         timeout_s=float(config.coordination.token_timeout_s),
+        ed=ed,
     )
     if planned is None:
         _log(rank, "dp slices are not separate host boxes; keeping one rank-major engine over the whole mesh")
@@ -265,26 +191,75 @@ def _split_into_replicas(config: ServingConfig, rank: int, token: str | None, ed
 
 
 def _terminate_fronts(fronts: tp.Mapping[int, tp.Any], *, timeout_s: float = 10.0) -> None:
-    """Terminate and reap spawned front subprocesses so none stay orphaned holding SO_REUSEPORT."""
-    import subprocess
+    terminate_processes(fronts.values(), timeout_s=timeout_s)
 
-    live = [front for front in fronts.values() if front is not None and front.poll() is None]
-    for front in live:
-        try:
-            front.terminate()
-        except OSError:
-            pass
-    deadline = time.monotonic() + float(timeout_s)
-    for front in live:
-        remaining = max(0.0, deadline - time.monotonic())
-        try:
-            front.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            try:
-                front.kill()
-                front.wait(timeout=5.0)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+
+def _supervise_replica_leader(
+    config: ServingConfig, plan: tp.Any, engine: tp.Any, rank: int, control_host: str | None, token: str | None
+) -> tuple[tp.Any, str, dict[int, tp.Any], bool]:
+    """Run the replica-leader loop, spawning and supervising fronts on replica 0."""
+    _log(rank, f"replica {plan.index} leader serving its request plane on {control_host}")
+    dashboard, front_socket_dir, fronts = None, "", {}
+    started_at: dict[int, float] = {}
+    restarts: dict[int, int] = {}
+    due: dict[int, float] = {}
+    front_plan, spawn_fn, clear_row = plan, None, None
+    try:
+        if plan.spawns_front:
+            import dataclasses
+
+            from easydel.inference.esurge.distributed.routed_engine import clear_shared_inflight_row
+
+            from .dashboard import create_front_socket_dir
+            from .replicas import spawn_front
+
+            spawn_fn, clear_row = spawn_front, clear_shared_inflight_row
+            front_socket_dir = create_front_socket_dir()
+            front_plan = dataclasses.replace(plan, front_socket_dir=front_socket_dir)
+            for idx in range(FRONT_PROCESSES):
+                fronts[idx] = spawn_fn(front_plan, str(token), index=idx)
+                started_at[idx], restarts[idx] = time.monotonic(), 0
+            _log(
+                rank,
+                f"started {len(fronts)} fronts (pids {[f.pid for f in fronts.values()]}) for the OpenAI endpoint over {plan.count} replicas",
+            )
+            dashboard = start_dashboard(config, resolve_bind_host(config.server.host), rank)
+        while getattr(engine, "alive", True):
+            now = time.monotonic()
+            for idx, front in list(fronts.items()):
+                if front is None:
+                    if now >= due[idx] and spawn_fn is not None:
+                        fronts[idx] = spawn_fn(front_plan, str(token), index=idx)
+                        started_at[idx] = time.monotonic()
+                        _log(rank, f"restarted front {idx} (pid {fronts[idx].pid})")
+                    continue
+                if front.poll() is None:
+                    continue
+                lived = now - started_at[idx]
+                restarts[idx], wait = restart_backoff(
+                    lived, restarts[idx], stable_s=FRONT_STABLE_S, max_backoff_s=FRONT_MAX_BACKOFF_S
+                )
+                _log(
+                    rank,
+                    f"front {idx} (pid {front.pid}) exited with code {front.returncode} after {lived:.0f}s; restarting it in {wait:.0f}s",
+                )
+                if front_socket_dir and clear_row is not None:
+                    clear_row(front_socket_dir, idx, FRONT_PROCESSES, expected_pid=front.pid)
+                fronts[idx], due[idx] = None, now + wait
+            time.sleep(1.0)
+    except BaseException:
+        cleanup_fronts(dashboard, fronts, front_socket_dir)
+        raise
+
+    if front_socket_dir and clear_row is not None:
+        for idx, front in list(fronts.items()):
+            if front is not None and front.poll() is not None:
+                clear_row(front_socket_dir, idx, FRONT_PROCESSES, expected_pid=front.pid)
+                fronts[idx] = None
+    keep_alive = any(f is not None and f.poll() is None for f in fronts.values())
+    suffix = "leaving running fronts up to serve remaining replicas" if keep_alive else "exiting leader loop"
+    _log(rank, f"replica {plan.index} engine is no longer alive; {suffix}")
+    return dashboard, front_socket_dir, fronts, keep_alive
 
 
 def _serve(config: ServingConfig, plan: tp.Any | None = None) -> None:
@@ -295,45 +270,36 @@ def _serve(config: ServingConfig, plan: tp.Any | None = None) -> None:
     import jax
 
     if plan is not None:
-        # Inside a dp replica: its own JAX world, joined before anything touches the TPU backend.
-        jax.distributed.initialize(
-            plan.coordinator,
-            plan.num_processes,
-            plan.rank,
-            initialization_timeout=int(config.coordination.token_timeout_s),
-            coordinator_bind_address=plan.coordinator,  # the replica leader's internal address, not every interface
-        )
+        init_replica_world(plan, config.coordination.token_timeout_s)
 
-    import easydel as ed  # joins the multi-host JAX world (TPU slices are detected from GCE metadata)
+    import easydel as ed
     from easydel.utils.compilation_cache import cache_namespace, configure_compilation_cache
 
     configure_compilation_cache(cache_namespace(config.model.checkpoint), explicit=config.compilation_cache_dir)
-
-    world_size = int(jax.process_count())
-    rank = int(jax.process_index())
+    world_size, rank = int(jax.process_count()), int(jax.process_index())
     is_leader = rank == 0
     tag = "" if plan is None else f" (dp replica {plan.index} of {plan.count})"
     _log(rank, f"joined world of {world_size} processes{tag}; easydel {ed.__version__} from {ed.__file__}")
 
     token = control_host = None
     if plan is not None:
-        token = plan.read_token()
-        control_host = resolve_bind_host(config.coordination.bind_host)
+        token, control_host = plan.read_token(), resolve_bind_host(config.coordination.bind_host)
     elif world_size > 1:
         token = shared_coordination_token(
             config.coordination.control_port, is_leader=is_leader, timeout_s=config.coordination.token_timeout_s
         )
         control_host = resolve_bind_host(config.coordination.bind_host)
-        _split_into_replicas(config, rank, token, ed)  # returns only when the launch stays one rank-major engine
+        _split_into_replicas(config, rank, token, ed)
 
-    profiles = is_leader if plan is None else (plan.spawns_front and is_leader)
-    if profiles and config.server.profiler_port is not None:
+    if (is_leader if plan is None else (plan.spawns_front and is_leader)) and config.server.profiler_port is not None:
         jax.profiler.start_server(config.server.profiler_port)
         _log(rank, f"JAX profiler server on port {config.server.profiler_port}")
 
-    text_config = None
-    if config.model.quantization is not None and _is_auto_pattern(config.model.quantization.pattern):
-        text_config = ed.AutoEasyDeLConfig.from_pretrained(config.model.checkpoint).get_text_config()
+    text_config = (
+        ed.AutoEasyDeLConfig.from_pretrained(config.model.checkpoint).get_text_config()
+        if config.model.quantization is not None and _is_auto_pattern(config.model.quantization.pattern)
+        else None
+    )
     sections = build_engine_sections(
         config,
         world_size=world_size,
@@ -341,103 +307,33 @@ def _serve(config: ServingConfig, plan: tp.Any | None = None) -> None:
         control_bind_host=control_host,
         enable_request_plane=(plan is not None),
     )
-    if plan is None:
-        loading = build_loading_kwargs(config, text_config, ed=ed)
-    else:
-        loading = build_loading_kwargs(config, text_config, ed=ed, sharding_axis_dims=replica_dims(config))
+    loading = build_loading_kwargs(
+        config, text_config, ed=ed, sharding_axis_dims=None if plan is None else replica_dims(config)
+    )
+    if plan is not None:
         sections = per_replica_sections(sections, plan.count)
     engine = ed.eSurge(
-        model=config.model.checkpoint,
-        processor=config.model.tokenizer_source,
-        loading_kwargs=loading,
-        **sections,
+        model=config.model.checkpoint, processor=config.model.tokenizer_source, loading_kwargs=loading, **sections
     )
     _log(rank, f"engine ready in {time.monotonic() - started:.1f}s (leader={engine.is_coordination_leader})")
     if plan is not None and engine.is_coordination_leader:
-        table = getattr(getattr(engine, "runner", None), "step_time_table", None)
-        if table:
-            steps = {t: round(ms, 3) for t, ms in table.items()}
-            _log(rank, f"replica {plan.index} model-step ms per token bucket: {steps}")
-    dashboard = None
-    front_socket_dir = ""
-    fronts: dict[int, tp.Any] = {}
-    keep_fronts_alive = False
+        if table := getattr(getattr(engine, "runner", None), "step_time_table", None):
+            _log(
+                rank,
+                f"replica {plan.index} model-step ms per token bucket: { {t: round(ms, 3) for t, ms in table.items()} }",
+            )
+
+    dashboard, front_socket_dir, fronts, keep_alive = None, "", {}, False
     try:
         if plan is not None and engine.is_coordination_leader:
-            # A replica leader: the front's router reaches its engine over its request plane.
-            _log(rank, f"replica {plan.index} leader serving its request plane on {control_host}")
-            started_at: dict[int, float] = {}
-            restarts: dict[int, int] = {}
-            due: dict[int, float] = {}
-            front_plan = plan
-            if plan.spawns_front:
-                import dataclasses
-
-                from .dashboard import create_front_socket_dir
-                from .replicas import spawn_front
-
-                # The fronts' private metrics sockets: a fresh owner-only directory, handed to them in their plan.
-                front_socket_dir = create_front_socket_dir()
-                front_plan = dataclasses.replace(plan, front_socket_dir=front_socket_dir)
-                for index in range(FRONT_PROCESSES):
-                    fronts[index] = spawn_front(front_plan, str(token), index=index)
-                    started_at[index], restarts[index] = time.monotonic(), 0
-                pids = [f.pid for f in fronts.values()]
-                _log(
-                    rank,
-                    f"started {len(fronts)} fronts (pids {pids}) for the OpenAI endpoint over {plan.count} replicas",
-                )
-                # The fronts share this host and port; the dashboard reads their merged /metrics.
-                dashboard = start_dashboard(config, resolve_bind_host(config.server.host), rank)
-            while getattr(engine, "alive", True):
-                now = time.monotonic()
-                for index, front in list(fronts.items()):
-                    if front is None:
-                        if now >= due[index]:
-                            fronts[index] = spawn_front(front_plan, str(token), index=index)
-                            started_at[index] = time.monotonic()
-                            _log(rank, f"restarted front {index} (pid {fronts[index].pid})")
-                        continue
-                    if front.poll() is None:
-                        continue
-                    # A front holds no engine state: restart it instead of taking this replica down with it.
-                    lived = now - started_at[index]
-                    restarts[index] = 0 if lived > FRONT_STABLE_S else restarts[index] + 1
-                    wait = min(FRONT_MAX_BACKOFF_S, 2.0 ** restarts[index])
-                    _log(
-                        rank,
-                        f"front {index} (pid {front.pid}) exited with code {front.returncode} after {lived:.0f}s; "
-                        f"restarting it in {wait:.0f}s",
-                    )
-                    if front_socket_dir:
-                        from easydel.inference.esurge.distributed.routed_engine import clear_shared_inflight_row
-
-                        clear_shared_inflight_row(front_socket_dir, index, FRONT_PROCESSES, expected_pid=front.pid)
-                    fronts[index], due[index] = None, now + wait
-                time.sleep(1.0)
-            # Engine stopped/died (not SIGTERM). Keep already-running fronts decoupled per replicas.py so they
-            # continue routing to the remaining healthy replicas, and preserve front_socket_dir for their /metrics.
-            if front_socket_dir:
-                from easydel.inference.esurge.distributed.routed_engine import clear_shared_inflight_row
-
-                for index, front in list(fronts.items()):
-                    if front is not None and front.poll() is not None:
-                        clear_shared_inflight_row(front_socket_dir, index, FRONT_PROCESSES, expected_pid=front.pid)
-                        fronts[index] = None
-            if any(front is not None and front.poll() is None for front in fronts.values()):
-                keep_fronts_alive = True
-                _log(
-                    rank,
-                    f"replica {plan.index} engine is no longer alive; leaving running fronts up to serve remaining replicas",
-                )
-            else:
-                _log(rank, f"replica {plan.index} engine is no longer alive; exiting leader loop")
+            dashboard, front_socket_dir, fronts, keep_alive = _supervise_replica_leader(
+                config, plan, engine, rank, control_host, token
+            )
             return
         if not engine.is_coordination_leader:
             try:
                 engine.wait_for_shutdown()
             except ShutdownRequested:
-                # `eray tpu job stop` signals every host at once; let the leader's Shutdown arrive before closing.
                 _log(rank, f"SIGTERM; waiting up to {WORKER_SHUTDOWN_WAIT_S:.0f}s for the leader's shutdown")
                 engine.wait_for_shutdown(timeout=WORKER_SHUTDOWN_WAIT_S)
                 raise
@@ -445,34 +341,19 @@ def _serve(config: ServingConfig, plan: tp.Any | None = None) -> None:
             return
         _serve_http(config, engine, rank, ed)
     finally:
-        if dashboard is not None:
-            dashboard.stop()
-        if fronts and not keep_fronts_alive:
-            _terminate_fronts(fronts)
-        if front_socket_dir and not keep_fronts_alive:
-            import shutil
-
-            shutil.rmtree(front_socket_dir, ignore_errors=True)
+        cleanup_fronts(dashboard, fronts, front_socket_dir, keep_fronts_alive=keep_alive)
         engine.close()
 
 
 def _serve_front(config: ServingConfig, plan: tp.Any) -> None:
-    """The front of a dp>1 launch: host-only, a router over every replica's request plane, the OpenAI endpoint.
-
-    Started by replica 0's leader with JAX on the host CPU and no distributed world, so it never touches the TPU.
-    """
     import easydel as ed
 
-    token = plan.read_token()
-    tag = f"front {plan.front_index}"
+    token, tag = plan.read_token(), f"front {plan.front_index}"
     _log(0, f"{tag} of {plan.count} dp replicas (host-only); easydel {ed.__version__} from {ed.__file__}")
 
-    def _front_router_factory(
-        members: list[tp.Any],
-        *,
-        planned_members: int | None = None,
-        member_ids: tp.Sequence[int] | None = None,
-    ) -> tp.Any:
+    def _router_factory(
+        members: list[tp.Any], *, planned_members: int | None = None, member_ids: tp.Sequence[int] | None = None
+    ):
         from easydel.inference.esurge.distributed.routed_engine import RoutedEngine
 
         return RoutedEngine(
@@ -489,7 +370,7 @@ def _serve_front(config: ServingConfig, plan: tp.Any) -> None:
         replica_candidates(plan),
         connect=_replica_connector(config, token),
         log=lambda m: _log(0, f"{tag}: {m}"),
-        router_factory=_front_router_factory,
+        router_factory=_router_factory,
     )
     routed = None
     try:
@@ -498,22 +379,17 @@ def _serve_front(config: ServingConfig, plan: tp.Any) -> None:
         _serve_http(config, routed, 0, ed, front=(plan.front_index, FRONT_PROCESSES, plan.front_socket_dir))
     finally:
         attacher.stop()
-        router = routed or attacher.router
-        if router is not None:
+        if (router := routed or attacher.router) is not None:
             router.close()
 
 
 def replica_candidates(plan: tp.Any) -> tuple[tuple[str, ...], ...]:
-    """Every host that may lead each replica's engine, by replica index (planned rank 0 first)."""
-    if plan.hosts:
-        return tuple(tuple(h) for h in plan.hosts)
-    return tuple((leader,) for leader in plan.leaders)
+    """Return candidate leader hosts per replica index (planned rank 0 first)."""
+    return tuple(tuple(h) for h in plan.hosts) if plan.hosts else tuple((leader,) for leader in plan.leaders)
 
 
 def port_open(addr: str, port: int, timeout_s: float = 1.0) -> bool:
-    """Whether something accepts TCP connections on ``addr:port`` (a cheap check before a request-plane handshake)."""
-    import socket
-
+    """Return ``True`` if ``addr:port`` accepts a TCP connection within ``timeout_s``."""
     try:
         with socket.create_connection((addr, int(port)), timeout=timeout_s):
             return True
@@ -522,7 +398,6 @@ def port_open(addr: str, port: int, timeout_s: float = 1.0) -> bool:
 
 
 def _checkpoint_model_type(checkpoint: str | None) -> str | None:
-    """The checkpoint's (text) ``model_type``, the parser auto-detection hint; ``None`` when it cannot be read."""
     if not checkpoint:
         return None
     try:
@@ -532,11 +407,6 @@ def _checkpoint_model_type(checkpoint: str | None) -> str | None:
     except Exception as exc:
         _log(0, f"could not read the checkpoint's model_type for parser auto-detection: {exc!r}")
         return None
-
-
-def _served_model_type(config: ServingConfig) -> str | None:
-    """The checkpoint's (text) ``model_type``, the parser auto-detection hint; ``None`` when it cannot be read."""
-    return _checkpoint_model_type(config.model.checkpoint)
 
 
 def make_replica_connector(
@@ -549,14 +419,13 @@ def make_replica_connector(
     model_type: str | None = None,
     connect_timeout_s: float = 10.0,
 ) -> tp.Callable[[str], tp.Any]:
-    """Build a request-plane connector with fast TCP probing and tool/reasoning parser forwarding."""
+    """Build a request-plane connector with TCP pre-check and parser forwarding."""
     from easydel.inference.esurge.distributed.remote_engine import RemoteEngineHandle
     from easydel.inference.esurge.distributed.request_plane import RequestPlaneUnavailable
 
     port = int(control_port)
 
     def connect(addr: str) -> tp.Any:
-        # Only a replica's engine leader listens on the control port; skip the others without a handshake wait.
         if not port_open(addr, port):
             raise RequestPlaneUnavailable(f"nothing listening on {addr}:{port}")
         return RemoteEngineHandle(
@@ -576,74 +445,48 @@ def make_replica_connector(
 def elarge_replica_connector(
     cfg: tp.Mapping[str, tp.Any], *, control_port: int, token: str
 ) -> tp.Callable[[str], tp.Any]:
-    """Open a request-plane client for an eLarge ``build_esurge(cfg)`` DP-replica launch."""
+    """Build a request-plane connector for an eLarge ``build_esurge(cfg)`` DP-replica launch."""
     from easydel.infra.elarge.builders import normalize_esurge_sections
 
     model = cfg.get("model") or {}
     checkpoint = model.get("name_or_path")
-    tokenizer_source = model.get("tokenizer") or checkpoint
-    sections = normalize_esurge_sections(cfg.get("esurge"))
-    parsing = dict(sections.get("parsing") or {})
-    model_type = model.get("model_type") or _checkpoint_model_type(checkpoint)
+    parsing = dict(normalize_esurge_sections(cfg.get("esurge")).get("parsing") or {})
     return make_replica_connector(
         control_port=control_port,
         token=token,
-        tokenizer_source=tokenizer_source,
+        tokenizer_source=model.get("tokenizer") or checkpoint,
         tool_parser=parsing.get("tool_parser"),
         reasoning_parser=parsing.get("reasoning_parser"),
-        model_type=model_type,
+        model_type=model.get("model_type") or _checkpoint_model_type(checkpoint),
     )
 
 
 def _replica_connector(config: ServingConfig, token: str) -> tp.Callable[[str], tp.Any]:
-    """Open a request-plane client to one replica leader; raises ``RequestPlaneUnavailable`` while it is not up."""
-    # The front renders every reply itself, so it runs the same tool/reasoning parsers the engines would.
     parsing = dict(config.esurge.get("parsing") or {})
-    model_type = _served_model_type(config)
     return make_replica_connector(
         control_port=config.coordination.control_port,
         token=token,
         tokenizer_source=config.model.tokenizer_source,
         tool_parser=parsing.get("tool_parser"),
         reasoning_parser=parsing.get("reasoning_parser"),
-        model_type=model_type,
+        model_type=_checkpoint_model_type(config.model.checkpoint),
     )
 
 
 def _accepts_kwarg(fn: tp.Any, name: str) -> bool:
-    """Return whether ``fn`` accepts ``name`` as a keyword argument."""
-    import inspect
-
     try:
-        parameters = inspect.signature(fn).parameters.values()
+        params = inspect.signature(fn).parameters.values()
     except (TypeError, ValueError):
         return False
-    for param in parameters:
-        if param.kind == inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == name and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        or (p.name == name and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY))
+        for p in params
+    )
 
 
 class ReplicaAttacher:
-    """Builds the front's router from the replicas that are up, and keeps attaching the rest.
-
-    The front serves as soon as one replica answers. Replicas still compiling (or restarting after a failure) are
-    attached in the background when their request plane comes up, so one slow or dead replica never holds the
-    endpoint down; a replica whose engine died is re-attached in its slot when it comes back.
-
-    Args:
-        leaders: By replica index, the address of its engine leader, or every address that may lead it (tried in
-            order; the first that answers is attached).
-        connect: Opens a client to one leader; raises ``RequestPlaneUnavailable`` while it is not up.
-        log: Progress logger.
-        interval_s: Wait between attach rounds.
-        router_factory: Builds the router from the first attached member; defaults to ``RoutedEngine``.
-    """
+    """Attach available DP replica leaders to a ``RoutedEngine`` and re-attach returning replicas."""
 
     def __init__(
         self,
@@ -654,29 +497,19 @@ class ReplicaAttacher:
         interval_s: float = REPLICA_ATTACH_INTERVAL_S,
         router_factory: tp.Callable[..., tp.Any] | None = None,
     ) -> None:
-        import threading
-
-        self.candidates = tuple((entry,) if isinstance(entry, str) else tuple(entry) for entry in leaders)
-        # The address each replica was last attached at (its first candidate until then).
+        self.candidates = tuple((e,) if isinstance(e, str) else tuple(e) for e in leaders)
         self.leaders = [c[0] for c in self.candidates]
-        self._router_factory = router_factory
-        self._connect = connect
-        self._log = log
+        self._router_factory, self._connect, self._log = router_factory, connect, log
         self._interval_s = float(interval_s)
-        self._slots: dict[int, int] = {}  # replica index -> router member index
+        self._slots: dict[int, int] = {}
         self.router: tp.Any | None = None
-        self._stop = threading.Event()
-        self._state_lock = threading.Lock()
-        self._thread: threading.Thread | None = None
+        self._stop, self._state_lock, self._thread = threading.Event(), threading.Lock(), None
 
     @staticmethod
     def _close_handle(handle: tp.Any) -> None:
-        close = getattr(handle, "close", None)
-        if close is not None:
-            try:
+        if (close := getattr(handle, "close", None)) is not None:
+            with contextlib.suppress(Exception):
                 close()
-            except Exception:
-                pass
 
     def _try(self, index: int) -> tp.Any | None:
         from easydel.inference.esurge.distributed.request_plane import RequestPlaneError, RequestPlaneUnavailable
@@ -689,7 +522,6 @@ class ReplicaAttacher:
             except RequestPlaneUnavailable:
                 continue
             except RequestPlaneError as exc:
-                # Up but refusing (its world failed and the process has not exited yet): try again next round.
                 self._log(f"replica {index} at {addr} refused: {exc}")
                 continue
             if self._stop.is_set():
@@ -699,10 +531,43 @@ class ReplicaAttacher:
             return handle
         return None
 
-    def attach_round(self) -> int:
-        """Try every replica that is not attached or whose engine died once; returns how many were attached."""
+    def _install_member_locked(self, index: int, slot: int | None, old: tp.Any, handle: tp.Any) -> tp.Any | None:
         from easydel.inference.esurge.distributed.routed_engine import RoutedEngine
 
+        owned_by_router, created_router = False, None
+        try:
+            if self.router is None:
+                factory = self._router_factory or RoutedEngine
+                if _accepts_kwarg(factory, "member_ids"):
+                    router = factory([handle], planned_members=len(self.leaders), member_ids=[index])
+                else:
+                    router = factory([handle], planned_members=len(self.leaders))
+                    created_router, owned_by_router = router, True
+                    if hasattr(router, "set_member_id"):
+                        router.set_member_id(0, index)
+                self.router, self._slots[index] = router, 0
+                return None
+            if slot is None:
+                if _accepts_kwarg(self.router.add_member, "member_id"):
+                    new_slot = self.router.add_member(handle, member_id=index)
+                else:
+                    new_slot = self.router.add_member(handle)
+                    owned_by_router, self._slots[index] = True, new_slot
+                    if hasattr(self.router, "set_member_id"):
+                        self.router.set_member_id(new_slot, index)
+                self._slots[index] = new_slot
+                return None
+            self.router.replace_member(slot, handle)
+            return old
+        except BaseException:
+            if created_router is not None:
+                self._close_handle(created_router if getattr(created_router, "close", None) is not None else handle)
+            elif not owned_by_router:
+                self._close_handle(handle)
+            raise
+
+    def attach_round(self) -> int:
+        """Probe every unattached or dead replica once and return the number attached."""
         attached = 0
         for index in range(len(self.leaders)):
             if self._stop.is_set():
@@ -711,51 +576,10 @@ class ReplicaAttacher:
             old = None if slot is None or self.router is None else self.router.members[slot]
             if old is not None and getattr(old, "alive", True):
                 continue
-            handle = self._try(index)
-            if handle is None:
+            if (handle := self._try(index)) is None:
                 continue
-            to_close = None
             with self._state_lock:
-                if self._stop.is_set():
-                    to_close = handle
-                else:
-                    owned_by_router = False
-                    created_router = None
-                    try:
-                        if self.router is None:
-                            factory = self._router_factory or RoutedEngine
-                            if _accepts_kwarg(factory, "member_ids"):
-                                router = factory([handle], planned_members=len(self.leaders), member_ids=[index])
-                            else:
-                                router = factory([handle], planned_members=len(self.leaders))
-                                created_router = router
-                                owned_by_router = True
-                                if hasattr(router, "set_member_id"):
-                                    router.set_member_id(0, index)
-                            self.router = router
-                            self._slots[index] = 0
-                        elif slot is None:
-                            if _accepts_kwarg(self.router.add_member, "member_id"):
-                                new_slot = self.router.add_member(handle, member_id=index)
-                            else:
-                                new_slot = self.router.add_member(handle)
-                                owned_by_router = True
-                                self._slots[index] = new_slot
-                                if hasattr(self.router, "set_member_id"):
-                                    self.router.set_member_id(new_slot, index)
-                            self._slots[index] = new_slot
-                        else:
-                            self.router.replace_member(slot, handle)
-                            to_close = old
-                    except BaseException:
-                        if created_router is not None:
-                            if getattr(created_router, "close", None) is not None:
-                                self._close_handle(created_router)
-                            else:
-                                self._close_handle(handle)
-                        elif not owned_by_router:
-                            self._close_handle(handle)
-                        raise
+                to_close = handle if self._stop.is_set() else self._install_member_locked(index, slot, old, handle)
             if to_close is handle:
                 self._close_handle(handle)
                 break
@@ -767,9 +591,8 @@ class ReplicaAttacher:
         return attached
 
     def wait_for_first(self) -> tp.Any:
-        """Block until at least one replica is attached; returns the router."""
-        started = time.monotonic()
-        last_note = started
+        """Block until at least one replica attaches and return the router."""
+        started = last_note = time.monotonic()
         while self.router is None:
             self.attach_round()
             if self.router is None:
@@ -780,8 +603,7 @@ class ReplicaAttacher:
         return self.router
 
     def start(self) -> None:
-        """Keep attaching missing and dead replicas in the background."""
-        import threading
+        """Start the background attach loop."""
 
         def _loop() -> None:
             while not self._stop.wait(self._interval_s):
@@ -794,18 +616,16 @@ class ReplicaAttacher:
         self._thread.start()
 
     def stop(self) -> None:
+        """Signal shutdown and join the background attach thread."""
         with self._state_lock:
             self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=30.0)
 
 
-def reuse_port_socket(host: str, port: int) -> tp.Any:
-    """A listening TCP socket on ``host:port`` that other processes may bind too (SO_REUSEPORT)."""
-    import socket
-
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    sock = socket.socket(family, socket.SOCK_STREAM)
+def reuse_port_socket(host: str, port: int) -> socket.socket:
+    """Create a listening TCP socket on ``host:port`` with ``SO_REUSEADDR`` and ``SO_REUSEPORT``."""
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
@@ -818,19 +638,8 @@ def reuse_port_socket(host: str, port: int) -> tp.Any:
 
 
 def _serve_http(
-    config: ServingConfig,
-    engine: tp.Any,
-    rank: int,
-    ed: tp.Any,
-    *,
-    front: tuple[int, int, str] | None = None,
+    config: ServingConfig, engine: tp.Any, rank: int, ed: tp.Any, *, front: tuple[int, int, str] | None = None
 ) -> None:
-    """Serve the OpenAI endpoint over ``engine``.
-
-    ``front=(index, count, socket_dir)`` marks dp front ``index`` of ``count``: it shares the port with the others,
-    answers its peers on a private unix socket in ``socket_dir``, and its ``/metrics`` covers every front. Otherwise
-    this process owns the endpoint alone and also keeps the dashboard running (``server.dashboard``).
-    """
     key, created = load_or_create_api_key(config.server.api_key_path)
     name = config.model.served_name or engine.esurge_name
     server = ed.eSurgeApiServer(
@@ -842,11 +651,10 @@ def _serve_http(
     )
     metadata = server.auth_manager.create_api_key(raw_key=key, name=config.server.key_name, created_by="serving")
     host = resolve_bind_host(config.server.host)
-    urls = public_urls(host, config.server.port)
     _log(
         rank,
         f"READY model={name} key_id={metadata.key_id} key_file={config.server.api_key_path} "
-        f"({'created' if created else 'existing'}) urls={urls}",
+        f"({'created' if created else 'existing'}) urls={public_urls(host, config.server.port)}",
     )
     if front is None:
         dashboard = start_dashboard(config, host, rank)
@@ -856,6 +664,7 @@ def _serve_http(
             if dashboard is not None:
                 dashboard.stop()
         return
+
     import asyncio
 
     import uvicorn
@@ -869,14 +678,12 @@ def _serve_http(
     index, count, socket_dir = front
     listeners: list[tp.Any] = []
     try:
-        sock = reuse_port_socket(host, config.server.port)
-        listeners.append(sock)
+        listeners.append(reuse_port_socket(host, config.server.port))
         if socket_dir:
             own_socket = front_socket_path(socket_dir, index)
             listeners.append(bind_unix_socket(own_socket))
             peers = [front_socket_path(socket_dir, i) for i in range(count)]
         else:
-            # A leader that handed over no socket directory: serve, with /metrics covering this front only.
             _log(0, f"front {index}: no private socket directory in the plan; /metrics covers this front only")
             own_socket, peers = "", []
         engine_name = engine.esurge_name
@@ -893,37 +700,31 @@ def _serve_http(
             request_rows=request_rows,
             window_seconds=_METRICS_WINDOW_S,
         )
-        try:
+        with contextlib.suppress(ImportError):
             import uvloop
 
             asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-        except ImportError:
-            pass
-        uv_config = uvicorn.Config(
-            app,
-            log_level=config.server.log_level,
-            timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
-            server_header=False,
-            date_header=True,
-        )
-        uvicorn.Server(uv_config).run(sockets=listeners)
+        uvicorn.Server(
+            uvicorn.Config(
+                app,
+                log_level=config.server.log_level,
+                timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
+                server_header=False,
+                date_header=True,
+            )
+        ).run(sockets=listeners)
     finally:
         for listener in listeners:
-            try:
+            with contextlib.suppress(OSError):
                 listener.close()
-            except OSError:
-                pass
 
 
 def start_dashboard(config: ServingConfig, host: str, rank: int) -> tp.Any:
-    """Start the dashboard supervisor unless ``server.dashboard`` is false; returns it (or ``None``)."""
+    """Start the dashboard supervisor unless ``server.dashboard`` is false."""
     if not config.server.dashboard:
         return None
     from .dashboard import DashboardSupervisor
 
     return DashboardSupervisor(
-        host=host,
-        port=config.server.dashboard_port,
-        endpoint_port=config.server.port,
-        log=lambda message: _log(rank, message),
+        host=host, port=config.server.dashboard_port, endpoint_port=config.server.port, log=lambda m: _log(rank, m)
     ).start()

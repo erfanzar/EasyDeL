@@ -12,21 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PIL-free image preprocessing for DeepSeek-V4.1 vision-language serving.
-
-Port of DeepSeek's reference ``inference/image_processor.py`` working on NumPy ``uint8 [H, W, 3]`` arrays. An image
-becomes an ``n_vit_h x n_vit_w`` patch grid for the ViT and an ``n_llm_h x n_llm_w`` token grid after the aligner's
-3x3 downsample; the language model sees
-
-    [IMAGE_START] + ([IMAGE] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h + [IMAGE_END]
-
-with ``image_token_id`` at every one of those positions in ``input_ids`` and the real role carried by ``token_types``.
-Engram hashing must treat every span position as dead (``dead_mask = token_types >= 0``).
-
-Deviation from the reference: the resize uses bilinear sampling (PIL's ``ImageOps.pad`` uses bicubic) and patches stay
-float32 (the reference casts to bfloat16); the grid planning, padding colour, normalisation and patch layout are
-identical, so token counts, spans and grids match the reference exactly while pixel values differ by resampling noise.
-"""
+"""PIL-free image preprocessing and placeholder expansion for DeepSeek-V4.1 vision-language serving."""
 
 from __future__ import annotations
 
@@ -49,15 +35,7 @@ _PAD_COLOR = 127
 
 @dataclasses.dataclass(frozen=True)
 class DeepseekV41ImageSpec:
-    """Static image-preprocessing parameters (``DeepseekV41Config.vision_params()``).
-
-    Attributes:
-        patch_size: ViT patch side in pixels.
-        downsample_ratio: Aligner fold size ``r`` (a ``r x r`` patch block becomes one LLM token).
-        max_image_tokens: Upper bound of LLM tokens one image span may occupy (delimiters included).
-        min_pixels: Images with fewer pixels are scaled up to at least this many.
-        max_wh_ratio: Optional width/height clamp; wider images are stretched instead of padded.
-    """
+    """Static image-preprocessing parameters from ``DeepseekV41Config.vision_params()``."""
 
     patch_size: int = 14
     downsample_ratio: int = 3
@@ -67,14 +45,7 @@ class DeepseekV41ImageSpec:
 
     @classmethod
     def from_config(cls, config: tp.Any) -> DeepseekV41ImageSpec:
-        """Build the spec from a :class:`DeepseekV41Config` with an enabled vision tower.
-
-        Args:
-            config: Config exposing ``vision_params()``.
-
-        Returns:
-            The spec.
-        """
+        """Build the spec from a vision-enabled :class:`DeepseekV41Config`."""
         params = config.vision_params()
         ratio = params.get("max_wh_ratio")
         return cls(
@@ -88,14 +59,7 @@ class DeepseekV41ImageSpec:
 
 @dataclasses.dataclass(frozen=True)
 class PreparedImage:
-    """One preprocessed image.
-
-    Attributes:
-        patches: ``float32 [n_vit_h * n_vit_w, 3, patch, patch]`` in row-major patch order, normalised to ``[-1, 1]``.
-        grid: ``(n_vit_h, n_vit_w)`` ViT patch grid.
-        llm_grid: ``(n_llm_h, n_llm_w)`` token grid after the aligner.
-        token_types: ``int64 [num_image_tokens]`` span layout (``START, (IMAGE*w, NEW_LINE)*h, END``).
-    """
+    """One preprocessed image: normalized patches, ViT/LLM grids, and span token types."""
 
     patches: np.ndarray
     grid: tuple[int, int]
@@ -135,16 +99,7 @@ def solve_resize_ratio(
 
 
 def plan_image_grid(width: int, height: int, spec: DeepseekV41ImageSpec) -> tuple[int, int, int, int]:
-    """Resize plan for an image of the given original size (pure function).
-
-    Args:
-        width: Original width in pixels.
-        height: Original height in pixels.
-        spec: Preprocessing parameters.
-
-    Returns:
-        ``(n_llm_h, n_llm_w, best_height, best_width)``; the pixel size is a multiple of ``patch_size``.
-    """
+    """Return ``(n_llm_h, n_llm_w, best_height, best_width)`` resize plan for an image."""
     p = spec.patch_size
     if spec.max_wh_ratio is not None and width > height * spec.max_wh_ratio:
         width = height * spec.max_wh_ratio
@@ -204,18 +159,7 @@ def _pad_to(image: np.ndarray, height: int, width: int) -> np.ndarray:
 
 
 def preprocess_image(image: np.ndarray, spec: DeepseekV41ImageSpec) -> PreparedImage:
-    """Resize, pad, normalise and patchify one image.
-
-    Args:
-        image: ``uint8 [H, W, 3]`` RGB array (grayscale ``[H, W]`` / RGBA are rejected, convert first).
-        spec: Preprocessing parameters.
-
-    Returns:
-        The :class:`PreparedImage`.
-
-    Raises:
-        ValueError: On an array that is not ``uint8 [H, W, 3]`` or has an empty side.
-    """
+    """Resize, pad, normalize to ``[-1, 1]``, and patchify a ``uint8 [H, W, 3]`` RGB image."""
     image = np.asarray(image)
     if image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8:
         raise ValueError(f"image must be uint8 [H, W, 3]; got shape {image.shape} dtype {image.dtype}.")
@@ -246,22 +190,7 @@ def expand_image_placeholders(
     spec: DeepseekV41ImageSpec,
     image_token_id: int,
 ) -> tuple[list[int], np.ndarray, list[PreparedImage]]:
-    """Expand every ``image_token_id`` placeholder of a tokenized prompt into its image span.
-
-    Args:
-        prompt_token_ids: Tokenized prompt holding exactly one ``image_token_id`` per image.
-        images: ``uint8 [H, W, 3]`` arrays, consumed in order of appearance.
-        spec: Preprocessing parameters.
-        image_token_id: ``config.image_token_id``.
-
-    Returns:
-        ``(token_ids, token_types, prepared)``: expanded ids (span positions carry ``image_token_id``), ``int64``
-        token types (``-1`` text) of the same length, and the preprocessed images in order. The engram dead mask is
-        ``token_types >= 0``.
-
-    Raises:
-        ValueError: If the number of placeholders differs from the number of images.
-    """
+    """Expand every ``image_token_id`` placeholder into its image token span and prepared images."""
     placeholders = sum(1 for token in prompt_token_ids if int(token) == int(image_token_id))
     if placeholders != len(images):
         raise ValueError(f"Found {placeholders} image tokens but got {len(images)} images.")
@@ -282,20 +211,7 @@ def expand_image_placeholders(
 
 
 def image_span_bounds(token_types: np.ndarray) -> list[tuple[int, int]]:
-    """Half-open ``(start, end)`` position ranges of each image span in a ``[S]`` token-type row.
-
-    A span begins at ``IMAGE_START`` and ends after ``IMAGE_END``; the prefill chunking rule is that no chunk boundary
-    may fall strictly inside any returned range.
-
-    Args:
-        token_types: ``int [S]`` token types.
-
-    Returns:
-        One ``(start, end)`` per span, in order.
-
-    Raises:
-        ValueError: On a malformed span (missing start / end).
-    """
+    """Return half-open ``(start, end)`` ranges for each image span in ``token_types``."""
     types = np.asarray(token_types)
     bounds: list[tuple[int, int]] = []
     starts = np.flatnonzero(types == TOKEN_TYPE_IMAGE_START)
@@ -309,15 +225,7 @@ def image_span_bounds(token_types: np.ndarray) -> list[tuple[int, int]]:
 
 @dataclasses.dataclass(frozen=True)
 class ExpandedImagePrompt:
-    """A prompt with its image placeholders expanded.
-
-    Attributes:
-        token_ids: Expanded prompt ids (every span position carries ``image_token_id``).
-        token_types: ``int64 [len(token_ids)]`` token types (``-1`` text, ``0..3`` span positions).
-        spans: Half-open ``(start, stop)`` position range of each image span.
-        features: One eSurge ``MultiModalFeature`` per image (patches, ``[[1, n_vit_h, n_vit_w]]`` grid, placeholder
-            range = the span).
-    """
+    """A prompt with expanded image placeholders, token types, span bounds, and eSurge features."""
 
     token_ids: list[int]
     token_types: np.ndarray
@@ -329,26 +237,14 @@ class DeepseekV41ImageExpander:
     """Expands ``image_token_id`` placeholders of a tokenized prompt (eSurge scheduler admission)."""
 
     def __init__(self, config: tp.Any) -> None:
-        """Build the expander from a vision-enabled ``DeepseekV41Config``.
-
-        Raises:
-            ValueError: If the config has no vision tower.
-        """
+        """Build the expander from a vision-enabled ``DeepseekV41Config``."""
         if not config.vision_enabled:
             raise ValueError("DeepSeek-V4.1 image serving needs a config with an enabled `vision_config`.")
         self.spec = DeepseekV41ImageSpec.from_config(config)
         self.image_token_id = int(config.image_token_id)
 
     def expand(self, prompt_token_ids: tp.Sequence[int], images: tp.Sequence[np.ndarray]) -> ExpandedImagePrompt:
-        """Expand placeholders, preprocess the images and wrap each into a ``MultiModalFeature``.
-
-        Args:
-            prompt_token_ids: Prompt holding exactly one ``image_token_id`` per image.
-            images: ``uint8 [H, W, 3]`` arrays in order of appearance.
-
-        Raises:
-            ValueError: On a placeholder/image count mismatch or an invalid image.
-        """
+        """Expand placeholders, preprocess images, and wrap each into a ``MultiModalFeature``."""
         from easydel.inference.esurge.multimodal.types import MultiModalFeature, PlaceholderRange
 
         ids, types, prepared = expand_image_placeholders(prompt_token_ids, images, self.spec, self.image_token_id)
@@ -401,26 +297,7 @@ def compute_prefill_embeddings(
     features: tp.Sequence[tp.Any],
     encoder_cache_provider: tp.Callable[[tp.Any, tp.Callable[[], tp.Any]], tp.Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Encode or reuse image rows, then merge them into this prompt's fresh embeddings.
-
-    Args:
-        model: ``DeepseekV41ForConditionalGeneration``.
-        prompt_token_ids: Expanded prompt ids.
-        features: Image features in any order, carrying pixels or cached aligner rows.
-        encoder_cache_provider: Optional ``provider(feature, encode)`` returning the
-            feature's aligner rows, not prompt-dependent merged embeddings. ``encode``
-            is a zero-argument lazy fallback requiring raw pixels. The provider owns
-            cache identity/weight-version validation and may reuse cached-only features.
-            Without a provider, ``feature.cached_embeddings`` is used when present;
-            otherwise the image is encoded and its rows retained on the feature.
-
-    Returns:
-        ``(embeds, token_types)``: ``float32 [S, hidden]`` merged embeddings and ``int64 [S]`` token types.
-
-    Raises:
-        ValueError: If neither encoder rows nor raw pixels are available, or an
-            encoder result's row count disagrees with its image grid.
-    """
+    """Encode or reuse image aligner rows and merge them into prompt embeddings."""
     import jax
     from jax import numpy as jnp
 

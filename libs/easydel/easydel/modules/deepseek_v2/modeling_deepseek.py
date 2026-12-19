@@ -12,37 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Spectrax implementation of DeepSeek-V2.
-
-DeepSeek-V2 combines two architectural ideas:
-
-1. **Multi-head Latent Attention (MLA)**: queries and key/values are first
-   compressed through low-rank projections (``q_lora_rank`` /
-   ``kv_lora_rank``), then split into a non-positional (nope) head
-   component and a smaller RoPE head component. Only the compressed
-   representation is cached, dramatically shrinking the KV cache.
-2. **DeepSeekMoE**: a fine-grained MoE FFN with separate routed and shared
-   experts, configurable group routing, and an auxiliary load-balancing
-   loss.
-
-Building blocks:
-
-- :class:`DeepseekV2MLP` — dense SwiGLU FFN used by the dense (non-MoE)
-  layers.
-- :class:`DeepseekV2MLPMoE` — expert-parallel SwiGLU FFN.
-- :class:`MoEGate` — score-based router (softmax/sigmoid, optional groups,
-  optional sequence-level auxiliary loss).
-- :class:`DeepseekV2MoE` — router + routed/shared experts wired together.
-- :class:`DeepseekV2Attention` — Multi-head Latent Attention (MLA) attention
-  module.
-- :class:`DeepseekV2DecoderLayer` — single decoder layer (dense or MoE).
-
-Public model classes (registered with the factory):
-
-- :class:`DeepseekV2Model` — base decoder.
-- :class:`DeepseekV2ForCausalLM` — causal LM head + auxiliary load-balancing
-  loss.
-"""
+"""Spectrax implementation of DeepSeek-V2 (Multi-head Latent Attention + DeepSeekMoE)."""
 
 import functools
 from typing import ClassVar
@@ -53,52 +23,31 @@ from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax import numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Bool, Float, Int
-from spectrax import apply_logical_sharding, common_types, nn
+from spectrax import common_types, nn
 
 from easydel.caching import (
     HybridCache,
     OperationsMetadata,
     RaggedPagesCache,
-    RaggedPagesCacheView,
     RaggedPagesMetadata,
     TransformerCache,
-    TransformerCacheView,
     TransformerMetadata,
 )
-from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
-from easydel.infra.modeling_outputs import (
-    BaseModelOutput,
-    DecoderLayerOutput,
-    MoeCausalLMOutput,
-    MoeModelOutput,
-)
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
-from easydel.layers import (
-    BaseMoeModule,
-    ColumnParallelLinear,
-    Embed,
-    MoeLoadBalancingStrategy,
-    MoeRoutingStrategy,
-    RMSNorm,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.modeling_outputs import MoeCausalLMOutput, MoeModelOutput
+from easydel.infra.utils import ArrayParam
 from easydel.layers.attention import UnifiedAttention
+from easydel.layers.attention._decoder_base import TransformerDecoderLayer
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.moe import GatedMoEExperts, make_group_topk_select_hook
-from easydel.modules._base import BaseCausalLMModule
+from easydel.layers.moe._sparse_block import SharedExpertMoeBlock
+from easydel.modules._base import BaseCausalLMModule, BaseDecoderModel
 
 from .deepseek_configuration import DeepseekV2Config
 
 
 class DeepseekV2MLPMoE(GatedMoEExperts):
-    """Expert-parallel SwiGLU FFN used inside DeepSeek-V2 MoE layers.
-
-    Thin subclass of :class:`~easydel.layers.moe.GatedMoEExperts` with
-    DeepSeek-V2's separate gate/up HF fusion plus non-transposing ``down_proj$``
-    checkpoint layout and per-forward logical sharding / remat tags.
-    """
+    """Expert-parallel SwiGLU FFN used inside DeepSeek-V2 MoE layers."""
 
     def __init__(
         self,
@@ -111,19 +60,6 @@ class DeepseekV2MLPMoE(GatedMoEExperts):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize DeepSeek V2 MoE MLP block.
-
-        Args:
-            config (DeepseekV2Config): Model configuration with MoE MLP parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision for operations.
-                Defaults to None.
-            hidden_size (int | None, optional): Override for hidden size. Defaults to None (uses config).
-            intermediate_size (int | None, optional): Override for intermediate size.
-                Defaults to None (uses config).
-            rngs (spx.Rngs): Random number generator state.
-        """
         super().__init__(
             config=config,
             num_experts=config.n_routed_experts,
@@ -139,16 +75,8 @@ class DeepseekV2MLPMoE(GatedMoEExperts):
         )
 
 
-class DeepseekV2MLP(spx.Module):
-    """SwiGLU feed-forward used by DeepSeek-V2 dense layers and shared experts.
-
-    Computes ``down_proj(silu(gate_proj(x)) * up_proj(x))``. Used in two
-    places: as the FFN of the first ``config.first_k_dense_replace`` layers
-    (which run as dense transformer blocks), and as the shared-expert
-    branch inside :class:`DeepseekV2MoE` when ``config.n_shared_experts``
-    is set (intermediate width
-    ``config.moe_intermediate_size * n_shared_experts``).
-    """
+class DeepseekV2MLP(GatedMLP):
+    """SwiGLU feed-forward used by DeepSeek-V2 dense layers and shared experts."""
 
     def __init__(
         self,
@@ -161,85 +89,20 @@ class DeepseekV2MLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize DeepSeek V2 MLP block.
-
-        Args:
-            config (DeepseekV2Config): Model configuration with MLP parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision for operations.
-                Defaults to None.
-            hidden_size (int | None, optional): Override for hidden size. Defaults to None (uses config).
-            intermediate_size (int | None, optional): Override for intermediate size.
-                Defaults to None (uses config).
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        imz = intermediate_size or config.intermediate_size
-        hs = hidden_size or config.hidden_size
-        self.gate_up_proj = ColumnParallelLinear(
-            hs,
-            (imz, imz),
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=jax.nn.initializers.normal(),
-            rngs=rngs,
-            layout=dense_gate_up_layout(imz),
-        )
-        self.down_proj = RowParallelLinear(
-            imz,
-            hs,
-            use_bias=False,
+        super().__init__(
+            config=config,
+            hidden_size=hidden_size or config.hidden_size,
+            intermediate_size=intermediate_size or config.intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             kernel_init=jax.nn.initializers.normal(),
             rngs=rngs,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the fused gate/up projection.
-
-        Builds the per-projection rename/split table that lets HF-style
-        checkpoints with separate ``gate_proj`` and ``up_proj`` weights load
-        into this module's fused :class:`ColumnParallelLinear`.
-
-        Returns:
-            dict: Reform-param mapping produced by
-            :meth:`ColumnParallelLinear.build_reform_param`.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply SwiGLU feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim]
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class MoEGate(spx.Module):
-    """DeepSeek-V2 router projection: ``hidden -> n_routed_experts`` fp32 logits (no bias).
-
-    Expert selection (softmax scores, optional ``group_limited_greedy`` group
-    restriction, renormalisation and ``routed_scaling_factor``) is
-    :meth:`DeepseekV2MoE._select_hook`; the causal LM computes the
-    ``aux_loss_alpha`` load-balancing loss from these logits.
-    """
+    """DeepSeek-V2 router projection: ``hidden -> n_routed_experts`` fp32 logits."""
 
     def __init__(
         self,
@@ -251,18 +114,6 @@ class MoEGate(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize MoE gating module.
-
-        Args:
-            config (DeepseekV2Config): Model configuration with MoE routing parameters.
-            layer_idx (int | None, optional): Index of this layer in the model.
-                Defaults to None.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
         super().__init__()
         self.config = config
         self.dtype = dtype
@@ -278,7 +129,6 @@ class MoEGate(spx.Module):
         self.topk_method = config.topk_method
         self.n_group = config.n_group
         self.topk_group = config.topk_group
-
         self.norm_topk_prob = config.norm_topk_prob
         self.gating_dim = config.hidden_size
         self.weight = ArrayParam.bound(
@@ -292,141 +142,42 @@ class MoEGate(spx.Module):
     def forward(
         self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
     ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Compute pre-softmax router logits for input tokens.
-
-        Args:
-            hidden_states: Input tensor [batch * seq_len, hidden_dim]
-
-        Returns:
-            Router logits for each token [batch * seq_len, n_routed_experts]
-        """
+        """Compute pre-softmax fp32 router logits for input tokens."""
         kernel = self.weight.value.astype(jnp.float32)
-        # The parameter/checkpoint contract is [expert, hidden]. Prefer that
-        # layout even when the dimensions are equal; retain the unambiguous
-        # legacy [hidden, expert] shape for existing non-square checkpoints.
         if kernel.shape == (self.n_routed_experts, hidden_states.shape[-1]):
             proj_kernel = kernel.T
         elif kernel.shape == (hidden_states.shape[-1], self.n_routed_experts):
             proj_kernel = kernel
         else:
             raise ValueError(f"Unexpected gate kernel shape {kernel.shape} for hidden size {hidden_states.shape[-1]}.")
-
         return checkpoint_name(
-            jnp.matmul(
-                hidden_states.astype(jnp.float32),
-                proj_kernel,
-                precision=self.precision,
-            ),
+            jnp.matmul(hidden_states.astype(jnp.float32), proj_kernel, precision=self.precision),
             "moe_router_logits",
         )
 
 
-class DeepseekV2MoE(BaseMoeModule):
-    """DeepSeek-V2 MoE layer: routed experts + optional shared expert.
+class DeepseekV2MoE(SharedExpertMoeBlock):
+    """DeepSeek-V2 MoE layer: softmax grouped top-k routed experts + optional shared expert."""
 
-    Composes the routing path and the dense fall-back path used by
-    DeepSeekMoE:
+    _num_experts_attr = "n_routed_experts"
+    _gate_class = MoEGate
+    _experts_class = DeepseekV2MLPMoE
+    _experts_intermediate_size_attr = "moe_intermediate_size"
+    _shared_expert_attr = "shared_experts"
+    _shared_expert_class = DeepseekV2MLP
+    _shared_expert_optional = True
+    _shared_expert_count_attr = "n_shared_experts"
+    _shared_expert_unit_size_attr = "moe_intermediate_size"
+    _identity_normalize_gate_logits = True
 
-    * **Router** (:class:`MoEGate`) emits per-expert logits; the
-      ``select_hook`` (:meth:`_select_hook`) picks ``num_experts_per_tok``
-      experts per token and their combine weights.
-    * **Routed experts** (:class:`DeepseekV2MLPMoE`) run a SwiGLU FFN per
-      expert; tokens are dispatched through ``BaseMoeModule.moe_call`` with
-      ``MoeLoadBalancingStrategy.STANDARD`` (the auxiliary loss is the one
-      the gate exposes via ``alpha``).
-    * **Shared expert** (:class:`DeepseekV2MLP`, optional). When
-      ``config.n_shared_experts`` is set, every token also goes through one
-      large dense expert with intermediate width
-      ``moe_intermediate_size * n_shared_experts``; its output is summed
-      onto the routed-expert output. This stabilises representations even
-      at low expert activation.
-    """
-
-    def __init__(
-        self,
-        config: DeepseekV2Config,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: str | jax.lax.Precision | None = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize DeepSeek V2 MoE layer.
-
-        Args:
-            config (DeepseekV2Config): Model configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            n_routed_experts=config.n_routed_experts,
-            num_experts_per_tok=config.num_experts_per_tok,
-            hidden_size=config.hidden_size,
-            lbl_coef=getattr(config, "router_aux_loss_coef", None),
-            rzl_coef=getattr(config, "router_z_loss_coef", None),
-            routing_strategy=MoeRoutingStrategy.TOP_K,
-            load_balancing_strategy=MoeLoadBalancingStrategy.STANDARD,
-        )
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.rngs = rngs
-        self.num_experts_per_tok = config.num_experts_per_tok
+    def _post_init(self, config, dtype, param_dtype, precision, rngs):
+        super()._post_init(config, dtype, param_dtype, precision, rngs)
         self.experts_per_rank = config.n_routed_experts
-        self.experts = DeepseekV2MLPMoE(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            intermediate_size=self.config.moe_intermediate_size,
-            rngs=rngs,
-        )
-        self.gate = MoEGate(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        if config.n_shared_experts is not None:
-            intermediate_size = config.moe_intermediate_size * config.n_shared_experts
-            self.shared_experts = DeepseekV2MLP(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                intermediate_size=intermediate_size,
-                rngs=rngs,
-            )
-        self.moe_hooks = self.moe_hooks.replace(
-            normalize_gate_logits=lambda x: x,
-            select_hook=self._select_hook(config),
-        )
+        self.moe_hooks = self.moe_hooks.replace(select_hook=self._select_hook(config))
 
     @staticmethod
     def _select_hook(config: DeepseekV2Config) -> functools.partial:
-        """DeepSeek-V2 routing as a :func:`moe_group_topk_select` ``select_hook``.
-
-        Experts are scored with a softmax over the router logits. ``"gready"`` / ``"greedy"`` take a global top-k;
-        ``"group_limited_greedy"`` first keeps the ``topk_group`` groups whose best member scores highest. The
-        selected scores are renormalized when ``norm_topk_prob`` is set and more than one expert is kept, then scaled
-        by ``routed_scaling_factor``. Only the config is read, so the causal LM's auxiliary loss counts the same
-        selections as the MoE layers.
-
-        Args:
-            config: Model configuration.
-
-        Returns:
-            functools.partial: A ``select_hook`` taking ``(gate_logits, pre_bias_logits, k)``.
-
-        Raises:
-            ValueError: If ``scoring_func`` is not ``"softmax"`` or ``topk_method`` is unsupported.
-        """
+        """DeepSeek-V2 softmax (optional group-limited greedy) routing hook."""
         if config.scoring_func != "softmax":
             raise ValueError(f"DeepSeek-V2 routes on softmax scores; got scoring_func={config.scoring_func!r}.")
         if config.topk_method in {"gready", "greedy"}:
@@ -445,51 +196,9 @@ class DeepseekV2MoE(BaseMoeModule):
             routed_scaling_factor=config.routed_scaling_factor,
         )
 
-    def forward(self, hidden_states: Array):
-        """Process tokens through MoE experts with routing.
 
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, sequence_length, hidden_dim).
-
-        Returns:
-            tuple[Array, Array]: Tuple containing:
-                - Expert output tensor of shape (batch_size, sequence_length, hidden_dim)
-                - Router logits for auxiliary loss computation
-        """
-        out, router_logits = self.moe_call(
-            hidden_state=hidden_states,
-            gate_layer=self.gate,
-            expert_layer=self.experts,
-            gate_up_kernel=self.experts.gate_up_proj.kernel_view(),
-            wd_kernel=self.experts.down_proj.kernel_view(),
-            act_fn=self.experts.act_fn,
-            shared_expert=self.shared_experts if self.config.n_shared_experts is not None else None,
-        )
-        return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_logits, "moe_router_logits")
-
-
-class DeepseekV2Attention(UnifiedAttention):
-    """Multi-head Latent Attention (MLA) for DeepSeek-V2.
-
-    Same MLA construction as DeepSeek-V3 but tuned for V2's hyperparameter
-    set. Queries/keys are split into a no-position part of width
-    ``qk_nope_head_dim`` and a RoPE part of width ``qk_rope_head_dim``;
-    keys/values pass through a low-rank latent of width ``kv_lora_rank``,
-    which is what gets cached at inference (cache footprint per token =
-    ``kv_lora_rank + qk_rope_head_dim`` instead of full per-head KV).
-
-    * **Query path.** When ``config.q_lora_rank`` is set, queries route
-      through ``q_a_proj -> RMSNorm -> q_b_proj`` (LoRA-style); otherwise
-      a single ``q_proj`` produces ``num_heads * q_head_dim`` directly.
-    * **KV path.** ``kv_a_proj_with_mqa`` produces both the latent
-      (``kv_lora_rank``) and the shared RoPE-K (``qk_rope_head_dim``); the
-      latent is RMSNorm'd by ``kv_a_layernorm`` and then ``kv_b_proj``
-      expands it to per-head NoPE-K and value channels.
-    * **Softmax scale.** ``q_head_dim ** -0.5`` × YARN ``mscale ** 2`` when
-      ``rope_scaling.mscale_all_dim`` is configured.
-    * **Output.** Heads merged at ``v_head_dim``; row-parallel ``o_proj``
-      projects back to ``hidden_size``.
-    """
+class _MLAAttentionBase(UnifiedAttention):
+    """Shared Multi-head Latent Attention (MLA) initialization and projection mapping."""
 
     projection_mapping: ClassVar[dict[str, str]] = {
         "mla_q_proj": "q_proj",
@@ -504,7 +213,7 @@ class DeepseekV2Attention(UnifiedAttention):
 
     def __init__(
         self,
-        config: DeepseekV2Config,
+        config,
         dtype: jnp.dtype = jnp.bfloat16,
         param_dtype: jnp.dtype = jnp.bfloat16,
         precision: str | jax.lax.Precision | None = None,
@@ -512,24 +221,13 @@ class DeepseekV2Attention(UnifiedAttention):
         rngs: spx.Rngs,
         layer_idx: int,
     ):
-        """Initialize DeepSeek V2 MLA attention layer.
-
-        Args:
-            config (DeepseekV2Config): Model configuration with attention parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer in the model.
-        """
         self.config = config
         self.q_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
         self.qk_nope_head_dim = config.qk_nope_head_dim
         self.qk_rope_head_dim = config.qk_rope_head_dim
         self.v_head_dim = config.v_head_dim
         self.kv_lora_rank = config.kv_lora_rank
-
+        q_lora_rank = getattr(config, "q_lora_rank", None)
         super().__init__(
             config,
             dtype,
@@ -539,10 +237,13 @@ class DeepseekV2Attention(UnifiedAttention):
             layer_idx=layer_idx,
             attention_type="mla",
             causal=True,
-            use_mla_lora=config.q_lora_rank is not None,
+            use_mla_lora=q_lora_rank is not None and q_lora_rank > 0,
         )
-
         self.head_dim = self.v_head_dim
+
+
+class DeepseekV2Attention(_MLAAttentionBase):
+    """Multi-head Latent Attention (MLA) for DeepSeek-V2."""
 
     def define_network(
         self,
@@ -552,287 +253,41 @@ class DeepseekV2Attention(UnifiedAttention):
         precision: jax.lax.Precision,
         rngs: spx.Rngs,
     ):
-        """Build the MLA projection stack.
-
-        The body lived here in four families with byte-identical contents; it
-        is now :meth:`UnifiedAttention._build_mla_projections`, driven by this
-        class's ``projection_mapping`` so the HF attribute names are unchanged.
-        """
+        """Build the MLA projection stack via :meth:`UnifiedAttention._build_mla_projections`."""
         self._build_mla_projections(config, dtype, param_dtype, precision, rngs)
 
 
-class DeepseekV2DecoderLayer(spx.Module):
-    """One DeepSeek-V2 decoder layer (sequential pre-norm MLA + FFN/MoE).
+class DeepseekV2DecoderLayer(TransformerDecoderLayer):
+    """Single DeepSeek-V2 pre-norm decoder layer (MLA + dense MLP or MoE)."""
 
-    Standard pre-norm transformer block:
+    _attn_class = DeepseekV2Attention
+    _pre_attn_sharding = True
+    _post_mlp_sharding = True
+    _checkpoint_residual = False
+    _checkpoint_layer_output = False
 
-        ``x = x + mla(input_ln(x))``
-        ``x = x + ffn(post_attn_ln(x))``
-
-    The FFN swap-out is layer-aware:
-
-    * Layers ``0..first_k_dense_replace - 1`` use the dense
-      :class:`DeepseekV2MLP` with width ``intermediate_size``.
-    * Remaining layers use :class:`DeepseekV2MoE` with optional shared
-      expert and routed experts of width ``moe_intermediate_size``.
-    """
-
-    def __init__(
-        self,
-        config: DeepseekV2Config,
-        layer_idx: int,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: str | jax.lax.Precision | None = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize DeepSeek V2 decoder layer.
-
-        Args:
-            config (DeepseekV2Config): Model configuration.
-            layer_idx (int): Index of this layer in the model.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.rngs = rngs
-        self.layer_idx = layer_idx
-        self.hidden_size = config.hidden_size
-
-        mlp_block = DeepseekV2MLP
-        mlp_moe_block = DeepseekV2MoE
-
-        self.self_attn = DeepseekV2Attention(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            layer_idx=layer_idx,
+    def _build_mlp(self, config, layer_idx, dtype, param_dtype, precision, rngs):
+        is_moe = (
+            config.n_routed_experts is not None
+            and layer_idx >= config.first_k_dense_replace
+            and layer_idx % config.moe_layer_freq == 0
         )
+        mlp_cls = DeepseekV2MoE if is_moe else DeepseekV2MLP
+        return mlp_cls(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
 
-        self.mlp = (
-            mlp_moe_block(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-            if (
-                config.n_routed_experts is not None
-                and layer_idx >= config.first_k_dense_replace
-                and layer_idx % config.moe_layer_freq == 0
-            )
-            else mlp_block(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-        )
-        self.input_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-
-    def forward(
-        self,
-        hidden_states: Array,
-        mask_info: MaskInfo,
-        position_ids: Array,
-        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
-        cache_view: TransformerCacheView | RaggedPagesCacheView | None = None,
-        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
-        output_attentions: bool = False,
-        frequencies: tuple[Array, Array] | None = None,
-    ) -> DecoderLayerOutput:
-        """Forward pass through the decoder layer.
-
-        Applies pre-normalization architecture: x + attn(norm(x)) followed by x + mlp(norm(x))
-        where mlp may be either a dense MLP or MoE layer depending on layer configuration.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, sequence_length, hidden_dim).
-            mask_info (MaskInfo): Attention mask information including causal masks.
-            position_ids (Array): Position indices for tokens, shape (batch_size, sequence_length).
-            mode (RUNTIME_MODE_TYPES): Runtime mode (train, decode, etc.) for optimization.
-            cache_view (TransformerCacheView | RaggedPagesCacheView | None, optional): Cache view.
-                Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Cache metadata. Defaults to None.
-            output_attentions (bool, optional): Whether to return attention weights. Defaults to False.
-            frequencies (tuple[Array, Array] | None, optional): Precomputed RoPE frequencies.
-                Defaults to None.
-
-        Returns:
-            DecoderLayerOutput: Contains hidden states, attention weights, cache view, and router logits.
-        """
-        residual = hidden_states
-
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-
-        attn_outputs = self.self_attn(
-            hidden_states,
-            mask_info,
-            position_ids,
-            mode,
-            cache_view,
-            cache_metadata,
-            output_attentions,
-            frequencies,
-        )
-        hidden_states = attn_outputs.attention_output
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-
-        if self.config.use_scan_mlp and isinstance(self.mlp, DeepseekV2MLP):
-            feed_forward_hidden_states = blockwise_ffn(
-                self.mlp,
-                hidden_states,
-                self.config.scan_mlp_chunk_size,
-            )
-        else:
-            feed_forward_hidden_states = self.mlp(hidden_states)
-        router_logits = None
-        if isinstance(feed_forward_hidden_states, tuple):
-            feed_forward_hidden_states, router_logits = feed_forward_hidden_states
-        hidden_states = residual + feed_forward_hidden_states
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-
-        return DecoderLayerOutput(
-            hidden_states=hidden_states,
-            attention_weight=attn_outputs.attention_weight,
-            cache_view=attn_outputs.cache_view,
-            router_logits=router_logits,
-        )
+    def _should_scan_mlp(self) -> bool:
+        return bool(self.config.use_scan_mlp and isinstance(self.mlp, DeepseekV2MLP))
 
 
-@register_module(TaskType.BASE_MODULE, DeepseekV2Config, model_type="deepseek_v2")
-class DeepseekV2Model(EasyDeLBaseModule):
-    """DeepSeek-V2 backbone (registered as ``BASE_MODULE``).
+class _MLADecoderModelBase(BaseDecoderModel):
+    """Shared MLA decoder trunk providing ``qk_rope_head_dim`` frequencies and MoE forward."""
 
-    Stack: token embedding -> ``num_hidden_layers`` :class:`DeepseekV2DecoderLayer`
-    blocks (first ``first_k_dense_replace`` layers are dense, the rest are
-    MoE) -> final RMSNorm. Attention uses MLA with low-rank KV compression
-    and YARN-scaled RoPE for long context. Returns
-    :class:`MoeModelOutput` carrying the final hidden state, optional
-    per-layer hidden states / attentions, optional router logits (one per
-    MoE layer; ``None`` for the dense prefix), and the updated KV cache.
-
-    Attributes:
-        config (DeepseekV2Config): Configuration for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: Precision setting for JAX operations.
-    """
-
-    def __init__(
-        self,
-        config: DeepseekV2Config,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize DeepSeek V2 base model.
-
-        Args:
-            config (DeepseekV2Config): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        with self.assign_layer_stage(0, total_layers=self.config.num_hidden_layers):
-            self.embed_tokens = Embed(
-                self.config.vocab_size,
-                self.config.hidden_size,
-                embedding_init=jax.nn.initializers.normal(stddev=self.config.initializer_range),
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-
-        remat_layer_block = auto_remat(
-            DeepseekV2DecoderLayer,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
-        self.layers = nn.ModuleList([])
-        for i in range(self.config.num_hidden_layers):
-            with self.assign_layer_stage(i, total_layers=self.config.num_hidden_layers):
-                self.layers.append(
-                    remat_layer_block(
-                        config=config,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        layer_idx=i,
-                        rngs=rngs,
-                    )
-                )
-        self._init_loop_modules(rngs=rngs)
-        final_layer_idx = max(0, self.config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=self.config.num_hidden_layers):
-            self.norm = RMSNorm(
-                self.config.hidden_size,
-                eps=self.config.rms_norm_eps,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
+    _output_router_logits_supported = True
+    _supports_hybrid_loop_kv = False
 
     @functools.cached_property
     def frequencies(self):
-        """Compute RoPE frequencies for rotary position embeddings.
-
-        Uses YaRN scaling if configured, otherwise computes standard RoPE frequencies
-        for the rope head dimension.
-
-        Returns:
-            tuple[Array, Array]: Cosine and sine frequency components for rotary embeddings.
-        """
+        """Compute RoPE frequencies sized to ``qk_rope_head_dim``."""
         return self.config.get_basic_frequencies(
             head_size=self.config.qk_rope_head_dim,
             rotary_dim=self.config.qk_rope_head_dim,
@@ -852,277 +307,118 @@ class DeepseekV2Model(EasyDeLBaseModule):
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         output_router_logits: bool | None = None,
-    ) -> BaseModelOutput:
-        """Forward pass through the DeepSeek V2 base model.
-
-        Processes input tokens through embedding, all decoder layers with MLA attention
-        and MoE/dense FFN, and final normalization.
-
-        Args:
-            input_ids (Array | None, optional): Input token IDs of shape (batch_size, sequence_length).
-                Must be provided if inputs_embeds is None.
-            inputs_embeds (Array | None, optional): Pre-computed input embeddings of shape
-                (batch_size, sequence_length, hidden_size). Defaults to None.
-            attention_mask (Array | None, optional): Boolean mask to avoid attention on padding tokens,
-                shape (batch_size, sequence_length). Defaults to None.
-            mask_info (MaskInfo | None, optional): Advanced mask information for attention operations.
-                Defaults to None.
-            position_ids (Array | None, optional): Position indices for each token, shape
-                (batch_size, sequence_length). Defaults to None.
-            mode (RUNTIME_MODE_TYPES | None, optional): Runtime mode (train/decode) for optimizations.
-                Auto-detected if None. Defaults to None.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache | None, optional):
-                Cache with precomputed key-value states for generation. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Metadata for cache management. Defaults to None.
-            output_attentions (bool | None, optional): Whether to return attention weights from all layers.
-                Defaults to None.
-            output_hidden_states (bool | None, optional): Whether to return hidden states from all layers.
-                Defaults to None.
-            output_router_logits (bool | None, optional): Whether to return router logits from MoE layers.
-                Defaults to None.
-
-        Returns:
-            MoeModelOutput: Contains last_hidden_state, optional all hidden_states, optional attentions,
-                updated past_key_values, and optional router_logits.
-
-        Raises:
-            ValueError: If both input_ids and inputs_embeds are provided or both are None.
-            AssertionError: If sequence_length exceeds max_position_embeddings.
-        """
-        if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError(
-                "You cannot specify both input_ids and inputs_embeds at the same time, and must specify either one"
-            )
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids.astype("i4"))
-        sequence_length = inputs_embeds.shape[1]
-
-        all_attentions = () if output_attentions else None
-        all_hidden_states = () if output_hidden_states else None
-        all_router_logits = () if output_router_logits else None
-        assert sequence_length <= self.config.max_position_embeddings, (
-            f"Maximum Position Embedding Reached ! "
-            f"(Excepted <= {self.config.max_position_embeddings} got {sequence_length})"
-        )
-        mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
+    ) -> MoeModelOutput:
+        """Forward pass through the MLA decoder backbone."""
+        return self._run_decoder(  # pyright: ignore[reportReturnType]
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-        )
-        if position_ids is None:
-            position_ids = mask_info.q_position_ids
-
-        hidden_states = inputs_embeds
-        if mode is None:
-            mode = (
-                common_types.MODE_DECODE
-                if sequence_length == 1 and past_key_values is not None
-                else common_types.MODE_TRAIN
-            )
-        if past_key_values is None:
-            past_key_values = TransformerCache.init_empty(self.config.num_cache_layers)
-
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-
-        views = past_key_values.views if past_key_values is not None else None
-        has_cache_views = views is not None and any(v is not None for v in views)
-        needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-        # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
-        trace_layers = self._layer_scan_trace(
-            False,
-            output_hidden_states=output_hidden_states,
-            output_attentions=output_attentions,
-            cache_views=views,
-            extra=needs_trace_cache or bool(output_router_logits) or self.config.is_looped,
-        )
-        cache_views = views if trace_layers else None
-        # Hoisted out of the loop body: the caching property must not be
-        # first materialized inside the lax.scan trace (tracer leak).
-        frequencies = self.frequencies
-
-        if self.config.is_looped:
-
-            def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
-                if shared_global_kv is not None or return_shared_kv:
-                    raise NotImplementedError(
-                        "DeepseekV2Model does not support loop_kv_cache_mode='hybrid_sliding_window'; "
-                        "use loop_kv_cache_mode='separate'."
-                    )
-                return block(
-                    hidden_states=h,
-                    frequencies=frequencies,
-                    mask_info=mask_info,
-                    position_ids=position_ids,
-                    output_attentions=output_attentions,
-                    mode=mode,
-                    cache_view=cache_view,
-                    cache_metadata=cache_metadata,
-                )
-
-            hidden_states, all_hidden_states, all_attentions, all_router_logits = self._run_looped_layers(
-                layers=self.layers,
-                hidden_states=hidden_states,
-                step_fn=_loop_step,
-                mask_info=mask_info,
-                cache_views=cache_views,
-                past_key_values=past_key_values,
-                trace_layers=trace_layers,
-                can_scan=not needs_trace_cache,
-                scan_scope="text",
-                output_hidden_states=bool(output_hidden_states),
-                output_attentions=bool(output_attentions),
-                output_router_logits=bool(output_router_logits),
-            )
-        else:
-
-            def _layer_loop(layer, carry):
-                """Per-layer body for the DeepSeek-V2 decoder ``scan``.
-
-                Carry layout: ``(hidden_states, cv, all_hidden_states,
-                all_attentions, all_router_logits, idx)``. Optionally records the
-                input hidden state, runs one DeepSeek-V2 decoder layer (MLA
-                attention + dense MLP or DeepSeekMoE block) at the assigned
-                pipeline stage, accumulates attention weights and MoE router
-                logits when requested, updates the per-layer KV cache slot, and
-                returns the next carry.
-                """
-                hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx = carry
-                if output_hidden_states:
-                    all_hidden_states += (hidden_states,)
-
-                with self._layer_stage_context(idx, layers=self.layers):
-                    output = layer(
-                        hidden_states=hidden_states,
-                        frequencies=frequencies,
-                        mask_info=mask_info,
-                        position_ids=position_ids,
-                        output_attentions=output_attentions,
-                        mode=mode,
-                        cache_view=self._layer_cache_view_at(cv, idx, enabled=trace_layers, cache=past_key_values),
-                        cache_metadata=cache_metadata,
-                    )
-                hidden_states = self._mark_layer_stage_boundary(output.hidden_states, idx, layers=self.layers)
-
-                if output_attentions:
-                    all_attentions += (output.attention_weight,)
-
-                if output_router_logits and hasattr(output, "router_logits") and output.router_logits is not None:
-                    all_router_logits += (output.router_logits,)
-
-                cv = self._layer_cache_view_update(
-                    cv,
-                    idx,
-                    output.cache_view,
-                    enabled=trace_layers,
-                    cache=past_key_values,
-                )
-
-                return hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx + 1
-
-            hidden_states, _, all_hidden_states, all_attentions, all_router_logits, _ = self.layers.scan(
-                _layer_loop,
-                (hidden_states, cache_views, all_hidden_states, all_attentions, all_router_logits, 0),
-                trace=trace_layers,
-                **self._layer_scan_kwargs("text"),
-            )
-        hidden_states = self.norm(hidden_states)
-
-        if output_hidden_states:
-            all_hidden_states += (hidden_states,)
-
-        return MoeModelOutput(  # pyright: ignore[reportReturnType]
-            last_hidden_state=hidden_states,
-            hidden_states=all_hidden_states,
-            attentions=all_attentions,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
             past_key_values=past_key_values,
-            router_logits=all_router_logits,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            output_router_logits=output_router_logits,
         )
 
-    def get_encoder(self) -> spx.Module:
-        """
-        Returns the encoder part of the model's graph definition.
-        For DeepseekV2Model (decoder-only), this is not applicable.
-        """
-        raise NotImplementedError("DeepseekV2Model is a decoder-only model and does not have a separate encoder.")
 
-    def get_decoder(self) -> spx.Module:
-        """
-        Returns the decoder part of the model's graph definition.
-        For DeepseekV2Model, this is the model itself.
-        """
-        return self
+@register_module(TaskType.BASE_MODULE, DeepseekV2Config, model_type="deepseek_v2")
+class DeepseekV2Model(_MLADecoderModelBase):
+    """DeepSeek-V2 decoder backbone with MLA attention and dense/MoE layers."""
 
-    def get_lm_head(self) -> spx.Module:
-        """
-        Returns the language model head of the module.
-        DeepseekV2Model does not include the lm_head.
-        """
-        raise NotImplementedError("DeepseekV2Model does not include the language model head. See DeepseekV2ForCausalLM.")
-
-    def get_embedding(self) -> spx.Module:
-        """
-        Returns the embedding layer of the module.
-        """
-        return self.embed_tokens
+    _layer_class = DeepseekV2DecoderLayer
+    _checkpoint_embeddings = False
+    _checkpoint_model_output = False
 
 
-@register_module(TaskType.CAUSAL_LM, DeepseekV2Config, model_type="deepseek_v2")
-class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config]):
-    """DeepSeek-V2 backbone + ``vocab_size`` LM head for autoregressive generation.
+def _compute_mla_moe_aux_loss(config, outputs, attention_mask, *, layer_probs_and_selected):
+    """Compute DeepSeek-style sequence/batch auxiliary load-balancing loss across MoE layers."""
+    if outputs.router_logits is None or len(outputs.router_logits) == 0:
+        return None
+    coef = getattr(config, "router_aux_loss_coef", None)
+    if coef is None:
+        coef = getattr(config, "aux_loss_alpha", None)
+    if not coef:
+        return None
 
-    Wraps :class:`DeepseekV2Model` with an unbiased linear ``lm_head``.
-    Goes through ``forward_moe`` and folds the auxiliary load-balancing
-    loss (computed in :meth:`_compute_aux_loss` from the per-MoE-layer
-    router logits, weighted by ``config.aux_loss_alpha``) into the main
-    objective.
+    num_experts = config.n_routed_experts
+    top_k = config.num_experts_per_tok
+    batch_size, sequence_length = outputs.last_hidden_state.shape[:2]
+    mask = (
+        jnp.ones((batch_size, sequence_length), dtype=jnp.float32)
+        if attention_mask is None
+        else jnp.asarray(attention_mask, dtype=jnp.float32)
+    )
+    if mask.shape != (batch_size, sequence_length):
+        raise ValueError(f"attention_mask must have shape {(batch_size, sequence_length)}, got {mask.shape}.")
+    if not config.seq_aux:
+        mask = mask.reshape(1, -1)
+    token_count = jnp.maximum(mask.sum(axis=-1, keepdims=True), 1.0)
+    num_groups, group_tokens = mask.shape
 
-    Attributes:
-        config (DeepseekV2Config): Configuration for the model.
-        dtype (jnp.dtype): Data type for computations (default is jnp.bfloat16).
-        param_dtype (jnp.dtype): Data type for parameters (default is jnp.bfloat16).
-        precision: Precision setting for JAX operations.
-    """
+    def _count_experts(sel_group: Array, mask_group: Array) -> Array:
+        weights = jnp.broadcast_to(mask_group[:, None], sel_group.shape).reshape(-1)
+        return jax.ops.segment_sum(weights, sel_group.reshape(-1), num_segments=num_experts)
 
-    _task_type = TaskType.CAUSAL_LM
-    _model_type = "deepseek_v2"
-    _config_class = DeepseekV2Config
+    losses = []
+    for probabilities, selected in layer_probs_and_selected:
+        weighted_counts = jax.vmap(_count_experts)(selected.reshape(num_groups, group_tokens, top_k), mask)
+        probabilities = probabilities.reshape(num_groups, group_tokens, num_experts)
+        frequency = weighted_counts / (token_count * top_k)
+        mean_probability = (probabilities * mask[..., None]).sum(axis=1) / token_count
+        losses.append(num_experts * jnp.mean(jnp.sum(frequency * mean_probability, axis=-1)))
+    return coef * jnp.mean(jnp.stack(losses))
 
-    def __init__(
-        self,
-        config: DeepseekV2Config,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize DeepSeek V2 model for causal language modeling.
 
-        Args:
-            config (DeepseekV2Config): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            base_model_class=DeepseekV2Model,
-            base_model_name="model",
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            lm_head_bias=False,
-            router_aux_loss_coef=getattr(config, "router_aux_loss_coef", None),
-        )
+def _create_expanded_mla_ragged_cache_config(
+    owner,
+    max_length: int,
+    *,
+    page_size: int = 128,
+    hbm_utilization: float = 0.9,
+    dtype: jnp.dtype | None = None,
+    max_cache_tokens: int | None = None,
+    num_hidden_layers: int | None = None,
+    reserved_bytes_per_device: int = 0,
+    mesh=None,
+):
+    """Build a standard paged KV cache sized for decompressed MLA key/value heads."""
+    from easydel.caching import RaggedPagesCacheConfig
+
+    text_config = owner.config.get_text_config()
+    q_head_dim = text_config.qk_nope_head_dim + text_config.qk_rope_head_dim
+    mechanism = getattr(text_config.attn_mechanism, "value", text_config.attn_mechanism)
+    if dtype is None:
+        dtype = text_config.kvdtype
+        if isinstance(dtype, str):
+            dtype = getattr(jnp, dtype, jnp.bfloat16)
+    return RaggedPagesCacheConfig.create(
+        mesh=owner.mesh if mesh is None else mesh,
+        runtime_sharding_resolver=text_config.runtime_sharding_resolver,
+        kvdtype=dtype,
+        max_model_length=max_length,
+        num_hidden_layers=owner.config.num_cache_layers if num_hidden_layers is None else num_hidden_layers,
+        num_kv_heads=text_config.num_attention_heads,
+        kv_head_dim_size=q_head_dim,
+        k_headdim=q_head_dim,
+        v_headdim=text_config.v_head_dim,
+        hbm_utilization=hbm_utilization,
+        page_size=page_size,
+        max_cache_tokens=max_cache_tokens,
+        version="v2" if str(mechanism) == "ragged_page_attention_v2" else "v3",
+        reserved_bytes_per_device=reserved_bytes_per_device,
+    )
+
+
+class _MLACausalLMBase(BaseCausalLMModule):
+    """Shared MLA CausalLM base with MoE forward and MLA-compatible cache configs."""
+
+    _router_aux_loss_coef_attr = "router_aux_loss_coef"
+
+    def _compute_aux_loss(self, outputs, attention_mask):
+        return None
 
     def forward(
         self,
@@ -1139,41 +435,7 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
         output_hidden_states: bool | None = None,
         output_router_logits: bool | None = None,
     ) -> MoeCausalLMOutput:
-        """Forward pass of the causal language model.
-
-        Processes input through the base model and applies the language modeling head
-        to produce next-token logits with MoE auxiliary loss support.
-
-        Args:
-            input_ids (Array | None, optional): Input token IDs of shape (batch_size, sequence_length).
-                Must be provided if inputs_embeds is None.
-            inputs_embeds (Array | None, optional): Pre-computed input embeddings of shape
-                (batch_size, sequence_length, hidden_size). Defaults to None.
-            attention_mask (Array | None, optional): Boolean mask to avoid attention on padding tokens,
-                shape (batch_size, sequence_length). Defaults to None.
-            mask_info (MaskInfo | None, optional): Advanced mask information for attention operations.
-                Defaults to None.
-            position_ids (Array | None, optional): Position indices for each token, shape
-                (batch_size, sequence_length). Defaults to None.
-            mode (RUNTIME_MODE_TYPES | None, optional): Runtime mode (train/decode) for optimizations.
-                Auto-detected if None. Defaults to None.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache | None, optional):
-                Cache with precomputed key-value states for generation. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Metadata for cache management. Defaults to None.
-            apply_lm_head (bool, optional): Whether to apply the language model head.
-                Defaults to True.
-            output_attentions (bool | None, optional): Whether to return attention weights from all layers.
-                Defaults to None.
-            output_hidden_states (bool | None, optional): Whether to return hidden states from all layers.
-                Defaults to None.
-            output_router_logits (bool | None, optional): Whether to return router logits from MoE layers.
-                Defaults to None.
-
-        Returns:
-            MoeCausalLMOutput: Contains logits, optional hidden_states, optional attentions,
-                updated past_key_values, router_logits, and auxiliary loss.
-        """
+        """Forward pass for MLA causal language modeling."""
         return self.forward_moe(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
@@ -1190,85 +452,10 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
             aux_loss_fn=self._compute_aux_loss,
         )
 
-    def _compute_aux_loss(self, outputs, attention_mask):
-        """Compute auxiliary loss for MoE load balancing.
-
-        Args:
-            outputs: Model outputs containing router logits.
-            attention_mask: Attention mask for valid tokens.
-
-        Returns:
-            Auxiliary loss value for load balancing, or None if no router logits.
-        """
-        if outputs.router_logits is None or len(outputs.router_logits) == 0:
-            return None
-
-        # ``DeepseekV2Config`` exposes the weight as ``aux_loss_alpha``; an explicit
-        # ``router_aux_loss_coef`` (set through config kwargs) takes precedence.
-        coef = getattr(self.config, "router_aux_loss_coef", None)
-        if coef is None:
-            coef = getattr(self.config, "aux_loss_alpha", None)
-        if not coef:
-            return None
-
-        num_experts = self.config.n_routed_experts
-        top_k = self.config.num_experts_per_tok
-        batch_size, sequence_length = outputs.last_hidden_state.shape[:2]
-        mask = (
-            jnp.ones((batch_size, sequence_length), dtype=jnp.float32)
-            if attention_mask is None
-            else jnp.asarray(attention_mask, dtype=jnp.float32)
-        )
-        if mask.shape != (batch_size, sequence_length):
-            raise ValueError(f"attention_mask must have shape {(batch_size, sequence_length)}, got {mask.shape}.")
-        if not self.config.seq_aux:
-            mask = mask.reshape(1, -1)
-        token_count = jnp.maximum(mask.sum(axis=-1, keepdims=True), 1.0)
-        num_groups, group_tokens = mask.shape
-
-        def _count_experts(sel_group: Array, mask_group: Array) -> Array:
-            weights = jnp.broadcast_to(mask_group[:, None], sel_group.shape).reshape(-1)
-            return jax.ops.segment_sum(weights, sel_group.reshape(-1), num_segments=num_experts)
-
-        losses = []
-        for logits in outputs.router_logits:
-            logits = logits.reshape(-1, num_experts).astype(jnp.float32)
-            probabilities = jax.nn.softmax(logits, axis=-1)
-            # Balance the experts actually dispatched to, including group-limited
-            # routing. Counts are fractions of all token/expert assignments, not
-            # the sum of top-k independent Switch objectives.
-            _, selected = DeepseekV2MoE._select_hook(self.config)(logits, None, top_k)
-            weighted_counts = jax.vmap(_count_experts)(
-                selected.reshape(num_groups, group_tokens, top_k),
-                mask,
-            )
-            probabilities = probabilities.reshape(num_groups, group_tokens, num_experts)
-            frequency = weighted_counts / (token_count * top_k)
-            mean_probability = (probabilities * mask[..., None]).sum(axis=1) / token_count
-            losses.append(num_experts * jnp.mean(jnp.sum(frequency * mean_probability, axis=-1)))
-        return coef * jnp.mean(jnp.stack(losses))
-
     def create_transformer_cache_config(self, batch_size: int, max_length: int, **kwargs):
-        """Create cache configuration for MLA attention.
-
-        MLA uses different dimensions for keys and values:
-        - Keys: num_attention_heads x q_head_dim (qk_nope_head_dim + qk_rope_head_dim)
-        - Values: num_attention_heads x v_head_dim
-
-        Args:
-            batch_size (int): Batch size for the cache.
-            max_length (int): Maximum sequence length.
-
-        Returns:
-            TransformerCacheConfig: Configuration object for MLA-compatible transformer cache.
-        """
-        # Padding sentinel and permissive, ignored kwargs are kept for API compatibility;
-        # expanded MLA geometry is resolved by the shared generation builder.
-        return super().create_transformer_cache_config(
-            batch_size=batch_size,
-            max_length=max_length,
-            pad_token_id=-100,
-        )
+        """Create MLA-compatible transformer cache configuration."""
+        del kwargs
+        return super().create_transformer_cache_config(batch_size=batch_size, max_length=max_length, pad_token_id=-100)
 
     def create_ragged_page_cache_config(
         self,
@@ -1280,27 +467,7 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
         max_cache_tokens: int | None = None,
         reserved_bytes_per_device: int = 0,
     ):
-        """Create paged cache configuration for MLA attention.
-
-        MLA uses different dimensions for keys and values:
-        - Keys: num_attention_heads x q_head_dim (qk_nope_head_dim + qk_rope_head_dim)
-        - Values: num_attention_heads x v_head_dim
-
-        Args:
-            max_length (int): Maximum model sequence length.
-            page_size (int, optional): Number of tokens per page. Defaults to 128.
-            hbm_utilization (float, optional): Target HBM utilization (0.0 to 1.0).
-                Defaults to 0.9.
-            dtype (jnp.dtype | None, optional): Data type for cache. Defaults to None.
-            max_cache_tokens: Optional hard ceiling on total KV-cache tokens;
-                the page count becomes ``min(hbm-derived, cap)``. Defaults to None.
-            reserved_bytes_per_device: Per-device HBM bytes reserved for
-                non-paged sidecar/recurrent state before sizing the page pool.
-                Defaults to 0.
-
-        Returns:
-            RaggedPagesCacheConfig: Configuration object for MLA-compatible paged cache.
-        """
+        """Create MLA-compatible paged cache configuration."""
         from easydel.infra.mixins.generation import EasyGenerationMixin
 
         text_config = self.config.get_text_config()
@@ -1309,29 +476,15 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
             "multi_latent_ragged_page_attention_v1",
             "multi_latent_ragged_page_attention_v2",
         ) and not hasattr(self, "_create_standard_ragged_page_cache_config"):
-            from easydel.caching import RaggedPagesCacheConfig
-
-            # Config/mesh-only callers have no bound standard-cache helper or
-            # pipeline-budget methods; keep their original geometry.
-            q_head_dim = self.config.qk_nope_head_dim + self.config.qk_rope_head_dim
-            return RaggedPagesCacheConfig.create(
-                mesh=self.mesh,
-                runtime_sharding_resolver=text_config.runtime_sharding_resolver,
-                kvdtype=text_config.kvdtype if dtype is None else dtype,
-                max_model_length=max_length,
-                num_hidden_layers=self.config.num_cache_layers,
-                num_kv_heads=self.config.num_attention_heads,
-                kv_head_dim_size=q_head_dim,
-                k_headdim=q_head_dim,
-                v_headdim=self.config.v_head_dim,
-                hbm_utilization=hbm_utilization,
+            return _create_expanded_mla_ragged_cache_config(
+                self,
+                max_length=max_length,
                 page_size=page_size,
+                hbm_utilization=hbm_utilization,
+                dtype=dtype,
                 max_cache_tokens=max_cache_tokens,
-                version="v2" if mechanism == "ragged_page_attention_v2" else "v3",
                 reserved_bytes_per_device=reserved_bytes_per_device,
             )
-
-        # Real instances retain shared stage budgeting and MLA cache extensions.
         return EasyGenerationMixin.create_ragged_page_cache_config(
             self,
             max_length=max_length,
@@ -1341,3 +494,25 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
             max_cache_tokens=max_cache_tokens,
             reserved_bytes_per_device=reserved_bytes_per_device,
         )
+
+
+@register_module(TaskType.CAUSAL_LM, DeepseekV2Config, model_type="deepseek_v2")
+class DeepseekV2ForCausalLM(_MLACausalLMBase):
+    """DeepSeek-V2 causal language model with MoE auxiliary load-balancing loss."""
+
+    _task_type = TaskType.CAUSAL_LM
+    _model_type = "deepseek_v2"
+    _config_class = DeepseekV2Config
+    _base_model_class = DeepseekV2Model
+
+    def _compute_aux_loss(self, outputs, attention_mask):
+        """Compute auxiliary load-balancing loss across DeepSeek-V2 MoE layers."""
+        if not outputs.router_logits:
+            return None
+        num_experts, top_k = self.config.n_routed_experts, self.config.num_experts_per_tok
+        select = DeepseekV2MoE._select_hook(self.config)
+        pairs = []
+        for logits in outputs.router_logits:
+            logits = logits.reshape(-1, num_experts).astype(jnp.float32)
+            pairs.append((jax.nn.softmax(logits, axis=-1), select(logits, None, top_k)[1]))
+        return _compute_mla_moe_aux_loss(self.config, outputs, attention_mask, layer_probs_and_selected=pairs)

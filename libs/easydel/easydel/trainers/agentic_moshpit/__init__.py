@@ -11,66 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-"""Agentic MoshPit trainer module for EasyDeL.
-
-This module implements Agentic MoshPit, a multi-turn reinforcement learning
-approach where the language model interacts with environments as an agent.
-Unlike standard GRPO which does single-turn generation + reward scoring,
-Agentic MoshPit runs full episode rollouts with multi-turn interactions.
-
-The module includes:
-- AgenticMoshPitConfig: Configuration with environment and tool parameters
-- AgenticMoshPitTrainer: Trainer with multi-turn rollout loop
-- AgenticEnvironment: Abstract environment interface (reset/step)
-- Tool system: Registry of tools the agent can call during episodes
-- RolloutManager: Orchestrates multi-turn agent-environment interaction
-- Advantage utilities: Episode-level, step-level, GiGPO, and more
-
-Inspired by Alibaba's ROLL agentic pipeline, adapted for EasyDeL's
-JAX-native distributed training architecture.
-
-Key Features:
-- Multi-turn environment interaction with tool-calling support
-- Multiple advantage estimators (GRPO, step, GiGPO, agentic_reinforce)
-- Dense and sparse reward modes
-- Group-relative advantage computation for stable training
-- Reuses GRPO's proven loss function (dapo, grpo, bnpo, cispo, etc.)
-
-Example:
-    >>> from easydel.trainers import AgenticMoshPitConfig, AgenticMoshPitTrainer
-    >>> from easydel.trainers.agentic_moshpit import AgenticEnvironment, ResetResult, StepResult
-    >>>
-    >>> class MathEnv(AgenticEnvironment):
-    ...     def reset(self, seed=None):
-    ...         return ResetResult("What is 6 * 7?")
-    ...     def step(self, action):
-    ...         return StepResult("", 1.0 if "42" in action else 0.0, terminated=True)
-    ...
-    >>> config = AgenticMoshPitConfig(
-    ...     max_steps=5,
-    ...     group_size=4,
-    ...     num_env_groups=8,
-    ... )
-    >>> trainer = AgenticMoshPitTrainer(
-    ...     arguments=config,
-    ...     model=model,
-    ...     env_factory=lambda: MathEnv(),
-    ...     processing_class=tokenizer,
-    ... )
-    >>> trainer.train()
-"""
+"""Agentic MoshPit trainer module for multi-turn RL with environments and tools."""
 
 from .agentic_moshpit_config import AgenticMoshPitConfig
 from .agentic_moshpit_trainer import AgenticMoshPitTrainer
 from .env_manager import RolloutManager, TrajectoryResult, TurnRecord
-from .environment import (
-    AgenticEnvironment,
-    ResetResult,
-    StepResult,
-    ToolEnvWrapper,
-    create_tool_call_parser,
-)
+from .environment import AgenticEnvironment, ResetResult, StepResult, ToolEnvWrapper, create_tool_call_parser
 from .self_play import (
     CallableQuestionGenerator,
     GeneratedQuestion,

@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``python -m easydel.inference.esurge.serving {serve,check} --config deployment.yaml``.
-
-``serve`` runs on every host of the slice (start it on all hosts with ``eray tpu job start``). ``check`` only
-validates the YAML; run it with ``ENABLE_DISTRIBUTED_INIT=0`` off-slice so importing easydel does not join a world.
-"""
+"""CLI entry point: ``python -m easydel.inference.esurge.serving {serve,check} --config <yaml>``."""
 
 from __future__ import annotations
 
@@ -30,7 +26,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m easydel.inference.esurge.serving", description=__doc__)
     parser.add_argument("command", choices=("serve", "check"))
     parser.add_argument("--config", required=True, help="Serving YAML (see easydel/docs/esurge_serving.md).")
-    # Internal: set by the launch itself when it re-executes a host into its dp replica's own JAX world.
     parser.add_argument("--replica-plan", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
@@ -42,13 +37,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ok: {config.model.checkpoint} on mesh {config.model.sharding_axis_dims}, port {config.server.port}")
         return 0
     from .app import serve
+    from .replicas import ReplicaPlan
 
-    plan = None
-    if args.replica_plan is not None:
-        from .replicas import ReplicaPlan
-
-        plan = ReplicaPlan.from_json(args.replica_plan)
-    serve(config, plan)
+    serve(config, ReplicaPlan.from_json(args.replica_plan) if args.replica_plan is not None else None)
     return 0
 
 

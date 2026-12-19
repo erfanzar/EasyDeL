@@ -12,25 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RWKV model implementation for EasyDeL.
-
-This module implements the RWKV (Receptance-Weighted Key-Value)
-recurrent-attention architecture. RWKV combines transformer-style
-parallel training with linear-time recurrent inference by replacing
-softmax attention with a per-channel time-mix block parameterized by
-learnable exponential decay rates.
-
-Components:
-- Time-mix block (RWKV self-attention surrogate) with state carrying
-  the per-channel running-key statistics.
-- Channel-mix block (RWKV feedforward surrogate) using receptance/value
-  gating.
-- :class:`RwkvModel` is the trunk; :class:`RwkvForCausalLM` adds an LM
-  head for next-token prediction.
-
-The implementation supports both parallel-mode (training, used here)
-and recurrent-mode inference using cached layer state.
-"""
+"""RWKV (Receptance-Weighted Key-Value) recurrent language model implementation."""
 
 import math
 import typing as tp
@@ -43,36 +25,22 @@ from eformer.pytree import auto_pytree
 from jax import numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Bool, Float, Int
-from spectrax import apply_logical_sharding, common_types, nn
+from spectrax import apply_logical_sharding, common_types
 
-from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, ModelOutput
-from easydel.infra.utils import ArrayParam, auto_remat
+from easydel.infra.utils import ArrayParam
 from easydel.layers import ColumnParallelLinear, Embed, RowParallelLinear
 from easydel.layers.norms import LayerNorm
-from easydel.modules._base import BaseCausalLMModule
+from easydel.modules._base import BaseCausalLMModule, BaseDecoderModel
 from easydel.operations import resolve_operation
 
 from .rwkv_configuration import RwkvConfig as RwkvConfig
 
-# NOTE:Updated but wont work forsure, check this later.
-
 
 @auto_pytree
 class RwkvOutput(ModelOutput):
-    """Output container for the base RWKV model with recurrent state.
-
-    Attributes:
-        last_hidden_state: Final hidden states from the model of shape
-            (batch, seq_len, hidden_size).
-        state: Recurrent state tensors for continuing generation. Contains
-            channel mix and time mix states for each layer.
-        hidden_states: Optional tuple of hidden states from all layers if
-            output_hidden_states=True.
-        attentions: Optional tuple of attention weights from all layers if
-            output_attentions=True.
-    """
+    """Output container for the base RWKV model with recurrent state."""
 
     last_hidden_state: Array = None
     state: tuple[Array, ...] | None = None
@@ -82,15 +50,7 @@ class RwkvOutput(ModelOutput):
 
 @auto_pytree
 class RwkvCausalLMOutput(ModelOutput):
-    """Causal LM output including logits and state for RWKV generation.
-
-    Attributes:
-        loss: Optional language modeling loss if labels are provided.
-        logits: Prediction logits of shape (batch, seq_len, vocab_size).
-        state: Recurrent state tensors for continuing generation.
-        hidden_states: Optional tuple of hidden states from all layers.
-        attentions: Optional tuple of attention weights from all layers.
-    """
+    """Causal LM output including logits and recurrent state for RWKV."""
 
     loss: Array | None = None
     logits: Array | None = None
@@ -101,35 +61,13 @@ class RwkvCausalLMOutput(ModelOutput):
 
 
 def init_state(hidden_size: int, batch_size: int | None = None, attention_hidden_size: int | None = None):
-    """Create zeroed RWKV recurrent state tensors for a given hidden size.
-
-    RWKV is recurrent over the sequence dimension but can be vectorized over
-    the batch dimension. The returned tuple holds both the time-mix state
-    (four arrays: previous hidden, numerator, denominator, log-normaliser)
-    and the channel-mix state (single previous-hidden array). The
-    log-normaliser is initialised to ``-1e38`` so the log-sum-exp update is
-    numerically equivalent to starting from an empty running average.
-
-    Args:
-        hidden_size: Per-channel dimensionality of the RWKV state.
-        batch_size: Optional batch axis. When ``None`` the returned arrays
-            are 1-D; when set, they have a leading batch axis.
-        attention_hidden_size: Width of the three WKV accumulators. Defaults
-            to hidden_size. Previous-hidden states always use hidden_size.
-
-    Returns:
-        Tuple ``(time_mix_state, channel_mix_state)`` where
-        ``time_mix_state`` is itself a 4-tuple of arrays and
-        ``channel_mix_state`` is a single array.
-    """
+    """Create zeroed RWKV recurrent state tensors ``(time_mix_state, channel_mix_state)``."""
     attention_hidden_size = hidden_size if attention_hidden_size is None else attention_hidden_size
     leading_shape = () if batch_size is None else (batch_size,)
     zeros = jnp.zeros((*leading_shape, hidden_size))
     accumulators = jnp.zeros((*leading_shape, attention_hidden_size), dtype=jnp.float32)
     min_values = jnp.full((*leading_shape, attention_hidden_size), -1e38, dtype=jnp.float32)
-    time_mix_state = (zeros, accumulators, accumulators, min_values)
-    channel_mix_state = zeros
-    return time_mix_state, channel_mix_state
+    return (zeros, accumulators, accumulators, min_values), zeros
 
 
 def _init_global_state(config, batch_size, dtype=jnp.float32):
@@ -146,36 +84,8 @@ def _init_global_state(config, batch_size, dtype=jnp.float32):
     return state
 
 
-def rwkv_linear_attention(
-    time_decay,
-    time_first,
-    key,
-    value,
-    state=None,
-    return_state=False,
-):
-    """RWKV-4 WKV linear-attention recurrence backed by the registered ``"rwkv4"`` operation.
-
-    Delegates directly to :class:`~easydel.operations.kernels.RWKV4Op` via
-    :func:`~easydel.operations.resolve_operation`, preserving the legacy
-    3-tensor ``[num_state, den_state, max_state]`` state interface.
-
-    Args:
-        time_decay: Log-space time-decay parameter ``(hidden_size,)`` (the
-            kernel applies ``-exp(time_decay)`` internally).
-        time_first: Current-token bonus parameter ``(hidden_size,)``.
-        key: Key tensor of shape ``(batch, seq_len, hidden_size)``.
-        value: Value tensor of shape ``(batch, seq_len, hidden_size)``.
-        state: Optional 3-element sequence ``(num_state, den_state, max_state)``,
-            each ``(batch, hidden_size)``.
-        return_state: Whether to return the updated recurrent state.
-
-    Returns:
-        Tuple ``(output, state)`` where ``output`` has shape
-        ``(batch, seq_len, hidden_size)`` and ``state`` is a list
-        ``[num_state, den_state, max_state]`` if ``return_state`` is true
-        or a non-``None`` ``state`` was supplied, else ``None``.
-    """
+def rwkv_linear_attention(time_decay, time_first, key, value, state=None, return_state=False):
+    """RWKV-4 WKV linear-attention recurrence backed by the registered ``"rwkv4"`` operation."""
     rwkv4_op = resolve_operation("rwkv4", runtime_dtype=key.dtype)
     packed_state = None if state is None else jnp.stack(tuple(state), axis=1)
     output, final_state = rwkv4_op(
@@ -186,35 +96,20 @@ def rwkv_linear_attention(
         packed_state,
         return_state=True,
     )
-    output = output.astype(key.dtype)
     out_state = (
         [final_state[:, 0, :], final_state[:, 1, :], final_state[:, 2, :]]
         if (return_state or state is not None)
         else None
     )
-    return output, out_state
+    return output.astype(key.dtype), out_state
+
+
+def _bound_param(value: Array, dtype: jnp.dtype) -> ArrayParam:
+    return ArrayParam.bound(shape=value.shape, dtype=dtype, init_method="zeros", key=None, value=value.astype(dtype))
 
 
 class RwkvSelfAttention(spx.Module):
-    """RWKV self-attention mechanism with linear complexity.
-
-    Implements the RWKV attention mechanism, also known as the "time mixing"
-    block. This uses a recurrent formulation with learned time decay and
-    time-first parameters to achieve linear complexity instead of quadratic
-    complexity of standard attention.
-
-    The mechanism mixes the current input with the previous hidden state
-    using learnable mixing parameters for key, value, and receptance
-    (analogous to gate in gated architectures).
-
-    Attributes:
-        config (RwkvConfig): Model configuration.
-        layer_id (int): Index of this layer in the model.
-        dtype (jnp.dtype): Data type for computation.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: Numerical precision for operations.
-        attention_hidden_size (int): Hidden dimension for attention.
-    """
+    """RWKV time-mixing block with per-channel exponential decay."""
 
     def __init__(
         self,
@@ -226,16 +121,6 @@ class RwkvSelfAttention(spx.Module):
         *,
         rngs: spx.Rngs,
     ) -> None:
-        """Initialize RWKV self-attention layer.
-
-        Args:
-            config (RwkvConfig): Model configuration with RWKV parameters.
-            layer_id (int): Index of this layer in the model.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
         self.config = config
         self.layer_id = layer_id
         self.dtype = dtype
@@ -256,136 +141,41 @@ class RwkvSelfAttention(spx.Module):
         x = jnp.arange(hidden_size) / hidden_size
 
         time_mix_key = jnp.power(x, ratio_1_to_almost_0)
-        time_mix_value = time_mix_key + 0.3 * ratio_0_to_1
-        time_mix_receptance = jnp.power(x, 0.5 * ratio_1_to_almost_0)
+        self.time_decay = _bound_param(time_decay, jnp.float32)
+        self.time_first = _bound_param(time_first, jnp.float32)
+        self.time_mix_key = _bound_param(time_mix_key, self.param_dtype)
+        self.time_mix_value = _bound_param(time_mix_key + 0.3 * ratio_0_to_1, self.param_dtype)
+        self.time_mix_receptance = _bound_param(jnp.power(x, 0.5 * ratio_1_to_almost_0), self.param_dtype)
 
-        self.time_decay = ArrayParam.bound(
-            shape=time_decay.shape,
-            dtype=jnp.float32,
-            init_method="zeros",
-            key=None,
-            value=time_decay.astype(jnp.float32),
-        )
-        self.time_first = ArrayParam.bound(
-            shape=time_first.shape,
-            dtype=jnp.float32,
-            init_method="zeros",
-            key=None,
-            value=time_first.astype(jnp.float32),
-        )
-        self.time_mix_key = ArrayParam.bound(
-            shape=time_mix_key.shape,
-            dtype=self.param_dtype,
-            init_method="zeros",
-            key=None,
-            value=time_mix_key.astype(self.param_dtype),
-        )
-        self.time_mix_value = ArrayParam.bound(
-            shape=time_mix_value.shape,
-            dtype=self.param_dtype,
-            init_method="zeros",
-            key=None,
-            value=time_mix_value.astype(self.param_dtype),
-        )
-        self.time_mix_receptance = ArrayParam.bound(
-            shape=time_mix_receptance.shape,
-            dtype=self.param_dtype,
-            init_method="zeros",
-            key=None,
-            value=time_mix_receptance.astype(self.param_dtype),
-        )
+        common = dict(use_bias=False, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.key = ColumnParallelLinear(hidden_size, attention_hidden_size, **common)
+        self.value = ColumnParallelLinear(hidden_size, attention_hidden_size, **common)
+        self.receptance = RowParallelLinear(hidden_size, attention_hidden_size, **common)
+        self.output = RowParallelLinear(attention_hidden_size, hidden_size, **common)
 
-        self.key = ColumnParallelLinear(
-            hidden_size,
-            attention_hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.value = ColumnParallelLinear(
-            hidden_size,
-            attention_hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.receptance = RowParallelLinear(
-            hidden_size,
-            attention_hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.output = RowParallelLinear(
-            attention_hidden_size,
-            hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-    def forward(
-        self,
-        hidden: Array,
-        state: tuple[Array, Array, Array, Array],
-    ):
-        """Apply RWKV self-attention to input hidden states.
-
-        Performs time mixing by blending current input with previous state
-        using learned mixing parameters, then computing recurrent attention.
-
-        Args:
-            hidden (Array): Input hidden states of shape (batch, seq_len, hidden_size).
-            state (tuple[Array, Array, Array, Array]): Recurrent state tuple containing
-                (sx, aa, bb, pp) where sx is the previous hidden state and aa, bb, pp
-                are the numerator, denominator, and max state for attention.
-
-        Returns:
-            tuple[Array, tuple]: Tuple containing:
-                - Output tensor of shape (batch, seq_len, hidden_size)
-                - Updated state tuple (hidden[:, -1, :], aa, bb, pp)
-        """
+    def forward(self, hidden: Array, state: tuple[Array, Array, Array, Array]):
+        """Apply RWKV time mixing and WKV recurrence."""
         sx, aa, bb, pp = state
-        # `hidden` is (batch, seq, hidden) during training/testing.
-        c_x = jnp.concatenate(
-            (jnp.expand_dims(sx, 1), hidden[:, :-1, :]),
-            axis=1,
+        c_x = jnp.concatenate((jnp.expand_dims(sx, 1), hidden[:, :-1, :]), axis=1)
+        tmk = self.time_mix_key.value.reshape(1, 1, -1)
+        tmv = self.time_mix_value.value.reshape(1, 1, -1)
+        tmr = self.time_mix_receptance.value.reshape(1, 1, -1)
+        receptance_state = checkpoint_name(
+            jax.nn.sigmoid(self.receptance(hidden * tmr + c_x * (1 - tmr))), "attn_receptance"
         )
-        key_x = hidden * self.time_mix_key.value.reshape(1, 1, -1) + c_x * (
-            1 - self.time_mix_key.value.reshape(1, 1, -1)
-        )
-        value_x = hidden * self.time_mix_value.value.reshape(1, 1, -1) + c_x * (
-            1 - self.time_mix_value.value.reshape(1, 1, -1)
-        )
-        receptance_x = hidden * self.time_mix_receptance.value.reshape(1, 1, -1) + c_x * (
-            1 - self.time_mix_receptance.value.reshape(1, 1, -1)
-        )
-        receptance_state = checkpoint_name(jax.nn.sigmoid(self.receptance(receptance_x)), "attn_receptance")
-        key_states = checkpoint_name(self.key(key_x), "attn_key")
-        value_states = checkpoint_name(self.value(value_x), "attn_value")
+        key_states = checkpoint_name(self.key(hidden * tmk + c_x * (1 - tmk)), "attn_key")
+        value_states = checkpoint_name(self.value(hidden * tmv + c_x * (1 - tmv)), "attn_value")
 
         rwkv4_op = resolve_operation("rwkv4", self.config, runtime_dtype=self.dtype)
-        packed_state = jnp.stack((aa, bb, pp), axis=1)
-        c_x, next_packed_state = rwkv4_op(
+        c_x, next_packed = rwkv4_op(
             self.time_decay.value.reshape(-1),
             self.time_first.value.reshape(-1),
             key_states,
             value_states,
-            packed_state,
+            jnp.stack((aa, bb, pp), axis=1),
             return_state=True,
         )
-        c_x = c_x.astype(receptance_state.dtype)
-        aa, bb, pp = next_packed_state[:, 0, :], next_packed_state[:, 1, :], next_packed_state[:, 2, :]
-
-        attn_prod = receptance_state * c_x
+        attn_prod = receptance_state * c_x.astype(receptance_state.dtype)
         if self.config.use_sharding_constraint:
             attn_prod = apply_logical_sharding(
                 attn_prod,
@@ -393,29 +183,11 @@ class RwkvSelfAttention(spx.Module):
                 partition_manager=self.config.runtime_sharding_resolver,
             )
         out = checkpoint_name(self.output(attn_prod), "attn_output")
-        next_state = (hidden[:, -1, :], aa, bb, pp)
-        return out, next_state
+        return out, (hidden[:, -1, :], next_packed[:, 0, :], next_packed[:, 1, :], next_packed[:, 2, :])
 
 
 class RwkvFeedForward(spx.Module):
-    """RWKV feedforward network with channel mixing.
-
-    Implements the "channel mixing" block of RWKV which is analogous to
-    the feedforward network in transformers. It uses a gating mechanism
-    with receptance (sigmoid gate) and squared ReLU activation for the
-    key projection.
-
-    The channel mixing blends the current input with the previous state
-    using learned time mixing parameters before applying the feedforward
-    transformations.
-
-    Attributes:
-        config (RwkvConfig): Model configuration.
-        layer_id (int): Index of this layer in the model.
-        dtype (jnp.dtype): Data type for computation.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: Numerical precision for operations.
-    """
+    """RWKV channel-mixing feedforward block with receptance gating and squared ReLU."""
 
     def __init__(
         self,
@@ -427,16 +199,6 @@ class RwkvFeedForward(spx.Module):
         *,
         rngs: spx.Rngs,
     ) -> None:
-        """Initialize RWKV feedforward (channel mixing) layer.
-
-        Args:
-            config (RwkvConfig): Model configuration with RWKV parameters.
-            layer_id (int): Index of this layer in the model.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
         self.config = config
         self.layer_id = layer_id
         self.dtype = dtype
@@ -444,81 +206,24 @@ class RwkvFeedForward(spx.Module):
         self.precision = precision
         self.rngs = rngs
         hidden_size = config.hidden_size
-        layer_id = self.layer_id
-        num_hidden_layers = self.config.num_hidden_layers
-        intermediate_size = config.intermediate_size if config.intermediate_size is not None else 4 * config.hidden_size
+        intermediate_size = config.intermediate_size if config.intermediate_size is not None else 4 * hidden_size
 
-        x = jnp.arange(hidden_size) / hidden_size
+        time_mix = jnp.power(jnp.arange(hidden_size) / hidden_size, 1.0 - (layer_id / config.num_hidden_layers))
+        self.time_mix_key = _bound_param(time_mix, self.param_dtype)
+        self.time_mix_receptance = _bound_param(time_mix, self.param_dtype)
 
-        ratio_1_to_almost_0 = 1.0 - (layer_id / num_hidden_layers)
-        time_mix_key = jnp.power(x, ratio_1_to_almost_0)
-        # HF reference uses the same exponent for key + receptance in the channel-mix block.
-        time_mix_receptance = jnp.power(x, ratio_1_to_almost_0)
-        self.time_mix_key = ArrayParam.bound(
-            shape=time_mix_key.shape,
-            dtype=self.param_dtype,
-            init_method="zeros",
-            key=None,
-            value=time_mix_key.astype(self.param_dtype),
-        )
-        self.time_mix_receptance = ArrayParam.bound(
-            shape=time_mix_receptance.shape,
-            dtype=self.param_dtype,
-            init_method="zeros",
-            key=None,
-            value=time_mix_receptance.astype(self.param_dtype),
-        )
-
-        self.key = ColumnParallelLinear(
-            hidden_size,
-            intermediate_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.receptance = RowParallelLinear(
-            hidden_size,
-            hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.value = ColumnParallelLinear(
-            intermediate_size,
-            hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        common = dict(use_bias=False, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.key = ColumnParallelLinear(hidden_size, intermediate_size, **common)
+        self.receptance = RowParallelLinear(hidden_size, hidden_size, **common)
+        self.value = ColumnParallelLinear(intermediate_size, hidden_size, **common)
 
     def forward(self, hidden, state):
-        """Apply channel mixing feedforward transformation.
-
-        Blends current input with previous state, then applies gated
-        feedforward with squared ReLU activation.
-
-        Args:
-            hidden (Array): Input hidden states of shape (batch, seq_len, hidden_size).
-            state (Array): Previous channel mix state of shape (batch, hidden_size).
-
-        Returns:
-            tuple[Array, Array]: Tuple containing:
-                - Output tensor of shape (batch, seq_len, hidden_size)
-                - Updated state (last hidden position for next step)
-        """
+        """Apply channel mixing and return ``(output, last_hidden)``."""
         sx = jnp.concatenate((jnp.expand_dims(state, 1), hidden[:, :-1, :]), axis=1)
-        xk = hidden * self.time_mix_key.value.reshape(1, 1, -1) + sx * (1 - self.time_mix_key.value.reshape(1, 1, -1))
-        xr = hidden * self.time_mix_receptance.value.reshape(1, 1, -1) + sx * (
-            1 - self.time_mix_receptance.value.reshape(1, 1, -1)
-        )
-        r = checkpoint_name(jax.nn.sigmoid(self.receptance(xr)), "mlp_gate")
-        k = checkpoint_name(jnp.square(jax.nn.relu(self.key(xk))), "mlp_up")
+        tmk = self.time_mix_key.value.reshape(1, 1, -1)
+        tmr = self.time_mix_receptance.value.reshape(1, 1, -1)
+        r = checkpoint_name(jax.nn.sigmoid(self.receptance(hidden * tmr + sx * (1 - tmr))), "mlp_gate")
+        k = checkpoint_name(jnp.square(jax.nn.relu(self.key(hidden * tmk + sx * (1 - tmk)))), "mlp_up")
         output = checkpoint_name(r * self.value(k), "mlp_output")
         if self.config.use_sharding_constraint:
             output = apply_logical_sharding(
@@ -530,23 +235,7 @@ class RwkvFeedForward(spx.Module):
 
 
 class SingleStandRwkvBlock(spx.Module):
-    """Single RWKV layer combining normalization, time mixing, and channel mixing.
-
-    Implements a complete RWKV block with pre-normalization architecture.
-    Each block contains:
-    - Layer normalization followed by time mixing (attention)
-    - Layer normalization followed by channel mixing (feedforward)
-    - Residual connections around both sub-layers
-
-    The first layer also includes an additional pre-normalization step.
-
-    Attributes:
-        config (RwkvConfig): Model configuration.
-        layer_id (int): Index of this layer in the model.
-        dtype (jnp.dtype): Data type for computation.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: Numerical precision for operations.
-    """
+    """Single pre-norm RWKV block combining time mixing and channel mixing."""
 
     def __init__(
         self,
@@ -557,16 +246,6 @@ class SingleStandRwkvBlock(spx.Module):
         precision: jax.lax.PrecisionLike = None,
         rngs: spx.Rngs = None,
     ) -> None:
-        """Initialize RWKV block.
-
-        Args:
-            config (RwkvConfig): Model configuration with RWKV parameters.
-            layer_id (int): Index of this layer in the model.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs, optional): Random number generator state. Defaults to None.
-        """
         self.config = config
         self.layer_id = layer_id
         self.dtype = dtype
@@ -574,69 +253,20 @@ class SingleStandRwkvBlock(spx.Module):
         self.precision = precision
         self.rngs = rngs
 
+        ln_kwargs = dict(epsilon=config.layer_norm_epsilon, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
         if layer_id == 0:
-            self.pre_ln = LayerNorm(
-                config.hidden_size,
-                epsilon=config.layer_norm_epsilon,
-                dtype=self.dtype,
-                param_dtype=self.param_dtype,
-                rngs=rngs,
-            )
-
-        self.ln1 = LayerNorm(
-            config.hidden_size,
-            epsilon=config.layer_norm_epsilon,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
+            self.pre_ln = LayerNorm(config.hidden_size, **ln_kwargs)
+        self.ln1 = LayerNorm(config.hidden_size, **ln_kwargs)
+        self.ln2 = LayerNorm(config.hidden_size, **ln_kwargs)
+        common = dict(
+            config=config, layer_id=layer_id, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
-        self.ln2 = LayerNorm(
-            config.hidden_size,
-            epsilon=config.layer_norm_epsilon,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-
-        self.attention = RwkvSelfAttention(
-            config=config,
-            layer_id=layer_id,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.feed_forward = RwkvFeedForward(
-            config=config,
-            layer_id=layer_id,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        self.attention = RwkvSelfAttention(**common)
+        self.feed_forward = RwkvFeedForward(**common)
 
     def forward(self, hidden, state=None, use_cache: bool = False, output_attentions: bool = False, rescale_factor=1.0):
-        """Forward pass through the RWKV block.
-
-        Applies pre-normalization followed by time mixing (attention),
-        then channel mixing (feedforward), with residual connections.
-
-        Args:
-            hidden (Array): Input tensor of shape (batch, seq_len, hidden_size).
-            state: Recurrent state, either as a tuple of (time_mix_state, channel_mix_state)
-                or as a global state list with shape [5, batch, hidden_size, num_layers].
-            use_cache (bool, optional): Whether to use and update the cache. Defaults to False.
-            output_attentions (bool, optional): Whether to return attention weights.
-                Defaults to False.
-            rescale_factor: Divisor for both residual branch outputs during inference.
-                Implements projection rescaling without mutating checkpoint weights.
-
-        Returns:
-            tuple: Tuple containing:
-                - Output hidden states of shape (batch, seq_len, hidden_size)
-                - Updated state (same format as input state)
-                - Attention weights if output_attentions=True, else None
-        """
+        """Run pre-norm time mixing and channel mixing with optional inference rescaling."""
+        del use_cache
         uses_global_state = isinstance(state, list)
         if state is None:
             state = init_state(
@@ -647,21 +277,14 @@ class SingleStandRwkvBlock(spx.Module):
 
         if uses_global_state:
             ffd_state = state[0][:, :, self.layer_id]
-            self_state = (
-                state[1][:, :, self.layer_id],
-                state[2][:, :, self.layer_id],
-                state[3][:, :, self.layer_id],
-                state[4][:, :, self.layer_id],
-            )
+            self_state = tuple(state[i][:, :, self.layer_id] for i in range(1, 5))
         else:
             self_state, ffd_state = state
+
         if self.layer_id == 0:
             hidden = self.pre_ln(hidden)
 
-        attention, self_state = self.attention(
-            self.ln1(hidden),
-            state=self_state,
-        )
+        attention, self_state = self.attention(self.ln1(hidden), state=self_state)
         attention = attention / rescale_factor
         hidden = checkpoint_name(hidden + attention, "residual")
 
@@ -674,49 +297,28 @@ class SingleStandRwkvBlock(spx.Module):
                 partition_manager=self.config.runtime_sharding_resolver,
             )
 
-        if uses_global_state:
-            # Never write scan-local values into the caller's Python list.
-            # The model threads this new list through the scan carry.
-            next_state = [
+        next_state = (
+            [
                 previous.at[:, :, self.layer_id].set(current)
                 for previous, current in zip(state, (ffd_state, *self_state), strict=True)
             ]
-            outputs = (hidden, next_state)
-        else:
-            outputs = (hidden, (self_state, ffd_state))
-        if output_attentions:
-            outputs += (attention,)
-        else:
-            outputs += (None,)
-
-        return outputs
+            if uses_global_state
+            else (self_state, ffd_state)
+        )
+        return hidden, next_state, (attention if output_attentions else None)
 
 
-# Use SingleStandRwkvBlock directly since nn.vmap on class constructors has issues
-# with keyword argument resolution in recent SpecTrax versions
 RwkvBlock = SingleStandRwkvBlock
 
 
 @register_module(TaskType.BASE_MODULE, config=RwkvConfig, model_type="rwkv")
-class RwkvModel(EasyDeLBaseModule):
-    """RWKV (Receptance Weighted Key Value) base model implementation.
+class RwkvModel(BaseDecoderModel):
+    """RWKV recurrent base model (always initialized in float32 for WKV stability)."""
 
-    Implements the RWKV architecture, a novel RNN-based language model that
-    achieves transformer-level performance with linear complexity. Unlike
-    transformers, RWKV uses a recurrent formulation that enables:
-    - Linear time and memory complexity during training
-    - Constant memory during inference (no growing context window)
-    - Efficient parallel training like transformers
-
-    The model consists of stacked RWKV blocks, each containing time mixing
-    (analogous to attention) and channel mixing (analogous to FFN) layers.
-
-    Attributes:
-        config (RwkvConfig): Configuration for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: Precision setting for JAX operations.
-    """
+    _layer_class = RwkvBlock
+    _embed_attr = "embeddings"
+    _layers_attr = "blocks"
+    _norm_attr = "ln_out"
 
     def __init__(
         self,
@@ -727,67 +329,24 @@ class RwkvModel(EasyDeLBaseModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RWKV base model.
+        del dtype, param_dtype
+        super().__init__(config=config, dtype=jnp.float32, param_dtype=jnp.float32, precision=precision, rngs=rngs)
 
-        Args:
-            config (RwkvConfig): Model configuration with RWKV parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16
-                but is overridden to jnp.float32 for numerical stability.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16
-                but is overridden to jnp.float32 for numerical stability.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        dtype = jnp.float32
-        param_dtype = jnp.float32
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
-            self.embeddings = Embed(
-                config.vocab_size,
-                config.hidden_size,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-        remat_layer_block = auto_remat(
-            RwkvBlock,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
-        self.blocks = nn.ModuleList([])
-        for idx in range(self.config.num_hidden_layers):
-            with self.assign_layer_stage(idx, total_layers=self.config.num_hidden_layers):
-                self.blocks.append(
-                    remat_layer_block(
-                        config=config,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        layer_id=idx,
-                        rngs=rngs,
-                    )
-                )
-        self._init_loop_modules(rngs=rngs)
+    def _build_embedding(self, config, dtype, param_dtype, rngs):
+        return Embed(config.vocab_size, config.hidden_size, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
 
+    def _build_layer(self, layer_block, config, layer_idx, dtype, param_dtype, precision, rngs):
+        return layer_block(
+            config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, layer_id=layer_idx, rngs=rngs
+        )
+
+    def _build_norm(self, config, dtype, param_dtype, rngs):
+        return LayerNorm(config.hidden_size, epsilon=1e-5, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
+
+    def _post_init(self, config, dtype, param_dtype, precision, rngs) -> None:
+        del config, dtype, param_dtype, precision, rngs
         self.layers_are_rescaled = False
         self.deterministic = True
-        with self.assign_layer_stage(config.num_hidden_layers - 1, total_layers=config.num_hidden_layers):
-            # HF builds ``ln_out`` as ``nn.LayerNorm(hidden_size)``: torch's default
-            # eps=1e-5, independent of ``config.layer_norm_epsilon``.
-            self.ln_out = LayerNorm(
-                config.hidden_size,
-                epsilon=1e-5,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
 
     def forward(
         self,
@@ -799,35 +358,8 @@ class RwkvModel(EasyDeLBaseModule):
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
     ) -> tuple | RwkvOutput:
-        """Forward pass through the RWKV base model.
-
-        Processes input tokens through embedding, all RWKV blocks with
-        time and channel mixing, and final layer normalization.
-
-        Args:
-            input_ids (Int[Array, "batch seq_len"] | None, optional): Input token IDs.
-                Must be provided if inputs_embeds is None. Defaults to None.
-            attention_mask (Bool[Array, "batch seq_len"] | None, optional): Mask to avoid
-                processing padding tokens. Currently not used by RWKV. Defaults to None.
-            inputs_embeds (Float[Array, "batch seq_len hidden_dim"] | None, optional):
-                Pre-computed input embeddings. Defaults to None.
-            state (list[Array] | None, optional): Recurrent state from previous forward
-                pass, as a list of 5 arrays with shape (batch, hidden_size, num_layers).
-                Defaults to None.
-            use_cache (bool | None, optional): Whether to maintain and return the
-                recurrent state. Defaults to None (uses config setting).
-            output_attentions (bool | None, optional): Whether to return attention
-                weights. Defaults to None (uses config setting).
-            output_hidden_states (bool | None, optional): Whether to return hidden
-                states from all layers. Defaults to None (uses config setting).
-
-        Returns:
-            RwkvOutput: Contains last_hidden_state, optional state, hidden_states,
-                and attentions.
-
-        Raises:
-            ValueError: If both input_ids and inputs_embeds are provided or both are None.
-        """
+        """Forward pass through the RWKV block stack."""
+        del attention_mask
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -838,18 +370,14 @@ class RwkvModel(EasyDeLBaseModule):
             raise ValueError(
                 "You cannot specify both input_ids and inputs_embeds at the same time, and must specify either one"
             )
-
         if inputs_embeds is None:
             inputs_embeds = checkpoint_name(self.embeddings(input_ids), "embeddings")
-
         if use_cache and state is None:
             state = _init_global_state(self.config, inputs_embeds.shape[0], inputs_embeds.dtype)
 
         hidden_states = inputs_embeds
-
         all_hidden_states = ()
         all_self_attentions = ()
-
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,
@@ -860,15 +388,7 @@ class RwkvModel(EasyDeLBaseModule):
         if self.config.is_looped:
             slot_states = (
                 [
-                    (
-                        (
-                            state[1][:, :, slot],
-                            state[2][:, :, slot],
-                            state[3][:, :, slot],
-                            state[4][:, :, slot],
-                        ),
-                        state[0][:, :, slot],
-                    )
+                    (tuple(state[i][:, :, slot] for i in range(1, 5)), state[0][:, :, slot])
                     for slot in range(self.config.num_cache_layers)
                 ]
                 if state is not None
@@ -882,11 +402,7 @@ class RwkvModel(EasyDeLBaseModule):
                         "use loop_kv_cache_mode='separate'."
                     )
                 h_out, next_state, attentions = block(
-                    h,
-                    state=cache_view,
-                    use_cache=use_cache,
-                    output_attentions=output_attentions,
-                    rescale_factor=1.0,
+                    h, state=cache_view, use_cache=use_cache, output_attentions=output_attentions, rescale_factor=1.0
                 )
                 return DecoderLayerOutput(
                     hidden_states=h_out,
@@ -909,53 +425,33 @@ class RwkvModel(EasyDeLBaseModule):
             if slot_states is not None:
                 state = [
                     jnp.stack([s[1] for s in slot_states], axis=-1),
-                    jnp.stack([s[0][0] for s in slot_states], axis=-1),
-                    jnp.stack([s[0][1] for s in slot_states], axis=-1),
-                    jnp.stack([s[0][2] for s in slot_states], axis=-1),
-                    jnp.stack([s[0][3] for s in slot_states], axis=-1),
+                    *(jnp.stack([s[0][i] for s in slot_states], axis=-1) for i in range(4)),
                 ]
         else:
 
             def _layer_loop(block, carry):
-                """Apply a single RWKV block inside the layer-stack scan.
-
-                Body of ``self.blocks.scan``; runs ``block`` on the current
-                hidden states, optionally accumulates per-layer hidden states
-                / time-mix attention weights, and returns the updated carry.
-                """
-                hidden_states, layer_state, all_hidden_states, all_self_attentions, idx = carry
-                rescale_factor = 1.0
-                if self.layers_are_rescaled and self.config.rescale_every > 0:
-                    rescale_factor = jnp.exp2(jnp.asarray(idx // self.config.rescale_every, dtype=hidden_states.dtype))
+                hs, layer_state, all_hs, all_attn, idx = carry
+                rescale_factor = (
+                    jnp.exp2(jnp.asarray(idx // self.config.rescale_every, dtype=hs.dtype))
+                    if self.layers_are_rescaled and self.config.rescale_every > 0
+                    else 1.0
+                )
                 with self._layer_stage_context(idx, layers=self.blocks):
-                    hidden_states, next_state, attentions = block(
-                        hidden_states,
+                    hs, next_state, attentions = block(
+                        hs,
                         state=layer_state,
                         use_cache=use_cache,
                         output_attentions=output_attentions,
                         rescale_factor=rescale_factor,
                     )
-
                 if self.layers_are_rescaled and self.config.rescale_every > 0:
-                    # ``idx`` is a tracer under ``lax.scan``; select instead of branching in Python.
-                    hidden_states = jnp.where(
-                        (idx + 1) % self.config.rescale_every == 0, hidden_states / 2, hidden_states
-                    )
-                hidden_states = self._mark_layer_stage_boundary(hidden_states, idx, layers=self.blocks)
-
+                    hs = jnp.where((idx + 1) % self.config.rescale_every == 0, hs / 2, hs)
+                hs = self._mark_layer_stage_boundary(hs, idx, layers=self.blocks)
                 if output_hidden_states:
-                    all_hidden_states = (*all_hidden_states, hidden_states)
-
+                    all_hs = (*all_hs, hs)
                 if output_attentions:
-                    all_self_attentions = (*all_self_attentions, attentions)
-
-                return (
-                    hidden_states,
-                    next_state if layer_state is not None else None,
-                    all_hidden_states,
-                    all_self_attentions,
-                    idx + 1,
-                )
+                    all_attn = (*all_attn, attentions)
+                return hs, (next_state if layer_state is not None else None), all_hs, all_attn, idx + 1
 
             hidden_states, state, all_hidden_states, all_self_attentions, _ = self.blocks.scan(
                 _layer_loop,
@@ -963,8 +459,8 @@ class RwkvModel(EasyDeLBaseModule):
                 trace=trace_layers,
                 **self._layer_scan_kwargs("text"),
             )
-        hidden_states = checkpoint_name(self.ln_out(hidden_states), "model_output")
 
+        hidden_states = checkpoint_name(self.ln_out(hidden_states), "model_output")
         if output_hidden_states:
             all_hidden_states = (*all_hidden_states, hidden_states)
 
@@ -976,73 +472,17 @@ class RwkvModel(EasyDeLBaseModule):
         )
 
     def train(self, mode: bool = True):
-        """Set training mode and enable configured activation rescaling in evaluation.
-
-        Args:
-            mode: Whether to train. Evaluation enables ``config.rescale_every``.
-
-        Returns:
-            This model for chaining.
-        """
         self.rescale_layers(not mode)
         return super().train(mode)
 
     def rescale_layers(self, rescaled: bool = True) -> None:
-        """Toggle inference rescaling without modifying stored checkpoint weights.
-
-        Each block's residual branch outputs are divided by
-        ``2 ** (block_index // config.rescale_every)``, equivalent to rescaling
-        its output projections. Hidden states are halved at each configured
-        boundary. Evaluation enables this automatically, while training disables
-        it. Call outside compiled forwards to change the mode.
-
-        Args:
-            rescaled: Whether to enable rescaling. ``rescale_every <= 0`` always
-                disables the feature.
-        """
+        """Toggle inference activation rescaling without mutating checkpoint weights."""
         self.layers_are_rescaled = bool(rescaled) and self.config.rescale_every > 0
-
-    def get_embedding(self):
-        """Return the input token embedding (post token-shift).
-
-        RWKV embeds tokens through ``self.embeddings`` and then applies
-        the time-mixing token-shift inside each block; this accessor
-        returns the underlying :class:`Embed` table so checkpoint
-        loaders and weight-tying utilities can reach it directly.
-
-        Returns:
-            spx.Module: The token :class:`Embed` module.
-        """
-        return self.embeddings
-
-    def get_decoder(self):
-        """Return ``self`` — the RWKV trunk *is* the decoder.
-
-        RWKV is a recurrent linear-time model with no separate
-        encoder/decoder split; ``forward`` consumes the embedded
-        sequence and threads the time-mixing state through each block
-        directly.
-
-        Returns:
-            spx.Module: ``self``.
-        """
-        return self
 
 
 @register_module(TaskType.CAUSAL_LM, config=RwkvConfig, model_type="rwkv")
 class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignore
-    """RWKV model with a language modeling head for causal language modeling tasks.
-
-    This model combines the RWKV recurrent backbone with a linear language
-    modeling head to perform autoregressive text generation with linear-time
-    complexity and constant memory during inference.
-
-    Attributes:
-        config (RwkvConfig): Configuration for the model.
-        dtype (jnp.dtype): Data type for computations (overridden to jnp.float32).
-        param_dtype (jnp.dtype): Data type for parameters (overridden to jnp.float32).
-        precision: Precision setting for JAX operations.
-    """
+    """RWKV model with a causal language modeling head."""
 
     _task_type = TaskType.CAUSAL_LM
     _model_type = "rwkv"
@@ -1057,25 +497,13 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RWKV model for causal language modeling.
-
-        Args:
-            config (RwkvConfig): Model configuration with RWKV parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16
-                but is overridden to jnp.float32 for numerical stability.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16
-                but is overridden to jnp.float32 for numerical stability.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        dtype = jnp.float32
-        param_dtype = jnp.float32
+        del dtype, param_dtype
         super().__init__(
             config=config,
             base_model_class=RwkvModel,
             base_model_name="rwkv",
-            dtype=dtype,
-            param_dtype=param_dtype,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
             precision=precision,
             rngs=rngs,
             lm_head_name="head",
@@ -1084,13 +512,7 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
 
     @property
     def transform_fn(self):
-        """Get the state dict transformation function for HuggingFace weight conversion.
-
-        Returns:
-            Callable: A partial function configured with StateDictConverter.huggingface_to_easydel
-                that handles embedding, layernorm, and RWKV-specific parameter conversions
-                (e.g., keeping time_decay and time_first in float32).
-        """
+        """State-dict conversion keeping ``time_decay`` and ``time_first`` in float32."""
         from easydel.layers import BaseMoeModule, ParallelMoELinear
         from easydel.utils import traversals
         from easydel.utils.parameters_transformation import StateDictConverter
@@ -1101,24 +523,14 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
         moe_block_path = [".".join(tuple(map(str, pa))) for pa, _ in traversals.iter_module_search(self, BaseMoeModule)]
 
         def _keep_fp32(array: Array, key: tuple):
-            """State-dict callback that keeps ``time_decay``/``time_first`` arrays in fp32.
-
-            RWKV's per-channel decay rates are stored as exponents and
-            are sensitive to precision; this callback prevents them from
-            being downcast when the rest of the parameter tree is
-            promoted to a lower-precision dtype during HuggingFace ->
-            EasyDeL state-dict conversion.
-            """
-            if key and key[-1] in {"time_decay", "time_first"}:
-                return array.astype(jnp.float32)
-            return array
+            return array.astype(jnp.float32) if key and key[-1] in {"time_decay", "time_first"} else array
 
         return partial(
             StateDictConverter.huggingface_to_easydel,
             embedding_layer_names=embedding_path,
             layernorm_names=layernorm_path,
-            moe_names=list(set([names.split(".")[-1] for names in moe_path])),
-            moe_block_names=list(set([names.split(".")[-1] for names in moe_block_path])),
+            moe_names=list({n.split(".")[-1] for n in moe_path}),
+            moe_block_names=list({n.split(".")[-1] for n in moe_block_path}),
             moe_block_path=moe_block_path,
             moe_path=moe_path,
             dtype=self.param_dtype,
@@ -1141,57 +553,17 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
         inputs_embeds: Array | None = None,
         **kwargs,
     ) -> dict[str, tp.Any]:
-        """Prepare model inputs for text generation.
-
-        Initializes or retrieves the recurrent state and prepares all
-        necessary inputs for the RWKV generation loop.
-
-        Args:
-            input_ids (Int[Array, "batch seq_len"]): Input token IDs to start generation.
-            max_length (int): Maximum sequence length for generation (unused).
-            pad_token_id (int): Token ID used for padding (unused).
-            starts (int | None, optional): Starting position (unused). Defaults to None.
-            shardings (int | None, optional): Sharding configuration (unused). Defaults to None.
-            attention_mask (Array | None, optional): Attention mask. Defaults to None.
-            token_type_ids (Array | None, optional): Token type IDs (unused). Defaults to None.
-            mask_info: Mask information (unused). Defaults to None.
-            state (list[Array] | None, optional): Previous recurrent state. Defaults to None.
-            inputs_embeds (Array | None, optional): Input embeddings (unused). Defaults to None.
-            **kwargs: Additional keyword arguments (unused).
-
-        Returns:
-            dict[str, tp.Any]: Prepared inputs including state and optional attention_mask.
-        """
-        del max_length, pad_token_id, starts, shardings, token_type_ids, mask_info, kwargs
-        del inputs_embeds
-
+        del max_length, pad_token_id, starts, shardings, token_type_ids, mask_info, inputs_embeds, kwargs
         if state is None:
             state = _init_global_state(self.config, input_ids.shape[0], self.dtype)
-
         model_inputs: dict[str, tp.Any] = {"state": state}
         if attention_mask is not None:
             model_inputs["attention_mask"] = attention_mask
         return model_inputs
 
     def update_inputs_for_generation(
-        self,
-        model_outputs: RwkvCausalLMOutput,
-        model_kwargs: dict[str, tp.Any],
+        self, model_outputs: RwkvCausalLMOutput, model_kwargs: dict[str, tp.Any]
     ) -> dict[str, tp.Any]:
-        """Update model inputs for the next generation step.
-
-        Extracts the updated recurrent state from model outputs and adds
-        it to the model kwargs for the next forward pass during
-        autoregressive generation.
-
-        Args:
-            model_outputs (RwkvCausalLMOutput): Model outputs from the current
-                generation step containing the updated state.
-            model_kwargs (dict[str, tp.Any]): Current model keyword arguments.
-
-        Returns:
-            dict[str, tp.Any]: Updated model kwargs with the new state.
-        """
         model_kwargs["state"] = model_outputs.state
         return model_kwargs
 
@@ -1207,35 +579,8 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
         output_router_logits: bool | None = None,
         apply_lm_head: bool = True,
     ) -> tuple | RwkvCausalLMOutput:
-        """Forward pass for causal language modeling.
-
-        Processes input through the RWKV backbone and applies the language
-        modeling head to produce next-token logits.
-
-        Args:
-            input_ids (Int[Array, "batch seq_len"] | None, optional): Input token IDs.
-                Must be provided if inputs_embeds is None. Defaults to None.
-            attention_mask (Bool[Array, "batch seq_len"] | None, optional): Mask to avoid
-                processing padding tokens. Defaults to None.
-            inputs_embeds (Float[Array, "batch seq_len hidden_dim"] | None, optional):
-                Pre-computed input embeddings. Defaults to None.
-            state (list[Array] | None, optional): Recurrent state from previous forward
-                pass. Defaults to None.
-            use_cache (bool | None, optional): Whether to maintain and return the
-                recurrent state. Defaults to None.
-            output_attentions (bool | None, optional): Whether to return attention
-                weights. Defaults to None.
-            output_hidden_states (bool | None, optional): Whether to return hidden
-                states from all layers. Defaults to None.
-            output_router_logits (bool | None, optional): Whether to return router
-                logits (unused for RWKV). Defaults to None.
-            apply_lm_head (bool): Whether to apply the LM head and return logits.
-                Set to ``False`` for chunked LM-head loss. Defaults to ``True``.
-
-        Returns:
-            RwkvCausalLMOutput: Contains logits (or None when ``apply_lm_head=False``),
-                ``last_hidden_state``, state, and optional hidden_states and attentions.
-        """
+        """Forward pass for causal language modeling."""
+        del attention_mask, output_router_logits
         rwkv_outputs = self.rwkv(
             input_ids,
             inputs_embeds=inputs_embeds,
@@ -1245,11 +590,8 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
             output_hidden_states=output_hidden_states,
         )
         hidden_states = rwkv_outputs[0]
-
-        logits = self.compute_lm_logits(hidden_states) if apply_lm_head else None
-
         return RwkvCausalLMOutput(
-            logits=logits,
+            logits=self.compute_lm_logits(hidden_states) if apply_lm_head else None,
             state=rwkv_outputs.state,
             hidden_states=rwkv_outputs.hidden_states,
             attentions=rwkv_outputs.attentions,
@@ -1257,31 +599,10 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
         )
 
     def get_lm_head(self):
-        """Return the linear LM head used for next-token prediction.
-
-        RWKV stores the LM head as ``self.head`` (rather than the more
-        common ``self.lm_head``) to follow the upstream naming, and
-        does not tie weights with the input embedding by default.
-
-        Returns:
-            ColumnParallelLinear: The vocabulary projection head.
-        """
         return self.head
 
     def get_embedding(self):
-        """Return the wrapped RWKV embedding table.
-
-        Returns:
-            spx.Module: ``self.rwkv.get_embedding()`` — the same
-            :class:`Embed` exposed by :class:`RwkvModel`.
-        """
         return self.rwkv.get_embedding()
 
     def get_decoder(self):
-        """Return the wrapped recurrent RWKV decoder.
-
-        Returns:
-            spx.Module: The :class:`RwkvModel` trunk that owns the
-            time-mixing state machinery.
-        """
         return self.rwkv

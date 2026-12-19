@@ -30,52 +30,48 @@ from jaxtyping import Array, Float
 
 from easydel.caching import KDACacheView
 from easydel.infra.sharding import inference_mode_single_token_rows
-from easydel.utils.helpers import check_bool_flag
 
-from .._operation_impl import OperationImpl, OperationRegistry
+from .._operation_impl import OperationRegistry
 from .._operation_meta import OperationMetadata
-from ..requirements import CacheType
-from .ragged_kda import (
-    _KDA_METADATA,
-    _conv_compute_dtype,
-    _is_lowfloat,
-    _resolve_kda_head_axis,
-    _validate_kda_rows,
-    kda_ragged_rows_forward,
+from ._recurrent_common import (
+    KDAOperationBase,
+    conv_compute_dtype,
+    force_native_runtime,
+    is_lowfloat,
+    prep_kda_stream,
+    resolve_head_axis_from_metadata,
+    resolve_registered_op,
+    validate_ragged_rows,
 )
+from .ragged_kda import kda_ragged_rows_forward
 
 LEAF_NAMES = ("q_conv_state", "k_conv_state", "v_conv_state", "recurrent_state")
-_head_axis = _resolve_kda_head_axis
+_head_axis = resolve_head_axis_from_metadata
 _CONV_SELECT_MAX_ENTRIES = 32
 
 
 @OperationRegistry.register
-class RaggedKDADecodeOp(OperationImpl):
+class RaggedKDADecodeOp(KDAOperationBase):
     """One per-channel-decay KDA decode token per row over a recurrent-state pool."""
 
     impl_name = "ragged_kda_decode"
-    required_metadata = _KDA_METADATA
-    supported_cache = CacheType.RECURRENT | CacheType.HYBRID
-    cache_view_class = KDACacheView
-
-    def resolve_head_axis(self, num_heads: int, num_tokens: int) -> str | tuple[str, ...] | None:
-        return _resolve_kda_head_axis(self.get_impl_metadata(), num_heads, num_tokens)
+    scope_name = "easydel-ragged-kda-decode"
 
     def _run(
         self,
-        query: Array,
-        key: Array,
-        value: Array,
-        beta: Array,
-        decay: Array,
-        recurrent_state: Array,
+        query: Float[Array, "num_rows num_heads head_dim"],
+        key: Float[Array, "num_rows num_heads head_dim"],
+        value: Float[Array, "num_rows num_heads v_dim"],
+        beta: Float[Array, "num_rows num_heads"],
+        decay: Float[Array, "num_rows num_heads head_dim"],
+        recurrent_state: Float[Array, "num_slots num_heads head_dim v_dim"],
         state_indices: Array | None,
         valid: Array,
-        has_initial_state: Array | None,
+        has_initial_state: Array | None = None,
         *,
-        num_tokens: int | None,
-        use_qk_l2norm: bool,
-        platform: str | None,
+        num_tokens: int | None = None,
+        use_qk_l2norm: bool = True,
+        platform: str | None = None,
         head_axis: str | tuple[str, ...] | None = None,
     ) -> tuple[Array, Array]:
         metadata = self.get_impl_metadata()
@@ -97,57 +93,13 @@ class RaggedKDADecodeOp(OperationImpl):
             cfg=metadata.get_operation_config("ragged_kda_decode"),
         )
 
-    @jax.named_scope("easydel-ragged-kda-decode")
-    def forward_native(
-        self,
-        query: Float[Array, "num_rows num_heads head_dim"],
-        key: Float[Array, "num_rows num_heads head_dim"],
-        value: Float[Array, "num_rows num_heads v_dim"],
-        beta: Float[Array, "num_rows num_heads"],
-        decay: Float[Array, "num_rows num_heads head_dim"],
-        recurrent_state: Float[Array, "num_slots num_heads head_dim v_dim"],
-        state_indices: Array | None,
-        valid: Array,
-        has_initial_state: Array | None = None,
-        *,
-        num_tokens: int | None = None,
-        use_qk_l2norm: bool = True,
-        head_axis: str | tuple[str, ...] | None = None,
-    ) -> tuple[Float[Array, "num_rows num_heads v_dim"], Float[Array, "num_slots num_heads head_dim v_dim"]]:
-        return self._run(
-            query,
-            key,
-            value,
-            beta,
-            decay,
-            recurrent_state,
-            state_indices,
-            valid,
-            has_initial_state,
-            num_tokens=num_tokens,
-            use_qk_l2norm=use_qk_l2norm,
-            platform="xla",
-            head_axis=head_axis,
-        )
-
-    @jax.named_scope("easydel-ragged-kda-decode")
-    def forward_tpu(self, *args, **kwargs) -> tuple[Array, Array]:
-        num_tokens = kwargs.pop("num_tokens", None)
-        use_qk_l2norm = kwargs.pop("use_qk_l2norm", True)
-        return self._run(*args, **kwargs, num_tokens=num_tokens, use_qk_l2norm=use_qk_l2norm, platform=None)
-
 
 @OperationRegistry.register
-class RaggedKDAConvDecodeOp(OperationImpl):
+class RaggedKDAConvDecodeOp(KDAOperationBase):
     """Fused KDA decode step of one token per row (causal convs + recurrence) over in-place pools."""
 
     impl_name = "ragged_kda_conv_decode"
-    required_metadata = _KDA_METADATA
-    supported_cache = CacheType.RECURRENT | CacheType.HYBRID
-    cache_view_class = KDACacheView
-
-    def resolve_head_axis(self, num_heads: int, num_tokens: int) -> str | tuple[str, ...] | None:
-        return _resolve_kda_head_axis(self.get_impl_metadata(), num_heads, num_tokens)
+    scope_name = "easydel-ragged-kda-conv-decode"
 
     def fused_kernel_unsupported_reason(
         self,
@@ -168,7 +120,7 @@ class RaggedKDAConvDecodeOp(OperationImpl):
         backend = getattr(metadata.backend, "value", metadata.backend)
         if backend != "tpu":
             return f"backend {backend} is not TPU"
-        if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        if force_native_runtime():
             return "FORCE_NATIVE_RUNTIME selects the native path"
         cfg = metadata.get_operation_config("ragged_kda_conv_decode")
         if cfg is not None and getattr(cfg, "platform", "auto") == "xla":
@@ -190,22 +142,7 @@ class RaggedKDAConvDecodeOp(OperationImpl):
             cfg=cfg,
         )
 
-    def _run(self, *arrays, conv_dtype, use_qk_l2norm, platform, head_axis):
-        metadata = self.get_impl_metadata()
-        if head_axis is None:
-            head_axis = self.resolve_head_axis(int(arrays[3].shape[-1]), int(arrays[0].shape[0]))
-        return ragged_kda_conv_decode_head_sharded(
-            *arrays,
-            mesh=metadata.mesh,
-            head_axis=head_axis,
-            conv_dtype=conv_dtype,
-            use_qk_l2norm=bool(use_qk_l2norm),
-            platform=platform,
-            cfg=metadata.get_operation_config("ragged_kda_conv_decode"),
-        )
-
-    @jax.named_scope("easydel-ragged-kda-conv-decode")
-    def forward_native(
+    def _run(
         self,
         query: Float[Array, "num_tokens key_dim"],
         key: Float[Array, "num_tokens key_dim"],
@@ -220,9 +157,13 @@ class RaggedKDAConvDecodeOp(OperationImpl):
         *,
         conv_dtype: jnp.dtype = jnp.bfloat16,
         use_qk_l2norm: bool = True,
+        platform: str | None = None,
         head_axis: str | tuple[str, ...] | None = None,
     ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
-        return self._run(
+        metadata = self.get_impl_metadata()
+        if head_axis is None:
+            head_axis = self.resolve_head_axis(int(beta.shape[-1]), int(query.shape[0]))
+        return ragged_kda_conv_decode_head_sharded(
             query,
             key,
             value,
@@ -233,19 +174,12 @@ class RaggedKDAConvDecodeOp(OperationImpl):
             recurrent_state,
             token_slots,
             token_init,
-            conv_dtype=conv_dtype,
-            use_qk_l2norm=use_qk_l2norm,
-            platform="xla",
+            mesh=metadata.mesh,
             head_axis=head_axis,
-        )
-
-    @jax.named_scope("easydel-ragged-kda-conv-decode")
-    def forward_tpu(self, *args, **kwargs) -> tuple[Array, tuple[Array, Array, Array, Array]]:
-        conv_dtype = kwargs.pop("conv_dtype", jnp.bfloat16)
-        use_qk_l2norm = kwargs.pop("use_qk_l2norm", True)
-        head_axis = kwargs.pop("head_axis", None)
-        return self._run(
-            *args, **kwargs, conv_dtype=conv_dtype, use_qk_l2norm=use_qk_l2norm, platform=None, head_axis=head_axis
+            conv_dtype=conv_dtype,
+            use_qk_l2norm=bool(use_qk_l2norm),
+            platform=platform,
+            cfg=metadata.get_operation_config("ragged_kda_conv_decode"),
         )
 
 
@@ -262,9 +196,7 @@ def _fused_decode_plan(
     head_axis: str | tuple[str, ...] | None,
 ) -> tuple[RaggedKDAConvDecodeOp, str | tuple[str, ...] | None, bool]:
     """Resolve the fused ``ragged_kda_conv_decode`` operation for one decode call."""
-    fused = OperationRegistry.create("ragged_kda_conv_decode", metadata)
-    if not isinstance(fused, RaggedKDAConvDecodeOp):
-        raise TypeError(f"'ragged_kda_conv_decode' resolved to {type(fused).__name__}, expected a RaggedKDAConvDecodeOp")
+    fused = resolve_registered_op("ragged_kda_conv_decode", metadata, RaggedKDAConvDecodeOp)
     fused_head_axis = (
         fused.resolve_head_axis(int(beta.shape[-1]), int(query.shape[1])) if head_axis is None else head_axis
     )
@@ -298,14 +230,12 @@ def kda_decode_rows_forward(
     fused_decode: bool = False,
 ) -> tuple[Float[Array, "1 seq_len num_heads d_state"], KDACacheView]:
     """Advance KDA state for an eSurge step in which every row has at most one token."""
-    rows, num_slots, state_indices = _validate_kda_rows(
+    rows, num_slots, state_indices = validate_ragged_rows(
         "kda_decode_rows_forward", query_start_loc, cache_view, state_indices
     )
     if state_indices is None and int(query.shape[1]) < rows:
         state_indices = jnp.arange(rows, dtype=jnp.int32)
-    op = OperationRegistry.create("ragged_kda_decode", metadata)
-    if not isinstance(op, RaggedKDADecodeOp):
-        raise TypeError(f"'ragged_kda_decode' resolved to {type(op).__name__}, expected a RaggedKDADecodeOp")
+    op = resolve_registered_op("ragged_kda_decode", metadata, RaggedKDADecodeOp)
     if rows_are_tokens and int(query.shape[1]) != rows:
         raise ValueError(
             f"kda_decode_rows_forward: rows_are_tokens needs one stream position per row, got {int(query.shape[1])} "
@@ -320,14 +250,9 @@ def kda_decode_rows_forward(
 
     with jax.named_scope("easydel-kda-decode-rows"):
         f32 = jnp.float32
-        qsl = jnp.asarray(query_start_loc, dtype=jnp.int32)
-        seq_len = int(query.shape[1])
-        num_heads = int(beta.shape[-1])
-        head_k = int(query.shape[-1]) // num_heads
-        head_v = int(value.shape[-1]) // num_heads
-        lens = qsl[1:] - qsl[:-1]
-        has_prefix = (lens <= 1) if context_lens is None else (jnp.asarray(context_lens, dtype=jnp.int32)[:rows] > lens)
-        fresh = (lens > 0) & jnp.logical_not(has_prefix)
+        qsl, seq_len, num_heads, head_k, head_v, lens, _, fresh = prep_kda_stream(
+            query, value, beta, query_start_loc, context_lens, rows
+        )
         advance = lens == 1
         if state_indices is not None:
             advance = advance & (state_indices >= 0) & (state_indices < num_slots)
@@ -353,12 +278,7 @@ def kda_decode_rows_forward(
                 conv_dtype=conv_dtype,
                 head_axis=fused_head_axis,
             )
-            return out.astype(f32)[None], cache_view.update_kda_states(
-                new_q_conv_state=q_pool,
-                new_k_conv_state=k_pool,
-                new_v_conv_state=v_pool,
-                new_recurrent_state=recurrent_pool,
-            )
+            return out.astype(f32)[None], cache_view.update_kda_states(q_pool, k_pool, v_pool, recurrent_pool)
 
         token_major = state_indices is not None and seq_len < rows
         entry_slots = state_indices
@@ -375,12 +295,10 @@ def kda_decode_rows_forward(
             write_slots = jnp.where(advance, entry_slots, num_slots)
         entries = seq_len if token_major else rows
         direct = token_major or rows_are_tokens
-
-        def take(stream_rows):
-            return stream_rows if direct else stream_rows[tok]
+        take = (lambda s: s) if direct else (lambda s: s[tok])
 
         def causal_conv(stream: Array, kernel: Array, pool_leaf: Array) -> tuple[Array, Array]:
-            compute = _conv_compute_dtype(stream.dtype, pool_leaf.dtype)
+            compute = conv_compute_dtype(stream.dtype, pool_leaf.dtype)
             held = pool_leaf[:rows] if state_indices is None else pool_leaf[read_slots]
             window = jnp.where(fresh[:, None, None], jnp.zeros((), compute), held.astype(compute))
             x = take(stream[0]).astype(compute)
@@ -407,7 +325,7 @@ def kda_decode_rows_forward(
             q_conv.reshape(entries, num_heads, head_k),
             k_conv.reshape(entries, num_heads, head_k),
             v_conv.reshape(entries, num_heads, head_v),
-            row_beta.astype(f32) if _is_lowfloat(row_beta.dtype) else row_beta,
+            row_beta.astype(f32) if is_lowfloat(row_beta.dtype) else row_beta,
             take(decay[0]),
             cache_view.recurrent_state,
             entry_slots,
@@ -419,14 +337,12 @@ def kda_decode_rows_forward(
         if direct:
             out = jnp.where(advance[:, None, None], row_out.astype(f32), jnp.zeros((), f32))
         else:
-            out = jnp.zeros((seq_len, num_heads, head_v), f32)
-            out = out.at[jnp.where(advance, tok, seq_len)].set(row_out.astype(f32), mode="drop")
-    return out[None], cache_view.update_kda_states(
-        new_q_conv_state=q_pool,
-        new_k_conv_state=k_pool,
-        new_v_conv_state=v_pool,
-        new_recurrent_state=recurrent_pool,
-    )
+            out = (
+                jnp.zeros((seq_len, num_heads, head_v), f32)
+                .at[jnp.where(advance, tok, seq_len)]
+                .set(row_out.astype(f32), mode="drop")
+            )
+    return out[None], cache_view.update_kda_states(q_pool, k_pool, v_pool, recurrent_pool)
 
 
 def kda_rows_forward(
@@ -451,7 +367,7 @@ def kda_rows_forward(
     fused_decode: bool = False,
 ) -> tuple[Float[Array, "1 seq_len num_heads d_state"], KDACacheView]:
     """eSurge KDA serving driver: ``kda_decode_rows_forward`` on decode-only steps, else ``flat_forward``."""
-    common = dict(
+    common: dict[str, tp.Any] = dict(
         query=query,
         key=key,
         value=value,
@@ -473,16 +389,25 @@ def kda_rows_forward(
     seq_len = int(query.shape[1])
     fused_kw = {"fused_decode": True} if fused_decode else {}
     if eligible and inference_mode_single_token_rows():
-        if state_indices is not None or seq_len > rows:
-            return kda_decode_rows_forward(cache_view=cache_view, **common, **fused_kw)
         if (
-            fused_decode
-            and _fused_decode_plan(
-                query, key, value, beta, decay, conv_kernels, cache_view, metadata, conv_dtype, head_axis
-            )[2]
+            state_indices is not None
+            or seq_len > rows
+            or (
+                fused_decode
+                and _fused_decode_plan(
+                    query, key, value, beta, decay, conv_kernels, cache_view, metadata, conv_dtype, head_axis
+                )[2]
+            )
         ):
             return kda_decode_rows_forward(cache_view=cache_view, **common, **fused_kw)
-        return _leading_rows_or_decode(cache_view, common, query_start_loc, context_lens, seq_len, leaves, **fused_kw)
+        prefix, head = _leading_rows(common, query_start_loc, context_lens, seq_len)
+        out, new_leaves = lax.cond(
+            prefix,
+            _pool_branch(kda_decode_rows_forward, cache_view, head, rows_are_tokens=True, **fused_kw),
+            _pool_branch(kda_decode_rows_forward, cache_view, common, **fused_kw),
+            leaves,
+        )
+        return out, cache_view.update_kda_states(*new_leaves)
     if not eligible or seq_len > rows:
         return flat_forward(cache_view=cache_view, **common, **flat_kwargs)
     qsl = jnp.asarray(query_start_loc, dtype=jnp.int32)
@@ -516,27 +441,6 @@ def _leading_rows(common: dict, query_start_loc: Array, context_lens: Array | No
     if context_lens is not None:
         head["context_lens"] = jnp.asarray(context_lens)[:seq_len]
     return prefix, head
-
-
-def _leading_rows_or_decode(
-    cache_view: KDACacheView,
-    common: dict,
-    query_start_loc: Array,
-    context_lens: Array | None,
-    seq_len: int,
-    leaves: tuple[Array, ...],
-    *,
-    fused_decode: bool = False,
-) -> tuple[Array, KDACacheView]:
-    prefix, head = _leading_rows(common, query_start_loc, context_lens, seq_len)
-    extra = {"fused_decode": True} if fused_decode else {}
-    out, new_leaves = lax.cond(
-        prefix,
-        _pool_branch(kda_decode_rows_forward, cache_view, head, rows_are_tokens=True, **extra),
-        _pool_branch(kda_decode_rows_forward, cache_view, common, **extra),
-        leaves,
-    )
-    return out, cache_view.update_kda_states(*new_leaves)
 
 
 __all__ = ("RaggedKDAConvDecodeOp", "RaggedKDADecodeOp", "kda_decode_rows_forward", "kda_rows_forward")

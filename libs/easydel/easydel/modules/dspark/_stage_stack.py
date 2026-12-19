@@ -12,33 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Backbone-block DSpark draft models: one shared orchestration, family-specific stage blocks.
-
-Released DSpark checkpoints (DeepSeek-V4-Flash-0731, DeepSeek-V4.1-Flash) ship ``mtp.N.*`` stages that are full
-backbone blocks whose attention drafts against a sliding-window ring of *main* K/V. Everything around the blocks is
-identical across families and lives here (:class:`DSparkStageStack`):
-
-- stage 0 projects the backbone's concatenated target-layer hidden states to ``main_x`` (``main_proj`` / ``main_norm``,
-  :func:`dspark_main_projection`);
-- :meth:`DSparkStageStack.prefill` seeds every stage's ring; :meth:`DSparkStageStack.draft` runs a block (last accepted
-  token + noise tokens) through the stages, collapses the streams, applies the shared LM head, then drafts greedily
-  with the low-rank Markov bias and scores each position with the confidence head (:class:`DSparkMarkovHead`,
-  :class:`DSparkConfidenceHead`);
-- :meth:`DSparkStageStack.from_mtp_shards` loads native ``mtp.*`` shards through the class's declared
-  ``checkpoint_key_rules`` (see :mod:`easydel.utils.checkpoint_keys`).
-
-A family subclass supplies only what differs:
-
-- :meth:`~DSparkStageStack.build_stage` -- the stage block, called as
-  ``stage(streams, carry, main_x, ring, position) -> (streams, carry, ring)``;
-- :meth:`~DSparkStageStack.init_carry` / :meth:`~DSparkStageStack.collapse` -- what a stage hands the next one (e.g.
-  V4.1's delayed hyper-connection ``pre`` mix) and how the final streams become one hidden state;
-- :meth:`~DSparkStageStack.resolve_num_stages`, :meth:`~DSparkStageStack.draft_config`,
-  :meth:`~DSparkStageStack.validate_config`.
-
-The serving runtime (window-ring pool, per-row positions, jitted programs) is the shared
-:class:`~easydel.modules.dspark.DSparkDrafter`.
-"""
+"""Shared DSpark stage-stack orchestration for backbone-block draft models (DeepSeek-V4 / V4.1)."""
 
 from __future__ import annotations
 
@@ -149,19 +123,7 @@ class DSparkConfidenceHead(AcceptRatePredictor):
 
 
 class DSparkStageStack(spx.Module):
-    """Backbone-block DSpark draft model (all stages, greedy drafting); family subclasses supply the stage block.
-
-    Build under ``with config.mesh:``. Usage: ``state = model.prefill(main_hidden)`` once per prompt, then for every
-    step ``draft_ids, logits, confidence, state = model.draft(token, main_hidden_step, state, embed, lm_head)``.
-    Stage 0 must own ``main_proj`` / ``main_norm`` (:func:`dspark_main_projection`) and the last stage ``norm``,
-    ``markov_head`` and ``confidence_head``.
-
-    Attributes:
-        checkpoint_key_rules: Rule set mapping native ``mtp.N.*`` keys to ``stages.N.*`` (used by
-            :meth:`from_mtp_shards`).
-        default_expert_dtype: Routed-expert storage format folded into a checkpoint ``quantization_config`` that does
-            not state it (the released V4 ``config.json`` keeps ``expert_dtype: fp4`` outside it).
-    """
+    """Backbone-block DSpark draft model stack; family subclasses supply the stage block."""
 
     checkpoint_key_rules: tp.ClassVar[KeyRuleSet | None] = None
     default_expert_dtype: tp.ClassVar[str | None] = None
@@ -176,20 +138,7 @@ class DSparkStageStack(spx.Module):
         rngs: spx.Rngs,
         num_stages: int | None = None,
     ):
-        """Initialize the draft stages.
-
-        Args:
-            config: Backbone config with ``dspark_block_size > 0``, ``dspark_target_layer_ids``,
-                ``dspark_noise_token_id`` and ``dspark_markov_rank``.
-            dtype: Activation dtype.
-            param_dtype: Backbone-style parameter storage dtype (Markov / confidence heads are always fp32).
-            precision: Matmul precision.
-            rngs: Random number generators.
-            num_stages: Number of ``mtp.N`` stages; ``None`` uses :meth:`resolve_num_stages`'s default.
-
-        Raises:
-            ValueError: If DSpark is not configured or resolves to no stage.
-        """
+        """Initialize the DSpark draft stages."""
         if int(getattr(config, "dspark_block_size", 0) or 0) <= 0 or not getattr(
             config, "dspark_target_layer_ids", None
         ):
@@ -267,14 +216,7 @@ class DSparkStageStack(spx.Module):
         return first.main_norm(first.main_proj(main_hidden))
 
     def prefill(self, main_hidden: Float[Array, "batch seq targets_hidden"]) -> DSparkState:
-        """Seed every stage's window ring from the prompt's main hidden states (reference ``start_pos == 0``).
-
-        Args:
-            main_hidden: Concatenated target-layer hidden states ``[B, S, len(targets) * D]`` of positions ``0..S-1``.
-
-        Returns:
-            State whose ``position`` is ``S`` (the position of the first main hidden state :meth:`draft` receives).
-        """
+        """Seed every stage's window ring from prompt main hidden states."""
         main_x = self._main_x(main_hidden)
         rings = tuple(stage.self_attn.seed_ring(main_x) for stage in self.stages)
         position = jnp.full((main_hidden.shape[0],), main_hidden.shape[1], dtype=jnp.int32)
@@ -288,20 +230,7 @@ class DSparkStageStack(spx.Module):
         embed: EmbedFn,
         lm_head: LmHeadFn,
     ) -> tuple[Array, Array, Array, DSparkState]:
-        """Draft one block greedily (reference ``forward_spec`` at ``start_pos > 0``); jittable.
-
-        Args:
-            token_ids: The last accepted token ``[B]`` (position ``state.position + 1``).
-            main_hidden_step: Main hidden state of position ``state.position`` ``[B, 1, len(targets) * D]``.
-            state: State from :meth:`prefill` or a previous :meth:`draft`.
-            embed: Backbone embedding lookup ``ids [..] -> [.., D]`` (shared with the backbone).
-            lm_head: Backbone LM head ``hidden [.., D] -> logits [.., V]`` (shared with the backbone).
-
-        Returns:
-            ``(draft_ids [B, block + 1] int32, logits [B, block, V] fp32, confidence [B, block] fp32, new_state)``;
-            ``draft_ids[:, 0]`` is ``token_ids``, ``draft_ids[:, i + 1]`` the greedy token of ``logits[:, i]`` (which
-            already includes the Markov bias of ``draft_ids[:, i]``). ``new_state.position`` is ``position + 1``.
-        """
+        """Draft one block greedily with Markov bias and confidence scores (jittable)."""
         stages = list(self.stages)
         batch = token_ids.shape[0]
         block = self.block_size
@@ -356,31 +285,7 @@ class DSparkStageStack(spx.Module):
         stage_shards: StageShards | None = None,
         num_stages: int | None = None,
     ) -> DSparkStageStack:
-        """Build the draft model on ``config.mesh`` holding the weights of native ``mtp.*`` shards.
-
-        Keys go through the class's ``checkpoint_key_rules``; pre-quantized weights through the bridge's quant
-        decoder; layout through ``reform_param``; placement from the abstract module's sharding metadata (see
-        :func:`easydel.modules.dspark.load_dspark_model`).
-
-        Args:
-            config: The backbone config carrying the ``dspark_*`` fields (its mesh is used for placement).
-            shard_paths: Safetensors files containing the ``mtp.*`` tensors; ``None`` when ``stage_shards`` is given.
-            quantization_config: The checkpoint's ``quantization_config``; ``None`` for an unquantized checkpoint.
-            expert_dtype: Routed-expert storage format folded into ``quantization_config`` when absent there;
-                defaults to :attr:`default_expert_dtype`.
-            dtype: Activation dtype of the draft model.
-            param_dtype: Parameter storage dtype (fp8 / fp4 values decode exactly into bf16).
-            precision: Matmul precision.
-            stage_shards: Optional per-stage shard provider used instead of ``shard_paths``.
-            num_stages: Stage count (see :meth:`resolve_num_stages`).
-
-        Returns:
-            The draft model with every parameter loaded and placed on its sharding.
-
-        Raises:
-            TypeError: If the class declares no ``checkpoint_key_rules``.
-            ValueError: If the shards miss a stage or a parameter, carry an unexpected one, or a shape disagrees.
-        """
+        """Build and load the draft model on ``config.mesh`` from native ``mtp.*`` safetensors shards."""
         from ._loader import load_dspark_model
 
         if cls.checkpoint_key_rules is None:

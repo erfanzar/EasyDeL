@@ -21,13 +21,14 @@ from ejkernel.modules import state_space_v2  # pyright: ignore[reportMissingType
 from jax import lax
 from jaxtyping import Array, Float
 
-from easydel.caching import RecurrentCacheView
-from easydel.infra.sequence_packing import normalize_packed_segment_ids
-from easydel.utils.helpers import check_bool_flag
-
 from .._attention_outputs import AttentionOutput
-from .._operation_impl import OperationImpl, OperationRegistry
-from ..requirements import CacheType, MetadataField
+from .._operation_impl import OperationRegistry
+from ._recurrent_common import (
+    RecurrentOperationBase,
+    force_native_runtime,
+    segment_valid_and_reset,
+    zero_or_cast_state,
+)
 
 
 def _single_step_ssm2_fwd(
@@ -51,6 +52,39 @@ def _single_step_ssm2_fwd(
     return y, ssm_state_new
 
 
+def _scan_ssm2_fwd(
+    x: Array,
+    A_real: Array,
+    B: Array,
+    C: Array,
+    D: Array,
+    dt: Array,
+    *,
+    valid: Array,
+    reset: Array | None = None,
+    ssm_state: Array | None = None,
+    n_groups: int = 1,
+) -> tuple[Array, Array]:
+    """Scan SSM2 over ``axis=1`` with validity masking and optional segment resets."""
+    state0 = zero_or_cast_state(ssm_state, (x.shape[0], x.shape[2], x.shape[3], B.shape[-1]))
+    seq_inputs = (x, B, C, dt, valid) if reset is None else (x, B, C, dt, valid, reset)
+
+    def step(state, values):
+        if reset is None:
+            x_t, b_t, c_t, dt_t, is_valid = values
+        else:
+            x_t, b_t, c_t, dt_t, is_valid, is_reset = values
+            state = jnp.where(is_reset[:, None, None, None], jnp.zeros_like(state), state)
+        y_t, next_state = _single_step_ssm2_fwd(x_t, A_real, b_t, c_t, D, dt_t, state, n_groups)
+        return (
+            jnp.where(is_valid[:, None, None, None], next_state, state),
+            jnp.where(is_valid[:, None, None], y_t, jnp.zeros_like(y_t)),
+        )
+
+    final_state, outputs = jax.lax.scan(step, state0, tuple(v.swapaxes(0, 1) for v in seq_inputs))
+    return outputs.swapaxes(0, 1), final_state
+
+
 def packed_ssm2_fwd(
     x: Float[Array, "slots width num_heads head_dim"],
     A_real: Float[Array, "num_heads"],  # noqa: F821
@@ -63,18 +97,7 @@ def packed_ssm2_fwd(
     n_groups: int = 1,
 ) -> tuple[Float[Array, "slots width num_heads head_dim"], Float[Array, "slots num_heads head_dim ssm_state_size"]]:
     """Run SSM2 over slot-major packed grids, leaving padding states unchanged."""
-
-    def step(state, values):
-        x_t, b_t, c_t, dt_t, is_valid = values
-        y, updated = _single_step_ssm2_fwd(x_t, A_real, b_t, c_t, D, dt_t, state, n_groups)
-        return jnp.where(is_valid[:, None, None, None], updated, state), jnp.where(
-            is_valid[:, None, None], y, jnp.zeros_like(y)
-        )
-
-    final_state, outputs = jax.lax.scan(
-        step, ssm_state.astype(jnp.float32), tuple(v.swapaxes(0, 1) for v in (x, B, C, dt, valid))
-    )
-    return outputs.swapaxes(0, 1), final_state
+    return _scan_ssm2_fwd(x, A_real, B, C, D, dt, valid=valid, ssm_state=ssm_state, n_groups=n_groups)
 
 
 _packed_ssm2_fwd = packed_ssm2_fwd
@@ -93,34 +116,8 @@ def _segmented_ssm2_fwd(
     n_groups: int = 1,
 ) -> tuple[Float[Array, "batch seq_len num_heads head_dim"], Float[Array, "batch num_heads head_dim ssm_state_size"]]:
     """Continue the first document's state, resetting only subsequent packed runs."""
-    batch_size, seq_len, num_heads, head_dim = x.shape
-    segment_ids = normalize_packed_segment_ids(segment_ids, seq_len, pad_from_last=False)
-    state0 = (
-        jnp.zeros((batch_size, num_heads, head_dim, B.shape[-1]), dtype=jnp.float32)
-        if ssm_state is None
-        else ssm_state.astype(jnp.float32)
-    )
-
-    def _step(carry, step_inputs):
-        state, prev_segment, seen = carry
-        x_t, b_t, c_t, dt_t, segment_t = step_inputs
-        valid = segment_t >= 0
-        state = jnp.where(
-            (valid & seen & (segment_t != prev_segment))[:, None, None, None], jnp.zeros_like(state), state
-        )
-        y_t, next_state = _single_step_ssm2_fwd(
-            x=x_t, A=A_real, B=b_t, C=c_t, D=D, dt=dt_t, ssm_state=state, n_groups=n_groups
-        )
-        y_t = jnp.where(valid[:, None, None], y_t, jnp.zeros_like(y_t))
-        next_state = jnp.where(valid[:, None, None, None], next_state, state)
-        return (next_state, jnp.where(valid, segment_t, -1), seen | valid), y_t
-
-    (final_state, _, _), outputs = jax.lax.scan(
-        _step,
-        (state0, jnp.full((batch_size,), -1, dtype=segment_ids.dtype), jnp.zeros((batch_size,), dtype=jnp.bool_)),
-        tuple(v.swapaxes(0, 1) for v in (x, B, C, dt, segment_ids)),
-    )
-    return outputs.swapaxes(0, 1), final_state
+    valid, reset = segment_valid_and_reset(segment_ids, x.shape[1])
+    return _scan_ssm2_fwd(x, A_real, B, C, D, dt, valid=valid, reset=reset, ssm_state=ssm_state, n_groups=n_groups)
 
 
 @auto_pytree
@@ -132,17 +129,11 @@ class SSM2Output(AttentionOutput):
 
 
 @OperationRegistry.register
-class SSM2Op(OperationImpl):
+class SSM2Op(RecurrentOperationBase):
     """SSM2 (Mamba2-style) selective state space operation."""
 
     impl_name = ("ssm2", "mamba2")
     requirements_name = "ssm2"
-    required_metadata = (
-        MetadataField.SEQ_LENS | MetadataField.POSITIONS | MetadataField.HAS_INITIAL_STATE | MetadataField.STATE_INDICES
-    )
-    optional_metadata = MetadataField.LOGITS_INDICES
-    supported_cache = CacheType.RECURRENT | CacheType.HYBRID
-    cache_view_class = RecurrentCacheView
 
     @jax.named_scope("easydel-ssm2-ejkernel")
     def forward_native(
@@ -169,46 +160,33 @@ class SSM2Op(OperationImpl):
 
         if segment_ids is not None:
             y, new_ssm_state = _segmented_ssm2_fwd(
-                x=x,
-                A_real=A_real,
-                B=B,
-                C=C,
-                D=D,
-                dt=dt,
-                segment_ids=segment_ids,
-                ssm_state=ssm_state,
-                n_groups=n_groups,
+                x, A_real, B, C, D, dt, segment_ids, ssm_state=ssm_state, n_groups=n_groups
             )
             if gate is not None:
                 flat_y = y.reshape(*y.shape[:2], -1)
                 if use_gated_rmsnorm:
-                    variance = jnp.mean(jnp.square(flat_y.astype(jnp.float32)), axis=-1, keepdims=True)
-                    flat_y = flat_y.astype(jnp.float32) * lax.rsqrt(variance + rmsnorm_eps)
+                    flat_f32 = flat_y.astype(jnp.float32)
+                    flat_y = flat_f32 * lax.rsqrt(jnp.mean(jnp.square(flat_f32), axis=-1, keepdims=True) + rmsnorm_eps)
                 y = (flat_y * jax.nn.silu(gate.reshape(flat_y.shape))).reshape(y.shape)
-            return SSM2Output(
-                attention_outputs=y.astype(dtype),
-                attention_weights=None,
+            new_conv_state = conv_state
+        else:
+            y, new_ssm_state, new_conv_state = state_space_v2(
+                x,
+                A_real,
+                B,
+                C,
+                D,
+                dt,
+                gate=gate,
+                initial_state=ssm_state,
                 conv_state=conv_state,
-                ssm_state=new_ssm_state.astype(dtype),
+                n_groups=n_groups,
+                act_fn=jax.nn.silu if gate is not None else None,
+                use_gated_rmsnorm=use_gated_rmsnorm,
+                rmsnorm_eps=rmsnorm_eps,
+                precision=precision,
+                platform="xla" if force_native_runtime() else None,
             )
-
-        y, new_ssm_state, new_conv_state = state_space_v2(
-            x,
-            A_real,
-            B,
-            C,
-            D,
-            dt,
-            gate=gate,
-            initial_state=ssm_state,
-            conv_state=conv_state,
-            n_groups=n_groups,
-            act_fn=jax.nn.silu if gate is not None else None,
-            use_gated_rmsnorm=use_gated_rmsnorm,
-            rmsnorm_eps=rmsnorm_eps,
-            precision=precision,
-            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
-        )
         return SSM2Output(
             attention_outputs=y.astype(dtype),
             attention_weights=None,

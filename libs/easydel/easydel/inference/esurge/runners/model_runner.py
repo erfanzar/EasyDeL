@@ -12,57 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""eSurge Model Runner - High-performance inference execution engine.
-
-This module implements the core execution logic for the eSurge inference engine,
-providing efficient model execution with advanced features like paged attention,
-dynamic batching, and compilation caching.
-
-Key Components:
-    ExecutionManager: Manages compiled execution functions for different batch/token configurations
-    eSurgeRunner: Main runner class that orchestrates model execution
-
-Architecture:
-    The module uses a two-stage compilation strategy:
-    1. Pre-compilation of functions for different token/batch size combinations
-    2. Runtime selection of appropriate compiled function based on input shape
-
-Performance Features:
-    - Paged attention for efficient KV cache management
-    - Vectorized operations for batch processing
-    - Pre-allocated buffers to minimize memory allocation
-    - Compilation caching to avoid recompilation
-    - Progress logging for long compilation processes
-
-Example:
-    >>> from easydel.infra import EasyDeLBaseModule
-    >>> from easydel.inference.esurge.runners import eSurgeRunner
-    >>>
-    >>> # Initialize model
-    >>> model = EasyDeLBaseModule.from_pretrained("model-name")
-    >>>
-    >>> # Create runner
-    >>> runner = eSurgeRunner(
-    ...     model=model,
-    ...     max_model_len=2048,
-    ...     max_num_seqs=8,
-    ...     hbm_utilization=0.9
-    ... )
-    >>>
-    >>> # Compile for different configurations
-    >>> runner.compile()
-    >>>
-    >>> # Execute model
-    >>> output = runner.execute_model(scheduler_output)
-"""
+"""eSurge Model Runner — compiled bucketed inference execution and speculative decoding."""
 
 from __future__ import annotations
 
 import time
 import typing
 import weakref
-from collections import deque
+from collections import Counter
 from concurrent.futures import Future
+from dataclasses import dataclass, field
 from functools import partial
 from math import gcd
 
@@ -114,7 +73,7 @@ from .async_types import (
 from .execution_types import CacheGroupInputs
 from .executors.sampler_executor import gather_handoff_tokens
 from .host_sync import host_payload_broadcast_needed, put_host_payload
-from .perf import RunnerPerfSample, RunnerPerfTracker
+from .perf import RunnerPerfTracker, StepPerfAccumulator
 from .pipeline_execution_manager import PipelineExecutionManager
 from .pipeline_execution_manager import RunnerExecutionManager as ExecutionManager
 from .pipeline_plan import build_pipeline_inference_plan, cap_metadata_pages
@@ -141,7 +100,7 @@ from .spec.strategy import (
 from .spec.verify import pack_pooled_drafts, widen_spec_out
 from .state_sync import SequenceStateSync
 from .states import CachedRequestState
-from .vlm_prefill import VlmPrefillHelper
+from .vlm_prefill import VlmPrefillHelper, pack_vlm_window_buffers
 from .window_planner import WindowPlanner
 
 _DEFAULT_SCORE_SAMPLED_TOKENS = score_sampled_tokens
@@ -153,27 +112,122 @@ if typing.TYPE_CHECKING:
 logger = get_logger("eSurge")
 MLA_RAGGED_ATTN_MECHANISM = "multi_latent_ragged_page_attention_v2"
 
+_WINDOW_AWARE_CAP_ATTRS: tuple[str, ...] = (
+    "window_aware_max_num_seqs",
+    "window_aware_pages_per_request",
+    "window_aware_max_num_batched_tokens",
+)
+_WINDOW_SAMPLING_SPECS: tuple[tuple[str, str, float | int], ...] = (
+    ("_window_temperature_cpu", "temperature", 0),
+    ("_window_top_p_cpu", "top_p", 1.0),
+    ("_window_top_k_cpu", "top_k", 0),
+    ("_window_min_p_cpu", "min_p", 0),
+    ("_window_frequency_penalties_cpu", "frequency_penalties", 0.0),
+    ("_window_presence_penalties_cpu", "presence_penalties", 0.0),
+    ("_window_repetition_penalties_cpu", "repetition_penalties", 1.0),
+)
+_RECURRENT_LAYER_TYPES = frozenset(
+    {"linear_attention", "kda_linear_attention", "parallel_hybrid", "hybrid", "hybrid_sliding"}
+)
+
+
+def _delegate_property(
+    owner: str,
+    attr: str,
+    *,
+    coerce: typing.Callable[[typing.Any], typing.Any] | None = None,
+    readonly: bool = False,
+    doc: str | None = None,
+) -> property:
+    """Create a property forwarding reads (and optionally writes) to ``getattr(self, owner).<attr>``."""
+
+    def _get(self):
+        value = getattr(getattr(self, owner), attr)
+        return coerce(value) if coerce is not None else value
+
+    if readonly:
+        return property(_get, doc=doc)
+
+    def _set(self, value) -> None:
+        setattr(getattr(self, owner), attr, coerce(value) if coerce is not None else value)
+
+    return property(_get, _set, doc=doc)
+
+
+def _reset_executor_recurrent_state(executor_manager: typing.Any, *, zero_base_fallback: bool = False) -> None:
+    """Drop cached recurrent snapshots and reset recurrent base indices on ``executor_manager``."""
+    drop_snaps = getattr(executor_manager, "drop_recurrent_snapshots", None)
+    if callable(drop_snaps):
+        drop_snaps()
+    reset_bases = getattr(executor_manager, "reset_recurrent_bases", None)
+    if callable(reset_bases):
+        reset_bases()
+    elif zero_base_fallback and hasattr(executor_manager, "_recurrent_base_by_slot"):
+        executor_manager._recurrent_base_by_slot.fill(0)
+
+
+def _safe_close_step(label: str, fn: typing.Callable[[], typing.Any]) -> None:
+    """Run one terminal teardown step, logging any exception at debug level."""
+    try:
+        fn()
+    except Exception:
+        logger.debug("eSurgeRunner close: %s failed", label, exc_info=True)
+
+
+def _align_logits_and_tokens_sharding(logits: typing.Any, sampled_tokens: typing.Any):
+    """Ensure ``sampled_tokens`` resides on ``logits``'s device set when sharding spans a sub-mesh (e.g. PP)."""
+    logits_sharding = getattr(logits, "sharding", None)
+    tokens_sharding = getattr(sampled_tokens, "sharding", None)
+    logits_replicated = (
+        jax.sharding.NamedSharding(logits_sharding.mesh, jax.sharding.PartitionSpec())
+        if isinstance(logits_sharding, jax.sharding.NamedSharding)
+        else None
+    )
+    if (
+        logits_replicated is not None
+        and tokens_sharding is not None
+        and tokens_sharding.device_set != logits_sharding.device_set
+    ):
+        sampled_tokens = jax.device_put(sampled_tokens, logits_replicated)
+    return sampled_tokens, logits_sharding, logits_replicated
+
+
+def _lru_cache_get_or_put(
+    owner: typing.Any,
+    cache_attr: str,
+    key: typing.Any,
+    factory: typing.Callable[[], typing.Any],
+    *,
+    maxsize: int = 32,
+) -> typing.Any:
+    """Fetch ``key`` from a bounded dict cache on ``owner``, computing via ``factory`` on miss."""
+    if key is None:
+        return factory()
+    cache = getattr(owner, cache_attr, None)
+    if cache is None:
+        cache = {}
+        setattr(owner, cache_attr, cache)
+    value = cache.get(key)
+    if value is None:
+        value = factory()
+        if len(cache) >= maxsize:
+            cache.clear()
+        cache[key] = value
+    return value
+
+
+def _count_greedy_accepted(argmaxes: typing.Sequence[int], draft_tokens: typing.Sequence[int]) -> tuple[int, int]:
+    """Count consecutive greedy matches against ``draft_tokens`` and return ``(accepted, corrected_token)``."""
+    accepted = 0
+    for draft_idx, draft_tok in enumerate(draft_tokens):
+        if int(argmaxes[draft_idx]) != int(draft_tok):
+            break
+        accepted += 1
+    return accepted, int(argmaxes[accepted])
+
 
 class _BatchedVerifyRow(typing.NamedTuple):
-    """Precomputed batched greedy verify result for one spec request.
-
-    Populated by the per-step batched emission pre-pass (see
-    ``_execute_model_impl``): the LM-head projection and greedy argmax for the
-    whole running batch's verify rows run ONCE, and each request's slice is read
-    back here so the per-request emission loop consumes host integers instead of
-    issuing its own device->host argmax sync.
-
-    Attributes:
-        verify_meta: The request's :class:`_SpecVerifyMetadata`.
-        offset: Start row of this request inside the batched gather/argmax.
-        count: Number of verify rows for this request (``num_drafts + 1``).
-        argmaxes: Host greedy argmax token ids for this request's ``count`` rows.
-        gathered_hidden: The shared batched ``[pad_rows, H]`` gathered hidden
-            device array; ``gathered_hidden[offset + accepted]`` is the seed
-            hidden for drafting, bit-identical to the per-request gather.
-        batched_logits: The shared batched ``[pad_rows, vocab]`` logits device
-            array; sliced only when verify tracing is enabled.
-    """
+    """Precomputed batched greedy verify result for one speculative request."""
 
     verify_meta: typing.Any
     offset: int
@@ -186,6 +240,45 @@ class _BatchedVerifyRow(typing.NamedTuple):
     known_len: int | None = None
 
 
+@dataclass(slots=True)
+class _SpecWindowCtx:
+    """Shared per-window state threaded across speculative verify, emit, and draft helpers."""
+
+    hidden: typing.Any
+    hidden_layout: str | None
+    has_token_hidden: bool
+    hidden_len: int
+    token_offsets: np.ndarray
+    total_scheduled: int
+    padded_num_reqs: int
+    num_computed: np.ndarray
+    token_ids: np.ndarray
+    scheduled_list: list[int]
+    scheduled_spec: dict[str, list[int]]
+    window_entries: list[tuple[int, str, CachedRequestState | None, int | None, int | None, bool]]
+    single_ok: bool
+    step_allows_batch: bool
+    first_window_pool_ok: bool
+    whole_block_batch_ok: bool
+    spec_token_ids_all: list[list[int]] | None
+    early_draft_batches: list[tuple[dict, dict]]
+    fused_draft_batches: list[tuple[dict[str, list[int]], dict]]
+    hidden_states_by_req: dict[str, typing.Any] | None
+    accepted_spec_tokens_by_req: dict[str, int] | None
+    step_perf: StepPerfAccumulator
+    sampled_token_at: typing.Callable[[int], int]
+    replay_prefix_sample: typing.Callable[..., tuple[int, jax.Array]]
+    replay_prefix_sequential: typing.Callable[..., tuple[int, jax.Array]]
+    batched_verify_by_row: dict[int, _BatchedVerifyRow] = field(default_factory=dict)
+    verify_meta_by_row: dict[int, typing.Any] = field(default_factory=dict)
+    early_draft_by_rid: dict[str, tuple[int, int]] = field(default_factory=dict)
+    pending_whole_block_drafts: list[tuple[str, int, int, int, CachedRequestState, int, int]] = field(
+        default_factory=list
+    )
+    first_window_seeds: list[tuple[str, int, int, int, int]] = field(default_factory=list)
+    first_window_by_rid: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+
+
 def derive_spec_token_buckets(
     *,
     seq_buckets: typing.Sequence[int],
@@ -194,34 +287,7 @@ def derive_spec_token_buckets(
     min_token_pad: int,
     max_bucket: int,
 ) -> set[int]:
-    """Exact spec-window token buckets for the runner's compile grid.
-
-    Speculative steady-state verify windows schedule EXACTLY
-    ``n_active * (1 + k)`` tokens; without exact buckets those windows pad to
-    the next power-of-two token bucket (~60% utilization). This returns the
-    extra token buckets to add:
-
-    - Static K (``draft_schedule is None``): one ``reqs * (K + 1)`` bucket per
-      request bucket — the pre-schedule behavior, unchanged.
-    - Dynamic schedule: for each request bucket, only the ``k`` values the
-      schedule can actually resolve within that bucket's live-concurrency
-      range ``(prev_bucket, bucket]`` contribute a ``reqs * (k + 1)`` bucket
-      (``k == 0`` ranges contribute nothing — plain decode buckets already
-      exist). This is strictly FEWER buckets than the static grid whenever
-      the schedule throttles speculation off at high concurrency.
-
-    Args:
-        seq_buckets: Sorted request-count buckets (``max_num_seq_buckets``).
-        num_draft_tokens: Static draft-token count (compiled maximum and the
-            schedule's gap fallback).
-        draft_schedule: Normalized dynamic schedule or ``None`` for static.
-        min_token_pad: Smallest allowed token bucket.
-        max_bucket: Largest allowed token bucket.
-
-    Returns:
-        The set of exact spec token-bucket sizes within
-        ``[min_token_pad, max_bucket]``.
-    """
+    """Return exact ``reqs * (k + 1)`` verify token buckets within ``[min_token_pad, max_bucket]``."""
     buckets: set[int] = set()
     static_k = max(0, int(num_draft_tokens))
     if static_k <= 0:
@@ -231,10 +297,6 @@ def derive_spec_token_buckets(
         if draft_schedule is None:
             k_candidates = {static_k}
         else:
-            # Probe every concurrency at which the resolved k can change within
-            # this bucket's live range (prev_bucket, reqs]: the range edges plus
-            # each schedule boundary (a range start, or the first concurrency
-            # after a range end) that falls inside it.
             probes = {prev_bucket + 1, reqs}
             for start, end, _k in draft_schedule:
                 for boundary in (start, end, end + 1):
@@ -244,10 +306,7 @@ def derive_spec_token_buckets(
                 resolve_num_draft_tokens(draft_schedule, batch_size=probe, num_draft_tokens=static_k) for probe in probes
             }
         for k in k_candidates:
-            if k <= 0:
-                continue
-            spec_bucket = reqs * (k + 1)
-            if int(min_token_pad) <= spec_bucket <= int(max_bucket):
+            if k > 0 and int(min_token_pad) <= (spec_bucket := reqs * (k + 1)) <= int(max_bucket):
                 buckets.add(spec_bucket)
         prev_bucket = reqs
     return buckets
@@ -267,11 +326,7 @@ def _materialize_logprobs(
     payloads: dict[str, tuple[typing.Any, typing.Any, typing.Any] | _BatchedLogprobRow],
     requested: set[str],
 ) -> LogprobsLists | None:
-    """Flatten per-request device summaries in emitted-position order.
-
-    Unrequested emitted positions retain empty rows so scheduler offsets remain
-    correct for mixed batches. Partial prefill contributes no output positions.
-    """
+    """Flatten per-request device logprob summaries in emitted-position order."""
     if not requested:
         return None
     ids_out, scores_out, ranks_out = [], [], []
@@ -296,9 +351,7 @@ def _materialize_logprobs(
             b_ids, b_scores, b_ranks = cached
             cols = min(1 + int(entry.num_logprobs), int(b_ids.shape[-1]))
             r = int(entry.row_pos)
-            ids = b_ids[r : r + 1, :cols]
-            scores = b_scores[r : r + 1, :cols]
-            ranks = b_ranks[r : r + 1]
+            ids, scores, ranks = b_ids[r : r + 1, :cols], b_scores[r : r + 1, :cols], b_ranks[r : r + 1]
         else:
             ids, scores, ranks = (np.asarray(array) for array in entry)
         if ids.shape[0] != len(emitted):
@@ -306,7 +359,6 @@ def _materialize_logprobs(
         for token, token_ids, values, rank in zip(emitted, ids, scores, ranks, strict=True):
             if int(token_ids[0]) != int(token):
                 raise RuntimeError(f"Sampling probability token does not match output for {req_id!r}.")
-            # Sampled-first summaries may repeat the sampled token in top-k.
             unique = dict(zip(token_ids.astype(int).tolist(), values.astype(float).tolist(), strict=True))
             ids_out.append(list(unique))
             scores_out.append(list(unique.values()))
@@ -315,30 +367,16 @@ def _materialize_logprobs(
 
 
 def _host_packed_rows(rows: typing.Any) -> np.ndarray | None:
-    """A packed speculative view (emitted tokens or next drafts) as a host array.
-
-    Every process runs this while building or resolving its runner output, so a sharded view is gathered by all of
-    them together. The engine core's commit then reads plain host rows: indexing a device array there would launch a
-    device program on the leader alone, which the other processes of a multi-host mesh never join.
-    """
+    """Materialize a packed speculative view onto host NumPy across all processes."""
     if rows is None or isinstance(rows, np.ndarray):
         return rows
     if isinstance(rows, jax.Array) and not rows.is_fully_addressable and not rows.is_fully_replicated:
-        from jax.experimental import multihost_utils
-
         return np.asarray(multihost_utils.process_allgather(rows, tiled=True))
     return np.asarray(jax.device_get(rows))
 
 
 class _AsyncExecutionHandle:
-    """Deferred host-materialized model output for overlap execution.
-
-    Returned by :meth:`eSurgeRunner.execute_model` when overlap execution is
-    enabled. Wraps a partially-materialized :class:`ModelRunnerOutput` plus
-    one :class:`AsyncWindowResult` per runner window. Calling
-    :meth:`get_output` finishes the host copies and returns the fully
-    populated :class:`ModelRunnerOutput`.
-    """
+    """Deferred host-materialized model output for same-thread overlap execution."""
 
     def __init__(
         self,
@@ -349,24 +387,6 @@ class _AsyncExecutionHandle:
         host_rows: dict[int, list[int]] | None = None,
         host_token_logprobs: dict[str, float] | None = None,
     ) -> None:
-        """Initialize the deferred handle.
-
-        Args:
-            model_runner_output (ModelRunnerOutput): Output skeleton with all
-                host-resolvable fields filled in (sampled tokens are filled
-                later from ``windows``).
-            windows (list[AsyncWindowResult]): Per-window sampled-token tensors
-                whose host copies are already in flight.
-            finalize: Optional callback invoked exactly once with the resolved
-                ``sampled_token_ids`` once the host data is ready.
-            resolve_logprobs: Optional deferred position-major probability
-                materializer, independent of sampler metrics.
-            host_rows: Output index -> tokens of verify rows the host already
-                settled (accepted drafts plus one); reported verbatim instead of
-                the window's single sampled token.
-            host_token_logprobs: Request id -> post-verify scalar token logprob
-                overrides settled on the host (supersede pre-verify window scores).
-        """
         self._model_runner_output = model_runner_output
         self._windows = windows
         self._host_rows = dict(host_rows or {})
@@ -376,32 +396,19 @@ class _AsyncExecutionHandle:
         self._resolved_output: ModelRunnerOutput | None = None
 
     def get_output(self) -> ModelRunnerOutput:
-        """Block on host copies and return the finalized output.
-
-        Returns:
-            ModelRunnerOutput: Output with ``sampled_token_ids`` and
-            ``token_logprobs`` populated. Subsequent calls return the cached
-            result without redoing host transfer.
-        """
+        """Block on host copies, run finalizers once, and return the populated :class:`ModelRunnerOutput`."""
         if self._resolved_output is not None:
             return self._resolved_output
 
         sampled_token_ids: list[list[int]] = []
         token_logprobs: dict[str, float] = {}
-
         for window in self._windows:
             tokens_cpu = np.asarray(window.sampled_token_ids)
             logprobs_cpu = np.asarray(window.token_logprobs) if window.token_logprobs is not None else None
-            for row_pos, req_id, is_valid in zip(
-                window.row_positions,
-                window.req_ids,
-                window.valid_mask,
-                strict=False,
-            ):
+            for row_pos, req_id, is_valid in zip(window.row_positions, window.req_ids, window.valid_mask, strict=False):
                 if not is_valid:
                     sampled_token_ids.append([])
                     continue
-
                 sampled_token_ids.append([int(tokens_cpu[row_pos])])
                 if logprobs_cpu is not None and row_pos < logprobs_cpu.shape[0]:
                     try:
@@ -432,61 +439,31 @@ class _AsyncExecutionHandle:
 
 
 class eSurgeRunner:
-    """High-performance model runner for efficient batched inference.
+    """High-performance batched inference runner managing paged KV caches, buckets, VLM prefill, and speculation."""
 
-    The eSurgeRunner orchestrates model execution with advanced features:
-    - Paged attention for memory-efficient KV cache management
-    - Dynamic batching with request scheduling
-    - Pre-allocated buffers for zero-copy operations
-    - Vectorized token processing
-    - Compilation caching for different batch/sequence configurations
+    # Perf-tracker passthrough properties (historical external benchmark interface).
+    _perf_iteration = _delegate_property("perf", "iteration")
+    _perf_tps_ema = _delegate_property("perf", "tps_ema")
+    _perf_alpha = _delegate_property("perf", "alpha")
+    _perf_last_agg_tps = _delegate_property("perf", "last_agg_tps")
+    _perf_last_req_tps = _delegate_property("perf", "last_req_tps")
+    _perf_last_total_time = _delegate_property("perf", "last_total_time")
+    _perf_last_total_tokens = _delegate_property("perf", "last_total_tokens")
+    _perf_history = _delegate_property("perf", "history", readonly=True)
+    _perf_phase_history = _delegate_property("perf", "phase_history", readonly=True)
 
-    The runner maintains an internal state of active requests and manages
-    their lifecycle from prompt processing through token generation.
+    # Speculative-decoding passthrough properties.
+    spec_decode_num_drafts_generated = _delegate_property("spec", "num_drafts_generated", coerce=int)
+    spec_decode_num_drafts_accepted = _delegate_property("spec", "num_drafts_accepted", coerce=int)
+    spec_decode_num_verify_steps = _delegate_property("spec", "num_verify_steps", coerce=int)
+    spec_decode_reject_backoff_steps = _delegate_property("spec", "reject_backoff_steps", coerce=int)
+    spec_decode_debug_traces = _delegate_property("spec", "debug_traces", readonly=True)
+    spec_decode_debug_max_traces = _delegate_property("spec", "debug_max_traces", coerce=int)
 
-    Architecture:
-        Request Flow:
-        1. Scheduler provides requests to execute
-        2. Runner updates internal state (add/remove requests)
-        3. Prepares inputs with proper padding and batching
-        4. Executes model using pre-compiled functions
-        5. Processes sampled tokens and updates buffers
-        6. Returns results to scheduler
-
-    Memory Management:
-        - Pre-allocated buffers for common operations
-        - Paged KV cache with configurable page size
-        - Efficient slot mapping for attention
-        - Buffer reuse across batches
-
-    Attributes:
-        model: The EasyDeL model to run
-        metadata: Paged attention metadata
-        max_num_seqs: Maximum concurrent sequences
-        max_model_len: Maximum sequence length
-        executor_manager: Manages compiled functions
-        sequence_buffer: Manages active sequences
-        requests: Active request states
-
-    Example:
-        >>> runner = eSurgeRunner(
-        ...     model=model,
-        ...     max_model_len=2048,
-        ...     max_num_seqs=8,
-        ...     hbm_utilization=0.9,
-        ...     page_size=128
-        ... )
-        >>>
-        >>> # Compile for all configurations
-        >>> runner.compile()
-        >>>
-        >>> # Execute requests from scheduler
-        >>> output = runner.execute_model(scheduler_output)
-        >>>
-        >>> # Process results
-        >>> for req_id, tokens in zip(output.req_ids, output.sampled_token_ids):
-        ...     print(f"Request {req_id}: {tokens}")
-    """
+    # VLM prefill passthrough properties.
+    compile_vision_encoder = _delegate_property("vlm", "compile_vision_encoder", readonly=True)
+    vision_patch_buckets = _delegate_property("vlm", "vision_patch_buckets", readonly=True)
+    _vlm_cpu_buffers = _delegate_property("vlm", "cpu_buffers", readonly=True)
 
     def __init__(
         self,
@@ -520,70 +497,10 @@ class eSurgeRunner:
         host_payloads_replicated: bool = False,
         recurrent_prefix_snapshots: int = 16,
     ):
-        """Initialize the model runner.
-
-        Args:
-            model: EasyDeL model instance.
-            hbm_utilization: Target cache-memory utilization ratio.
-            page_size: KV page size used by cache metadata.
-            max_model_len: Maximum sequence length.
-            max_num_batched_tokens: Maximum scheduler token budget used for
-                window-aware runtime-cap estimation.
-            compile_vision_encoder: Whether to precompile and use a bucketed
-                JIT helper for VLM vision features.
-            vision_patch_buckets: Optional raw patch-count buckets used by the
-                VLM vision precompile helper.
-            min_input_pad: Minimum request-count bucket.
-            min_token_pad: Optional minimum token bucket size.
-            max_num_seqs: Maximum concurrent sequences.
-            max_num_seq_buckets: Optional explicit request-count buckets.
-            async_scheduling: Whether scheduler async token sampling is enabled.
-            use_aot_forward: Whether to use AOT compilation.
-            verbose: Enable verbose execution logs.
-            enable_overlap_execution: Enable overlap execution path.
-            enable_sampler_metrics: Enable sampler-side metrics.
-            enable_window_aware_runtime_cap: Whether to derive the runtime
-                request cap from the model's live KV-window page demand.
-                When False, the runner falls back to the cache metadata's
-                heuristic request cap instead.
-            pp_microbatch_count: Expert PP decode wavefront policy. ``"auto"``
-                keeps the built-in split, ``None`` or ``0`` disables the
-                wavefront path, and a positive integer pins max microbatches.
-            pp_microbatch_size: Expert PP decode wavefront policy. ``"auto"``
-                keeps the built-in split, ``None`` or ``0`` disables the
-                wavefront path, and a positive integer pins rows per
-                microbatch. Mutually exclusive with a positive count.
-            drafter: Optional speculative-decoding drafter implementing
-                :class:`~easydel.inference.speculative.DrafterProtocol`
-                (e.g. ``Qwen3_5MTPDrafter`` or ``Gemma4AssistantDrafter``).
-                When set, the runner drives the runner-native
-                draft/verify/commit path, filling ``request.spec_token_ids``
-                from real drafts. ``None`` keeps the standard
-                single-token-per-forward decode.
-            spec_debug_max_traces: Maximum speculative verify traces to retain;
-                zero disables trace capture.
-            spec_adaptive_conf_threshold: Top-1 confidence threshold in [0, 1]
-                for early-exit drafting; zero keeps fixed-length drafting.
-            vision_cache: Optional shared multimodal manager cache for encoder
-                outputs. Passing the manager's cache shares its capacity,
-                clearing and statistics; None disables cross-request reuse.
-            host_payloads_replicated: This runner's coordinator guarantees identical
-                host payloads on all processes. Defaults to False independently of
-                legacy process-global policy; update between steps if coordination
-                starts after runner construction.
-            recurrent_prefix_snapshots: Recurrent-state snapshot slots that let linear-attention/SSM models reuse
-                prefix-cache hits. ``0`` turns prefix caching off for such models.
-        """
+        """Initialize the model runner, cache metadata, execution manager, VLM helper, and speculative strategy."""
         self.host_payloads_replicated = host_payloads_replicated
         self.model = model.esurge_compatible_model
-        # Compressed-window models (DeepSeek-V4) keep ALL decode state in
-        # per-request slots (CompressedWindowCache rows). Requests must keep a
-        # stable physical slot for their lifetime (SequenceBuffer rows can be
-        # condensed/moved), so the recurrent slot pool is used even without
-        # SPMD DP and the slot ids are threaded to the model each step.
         self._slot_indexed_state = getattr(self.model, "esurge_cache_family", None) == "compressed_window"
-        # Models declaring ``esurge_side_input_specs`` get per-token side inputs every step (see
-        # ``multimodal/side_inputs.py``); the model's provider is built lazily on first use.
         self._side_input_tokenizer_state: typing.Any = None
         self._side_input_provider: typing.Any | None = None
         if (
@@ -597,21 +514,15 @@ class eSurgeRunner:
                 "roll back rejected draft tokens (only drafters that set `supports_compressed_window_cache`, "
                 "i.e. DSpark, snapshot the cache and replay the accepted prefix)."
             )
+
         self.drafter = drafter
         if self.drafter is not None and hasattr(self.drafter, "set_max_length"):
             self.drafter.set_max_length(int(max_model_len))
         if self.drafter is not None and callable(getattr(self.drafter, "ensure_batch_size", None)):
-            # Allocate the drafter's cache for the whole request pool before the KV page pool is sized from free
-            # HBM below, so the pool cannot take the drafter's HBM.
             self.drafter.ensure_batch_size(
                 int(WindowPlanner.init_seq_buckets(max_num_seq_buckets, max_num_seqs, min_input_pad)[-1])
             )
         self.num_draft_tokens = int(getattr(drafter, "num_draft_tokens", 1) if drafter is not None else 0)
-        # Dynamic speculative-token scheduling: the drafter may carry a
-        # ``num_draft_tokens_per_batch_size`` schedule (attached by the engine
-        # bootstrap from the drafter config, or set directly on the object).
-        # ``num_draft_tokens`` stays the compiled maximum; the strategy
-        # re-resolves the live per-step budget from this schedule.
         raw_draft_schedule = getattr(drafter, "num_draft_tokens_per_batch_size", None) if drafter is not None else None
         if raw_draft_schedule is not None and flags.get_bool(flags.EASYDEL_DISABLE_DYNAMIC_SPEC):
             logger.info(
@@ -652,78 +563,37 @@ class eSurgeRunner:
         set_gdn_kernel_tile_policy(self.pipeline_plan.kernel_tile_policy)
 
         backend = jax.default_backend()
-        attn_mechanism = getattr(self.model.config.get_text_config(), "attn_mechanism", None)
-        if backend == "gpu" and attn_mechanism in ("ragged_page_attention_v2", "ragged_page_attention_v3"):
-            logger.warning(
-                "GPU backend detected: `unified_attention` is preferred for eSurge inference; "
-                f"got attn_mechanism={attn_mechanism!r}."
-            )
-        elif backend != "gpu" and attn_mechanism == "paged_flash_attention":
-            logger.warning(
-                "Paged flash attention is CUDA-only; falling back to non-CUDA backends may fail. "
-                f"got backend={backend!r}."
-            )
-        elif backend == "tpu" and attn_mechanism == "unified_attention":
-            logger.warning(
-                "TPU backend detected: `ragged_page_attention_v3` is preferred for eSurge inference; "
-                f"got attn_mechanism={attn_mechanism!r}."
-            )
-        elif backend == "tpu" and attn_mechanism == "ragged_page_attention_v2":
-            logger.warning(
-                "TPU backend detected: `ragged_page_attention_v3` is preferred for eSurge inference; "
-                f"got attn_mechanism={attn_mechanism!r}."
-            )
+        text_config = self.model.config.get_text_config()
+        attn_mechanism = getattr(text_config, "attn_mechanism", None)
+        self._warn_backend_attention_mismatch(backend, attn_mechanism)
 
         self.max_num_seq_buckets = self._init_seq_buckets(max_num_seq_buckets, max_num_seqs, min_input_pad)
         self.max_num_seqs = max_num_seqs
         self.max_num_reqs = self.max_num_seq_buckets[-1]
-        recurrent_slot_mult = (
-            int(self.num_draft_tokens) + 1 if (self.drafter is not None and int(self.num_draft_tokens) > 0) else 1
-        )
+        spec_active = drafter is not None and int(self.num_draft_tokens) > 0
+        recurrent_slot_mult = int(self.num_draft_tokens) + 1 if spec_active else 1
         estimate_non_paged_fn = getattr(self.model, "estimate_non_paged_cache_bytes_per_device", None)
         reserved_non_paged_bytes = (
             int(estimate_non_paged_fn(batch_size=int(self.max_num_reqs) * recurrent_slot_mult, serving=True))
             if callable(estimate_non_paged_fn)
             else 0
         )
-        reserved_kwargs: dict[str, int] = (
-            {"reserved_bytes_per_device": reserved_non_paged_bytes} if reserved_non_paged_bytes > 0 else {}
-        )
-
-        if getattr(self.model.config.get_text_config(), "attn_mechanism", None) in (
-            "unified_attention",
-            "paged_flash_attention",
-        ):
-            self.metadata = self.model.create_unified_attention_cache_config(
-                hbm_utilization=hbm_utilization,
-                page_size=page_size,
-                max_length=max_model_len,
-                # Born-capped here too, so the HBM-derived page count is never
-                # sized to the full pool before the global token cap applies.
-                max_cache_tokens=max_cache_tokens,
-                **reserved_kwargs,
-            )
+        cache_cfg_kwargs: dict[str, typing.Any] = {
+            "hbm_utilization": hbm_utilization,
+            "page_size": page_size,
+            "max_length": max_model_len,
+            "max_cache_tokens": max_cache_tokens,
+        }
+        if reserved_non_paged_bytes > 0:
+            cache_cfg_kwargs["reserved_bytes_per_device"] = reserved_non_paged_bytes
+        if attn_mechanism in ("unified_attention", "paged_flash_attention"):
+            self.metadata = self.model.create_unified_attention_cache_config(**cache_cfg_kwargs)
         else:
-            self.metadata = self.model.create_ragged_page_cache_config(
-                hbm_utilization=hbm_utilization,
-                page_size=page_size,
-                max_length=max_model_len,
-                # Born-capped: honor the global token cap at creation time so the
-                # page pool is never sized to the full HBM-derived count first.
-                # cap_metadata_pages below applies the capacity margin for every
-                # engine (SPMD and PP) and is a no-op for the cap itself once
-                # this has already capped.
-                max_cache_tokens=max_cache_tokens,
-                **reserved_kwargs,
-            )
+            self.metadata = self.model.create_ragged_page_cache_config(**cache_cfg_kwargs)
         cap_metadata_pages(self.metadata, self.pipeline_plan)
+
         self.max_num_batched_tokens = (
-            int(max_model_len)
-            if max_num_batched_tokens is None
-            # Per-step token budget is a SUM across batched sequences, so it may
-            # legitimately exceed a single sequence's max_model_len (continuous
-            # batching of multiple prefills). Don't clamp it down to max_model_len.
-            else max(1, int(max_num_batched_tokens))
+            int(max_model_len) if max_num_batched_tokens is None else max(1, int(max_num_batched_tokens))
         )
         self.enable_window_aware_runtime_cap = bool(enable_window_aware_runtime_cap)
         self.max_model_len = max_model_len
@@ -736,36 +606,18 @@ class eSurgeRunner:
         self.page_size = int(self.metadata.page_size)
         self.max_pages_per_req = int(self.metadata.max_num_pages_per_req)
 
-        if min_token_pad is None:
-            # Request-count padding and token-count padding are independent.
-            # A non-power-of-two request floor (for example CC=6) must not be
-            # forwarded to WindowPlanner's power-of-two token ladder.
-            min_token_pad_i = token_bucket_floor(max_num_seqs)
-        else:
-            min_token_pad_i = int(min_token_pad)
+        dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
         token_floor = token_bucket_floor(max_num_seqs)
-        min_token_pad_i = normalize_token_bucket_minimum(max(min_token_pad_i, token_floor), self.max_model_len)
+        min_token_pad_i = normalize_token_bucket_minimum(
+            max(token_floor if min_token_pad is None else int(min_token_pad), token_floor),
+            self.max_model_len,
+        )
         self.num_tokens_paddings = self._get_token_paddings(
             min_token_size=min_token_pad_i,
-            # Compile token buckets up to the per-step batched-token budget, not
-            # just one sequence's length, so a multi-prefill step (sum of tokens
-            # > max_token_size) still has a bucket and doesn't overflow the
-            # scheduler's static budget. Under rank-major SPMD DP every rank scheduler gets the whole budget and a
-            # step's bucket is its busiest rank's tokens times the DP size, so the ladder reaches budget x DP size.
-            max_token_size=max(
-                int(self.max_model_len),
-                int(self.max_num_batched_tokens) * max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1)),
-            ),
+            max_token_size=max(int(self.max_model_len), int(self.max_num_batched_tokens) * dp_size),
             padding_gap=0,
         )
-        if self.drafter is not None and int(self.num_draft_tokens) > 0:
-            # Speculative steady-state verify windows schedule EXACTLY
-            # n_active * (1 + k) tokens. With power-of-two buckets those windows
-            # pad 64->40, 128->80, 256->160 (~60% utilization), and most of the
-            # verify forward's cost scales with the token bucket. Add an exact
-            # spec bucket per request bucket so verify windows run tight. With a
-            # dynamic schedule only the k values reachable at each request
-            # bucket's concurrency contribute (k=0 ranges add nothing).
+        if spec_active:
             spec_buckets = derive_spec_token_buckets(
                 seq_buckets=self.max_num_seq_buckets,
                 num_draft_tokens=self.num_draft_tokens,
@@ -774,14 +626,11 @@ class eSurgeRunner:
                 max_bucket=max(int(self.max_model_len), int(self.max_num_batched_tokens)),
             )
             self.num_tokens_paddings = sorted(set(self.num_tokens_paddings) | spec_buckets)
-        # A full decode step pads to its request bucket, so that bucket must be a token bucket as well, or a
-        # max_num_seqs that is not a power of two never runs the decode-layout program.
         self.num_tokens_paddings = WindowPlanner.add_request_token_buckets(
             self.num_tokens_paddings, self.max_num_seq_buckets
         )
         if self._uses_spmd_dp():
-            dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
-            self.num_tokens_paddings = [int(bucket) for bucket in self.num_tokens_paddings if int(bucket) % dp_size == 0]
+            self.num_tokens_paddings = [int(b) for b in self.num_tokens_paddings if int(b) % dp_size == 0]
             if not self.num_tokens_paddings:
                 raise ValueError(
                     f"Rank-major SPMD DP requires at least one token bucket divisible by DP size {dp_size}."
@@ -809,79 +658,20 @@ class eSurgeRunner:
             spec_full_hidden_max_tokens = int(
                 self.window_planner.get_token_bucket(spec_window_tokens, active_buckets=self.num_tokens_paddings)
             )
-        text_config = self.model.config.get_text_config()
-        layer_types = getattr(text_config, "layer_types", ()) or ()
-        recurrent_layer_types = {
-            "linear_attention",
-            "kda_linear_attention",
-            "parallel_hybrid",
-            "hybrid",
-            "hybrid_sliding",
-        }
-        base_num_layers = int(getattr(text_config, "num_hidden_layers", len(layer_types)) or len(layer_types))
-        core_num_layers = (
-            int(getattr(text_config, "loop_core_num_layers", 0) or 0)
-            if (
-                bool(getattr(text_config, "is_looped", False))
-                and str(getattr(text_config, "loop_mode", "shared") or "shared") == "expanded"
-            )
-            else 0
-        )
-        physical_layer_types: list[str] = []
-        if hasattr(text_config, "physical_layer_type"):
-            for i in range(base_num_layers + core_num_layers):
-                lt = text_config.physical_layer_type(i)
-                if lt is not None:
-                    physical_layer_types.append(lt)
-        if not physical_layer_types:
-            physical_layer_types = [str(lt) for lt in layer_types]
-        has_recurrent_layers = any(
-            str(layer_type).lower() in recurrent_layer_types for layer_type in physical_layer_types
-        )
-        self._has_recurrent_layers = bool(has_recurrent_layers)
-        # Speculative candidate rows: recurrent (GDN) views keep the decode-exact state after every verify prefix in
-        # extra prefix-major pool rows, so an accepted prefix is committed by a row copy instead of snapshot + replay.
-        # KDA layers (Kimi-Linear, GLM-5-Next; GLM labels them ``linear_attention`` at model level and
-        # ``kda_linear_attention`` at cache level) declare the "verify" slot contract instead: they capture the state
-        # after every verify token into the request's slot group, and candidate rows are turned off for them below.
-        spec_active = drafter is not None and int(self.num_draft_tokens) > 0
-        self.spec_decode_recurrent_candidates = bool(spec_active and has_recurrent_layers)
-        # Greedy recurrent verify: how to advance the live recurrent (GDN) state
-        # after a verify window.
-        #   fast path (default): reuse the fused verify forward's argmax + the
-        #     deferred recurrent candidate-commit. Coherent output, ~0.95x on a
-        #     27B GDN hybrid. NOT bit-identical to plain greedy (a chunked verify
-        #     cannot match a per-token decode on a linear-attention model) and
-        #     cross-process non-deterministic at the low bits.
-        #   exact replay (EASYDEL_SPEC_RECURRENT_REPLAY=1): advance the live state
-        #     via a sequential-GDN replay of the accepted prefix. Bit-identical to
-        #     plain greedy, but the extra per-window replay forward costs ~2.5x
-        #     (measured 0.39x vs 0.95x on Qwen3.6-27B, tp=4, K=2) — so it is opt-in.
-        # Default fast so speculative decoding serves its purpose (a speedup);
-        # set the env to 1 when bit-exact greedy is required over throughput.
+
+        num_recurrent_layers = self._count_recurrent_layers(text_config)
+        self._has_recurrent_layers = num_recurrent_layers > 0
+        self.spec_decode_recurrent_candidates = bool(spec_active and self._has_recurrent_layers)
         self.spec_decode_recurrent_replay = flags.get_bool(flags.EASYDEL_SPEC_RECURRENT_REPLAY)
-        num_recurrent_layers = sum(
-            1 for layer_type in physical_layer_types if str(layer_type).lower() in recurrent_layer_types
-        )
-        # Startup check of the recurrent slot contract (``runners/slot_contract.py``): the shared recurrent layer
-        # classes declare whether row ``r`` of a step reads and writes pool slot
-        # ``cache_metadata.recurrent_state_indices[r]``. Read once here; shared code never names a model.
         self.recurrent_slot_contract = resolve_recurrent_slot_contract(
             self.model, num_recurrent_layers=num_recurrent_layers
         )
-        # Recurrent slots per request (W): 1 + K_max once verify steps capture per-token states, 1 otherwise.
         self.recurrent_slot_group_size = 1
         if spec_active and self.recurrent_slot_contract == "verify":
-            # Verify-contract layers (KDA) capture the state after every verify token into slot g + j and the next
-            # step reads g + accepted drafts: no candidate rows, no snapshot, no replay.
             if self._uses_spmd_dp():
                 raise ValueError("Speculative decoding of recurrent verify-contract layers does not support SPMD DP.")
             self.recurrent_slot_group_size = int(self.num_draft_tokens) + 1
             self.spec_decode_recurrent_candidates = False
-        # Requests of a declaring model own a stable group of pooled slots (RecurrentSlotPool), shipped with every
-        # step, wherever a row can sit past its window-local index (several row windows per step, sparse packing of
-        # zero-token rows) or W > 1; elsewhere the identity layout stays (slot = row, states updated in place):
-        # explicit slots make today's recurrent drivers gather and scatter the pool rows on every step.
         self._recurrent_slots_pooled = uses_pooled_recurrent_slots(
             family=str(getattr(text_config, "model_type", None) or type(self.model).__name__),
             contract=self.recurrent_slot_contract,
@@ -891,14 +681,9 @@ class eSurgeRunner:
             speculative_candidate_rows=self.spec_decode_recurrent_candidates,
             rows_per_forward=min(int(self.metadata.get_max_num_seqs()), int(self.max_num_reqs)),
             max_num_reqs=int(self.max_num_reqs),
-            sparse_row_packing=(
-                int(getattr(self.metadata, "data_parallel_size", 1) or 1) <= 1 and not self.async_scheduling
-            ),
+            sparse_row_packing=(dp_size <= 1 and not self.async_scheduling),
             group_size=self.recurrent_slot_group_size,
         )
-        # Identity layout (slot = row) for recurrent pools that are neither pooled nor rank-major: rows pinned to their
-        # window-local index (no sparse packing of zero-token rows, see ``_setup_variables``), device rows moved with
-        # SequenceBuffer rows (``_sync_recurrent_rows``).
         self._recurrent_rows_pinned_to_window = bool(
             self._has_recurrent_layers and not (self._recurrent_slots_pooled or self._uses_spmd_dp())
         )
@@ -927,8 +712,6 @@ class eSurgeRunner:
             speculative_recurrent_state_tokens=(
                 int(self.num_draft_tokens) + 1 if self.spec_decode_recurrent_candidates else 0
             ),
-            # Drafters that roll back a per-slot (compressed-window) cache: keep verify-width projection traces so a
-            # partially accepted window commits without a replay forward.
             speculative_trace_tokens=(
                 int(self.num_draft_tokens) + 1
                 if drafter is not None and bool(getattr(drafter, "rolls_back_cache", False))
@@ -938,33 +721,73 @@ class eSurgeRunner:
             recurrent_slot_group_size=self.recurrent_slot_group_size,
         )
         if drafter is not None and bool(getattr(drafter, "needs_main_hidden", False)):
-            # DSpark: the fused model step must also return the backbone's ``main_hidden`` rows.
             if self.pipeline_plan.is_enabled:
                 raise ValueError("DSpark speculative decoding does not support MPMD/PP execution.")
             self.executor_manager.set_main_hidden_enabled(True)
         self.log_it = logger.info if verbose else logger.debug
         self._setup_variables()
-        # Snapshots cover row-indexed recurrent pools (plain and PP) and rank-major DP slot pools; compressed-window
-        # and speculative-candidate layouts keep prefix caching off instead.
         snapshots_supported = self._has_recurrent_layers and not self._slot_indexed_state and drafter is None
         self.recurrent_prefix_snapshot_slots = int(recurrent_prefix_snapshots) if snapshots_supported else 0
-        dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
-        # Each DP rank scheduler owns its own contiguous block of snapshot slots.
         self.executor_manager.recurrent_snapshot_slots = self.recurrent_prefix_snapshot_slots * dp_size
         self.enable_overlap_execution = enable_overlap_execution
         self.enable_sampler_metrics = enable_sampler_metrics
-
-        # Perf logging state (kept lightweight; no allocations in the hot path).
         self.perf = RunnerPerfTracker(history_maxlen=max(32768, int(max_model_len) * 4), alpha=0.2)
-
         self._pre_async_results: AsyncPreResults | None = None
-        self._executor: typing.Any = None  # ThreadPoolExecutor, typed as Any to avoid circular import
+        self._executor: typing.Any = None
         self._handoff_positions_cache: dict[int, jax.Array] = {}
         self._handoff_scalar_cache: dict[int, jax.Array] = {}
         self._spec_carry: SpecWindowCarry | None = None
         self._spec_recorded_this_step = False
         logger.debug("eSurgeRunner initialization complete")
         self._log_startup_summary()
+
+    @staticmethod
+    def _warn_backend_attention_mismatch(backend: str, attn_mechanism: str | None) -> None:
+        """Log a warning when ``attn_mechanism`` is suboptimal or unsupported for ``backend``."""
+        rules = (
+            (
+                backend == "gpu" and attn_mechanism in ("ragged_page_attention_v2", "ragged_page_attention_v3"),
+                f"GPU backend detected: `unified_attention` is preferred for eSurge inference; "
+                f"got attn_mechanism={attn_mechanism!r}.",
+            ),
+            (
+                backend != "gpu" and attn_mechanism == "paged_flash_attention",
+                f"Paged flash attention is CUDA-only; falling back to non-CUDA backends may fail. "
+                f"got backend={backend!r}.",
+            ),
+            (
+                backend == "tpu" and attn_mechanism in ("unified_attention", "ragged_page_attention_v2"),
+                f"TPU backend detected: `ragged_page_attention_v3` is preferred for eSurge inference; "
+                f"got attn_mechanism={attn_mechanism!r}.",
+            ),
+        )
+        for cond, msg in rules:
+            if cond:
+                logger.warning(msg)
+                return
+
+    @staticmethod
+    def _count_recurrent_layers(text_config: typing.Any) -> int:
+        """Count physical recurrent/hybrid layers declared by ``text_config``."""
+        layer_types = getattr(text_config, "layer_types", ()) or ()
+        base_num_layers = int(getattr(text_config, "num_hidden_layers", len(layer_types)) or len(layer_types))
+        core_num_layers = (
+            int(getattr(text_config, "loop_core_num_layers", 0) or 0)
+            if (
+                bool(getattr(text_config, "is_looped", False))
+                and str(getattr(text_config, "loop_mode", "shared") or "shared") == "expanded"
+            )
+            else 0
+        )
+        physical_layer_types: list[str] = []
+        if hasattr(text_config, "physical_layer_type"):
+            for i in range(base_num_layers + core_num_layers):
+                lt = text_config.physical_layer_type(i)
+                if lt is not None:
+                    physical_layer_types.append(lt)
+        if not physical_layer_types:
+            physical_layer_types = [str(lt) for lt in layer_types]
+        return sum(1 for lt in physical_layer_types if str(lt).lower() in _RECURRENT_LAYER_TYPES)
 
     @property
     def host_payloads_replicated(self) -> bool:
@@ -973,11 +796,6 @@ class eSurgeRunner:
 
     @host_payloads_replicated.setter
     def host_payloads_replicated(self, enabled: bool) -> None:
-        """Update coordination between steps, including existing child preparers.
-
-        Set this on the scheduler thread before stepping after a coordinator
-        starts or stops. Other runners and the legacy global policy are untouched.
-        """
         self._host_payloads_replicated = bool(enabled)
         manager = getattr(self, "executor_manager", None)
         if manager is not None:
@@ -994,9 +812,6 @@ class eSurgeRunner:
             raise ValueError("Rank-major SPMD DP does not support MPMD/PP execution yet.")
         if self.drafter is not None:
             raise ValueError("Rank-major SPMD DP does not support speculative decoding yet.")
-        # KDA linear-attention layers (glm5_next / kimi_linear) run rank-major steps through
-        # ``kda_ragged_rows_rank_major_forward``: one shard_map over (ATTN_DP, head axis) around the flat
-        # single-rank driver, on each rank's block of pool slots.
         if attn_mechanism not in (
             "ragged_page_attention_v3",
             MLA_RAGGED_ATTN_MECHANISM,
@@ -1022,16 +837,24 @@ class eSurgeRunner:
         """Return whether the runner is using rank-major data-parallel execution."""
         return int(getattr(self.metadata, "data_parallel_size", 1) or 1) > 1
 
-    def _plain_recurrent_row_sync_enabled(self) -> bool:
-        """Whether device recurrent rows must track SequenceBuffer row moves.
+    def _spmd_dp_rank_layout(
+        self,
+        num_tokens_static: int,
+        *,
+        error_msg: str | None = None,
+    ) -> tuple[int, int, int] | None:
+        """Return ``(dp_size, rows_per_rank, tokens_per_rank)`` when divisible, else raise or return ``None``."""
+        dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
+        rows_per_rank, extra_rows = divmod(int(self.num_reqs_max_model_len), dp_size)
+        tokens_per_rank, extra_tokens = divmod(int(num_tokens_static), dp_size)
+        if extra_rows or extra_tokens or rows_per_rank <= 0:
+            if error_msg is not None:
+                raise ValueError(error_msg)
+            return None
+        return dp_size, rows_per_rank, tokens_per_rank
 
-        True only on the plain-recurrent path: the model has recurrent/SSM
-        state AND requests are not pinned to a stable pooled slot. Rank-major
-        SPMD DP, compressed-window families and pooled recurrent slots
-        (``slot_pool.is_enabled()``) already thread ``recurrent_state_indices``
-        to the kernel, so their device state is keyed by a stable slot and must
-        not be permuted here.
-        """
+    def _plain_recurrent_row_sync_enabled(self) -> bool:
+        """Return whether device recurrent rows track physical ``SequenceBuffer`` row moves."""
         return bool(getattr(self, "_has_recurrent_layers", False)) and not self.slot_pool.is_enabled()
 
     def _sync_recurrent_rows(
@@ -1039,29 +862,7 @@ class eSurgeRunner:
         prev_row_owner: list[str | None] | None,
         removed_req_ids: typing.Collection[str] = (),
     ) -> None:
-        """Move device recurrent-state rows to follow SequenceBuffer row moves, zeroing freed rows in the same pass.
-
-        On the plain-recurrent path the conv/GDR/SSM cache is indexed by the
-        physical ``SequenceBuffer`` row a request occupies in the packed batch.
-        ``_update_states`` (condense) and ``reorder_decode_first`` can relocate a
-        surviving request to a different row; without moving its device state in
-        lockstep the request would read a freed/zeroed neighbour's state and emit
-        garbage. This computes the row permutation from the pre-mutation layout
-        ``prev_row_owner`` (which the device recurrent rows currently reflect) to
-        the current layout and applies it via
-        :meth:`ExecutionManager.permute_recurrent_slots`.
-
-        The state sync defers the zeroing of rows freed this step to here (``defer_row_clears``): every destination
-        row that does not carry a surviving request gets ``perm[t] == -1`` and is zeroed by the same dispatch that
-        moves the survivors, instead of a separate clear dispatch before it. A request removed this step (finished,
-        or preempted and re-admitted in the same step) never counts as a survivor, so its state is not carried.
-
-        Args:
-            prev_row_owner: Per-row request ids captured immediately before
-                ``_update_states`` this step, or ``None`` when the plain-recurrent
-                row sync is disabled (non-recurrent or slot-pooled models).
-            removed_req_ids: Requests finished or preempted this step.
-        """
+        """Permute device recurrent rows to follow ``SequenceBuffer`` moves and zero freed rows."""
         if prev_row_owner is None:
             return
         n = int(self.max_num_reqs)
@@ -1073,32 +874,24 @@ class eSurgeRunner:
             if rid is None or f >= n:
                 continue
             if str(rid) in removed:
-                freed_rows.append(f)  # its old row must end up zeroed
-                continue
-            prev_index[str(rid)] = f
+                freed_rows.append(f)
+            else:
+                prev_index[str(rid)] = f
         perm = np.full((n,), -1, dtype=np.int32)
         moved = False
         for t in range(n):
             rid = new_ids[t] if t < len(new_ids) else None
-            if rid is None:
-                continue
-            f = prev_index.get(str(rid))
-            if f is None:
-                # Newly admitted (or re-admitted) this step: its row is (re)populated by prefill;
-                # leaving perm[t] == -1 zeroes any stale occupant first.
+            if rid is None or (f := prev_index.get(str(rid))) is None:
                 continue
             perm[t] = f
-            if f != t:
-                moved = True
+            moved = moved or f != t
         if moved:
-            # One dispatch moves the survivors and zeroes every row left without one (freed rows included).
             self.executor_manager.permute_recurrent_slots(perm)
         elif freed_rows:
-            # Nothing moved: zeroing the freed rows is cheaper than a full-pool row gather.
             self.executor_manager.clear_recurrent_slots(freed_rows)
 
     def _snapshot_rows(self, by_req: dict[str, int]) -> tuple[list[int], list[int]]:
-        """Map ``request id -> snapshot slot`` to aligned (state row, slot) lists for live requests."""
+        """Map ``request id -> snapshot slot`` to aligned ``(state row, slot)`` lists for live requests."""
         rows: list[int] = []
         slots: list[int] = []
         for req_id, slot in by_req.items():
@@ -1133,56 +926,19 @@ class eSurgeRunner:
         rows, slots = self._snapshot_rows(saves)
         self.executor_manager.save_recurrent_snapshots(rows, slots)
 
-    def _recurrent_rows_per_dp_rank(self) -> int:
-        """Return the number of recurrent-state rows owned by each DP rank.
-
-        Delegates to :meth:`RecurrentSlotPool.rows_per_dp_rank`.
-        """
-        return self.slot_pool.rows_per_dp_rank()
-
-    def _assign_recurrent_slot(self, req_id: str, dp_rank: int | None) -> int | None:
-        """Assign or return the stable physical recurrent-state slot for a request.
-
-        Delegates to :meth:`RecurrentSlotPool.assign_slot`.
-        """
-        return self.slot_pool.assign_slot(req_id, dp_rank)
-
-    @property
-    def _recurrent_slot_by_req(self) -> dict[str, int]:
-        """Live request-id to physical-slot map (see :class:`RecurrentSlotPool`)."""
-        return self.slot_pool.slot_by_req
-
-    @property
-    def _request_dp_rank_by_req(self) -> dict[str, int]:
-        """Live request-id to DP-rank map (see :class:`RecurrentSlotPool`)."""
-        return self.slot_pool.dp_rank_by_req
-
     def _build_kv_cache_groups(self):
-        """Build cache-group specs for runtime-cap and scheduler estimation.
-
-        Inspects the model's text config to determine KV head count and head
-        dimension, then delegates to ``create_kv_cache_specs_from_config`` to
-        produce one ``CacheGroupSpec`` per distinct attention type. MLA models
-        return an empty list because their cache layout is handled separately.
-
-        Returns:
-            List of ``CacheGroupSpec`` objects, one per attention type group.
-            Empty for MLA-based models.
-        """
-
+        """Build per-attention-type ``CacheGroupSpec`` objects (empty list for MLA models)."""
         text_config = self.model.config.get_text_config()
-        attn_mechanism = str(getattr(text_config, "attn_mechanism", "") or "").lower()
-        if "multi_latent" in attn_mechanism:
+        if "multi_latent" in str(getattr(text_config, "attn_mechanism", "") or "").lower():
             return []
 
         metadata = self.metadata
         num_kv_heads = getattr(text_config, "num_kv_heads", None)
         if isinstance(num_kv_heads, (list, tuple)):
-            num_kv_heads = int(num_kv_heads[0]) if len(num_kv_heads) > 0 else None
-        if num_kv_heads is None:
-            num_kv_heads = getattr(text_config, "num_key_value_heads", None)
-        if num_kv_heads is None:
-            num_kv_heads = getattr(text_config, "num_attention_heads", None)
+            num_kv_heads = int(num_kv_heads[0]) if num_kv_heads else None
+        for attr in ("num_key_value_heads", "num_attention_heads"):
+            if num_kv_heads is None:
+                num_kv_heads = getattr(text_config, attr, None)
         if num_kv_heads is None or int(num_kv_heads) <= 0:
             num_kv_heads = getattr(metadata, "num_kv_heads", 1)
 
@@ -1206,19 +962,7 @@ class eSurgeRunner:
 
     @staticmethod
     def _collapse_shared_pool_kv_cache_groups(groups):
-        """Unify full+sliding/chunked specs under one group when sharing a single page pool.
-
-        ``surgecore``'s ``KvCore`` manages one shared ``PagePool(num_pages)``
-        while each layer allocates its own independent ``[num_pages, ...]`` HBM
-        buffer. Keeping separate groups when any full-attention group exists
-        charges ``P + min(P, W_pages)`` IDs from that single pool per request
-        instead of ``P``, halving concurrency on hybrid models like Gemma-4
-        even though each layer's HBM slots never collide. Unifying into one
-        ``FullAttentionSpec`` preserves every layer's kernel-level sliding
-        window mask while doubling concurrency and removing multi-table CPU
-        rebasing overhead. Pure sliding/chunked models without any full group
-        retain their original eviction groups.
-        """
+        """Unify full + sliding/chunked specs under one shared page pool when a full group exists."""
         if not groups or len(groups) <= 1:
             return groups
         from ..core.interface import (
@@ -1234,29 +978,17 @@ class eSurgeRunner:
         page_size = int(full_group.kv_cache_spec.page_size)
         for group in groups:
             spec = group.kv_cache_spec
-            if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec, ChunkedLocalAttentionSpec)):
+            if (
+                not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec, ChunkedLocalAttentionSpec))
+                or bool(getattr(spec, "use_mla", False))
+                or int(spec.page_size) != page_size
+            ):
                 return groups
-            if bool(getattr(spec, "use_mla", False)) or int(spec.page_size) != page_size:
-                return groups
-        merged_layers: list[str] = []
-        for group in groups:
-            if group.layer_names:
-                merged_layers.extend(group.layer_names)
-        return [
-            CacheGroupSpec(
-                kv_cache_spec=full_group.kv_cache_spec,
-                layer_names=merged_layers or None,
-            )
-        ]
+        merged_layers = [name for group in groups for name in (group.layer_names or ())]
+        return [CacheGroupSpec(kv_cache_spec=full_group.kv_cache_spec, layer_names=merged_layers or None)]
 
     def _build_execution_cache_group_layout(self) -> tuple[tuple[typing.Any, ...], tuple[int, ...]]:
-        """Resolve static per-pool configurations and model-layer dispatch before compilation.
-
-        Cache creation already resolves physical per-layer geometry (including KV
-        head replication) into the representative config's mixed-layout map. Reuse
-        those configurations rather than reconstructing logical model geometry.
-        A single FULL pool retains the legacy execution PyTree.
-        """
+        """Resolve static per-pool configurations and model-layer dispatch before compilation."""
         from ..core.interface import FullAttentionSpec
 
         groups = self.kv_cache_groups
@@ -1274,12 +1006,7 @@ class eSurgeRunner:
                     raise ValueError("Each model layer must belong to exactly one KV pool")
                 layer_groups[layer_index] = group_index
             config = per_layer.get(layer_indices[0], self.metadata)
-            # Physical geometry may differ, but all groups share one batch layout.
-            for name in (
-                "window_aware_max_num_seqs",
-                "window_aware_pages_per_request",
-                "window_aware_max_num_batched_tokens",
-            ):
+            for name in _WINDOW_AWARE_CAP_ATTRS:
                 if hasattr(config, name) and hasattr(self.metadata, name):
                     setattr(config, name, getattr(self.metadata, name))
             configs.append(config)
@@ -1297,23 +1024,7 @@ class eSurgeRunner:
         window_row_indices_cpu: np.ndarray,
         num_computed_tokens_cpu: np.ndarray,
     ) -> tuple[CacheGroupInputs, ...]:
-        """Build complete pool inputs for normal or speculative execution windows.
-
-        Each independently versioned table is gathered in the exact model-window
-        order. Evicted leading pages of sliding/chunk pools are trimmed and their
-        cache-local progress is rebased; model token positions remain absolute.
-        Window identities include the trim offset, invalidating cached table
-        staging when a replay starts at a different local prefix.
-
-        Args:
-            window_row_indices_cpu: Global sequence rows in compact window order.
-            num_computed_tokens_cpu: Absolute per-row progress for this exact call,
-                including speculative replay/suffix calls.
-
-        Returns:
-            All independent pool inputs in static cache-group order, or an empty
-            tuple for the legacy single-FULL/MLA execution path.
-        """
+        """Build independent KV pool inputs (with sliding/chunked page rebasing) for one window call."""
         if not getattr(self, "cache_group_configs", ()):
             return ()
         from ..core.interface import FullAttentionSpec
@@ -1330,14 +1041,10 @@ class eSurgeRunner:
             offsets = np.zeros(len(rows), dtype=np.int32)
             if not isinstance(group.kv_cache_spec, FullAttentionSpec) and pages.shape[1]:
                 page_size = int(group.kv_cache_spec.page_size)
-                # Never trim uncomputed tokens, including a null-only inactive row.
                 first_live = np.argmax(pages != 0, axis=1)
                 offsets = np.minimum(first_live, np.maximum(computed, 0) // page_size)
                 chunk_size = getattr(group.kv_cache_spec, "attention_chunk_size", None)
                 if chunk_size is not None:
-                    # A chunk mask uses cache-local positions too. Only subtract a
-                    # multiple of both page size and chunk size so floor(pos/chunk)
-                    # still identifies exactly the same absolute chunk boundaries.
                     pages_per_chunk_lattice = int(chunk_size) // gcd(int(chunk_size), page_size)
                     offsets = (offsets // pages_per_chunk_lattice) * pages_per_chunk_lattice
                 if np.any(offsets):
@@ -1361,17 +1068,7 @@ class eSurgeRunner:
         return tuple(payloads)
 
     def _get_full_attention_page_table_index(self) -> int:
-        """Return the page table group index for the full-attention cache group.
-
-        This selects the legacy carrier table for common token/sampler packing.
-        Mixed-attention execution additionally supplies every independent pool
-        through :meth:`cache_group_inputs_for_execute`; layer-local cache reads
-        and writes select those complete group payloads instead of this table.
-
-        Returns:
-            0 if no cache groups are defined (single-group model), otherwise
-            the index of the first FullAttentionSpec group.
-        """
+        """Return the page-table group index for the first full-attention cache group (or 0)."""
         from ..core.interface import FullAttentionSpec
 
         for i, group in enumerate(self.kv_cache_groups):
@@ -1380,49 +1077,19 @@ class eSurgeRunner:
         return 0
 
     def _clear_window_aware_runtime_cap_metadata(self) -> None:
-        """Reset the cache-metadata fields that the window-aware estimate writes.
-
-        Sentinel-clears the three derived attributes
-        (``window_aware_max_num_seqs``, ``window_aware_pages_per_request``,
-        ``window_aware_max_num_batched_tokens``) on ``self.metadata`` to
-        ``-1`` so downstream consumers (the scheduler's heuristic
-        request-cap path) treat them as absent. Always called before
-        writing fresh values in :meth:`_apply_window_aware_runtime_cap`,
-        and used as the no-op path when window-aware estimation is
-        disabled.
-        """
-        for attr_name in (
-            "window_aware_max_num_seqs",
-            "window_aware_pages_per_request",
-            "window_aware_max_num_batched_tokens",
-        ):
+        """Reset derived window-aware runtime-cap fields on ``self.metadata`` to ``-1``."""
+        for attr_name in _WINDOW_AWARE_CAP_ATTRS:
             if hasattr(self.metadata, attr_name):
                 setattr(self.metadata, attr_name, -1)
 
     def _apply_window_aware_runtime_cap(self, max_num_batched_tokens: int):
-        """Attach a hybrid full/sliding runtime-cap estimate to cache metadata.
-
-        Calls ``estimate_runtime_page_budget`` using the runner's page pool and
-        cache groups, then writes the resulting concurrency limits back onto
-        ``self.metadata`` so the scheduler can use them.
-
-        Args:
-            max_num_batched_tokens: Maximum number of tokens batched in one
-                decode step; used to size each request's page demand.
-
-        Returns:
-            The ``RuntimePageBudgetEstimate`` if estimation succeeds, or
-            ``None`` if no cache groups are available or an error occurs.
-        """
+        """Attach a hybrid full/sliding runtime-cap estimate to cache metadata when enabled."""
         self._clear_window_aware_runtime_cap_metadata()
-
         if not self.enable_window_aware_runtime_cap:
             logger.debug("Window-aware runtime-cap estimation disabled; using heuristic request caps.")
             return None
-
         if not self.kv_cache_groups:
             return None
-
         try:
             estimate = estimate_runtime_page_budget(
                 num_pages=int(getattr(self.metadata, "num_pages", 0) or 0),
@@ -1434,284 +1101,104 @@ class eSurgeRunner:
         except Exception as exc:
             logger.debug("Window-aware runtime-cap estimation skipped: %s", exc, exc_info=True)
             return None
-
         self.metadata.window_aware_max_num_seqs = int(estimate.max_num_seqs)
         self.metadata.window_aware_pages_per_request = int(estimate.pages_per_request)
         self.metadata.window_aware_max_num_batched_tokens = int(max_num_batched_tokens)
         return estimate
 
     def _log_startup_summary(self) -> None:
-        """Log a consolidated startup summary to the logger.
-
-        Inspects the model configuration to gather architecture details
-        (layer types, attention mechanism), cache configuration (page count,
-        sequence capacity), and recurrent operation names, then emits a
-        single multi-line INFO log with all key runtime parameters.
-        """
+        """Emit a consolidated multi-line INFO summary of model architecture, algorithms, and cache."""
         try:
-            text_config = self.model.config.get_text_config()
-            model_type = getattr(text_config, "model_type", "unknown")
-            attn_mechanism = getattr(text_config, "attn_mechanism", "unknown")
-            num_layers = getattr(text_config, "num_cache_layers", None) or getattr(text_config, "num_hidden_layers", 0)
-            layer_types = getattr(text_config, "effective_layer_types", None) or getattr(
-                text_config, "layer_types", None
-            )
-            cache_info = None
+            tc = self.model.config.get_text_config()
+            model_type, attn_mech = getattr(tc, "model_type", "unknown"), getattr(tc, "attn_mechanism", "unknown")
+            num_layers = getattr(tc, "num_cache_layers", None) or getattr(tc, "num_hidden_layers", 0)
+            layer_types = getattr(tc, "effective_layer_types", None) or getattr(tc, "layer_types", None)
             try:
                 cache_info = self.model.get_operations_cache_info()
             except Exception:
-                pass
+                cache_info = None
 
-            rec_ops: set[str] = set()
-            if cache_info is not None and len(cache_info.layers) > 0:
-                for layer in cache_info.layers:
-                    if layer.is_recurrent_layer:
-                        rec_ops.add(layer.operation_name)
-                cache_type = cache_info.get_recommended_cache_type()
-            else:
-                cache_type = "paged"
+            rec_ops = (
+                {layer.operation_name for layer in cache_info.layers if layer.is_recurrent_layer}
+                if (cache_info is not None and cache_info.layers)
+                else set()
+            )
+            cache_type = (
+                cache_info.get_recommended_cache_type() if (cache_info is not None and cache_info.layers) else "paged"
+            )
 
             if layer_types is not None:
-                from collections import Counter
-
-                type_counts = Counter(layer_types)
-                n_attn = sum(v for k, v in type_counts.items() if "full" in k or "sliding" in k)
-                n_linear = sum(v for k, v in type_counts.items() if "linear" in k)
-                n_parallel = type_counts.get("parallel_hybrid", 0)
+                counts = Counter(layer_types)
+                n_attn = sum(v for k, v in counts.items() if "full" in k or "sliding" in k)
+                n_linear, n_parallel = (
+                    sum(v for k, v in counts.items() if "linear" in k),
+                    counts.get("parallel_hybrid", 0),
+                )
                 n_other = num_layers - n_attn - n_linear - n_parallel
-
-                parts = []
-                if n_parallel:
-                    parts.append(f"{n_parallel} parallel attn+ssm")
-                if n_linear:
-                    parts.append(f"{n_linear} linear")
-                if n_attn:
-                    parts.append(f"{n_attn} full-attention")
-                if n_other:
-                    parts.append(f"{n_other} other")
-
-                has_recurrent = n_linear > 0 or n_parallel > 0
-                has_attention = n_attn > 0 or n_parallel > 0
-
-                if n_parallel and not n_attn and not n_linear:
-                    arch_desc = f"parallel_hybrid ({' + '.join(parts)} / {num_layers} layers)"
-                elif has_recurrent and has_attention:
-                    arch_desc = f"hybrid ({' + '.join(parts)} / {num_layers} layers)"
-                elif has_recurrent and not has_attention:
-                    arch_desc = f"recurrent ({' + '.join(parts)} / {num_layers} layers)"
-                else:
-                    arch_desc = f"attention ({num_layers} layers)"
-            elif num_layers > 0:
-                arch_desc = f"attention ({num_layers} layers)"
+                parts = [
+                    desc
+                    for count, desc in (
+                        (n_parallel, f"{n_parallel} parallel attn+ssm"),
+                        (n_linear, f"{n_linear} linear"),
+                        (n_attn, f"{n_attn} full-attention"),
+                        (n_other, f"{n_other} other"),
+                    )
+                    if count
+                ]
+                has_rec, has_attn = (n_linear > 0 or n_parallel > 0), (n_attn > 0 or n_parallel > 0)
+                kind = (
+                    "parallel_hybrid"
+                    if (n_parallel and not n_attn and not n_linear)
+                    else ("hybrid" if (has_rec and has_attn) else ("recurrent" if has_rec else None))
+                )
+                arch_desc = (
+                    f"{kind} ({' + '.join(parts)} / {num_layers} layers)" if kind else f"attention ({num_layers} layers)"
+                )
             else:
-                arch_desc = "unknown"
+                arch_desc = f"attention ({num_layers} layers)" if num_layers > 0 else "unknown"
 
-            algos = [f"attention={attn_mechanism}"]
-            if rec_ops:
-                algos.append(f"linear={', '.join(sorted(rec_ops))}")
-            algo_str = " | ".join(algos)
-
+            algos = [f"attention={attn_mech}", *([f"linear={', '.join(sorted(rec_ops))}"] if rec_ops else [])]
             cache_parts = [f"type={cache_type}"]
             if hasattr(self.metadata, "num_pages") and hasattr(self.metadata, "page_size"):
-                n_pages = int(self.metadata.num_pages)
-                p_size = int(self.metadata.page_size)
-                seq_cap = int((n_pages * p_size) / 1000)
-                cache_parts.append(f"pages={n_pages:,} ({p_size} tok/page)")
-                cache_parts.append(f"sequence_capacity={seq_cap:,}K")
+                n_pages, p_size = int(self.metadata.num_pages), int(self.metadata.page_size)
+                cache_parts += [
+                    f"pages={n_pages:,} ({p_size} tok/page)",
+                    f"sequence_capacity={int((n_pages * p_size) / 1000):,}K",
+                ]
             if self.pipeline_plan.is_enabled:
-                cache_parts.append(f"pp_stages={self.pipeline_plan.mpmd_dim}")
-                cache_parts.append(f"pp_cache_layers/stage={self.pipeline_plan.max_stage_cache_layers}")
-            window_pages_per_req = int(getattr(self.metadata, "window_aware_pages_per_request", -1) or -1)
-            if window_pages_per_req > 0:
-                cache_parts.append(f"pages/request={window_pages_per_req}")
+                cache_parts += [
+                    f"pp_stages={self.pipeline_plan.mpmd_dim}",
+                    f"pp_cache_layers/stage={self.pipeline_plan.max_stage_cache_layers}",
+                ]
+            if (window_pages := int(getattr(self.metadata, "window_aware_pages_per_request", -1) or -1)) > 0:
+                cache_parts.append(f"pages/request={window_pages}")
             if hasattr(self.metadata, "get_max_num_seqs"):
                 try:
-                    max_len_cap = min(int(self.metadata.get_max_num_seqs()), int(self.max_num_reqs))
-                    cache_parts.append(f"max_len_concurrency={max_len_cap:,} reqs")
+                    cache_parts.append(
+                        f"max_len_concurrency={min(int(self.metadata.get_max_num_seqs()), int(self.max_num_reqs)):,} reqs"
+                    )
                 except Exception:
                     logger.debug("Could not compute runtime concurrency summary", exc_info=True)
-
-            lines = [
-                f"Model : {model_type}",
-                f"Architecture : {arch_desc}",
-                f"Algorithms : {algo_str}",
-                f"Cache : {' | '.join(cache_parts)}",
-            ]
-            logger.info("\n".join(lines))
+            logger.info(
+                f"Model : {model_type}\nArchitecture : {arch_desc}\n"
+                f"Algorithms : {' | '.join(algos)}\nCache : {' | '.join(cache_parts)}"
+            )
         except Exception as e:
             logger.debug(f"Could not generate startup summary: {e}")
 
-    # Perf-tracker passthroughs
-    # The perf state lives on ``self.perf`` (:class:`RunnerPerfTracker`). The
-    # historical ``_perf_*`` attribute names are kept as thin properties because
-    # both the execute path and external readers (
-    # serving benchmarks) reference them directly.
-
-    @property
-    def _perf_iteration(self) -> int:
-        """Monotonically increasing step counter (see :class:`RunnerPerfTracker`)."""
-        return self.perf.iteration
-
-    @_perf_iteration.setter
-    def _perf_iteration(self, value: int) -> None:
-        self.perf.iteration = value
-
-    @property
-    def _perf_tps_ema(self) -> float | None:
-        """EMA of aggregate tokens/second (see :class:`RunnerPerfTracker`)."""
-        return self.perf.tps_ema
-
-    @_perf_tps_ema.setter
-    def _perf_tps_ema(self, value: float | None) -> None:
-        self.perf.tps_ema = value
-
-    @property
-    def _perf_alpha(self) -> float:
-        """EMA smoothing factor (see :class:`RunnerPerfTracker`)."""
-        return self.perf.alpha
-
-    @_perf_alpha.setter
-    def _perf_alpha(self, value: float) -> None:
-        self.perf.alpha = value
-
-    @property
-    def _perf_last_agg_tps(self) -> float | None:
-        """Aggregate tokens/second of the most recent step."""
-        return self.perf.last_agg_tps
-
-    @_perf_last_agg_tps.setter
-    def _perf_last_agg_tps(self, value: float | None) -> None:
-        self.perf.last_agg_tps = value
-
-    @property
-    def _perf_last_req_tps(self) -> float | None:
-        """Per-request tokens/second of the most recent step."""
-        return self.perf.last_req_tps
-
-    @_perf_last_req_tps.setter
-    def _perf_last_req_tps(self, value: float | None) -> None:
-        self.perf.last_req_tps = value
-
-    @property
-    def _perf_last_total_time(self) -> float | None:
-        """Wall-clock seconds of the most recent step."""
-        return self.perf.last_total_time
-
-    @_perf_last_total_time.setter
-    def _perf_last_total_time(self, value: float | None) -> None:
-        self.perf.last_total_time = value
-
-    @property
-    def _perf_last_total_tokens(self) -> int | None:
-        """Tokens fed to the model on the most recent step."""
-        return self.perf.last_total_tokens
-
-    @_perf_last_total_tokens.setter
-    def _perf_last_total_tokens(self, value: int | None) -> None:
-        self.perf.last_total_tokens = value
-
-    @property
-    def _perf_history(self) -> deque[RunnerPerfSample]:
-        """Bounded deque of :class:`RunnerPerfSample` step snapshots."""
-        return self.perf.history
-
-    @property
-    def _perf_phase_history(self) -> deque[dict[str, typing.Any]]:
-        """Bounded deque of per-step phase-timing dicts (read by external benchmark harnesses)."""
-        return self.perf.phase_history
-
-    # Speculative-decoding passthroughs
-    # The draft/verify/commit machinery lives on ``self.spec`` (NullSpeculation or
-    # DrafterSpeculation). The historical runner attribute names are kept as thin
-    # delegating properties so the engine, benchmarks, and external tests are
-    # untouched.
-
-    @property
-    def spec_decode_num_drafts_generated(self) -> int:
-        """Total draft tokens proposed (delegates to ``self.spec``)."""
-        return int(self.spec.num_drafts_generated)
-
-    @spec_decode_num_drafts_generated.setter
-    def spec_decode_num_drafts_generated(self, value: int) -> None:
-        self.spec.num_drafts_generated = int(value)
-
-    @property
-    def spec_decode_num_drafts_accepted(self) -> int:
-        """Total draft tokens accepted by verification (delegates to ``self.spec``)."""
-        return int(self.spec.num_drafts_accepted)
-
-    @spec_decode_num_drafts_accepted.setter
-    def spec_decode_num_drafts_accepted(self, value: int) -> None:
-        self.spec.num_drafts_accepted = int(value)
-
-    @property
-    def spec_decode_num_verify_steps(self) -> int:
-        """Total speculative verify windows processed (delegates to ``self.spec``)."""
-        return int(self.spec.num_verify_steps)
-
-    @spec_decode_num_verify_steps.setter
-    def spec_decode_num_verify_steps(self, value: int) -> None:
-        self.spec.num_verify_steps = int(value)
-
-    @property
-    def spec_decode_reject_backoff_steps(self) -> int:
-        """Drafter-call backoff after a full rejection (delegates to ``self.spec``)."""
-        return int(self.spec.reject_backoff_steps)
-
-    @spec_decode_reject_backoff_steps.setter
-    def spec_decode_reject_backoff_steps(self, value: int) -> None:
-        self.spec.reject_backoff_steps = int(value)
-
-    @property
-    def spec_decode_debug_traces(self) -> list[dict[str, typing.Any]]:
-        """Collected speculative verify traces (delegates to ``self.spec``)."""
-        return self.spec.debug_traces
-
-    @property
-    def spec_decode_debug_max_traces(self) -> int:
-        """Speculative verify-trace budget (delegates to ``self.spec``)."""
-        return int(self.spec.debug_max_traces)
-
-    @spec_decode_debug_max_traces.setter
-    def spec_decode_debug_max_traces(self, value: int) -> None:
-        self.spec.debug_max_traces = int(value)
-
     @property
     def mesh(self):
-        """The model's JAX/Spectrax sharding mesh.
-
-        Surfaced as a property so the runner code can keep referring to
-        ``self.mesh`` even as the underlying model reference is swapped
-        during a hot weight update.
-
-        Returns:
-            The :class:`MeshLike` mesh the model was built on; may be a
-            standard JAX mesh or an MPMD ``MpMdMesh`` when pipeline
-            parallelism is active.
-        """
+        """Return the active model's sharding mesh."""
         return self.model.mesh
 
     @property
     def _empty_sharding(self):
-        """Cheap fully-replicated ``NamedSharding`` for scalar-shaped placement.
-
-        Used by the runner whenever a tensor needs to live on the mesh
-        but has no axis to shard along (perf scalars, host-prepared scratch
-        buffers, etc.). Building the sharding fresh per call keeps it cheap
-        and side-effect-free.
-
-        Returns:
-            ``NamedSharding(self.mesh, PartitionSpec())`` — replicated on
-            every device in the mesh.
-        """
+        """Return a fully replicated ``NamedSharding`` over ``self.mesh``."""
         return replicated_named_sharding(self.mesh)
 
     @staticmethod
     def _get_token_paddings(min_token_size: int, max_token_size: int, padding_gap: int) -> list[int]:
-        """Generate padding sizes for efficient compilation.
-
-        Delegates to :meth:`WindowPlanner.get_token_paddings`.
-        """
+        """Delegate to :meth:`WindowPlanner.get_token_paddings`."""
         return WindowPlanner.get_token_paddings(min_token_size, max_token_size, padding_gap)
 
     def _init_seq_buckets(
@@ -1720,55 +1207,35 @@ class eSurgeRunner:
         max_num_seqs: int,
         min_input_pad: int,
     ) -> list[int]:
-        """Initialize sequence count buckets for compilation.
-
-        Delegates to :meth:`WindowPlanner.init_seq_buckets`.
-        """
+        """Delegate to :meth:`WindowPlanner.init_seq_buckets`."""
         return WindowPlanner.init_seq_buckets(user_buckets, max_num_seqs, min_input_pad)
 
     def _get_current_bucket(self, num_reqs: int) -> int:
-        """Select the smallest bucket that can accommodate num_reqs.
-
-        Delegates to :meth:`WindowPlanner.get_current_bucket`, passing the
-        runtime-clamped bucket list when it has been set up.
-        """
+        """Select the smallest active request bucket accommodating ``num_reqs``."""
         return self.window_planner.get_current_bucket(num_reqs, getattr(self, "active_num_seq_buckets", None))
 
     @staticmethod
     def _clamp_request_buckets_to_runtime_cap(buckets: list[int], runtime_cap: int) -> list[int]:
-        """Clamp request-count buckets to the runtime execution cap.
-
-        Delegates to :meth:`WindowPlanner.clamp_request_buckets_to_runtime_cap`.
-        """
+        """Delegate to :meth:`WindowPlanner.clamp_request_buckets_to_runtime_cap`."""
         return WindowPlanner.clamp_request_buckets_to_runtime_cap(buckets, runtime_cap)
 
     def _resolved_vocab_size(self) -> int:
-        """Resolve the effective vocabulary width, honoring ``total_vocab_size`` and ``unpadded_vocab_size``."""
+        """Resolve the effective serving vocabulary width."""
         from .executors.model_executor import resolve_serving_vocab_size
 
         return resolve_serving_vocab_size(self.model)
 
-    def _setup_variables(self):
-        """Initialize internal variables and preallocate reusable buffers.
-
-        Computes the runtime request cap from paged-attention metadata,
-        clamps sequence buckets accordingly, creates the ``SequenceBuffer``
-        for tracking active sequences, and allocates fixed JAX arrays
-        (``input_ids_buf``, ``position_ids_buf``, ``arange``, etc.) that
-        are reused across iterations to avoid repeated allocation.
-        """
+    def _setup_variables(self) -> None:
+        """Initialize sequence buffers, slot pool, and preallocated host/device scratch arrays."""
         self.num_reqs_max_model_len = min(self.metadata.get_max_num_seqs(), self.max_num_reqs)
         self.num_reqs_most_model_len = self.num_reqs_max_model_len
-        # Packing zero-token rows out of a window moves rows past their window-local index: plain-path recurrent pools
-        # then need their rows' slots (shipped when the model follows them), otherwise windows stay unpacked.
         self._allow_sparse_window_packing = (
             int(getattr(self.metadata, "data_parallel_size", 1) or 1) <= 1
             and not self.async_scheduling
             and not getattr(self, "_recurrent_rows_pinned_to_window", False)
         )
         self.active_num_seq_buckets = self._clamp_request_buckets_to_runtime_cap(
-            self.max_num_seq_buckets,
-            self.num_reqs_max_model_len,
+            self.max_num_seq_buckets, self.num_reqs_max_model_len
         )
         self.requests: dict[str, CachedRequestState] = {}
         logger.debug(f"Token padding sizes: {len(self.num_tokens_paddings)} levels, max={self.max_num_tokens}")
@@ -1780,9 +1247,6 @@ class eSurgeRunner:
         )
         logger.debug("Sparse zero-token row packing enabled: %s", self._allow_sparse_window_packing)
 
-        logger.debug(
-            f"Creating sequence buffer for max_num_reqs={self.max_num_reqs}, max_model_len={self.max_model_len}"
-        )
         num_cache_groups = max(1, len(self.kv_cache_groups))
         self.sequence_buffer = SequenceBuffer(
             max_num_reqs=self.max_num_reqs,
@@ -1792,8 +1256,6 @@ class eSurgeRunner:
             page_sizes=[self.metadata.page_size] * num_cache_groups,
             sharding=self._empty_sharding,
         )
-        # Keep the live dictionary: admission, compaction and row swaps mutate
-        # it in place. Rebind after reset_state replaces the sequence buffer.
         self.executor_manager.sampler_runtime.request_seeds = self.sequence_buffer.generator_seeds
         self.slot_pool = RecurrentSlotPool(
             metadata=self.metadata,
@@ -1804,36 +1266,29 @@ class eSurgeRunner:
 
         self.arange = jnp.arange(self.max_num_tokens, dtype=jnp.int32)
         self.arange_np = jnp.arange(self.max_num_reqs, dtype=jnp.int32)
+        sharding = self._empty_sharding
+        self.input_ids_buf = jnp.zeros((self.max_num_tokens,), dtype=jnp.int32, device=sharding)
+        self.position_ids_buf = jnp.zeros((self.max_num_tokens,), dtype=jnp.int32, device=sharding)
+        self.num_tokens_paddings_arr = jnp.array(self.num_tokens_paddings, dtype=jnp.int32, device=sharding)
+        self.scheduled_full_buf = jnp.zeros((self.max_num_reqs,), dtype=jnp.int32, device=sharding)
+        self.req_num_tokens_full_buf = jnp.zeros((self.max_num_reqs,), dtype=jnp.int32, device=sharding)
+        self.active_mask_full_buf = jnp.zeros((self.max_num_reqs,), dtype=bool, device=sharding)
 
-        self.input_ids_buf = jnp.zeros((self.max_num_tokens,), dtype=jnp.int32, device=self._empty_sharding)
-        self.position_ids_buf = jnp.zeros((self.max_num_tokens,), dtype=jnp.int32, device=self._empty_sharding)
-        self.num_tokens_paddings_arr = jnp.array(self.num_tokens_paddings, dtype=jnp.int32, device=self._empty_sharding)
-        self.scheduled_full_buf = jnp.zeros((self.max_num_reqs,), dtype=jnp.int32, device=self._empty_sharding)
-        self.req_num_tokens_full_buf = jnp.zeros((self.max_num_reqs,), dtype=jnp.int32, device=self._empty_sharding)
-        self.active_mask_full_buf = jnp.zeros((self.max_num_reqs,), dtype=bool, device=self._empty_sharding)
-
-        # Host-side scratch buffers (avoid per-step NumPy allocations in hot path).
-        self._scheduled_full_cpu = np.zeros((self.max_num_reqs,), dtype=np.int32)
+        (
+            self._scheduled_full_cpu,
+            self._req_num_tokens_cpu,
+            self._window_row_indices_cpu,
+            self._window_recurrent_slot_indices_cpu,
+        ) = (np.zeros((self.max_num_reqs,), dtype=np.int32) for _ in range(4))
         self._active_mask_full_cpu = np.zeros((self.max_num_reqs,), dtype=bool)
-        self._req_num_tokens_cpu = np.zeros((self.max_num_reqs,), dtype=np.int32)
-        self._window_temperature_cpu = np.zeros_like(self.sequence_buffer.temperature)
-        self._window_top_p_cpu = np.zeros_like(self.sequence_buffer.top_p)
-        self._window_top_k_cpu = np.zeros_like(self.sequence_buffer.top_k)
-        self._window_min_p_cpu = np.zeros_like(self.sequence_buffer.min_p)
-        self._window_frequency_penalties_cpu = np.zeros_like(self.sequence_buffer.frequency_penalties)
-        self._window_presence_penalties_cpu = np.zeros_like(self.sequence_buffer.presence_penalties)
-        self._window_repetition_penalties_cpu = np.ones_like(self.sequence_buffer.repetition_penalties)
-        self._window_row_indices_cpu = np.zeros((self.max_num_reqs,), dtype=np.int32)
-        self._window_recurrent_slot_indices_cpu = np.zeros((self.max_num_reqs,), dtype=np.int32)
+        for win_attr, buf_attr, _default in _WINDOW_SAMPLING_SPECS:
+            src = getattr(self.sequence_buffer, buf_attr)
+            setattr(self, win_attr, np.full_like(src, 1.0 if buf_attr == "repetition_penalties" else 0))
         self._spec_recurrent_commit_cpu = np.zeros((2, self.max_num_reqs), dtype=np.int32)
         self._pending_spec_recurrent_commit_by_req: dict[str, int] = {}
         self.executor_manager.invalidate_sampler_penalty_state(
-            self.sequence_buffer.token_ids,
-            self.sequence_buffer.num_tokens,
+            self.sequence_buffer.token_ids, self.sequence_buffer.num_tokens
         )
-
-        # VLM host-side scratch buffers keyed by `num_tokens_static` (avoid repeated
-        # large allocations while keeping the step-function input pytree stable).
         self.vlm.reset_cpu_buffers()
         self.state_sync = SequenceStateSync(
             sequence_buffer=self.sequence_buffer,
@@ -1854,14 +1309,8 @@ class eSurgeRunner:
         num_tokens_static: int,
         uses_mrope_model: bool,
     ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, list[np.ndarray] | None]:
-        """Get or create cached CPU buffers for VLM prefill data.
-
-        Delegates to :meth:`VlmPrefillHelper.get_cpu_buffers`.
-        """
-        return self.vlm.get_cpu_buffers(
-            num_tokens_static=num_tokens_static,
-            uses_mrope_model=uses_mrope_model,
-        )
+        """Delegate to :meth:`VlmPrefillHelper.get_cpu_buffers`."""
+        return self.vlm.get_cpu_buffers(num_tokens_static=num_tokens_static, uses_mrope_model=uses_mrope_model)
 
     def _get_window_state_views(
         self,
@@ -1871,91 +1320,32 @@ class eSurgeRunner:
         page_table_cpu: np.ndarray,
         page_table_version: int | None,
         row_indices: np.ndarray | None = None,
-    ) -> tuple[
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        int | None,
-    ]:
-        """Return CPU-side state views aligned to the active scheduler window.
-
-        Slices row-backed request state for the current scheduling window and
-        copies per-request sampling scalars into fixed-size scratch buffers so
-        downstream batch-preparation code still receives arrays sized for
-        ``max_num_reqs``. For nonzero windows the page-table version is salted
-        with ``start_index`` to avoid cache collisions between different row
-        slices that share the same underlying page-table allocation. Packed
-        non-contiguous row selections disable page-table cache reuse to avoid
-        stale cache hits on mismatched row layouts.
-        """
+    ) -> tuple[typing.Any, ...]:
+        """Slice row-backed state for a window and populate fixed-size sampling scratch buffers."""
         row_count = max(0, int(row_count))
         start_index = max(0, int(start_index))
-        end_index = start_index + row_count
-        if row_indices is not None:
-            row_indices = np.asarray(row_indices, dtype=np.int32)
-            token_ids_window_cpu = self.sequence_buffer.token_ids[row_indices]
-            num_computed_tokens_window_cpu = self.sequence_buffer.num_computed_tokens[row_indices]
-            page_table_window_cpu = page_table_cpu[row_indices]
-            start_index = int(row_indices[0]) if row_indices.size else 0
-            packed_rows = True
+        packed_rows = row_indices is not None
+        if packed_rows:
+            sel: np.ndarray | slice = np.asarray(row_indices, dtype=np.int32)
+            start_index = int(sel[0]) if sel.size else 0
         else:
-            token_ids_window_cpu = self.sequence_buffer.token_ids[start_index:end_index]
-            num_computed_tokens_window_cpu = self.sequence_buffer.num_computed_tokens[start_index:end_index]
-            page_table_window_cpu = page_table_cpu[start_index:end_index]
-            packed_rows = False
+            sel = slice(start_index, start_index + row_count)
 
-        temperature_window_cpu = self._window_temperature_cpu
-        top_p_window_cpu = self._window_top_p_cpu
-        top_k_window_cpu = self._window_top_k_cpu
-        min_p_window_cpu = self._window_min_p_cpu
-        frequency_penalties_window_cpu = self._window_frequency_penalties_cpu
-        presence_penalties_window_cpu = self._window_presence_penalties_cpu
-        repetition_penalties_window_cpu = self._window_repetition_penalties_cpu
+        buf = self.sequence_buffer
+        token_ids_window_cpu = buf.token_ids[sel]
+        num_computed_tokens_window_cpu = buf.num_computed_tokens[sel]
+        page_table_window_cpu = page_table_cpu[sel]
 
-        temperature_window_cpu.fill(0)
-        top_p_window_cpu.fill(1.0)
-        top_k_window_cpu.fill(0)
-        min_p_window_cpu.fill(0)
-        frequency_penalties_window_cpu.fill(0.0)
-        presence_penalties_window_cpu.fill(0.0)
-        repetition_penalties_window_cpu.fill(1.0)
+        sampling_views = []
+        for win_attr, buf_attr, default in _WINDOW_SAMPLING_SPECS:
+            arr = getattr(self, win_attr)
+            arr.fill(default)
+            if row_count > 0:
+                arr[:row_count] = getattr(buf, buf_attr)[sel]
+            sampling_views.append(arr)
+        temp_win, top_p_win, top_k_win, min_p_win, freq_win, pres_win, rep_win = sampling_views
 
-        if row_count > 0:
-            if row_indices is not None:
-                temperature_window_cpu[:row_count] = self.sequence_buffer.temperature[row_indices]
-                top_p_window_cpu[:row_count] = self.sequence_buffer.top_p[row_indices]
-                top_k_window_cpu[:row_count] = self.sequence_buffer.top_k[row_indices]
-                min_p_window_cpu[:row_count] = self.sequence_buffer.min_p[row_indices]
-                frequency_penalties_window_cpu[:row_count] = self.sequence_buffer.frequency_penalties[row_indices]
-                presence_penalties_window_cpu[:row_count] = self.sequence_buffer.presence_penalties[row_indices]
-                repetition_penalties_window_cpu[:row_count] = self.sequence_buffer.repetition_penalties[row_indices]
-            else:
-                temperature_window_cpu[:row_count] = self.sequence_buffer.temperature[start_index:end_index]
-                top_p_window_cpu[:row_count] = self.sequence_buffer.top_p[start_index:end_index]
-                top_k_window_cpu[:row_count] = self.sequence_buffer.top_k[start_index:end_index]
-                min_p_window_cpu[:row_count] = self.sequence_buffer.min_p[start_index:end_index]
-                frequency_penalties_window_cpu[:row_count] = self.sequence_buffer.frequency_penalties[
-                    start_index:end_index
-                ]
-                presence_penalties_window_cpu[:row_count] = self.sequence_buffer.presence_penalties[
-                    start_index:end_index
-                ]
-                repetition_penalties_window_cpu[:row_count] = self.sequence_buffer.repetition_penalties[
-                    start_index:end_index
-                ]
-
-        # The batch-preparer page-table cache key must distinguish different
-        # row windows that share the same underlying page-table version.
-        if page_table_version is None:
-            page_table_window_version = None
-        elif packed_rows:
+        if page_table_version is None or packed_rows:
             page_table_window_version = None
         elif start_index == 0:
             page_table_window_version = int(page_table_version)
@@ -1965,14 +1355,14 @@ class eSurgeRunner:
         return (
             token_ids_window_cpu,
             num_computed_tokens_window_cpu,
-            temperature_window_cpu,
-            top_p_window_cpu,
-            top_k_window_cpu,
-            min_p_window_cpu,
+            temp_win,
+            top_p_win,
+            top_k_win,
+            min_p_win,
             page_table_window_cpu,
-            frequency_penalties_window_cpu,
-            presence_penalties_window_cpu,
-            repetition_penalties_window_cpu,
+            freq_win,
+            pres_win,
+            rep_win,
             page_table_window_version,
         )
 
@@ -1984,11 +1374,7 @@ class eSurgeRunner:
         scheduled_tokens_by_req: dict[str, int],
         allow_sparse_packing: bool,
     ) -> tuple[np.ndarray, list[str | None], list[int], int, bool]:
-        """Collect runnable rows for a window, compacting interior zero-token gaps.
-
-        Delegates to :meth:`WindowPlanner.collect_schedulable_window_rows` with
-        the live sequence-buffer row ids.
-        """
+        """Delegate to :meth:`WindowPlanner.collect_schedulable_window_rows`."""
         return WindowPlanner.collect_schedulable_window_rows(
             req_ids=self.sequence_buffer.req_ids,
             start_index=start_index,
@@ -1997,51 +1383,41 @@ class eSurgeRunner:
             allow_sparse_packing=allow_sparse_packing,
         )
 
-    def _precompile_draft_schedule_variants(self) -> None:
-        """Warm the batched drafter's per-``k`` compiles for every schedule ``k``.
-
-        ``Qwen3_5MTPDrafter.draft_batched`` compile-keys on the draft count
-        ``k`` (the recurrence is unrolled), so a dynamic schedule with several
-        distinct ``k`` values would otherwise hit one cold JIT per value the
-        first time serving crosses each concurrency band. Warm each distinct
-        ``k`` (schedule values plus the static gap-fallback) here with an
-        all-idle (``collected_mask`` all-``False``) call: every pool row's
-        write index is restored by the batched program, so the warmup leaves
-        the drafter cache coherent while materializing the executable.
-
-        No-op for drafters without ``draft_batched`` (their per-request
-        ``draft`` path is not keyed on ``k``). Failures are logged and
-        skipped — the runtime path can still JIT lazily.
-        """
-        if self.drafter is None or int(self.num_draft_tokens) <= 0:
-            return
-        if not bool(getattr(self.drafter, "supports_batched_draft", False)):
-            return
-        if not callable(getattr(self.drafter, "draft_batched", None)):
-            return
+    def _spec_k_values(self) -> list[int]:
+        """Return sorted positive draft counts ``k`` reachable under static or dynamic scheduling."""
         k_values = {int(self.num_draft_tokens)}
         if self.draft_schedule is not None:
             k_values |= {int(k) for (_start, _end, k) in self.draft_schedule if int(k) > 0}
+        return sorted(k_values)
+
+    def _spec_hidden_geometry(self) -> tuple[int, int, jnp.dtype, jax.sharding.NamedSharding]:
+        """Return ``(pool_size, hidden_size, hidden_dtype, replicated_sharding)`` for spec precompile."""
         n = max(1, int(self.max_num_reqs))
         ensure = getattr(self.drafter, "ensure_batch_size", None)
         if callable(ensure):
             ensure(n)
         hidden_size = int(self.model.config.get_text_config().hidden_size)
         hidden_dtype = getattr(self.model, "dtype", None) or jnp.float32
-        for k in sorted(k_values):
+        return n, hidden_size, hidden_dtype, replicated_named_sharding(self.mesh)
+
+    def _precompile_draft_schedule_variants(self) -> None:
+        """Warm the batched drafter's per-``k`` compiles for every schedule ``k`` with all-idle calls."""
+        if (
+            self.drafter is None
+            or int(self.num_draft_tokens) <= 0
+            or not bool(getattr(self.drafter, "supports_batched_draft", False))
+            or not callable(getattr(self.drafter, "draft_batched", None))
+        ):
+            return
+        n, hidden_size, hidden_dtype, replicated = self._spec_hidden_geometry()
+        for k in self._spec_k_values():
             try:
-                # Every input placed as serving passes it (host seeds and bounds; the seed rows replicated over the
-                # model mesh, as ``pool_seed_hidden`` returns them): a differently placed input would compile the
-                # program again.
-                seed_hidden = jnp.zeros(
-                    (n, 1, hidden_size), dtype=hidden_dtype, device=replicated_named_sharding(self.mesh)
-                )
-                _ = self.drafter.draft_batched(
-                    seed_tokens=np.zeros((n,), dtype=np.int32),
-                    seed_hidden=seed_hidden,
-                    seed_positions=np.zeros((n,), dtype=np.int32),
-                    # An all-idle call warms every drafter-cache window width.
-                    committed_lens=np.zeros((n,), dtype=np.int32),
+                z_i32 = lambda: np.zeros((n,), dtype=np.int32)  # noqa: E731
+                self.drafter.draft_batched(
+                    seed_tokens=z_i32(),
+                    seed_hidden=jnp.zeros((n, 1, hidden_size), dtype=hidden_dtype, device=replicated),
+                    seed_positions=z_i32(),
+                    committed_lens=z_i32(),
                     collected_mask=np.zeros((n,), dtype=bool),
                     num_draft_tokens=int(k),
                 )
@@ -2050,60 +1426,35 @@ class eSurgeRunner:
                 logger.debug(f"Batched drafter precompile skip (k={k}): {e}")
 
     def _precompile_draft_in_verify_variants(self) -> None:
-        """Warm the fused draft-in-verify program for every (request bucket, k).
-
-        The fused program (``Qwen3_5MTPDrafter.verify_draft_batched``) compile-
-        keys on the gathered verify-stripe shape — ``padded_num_reqs * (k + 1)``
-        rows — and on the draft count ``k`` (unrolled recurrence), so its
-        executable count is exactly one per (request bucket, schedule-``k``)
-        pair. Warm each pair here with an all-idle (``collected_mask``
-        all-``False``) call: every pool row's write index is restored by the
-        program, so the warmup leaves the drafter cache coherent while
-        materializing the executable.
-
-        No-op when the strategy cannot use the fused path (no capable drafter,
-        or ``EASYDEL_DISABLE_DRAFT_IN_VERIFY`` / ``EASYDEL_DISABLE_BATCHED_DRAFT``
-        set at compile time). Failures are logged and skipped — the runtime
-        path can still JIT lazily.
-        """
+        """Warm the fused ``spec_step`` program for every ``(request_bucket, k)`` pair."""
         if self.drafter is None or int(self.num_draft_tokens) <= 0:
             return
         can_fused = getattr(self.spec, "can_draft_in_verify", None)
         if not callable(can_fused) or not can_fused():
             return
-        k_values = {int(self.num_draft_tokens)}
-        if self.draft_schedule is not None:
-            k_values |= {int(k) for (_start, _end, k) in self.draft_schedule if int(k) > 0}
-        n = max(1, int(self.max_num_reqs))
-        ensure = getattr(self.drafter, "ensure_batch_size", None)
-        if callable(ensure):
-            ensure(n)
-        hidden_size = int(self.model.config.get_text_config().hidden_size)
-        hidden_dtype = getattr(self.model, "dtype", None) or jnp.float32
+        n, hidden_size, hidden_dtype, replicated = self._spec_hidden_geometry()
         project_fn = self.spec.draft_in_verify_project_fn()
         for pnr in sorted({int(b) for b in self.active_num_seq_buckets}):
-            for k in sorted(k_values):
-                rows = int(pnr) * (int(k) + 1)
+            for k in self._spec_k_values():
                 try:
-                    # The verify rows placed as serving passes them (``take_hidden_rows`` replicates them over the
-                    # model mesh): a differently placed input would compile the program again.
-                    gathered_hidden = jnp.zeros(
-                        (rows, hidden_size), dtype=hidden_dtype, device=replicated_named_sharding(self.mesh)
-                    )
-                    _ = self.drafter.spec_step(
-                        gathered_hidden=gathered_hidden,
-                        row_offsets=np.zeros((n,), dtype=np.int32),
-                        draft_tokens=np.zeros((n, int(k)), dtype=np.int32),
-                        draft_counts=np.zeros((n,), dtype=np.int32),
-                        seed_pos_base=np.zeros((n,), dtype=np.int32),
-                        committed_base=np.zeros((n,), dtype=np.int32),
+                    z1 = lambda: np.zeros((n,), dtype=np.int32)  # noqa: E731
+                    z2 = lambda k_=k: np.zeros((n, int(k_)), dtype=np.int32)  # noqa: E731
+                    self.drafter.spec_step(
+                        gathered_hidden=jnp.zeros(
+                            (int(pnr) * (int(k) + 1), hidden_size), dtype=hidden_dtype, device=replicated
+                        ),
+                        row_offsets=z1(),
+                        draft_tokens=z2(),
+                        draft_counts=z1(),
+                        seed_pos_base=z1(),
+                        committed_base=z1(),
                         fresh_mask=np.zeros((n,), dtype=bool),
                         collected_mask=np.zeros((n,), dtype=bool),
                         num_draft_tokens=int(k),
                         output_rows=np.full((n,), -1, dtype=np.int32),
                         input_ids=fixed_width_ids(self.input_ids_buf, int(self.max_num_tokens)),
-                        draft_indices=np.zeros((n, int(k)), dtype=np.int32),
-                        spec_delta=np.zeros((n,), dtype=np.int32),
+                        draft_indices=z2(),
+                        spec_delta=z1(),
                         project_fn=project_fn,
                     )
                     logger.debug(f"Draft-in-verify precompiled for (reqs={pnr}, k={k}, pool={n})")
@@ -2111,35 +1462,22 @@ class eSurgeRunner:
                     logger.debug(f"Draft-in-verify precompile skip (reqs={pnr}, k={k}): {e}")
 
     def _precompile_spec_row_gathers(self) -> None:
-        """Warm the programs a speculative step runs on its hidden output, for every shape that output can take.
-
-        ``take_hidden_rows`` (the verify rows of a step) and ``pool_seed_hidden`` (the seeds of a pooled draft) compile
-        once per hidden output length: a token bucket at or below the executor's full-hidden limit (one row per
-        token), a request bucket (one row per request), or a verify stripe (``pool_seed_hidden`` over the gathered
-        verify rows). A request verifying alone, which the fused draft-in-verify program does not take, projects its
-        stripe through the runner's LM head and reads the greedy argmax back. Each program is warmed on zeros placed
-        as the model step places its hidden output, so serving compiles none of them. Failures are logged and
-        skipped; serving then compiles lazily.
-        """
-        if self.drafter is None or int(self.num_draft_tokens) <= 0:
+        """Warm ``take_hidden_rows``, ``pool_seed_hidden``, verify projections, token pads, and draft packers."""
+        if (
+            self.drafter is None
+            or int(self.num_draft_tokens) <= 0
+            or bool(getattr(self.drafter, "needs_main_hidden", False))
+        ):
             return
-        k_values = {int(self.num_draft_tokens)}
-        if self.draft_schedule is not None:
-            k_values |= {int(k) for (_start, _end, k) in self.draft_schedule if int(k) > 0}
-        if bool(getattr(self.drafter, "needs_main_hidden", False)):
-            # DSpark: the step's hidden rows are wider than the model's hidden size (they also carry ``main_hidden``),
-            # so programs warmed on that size would never run.
-            return
-        n = max(1, int(self.max_num_reqs))
+        k_values = self._spec_k_values()
         full_max = int(getattr(self.executor_manager, "full_hidden_state_max_tokens", 0) or 0)
         request_buckets = sorted({int(b) for b in self.active_num_seq_buckets})
         verify_rows = sorted({b * (k + 1) for b in request_buckets for k in k_values})
-        lengths = {int(b) for b in self.num_tokens_paddings if int(b) <= full_max}
-        lengths |= set(request_buckets) | set(verify_rows)
+        lengths = (
+            {int(b) for b in self.num_tokens_paddings if int(b) <= full_max} | set(request_buckets) | set(verify_rows)
+        )
         try:
-            hidden_size = int(self.model.config.get_text_config().hidden_size)
-            hidden_dtype = getattr(self.model, "dtype", None) or jnp.float32
-            replicated = replicated_named_sharding(self.mesh)
+            n, hidden_size, hidden_dtype, replicated = self._spec_hidden_geometry()
         except Exception as e:
             logger.debug(f"Speculative row-gather precompile skip: {e}")
             return
@@ -2154,20 +1492,16 @@ class eSurgeRunner:
         for rows in verify_rows:
             try:
                 stripe = jnp.zeros((rows, hidden_size), dtype=hidden_dtype, device=replicated)
-                # The executor's projection, which the strategy's ``project_hidden_rows`` runs for these rows.
                 jax.block_until_ready(jnp.argmax(self.executor_manager.project_hidden_rows(stripe), axis=-1))
             except Exception as e:
                 logger.debug(f"Speculative verify-projection precompile skip (rows={rows}): {e}")
-        # The verify program reads the step's token ids padded to the largest bucket; warm that pad for every bucket.
         for length in sorted({int(b) for b in self.num_tokens_paddings}):
             try:
                 ids = jnp.zeros((length,), dtype=jnp.int32, device=self._empty_sharding)
                 jax.block_until_ready(fixed_width_ids(ids, int(self.max_num_tokens)))
             except Exception as e:
                 logger.debug(f"Token-id pad precompile skip (tokens={length}): {e}")
-        from .spec.verify import pack_pooled_drafts
-
-        for k in sorted(k_values):
+        for k in k_values:
             try:
                 pack_pooled_drafts(
                     jnp.zeros((n,), dtype=jnp.int32),
@@ -2179,42 +1513,14 @@ class eSurgeRunner:
                 logger.debug(f"Pooled-draft output precompile skip (k={k}): {e}")
 
     def compile(self, *, max_num_batched_tokens: int | None = None) -> None:
-        """Compile the model for token/request bucket sizes.
-
-        Drives the execution manager's bucketed compile over the current
-        ``num_tokens_paddings`` and active sequence buckets so the hot path
-        has zero JIT cost.
-
-        Args:
-            max_num_batched_tokens: Optional per-step token budget. When set,
-                compilation is capped to the smallest token bucket that is at
-                least ``max_num_batched_tokens``; otherwise every bucket up to
-                ``max_num_tokens`` is compiled.
-
-        Raises:
-            ValueError: If ``max_num_batched_tokens`` is provided but not
-                positive.
-
-        Notes:
-            - ``max_model_len`` controls the *sequence length* (context window).
-            - ``max_num_batched_tokens`` controls the *per-step* token budget
-              that the scheduler will emit in a single forward pass.
-
-            When ``max_num_batched_tokens`` is provided, compilation is capped
-            to the smallest token bucket >= that value (dramatically reducing
-            startup time for long-context models).
-        """
+        """Compile model, sampler, VLM vision, and speculative helper executables for active buckets."""
         logger.info("Starting eSurgeRunner compilation")
         num_tokens_paddings = list(self.num_tokens_paddings)
         if max_num_batched_tokens is not None:
             target = int(max_num_batched_tokens)
             if target <= 0:
                 raise ValueError(f"max_num_batched_tokens must be positive, got {max_num_batched_tokens}")
-            # Rank-major SPMD DP: every rank scheduler gets the whole budget and a step runs the bucket of its busiest
-            # rank's tokens times the DP size (``execute_model``), so steps reach buckets up to budget x DP size.
             target *= max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
-
-            # Pick the smallest bucket >= target (keeps runtime bucket selection valid).
             cap = next((b for b in num_tokens_paddings if b >= target), num_tokens_paddings[-1])
             num_tokens_paddings = [b for b in num_tokens_paddings if b <= cap]
 
@@ -2223,7 +1529,6 @@ class eSurgeRunner:
             if len(num_tokens_paddings) > 5
             else f"Compiling for token padding sizes: {num_tokens_paddings}"
         )
-
         self.executor_manager.compile(
             num_tokens_paddings=num_tokens_paddings,
             num_reqs_max_model_len=self.num_reqs_max_model_len,
@@ -2233,9 +1538,7 @@ class eSurgeRunner:
             num_reqs_paddings=self.active_num_seq_buckets,
             prune_infeasible_pairs=self._allow_sparse_window_packing,
         )
-
         self._precompile_vlm_vision_helpers(max_num_batched_tokens=num_tokens_paddings[-1])
-
         self._precompile_draft_schedule_variants()
         self._precompile_draft_in_verify_variants()
         self._precompile_spec_row_gathers()
@@ -2243,17 +1546,7 @@ class eSurgeRunner:
         self.step_time_table = self._measure_step_times(num_tokens_paddings)
 
     def _measure_step_times(self, num_tokens_paddings: list[int]) -> dict[int, float] | None:
-        """Milliseconds per compiled token bucket of the model step, for the engine core's step-cost decisions.
-
-        The engine core trims prefill chunks to cheaper token buckets with it (``EngineCoreDriver.set_step_cost``)
-        and, with a drafter, sizes its verification budget (``EngineCoreDriver.set_verify_budget``). Every compiled
-        token bucket runs 1 warm-up and 5 timed steps on compile-shaped inputs, each ended by ``block_until_ready``;
-        its time is the mean of the timed runs without the fastest and the slowest.
-
-        Returns:
-            ``{token_bucket: ms}``, or ``None`` when a bucket cannot be timed, and on a pipeline-parallel runner
-            without a drafter.
-        """
+        """Time each compiled token bucket (trimmed mean of 5 runs after 1 warm-up) in milliseconds."""
         if (self.drafter is None or int(self.num_draft_tokens) <= 0) and self.pipeline_plan.is_enabled:
             return None
         manager = self.executor_manager
@@ -2269,8 +1562,6 @@ class eSurgeRunner:
         if not req_buckets:
             return None
         table: dict[int, float] = {}
-        # The timed steps run compile-shaped inputs through the live cache. Recurrent rows are restored afterwards
-        # exactly as compile left them; paged KV receives the same dummy writes compile's own warm-up made.
         saved = snapshot_recurrent_state(manager.kv_pages)
         failed = False
         has_compiled = getattr(model_exec, "has_compiled", None) if model_exec is not None else None
@@ -2301,7 +1592,7 @@ class eSurgeRunner:
                     runs.append((time.perf_counter() - start) * 1e3)
                 timed = sorted(runs[1:])[1:-1]
                 table[num_tokens] = sum(timed) / len(timed)
-        except Exception as exc:  # the table only feeds optimisations: serve without them instead
+        except Exception as exc:
             failed = True
             logger.warning(
                 "Step-time table not measured (%s); prefill chunks are not bucket-aligned and speculative steps "
@@ -2311,7 +1602,6 @@ class eSurgeRunner:
             return None
         finally:
             if failed:
-                # The step that raised may already have consumed the donated cache: serve from a fresh one.
                 manager._reset_kv_pages_after_compile_warmup(force=True)
             else:
                 manager.kv_pages = _restore_recurrent_state(manager.kv_pages, saved)
@@ -2322,11 +1612,7 @@ class eSurgeRunner:
         return table
 
     def _precompile_whole_block_drafter(self) -> None:
-        """Warm a whole-block drafter's (DSpark) programs through its optional ``precompile`` hook.
-
-        Without it the draft programs JIT lazily at every new padded row count, inside serving steps. Failures are
-        logged and skipped; the runtime path still compiles lazily.
-        """
+        """Warm a whole-block drafter's optional ``precompile`` hook."""
         if self.drafter is None or int(self.num_draft_tokens) <= 0:
             return
         precompile = getattr(self.drafter, "precompile", None)
@@ -2351,30 +1637,14 @@ class eSurgeRunner:
         graphother=None,
         reset_state: bool = True,
     ) -> None:
-        """Update the runner's model weights/graphs and optionally reset state.
-
-        Args:
-            model: Optional EasyDeL model instance providing new weights. If
-                omitted, graph components must be supplied explicitly.
-            graphdef: Optional graphdef override.
-            graphstate: Optional graphstate override.
-            graphother: Optional graphother override.
-            reset_state: When True (default) reinitializes internal buffers and
-                cached requests to ensure the new weights are applied cleanly.
-
-        Raises:
-            RuntimeError: If active requests exist while reset_state is True.
-        """
+        """Hot-swap the runner's model weights/graphs and optionally reset execution state."""
         if reset_state and self.requests:
             raise RuntimeError("Cannot update model weights while requests are active")
 
         if model is None:
-            if graphdef is None:
-                raise ValueError("graphdef must not be None when model is None")
-            if graphstate is None:
-                raise ValueError("graphstate must not be None when model is None")
-            if graphother is None:
-                raise ValueError("graphother must not be None when model is None")
+            for name, val in (("graphdef", graphdef), ("graphstate", graphstate), ("graphother", graphother)):
+                if val is None:
+                    raise ValueError(f"{name} must not be None when model is None")
             model = spx.bind(graphdef, graphstate.overlay(graphother))
         elif graphdef is not None or graphstate is not None or graphother is not None:
             cur_gd, cur_gs, cur_go = model.split_module()
@@ -2392,18 +1662,12 @@ class eSurgeRunner:
         else:
             graphdef = model.graphdef
         self.model = model
-        # Side-input providers (e.g. GatedEngram host tables) capture model modules and
-        # weight-dependent lookup tables; drop the cached provider so the next step
-        # rebuilds it against the updated model instead of pinning old weights/tables.
         self._side_input_provider = None
-        # Weight refreshes may reuse the same model object; identity alone is
-        # insufficient to invalidate cached encoder outputs in that case.
         vlm = getattr(self, "vlm", None)
         if vlm is not None:
             vlm.reset_vision_cache()
-            self._vlm_image_features_jit = None
-            self._vlm_video_features_jit = None
-            self._vlm_vision_jit_disabled = False
+            if hasattr(vlm, "reset_vision_jits"):
+                vlm.reset_vision_jits()
 
         self.executor_manager.update_graphs(
             model=model,
@@ -2411,12 +1675,7 @@ class eSurgeRunner:
             graphstate=graphstate,
             graphother=graphother,
         )
-        drop_snaps = getattr(self.executor_manager, "drop_recurrent_snapshots", None)
-        if callable(drop_snaps):
-            drop_snaps()
-        reset_bases = getattr(self.executor_manager, "reset_recurrent_bases", None)
-        if callable(reset_bases):
-            reset_bases()
+        _reset_executor_recurrent_state(self.executor_manager)
         self._pre_async_results = None
         self._spec_carry = None
         self._spec_recorded_this_step = False
@@ -2436,17 +1695,7 @@ class eSurgeRunner:
             spec.on_reset()
 
     def release_model_state(self, *, clear_compiled_cache: bool = False) -> None:
-        """Drop model/graph references held by the runner to free memory.
-
-        This keeps the runner object reusable, but it requires a later
-        `update_model_weights(...)` call before executing new generation steps.
-
-        Args:
-            clear_compiled_cache: Whether to clear compiled model/sampler caches.
-
-        Raises:
-            RuntimeError: If active requests exist.
-        """
+        """Drop model/graph references to free HBM while keeping the runner reusable via ``update_model_weights``."""
         if self.requests:
             raise RuntimeError("Cannot release model state while requests are active")
 
@@ -2458,31 +1707,20 @@ class eSurgeRunner:
                 release_target()
 
         self.executor_manager.release_model_state(clear_compiled_cache=clear_compiled_cache)
-
         vlm = getattr(self, "vlm", None)
         if vlm is not None:
             vlm.reset_vision_cache()
             vlm.reset_cpu_buffers()
-            self._vlm_image_features_jit = None
-            self._vlm_video_features_jit = None
-            self._vlm_vision_jit_disabled = False
+            if hasattr(vlm, "reset_vision_jits"):
+                vlm.reset_vision_jits()
         self.model = None
         self._side_input_provider = None
-        if hasattr(self, "_handoff_positions_cache"):
-            self._handoff_positions_cache.clear()
-        if hasattr(self, "_handoff_scalar_cache"):
-            self._handoff_scalar_cache.clear()
+        for attr in ("_handoff_positions_cache", "_handoff_scalar_cache"):
+            if hasattr(self, attr):
+                getattr(self, attr).clear()
 
     def destroy_kv_cache(self) -> None:
-        """Drop the executor-manager's KV-pages reference to free HBM.
-
-        Called from :meth:`eSurge.pause` when ``destroy_pages_on_pause``
-        is enabled. Does not zero the underlying device buffers — Python
-        garbage collection of the cache object releases the HBM as soon
-        as no other reference remains. Counterpart of
-        :meth:`initialize_kv_cache`, which reallocates a fresh cache on
-        resume.
-        """
+        """Drop the executor-manager's KV-pages reference to free HBM."""
         logger.info("Destroying eSurgeRunner ragged KV cache pages")
         self._spec_carry = None
         self._spec_recorded_this_step = False
@@ -2491,170 +1729,69 @@ class eSurgeRunner:
             destroy_fn()
         else:
             self.executor_manager.kv_pages = None
-            drop_snaps = getattr(self.executor_manager, "drop_recurrent_snapshots", None)
-            if callable(drop_snaps):
-                drop_snaps()
-            reset_bases = getattr(self.executor_manager, "reset_recurrent_bases", None)
-            if callable(reset_bases):
-                reset_bases()
+            _reset_executor_recurrent_state(self.executor_manager)
 
     def initialize_kv_cache(self) -> None:
-        """Allocate the operations cache when the executor manager has none.
-
-        Idempotent: when ``executor_manager.kv_pages`` is already set,
-        returns immediately so resuming an already-running engine doesn't
-        leak a second allocation. Otherwise builds the right
-        ``Quantizer`` (TurboQuant gets a no-config quantizer; everything
-        else gets the model's standard kv-quant config) and delegates to
-        the public allocation API
-        :meth:`RunnerExecutionManager.initialize_kv_cache`, which
-        will shrink the page pool on PP HBM-OOM. Called by both
-        :meth:`eSurge.initiate` (fresh start) and :meth:`eSurge.resume`
-        (after a pause that destroyed pages).
-        """
-
+        """Idempotently allocate KV cache pages via the executor manager."""
         if self.executor_manager.kv_pages is not None:
             logger.debug("KV cache already initialized; skipping reallocation")
             return
-
         logger.info("Reinitializing eSurgeRunner ragged KV cache pages")
         text_config = self.model.config.get_text_config()
         kv_quant_cfg = text_config.kv_cache_quantization_config
-        # TurboQuant handles compression internally; skip standard quantizer
-        _is_turboquant = isinstance(kv_quant_cfg, TurboQuantConfig)
-        if _is_turboquant:
-            quantizer = self.model._quant_class(quantization_config=None)
-        else:
-            quantizer = self.model._quant_class(quantization_config=kv_quant_cfg)
-
+        quantizer = self.model._quant_class(
+            quantization_config=None if isinstance(kv_quant_cfg, TurboQuantConfig) else kv_quant_cfg
+        )
         self.executor_manager.initialize_kv_cache(
             quantizer=quantizer,
             masking_details=getattr(text_config, "get_mask_details", lambda: None)(),
         )
-        return
-
-    # VLM prefill passthroughs
-    # The VLM prefill machinery lives on ``self.vlm`` (:class:`VlmPrefillHelper`).
-    # The historical runner method/attribute names are kept as thin delegators
-    # and properties so _execute_model_impl, compile(), weight-update paths, and
-    # external tests are untouched.
-
-    @property
-    def compile_vision_encoder(self) -> bool:
-        """Whether the bucketed vision JIT path is enabled (see :class:`VlmPrefillHelper`)."""
-        return self.vlm.compile_vision_encoder
-
-    @property
-    def vision_patch_buckets(self) -> list[int] | None:
-        """Raw patch-count buckets for vision precompile (see :class:`VlmPrefillHelper`)."""
-        return self.vlm.vision_patch_buckets
-
-    @property
-    def _vlm_image_features_jit(self) -> typing.Callable | None:
-        """Cached image-features JIT closure (see :class:`VlmPrefillHelper`)."""
-        return self.vlm.image_features_jit
-
-    @_vlm_image_features_jit.setter
-    def _vlm_image_features_jit(self, value: typing.Callable | None) -> None:
-        self.vlm.image_features_jit = value
-
-    @property
-    def _vlm_video_features_jit(self) -> typing.Callable | None:
-        """Cached video-features JIT closure (see :class:`VlmPrefillHelper`)."""
-        return self.vlm.video_features_jit
-
-    @_vlm_video_features_jit.setter
-    def _vlm_video_features_jit(self, value: typing.Callable | None) -> None:
-        self.vlm.video_features_jit = value
-
-    @property
-    def _vlm_vision_jit_disabled(self) -> bool:
-        """Sticky vision-JIT fallback flag (see :class:`VlmPrefillHelper`)."""
-        return self.vlm.vision_jit_disabled
-
-    @_vlm_vision_jit_disabled.setter
-    def _vlm_vision_jit_disabled(self, value: bool) -> None:
-        self.vlm.vision_jit_disabled = value
-
-    @property
-    def _vlm_cpu_buffers(self):
-        """Host-side VLM scratch buffers keyed by bucket (see :class:`VlmPrefillHelper`)."""
-        return self.vlm.cpu_buffers
-
-    @staticmethod
-    def _static_grid_thw(grid: np.ndarray | jax.Array | tuple | list | None) -> tuple[tuple[int, int, int], ...] | None:
-        """Convert a processor grid into a hashable static JIT argument.
-
-        Delegates to :meth:`VlmPrefillHelper.static_grid_thw`.
-        """
-        return VlmPrefillHelper.static_grid_thw(grid)
-
-    @staticmethod
-    def _max_grid_size(grid: tuple[tuple[int, int, int], ...] | None) -> int | None:
-        """Return the static max spatial grid size used by Qwen-style vision towers.
-
-        Delegates to :meth:`VlmPrefillHelper.max_grid_size`.
-        """
-        return VlmPrefillHelper.max_grid_size(grid)
-
-    @staticmethod
-    def _block_tree_until_ready(value: typing.Any) -> None:
-        """Block until every device-array leaf in ``value`` is ready.
-
-        Delegates to :meth:`VlmPrefillHelper.block_tree_until_ready`.
-        """
-        VlmPrefillHelper.block_tree_until_ready(value)
-
-    def _vlm_uses_deepstack_visuals(self) -> bool:
-        """Delegates to :meth:`VlmPrefillHelper.uses_deepstack_visuals`."""
-        return self.vlm.uses_deepstack_visuals()
-
-    def _vision_patch_input_dim(self) -> int | None:
-        """Delegates to :meth:`VlmPrefillHelper.vision_patch_input_dim`."""
-        return self.vlm.vision_patch_input_dim()
-
-    def _vision_spatial_merge_size(self) -> int:
-        """Delegates to :meth:`VlmPrefillHelper.vision_spatial_merge_size`."""
-        return self.vlm.vision_spatial_merge_size()
-
-    def _vision_dtype(self) -> jnp.dtype:
-        """Delegates to :meth:`VlmPrefillHelper.vision_dtype`."""
-        return self.vlm.vision_dtype()
-
-    def _vision_grid_for_patch_bucket(self, raw_patches: int) -> tuple[int, tuple[int, int, int]]:
-        """Delegates to :meth:`VlmPrefillHelper.vision_grid_for_patch_bucket`."""
-        return self.vlm.vision_grid_for_patch_bucket(raw_patches)
-
-    def _vision_patch_buckets_for_compile(self, *, max_num_batched_tokens: int | None) -> list[int]:
-        """Delegates to :meth:`VlmPrefillHelper.vision_patch_buckets_for_compile`."""
-        return self.vlm.vision_patch_buckets_for_compile(max_num_batched_tokens=max_num_batched_tokens)
-
-    def _get_vlm_image_features_jit(self) -> typing.Callable:
-        """Delegates to :meth:`VlmPrefillHelper.get_image_features_jit`."""
-        return self.vlm.get_image_features_jit()
-
-    def _get_vlm_video_features_jit(self) -> typing.Callable:
-        """Delegates to :meth:`VlmPrefillHelper.get_video_features_jit`."""
-        return self.vlm.get_video_features_jit()
 
     def _precompile_vlm_vision_helpers(self, *, max_num_batched_tokens: int | None) -> None:
-        """Delegates to :meth:`VlmPrefillHelper.precompile_vision_helpers`."""
+        """Delegate to :meth:`VlmPrefillHelper.precompile_vision_helpers`."""
         self.vlm.precompile_vision_helpers(max_num_batched_tokens=max_num_batched_tokens)
 
     def set_side_input_tokenizer_state(self, state: typing.Any) -> None:
-        """Set the tokenizer-derived state the model's side-input provider needs (``esurge_prepare_tokenizer``).
-
-        Args:
-            state: Model-defined state (opaque to eSurge).
-        """
+        """Set tokenizer-derived state for the model's side-input provider."""
         self._side_input_tokenizer_state = state
         self._side_input_provider = None
 
     def _get_side_input_provider(self) -> typing.Any:
-        """Return (building on first use) the served model's side-input provider."""
+        """Return (lazily creating) the served model's side-input provider."""
         if self._side_input_provider is None:
             self._side_input_provider = build_side_input_provider(self.model, self._side_input_tokenizer_state)
         return self._side_input_provider
+
+    def _collect_and_pack_side_inputs(
+        self,
+        *,
+        token_ids_cpu: np.ndarray,
+        num_computed_tokens_cpu: np.ndarray,
+        scheduled_full_cpu: typing.Sequence[int] | np.ndarray,
+        window_row_indices_cpu: np.ndarray,
+        num_tokens_static: int,
+        req_ids_window: typing.Sequence[str | None] | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Collect per-row :class:`SideInputWindow` descriptors and pack them in rank-major layout."""
+        req_ids = self.sequence_buffer.req_ids
+        windows: list[tuple[int, SideInputWindow]] = []
+        limit = min(len(token_ids_cpu), len(scheduled_full_cpu))
+        for pos in range(limit):
+            n = int(scheduled_full_cpu[pos])
+            if n <= 0:
+                continue
+            row = int(window_row_indices_cpu[pos])
+            if req_ids_window is not None:
+                rid = req_ids_window[pos]
+                known = int(self.sequence_buffer.num_tokens_no_spec[row])
+            else:
+                rid = req_ids[row] if 0 <= row < len(req_ids) else None
+                known = int(self.sequence_buffer.num_tokens_no_spec[row]) if 0 <= row < len(req_ids) else -1
+            req_state = self.requests.get(rid) if rid is not None else None
+            types = None if req_state is None else req_state.token_types
+            start = int(num_computed_tokens_cpu[pos])
+            windows.append((row, SideInputWindow(token_ids_cpu[pos], types, start, start + n, known)))
+        return self._pack_side_input_windows(windows, num_tokens_static=int(num_tokens_static))
 
     def _build_model_side_inputs(
         self,
@@ -2664,57 +1801,28 @@ class eSurgeRunner:
         window_row_indices: np.ndarray,
         num_tokens_static: int,
     ) -> dict[str, np.ndarray]:
-        """Build the per-token side inputs of models that declare them (aligned with the flat token stream).
-
-        Rows follow the batch preparer's packing: scheduled tokens back to back within each DP rank's token slice,
-        with padding at each spec's fill value. The model's provider rebuilds everything from each request's token history, so
-        chunked prefill, decode, preemption resume and slot reuse need no per-request provider state.
-
-        Args:
-            req_ids_window: Request ids of the window rows.
-            scheduled_list: Tokens scheduled per window row.
-            window_row_indices: Sequence-buffer row of each window row.
-            num_tokens_static: Token bucket of this step.
-
-        Returns:
-            ``{name: [num_tokens_static, *per_token_shape]}`` per declared side input.
-        """
-        windows: list[tuple[int, SideInputWindow]] = []
-        for pos, rid in enumerate(req_ids_window):
-            n = int(scheduled_list[pos])
-            if n <= 0:
-                continue
-            row = int(window_row_indices[pos])
-            start = int(self.sequence_buffer.num_computed_tokens[row])
-            req_state = self.requests.get(rid) if rid is not None else None
-            types = None if req_state is None else req_state.token_types
-            known = int(self.sequence_buffer.num_tokens_no_spec[row])
-            windows.append((row, SideInputWindow(self.sequence_buffer.token_ids[row], types, start, start + n, known)))
-        return self._pack_side_input_windows(windows, num_tokens_static=int(num_tokens_static))
+        """Build per-token side inputs aligned with the flat token stream."""
+        rows = np.asarray(window_row_indices, dtype=np.int32)
+        return self._collect_and_pack_side_inputs(
+            token_ids_cpu=self.sequence_buffer.token_ids[rows],
+            num_computed_tokens_cpu=self.sequence_buffer.num_computed_tokens[rows],
+            scheduled_full_cpu=scheduled_list,
+            window_row_indices_cpu=rows,
+            num_tokens_static=num_tokens_static,
+            req_ids_window=req_ids_window,
+        )
 
     def _pack_side_input_windows(
         self, windows: list[tuple[int, SideInputWindow]], *, num_tokens_static: int
     ) -> dict[str, np.ndarray]:
-        """Build side inputs in the same rank-major layout as model token IDs.
-
-        Args:
-            windows: Global sequence-row index and scheduled side-input window pairs.
-            num_tokens_static: Total token bucket, including every rank's padding.
-
-        Returns:
-            Side-input arrays with per-rank padding supplied by the model provider.
-
-        Raises:
-            ValueError: If the rank layout is invalid or any rank exceeds its token budget.
-        """
+        """Pack side-input windows in the same rank-major layout as model token IDs."""
         provider = self._get_side_input_provider()
         if not self._uses_spmd_dp():
             return provider.build([window for _, window in windows], int(num_tokens_static))
-        dp_size = int(self.metadata.data_parallel_size)
-        rows_per_rank, extra_rows = divmod(int(self.num_reqs_max_model_len), dp_size)
-        tokens_per_rank, extra_tokens = divmod(int(num_tokens_static), dp_size)
-        if extra_rows or extra_tokens or rows_per_rank <= 0:
-            raise ValueError("Rank-major side inputs require rows and token buckets divisible by DP size.")
+        dp_size, rows_per_rank, tokens_per_rank = self._spmd_dp_rank_layout(
+            num_tokens_static,
+            error_msg="Rank-major side inputs require rows and token buckets divisible by DP size.",
+        )
         rank_windows: list[list[SideInputWindow]] = [[] for _ in range(dp_size)]
         for row, window in windows:
             rank = int(row) // rows_per_rank
@@ -2723,33 +1831,20 @@ class eSurgeRunner:
             rank_windows[rank].append(window)
         payloads = []
         for rank, local_windows in enumerate(rank_windows):
-            used = sum(int(window.end) - int(window.start) for window in local_windows)
+            used = sum(int(w.end) - int(w.start) for w in local_windows)
             if used > tokens_per_rank:
                 raise ValueError(f"DP rank {rank} side inputs exceed its token budget: {used} > {tokens_per_rank}.")
             payloads.append(provider.build(local_windows, tokens_per_rank))
-        return {name: np.concatenate([payload[name] for payload in payloads], axis=0) for name in payloads[0]}
+        return {name: np.concatenate([p[name] for p in payloads], axis=0) for name in payloads[0]}
 
     def queue_speculative_recurrent_commit(self, req_id: str, prefix_len: int) -> None:
-        """Queue a verified prefix for the next model step's recurrent commit.
-
-        Args:
-            req_id: Request whose recurrent candidate state should be committed.
-            prefix_len: Positive number of accepted input tokens, including real tokens.
-
-        Raises:
-            ValueError: If the prefix length is not positive.
-        """
+        """Queue a verified prefix length for the next model step's recurrent commit."""
         if int(prefix_len) <= 0:
             raise ValueError("A speculative recurrent commit requires a positive prefix length.")
         self._pending_spec_recurrent_commit_by_req[str(req_id)] = int(prefix_len)
 
     def record_speculative_execution_time(self, *, replay: float = 0.0, suffix: float = 0.0) -> None:
-        """Accumulate strategy execution time for this step's performance sample.
-
-        Args:
-            replay: Seconds spent restoring and replaying an accepted prefix.
-            suffix: Seconds spent executing the suffix sampling path.
-        """
+        """Accumulate strategy replay/suffix timing into this step's performance sample."""
         self._spec_replay_time_acc += float(replay)
         self._spec_suffix_time_acc += float(suffix)
 
@@ -2772,19 +1867,10 @@ class eSurgeRunner:
         window_row_indices_cpu: np.ndarray,
         num_tokens_static: int,
     ) -> dict[str, np.ndarray] | None:
-        """Build model side inputs aligned with a speculative executor call.
-
-        Args:
-            token_ids_cpu: Window token-id rows passed to the executor.
-            num_computed_tokens_cpu: Window compute progress.
-            scheduled_full_cpu: Scheduled token counts per window position.
-            window_row_indices_cpu: Sequence-buffer row per window position.
-            num_tokens_static: Padded token count for the call.
-
-        Returns:
-            Model side inputs, or None for models without side inputs.
-        """
-        return self._side_inputs_for_execute(
+        """Build model side inputs aligned with an executor call, or ``None`` if unused."""
+        if not model_has_side_inputs(self.model):
+            return None
+        return self._collect_and_pack_side_inputs(
             token_ids_cpu=token_ids_cpu,
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             scheduled_full_cpu=scheduled_full_cpu,
@@ -2792,64 +1878,13 @@ class eSurgeRunner:
             num_tokens_static=num_tokens_static,
         )
 
-    def _side_inputs_for_execute(
-        self,
-        *,
-        token_ids_cpu: np.ndarray,
-        num_computed_tokens_cpu: np.ndarray,
-        scheduled_full_cpu: np.ndarray,
-        window_row_indices_cpu: np.ndarray,
-        num_tokens_static: int,
-    ) -> dict[str, np.ndarray] | None:
-        """Side inputs of one extra executor call (speculative replay / suffix re-sample), or ``None``.
-
-        Built from exactly the arrays the call hands the executor: window position ``pos`` schedules
-        ``scheduled_full_cpu[pos]`` tokens of ``token_ids_cpu[pos]`` starting at ``num_computed_tokens_cpu[pos]``, packed
-        back to back within its DP rank's padded slice (the batch preparer's packing). The executor and side inputs read the
-        same token ids even when the window arrays are a pre-verify copy of the sequence buffer.
-
-        Args:
-            token_ids_cpu: Window token-id rows passed to the executor.
-            num_computed_tokens_cpu: Window compute progress passed to the executor.
-            scheduled_full_cpu: Tokens scheduled per window position.
-            window_row_indices_cpu: Sequence-buffer row of each window position.
-            num_tokens_static: Token bucket of the call.
-
-        Returns:
-            ``{name: [num_tokens_static, ...]}`` per declared side input; ``None`` for models without side inputs.
-        """
-        if not model_has_side_inputs(self.model):
-            return None
-        req_ids = self.sequence_buffer.req_ids
-        windows: list[tuple[int, SideInputWindow]] = []
-        for pos in range(min(len(token_ids_cpu), len(scheduled_full_cpu))):
-            n = int(scheduled_full_cpu[pos])
-            if n <= 0:
-                continue
-            row = int(window_row_indices_cpu[pos])
-            rid = req_ids[row] if 0 <= row < len(req_ids) else None
-            req_state = self.requests.get(rid) if rid is not None else None
-            types = None if req_state is None else req_state.token_types
-            start = int(num_computed_tokens_cpu[pos])
-            known = int(self.sequence_buffer.num_tokens_no_spec[row]) if 0 <= row < len(req_ids) else -1
-            windows.append((row, SideInputWindow(token_ids_cpu[pos], types, start, start + n, known)))
-        return self._pack_side_input_windows(windows, num_tokens_static=int(num_tokens_static))
-
     def _precompute_vlm_prefill(self, req_state: CachedRequestState) -> None:
-        """Precompute prompt embeddings (+ optional mRoPE indices) for VLM requests.
-
-        Delegates to :meth:`VlmPrefillHelper.precompute_prefill`.
-        """
+        """Delegate to :meth:`VlmPrefillHelper.precompute_prefill`."""
         self.vlm.precompute_prefill(req_state)
 
     def _phase_token_split(self, scheduler_output: SchedulerOutput) -> tuple[int, int]:
-        """Prefill and decode tokens this step computes, summed over its requests.
-
-        Call after :meth:`_update_states`, when each request's ``num_computed_tokens`` is its progress before the
-        step. Requests the runner does not track are skipped.
-        """
-        prefill_total = 0
-        decode_total = 0
+        """Return ``(prefill_tokens, decode_tokens)`` computed by this step."""
+        prefill_total = decode_total = 0
         for rid, scheduled in scheduler_output.num_scheduled_tokens.items():
             req_state = self.requests.get(rid)
             if req_state is None:
@@ -2862,29 +1897,12 @@ class eSurgeRunner:
         return prefill_total, decode_total
 
     def _update_states(self, scheduler_output: SchedulerOutput) -> bool:
-        """Update internal states based on scheduler output.
-
-        Delegates to :meth:`SequenceStateSync.update_states`.
-
-        Args:
-            scheduler_output: Contains request scheduling decisions (finished,
-                new, cached requests and per-request token counts).
-
-        Returns:
-            True if state changed (requests added/removed), indicating
-            potential buffer reorganization. False if no changes occurred.
-        """
+        """Delegate to :meth:`SequenceStateSync.update_states`."""
         return self.state_sync.update_states(scheduler_output)
 
     def _modify_prev_results(self, pre_results: AsyncPreResults | None = None) -> None:
-        """Apply previous iteration's tokens to sequence buffer.
-
-        Delegates to :meth:`SequenceStateSync.modify_prev_results`, defaulting
-        to the runner's pending async payload when ``pre_results`` is omitted.
-        """
-        if pre_results is None:
-            pre_results = self._pre_async_results
-        self.state_sync.modify_prev_results(pre_results)
+        """Apply deferred sampled tokens from the previous async step to ``sequence_buffer``."""
+        self.state_sync.modify_prev_results(self._pre_async_results if pre_results is None else pre_results)
 
     def _finalize_async_scheduler_runner_state(
         self,
@@ -2893,16 +1911,7 @@ class eSurgeRunner:
         request_seq_lens: list[tuple[int, int, CachedRequestState, int]],
         expected_pre_results: AsyncPreResults | None = None,
     ) -> None:
-        """Repair runner-side placeholders after async scheduler output drains.
-
-        Delegates the token repair to
-        :meth:`SequenceStateSync.finalize_async_runner_state`, then clears the
-        runner's pending async payload. ``expected_pre_results`` lets the drain
-        path clear only the payload it finalized: in the PP device-handoff
-        path, step ``N+1`` may have already installed its own async payload by
-        the time step ``N`` drains; clearing by identity avoids deleting that
-        newer payload.
-        """
+        """Repair runner-side placeholders after async output drains and clear matching pending results."""
         SequenceStateSync.finalize_async_runner_state(
             sampled_token_ids,
             request_seq_lens=request_seq_lens,
@@ -2916,90 +1925,53 @@ class eSurgeRunner:
     def _model_uses_vlm_inputs(self) -> bool:
         """Return whether the loaded model has multimodal prefill side inputs."""
         cfg = getattr(self.model, "config", None)
-        task_type = getattr(self.model, "_task_type", None)
-        return task_type == "image-text-to-text" or (
+        return getattr(self.model, "_task_type", None) == "image-text-to-text" or (
             cfg is not None
             and (getattr(cfg, "image_token_id", None) is not None or getattr(cfg, "video_token_id", None) is not None)
             and callable(getattr(self.model, "get_image_features", None))
         )
 
     def _has_default_sampling_penalties(self) -> bool:
-        """Return whether device-token handoff can ignore penalty state updates.
-
-        Async placeholder handoff patches only the next input token. Frequency,
-        presence, and repetition penalties are computed from CPU-side token
-        history during metadata preparation, so requests with non-default
-        penalties must keep the older repair-before-dispatch path until those
-        penalty buffers are also made device-resident.
-        """
+        """Return whether all rows carry neutral frequency, presence, and repetition penalties."""
+        buf = self.sequence_buffer
         return (
-            not bool(np.any(self.sequence_buffer.frequency_penalties != 0.0))
-            and not bool(np.any(self.sequence_buffer.presence_penalties != 0.0))
-            and not bool(np.any(self.sequence_buffer.repetition_penalties != 1.0))
+            not bool(np.any(buf.frequency_penalties != 0.0))
+            and not bool(np.any(buf.presence_penalties != 0.0))
+            and not bool(np.any(buf.repetition_penalties != 1.0))
         )
 
     def _step_requires_sync_vlm_or_side_inputs(self, scheduler_output: SchedulerOutput) -> bool:
-        """Whether this step has active vision/mRoPE or host-token side inputs that forbid async overlap.
-
-        Pure-text steps on non-mRoPE VLMs (such as Gemma-4) use zeroed ``prefill_embeds_mask``
-        and do not depend on host token history, so they can safely overlap execution via
-        :class:`DeviceInputTokenHandoff`. Any step with active vision prompts, mRoPE, or
-        non-``token_types`` side inputs stays synchronous.
-        """
+        """Return whether this step has active vision/mRoPE or host-token side inputs forbidding async overlap."""
         side_specs = model_side_input_specs(self.model)
         if any(name != TOKEN_TYPES for name in side_specs):
             return True
         uses_vlm = self._model_uses_vlm_inputs()
-        needs_token_types = TOKEN_TYPES in side_specs
-        if not uses_vlm and not needs_token_types:
+        if not uses_vlm and TOKEN_TYPES not in side_specs:
             return False
         if uses_vlm and model_uses_mrope(self.model):
             return True
-        for new_req in scheduler_output.scheduled_new_reqs or ():
-            if (
-                getattr(new_req, "pixel_values", None) is not None
-                or getattr(new_req, "pixel_values_videos", None) is not None
-                or bool(getattr(new_req, "mm_features", None))
-                or getattr(new_req, "prompt_token_types", None) is not None
-            ):
-                return True
+        new_attrs = ("pixel_values", "pixel_values_videos", "prompt_token_types")
+        if any(
+            any(getattr(r, a, None) is not None for a in new_attrs) or bool(getattr(r, "mm_features", None))
+            for r in (scheduler_output.scheduled_new_reqs or ())
+        ):
+            return True
+        req_attrs = ("prefill_inputs_embeds", "prefill_position_ids", "prefill_rope_deltas", "prompt_token_types")
         requests_map = getattr(self, "requests", None) or {}
-        for rid in scheduler_output.num_scheduled_tokens or ():
-            req_state = requests_map.get(rid)
-            if req_state is None:
-                continue
-            if (
-                getattr(req_state, "has_vision", False)
-                or getattr(req_state, "prefill_inputs_embeds", None) is not None
-                or getattr(req_state, "prefill_position_ids", None) is not None
-                or getattr(req_state, "prefill_rope_deltas", None) is not None
-                or getattr(req_state, "prompt_token_types", None) is not None
-            ):
-                return True
-        return False
+        return any(
+            (rs := requests_map.get(rid)) is not None
+            and (getattr(rs, "has_vision", False) or any(getattr(rs, a, None) is not None for a in req_attrs))
+            for rid in (scheduler_output.num_scheduled_tokens or ())
+        )
 
     def can_dispatch_next_before_async_drain(self, scheduler_output: SchedulerOutput) -> bool:
-        """Return whether the next async decode step may launch before drain.
-
-        The async scheduler advances decode with optimistic output placeholders.
-        If this returns ``True``, the lifecycle loop can schedule and dispatch
-        step ``N+1`` before host-materializing step ``N``. The runner then
-        replaces the placeholder input in ``N+1`` from step ``N``'s device
-        sampled-token array via :class:`DeviceInputTokenHandoff`.
-
-        This is deliberately a capability gate, not a pipeline-parallelism
-        check. It applies to both SPMD/TP and PP executions, but only when all
-        correctness-sensitive features that currently depend on CPU token
-        history are disabled.
-        """
+        """Return whether the next async decode step may launch before draining the prior step."""
         if not self.async_scheduling or not scheduler_output.async_scheduling:
             return False
         if int(scheduler_output.total_num_scheduled_tokens or 0) <= 0:
             return False
         if self.drafter is not None:
             return self._can_defer_spec_step(scheduler_output)
-        # Prefill chunks may ride along with decode rows: their tokens are already on the host, and the final chunk
-        # of a prompt leaves an output placeholder that the next step patches from the device like a decode row's.
         if bool(getattr(scheduler_output, "pending_structured_output_tokens", False)):
             return False
         if eSurgeRunner._step_requires_sync_vlm_or_side_inputs(self, scheduler_output):
@@ -3007,26 +1979,23 @@ class eSurgeRunner:
         return self._has_default_sampling_penalties()
 
     def _can_defer_spec_step(self, scheduler_output: SchedulerOutput) -> bool:
-        """Whether a speculative step may be dispatched before the previous one is drained."""
-        if not bool(getattr(scheduler_output, "async_safe", False)):
-            return False
-        if not callable(getattr(self.drafter, "spec_step", None)):
+        """Return whether a speculative step may dispatch before the previous step drains."""
+        if not bool(getattr(scheduler_output, "async_safe", False)) or not callable(
+            getattr(self.drafter, "spec_step", None)
+        ):
             return False
         spec = getattr(self, "spec", None)
         if spec is not None:
             can_div = getattr(spec, "can_draft_in_verify", None)
-            if callable(can_div) and not can_div():
-                return False
             if (
-                bool(getattr(self, "spec_decode_recurrent_replay", False))
+                (callable(can_div) and not can_div())
+                or bool(getattr(self, "spec_decode_recurrent_replay", False))
                 or int(getattr(spec, "reject_backoff_steps", 0) or 0) > 0
                 or int(getattr(self, "spec_decode_debug_max_traces", 0) or 0) > 0
                 or flags.get_bool(flags.EASYDEL_DISABLE_BATCHED_EMIT)
             ):
                 return False
         if getattr(self, "_has_recurrent_layers", False) and getattr(self, "recurrent_slot_contract", None) != "verify":
-            # Only verify-contract recurrent layers keep one state per verify token, so a step dispatched before its
-            # predecessor commits can read the accepted prefix's state by index. Other recurrent layers stay sync.
             return False
         k = int(self.num_draft_tokens)
         drafts = scheduler_output.scheduled_spec_decode_tokens or {}
@@ -3041,9 +2010,12 @@ class eSurgeRunner:
                 uses_pen = getattr(spec, "uses_history_penalties", None)
                 if (callable(can_batch) and not can_batch(req_state)) or (callable(uses_pen) and uses_pen(req_state)):
                     return False
-        if bool(getattr(scheduler_output, "pending_structured_output_tokens", False)):
-            return False
-        if self._uses_spmd_dp() or self._model_uses_vlm_inputs() or model_has_side_inputs(self.model):
+        if (
+            bool(getattr(scheduler_output, "pending_structured_output_tokens", False))
+            or self._uses_spmd_dp()
+            or self._model_uses_vlm_inputs()
+            or model_has_side_inputs(self.model)
+        ):
             return False
         configs = (self.metadata, *tuple(getattr(self.executor_manager, "cache_group_configs", ()) or ()))
         if any(getattr(config, "version", None) == "v2" for config in configs):
@@ -3077,7 +2049,6 @@ class eSurgeRunner:
         for window in windows:
             if not window.row_positions:
                 continue
-            row_pos_arr = np.asarray(window.row_positions, dtype=np.int32)
             global_rows = np.asarray(
                 [
                     int(req_id_to_index[rid]) if is_valid and rid in req_id_to_index else -1
@@ -3087,7 +2058,7 @@ class eSurgeRunner:
             )
             if not bool((global_rows >= 0).any()):
                 continue
-            seed_tokens = window.sampled_token_ids[jnp.asarray(row_pos_arr, dtype=jnp.int32)]
+            seed_tokens = window.sampled_token_ids[jnp.asarray(window.row_positions, dtype=jnp.int32)]
             part = pack_pooled_drafts(
                 seed_tokens,
                 jnp.full((len(global_rows), k), -1, dtype=jnp.int32),
@@ -3095,23 +2066,17 @@ class eSurgeRunner:
                 num_rows=int(self.max_num_reqs),
                 num_draft_tokens=k,
             )
-            if merged is None:
-                merged = part
-            else:
-                take = jnp.any(part >= 0, axis=1)
-                merged = jnp.where(take[:, None], part, merged)
+            merged = part if merged is None else jnp.where(jnp.any(part >= 0, axis=1)[:, None], part, merged)
         if merged is not None:
             self.record_spec_out(merged)
 
     def _spec_output_views(self) -> tuple[typing.Any, typing.Any]:
-        """The current step's packed emitted and next-draft views, without mutable last-output state."""
+        """Return the current step's packed ``(emitted, next_drafts)`` views."""
         carry = getattr(self, "_spec_carry", None)
-        if carry is not None and self._spec_recorded_this_step:
+        if carry is not None and getattr(self, "_spec_recorded_this_step", False):
             k = int(self.num_draft_tokens)
             return carry.spec_out[:, : k + 1], carry.spec_out[:, k + 2 :]
-        emitted = getattr(self.spec, "last_spec_emitted", None)
-        drafts = getattr(self.spec, "last_spec_drafts", None)
-        return emitted, drafts
+        return getattr(self.spec, "last_spec_emitted", None), getattr(self.spec, "last_spec_drafts", None)
 
     def _spec_window_handoff_for(
         self, scheduler_output: SchedulerOutput, req_ids_window: list[str | None]
@@ -3126,10 +2091,8 @@ class eSurgeRunner:
                 raise RuntimeError(
                     "A plan runs ahead of an uncommitted speculative step, but no step output was carried."
                 )
-            # A prefill or a plain one-token decode has no speculative output yet; the ordinary token handoff
-            # covers that boundary and does not need a speculative carry.
             return None
-        window = set(rid for rid in req_ids_window if rid is not None)
+        window = {rid for rid in req_ids_window if rid is not None}
         return carry.handoff_for(
             req_ids_window,
             {rid: d for rid, d in inflight.items() if rid in window},
@@ -3147,42 +2110,25 @@ class eSurgeRunner:
         presence_penalties_cpu: np.ndarray,
         repetition_penalties_cpu: np.ndarray,
     ) -> bool:
-        """Return whether previous async tokens may be repaired after dispatch.
-
-        The delayed path is a launch-path optimization: it lets the next decode
-        step consume previous sampled tokens from device arrays, then repairs
-        CPU sequence state after that step has been queued. It is only
-        profitable when the caller is already using the deferred-output path;
-        the synchronous async-scheduler loop has already materialized the token
-        for the engine core's ``commit()``, so adding a scatter there just
-        adds work. Keep the gate conservative so correctness-sensitive features
-        continue using the old host-repair-before-dispatch path.
-        """
-        if not return_async_output:
-            return False
-        if not scheduler_output.async_scheduling:
-            return False
-        if int(scheduler_output.total_num_scheduled_tokens or 0) <= 0:
-            return False
-        if self.drafter is not None and any(int(n) != 1 for n in scheduler_output.num_scheduled_tokens.values()):
-            # Verify windows rebuild their inputs through the speculative window handoff instead.
-            return False
-        if bool(getattr(scheduler_output, "pending_structured_output_tokens", False)):
-            return False
-        if (is_vlm_model or model_has_side_inputs(self.model)) and eSurgeRunner._step_requires_sync_vlm_or_side_inputs(
-            self, scheduler_output
+        """Return whether previous async tokens may be patched on-device instead of repaired on host first."""
+        if (
+            not return_async_output
+            or not scheduler_output.async_scheduling
+            or int(scheduler_output.total_num_scheduled_tokens or 0) <= 0
+            or (self.drafter is not None and any(int(n) != 1 for n in scheduler_output.num_scheduled_tokens.values()))
+            or bool(getattr(scheduler_output, "pending_structured_output_tokens", False))
+            or (
+                (is_vlm_model or model_has_side_inputs(self.model))
+                and eSurgeRunner._step_requires_sync_vlm_or_side_inputs(self, scheduler_output)
+            )
+            or bool(getattr(self.sequence_buffer, "bad_words_token_ids", None))
         ):
             return False
-        if getattr(self.sequence_buffer, "bad_words_token_ids", None):
-            # Bad-word masks match against the host token history, whose last slot may still hold a placeholder.
-            return False
-        if bool(np.any(frequency_penalties_cpu != 0.0)):
-            return False
-        if bool(np.any(presence_penalties_cpu != 0.0)):
-            return False
-        if bool(np.any(repetition_penalties_cpu != 1.0)):
-            return False
-        return True
+        return (
+            not bool(np.any(frequency_penalties_cpu != 0.0))
+            and not bool(np.any(presence_penalties_cpu != 0.0))
+            and not bool(np.any(repetition_penalties_cpu != 1.0))
+        )
 
     def _build_device_token_handoff(
         self,
@@ -3193,19 +2139,7 @@ class eSurgeRunner:
         window_row_indices: np.ndarray,
         num_tokens_static: int,
     ) -> DeviceInputTokenHandoff | None:
-        """Build a device-side patch for decode placeholders in one window.
-
-        The current batch preparer reads token ids from the CPU
-        ``sequence_buffer``. When async scheduling inserted a placeholder at the
-        previous step, that CPU slot still contains ``0`` until
-        :meth:`_modify_prev_results` materializes the sampled token. For pure
-        decode rows whose next input is exactly that placeholder position, this
-        helper gathers the previous device sampled-token scalar and records the
-        flattened input offset that must be patched.
-
-        Returning ``None`` means the caller must use the old path and repair CPU
-        state before building/launching the next step.
-        """
+        """Build a device-side patch for decode placeholders in one window, or ``None`` to fall back to CPU repair."""
         sampled_by_req: dict[str, tuple[int, jax.Array, int]] = {}
         for window_idx, window in enumerate(pre_results.windows):
             for row_pos, req_id, is_valid in zip(window.row_positions, window.req_ids, window.valid_mask, strict=False):
@@ -3213,23 +2147,17 @@ class eSurgeRunner:
                     sampled_by_req[str(req_id)] = (window_idx, window.sampled_token_ids, int(row_pos))
 
         use_spmd_dp = self._uses_spmd_dp()
-        if use_spmd_dp:
-            dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
-            if int(num_tokens_static) % dp_size != 0:
-                return None
-            if int(self.num_reqs_max_model_len) % dp_size != 0:
-                return None
-            tokens_per_rank = int(num_tokens_static) // dp_size
-            rows_per_rank = int(self.num_reqs_max_model_len) // dp_size
-            rank_used_tokens = [0] * dp_size
-        else:
-            dp_size = 1
-            tokens_per_rank = int(num_tokens_static)
-            rows_per_rank = int(self.num_reqs_max_model_len)
-            rank_used_tokens = [0]
+        layout = (
+            self._spmd_dp_rank_layout(num_tokens_static)
+            if use_spmd_dp
+            else (1, int(self.num_reqs_max_model_len), int(num_tokens_static))
+        )
+        if layout is None:
+            return None
+        dp_size, rows_per_rank, tokens_per_rank = layout
+        rank_used_tokens = [0] * dp_size
 
         patch_positions: list[int] = []
-        patch_token_sources: list[tuple[jax.Array, int]] = []
         patch_sources: list[tuple[int, int]] = []
         flat_offset = 0
         for local_row, rid in enumerate(req_ids_window):
@@ -3239,43 +2167,25 @@ class eSurgeRunner:
             global_row = int(window_row_indices[local_row])
             if use_spmd_dp:
                 rank = min(max(global_row, 0) // rows_per_rank, dp_size - 1)
-                packed_row_offset = rank * tokens_per_rank + int(rank_used_tokens[rank])
-                if packed_row_offset + scheduled > (rank + 1) * tokens_per_rank:
+                packed_offset = rank * tokens_per_rank + int(rank_used_tokens[rank])
+                if packed_offset + scheduled > (rank + 1) * tokens_per_rank:
                     return None
-            else:
-                rank = 0
-                packed_row_offset = flat_offset
-            if rid is None:
-                if use_spmd_dp:
-                    rank_used_tokens[rank] += scheduled
-                flat_offset += scheduled
-                continue
-
-            # Only a request the previous step sampled for has a placeholder, at its last token. Every other row, such
-            # as a prefill chunk (the final one ends on a real prompt token), feeds host tokens unpatched.
-            sampled = sampled_by_req.get(str(rid))
-            start_tok = int(self.sequence_buffer.num_computed_tokens[global_row])
-            placeholder_pos = int(self.sequence_buffer.num_tokens_no_spec[global_row]) - 1
-            touches_placeholder = sampled is not None and start_tok <= placeholder_pos < start_tok + scheduled
-            if not touches_placeholder:
-                if use_spmd_dp:
-                    rank_used_tokens[rank] += scheduled
-                flat_offset += scheduled
-                continue
-            if scheduled != 1 or start_tok != placeholder_pos:
-                return None
-
-            sampled_window_idx, sampled_tokens, sampled_row_pos = sampled
-            patch_positions.append(packed_row_offset + (placeholder_pos - start_tok))
-            patch_token_sources.append((sampled_tokens, sampled_row_pos))
-            patch_sources.append((sampled_window_idx, sampled_row_pos))
-            if use_spmd_dp:
                 rank_used_tokens[rank] += scheduled
+            else:
+                packed_offset = flat_offset
             flat_offset += scheduled
 
-        if not patch_token_sources:
-            return None
+            if rid is not None and (sampled := sampled_by_req.get(str(rid))) is not None:
+                start_tok = int(self.sequence_buffer.num_computed_tokens[global_row])
+                placeholder_pos = int(self.sequence_buffer.num_tokens_no_spec[global_row]) - 1
+                if start_tok <= placeholder_pos < start_tok + scheduled:
+                    if scheduled != 1 or start_tok != placeholder_pos:
+                        return None
+                    patch_positions.append(packed_offset)
+                    patch_sources.append((sampled[0], sampled[2]))
 
+        if not patch_sources:
+            return None
         max_handoff = int(getattr(self.executor_manager, "max_num_reqs", len(patch_positions)) or len(patch_positions))
         if len(patch_positions) > max_handoff:
             return None
@@ -3299,10 +2209,6 @@ class eSurgeRunner:
                 first_handoff_src[:max_handoff] if int(first_handoff_src.shape[0]) > max_handoff else first_handoff_src
             )
         else:
-            # One gather per row window for every patched row, with its row index built on the host: indexing each
-            # request's sampled token separately launched one device program per row (one per request under
-            # rank-major DP, whose positions are never the dense prefix above), each coordinated across every host
-            # of the mesh. A window's gather yields 0 on the rows other windows own, so the sum is each row's token.
             window_ids = sorted({window_idx for window_idx, _ in patch_sources})
             parts = [pre_results.windows[window_idx].sampled_token_ids for window_idx in window_ids]
             rows_by_window = []
@@ -3323,119 +2229,67 @@ class eSurgeRunner:
             token_ids = gather_handoff_tokens(parts, rows, sharding)
         return DeviceInputTokenHandoff(input_positions=input_positions, token_ids=token_ids, count=count, offset=offset)
 
+    def _cached_handoff_put(
+        self, cache: dict[int, jax.Array], key: int, factory: typing.Callable[[], np.ndarray]
+    ) -> jax.Array:
+        """Return a cached int32 device array placed on ``executor_manager._empty_sharding``."""
+        cached = cache.get(key)
+        if cached is None:
+            cached = put_host_payload(
+                factory(),
+                self.executor_manager._empty_sharding,
+                host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
+            )
+            cache[key] = cached
+        return cached
+
     def _get_handoff_positions(self, size: int) -> jax.Array:
         """Return cached ``[0, size)`` device positions for dense token handoff."""
-        cached = self._handoff_positions_cache.get(size)
-        if cached is not None:
-            return cached
-        positions = np.arange(size, dtype=np.int32)
-        cached = put_host_payload(
-            positions,
-            self.executor_manager._empty_sharding,
-            host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
-        )
-        self._handoff_positions_cache[size] = cached
-        return cached
+        return self._cached_handoff_put(self._handoff_positions_cache, size, lambda: np.arange(size, dtype=np.int32))
 
     def _get_handoff_scalar(self, value: int) -> jax.Array:
         """Return a cached int32 device scalar used by token handoff metadata."""
-        cached = self._handoff_scalar_cache.get(value)
-        if cached is not None:
-            return cached
-        cached = put_host_payload(
-            np.asarray(value, dtype=np.int32),
-            self.executor_manager._empty_sharding,
-            host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
-        )
-        self._handoff_scalar_cache[value] = cached
-        return cached
+        return self._cached_handoff_put(self._handoff_scalar_cache, value, lambda: np.asarray(value, dtype=np.int32))
 
     def _update_placeholder(
         self,
         discard_sampled_tokens_req_indices: list[int],
         request_seq_lens: list[tuple[int, int, CachedRequestState, int]],
     ) -> dict[str, int]:
-        """Set placeholders for tokens not yet generated.
-
-        When async scheduling is enabled, this method is called after the
-        forward pass to set placeholder tokens (0) for requests that will
-        generate tokens. The actual tokens will be filled in during the
-        next iteration via _modify_prev_results().
-
-        Args:
-            discard_sampled_tokens_req_indices: Indices of requests whose
-                tokens should be discarded (e.g., partial prefill).
-            request_seq_lens: List of (out_idx, seq_row_idx, req_state,
-                seq_len) tuples for requests that generated tokens.
-
-        Returns:
-            Mapping from request ID to index for placeholder replacement.
-
-        Note:
-            This method updates num_tokens_no_spec and num_tokens in the
-            sequence buffer, and appends placeholder (0) to output_token_ids.
-        """
+        """Record async placeholder tokens (``0``) for requests generating tokens on this step."""
         placeholder_req_id_to_index: dict[str, int] = {}
         discard_set = set(discard_sampled_tokens_req_indices)
-
         for out_idx, seq_row_idx, req_state, placeholder_idx in request_seq_lens:
             if out_idx in discard_set:
                 continue
-
-            # Honor the placeholder position recorded at schedule time
-            # (``num_computed_tokens + scheduled``). Re-reading
-            # ``num_tokens_no_spec`` here would re-introduce the stale-counter
-            # drift after a synchronously finalized step.
-            start_idx = int(placeholder_idx)
-            end_idx = start_idx + 1  # Assume 1 token (no spec decode yet)
-
+            end_idx = int(placeholder_idx) + 1
             if end_idx > self.max_model_len:
                 raise ValueError(
                     f"Sampled token IDs exceed the max model length. "
                     f"Total number of tokens: {end_idx} > max_model_len: {self.max_model_len}"
                 )
-
             self.sequence_buffer.num_tokens_no_spec[seq_row_idx] = end_idx
             self.sequence_buffer.num_tokens[seq_row_idx] = end_idx
-
-            # Add placeholder (0) to output
             req_state.output_token_ids.extend([0])
             placeholder_req_id_to_index[req_state.req_id] = seq_row_idx
-
         return placeholder_req_id_to_index
 
     def _reorder_decode_first(self, scheduler_output: SchedulerOutput) -> None:
-        """Reorder active requests so decode requests are placed first.
-
-        Delegates to :meth:`SequenceStateSync.reorder_decode_first`.
-        """
+        """Delegate to :meth:`SequenceStateSync.reorder_decode_first`."""
         self.state_sync.reorder_decode_first(scheduler_output)
 
-    def _reorder_decode_first_per_shard(
-        self,
-        scheduler_output: SchedulerOutput,
-        dp_size: int,
-    ) -> None:
-        """Reorder decode requests first within each DP shard's row range.
-
-        Delegates to :meth:`SequenceStateSync.reorder_decode_first_per_shard`.
-        """
+    def _reorder_decode_first_per_shard(self, scheduler_output: SchedulerOutput, dp_size: int) -> None:
+        """Delegate to :meth:`SequenceStateSync.reorder_decode_first_per_shard`."""
         self.state_sync.reorder_decode_first_per_shard(scheduler_output, dp_size)
 
     def token_offsets_for_window(
         self, *, scheduled_list, window_row_indices, num_tokens_static: int
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return request token offsets and rank bases in the model's flat layout.
-
-        The same rank-local padding used for input IDs must also separate vision
-        embeddings, mRoPE positions, masks and DeepStack rows. Compact request
-        order need not be rank order.
-        """
-        dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
-        rows_per_rank, extra_rows = divmod(int(self.num_reqs_max_model_len), dp_size)
-        tokens_per_rank, extra_tokens = divmod(int(num_tokens_static), dp_size)
-        if extra_rows or extra_tokens or rows_per_rank <= 0:
-            raise ValueError("Rank-major token offsets require divisible row and token buckets.")
+        """Return request token offsets and rank bases in the model's flat rank-major layout."""
+        dp_size, rows_per_rank, tokens_per_rank = self._spmd_dp_rank_layout(
+            num_tokens_static,
+            error_msg="Rank-major token offsets require divisible row and token buckets.",
+        )
         cursors = [rank * tokens_per_rank for rank in range(dp_size)]
         offsets = np.zeros((len(scheduled_list),), dtype=np.int32)
         rank_bases = np.zeros_like(offsets)
@@ -3461,32 +2315,16 @@ class eSurgeRunner:
         sampling_constraints: SamplingConstraints | None = None,
         row_pos: int = 0,
     ) -> tuple[typing.Any, typing.Any, typing.Any]:
-        """Enqueue compact behavior-policy scores without host token readback."""
-        params = sampling_params
-        logits_sharding = getattr(logits, "sharding", None)
-        tokens_sharding = getattr(sampled_tokens, "sharding", None)
-        logits_replicated = (
-            jax.sharding.NamedSharding(logits_sharding.mesh, jax.sharding.PartitionSpec())
-            if isinstance(logits_sharding, jax.sharding.NamedSharding)
-            else None
-        )
-        if (
-            logits_replicated is not None
-            and tokens_sharding is not None
-            and tokens_sharding.device_set != logits_sharding.device_set
-        ):
-            # Pipeline-parallel steps leave the logits on the final stage's devices while the sampled tokens
-            # span the whole mesh; score them on the logits' devices.
-            sampled_tokens = jax.device_put(sampled_tokens, logits_replicated)
+        """Enqueue compact behavior-policy scores for a single row without host token readback."""
+        p = sampling_params
+        sampled_tokens, _, logits_replicated = _align_logits_and_tokens_sharding(logits, sampled_tokens)
 
-        def _place_host(arr):
+        def _place(arr):
             return (
                 arr
                 if logits_replicated is None
                 else put_host_payload(
-                    arr,
-                    logits_replicated,
-                    host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
+                    arr, logits_replicated, host_payloads_replicated=getattr(self, "host_payloads_replicated", None)
                 )
             )
 
@@ -3494,27 +2332,33 @@ class eSurgeRunner:
         if sampling_constraints is not None:
             compacted = compact_sampling_constraints(np.asarray([int(row_pos)], dtype=np.int64), sampling_constraints)
             if compacted is not None:
-                sparse_constraints = tuple(_place_host(c) for c in compacted)
+                sparse_constraints = tuple(_place(c) for c in compacted)
 
+        host_args = (
+            np.asarray(history, dtype=np.int32)[None, :],
+            np.asarray([seq_len], dtype=np.int32),
+            *(
+                np.asarray([getattr(p, attr)], dtype=dtype)
+                for attr, dtype in (
+                    ("temperature", np.float32),
+                    ("top_p", np.float32),
+                    ("top_k", np.int32),
+                    ("min_p", np.float32),
+                    ("frequency_penalty", np.float32),
+                    ("presence_penalty", np.float32),
+                    ("repetition_penalty", np.float32),
+                )
+            ),
+        )
         arrays = score_sampled_tokens(
             logits,
             sampled_tokens,
-            _place_host(np.asarray(history, dtype=np.int32)[None, :]),
-            _place_host(np.asarray([seq_len], dtype=np.int32)),
-            _place_host(np.asarray([params.temperature], dtype=np.float32)),
-            _place_host(np.asarray([params.top_p], dtype=np.float32)),
-            _place_host(np.asarray([params.top_k], dtype=np.int32)),
-            _place_host(np.asarray([params.min_p], dtype=np.float32)),
-            _place_host(np.asarray([params.frequency_penalty], dtype=np.float32)),
-            _place_host(np.asarray([params.presence_penalty], dtype=np.float32)),
-            _place_host(np.asarray([params.repetition_penalty], dtype=np.float32)),
-            num_logprobs=max(0, int(params.logprobs or 0)),
-            apply_penalties=bool(
-                params.frequency_penalty != 0.0 or params.presence_penalty != 0.0 or params.repetition_penalty != 1.0
-            ),
-            apply_topk=bool(params.top_k > 0),
-            apply_topp=bool(params.top_p < 1.0),
-            apply_minp=bool(params.min_p > 0.0),
+            *(_place(a) for a in host_args),
+            num_logprobs=max(0, int(p.logprobs or 0)),
+            apply_penalties=bool(p.frequency_penalty != 0.0 or p.presence_penalty != 0.0 or p.repetition_penalty != 1.0),
+            apply_topk=bool(p.top_k > 0),
+            apply_topp=bool(p.top_p < 1.0),
+            apply_minp=bool(p.min_p > 0.0),
             sparse_constraints=sparse_constraints,
         )
         return tuple(jax.copy_to_host_async(array) for array in arrays)
@@ -3530,77 +2374,45 @@ class eSurgeRunner:
         sampling_constraints: SamplingConstraints | None,
         padded_num_reqs: int,
     ) -> tuple[dict[str, _BatchedLogprobRow], typing.Any]:
-        """Vectorized behavior-policy scoring across an entire window in one XLA launch.
-
-        Replaces per-row ``_score_output_row`` dispatches (which issued ``9 * B``
-        ``device_put`` calls, ``B`` separate full-vocab log-softmax launches, and
-        ``3 * B`` host transfers per decode step) with a single padded bucket
-        dispatch over ``logits[:padded_num_reqs]`` and a single async host copy.
-        """
-        scored_rows: list[tuple[int, str, CachedRequestState, int, int]] = []
-        for row_pos, rid, req_state, _req_idx, seq_len, is_valid in window_entries:
-            if not is_valid or req_state is None or seq_len is None:
-                continue
-            if rid not in requested_logprobs and not self.enable_sampler_metrics:
-                continue
-            row_k = max(0, int(req_state.sampling_params.logprobs or 0))
-            scored_rows.append((int(row_pos), rid, req_state, int(seq_len), row_k))
+        """Vectorized behavior-policy scoring across an entire window in one XLA launch."""
+        scored_rows = [
+            (int(row_pos), rid, req_state, int(seq_len), max(0, int(req_state.sampling_params.logprobs or 0)))
+            for row_pos, rid, req_state, _req_idx, seq_len, is_valid in window_entries
+            if is_valid
+            and req_state is not None
+            and seq_len is not None
+            and (rid in requested_logprobs or self.enable_sampler_metrics)
+        ]
         if not scored_rows:
             return {}, None
 
         n_rows = int(padded_num_reqs)
         logits_win = logits if int(logits.shape[0]) == n_rows else logits[:n_rows]
         tokens_win = sampled_tokens if int(sampled_tokens.shape[0]) == n_rows else sampled_tokens[:n_rows]
-        logits_sharding = getattr(logits_win, "sharding", None)
-        tokens_sharding = getattr(tokens_win, "sharding", None)
-        logits_replicated = (
-            jax.sharding.NamedSharding(logits_sharding.mesh, jax.sharding.PartitionSpec())
-            if isinstance(logits_sharding, jax.sharding.NamedSharding)
-            else None
-        )
-        if (
-            logits_replicated is not None
-            and tokens_sharding is not None
-            and tokens_sharding.device_set != logits_sharding.device_set
-        ):
-            tokens_win = jax.device_put(tokens_win, logits_replicated)
+        tokens_win, logits_sharding, logits_replicated = _align_logits_and_tokens_sharding(logits_win, tokens_win)
 
-        seq_lens_np = np.zeros((n_rows,), dtype=np.int32)
-        temp_np = np.ones((n_rows,), dtype=np.float32)
-        top_p_np = np.ones((n_rows,), dtype=np.float32)
-        top_k_np = np.zeros((n_rows,), dtype=np.int32)
-        min_p_np = np.zeros((n_rows,), dtype=np.float32)
-        freq_np = np.zeros((n_rows,), dtype=np.float32)
-        pres_np = np.zeros((n_rows,), dtype=np.float32)
-        rep_np = np.ones((n_rows,), dtype=np.float32)
+        seq_lens_np, top_k_np = np.zeros((n_rows,), dtype=np.int32), np.zeros((n_rows,), dtype=np.int32)
+        temp_np, top_p_np, rep_np = (np.ones((n_rows,), dtype=np.float32) for _ in range(3))
+        min_p_np, freq_np, pres_np = (np.zeros((n_rows,), dtype=np.float32) for _ in range(3))
         scored_mask_np = np.zeros((n_rows,), dtype=np.bool_)
 
         max_k = 0
-        has_penalties = False
-        has_topk = False
-        has_topp = False
-        has_minp = False
+        has_penalties = has_topk = has_topp = has_minp = False
         for row_pos, _rid, req_state, seq_len, row_k in scored_rows:
-            params = req_state.sampling_params
-            seq_lens_np[row_pos] = seq_len
-            temp_np[row_pos] = float(params.temperature)
-            top_p_np[row_pos] = float(params.top_p)
-            top_k_np[row_pos] = int(params.top_k)
-            min_p_np[row_pos] = float(params.min_p)
-            freq_np[row_pos] = float(params.frequency_penalty)
-            pres_np[row_pos] = float(params.presence_penalty)
-            rep_np[row_pos] = float(params.repetition_penalty)
+            p = req_state.sampling_params
+            seq_lens_np[row_pos], top_k_np[row_pos] = seq_len, int(p.top_k)
+            temp_np[row_pos], top_p_np[row_pos], min_p_np[row_pos] = float(p.temperature), float(p.top_p), float(p.min_p)
+            freq_np[row_pos], pres_np[row_pos], rep_np[row_pos] = (
+                float(p.frequency_penalty),
+                float(p.presence_penalty),
+                float(p.repetition_penalty),
+            )
             scored_mask_np[row_pos] = True
-            if row_k > max_k:
-                max_k = row_k
-            if params.frequency_penalty != 0.0 or params.presence_penalty != 0.0 or params.repetition_penalty != 1.0:
-                has_penalties = True
-            if params.top_k > 0:
-                has_topk = True
-            if params.top_p < 1.0:
-                has_topp = True
-            if params.min_p > 0.0:
-                has_minp = True
+            max_k = max(max_k, row_k)
+            has_penalties = (
+                has_penalties or p.frequency_penalty != 0.0 or p.presence_penalty != 0.0 or p.repetition_penalty != 1.0
+            )
+            has_topk, has_topp, has_minp = has_topk or p.top_k > 0, has_topp or p.top_p < 1.0, has_minp or p.min_p > 0.0
 
         replicated = getattr(getattr(self, "executor_manager", None), "host_payloads_replicated", None)
 
@@ -3609,15 +2421,10 @@ class eSurgeRunner:
                 return host_values
             placed_replicated = replicated
             if host_payload_broadcast_needed(placed_replicated):
-                from jax.experimental import multihost_utils
-
                 host_values = multihost_utils.broadcast_one_to_all(host_values)
                 placed_replicated = True
             return put_host_payload(host_values, logits_replicated, host_payloads_replicated=placed_replicated)
 
-        # When penalties are off, seq_lens and token_history are unused inside score_sampled_tokens.
-        # Keep seq_lens zeroed so steady-state decode steps hit the device-side parameter cache with
-        # zero H2D transfers and zero multi-host collectives.
         if not has_penalties:
             seq_lens_np.fill(0)
             hist_src = np.zeros((n_rows, 1), dtype=np.int32)
@@ -3627,25 +2434,9 @@ class eSurgeRunner:
                 pad_rows = np.zeros((n_rows - hist_src.shape[0], hist_src.shape[1]), dtype=np.int32)
                 hist_src = np.concatenate([hist_src, pad_rows], axis=0)
 
-        param_cache = getattr(self, "_score_window_param_cache", None)
-        if param_cache is None:
-            param_cache = {}
-            self._score_window_param_cache = param_cache
-
-        host_params = (
-            hist_src,
-            seq_lens_np,
-            temp_np,
-            top_p_np,
-            top_k_np,
-            min_p_np,
-            freq_np,
-            pres_np,
-            rep_np,
-        )
-        cache_key = None
-        if not has_penalties and logits_replicated is not None:
-            cache_key = (
+        host_params = (hist_src, seq_lens_np, temp_np, top_p_np, top_k_np, min_p_np, freq_np, pres_np, rep_np)
+        cache_key = (
+            (
                 n_rows,
                 id(logits_sharding.mesh),
                 temp_np.tobytes(),
@@ -3653,28 +2444,12 @@ class eSurgeRunner:
                 top_k_np.tobytes(),
                 min_p_np.tobytes(),
             )
-            placed_params = param_cache.get(cache_key)
-        else:
-            placed_params = None
-
-        if placed_params is None:
-            placed_params = _place_host_tuple(host_params)
-            if cache_key is not None:
-                if len(param_cache) >= 32:
-                    param_cache.clear()
-                param_cache[cache_key] = placed_params
-
-        (
-            hist_dev,
-            seq_lens_dev,
-            temp_dev,
-            top_p_dev,
-            top_k_dev,
-            min_p_dev,
-            freq_dev,
-            pres_dev,
-            rep_dev,
-        ) = placed_params
+            if (not has_penalties and logits_replicated is not None)
+            else None
+        )
+        placed_params = _lru_cache_get_or_put(
+            self, "_score_window_param_cache", cache_key, lambda: _place_host_tuple(host_params)
+        )
 
         sparse_constraints = None
         if sampling_constraints is not None:
@@ -3683,9 +2458,7 @@ class eSurgeRunner:
                 sparse_constraints = _place_host_tuple(tuple(compacted))
 
         row_sharding = getattr(
-            getattr(getattr(self, "executor_manager", None), "_sampler_executor", None),
-            "_row_sharding",
-            None,
+            getattr(getattr(self, "executor_manager", None), "_sampler_executor", None), "_row_sharding", None
         )
         use_sharded_scorer = (
             score_sampled_tokens is _DEFAULT_SCORE_SAMPLED_TOKENS
@@ -3697,47 +2470,20 @@ class eSurgeRunner:
             and int(row_sharding.mesh.size) > 1
             and n_rows % int(row_sharding.mesh.size) == 0
         )
+        score_flags = dict(
+            num_logprobs=max_k,
+            apply_penalties=has_penalties,
+            apply_topk=has_topk,
+            apply_topp=has_topp,
+            apply_minp=has_minp,
+        )
         if use_sharded_scorer:
-            scorer_fn = build_sharded_score_sampled_tokens(
-                row_sharding,
-                num_logprobs=max_k,
-                apply_penalties=has_penalties,
-                apply_topk=has_topk,
-                apply_topp=has_topp,
-                apply_minp=has_minp,
-            )
-            arrays = scorer_fn(
-                logits_win,
-                tokens_win,
-                hist_dev,
-                seq_lens_dev,
-                temp_dev,
-                top_p_dev,
-                top_k_dev,
-                min_p_dev,
-                freq_dev,
-                pres_dev,
-                rep_dev,
+            arrays = build_sharded_score_sampled_tokens(row_sharding, **score_flags)(
+                logits_win, tokens_win, *placed_params
             )
         else:
             arrays = score_sampled_tokens(
-                logits_win,
-                tokens_win,
-                hist_dev,
-                seq_lens_dev,
-                temp_dev,
-                top_p_dev,
-                top_k_dev,
-                min_p_dev,
-                freq_dev,
-                pres_dev,
-                rep_dev,
-                num_logprobs=max_k,
-                apply_penalties=has_penalties,
-                apply_topk=has_topk,
-                apply_topp=has_topp,
-                apply_minp=has_minp,
-                sparse_constraints=sparse_constraints,
+                logits_win, tokens_win, *placed_params, **score_flags, sparse_constraints=sparse_constraints
             )
         host_arrays = tuple(jax.copy_to_host_async(array) for array in arrays)
         window_payloads = {
@@ -3746,20 +2492,12 @@ class eSurgeRunner:
         }
         window_metric_scores = None
         if self.enable_sampler_metrics:
-            metric_cache = getattr(self, "_score_window_metric_mask_cache", None)
-            if metric_cache is None:
-                metric_cache = {}
-                self._score_window_metric_mask_cache = metric_cache
             mkey = (
                 (n_rows, id(logits_sharding.mesh), scored_mask_np.tobytes()) if logits_replicated is not None else None
             )
-            metric_mask = metric_cache.get(mkey) if mkey is not None else None
-            if metric_mask is None:
-                (metric_mask,) = _place_host_tuple((scored_mask_np,))
-                if mkey is not None:
-                    if len(metric_cache) >= 32:
-                        metric_cache.clear()
-                    metric_cache[mkey] = metric_mask
+            metric_mask = _lru_cache_get_or_put(
+                self, "_score_window_metric_mask_cache", mkey, lambda: _place_host_tuple((scored_mask_np,))[0]
+            )
             scores_col = arrays[1][:, 0].astype(jnp.float32)
             if logits_replicated is not None and getattr(scores_col, "sharding", None) != logits_replicated:
                 scores_col = jax.device_put(scores_col, logits_replicated)
@@ -3773,12 +2511,7 @@ class eSurgeRunner:
         num_computed_tokens_window_cpu: np.ndarray,
         scheduled_full_cpu: np.ndarray,
     ):
-        """Collect the window's per-request logit bias, allow-lists and banned next tokens as sparse entries.
-
-        Returns:
-            The window rows' :class:`SamplingConstraints`, or ``None`` when no request in the window carries one.
-            Tokens outside the vocabulary are dropped.
-        """
+        """Collect per-request logit bias, allow-lists, and active bad-word bans as sparse constraints."""
         vocab: int | None = None
         bias: list[tuple[int, int, float]] = []
         restricted: list[int] = []
@@ -3809,110 +2542,639 @@ class eSurgeRunner:
                     if not sequence or not 0 <= int(sequence[-1]) < vocab:
                         continue
                     prefix = sequence[:-1]
-                    if len(prefix) == 0 or (
+                    if not prefix or (
                         len(prefix) <= len(history) and np.array_equal(history[-len(prefix) :], np.asarray(prefix))
                     ):
                         banned.append((i, int(sequence[-1])))
         return SamplingConstraints.from_entries(bias, restricted, allowed, banned)
 
-    def _execute_model_impl(
+    def _check_dp_page_table_preflight(
         self,
-        scheduler_output: SchedulerOutput,
         *,
-        return_async_output: bool = False,
-    ) -> ModelRunnerOutput | _AsyncExecutionHandle:
-        """Execute the model on scheduled requests.
+        dp_size: int,
+        page_table_cpu: np.ndarray,
+        page_table_version: int | None,
+        num_reqs: int,
+        req_ids_window: list[str | None],
+        model_scheduled_list: list[int],
+        window_row_indices: np.ndarray,
+    ) -> None:
+        """Log an error on the first DP-local page-table shard mismatch whenever the page table changes."""
+        if dp_size <= 1 or (
+            page_table_version is not None
+            and page_table_version == getattr(self, "_last_checked_dp_page_table_version", None)
+        ):
+            return
+        self._last_checked_dp_page_table_version = page_table_version
+        total_pages = int(getattr(self.metadata, "num_pages", 0) or 0)
+        page_size = max(1, int(getattr(self.metadata, "page_size", 1)))
+        pages_per_shard_opt = pages_per_dp_shard(total_pages, dp_size)
+        if pages_per_shard_opt is None or self.num_reqs_max_model_len % dp_size != 0:
+            return
+        rows_per_shard = self.num_reqs_max_model_len // dp_size
+        pages_per_shard = int(pages_per_shard_opt)
+        for local_req_idx in range(num_reqs):
+            req_id_dbg = req_ids_window[local_req_idx]
+            if req_id_dbg is None or int(model_scheduled_list[local_req_idx]) <= 0:
+                continue
+            global_row_index = int(window_row_indices[local_req_idx])
+            seq_len = int(self.sequence_buffer.num_computed_tokens[global_row_index]) + int(
+                model_scheduled_list[local_req_idx]
+            )
+            if seq_len <= 0:
+                continue
+            page_cnt = min((seq_len + page_size - 1) // page_size, int(page_table_cpu.shape[1]))
+            row = np.asarray(page_table_cpu[global_row_index, :page_cnt], dtype=np.int32)
+            row = row[row != 0]
+            if row.size == 0:
+                continue
+            req_shard = min(global_row_index // rows_per_shard, dp_size - 1)
+            page_lo, page_hi = dp_shard_page_bounds(req_shard, pages_per_shard)
+            invalid = row[(row < page_lo) | (row >= page_hi)]
+            if invalid.size:
+                logger.error(
+                    "Pre-execute DP-local mismatch: row=%s req_id=%s req_shard=%s range=[%s, %s) "
+                    "sample_bad_page=%s pages_preview=%s scheduled=%s computed=%s",
+                    local_req_idx,
+                    req_id_dbg,
+                    req_shard,
+                    page_lo,
+                    page_hi,
+                    int(invalid[0]),
+                    row[:8].tolist(),
+                    int(model_scheduled_list[local_req_idx]),
+                    int(self.sequence_buffer.num_computed_tokens[global_row_index]),
+                )
+                return
 
-        Main entry point for model execution. Processes all scheduled requests
-        in batches, handling state updates, input preparation, model execution,
-        and token processing.
+    def _should_snapshot_recurrent_for_spec(
+        self,
+        *,
+        spec_decode_active_window: bool,
+        num_tokens_static: int,
+        req_ids_window: list[str | None],
+        model_scheduled_list: list[int],
+        scheduled_spec: dict[str, list[int]],
+    ) -> bool:
+        """Decide whether a speculative window needs a pre-step recurrent-state snapshot."""
+        if not spec_decode_active_window or not (
+            self.spec_decode_recurrent_candidates or self.spec.cache_replay_required()
+        ):
+            return False
+        if (
+            self.spec_decode_recurrent_candidates
+            and not self.spec_decode_recurrent_replay
+            and self.spec.recurrent_candidate_count() > 0
+        ):
+            full_hidden_ok = int(num_tokens_static) <= int(
+                getattr(self.executor_manager, "full_hidden_state_max_tokens", 0) or 0
+            )
+            if not full_hidden_ok:
+                return True
+            for row_pos, rid in enumerate(req_ids_window):
+                if rid is None:
+                    continue
+                specs = scheduled_spec.get(rid, [])
+                if not specs or any(int(t) < 0 for t in specs):
+                    continue
+                if int(model_scheduled_list[row_pos]) - len(specs) != 1:
+                    return True
+            return False
+        return True
 
-        The method handles:
-        1. State synchronization with scheduler
-        2. Batch-wise processing of requests
-        3. Token generation and sampling
-        4. Buffer updates and metrics logging
+    def _greedy_verify_argmax(
+        self,
+        logits_rows: jax.Array,
+        entries: list[tuple[typing.Any, int, int]],
+        step_perf: StepPerfAccumulator,
+    ) -> np.ndarray:
+        """Compute host int64 greedy argmaxes (with optional history penalties) for verify logit rows."""
+        start = time.time()
+        penalized = self.spec.penalized_verify_argmaxes(logits_rows, entries)
+        argmax = np.asarray(penalized if penalized is not None else jnp.argmax(logits_rows, axis=-1)).astype(np.int64)
+        step_perf.spec_argmax_sync_time += time.time() - start
+        return argmax
 
-        Args:
-            scheduler_output: Output from the scheduler containing:
-                - Requests to process
-                - Tokens to generate per request
-                - Finished/new/cached request information
-
-        Returns:
-            ModelRunnerOutput or _AsyncExecutionHandle. The async handle is used
-            by overlap execution to defer the host block while preserving
-            same-thread TPU dispatch.
-
-            ModelRunnerOutput contains:
-                - req_ids: List of processed request IDs
-                - sampled_token_ids: Generated tokens per request
-                - logprobs: Log probabilities (if requested)
-                - Timing and debugging information
-
-        Note:
-            The method processes requests in batches when they exceed
-            the maximum model length, ensuring all requests are handled
-            efficiently without exceeding memory constraints.
-        """
-        execution_start_time = time.time()
-
-        updating_states_start = time.time()
-        layout_version_before = self.sequence_buffer.layout_version
-        prev_recurrent_row_owner = (
-            list(self.sequence_buffer.req_ids) if self._plain_recurrent_row_sync_enabled() else None
+    def _apply_penalized_replay(
+        self,
+        token: int,
+        *,
+        meta: typing.Any,
+        req_state: CachedRequestState,
+        hidden_row: jax.Array,
+        draft_prefix: int,
+    ) -> int:
+        """Override a greedy replay token with the history-penalized token when active."""
+        penalized = self.spec.penalized_replay_token(
+            meta=meta, req_state=req_state, hidden_row=hidden_row, draft_prefix=int(draft_prefix)
         )
-        self._update_states(scheduler_output)
-        self.spec.on_states_applied(scheduler_output)
-        if self.drafter is not None and return_async_output and not self._can_defer_spec_step(scheduler_output):
-            return_async_output = False
-        updating_states_time = time.time() - updating_states_start
-        step_prefill_tokens, step_decode_tokens = self._phase_token_split(scheduler_output)
+        return int(token) if penalized is None else int(penalized)
 
-        # Apply previous async results if available. For safe PP decode windows,
-        # this repair is delayed until after the next device dispatch is queued:
-        # the next input token is patched from the previous device token directly.
-        prev_async_start = time.time()
-        pending_pre_async_results = self._pre_async_results
-        self._pre_async_results = None
-        pre_async_repair_pending = pending_pre_async_results is not None
-        prev_async_time = time.time() - prev_async_start
+    def _write_emitted_to_buffer(
+        self,
+        req_idx: int | None,
+        req_state: CachedRequestState | None,
+        emit_start: int,
+        emitted: list[int],
+        known_len: int,
+    ) -> None:
+        """Write emitted tokens into ``sequence_buffer`` and append them to ``req_state``."""
+        if req_idx is not None:
+            emit_end = emit_start + len(emitted)
+            if 0 <= emit_start and emit_end <= self.max_model_len:
+                self.sequence_buffer.token_ids[req_idx, emit_start:emit_end] = np.asarray(emitted, dtype=np.int32)
+            clamped = min(int(known_len), self.max_model_len)
+            self.sequence_buffer.num_tokens_no_spec[req_idx] = clamped
+            self.sequence_buffer.num_tokens[req_idx] = clamped
+        if req_state is not None:
+            req_state.output_token_ids.extend(emitted)
 
-        # Align ordering with TPU runner: decode requests first.
-        dp_size = int(getattr(self.metadata, "data_parallel_size", 1) or 1)
-        if self.sequence_buffer.num_reqs > 1:
-            if dp_size <= 1:
-                self._reorder_decode_first(scheduler_output)
+    def _write_drafts_to_buffer(self, req_idx: int, known_len: int, drafts: list[int]) -> None:
+        """Write proposed draft tokens into ``sequence_buffer`` starting at ``known_len``."""
+        if not drafts:
+            return
+        draft_start = int(known_len)
+        draft_end = min(draft_start + len(drafts), self.max_model_len)
+        self.sequence_buffer.token_ids[req_idx, draft_start:draft_end] = np.asarray(
+            drafts[: draft_end - draft_start], dtype=np.int32
+        )
+        self.sequence_buffer.num_tokens[req_idx] = draft_end
+
+    def _run_batched_verify_and_early_draft(self, ctx: _SpecWindowCtx, *, spec_decode_active: bool) -> None:
+        """Populate batched greedy verify (or fused draft-in-verify) results and optional early batched drafts."""
+        if not (
+            spec_decode_active
+            and self.drafter is not None
+            and ctx.hidden is not None
+            and not (self.spec_decode_recurrent_candidates and self.spec_decode_recurrent_replay)
+            and not flags.get_bool(flags.EASYDEL_DISABLE_BATCHED_EMIT)
+        ):
+            return
+
+        flat_indices: list[int] = []
+        pending_bv: list[tuple[int, int, int, typing.Any]] = []
+        for rp, rid, rs, ridx, _sl, iv in ctx.window_entries:
+            if not iv or rs is None or ridx is None:
+                continue
+            spec_toks = ctx.scheduled_spec.get(rid, [])
+            if not (spec_toks and self.spec.is_spec_request(rs)) or not self.spec.is_greedy_request(rs):
+                continue
+            real_count = int(ctx.scheduled_list[rp]) - len(spec_toks)
+            if real_count <= 0:
+                continue
+            meta_start = time.time()
+            meta = self.spec.build_verify_metadata(
+                request_id=rid,
+                row_pos=int(rp),
+                req_idx=int(ridx),
+                start_pos=int(ctx.num_computed[rp]),
+                real_count=int(real_count),
+                scheduled_draft_tokens=[int(t) for t in spec_toks],
+                token_ids_window_cpu=ctx.token_ids,
+                token_offset=int(ctx.token_offsets[int(rp)]),
+            )
+            ctx.step_perf.spec_meta_time += time.time() - meta_start
+            if not ctx.has_token_hidden or ctx.hidden_len < int(meta.bonus_local_index) + 1:
+                continue
+            idxs = [*meta.target_local_indices, int(meta.bonus_local_index)]
+            pending_bv.append((int(rp), len(flat_indices), len(idxs), meta))
+            flat_indices.extend(int(x) for x in idxs)
+
+        has_overlapped = any(any(int(t) < 0 for t in meta.scheduled_draft_tokens) for _, _, _, meta in pending_bv)
+        min_batch = 1 if ctx.single_ok else 2
+        if not (has_overlapped or len(pending_bv) >= min_batch):
+            return
+
+        total_rows = len(flat_indices)
+        pad_window_k = int(self.num_draft_tokens)
+        if self.draft_schedule is not None:
+            pad_window_k = max((int(cnt) - 1 for _, _, cnt, _ in pending_bv), default=pad_window_k)
+        pad_target = max(total_rows, int(ctx.padded_num_reqs) * (pad_window_k + 1))
+        if total_rows < pad_target:
+            flat_indices.extend([flat_indices[0]] * (pad_target - total_rows))
+        project_start = time.time()
+        gathered_hidden = take_hidden_rows(ctx.hidden, np.asarray(flat_indices, dtype=np.int32))
+        ctx.step_perf.spec_project_time += time.time() - project_start
+
+        fused_verify_results: dict | None = None
+        if (
+            (has_overlapped or (ctx.step_allows_batch and len(pending_bv) >= 2))
+            and ctx.spec_token_ids_all is not None
+            and not self.spec_decode_recurrent_replay
+            and int(getattr(self.spec, "reject_backoff_steps", 0) or 0) <= 0
+            and self.spec_decode_debug_max_traces <= 0
+            and (has_overlapped or int(pad_window_k) == int(getattr(self.spec, "live_num_draft_tokens", 0)))
+            and self.spec.can_draft_in_verify()
+            and all(self.spec.can_batch_draft(self.requests.get(str(m.request_id))) for _, _, _, m in pending_bv)
+            and not any(
+                self.spec.uses_history_penalties(self.requests.get(str(m.request_id))) for _, _, _, m in pending_bv
+            )
+        ):
+            draft_start = time.time()
+            fused_handle = self.spec.begin_draft_in_verify(
+                [(m, int(off), int(cnt)) for _, off, cnt, m in pending_bv],
+                gathered_hidden=gathered_hidden,
+                k_pad=int(pad_window_k),
+            )
+            ctx.step_perf.spec_draft_time += time.time() - draft_start
+            if fused_handle is not None:
+                sync_start = time.time()
+                fused_verify_results = self.spec.finish_draft_in_verify(fused_handle)
+                ctx.step_perf.spec_argmax_sync_time += time.time() - sync_start
+
+        if fused_verify_results is not None:
+            fused_drafts_by_rid: dict[str, list[int]] = {}
+            for rp, off, cnt, meta in pending_bv:
+                rid2 = str(meta.request_id)
+                res = fused_verify_results[rid2]
+                ctx.verify_meta_by_row[rp] = meta
+                ctx.batched_verify_by_row[rp] = _BatchedVerifyRow(
+                    verify_meta=meta,
+                    offset=int(off),
+                    count=int(cnt),
+                    argmaxes=[int(x) for x in res["argmaxes"]],
+                    gathered_hidden=gathered_hidden,
+                    batched_logits=None,
+                    emitted=[int(x) for x in res["emitted"]] if "emitted" in res else None,
+                    accepted=int(res["accepted"]) if "accepted" in res else None,
+                    known_len=int(res["known_len"]) if "known_len" in res else None,
+                )
+                ctx.early_draft_by_rid[rid2] = (int(meta.req_idx), int(res["known_len"]))
+                fused_drafts_by_rid[rid2] = list(res["drafts"])
+            ctx.fused_draft_batches.append((fused_drafts_by_rid, ctx.early_draft_by_rid))
+        else:
+            host_bv = [entry for entry in pending_bv if all(int(t) >= 0 for t in entry[3].scheduled_draft_tokens)]
+            if len(host_bv) >= min_batch:
+                project_start = time.time()
+                batched_logits = self.spec.project_hidden_rows(gathered_hidden)
+                ctx.step_perf.spec_project_time += time.time() - project_start
+                batched_argmax = self._greedy_verify_argmax(
+                    batched_logits, [(m, int(off), int(cnt)) for _, off, cnt, m in host_bv], ctx.step_perf
+                )
+                for rp, off, cnt, meta in host_bv:
+                    ctx.verify_meta_by_row[rp] = meta
+                    ctx.batched_verify_by_row[rp] = _BatchedVerifyRow(
+                        verify_meta=meta,
+                        offset=int(off),
+                        count=int(cnt),
+                        argmaxes=[int(x) for x in batched_argmax[off : off + cnt].tolist()],
+                        gathered_hidden=gathered_hidden,
+                        batched_logits=batched_logits,
+                    )
+
+        if (
+            not ctx.early_draft_by_rid
+            and ctx.batched_verify_by_row
+            and ctx.step_allows_batch
+            and ctx.spec_token_ids_all is not None
+            and not self.spec_decode_recurrent_replay
+            and int(getattr(self.spec, "reject_backoff_steps", 0) or 0) <= 0
+        ):
+            draft_start = time.time()
+            early_seeds: list[tuple[str, int, int, int, int]] = []
+            for rp, off, _cnt, meta in pending_bv:
+                bv = ctx.batched_verify_by_row.get(int(rp))
+                rid2 = str(meta.request_id)
+                if bv is None or not self.spec.can_batch_draft(self.requests.get(rid2)):
+                    continue
+                acc, corrected = _count_greedy_accepted(bv.argmaxes, meta.buffer_draft_tokens)
+                known_len = int(meta.start_pos) + int(meta.real_count) + acc + 1
+                early_seeds.append((rid2, int(meta.req_idx), corrected, max(0, known_len - 2), int(off) + acc))
+                ctx.early_draft_by_rid[rid2] = (int(meta.req_idx), known_len)
+            if len(early_seeds) >= min_batch:
+                early_handle = self.spec.begin_batched_draft(early_seeds, seed_hidden_matrix=gathered_hidden)
+                ctx.early_draft_batches.append((early_handle, ctx.early_draft_by_rid))
             else:
-                self._reorder_decode_first_per_shard(scheduler_output, dp_size)
+                ctx.early_draft_by_rid.clear()
+            ctx.step_perf.spec_draft_time += time.time() - draft_start
 
-        if self.sequence_buffer.layout_version != layout_version_before:
-            self.executor_manager.invalidate_sampler_penalty_state(
-                self.sequence_buffer.token_ids,
-                self.sequence_buffer.num_tokens,
-            )
-            # Keep the plain-recurrent conv/GDR/SSM device state (indexed by
-            # physical buffer row) in lockstep with condense/reorder row moves.
-            self._sync_recurrent_rows(
-                prev_recurrent_row_owner,
-                set(scheduler_output.finished_req_ids) | set(scheduler_output.preempted_req_ids),
-            )
-        if self.drafter is not None:
-            self._spec_recorded_this_step = False
-            self.spec.last_spec_emitted = None
-            self.spec.last_spec_accepted = None
-            self.spec.last_spec_drafts = None
-            # Rows are final for this step: rewrite the sampler's device token counts of penalised speculative
-            # requests that now take the plain sampler path (their counts drift during verify steps).
-            self.spec.sync_penalty_counts(scheduler_output)
-        self._apply_recurrent_snapshot_restores(scheduler_output)
+    def _verify_spec_row(
+        self,
+        ctx: _SpecWindowCtx,
+        *,
+        row_pos: int,
+        rid: str,
+        req_state: CachedRequestState,
+        scheduled_n: int,
+        real_count: int,
+        verify_meta: typing.Any,
+        greedy_spec: bool,
+        want_output_scores: bool,
+    ) -> tuple[int, int, jax.Array | None, list[jax.Array], bool, list[int] | None, int | None]:
+        """Verify one request's scheduled drafts across batched, full-hidden, or replay paths."""
+        draft_tokens = verify_meta.buffer_draft_tokens
+        accepted = 0
+        output_score_rows: list[jax.Array] = []
+        recurrent_state_advanced_by_suffix = False
+        can_project_full_hidden = ctx.has_token_hidden and ctx.hidden_len >= int(verify_meta.bonus_local_index) + 1
+        bv = ctx.batched_verify_by_row.get(int(row_pos)) if can_project_full_hidden else None
 
-        if not scheduler_output.total_num_scheduled_tokens:
-            if pending_pre_async_results is not None and pre_async_repair_pending:
-                prev_async_start = time.time()
-                self._modify_prev_results(pending_pre_async_results)
-                pre_async_repair_pending = False
-                prev_async_time += time.time() - prev_async_start
+        if bv is not None:
+            emitted_ovr = list(bv.emitted) if (bv.emitted is not None and bv.accepted is not None) else None
+            if emitted_ovr is not None:
+                accepted = int(bv.accepted)
+                corrected_token = (
+                    int(emitted_ovr[-1]) if emitted_ovr else int(bv.argmaxes[min(accepted, len(bv.argmaxes) - 1)])
+                )
+                known_ovr = bv.known_len
+            else:
+                accepted, corrected_token = _count_greedy_accepted(bv.argmaxes, draft_tokens)
+                known_ovr = None
+            seed_hidden = None if str(rid) in ctx.early_draft_by_rid else bv.gathered_hidden[bv.offset + accepted]
+            if self.spec_decode_debug_max_traces > 0:
+                self.spec.record_verify_trace(
+                    meta=verify_meta,
+                    logits_rows=bv.batched_logits[bv.offset : bv.offset + bv.count],
+                    accepted=accepted,
+                    corrected_token=corrected_token,
+                    greedy=True,
+                    source="full-hidden-batched",
+                )
+            return accepted, corrected_token, seed_hidden, output_score_rows, False, emitted_ovr, known_ovr
+
+        if can_project_full_hidden:
+            hidden_rows = ctx.hidden[
+                np.asarray([*verify_meta.target_local_indices, verify_meta.bonus_local_index], dtype=np.int32)
+            ]
+            project_start = time.time()
+            logits_rows = self.spec.project_hidden_rows(hidden_rows)
+            ctx.step_perf.spec_project_time += time.time() - project_start
+            if greedy_spec:
+                projected_tokens = self._greedy_verify_argmax(
+                    logits_rows, [(verify_meta, 0, int(logits_rows.shape[0]))], ctx.step_perf
+                ).tolist()
+                accepted, corrected_token = _count_greedy_accepted(projected_tokens, draft_tokens)
+                if self.spec_decode_recurrent_candidates and self.spec_decode_recurrent_replay:
+                    corrected_token, replay_hidden = ctx.replay_prefix_sequential(
+                        int(row_pos), prefix_len=int(real_count + accepted)
+                    )
+                    corrected_token = self._apply_penalized_replay(
+                        corrected_token,
+                        meta=verify_meta,
+                        req_state=req_state,
+                        hidden_row=replay_hidden,
+                        draft_prefix=accepted,
+                    )
+                    hidden_rows = hidden_rows.at[accepted].set(replay_hidden)
+                    recurrent_state_advanced_by_suffix = True
+            else:
+                if want_output_scores:
+                    output_score_rows = list(self.spec.filtered_log_probs(logits_rows, req_state))
+                draft_fulls = self.spec.draft_full_log_probs_by_req.pop(str(rid), None)
+                if draft_fulls is None or int(draft_fulls.shape[0]) < len(draft_tokens):
+                    target_fulls = self.spec.filtered_log_probs(logits_rows, req_state)
+                    corrected_token = self.spec.sample_distribution(
+                        target_fulls[:1], req_state, position=int(verify_meta.start_pos + real_count)
+                    )
+                else:
+                    accepted, corrected_token = self.spec.verify_sampled_window(
+                        target_logits=logits_rows,
+                        draft_log_probs=draft_fulls[: len(draft_tokens)],
+                        draft_tokens=draft_tokens,
+                        req_state=req_state,
+                        start_position=int(verify_meta.start_pos + real_count),
+                    )
+            seed_hidden = (
+                None if (ctx.whole_block_batch_ok and ctx.spec_token_ids_all is not None) else hidden_rows[accepted]
+            )
+            self.spec.record_verify_trace(
+                meta=verify_meta,
+                logits_rows=logits_rows,
+                accepted=accepted,
+                corrected_token=corrected_token,
+                greedy=greedy_spec,
+                source="full-hidden",
+            )
+            return (
+                accepted,
+                corrected_token,
+                seed_hidden,
+                output_score_rows,
+                recurrent_state_advanced_by_suffix,
+                None,
+                None,
+            )
+
+        corrected_token = ctx.sampled_token_at(row_pos)
+        seed_hidden = window_hidden_row(
+            ctx.hidden,
+            row_pos=int(row_pos),
+            token_offset=int(ctx.token_offsets[int(row_pos)]),
+            token_index=max(0, scheduled_n - 1),
+            total_window_tokens=int(ctx.total_scheduled),
+            padded_reqs=int(ctx.padded_num_reqs),
+            output_layout=ctx.hidden_layout,
+        )
+        trace_logits_rows: list[jax.Array] = []
+        want_trace = (
+            0 < self.spec_decode_debug_max_traces
+            and len(self.spec_decode_debug_traces) < self.spec_decode_debug_max_traces
+        )
+        if greedy_spec:
+            for draft_idx, draft_token in enumerate(draft_tokens):
+                target_token, target_hidden = ctx.replay_prefix_sample(row_pos, real_count + draft_idx)
+                corrected_token = self._apply_penalized_replay(
+                    target_token, meta=verify_meta, req_state=req_state, hidden_row=target_hidden, draft_prefix=draft_idx
+                )
+                seed_hidden = target_hidden
+                if want_trace:
+                    trace_logits_rows.append(self.spec.project_hidden_rows(target_hidden[None, :])[0])
+                if corrected_token != int(draft_token):
+                    break
+                accepted += 1
+            if accepted == len(draft_tokens):
+                corrected_token, seed_hidden = ctx.replay_prefix_sample(row_pos, real_count + accepted)
+                corrected_token = self._apply_penalized_replay(
+                    corrected_token, meta=verify_meta, req_state=req_state, hidden_row=seed_hidden, draft_prefix=accepted
+                )
+        else:
+
+            def _replay_log_probs(prefix_len: int, *, record_trace: bool = False) -> tuple[jax.Array, jax.Array]:
+                _tok, h = ctx.replay_prefix_sample(row_pos, prefix_len)
+                lp = self.spec.filtered_log_probs(self.spec.project_hidden_rows(h[None, :]), req_state)
+                if want_output_scores:
+                    output_score_rows.append(lp[0])
+                if record_trace and want_trace:
+                    trace_logits_rows.append(lp[0])
+                return h, lp
+
+            draft_fulls = self.spec.draft_full_log_probs_by_req.pop(str(rid), None)
+            if draft_fulls is not None and int(draft_fulls.shape[0]) >= len(draft_tokens):
+                for draft_idx, draft_token in enumerate(draft_tokens):
+                    target_hidden, target_full = _replay_log_probs(real_count + draft_idx, record_trace=True)
+                    step_pos = int(verify_meta.start_pos + real_count + draft_idx)
+                    acc_i, emit_i = spec_rejection_sample(
+                        jnp.stack([target_full[0], target_full[0]], axis=0)[None, :, :],
+                        draft_fulls[draft_idx : draft_idx + 1, None, :],
+                        jnp.asarray([[int(draft_token)]], dtype=jnp.int32),
+                        jnp.asarray([1], dtype=jnp.int32),
+                        self.spec.request_rng_key(req_state, position=step_pos, stream=2),
+                        jnp.asarray([step_pos], dtype=jnp.int32),
+                    )
+                    seed_hidden = target_hidden
+                    if int(np.asarray(acc_i).reshape(-1)[0]) == 1:
+                        accepted += 1
+                        continue
+                    corrected_token = int(np.asarray(emit_i)[0, 0])
+                    break
+                else:
+                    seed_hidden, bonus_full = _replay_log_probs(real_count + accepted)
+                    corrected_token = self.spec.sample_distribution(
+                        bonus_full, req_state, position=int(verify_meta.start_pos + real_count + accepted)
+                    )
+            else:
+                seed_hidden, target_full = _replay_log_probs(real_count, record_trace=True)
+                corrected_token = self.spec.sample_distribution(
+                    target_full, req_state, position=int(verify_meta.start_pos + real_count)
+                )
+
+        self.spec.record_verify_trace(
+            meta=verify_meta,
+            logits_rows=jnp.stack(trace_logits_rows, axis=0) if trace_logits_rows else None,
+            accepted=accepted,
+            corrected_token=corrected_token,
+            greedy=greedy_spec,
+            source="replay",
+        )
+        return accepted, corrected_token, seed_hidden, output_score_rows, False, None, None
+
+    def _emit_non_spec_draft(
+        self,
+        ctx: _SpecWindowCtx,
+        *,
+        row_pos: int,
+        rid: str,
+        req_state: CachedRequestState,
+        req_idx: int,
+        seq_len: int,
+        tid: int,
+        scheduled_n: int,
+        spec_slot: int,
+    ) -> list[int]:
+        """Draft or queue next-step draft tokens for a request that had no drafts to verify this step."""
+        next_drafts: list[int] = []
+        known_len = int(seq_len) + 1
+        token_offset_i = int(ctx.token_offsets[int(row_pos)])
+        seed_row = window_hidden_index(
+            ctx.hidden_len,
+            row_pos=int(row_pos),
+            token_offset=token_offset_i,
+            token_index=max(0, scheduled_n - 1),
+            total_window_tokens=int(ctx.total_scheduled),
+            padded_reqs=int(ctx.padded_num_reqs),
+            output_layout=ctx.hidden_layout,
+        )
+        seed_hidden = None
+        if (
+            not ctx.whole_block_batch_ok
+            and ctx.first_window_pool_ok
+            and ctx.hidden_len > 0
+            and self.spec.can_batch_draft(req_state)
+        ):
+            ctx.first_window_by_rid[str(rid)] = (int(req_idx), int(known_len), spec_slot)
+            ctx.first_window_seeds.append((str(rid), int(req_idx), int(tid), max(0, int(known_len) - 2), int(seed_row)))
+        else:
+            seed_hidden = ctx.hidden[seed_row]
+            prefix_input_ids = prefix_hidden_states = prefix_position_ids = None
+            if (
+                scheduled_n > 1
+                and bool(getattr(self.drafter, "supports_prefix_draft", False))
+                and ctx.has_token_hidden
+                and ctx.hidden_len >= token_offset_i + int(scheduled_n)
+            ):
+                prefix_start = int(ctx.num_computed[int(row_pos)])
+                shifted = np.asarray(ctx.token_ids[int(row_pos)])[prefix_start + 1 : prefix_start + int(scheduled_n)]
+                if int(shifted.shape[0]) == int(scheduled_n) - 1:
+                    prefix_input_ids = jnp.asarray(
+                        np.concatenate([shifted.astype(np.int32), np.asarray([tid], dtype=np.int32)], axis=0)[None, :],
+                        dtype=jnp.int32,
+                    )
+                    prefix_hidden_states = ctx.hidden[token_offset_i : token_offset_i + int(scheduled_n)][None, :, :]
+                    prefix_position_ids = jnp.arange(prefix_start, prefix_start + int(scheduled_n), dtype=jnp.int32)[
+                        None, :
+                    ]
+            if ctx.whole_block_batch_ok:
+                ctx.pending_whole_block_drafts.append(
+                    (str(rid), int(req_idx), int(tid), max(0, int(known_len) - 2), req_state, int(known_len), spec_slot)
+                )
+            else:
+                draft_start = time.time()
+                next_drafts = self.spec.draft_next(
+                    req_id=rid,
+                    seed_token=tid,
+                    seed_position=max(0, int(known_len) - 2),
+                    seed_hidden=seed_hidden,
+                    req_state=req_state,
+                    prefix_input_ids=prefix_input_ids,
+                    prefix_hidden_states=prefix_hidden_states,
+                    prefix_position_ids=prefix_position_ids,
+                    row_pos=int(req_idx),
+                )
+                ctx.step_perf.spec_draft_time += time.time() - draft_start
+
+        clamped_known = min(known_len, self.max_model_len)
+        self.sequence_buffer.num_tokens_no_spec[req_idx] = clamped_known
+        self.sequence_buffer.num_tokens[req_idx] = clamped_known
+        self._write_drafts_to_buffer(req_idx, known_len, next_drafts)
+        if ctx.hidden_states_by_req is not None and seed_hidden is not None:
+            ctx.hidden_states_by_req[rid] = seed_hidden
+        if ctx.accepted_spec_tokens_by_req is not None:
+            ctx.accepted_spec_tokens_by_req.setdefault(rid, 0)
+        return next_drafts
+
+    def _flush_deferred_draft_batches(
+        self,
+        *,
+        early_draft_batches: list[tuple[dict, dict]],
+        fused_draft_batches: list[tuple[dict[str, list[int]], dict]],
+        pending_batched_drafts: list[tuple],
+        spec_token_ids_all: list[list[int]] | None,
+        step_perf: StepPerfAccumulator,
+    ) -> None:
+        """Read back and scatter all deferred pooled/fused/batched drafts into ``sequence_buffer`` and output slots."""
+        if spec_token_ids_all is None:
+            return
+
+        def _scatter(batch_drafts: dict[str, list[int]], items) -> None:
+            for rid, req_idx, known_len, spec_idx in items:
+                next_drafts = batch_drafts.get(rid, [])
+                self._write_drafts_to_buffer(req_idx, known_len, next_drafts)
+                spec_token_ids_all[spec_idx] = next_drafts
+
+        if early_draft_batches or fused_draft_batches:
+            t0 = time.time()
+            resolved = [
+                *((self.spec.finish_batched_draft(h), by_rid) for h, by_rid in early_draft_batches),
+                *fused_draft_batches,
+            ]
+            for batch_drafts, by_rid in resolved:
+                _scatter(batch_drafts, ((rid, *e) for rid, e in by_rid.items() if len(e) == 3))
+            step_perf.spec_draft_time += time.time() - t0
+        if pending_batched_drafts:
+            t0 = time.time()
+            batched = self.spec.draft_next_batched(
+                [(r, i, st, sp, sh) for (r, i, st, sp, sh, *_) in pending_batched_drafts]
+            )
+            _scatter(batched, ((r, i, kl, si) for (r, i, _st, _sp, _sh, _rs, kl, si) in pending_batched_drafts))
+            step_perf.spec_draft_time += time.time() - t0
+
+    def _build_runner_output(
+        self,
+        *,
+        req_ids: list[str] | None = None,
+        req_id_to_out_index: dict[str, int] | None = None,
+        req_id_to_row_index: dict[str, int] | None = None,
+        sampled_token_ids: list[list[int]] | None = None,
+        spec_token_ids: list[list[int]] | None = None,
+        logprobs: LogprobsLists | None = None,
+        token_logprobs: dict[str, float] | None = None,
+        accepted_spec_tokens_by_req: dict[str, int] | None = None,
+        hidden_states_by_req: dict[str, typing.Any] | None = None,
+        materialize_spec_views: bool = False,
+        empty: bool = False,
+    ) -> ModelRunnerOutput:
+        """Assemble a :class:`ModelRunnerOutput`, materializing packed spec views on host when synchronous."""
+        if empty:
             return ModelRunnerOutput(
                 req_ids=[],
                 req_id_to_index={},
@@ -3925,6 +3187,78 @@ class eSurgeRunner:
                 finished_recving=None,
                 num_nans_in_logits=None,
             )
+        rids = req_ids or []
+        spec_emitted, spec_drafts = self._spec_output_views()[0], getattr(self.spec, "last_spec_drafts", None)
+        if materialize_spec_views:
+            spec_emitted, spec_drafts = _host_packed_rows(spec_emitted), _host_packed_rows(spec_drafts)
+        return ModelRunnerOutput(
+            req_ids=rids,
+            req_id_to_index=req_id_to_out_index or {},
+            req_id_to_row_index=req_id_to_row_index or {},
+            sampled_token_ids=sampled_token_ids if sampled_token_ids is not None else [],
+            spec_token_ids=spec_token_ids,
+            logprobs=logprobs,
+            prompt_logprobs_dict={rid: None for rid in rids},
+            finished_sending=None,
+            finished_recving=None,
+            token_logprobs=token_logprobs,
+            num_accepted_spec_tokens=accepted_spec_tokens_by_req,
+            hidden_states=hidden_states_by_req,
+            spec_emitted=spec_emitted,
+            spec_drafts=spec_drafts,
+        )
+
+    def _execute_model_impl(
+        self,
+        scheduler_output: SchedulerOutput,
+        *,
+        return_async_output: bool = False,
+    ) -> ModelRunnerOutput | _AsyncExecutionHandle:
+        """Execute scheduled requests across windows, handling state sync, VLM, speculation, and overlap output."""
+        execution_start_time = time.time()
+        updating_states_start = time.time()
+        layout_version_before = self.sequence_buffer.layout_version
+        prev_recurrent_row_owner = (
+            list(self.sequence_buffer.req_ids) if self._plain_recurrent_row_sync_enabled() else None
+        )
+        self._update_states(scheduler_output)
+        self.spec.on_states_applied(scheduler_output)
+        if self.drafter is not None and return_async_output and not self._can_defer_spec_step(scheduler_output):
+            return_async_output = False
+        updating_states_time = time.time() - updating_states_start
+        step_prefill_tokens, step_decode_tokens = self._phase_token_split(scheduler_output)
+
+        prev_async_start = time.time()
+        pending_pre_async_results = self._pre_async_results
+        self._pre_async_results = None
+        pre_async_repair_pending = pending_pre_async_results is not None
+        prev_async_time = time.time() - prev_async_start
+
+        dp_size = int(getattr(self.metadata, "data_parallel_size", 1) or 1)
+        if self.sequence_buffer.num_reqs > 1:
+            if dp_size <= 1:
+                self._reorder_decode_first(scheduler_output)
+            else:
+                self._reorder_decode_first_per_shard(scheduler_output, dp_size)
+
+        if self.sequence_buffer.layout_version != layout_version_before:
+            self.executor_manager.invalidate_sampler_penalty_state(
+                self.sequence_buffer.token_ids, self.sequence_buffer.num_tokens
+            )
+            self._sync_recurrent_rows(
+                prev_recurrent_row_owner,
+                set(scheduler_output.finished_req_ids) | set(scheduler_output.preempted_req_ids),
+            )
+        if self.drafter is not None:
+            self._spec_recorded_this_step = False
+            self.spec.last_spec_emitted = self.spec.last_spec_accepted = self.spec.last_spec_drafts = None
+            self.spec.sync_penalty_counts(scheduler_output)
+        self._apply_recurrent_snapshot_restores(scheduler_output)
+
+        if not scheduler_output.total_num_scheduled_tokens:
+            if pending_pre_async_results is not None and pre_async_repair_pending:
+                self._modify_prev_results(pending_pre_async_results)
+            return self._build_runner_output(empty=True)
 
         can_defer_async_output = (
             self.drafter is None
@@ -3935,11 +3269,6 @@ class eSurgeRunner:
         if self.drafter is not None and return_async_output and not callable(getattr(self.drafter, "spec_step", None)):
             raise ValueError("This drafter requires synchronous scheduling because it has no spec_step program.")
         if self.drafter is not None:
-            # Dynamic speculative-token scheduling: resolve the step's draft
-            # budget ONCE from the live concurrency and any engine-core verify
-            # budget (`num_draft_tokens_next >= 0`). Verification of
-            # ALREADY-scheduled drafts is unaffected; only how many new drafts
-            # this step proposes changes.
             scheduled_k_next = getattr(scheduler_output, "num_draft_tokens_next", -1)
             self.spec.resolve_step_draft_budget(
                 len(scheduler_output.num_scheduled_tokens),
@@ -3947,134 +3276,55 @@ class eSurgeRunner:
                     None if scheduled_k_next is None or int(scheduled_k_next) < 0 else int(scheduled_k_next)
                 ),
             )
-        start_index = 0
-        total_step_time = 0.0
-        total_post_proc_time = 0.0
+
+        step_perf = StepPerfAccumulator()
+        self._spec_suffix_time_acc = 0.0
+        self._spec_replay_time_acc = 0.0
 
         req_ids_all: list[str] = []
         sampled_token_ids_all: list[list[int]] = []
-        # Output index -> tokens of a verify row the host settled this step (accepted drafts plus one). Their buffer
-        # rows and output lists are already final, so a deferred output reports them verbatim and skips placeholders.
         host_emitted_by_out: dict[int, list[int]] = {}
         spec_token_ids_all: list[list[int]] | None = [] if self.drafter is not None else None
         accepted_spec_tokens_by_req: dict[str, int] | None = {} if self.drafter is not None else None
         hidden_states_by_req: dict[str, typing.Any] | None = {} if self.drafter is not None else None
         token_logprobs: dict[str, float] = {}
-        logprob_payloads: dict[str, tuple[typing.Any, typing.Any, typing.Any]] = {}
+        logprob_payloads: dict[str, tuple[typing.Any, typing.Any, typing.Any] | _BatchedLogprobRow] = {}
         requested_logprobs = {rid for rid, state in self.requests.items() if state.sampling_params.logprobs is not None}
         async_windows: list[AsyncWindowResult] = []
         sync_finalize_entries: list[tuple[CachedRequestState | None, int | None, int | None]] = []
-
-        # Window-level perf aggregation (a single scheduler step can span multiple windows).
-        num_windows = 0
-        total_exec_time = 0.0
-        total_sample_time = 0.0
-        total_prep_time = 0.0
-        total_prep_host_time = 0.0
-        total_prep_put_time = 0.0
-        total_prep_extra_put_time = 0.0
-        total_prep_batch_metadata_time = 0.0
-        total_prep_handoff_time = 0.0
-        total_prep_sampler_window_time = 0.0
-        total_prep_ensure_variants_time = 0.0
-        total_prep_pack_inputs_time = 0.0
-        total_execute_overhead_time = 0.0
-        total_model_enqueue_time = 0.0
-        total_sampler_enqueue_time = 0.0
-        total_greedy_argmax_time = 0.0
-        total_greedy_argmax_fastpath = 0
-        total_logits_wait_time = 0.0
-        total_exec_enqueue_time = 0.0
-        total_exec_wait_time = 0.0
-        total_sampler_wait_time = 0.0
-        total_pp_stage_dispatch_time = 0.0
-        total_pp_queue_wait_time = 0.0
-        total_pp_stage_launches = 0
-        total_pp_stage_compute_time = 0.0
-        total_pp_stage_max_time = 0.0
-        total_pp_prepare_time = 0.0
-        total_pp_submit_time = 0.0
-        total_pp_assemble_time = 0.0
-        total_pp_backbone_time = 0.0
-        total_pp_combine_time = 0.0
-        total_pp_lm_head_time = 0.0
-        total_pp_sampler_enqueue_time = 0.0
-        total_pp_microbatch_scratch_time = 0.0
-        total_pp_microbatch_metadata_time = 0.0
-        total_pp_microbatch_handoff_time = 0.0
-        total_pp_sampler_window_time = 0.0
-        total_pp_ensure_variants_time = 0.0
-        pp_stage_times_by_index: dict[int, float] = {}
-        pp_stage_submit_times_by_index: dict[int, float] = {}
-        pp_stage_assemble_times_by_index: dict[int, float] = {}
-        pp_stage_execute_times_by_index: dict[int, float] = {}
-        total_runner_host_time = 0.0
-        total_async_copy_enqueue_time = 0.0
-        total_token_materialize_time = 0.0
-        total_spec_project_time = 0.0
-        total_spec_argmax_sync_time = 0.0
-        total_spec_meta_time = 0.0
-        total_spec_emit_write_time = 0.0
-        total_spec_draft_time = 0.0
-        self._spec_suffix_time_acc = 0.0
-        self._spec_replay_time_acc = 0.0
-        total_spec_commit_time = 0.0
-        # Greedy inline-MTP requests collected during the window loop(s) for ONE
-        # post-loop batched draft pass, instead of ``N`` per-request drafts. Each
-        # entry: (req_id, req_idx, seed_token, seed_position, seed_hidden, req_state,
-        # known_len, spec_idx). See ``DrafterSpeculation.draft_next_batched``.
         pending_batched_drafts: list[tuple] = []
-        # Early-dispatched batched drafts, one (handle, writeback-map) per
-        # window; read back after the emission loop (see the pre-pass block).
         early_draft_batches: list[tuple[dict, dict]] = []
-        # Fused draft-in-verify results, one (host drafts-by-rid, writeback-map)
-        # per window; the drafts are already host lists (the fused program's
-        # single readback returned them with the argmaxes), so the post-loop
-        # writeback needs no strategy readback call.
         fused_draft_batches: list[tuple[dict[str, list[int]], dict]] = []
-        # Engage the batched pool draft when >= 2 spec-active requests are verified this
-        # step, or for a single request when no replay rollback follows the verify (see
-        # ``_single_ok`` below). The pooled pass runs all k draft forwards as one jitted
-        # program; the per-request path issues k separate dispatches. When a replay
-        # rollback (DSpark ``rolls_back_cache`` or exact recurrent replay) follows, the
-        # pooled pass would be reordered relative to that replay, so a single request
-        # keeps the in-loop per-request path there. (For >= 2 the pooled forward's
-        # batched matmul differs from N separate matmuls by ~1 ULP, the same near-tie
-        # sensitivity any batched-decode inference engine has.)
-        step_batch_candidate_count = 0
-        if self.drafter is not None and scheduler_output.scheduled_spec_decode_tokens:
-            for _spec_rid, _spec_toks in scheduler_output.scheduled_spec_decode_tokens.items():
-                if _spec_toks and self.spec.can_batch_draft(self.requests.get(_spec_rid)):
-                    step_batch_candidate_count += 1
-        # A single request also takes the pooled path when no replay rollback follows the verify (candidate-row
-        # commits are deferred into the next forward, so the draft pass is not reordered against a replay): its k
-        # forwards then run as ONE jitted program instead of k separate per-token draft dispatches.
-        _single_ok = not bool(getattr(self.spec, "rolls_back_cache", False)) and not self.spec_decode_recurrent_replay
-        step_allows_batch = step_batch_candidate_count >= (1 if _single_ok else 2)
-        # A request the step leaves without drafts to verify (its first window after prefill, or a window that
-        # drafted nothing) drafts through the same pooled program, under the same gate counted over every
-        # batch-draftable request of the step, instead of a per-request prefix draft compiled per prompt length.
-        step_pool_candidate_count = 0
-        if self.drafter is not None:
-            step_pool_candidate_count = sum(
-                1
-                for _pool_rid in scheduler_output.num_scheduled_tokens
-                if self.spec.can_batch_draft(self.requests.get(_pool_rid))
-            )
-        first_window_pool_ok = step_pool_candidate_count >= (1 if _single_ok else 2)
-        token_buckets_used: set[int] = set()
-        req_buckets_used: set[int] = set()
         request_seq_lens: list[tuple[int, int, CachedRequestState, int]] = []
         discard_sampled_tokens_req_indices: list[int] = []
+
+        single_ok = not bool(getattr(self.spec, "rolls_back_cache", False)) and not self.spec_decode_recurrent_replay
+        min_batch = 1 if single_ok else 2
+        step_batch_candidate_count = (
+            sum(
+                1
+                for rid, toks in scheduler_output.scheduled_spec_decode_tokens.items()
+                if toks and self.spec.can_batch_draft(self.requests.get(rid))
+            )
+            if (self.drafter is not None and scheduler_output.scheduled_spec_decode_tokens)
+            else 0
+        )
+        step_allows_batch = step_batch_candidate_count >= min_batch
+        step_pool_candidate_count = (
+            sum(1 for rid in scheduler_output.num_scheduled_tokens if self.spec.can_batch_draft(self.requests.get(rid)))
+            if self.drafter is not None
+            else 0
+        )
+        first_window_pool_ok = step_pool_candidate_count >= min_batch
 
         is_vlm_model = self._model_uses_vlm_inputs()
         uses_mrope_model = is_vlm_model and model_uses_mrope(self.model)
         step_needs_sync_vlm = self._step_requires_sync_vlm_or_side_inputs(scheduler_output) if is_vlm_model else False
 
+        start_index = 0
         while start_index < self.sequence_buffer.num_slots:
             host_start = time.time()
-            num_reqs_total = self.sequence_buffer.num_slots
-            window_stop_index = min(num_reqs_total, start_index + self.num_reqs_max_model_len)
+            window_stop_index = min(self.sequence_buffer.num_slots, start_index + self.num_reqs_max_model_len)
             (
                 window_row_indices,
                 req_ids_window,
@@ -4092,24 +3342,19 @@ class eSurgeRunner:
                 start_index = next_start_index
                 continue
 
-            original_scheduled_list = [int(n) for n in scheduled_list]
-            model_scheduled_list = list(original_scheduled_list)
+            model_scheduled_list = [int(n) for n in scheduled_list]
             total_scheduled = sum(model_scheduled_list)
             token_bucket_target = total_scheduled
             if self._uses_spmd_dp():
-                dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
-                rows_per_rank = int(self.num_reqs_max_model_len) // dp_size
-                rank_scheduled_tokens = [0] * dp_size
-                for row_pos, scheduled_tokens in enumerate(model_scheduled_list):
-                    global_row = int(window_row_indices[row_pos])
-                    rank = min(max(global_row, 0) // rows_per_rank, dp_size - 1)
-                    rank_scheduled_tokens[rank] += int(scheduled_tokens)
-                peak_rank_scheduled = max(rank_scheduled_tokens) if rank_scheduled_tokens else 0
-                token_bucket_target = peak_rank_scheduled * dp_size
-            # Select optimal bucket for current batch size
-            # This determines which compiled function to use
-            current_bucket = self._get_current_bucket(num_reqs)
-            padded_num_reqs = current_bucket  # Use bucket size for compilation lookup
+                dp_eff = max(1, dp_size)
+                rows_per_rank = int(self.num_reqs_max_model_len) // dp_eff
+                rank_tokens = [0] * dp_eff
+                for row_pos, count in enumerate(model_scheduled_list):
+                    rank = min(max(int(window_row_indices[row_pos]), 0) // rows_per_rank, dp_eff - 1)
+                    rank_tokens[rank] += int(count)
+                token_bucket_target = (max(rank_tokens) if rank_tokens else 0) * dp_eff
+
+            padded_num_reqs = self._get_current_bucket(num_reqs)
             num_tokens_static = int(
                 self.window_planner.get_token_bucket(
                     token_bucket_target, active_buckets=self.num_tokens_paddings, request_bucket=padded_num_reqs
@@ -4121,226 +3366,89 @@ class eSurgeRunner:
             req_num_tokens_np = self._req_num_tokens_cpu
             window_row_indices_cpu = self._window_row_indices_cpu
             recurrent_slot_indices_cpu = self._window_recurrent_slot_indices_cpu
-            if num_reqs > 0:
-                scheduled_full_cpu = self._scheduled_full_cpu
-                scheduled_full_cpu.fill(0)
-                scheduled_full_cpu[: len(model_scheduled_list)] = model_scheduled_list
+            for buf in (scheduled_full_cpu, req_num_tokens_np, window_row_indices_cpu, recurrent_slot_indices_cpu):
+                buf.fill(0)
+            scheduled_full_cpu[:num_reqs] = model_scheduled_list
+            req_num_tokens_np[:num_reqs] = self.sequence_buffer.num_tokens[window_row_indices]
+            active_mask_full_cpu.fill(False)
+            active_mask_full_cpu[:num_reqs] = [rid is not None for rid in req_ids_window]
+            window_row_indices_cpu[:num_reqs] = window_row_indices
+            slot_by_req, dp_rank_by_req = self.slot_pool.slot_by_req, self.slot_pool.dp_rank_by_req
+            for row_pos, rid in enumerate(req_ids_window):
+                if rid is None:
+                    continue
+                slot = slot_by_req.get(str(rid))
+                if slot is None:
+                    if self._uses_spmd_dp():
+                        rank = dp_rank_by_req.get(str(rid))
+                        if rank is None:
+                            rank = min(
+                                max(int(window_row_indices[row_pos]), 0) // self.slot_pool.rows_per_dp_rank(),
+                                dp_size - 1,
+                            )
+                        slot = self.slot_pool.assign_slot(str(rid), int(rank))
+                    elif self.slot_pool.is_enabled():
+                        slot = self.slot_pool.assign_slot(str(rid), None)
+                    else:
+                        slot = int(window_row_indices[row_pos])
+                recurrent_slot_indices_cpu[row_pos] = int(slot)
+            if host_payload_broadcast_needed(self.host_payloads_replicated):
+                req_num_tokens_np = multihost_utils.broadcast_one_to_all(req_num_tokens_np)
 
-                # Packed view of the per-request target lengths for the current window.
-                # Avoid per-step dict lookups; SequenceBuffer keeps this aligned with its ordering.
-                req_num_tokens_np.fill(0)
-                req_num_tokens_np[:num_reqs] = self.sequence_buffer.num_tokens[window_row_indices]
-
-                active_mask_full_cpu = self._active_mask_full_cpu
-                active_mask_full_cpu.fill(False)
-                for i, rid in enumerate(req_ids_window):
-                    if rid is not None:
-                        active_mask_full_cpu[i] = True
-
-                window_row_indices_cpu.fill(0)
-                window_row_indices_cpu[:num_reqs] = window_row_indices
-
-                recurrent_slot_indices_cpu.fill(0)
-                for row_pos, rid in enumerate(req_ids_window):
-                    if rid is None:
-                        continue
-                    slot = self._recurrent_slot_by_req.get(str(rid))
-                    if slot is None:
-                        if self._uses_spmd_dp():
-                            rank = self._request_dp_rank_by_req.get(str(rid))
-                            if rank is None:
-                                rows_per_rank = self._recurrent_rows_per_dp_rank()
-                                rank = min(max(int(window_row_indices[row_pos]), 0) // rows_per_rank, dp_size - 1)
-                            slot = self._assign_recurrent_slot(str(rid), int(rank))
-                        elif self.slot_pool.is_enabled():
-                            slot = self._assign_recurrent_slot(str(rid), None)
-                        else:
-                            slot = int(window_row_indices[row_pos])
-                    recurrent_slot_indices_cpu[row_pos] = int(slot)
-
-                if host_payload_broadcast_needed(self.host_payloads_replicated):
-                    req_num_tokens_np = multihost_utils.broadcast_one_to_all(req_num_tokens_np)
-
-            mrope_position_ids_cpu: np.ndarray | None = None
-            prefill_embeds_cpu: np.ndarray | None = None
-            prefill_embeds_mask_cpu: np.ndarray | None = None
-            visual_pos_masks_cpu = None
-            deepstack_visual_embeds_cpu = None
+            prefill_embeds_cpu = prefill_embeds_mask_cpu = mrope_position_ids_cpu = None
+            visual_pos_masks_cpu = deepstack_visual_embeds_cpu = None
             if is_vlm_model:
+                vlm_buffers = self._get_vlm_cpu_buffers(
+                    num_tokens_static=num_tokens_static, uses_mrope_model=uses_mrope_model
+                )
+                if step_needs_sync_vlm:
+                    token_offsets, _ = self.token_offsets_for_window(
+                        scheduled_list=model_scheduled_list,
+                        window_row_indices=window_row_indices,
+                        num_tokens_static=num_tokens_static,
+                    )
+                    pack_vlm_window_buffers(
+                        cpu_buffers=vlm_buffers,
+                        uses_mrope_model=uses_mrope_model,
+                        req_ids_window=req_ids_window,
+                        window_row_indices=window_row_indices,
+                        model_scheduled_list=model_scheduled_list,
+                        requests=self.requests,
+                        num_computed_tokens=self.sequence_buffer.num_computed_tokens,
+                        token_offsets=token_offsets,
+                        precompute_fn=self._precompute_vlm_prefill,
+                    )
                 (
                     prefill_embeds_cpu,
                     prefill_embeds_mask_cpu,
                     mrope_position_ids_cpu,
                     visual_pos_masks_cpu,
                     deepstack_visual_embeds_cpu,
-                ) = self._get_vlm_cpu_buffers(
-                    num_tokens_static=num_tokens_static,
-                    uses_mrope_model=uses_mrope_model,
-                )
-                if step_needs_sync_vlm:
-                    # Precompute per-request VLM prompt embeddings outside the compiled step.
-                    for rid in req_ids_window:
-                        if rid is None:
-                            continue
-                        req_state = self.requests.get(rid)
-                        if req_state is None:
-                            continue
-                        if req_state.has_vision and not req_state.vision_processed:
-                            self._precompute_vlm_prefill(req_state)
+                ) = vlm_buffers
 
-                    token_offsets, _ = self.token_offsets_for_window(
-                        scheduled_list=model_scheduled_list,
-                        window_row_indices=window_row_indices,
-                        num_tokens_static=num_tokens_static,
-                    )
-                    # Embeddings/masks are token-aligned and rank-padded, but the
-                    # model's DeepStack contract is a globally compact residual
-                    # table indexed by the flattened mask's cumulative visual count.
-                    # Visit requests in packed token order, not scheduler order, so
-                    # empty ranks and reordered windows cannot insert residual gaps.
-                    visual_off = 0
-                    for req_idx in np.argsort(token_offsets, kind="stable"):
-                        rid = req_ids_window[req_idx]
-                        off = int(token_offsets[req_idx])
-                        n = int(model_scheduled_list[req_idx])
-                        if n <= 0:
-                            continue
-
-                        req_state = self.requests.get(rid)
-                        global_row_index = int(window_row_indices[req_idx])
-                        start_tok = int(self.sequence_buffer.num_computed_tokens[global_row_index])
-                        end_tok = start_tok + n
-
-                        if uses_mrope_model and mrope_position_ids_cpu is not None:
-                            # mRoPE position ids: use precomputed prompt indices when available, otherwise
-                            # fall back to a constant delta-adjusted 1D position broadcast.
-                            if (
-                                req_state is not None
-                                and req_state.prefill_position_ids is not None
-                                and start_tok < req_state.num_prompt_tokens
-                            ):
-                                prompt_end = min(end_tok, req_state.num_prompt_tokens)
-                                prompt_n = int(prompt_end - start_tok)
-                                if prompt_n > 0:
-                                    mrope_position_ids_cpu[:, off : off + prompt_n] = req_state.prefill_position_ids[
-                                        :, start_tok:prompt_end
-                                    ]
-
-                                if prompt_n < n:
-                                    delta = 0
-                                    if req_state.prefill_rope_deltas is not None:
-                                        delta = int(np.asarray(req_state.prefill_rope_deltas).reshape(-1)[0])
-                                    idxs = np.arange(start_tok + prompt_n, end_tok, dtype=np.int32) + np.int32(delta)
-                                    mrope_position_ids_cpu[:, off + prompt_n : off + n] = np.broadcast_to(
-                                        idxs[None, :], (3, idxs.shape[0])
-                                    )
-                            else:
-                                delta = 0
-                                if req_state is not None and req_state.prefill_rope_deltas is not None:
-                                    delta = int(np.asarray(req_state.prefill_rope_deltas).reshape(-1)[0])
-                                idxs = np.arange(start_tok, end_tok, dtype=np.int32) + np.int32(delta)
-                                mrope_position_ids_cpu[:, off : off + n] = np.broadcast_to(idxs[None, :], (3, n))
-
-                        # Embedding overrides: use precomputed prompt embeddings when available.
-                        if (
-                            prefill_embeds_cpu is not None
-                            and prefill_embeds_mask_cpu is not None
-                            and req_state is not None
-                            and req_state.prefill_inputs_embeds is not None
-                            and start_tok < req_state.num_prompt_tokens
-                        ):
-                            prompt_end = min(end_tok, req_state.num_prompt_tokens)
-                            prompt_n = int(prompt_end - start_tok)
-                            if prompt_n > 0:
-                                prefill_embeds_cpu[off : off + prompt_n] = req_state.prefill_inputs_embeds[
-                                    start_tok:prompt_end
-                                ]
-                                prefill_embeds_mask_cpu[off : off + prompt_n] = True
-
-                                if visual_pos_masks_cpu is not None and req_state.prefill_visual_pos_masks is not None:
-                                    mask_slice = req_state.prefill_visual_pos_masks[start_tok:prompt_end]
-                                    visual_pos_masks_cpu[off : off + prompt_n] = mask_slice
-
-                                    num_before = int(req_state.prefill_visual_pos_masks[:start_tok].sum())
-                                    num_in = int(mask_slice.sum())
-                                    if (
-                                        uses_mrope_model
-                                        and num_in
-                                        and deepstack_visual_embeds_cpu is not None
-                                        and req_state.prefill_deepstack_visual_embeds is not None
-                                    ):
-                                        ds_list = req_state.prefill_deepstack_visual_embeds
-                                        for layer_idx, buf in enumerate(deepstack_visual_embeds_cpu):
-                                            if layer_idx >= len(ds_list):
-                                                break
-                                            buf[visual_off : visual_off + num_in] = ds_list[layer_idx][
-                                                num_before : num_before + num_in
-                                            ]
-                                        visual_off += num_in
-
-            _pt_group_idx = self._get_full_attention_page_table_index()
-            page_table_cpu = self.sequence_buffer.page_table[_pt_group_idx].get_cpu_tensor()
-            page_table_version = getattr(self.sequence_buffer.page_table[_pt_group_idx], "cpu_version", None)
-
-            # Preflight check: surface req_id + row details for DP-local page mismatches
-            # only when the page table actually changed (skipping redundant 256-row scans on steady decode steps).
-            if dp_size > 1 and (
-                page_table_version is None
-                or page_table_version != getattr(self, "_last_checked_dp_page_table_version", None)
-            ):
-                self._last_checked_dp_page_table_version = page_table_version
-                total_pages = int(getattr(self.metadata, "num_pages", 0) or 0)
-                page_size = max(1, int(getattr(self.metadata, "page_size", 1)))
-                pages_per_shard_opt = pages_per_dp_shard(total_pages, dp_size)
-                if pages_per_shard_opt is not None and self.num_reqs_max_model_len % dp_size == 0:
-                    rows_per_shard = self.num_reqs_max_model_len // dp_size
-                    pages_per_shard = int(pages_per_shard_opt)
-                    for local_req_idx in range(num_reqs):
-                        req_id_dbg = req_ids_window[local_req_idx]
-                        if req_id_dbg is None or int(model_scheduled_list[local_req_idx]) <= 0:
-                            continue
-                        global_row_index = int(window_row_indices[local_req_idx])
-                        seq_len = int(self.sequence_buffer.num_computed_tokens[global_row_index]) + int(
-                            model_scheduled_list[local_req_idx]
-                        )
-                        if seq_len <= 0:
-                            continue
-                        page_cnt = min((seq_len + page_size - 1) // page_size, int(page_table_cpu.shape[1]))
-                        row = np.asarray(page_table_cpu[global_row_index, :page_cnt], dtype=np.int32)
-                        row = row[row != 0]
-                        if row.size == 0:
-                            continue
-                        global_req_idx = global_row_index
-                        req_shard = min(global_req_idx // rows_per_shard, dp_size - 1)
-                        page_lo, page_hi = dp_shard_page_bounds(req_shard, pages_per_shard)
-                        invalid = row[(row < page_lo) | (row >= page_hi)]
-                        if invalid.size:
-                            logger.error(
-                                "Pre-execute DP-local mismatch: row=%s req_id=%s req_shard=%s range=[%s, %s) "
-                                "sample_bad_page=%s pages_preview=%s scheduled=%s computed=%s",
-                                local_req_idx,
-                                req_id_dbg,
-                                req_shard,
-                                page_lo,
-                                page_hi,
-                                int(invalid[0]),
-                                row[:8].tolist(),
-                                int(model_scheduled_list[local_req_idx]),
-                                int(self.sequence_buffer.num_computed_tokens[global_row_index]),
-                            )
-                            break
+            pt_group_idx = self._get_full_attention_page_table_index()
+            page_table_cpu = self.sequence_buffer.page_table[pt_group_idx].get_cpu_tensor()
+            page_table_version = getattr(self.sequence_buffer.page_table[pt_group_idx], "cpu_version", None)
+            self._check_dp_page_table_preflight(
+                dp_size=dp_size,
+                page_table_cpu=page_table_cpu,
+                page_table_version=page_table_version,
+                num_reqs=num_reqs,
+                req_ids_window=req_ids_window,
+                model_scheduled_list=model_scheduled_list,
+                window_row_indices=window_row_indices,
+            )
 
             device_token_handoff: DeviceInputTokenHandoff | None = None
             if pending_pre_async_results is not None and pre_async_repair_pending:
-                can_delay_repair = self._can_delay_async_result_repair(
+                if self._can_delay_async_result_repair(
                     scheduler_output=scheduler_output,
                     return_async_output=return_async_output,
                     is_vlm_model=is_vlm_model,
                     frequency_penalties_cpu=self.sequence_buffer.frequency_penalties,
                     presence_penalties_cpu=self.sequence_buffer.presence_penalties,
                     repetition_penalties_cpu=self.sequence_buffer.repetition_penalties,
-                )
-                if can_delay_repair:
+                ):
                     device_token_handoff = self._build_device_token_handoff(
                         pre_results=pending_pre_async_results,
                         req_ids_window=req_ids_window,
@@ -4374,91 +3482,50 @@ class eSurgeRunner:
                 page_table_version=page_table_version,
                 row_indices=window_row_indices if packed_window_rows else None,
             )
-            # Built after the async repair above so host token history is final; ``None`` for models that do not
-            # declare ``esurge_side_input_specs``.
-            model_side_inputs_cpu = None
-            if model_has_side_inputs(self.model):
-                model_side_inputs_cpu = self._build_model_side_inputs(
+            model_side_inputs_cpu = (
+                self._build_model_side_inputs(
                     req_ids_window=req_ids_window,
                     scheduled_list=model_scheduled_list,
                     window_row_indices=window_row_indices,
                     num_tokens_static=num_tokens_static,
                 )
-
-            total_runner_host_time += time.time() - host_start
-            spec_decode_active_window = self.drafter is not None and bool(scheduler_output.scheduled_spec_decode_tokens)
-            spec_window_needs_snapshot = bool(
-                spec_decode_active_window
-                # ``or`` is commutative here; put the O(1) flag first so the
-                # O(num_layers) ``cache_replay_required()`` view scan is skipped
-                # every step whenever recurrent candidate rows are in use.
-                and (self.spec_decode_recurrent_candidates or self.spec.cache_replay_required())
+                if model_has_side_inputs(self.model)
+                else None
             )
-            if (
-                spec_window_needs_snapshot
-                and self.spec_decode_recurrent_candidates
-                and not self.spec_decode_recurrent_replay
-                # Only caches that actually carry candidate rows can commit without the snapshot. KDA layers
-                # (Kimi-Linear / GLM-5-Next) enable recurrent candidates by layer type but own no candidate rows,
-                # so their rejected drafts are rolled back by snapshot + replay and the snapshot must be kept.
-                and self.spec.recurrent_candidate_count() > 0
-            ):
-                # Steady-state candidate fast path: the pre-step recurrent
-                # snapshot exists only to feed the replay fallbacks
-                # (``replay_prefix_sample`` / ``commit_cache_replay``). Those
-                # can only trigger when (a) full hidden rows do NOT cover the
-                # window, or (b) a spec request schedules more than one real
-                # token (the in-model spec lane is skipped, so the candidate
-                # commit cannot cover the accepted prefix). In the steady
-                # decode state — every spec request schedules exactly
-                # 1 real + k draft tokens and the window bucket returns full
-                # hidden — the commit always succeeds and the snapshot is a
-                # dead full-pool copy of every recurrent layer, every step.
-                # Skip it; any window violating the conditions keeps it.
-                _full_hidden_ok = int(num_tokens_static) <= int(
-                    getattr(self.executor_manager, "full_hidden_state_max_tokens", 0) or 0
-                )
-                _snapshot_needed = not _full_hidden_ok
-                if not _snapshot_needed:
-                    for _row_pos, _rid in enumerate(req_ids_window):
-                        if _rid is None:
-                            continue
-                        _specs = scheduler_output.scheduled_spec_decode_tokens.get(_rid, [])
-                        if not _specs or any(int(_t) < 0 for _t in _specs):
-                            continue
-                        _real = int(model_scheduled_list[_row_pos]) - len(_specs)
-                        if _real != 1:
-                            _snapshot_needed = True
-                            break
-                spec_window_needs_snapshot = _snapshot_needed
+            step_perf.runner_host_time += time.time() - host_start
+
+            spec_decode_active_window = self.drafter is not None and bool(scheduler_output.scheduled_spec_decode_tokens)
+            spec_window_needs_snapshot = self._should_snapshot_recurrent_for_spec(
+                spec_decode_active_window=spec_decode_active_window,
+                num_tokens_static=num_tokens_static,
+                req_ids_window=req_ids_window,
+                model_scheduled_list=model_scheduled_list,
+                scheduled_spec=scheduler_output.scheduled_spec_decode_tokens,
+            )
             pre_step_kv_pages = (
                 snapshot_recurrent_state(self.executor_manager.kv_pages) if spec_window_needs_snapshot else None
             )
-            window_token_offsets = np.zeros((len(model_scheduled_list),), dtype=np.int32)
-            if self.drafter is not None and model_scheduled_list:
-                running_off = 0
-                for _i, _n in enumerate(model_scheduled_list):
-                    window_token_offsets[_i] = running_off
-                    running_off += int(_n)
+            window_token_offsets = (
+                np.cumsum([0, *model_scheduled_list[:-1]], dtype=np.int32)
+                if (self.drafter is not None and model_scheduled_list)
+                else np.zeros((num_reqs,), dtype=np.int32)
+            )
             spec_recurrent_commit_cpu = None
             applied_pending_commit_req_ids: list[str] = []
             if self.spec_decode_recurrent_candidates:
                 spec_recurrent_commit_cpu = self._spec_recurrent_commit_cpu
                 spec_recurrent_commit_cpu.fill(0)
-                for _row_pos, _rid in enumerate(req_ids_window):
-                    if _rid is None:
+                for row_pos, rid in enumerate(req_ids_window):
+                    if rid is None:
                         continue
-                    _prefix = self._pending_spec_recurrent_commit_by_req.get(str(_rid))
-                    if _prefix is None or int(_prefix) <= 0:
-                        continue
-                    spec_recurrent_commit_cpu[0, int(_row_pos)] = 1
-                    spec_recurrent_commit_cpu[1, int(_row_pos)] = int(_prefix)
-                    applied_pending_commit_req_ids.append(str(_rid))
+                    prefix = self._pending_spec_recurrent_commit_by_req.get(str(rid))
+                    if prefix is not None and int(prefix) > 0:
+                        spec_recurrent_commit_cpu[0, int(row_pos)] = 1
+                        spec_recurrent_commit_cpu[1, int(row_pos)] = int(prefix)
+                        applied_pending_commit_req_ids.append(str(rid))
+
             sampling_constraints = self._sampling_processors_for_window(
-                req_ids_window,
-                token_ids_window_cpu,
-                num_computed_tokens_window_cpu,
-                scheduled_full_cpu,
+                req_ids_window, token_ids_window_cpu, num_computed_tokens_window_cpu, scheduled_full_cpu
             )
             step_start = time.time()
             (
@@ -4508,116 +3575,37 @@ class eSurgeRunner:
             )
             if self.spec_decode_recurrent_candidates:
                 self._spec_recurrent_commit_cpu.fill(0)
-                for _rid in applied_pending_commit_req_ids:
-                    self._pending_spec_recurrent_commit_by_req.pop(str(_rid), None)
-            # Keep `pending_pre_async_results` / `pre_async_repair_pending` alive across all
-            # windows when `device_token_handoff` handled this window, so subsequent windows
-            # (`1..N`) can also build device handoffs or repair CPU state instead of feeding 0s.
+                for rid in applied_pending_commit_req_ids:
+                    self._pending_spec_recurrent_commit_by_req.pop(str(rid), None)
 
-            # account for device time (blocking already happened inside execute())
-            total_step_time += time.time() - step_start
-            num_windows += 1
-            total_exec_time += float(window_metrics.get("exec_time", 0.0))
-            total_sample_time += float(window_metrics.get("sample_time", 0.0))
-            total_prep_time += float(window_metrics.get("prep_time", 0.0))
-            total_prep_host_time += float(window_metrics.get("prep_host_time", 0.0))
-            total_prep_put_time += float(window_metrics.get("prep_put_time", 0.0))
-            total_prep_extra_put_time += float(window_metrics.get("prep_extra_put_time", 0.0))
-            total_prep_batch_metadata_time += float(window_metrics.get("prep_batch_metadata_time", 0.0))
-            total_prep_handoff_time += float(window_metrics.get("prep_handoff_time", 0.0))
-            total_prep_sampler_window_time += float(window_metrics.get("prep_sampler_window_time", 0.0))
-            total_prep_ensure_variants_time += float(window_metrics.get("prep_ensure_variants_time", 0.0))
-            total_prep_pack_inputs_time += float(window_metrics.get("prep_pack_inputs_time", 0.0))
-            total_execute_overhead_time += float(window_metrics.get("execute_overhead_time", 0.0))
-            total_model_enqueue_time += float(window_metrics.get("model_enqueue_time", 0.0))
-            total_sampler_enqueue_time += float(window_metrics.get("sampler_enqueue_time", 0.0))
-            total_greedy_argmax_time += float(window_metrics.get("greedy_argmax_time", 0.0))
-            total_greedy_argmax_fastpath += int(window_metrics.get("greedy_argmax_fastpath", 0))
-            total_logits_wait_time += float(window_metrics.get("logits_wait_time", 0.0))
-            total_exec_enqueue_time += float(window_metrics.get("exec_enqueue_time", 0.0))
-            total_exec_wait_time += float(window_metrics.get("exec_wait_time", 0.0))
-            total_sampler_wait_time += float(window_metrics.get("sampler_wait_time", 0.0))
-            total_pp_stage_dispatch_time += float(window_metrics.get("pp_stage_dispatch_time", 0.0))
-            total_pp_queue_wait_time += float(window_metrics.get("pp_queue_wait_time", 0.0))
-            total_pp_stage_launches += int(window_metrics.get("pp_stage_launches", 0))
-            total_pp_stage_compute_time += float(window_metrics.get("pp_stage_compute_time", 0.0))
-            total_pp_stage_max_time = max(
-                total_pp_stage_max_time,
-                float(window_metrics.get("pp_stage_max_time", 0.0)),
+            step_perf.add_window(
+                window_metrics,
+                step_elapsed=time.time() - step_start,
+                num_tokens_static=num_tokens_static,
+                padded_num_reqs=padded_num_reqs,
             )
-            total_pp_prepare_time += float(window_metrics.get("pp_prepare_time", 0.0))
-            total_pp_submit_time += float(window_metrics.get("pp_submit_time", 0.0))
-            total_pp_assemble_time += float(window_metrics.get("pp_assemble_time", 0.0))
-            total_pp_backbone_time += float(window_metrics.get("pp_backbone_time", 0.0))
-            total_pp_combine_time += float(window_metrics.get("pp_combine_time", 0.0))
-            total_pp_lm_head_time += float(window_metrics.get("pp_lm_head_time", 0.0))
-            total_pp_sampler_enqueue_time += float(window_metrics.get("pp_sampler_enqueue_time", 0.0))
-            total_pp_microbatch_scratch_time += float(window_metrics.get("pp_microbatch_scratch_time", 0.0))
-            total_pp_microbatch_metadata_time += float(window_metrics.get("pp_microbatch_metadata_time", 0.0))
-            total_pp_microbatch_handoff_time += float(window_metrics.get("pp_microbatch_handoff_time", 0.0))
-            total_pp_sampler_window_time += float(window_metrics.get("pp_sampler_window_time", 0.0))
-            total_pp_ensure_variants_time += float(window_metrics.get("pp_ensure_variants_time", 0.0))
-            for stage_idx in range(8):
-                key = f"pp_stage_{stage_idx}_time"
-                if key in window_metrics:
-                    pp_stage_times_by_index[stage_idx] = pp_stage_times_by_index.get(stage_idx, 0.0) + float(
-                        window_metrics[key]
-                    )
-                submit_key = f"pp_stage_{stage_idx}_submit_time"
-                if submit_key in window_metrics:
-                    pp_stage_submit_times_by_index[stage_idx] = pp_stage_submit_times_by_index.get(
-                        stage_idx, 0.0
-                    ) + float(window_metrics[submit_key])
-                assemble_key = f"pp_stage_{stage_idx}_assemble_time"
-                if assemble_key in window_metrics:
-                    pp_stage_assemble_times_by_index[stage_idx] = pp_stage_assemble_times_by_index.get(
-                        stage_idx, 0.0
-                    ) + float(window_metrics[assemble_key])
-                execute_key = f"pp_stage_{stage_idx}_execute_time"
-                if execute_key in window_metrics:
-                    pp_stage_execute_times_by_index[stage_idx] = pp_stage_execute_times_by_index.get(
-                        stage_idx, 0.0
-                    ) + float(window_metrics[execute_key])
-            token_buckets_used.add(int(window_metrics.get("token_bucket", num_tokens_static)))
-            req_buckets_used.add(int(window_metrics.get("padded_num_reqs", padded_num_reqs)))
 
             up_wtime = time.time()
             window_entries: list[tuple[int, str, CachedRequestState | None, int | None, int | None, bool]] = []
             for i, rid in enumerate(req_ids_window):
                 if rid is None:
                     continue
-
                 out_idx = len(req_ids_all)
                 req_ids_all.append(rid)
-
                 req_state = self.requests.get(rid)
                 req_idx = self.sequence_buffer.req_id_to_index.get(rid) if req_state is not None else None
                 seq_len: int | None = None
                 is_valid = False
-
                 if req_state is not None:
                     seq_len = req_state.num_computed_tokens + scheduler_output.num_scheduled_tokens.get(rid, 0)
-                    global_row_index = int(window_row_indices[i])
-                    target_len = int(self.sequence_buffer.num_tokens[global_row_index])
+                    target_len = int(self.sequence_buffer.num_tokens[int(window_row_indices[i])])
                     is_valid = int(scheduled_list[i]) > 0 and seq_len >= target_len
-
                 window_entries.append((i, rid, req_state, req_idx, seq_len, is_valid))
-
                 if scheduler_output.async_scheduling:
                     if is_valid:
                         if req_state is None or req_idx is None or seq_len is None:
                             raise RuntimeError(f"Missing runner state for async request {rid!r}")
-                        # The token sampled by this step lands right after the tokens
-                        # computed in this step: ``num_computed_tokens + scheduled``
-                        # (== ``seq_len``). ``num_tokens_no_spec`` is only maintained
-                        # by the async placeholder path itself, so it goes stale one
-                        # slot behind whenever the previous step for this request was
-                        # finalized synchronously (e.g. the prefill step). Using the
-                        # stale counter made the next async finalize overwrite the
-                        # previous token and left the real append slot as a 0
-                        # placeholder that was then fed back into the model.
-                        placeholder_idx = int(seq_len)
-                        request_seq_lens.append((out_idx, req_idx, req_state, placeholder_idx))
+                        request_seq_lens.append((out_idx, req_idx, req_state, int(seq_len)))
                     else:
                         discard_sampled_tokens_req_indices.append(out_idx)
                 elif return_async_output:
@@ -4628,11 +3616,10 @@ class eSurgeRunner:
                 _logits is not None
                 and (requested_logprobs or self.enable_sampler_metrics)
                 and getattr(self.executor_manager, "last_logits_layout", "requests") == "tokens"
+                and (last_bm := getattr(self.executor_manager, "last_batch_metadata", None)) is not None
             ):
-                _last_bm = getattr(self.executor_manager, "last_batch_metadata", None)
-                if _last_bm is not None:
-                    _logits_idx = _last_bm.logits_indices[: int(padded_num_reqs)]
-                    _logits = _logits[_logits_idx]
+                _logits = _logits[last_bm.logits_indices[: int(padded_num_reqs)]]
+
             use_batched_scoring = (
                 "_score_output_row" not in self.__dict__
                 and type(self)._score_output_row is eSurgeRunner._score_output_row
@@ -4650,16 +3637,13 @@ class eSurgeRunner:
                 if window_payloads:
                     logprob_payloads.update(window_payloads)
             else:
-                _logits_sharding = getattr(_logits, "sharding", None)
-                _metric_sharding = (
-                    jax.sharding.NamedSharding(_logits_sharding.mesh, jax.sharding.PartitionSpec())
-                    if isinstance(_logits_sharding, jax.sharding.NamedSharding)
-                    else None
-                )
+                _, _, _metric_sharding = _align_logits_and_tokens_sharding(_logits, None)
                 for row_pos, rid, req_state, _req_idx, seq_len, is_valid in window_entries:
-                    if not is_valid or req_state is None:
-                        continue
-                    if rid not in requested_logprobs and not self.enable_sampler_metrics:
+                    if (
+                        not is_valid
+                        or req_state is None
+                        or (rid not in requested_logprobs and not self.enable_sampler_metrics)
+                    ):
                         continue
                     payload = self._score_output_row(
                         logits=_logits[row_pos : row_pos + 1],
@@ -4690,18 +3674,14 @@ class eSurgeRunner:
 
             if needs_async_output:
                 copy_enqueue_start = time.time()
-                row_positions = [row_pos for row_pos, *_rest in window_entries]
                 out_tokens_len = int(out_tokens_win.shape[0])
-                handoff_dev = out_tokens_win if out_tokens_len >= int(self.max_num_reqs) else None
-                # Avoid launching a device slice program on a tiny 1 KB int32 token
-                # vector when out_tokens_win is already padded to max_num_reqs.
-                tokens_for_host = (
-                    out_tokens_win if out_tokens_len <= int(self.max_num_reqs) else out_tokens_win[:padded_num_reqs]
-                )
+                max_reqs = int(getattr(self, "max_num_reqs", padded_num_reqs))
+                handoff_dev = out_tokens_win if out_tokens_len >= max_reqs else None
+                tokens_for_host = out_tokens_win if out_tokens_len <= max_reqs else out_tokens_win[:padded_num_reqs]
                 async_windows.append(
                     AsyncWindowResult(
                         req_ids=[rid for _, rid, *_rest in window_entries],
-                        row_positions=row_positions,
+                        row_positions=[row_pos for row_pos, *_rest in window_entries],
                         sampled_token_ids=jax.copy_to_host_async(tokens_for_host),
                         valid_mask=[is_valid for *_, is_valid in window_entries],
                         token_logprobs=(
@@ -4710,16 +3690,13 @@ class eSurgeRunner:
                         device_handoff_token_ids=handoff_dev,
                     )
                 )
-                total_async_copy_enqueue_time += time.time() - copy_enqueue_start
-                total_post_proc_time += time.time() - up_wtime
+                step_perf.async_copy_enqueue_time += time.time() - copy_enqueue_start
+                step_perf.post_proc_time += time.time() - up_wtime
                 start_index = next_start_index
                 if self.drafter is None:
                     continue
 
             token_materialize_start = time.time()
-            # Only rows the fused verify+draft program does not resolve read this step's sampled tokens on the host.
-            # Fetching them on first use lets the drafter's inputs be built and dispatched while the target step still
-            # runs, instead of after it.
             sampled_tokens_host: list[np.ndarray] = []
 
             def sampled_token_at(row: int, _tokens=out_tokens_win, _host=sampled_tokens_host) -> int:
@@ -4734,7 +3711,6 @@ class eSurgeRunner:
                 int(getattr(hidden_states_for_spec, "shape", (0,))[0]) if hidden_states_for_spec is not None else 0
             )
             if self.drafter is not None and bool(getattr(self.drafter, "whole_block_draft", False)):
-                # DSpark: hand this step's hidden rows to the drafter (rings are fed from committed positions only).
                 self.spec.observe_window_hidden(
                     hidden_states_for_spec,
                     req_ids_window=req_ids_window,
@@ -4744,19 +3720,16 @@ class eSurgeRunner:
                     scheduled_spec=scheduler_output.scheduled_spec_decode_tokens,
                 )
             logits_np = np.asarray(window_metric_scores) if window_metric_scores is not None else None
-            total_token_materialize_time += time.time() - token_materialize_start
+            step_perf.token_materialize_time += time.time() - token_materialize_start
 
             spec_commit_scheduled_list = [int(n) for n in scheduled_list]
             spec_window_needs_commit = False
             spec_window_requires_replay = False
             rng_after_verify = self.executor_manager.rng_key if spec_decode_active_window else None
 
-            _replay_prefix_sample = partial(
-                self.spec.replay_prefix_sample,
+            replay_common_kwargs = dict(
                 pre_step_kv_pages=pre_step_kv_pages,
                 num_computed_tokens_window_cpu=num_computed_tokens_window_cpu,
-                num_tokens_static=num_tokens_static,
-                window_row_indices_cpu=window_row_indices_cpu,
                 recurrent_slot_indices_cpu=recurrent_slot_indices_cpu,
                 padded_num_reqs=padded_num_reqs,
                 token_ids_window_cpu=token_ids_window_cpu,
@@ -4774,290 +3747,52 @@ class eSurgeRunner:
                 prefill_embeds_mask_cpu=prefill_embeds_mask_cpu,
                 visual_pos_masks_cpu=visual_pos_masks_cpu,
                 deepstack_visual_embeds_cpu=deepstack_visual_embeds_cpu,
+            )
+            replay_prefix_sample = partial(
+                self.spec.replay_prefix_sample,
+                **replay_common_kwargs,
+                window_row_indices_cpu=window_row_indices_cpu,
+                num_tokens_static=num_tokens_static,
                 window_token_offsets=window_token_offsets,
                 total_scheduled=total_scheduled,
                 rng_after_verify=rng_after_verify,
             )
-
-            _replay_prefix_sequential = partial(
+            replay_prefix_sequential = partial(
                 self.spec.replay_prefix_sequential,
-                pre_step_kv_pages=pre_step_kv_pages,
-                num_computed_tokens_window_cpu=num_computed_tokens_window_cpu,
+                **replay_common_kwargs,
                 window_row_indices_cpu=window_row_indices_cpu,
-                recurrent_slot_indices_cpu=recurrent_slot_indices_cpu,
-                padded_num_reqs=padded_num_reqs,
-                token_ids_window_cpu=token_ids_window_cpu,
-                temperature_window_cpu=temperature_window_cpu,
-                top_p_window_cpu=top_p_window_cpu,
-                top_k_window_cpu=top_k_window_cpu,
-                min_p_window_cpu=min_p_window_cpu,
-                frequency_penalties_window_cpu=frequency_penalties_window_cpu,
-                presence_penalties_window_cpu=presence_penalties_window_cpu,
-                repetition_penalties_window_cpu=repetition_penalties_window_cpu,
-                page_table_window_cpu=page_table_window_cpu,
-                page_table_window_version=page_table_window_version,
-                mrope_position_ids_cpu=mrope_position_ids_cpu,
-                prefill_embeds_cpu=prefill_embeds_cpu,
-                prefill_embeds_mask_cpu=prefill_embeds_mask_cpu,
-                visual_pos_masks_cpu=visual_pos_masks_cpu,
-                deepstack_visual_embeds_cpu=deepstack_visual_embeds_cpu,
                 rng_after_verify=rng_after_verify,
             )
 
-            # Project + argmax the verify rows of EVERY greedy spec request in
-            # this window together: ONE LM-head matmul over the pooled
-            # ``[sum(k+1), H]`` hidden rows and ONE device->host argmax transfer,
-            # instead of N per-request projections and N blocking int() syncs.
-            # Each request's slice is stashed in ``batched_verify_by_row`` and
-            # consumed by the emission loop below, which then does only host
-            # bookkeeping. Gated exactly like the batched drafter: only greedy,
-            # spec-eligible, full-hidden-available rows, and only when >= 2 are
-            # verified together, or a lone request when no replay follows its
-            # verify (``_single_ok``; under a replay a single request stays
-            # bit-identical to the per-request path).
-            # ``EASYDEL_DISABLE_BATCHED_EMIT=1`` forces the legacy per-request
-            # project/argmax (A/B + isolated parity proof).
-            batched_verify_by_row: dict[int, _BatchedVerifyRow] = {}
-            verify_meta_by_row: dict[int, typing.Any] = {}
-            # Populated either by the fused draft-in-verify pre-pass (drafts
-            # already on host) or by the legacy early batched-draft dispatch
-            # below (drafts still on device); consumed by the emission loop and
-            # the post-loop writeback in both cases.
-            early_draft_handle: dict | None = None
-            early_draft_by_rid: dict[str, tuple[int, int]] = {}
-            batched_emit_enabled = (
-                spec_decode_active_window
-                and self.drafter is not None
-                and hidden_states_for_spec is not None
-                # Exact recurrent replay re-derives the corrected token and seed
-                # hidden in the per-request path. Batched argmax consumption
-                # would bypass that replay and its live recurrent-state update.
-                and not (self.spec_decode_recurrent_candidates and self.spec_decode_recurrent_replay)
-                and not flags.get_bool(flags.EASYDEL_DISABLE_BATCHED_EMIT)
+            ctx = _SpecWindowCtx(
+                hidden=hidden_states_for_spec,
+                hidden_layout=hidden_layout,
+                has_token_hidden=has_token_hidden_layout,
+                hidden_len=hidden_np_len,
+                token_offsets=window_token_offsets,
+                total_scheduled=total_scheduled,
+                padded_num_reqs=padded_num_reqs,
+                num_computed=num_computed_tokens_window_cpu,
+                token_ids=token_ids_window_cpu,
+                scheduled_list=scheduled_list,
+                scheduled_spec=scheduler_output.scheduled_spec_decode_tokens,
+                window_entries=window_entries,
+                single_ok=single_ok,
+                step_allows_batch=step_allows_batch,
+                first_window_pool_ok=first_window_pool_ok,
+                whole_block_batch_ok=self.drafter is not None and self.spec.can_batch_whole_block_draft(),
+                spec_token_ids_all=spec_token_ids_all,
+                early_draft_batches=early_draft_batches,
+                fused_draft_batches=fused_draft_batches,
+                hidden_states_by_req=hidden_states_by_req,
+                accepted_spec_tokens_by_req=accepted_spec_tokens_by_req,
+                step_perf=step_perf,
+                sampled_token_at=sampled_token_at,
+                replay_prefix_sample=replay_prefix_sample,
+                replay_prefix_sequential=replay_prefix_sequential,
             )
-            if batched_emit_enabled:
-                _flat_indices: list[int] = []
-                _pending_bv: list[tuple[int, int, int, typing.Any]] = []
-                for _rp, _rid, _rs, _ridx, _sl, _iv in window_entries:
-                    if not _iv or _rs is None or _ridx is None:
-                        continue
-                    _sched_n = int(scheduled_list[_rp])
-                    _spec_toks = scheduler_output.scheduled_spec_decode_tokens.get(_rid, [])
-                    if not (bool(_spec_toks) and self.spec.is_spec_request(_rs)):
-                        continue
-                    _real_count = _sched_n - len(_spec_toks)
-                    if _real_count <= 0:
-                        continue
-                    if not self.spec.is_greedy_request(_rs):
-                        continue
-                    _meta_start = time.time()
-                    _meta = self.spec.build_verify_metadata(
-                        request_id=_rid,
-                        row_pos=int(_rp),
-                        req_idx=int(_ridx),
-                        start_pos=int(num_computed_tokens_window_cpu[_rp]),
-                        real_count=int(_real_count),
-                        scheduled_draft_tokens=[int(_t) for _t in _spec_toks],
-                        token_ids_window_cpu=token_ids_window_cpu,
-                        token_offset=int(window_token_offsets[int(_rp)]),
-                    )
-                    total_spec_meta_time += time.time() - _meta_start
-                    if not has_token_hidden_layout or hidden_np_len < int(_meta.bonus_local_index) + 1:
-                        continue
-                    _idxs = [*_meta.target_local_indices, int(_meta.bonus_local_index)]
-                    _pending_bv.append((int(_rp), len(_flat_indices), len(_idxs), _meta))
-                    _flat_indices.extend(int(_x) for _x in _idxs)
-                _has_overlapped_bv = any(
-                    any(int(_t) < 0 for _t in _meta2.scheduled_draft_tokens)
-                    for (_rp2, _off2, _cnt2, _meta2) in _pending_bv
-                )
-                # A lone request takes this pre-pass too when no replay follows its verify (``_single_ok``): its rows
-                # then run the programs a multi-request step runs, instead of a per-request gather and an LM head
-                # compiled for its row count. The fused draft-in-verify program below stays at >= 2 requests for
-                # committed (non-overlapped) batches (near-tie parity on GLM-5.3), while overlapped async verify rows
-                # carry `-1` host placeholders patched on device and MUST use `spec_step` even when alone.
-                if _has_overlapped_bv or len(_pending_bv) >= (1 if _single_ok else 2):
-                    _total_rows = len(_flat_indices)
-                    # Pad to a stable ``padded_num_reqs * (k+1)`` bucket so the
-                    # on-demand LM-head executable count stays bounded (<= one
-                    # per request bucket) instead of one per distinct row total.
-                    # With a dynamic schedule, size k to the LARGEST verify
-                    # window actually collected this step (a schedule k, so the
-                    # executable count stays <= one per (request bucket,
-                    # schedule-k) pair) instead of always the static maximum.
-                    _pad_window_k = int(self.num_draft_tokens)
-                    if self.draft_schedule is not None:
-                        _pad_window_k = max(
-                            (int(_cnt) - 1 for (_rp2, _off2, _cnt, _meta2) in _pending_bv),
-                            default=_pad_window_k,
-                        )
-                    _pad_target = max(_total_rows, int(padded_num_reqs) * (_pad_window_k + 1))
-                    if _total_rows < _pad_target:
-                        _flat_indices.extend([_flat_indices[0]] * (_pad_target - _total_rows))
-                    _idx_arr = np.asarray(_flat_indices, dtype=np.int32)
-                    _project_start = time.time()
-                    _gathered_hidden = take_hidden_rows(hidden_states_for_spec, _idx_arr)
-                    total_spec_project_time += time.time() - _project_start
-                    # Fold the greedy argmax, the acceptance compare, and the K
-                    # recursive MTP draft forwards into ONE compiled program:
-                    # the separate drafter dispatch (and the host round-trip
-                    # between the argmax readback and that dispatch)
-                    # disappears — the step's only host sync returns argmaxes
-                    # AND next-window drafts together. Gated to the exact cases
-                    # whose host semantics the in-program acceptance reproduces:
-                    # greedy batched rows (>= 2, or >= 1 when overlapped), no
-                    # recurrent replay, no reject-backoff, no debug traces, and
-                    # a steady-state window (or overlapped step).
-                    # ``EASYDEL_DISABLE_DRAFT_IN_VERIFY=1`` forces the fallback.
-                    fused_verify_results: dict | None = None
-                    if (
-                        (_has_overlapped_bv or (step_allows_batch and len(_pending_bv) >= 2))
-                        and spec_token_ids_all is not None
-                        and not self.spec_decode_recurrent_replay
-                        and int(getattr(self.spec, "reject_backoff_steps", 0) or 0) <= 0
-                        and self.spec_decode_debug_max_traces <= 0
-                        and (
-                            _has_overlapped_bv
-                            or int(_pad_window_k) == int(getattr(self.spec, "live_num_draft_tokens", 0))
-                        )
-                        and self.spec.can_draft_in_verify()
-                        and all(
-                            self.spec.can_batch_draft(self.requests.get(str(_meta2.request_id)))
-                            for (_rp2, _off2, _cnt2, _meta2) in _pending_bv
-                        )
-                        # The fused program has no history counts, so penalised windows take the two-dispatch flow.
-                        and not any(
-                            self.spec.uses_history_penalties(self.requests.get(str(_meta2.request_id)))
-                            for (_rp2, _off2, _cnt2, _meta2) in _pending_bv
-                        )
-                    ):
-                        draft_timer_start = time.time()
-                        _fused_handle = self.spec.begin_draft_in_verify(
-                            [(_meta2, int(_off2), int(_cnt2)) for (_rp2, _off2, _cnt2, _meta2) in _pending_bv],
-                            gathered_hidden=_gathered_hidden,
-                            k_pad=int(_pad_window_k),
-                        )
-                        total_spec_draft_time += time.time() - draft_timer_start
-                        if _fused_handle is not None:
-                            _argmax_start = time.time()
-                            fused_verify_results = self.spec.finish_draft_in_verify(_fused_handle)
-                            total_spec_argmax_sync_time += time.time() - _argmax_start
-                    if fused_verify_results is not None:
-                        _fused_drafts_by_rid: dict[str, list[int]] = {}
-                        for _rp, _off, _cnt, _meta in _pending_bv:
-                            _rid2 = str(_meta.request_id)
-                            _res = fused_verify_results[_rid2]
-                            verify_meta_by_row[_rp] = _meta
-                            batched_verify_by_row[_rp] = _BatchedVerifyRow(
-                                verify_meta=_meta,
-                                offset=int(_off),
-                                count=int(_cnt),
-                                argmaxes=[int(_x) for _x in _res["argmaxes"]],
-                                gathered_hidden=_gathered_hidden,
-                                batched_logits=None,
-                                emitted=[int(_x) for _x in _res["emitted"]] if "emitted" in _res else None,
-                                accepted=int(_res["accepted"]) if "accepted" in _res else None,
-                                known_len=int(_res["known_len"]) if "known_len" in _res else None,
-                            )
-                            # Mark the request as already drafted so the emission
-                            # loop reserves its output slot; the drafts (already
-                            # on host) are written back after the loop through
-                            # the shared early-draft writeback.
-                            early_draft_by_rid[_rid2] = (int(_meta.req_idx), int(_res["known_len"]))
-                            _fused_drafts_by_rid[_rid2] = list(_res["drafts"])
-                        fused_draft_batches.append((_fused_drafts_by_rid, early_draft_by_rid))
-                    else:
-                        # Exclude overlapped rows carrying `-1` draft placeholders from host-side argmax verify.
-                        _host_bv = [
-                            entry for entry in _pending_bv if all(int(_t) >= 0 for _t in entry[3].scheduled_draft_tokens)
-                        ]
-                        if len(_host_bv) >= (1 if _single_ok else 2):
-                            _project_start = time.time()
-                            _batched_logits = self.spec.project_hidden_rows(_gathered_hidden)
-                            total_spec_project_time += time.time() - _project_start
-                            _argmax_start = time.time()
-                            # Penalised requests get the sampler's history-penalty transform on their verify rows
-                            # (on device, only the argmaxes come back); ``None`` keeps the plain argmax.
-                            _penalized_argmax = self.spec.penalized_verify_argmaxes(
-                                _batched_logits,
-                                [(_meta2, int(_off2), int(_cnt2)) for (_rp2, _off2, _cnt2, _meta2) in _host_bv],
-                            )
-                            if _penalized_argmax is not None:
-                                _batched_argmax = np.asarray(_penalized_argmax).astype(np.int64)
-                            else:
-                                _batched_argmax = np.asarray(jnp.argmax(_batched_logits, axis=-1)).astype(np.int64)
-                            total_spec_argmax_sync_time += time.time() - _argmax_start
-                            for _rp, _off, _cnt, _meta in _host_bv:
-                                verify_meta_by_row[_rp] = _meta
-                                batched_verify_by_row[_rp] = _BatchedVerifyRow(
-                                    verify_meta=_meta,
-                                    offset=int(_off),
-                                    count=int(_cnt),
-                                    argmaxes=[int(_x) for _x in _batched_argmax[_off : _off + _cnt].tolist()],
-                                    gathered_hidden=_gathered_hidden,
-                                    batched_logits=_batched_logits,
-                                )
-            # Every input the batched drafter needs (per-request accepted count,
-            # corrected token, seed position, seed hidden row) is derivable from
-            # the pre-pass argmaxes, so ENQUEUE the drafter's device work here —
-            # before the host emission loop — and read it back after the loop
-            # (finish_batched_draft). The drafter's device time then overlaps
-            # the emission python instead of serializing after it, and the seed
-            # hidden rows are fetched with ONE fused gather instead of one
-            # eager device slice per request. Gated exactly like the emission
-            # loop's batched-draft queueing (greedy, batched-capable requests,
-            # >= 2 verified together), plus: no recurrent replay (which would
-            # re-derive the corrected token after this point) and no
-            # reject-backoff (its state is only updated later in the loop).
-            # Skipped when the fused draft-in-verify pre-pass already produced
-            # this window's drafts (``early_draft_by_rid`` pre-populated).
-            if (
-                not early_draft_by_rid
-                and batched_verify_by_row
-                and step_allows_batch
-                and spec_token_ids_all is not None
-                and not self.spec_decode_recurrent_replay
-                and int(getattr(self.spec, "reject_backoff_steps", 0) or 0) <= 0
-            ):
-                draft_timer_start = time.time()
-                _early_seeds: list[tuple[str, int, int, int, int]] = []
-                for _rp, _off, _cnt, _meta in _pending_bv:
-                    _bv2 = batched_verify_by_row.get(int(_rp))
-                    if _bv2 is None:
-                        continue
-                    _rid2 = str(_meta.request_id)
-                    _rs2 = self.requests.get(_rid2)
-                    if not self.spec.can_batch_draft(_rs2):
-                        continue
-                    _acc = 0
-                    for _draft_idx, _draft_tok in enumerate(_meta.buffer_draft_tokens):
-                        if int(_bv2.argmaxes[_draft_idx]) != int(_draft_tok):
-                            break
-                        _acc += 1
-                    _corrected = int(_bv2.argmaxes[_acc])
-                    _known_len = int(_meta.start_pos) + int(_meta.real_count) + _acc + 1
-                    _seed_pos = max(0, _known_len - 2)
-                    _early_seeds.append((_rid2, int(_meta.req_idx), _corrected, _seed_pos, int(_off) + _acc))
-                    early_draft_by_rid[_rid2] = (int(_meta.req_idx), _known_len)
-                if len(_early_seeds) >= (1 if _single_ok else 2):
-                    early_draft_handle = self.spec.begin_batched_draft(
-                        _early_seeds,
-                        seed_hidden_matrix=_gathered_hidden,
-                    )
-                    early_draft_batches.append((early_draft_handle, early_draft_by_rid))
-                else:
-                    early_draft_by_rid.clear()
-                total_spec_draft_time += time.time() - draft_timer_start
+            self._run_batched_verify_and_early_draft(ctx, spec_decode_active=spec_decode_active_window)
 
-            # Whole-block drafters (DSpark): collect this window's verify-path drafts and draft them in one batched call
-            # after the emission loop (before the commit replay), instead of one draft pass + host sync per request.
-            whole_block_batch_ok = self.drafter is not None and self.spec.can_batch_whole_block_draft()
-            pending_whole_block_drafts: list[tuple[str, int, int, int, CachedRequestState, int, int]] = []
-            # Requests of this window with no drafts to verify, drafted together after the loop: one
-            # ``(req_id, req_idx, seed_token, seed_position, seed row of the window's hidden)`` each, and per request
-            # the ``(req_idx, known_len, output slot)`` the read-back after the last window writes.
-            first_window_seeds: list[tuple[str, int, int, int, int]] = []
-            first_window_by_rid: dict[str, tuple[int, int, int]] = {}
             for row_pos, rid, req_state, req_idx, seq_len, is_valid in window_entries:
                 if not is_valid:
                     sampled_token_ids_all.append([])
@@ -5067,35 +3802,28 @@ class eSurgeRunner:
 
                 scheduled_n = int(scheduled_list[row_pos])
                 scheduled_spec_tokens = [int(t) for t in scheduler_output.scheduled_spec_decode_tokens.get(rid, [])]
-                _resolved_overlapped_bv = (
-                    batched_verify_by_row.get(int(row_pos)) if int(row_pos) in batched_verify_by_row else None
-                )
+                resolved_overlapped_bv = ctx.batched_verify_by_row.get(int(row_pos))
                 has_scheduled_specs = (
                     self.drafter is not None
                     and bool(scheduled_spec_tokens)
                     and (
                         all(int(t) >= 0 for t in scheduled_spec_tokens)
-                        or (_resolved_overlapped_bv is not None and _resolved_overlapped_bv.emitted is not None)
+                        or (resolved_overlapped_bv is not None and resolved_overlapped_bv.emitted is not None)
                     )
                     and self.spec.is_spec_request(req_state)
                 )
 
                 if has_scheduled_specs:
-                    if req_state is None or req_idx is None:
-                        sampled_token_ids_all.append([])
-                        if spec_token_ids_all is not None:
-                            spec_token_ids_all.append([])
-                        continue
                     real_count = scheduled_n - len(scheduled_spec_tokens)
-                    if real_count <= 0:
+                    if req_state is None or req_idx is None or real_count <= 0:
                         sampled_token_ids_all.append([])
                         if spec_token_ids_all is not None:
                             spec_token_ids_all.append([])
                         continue
 
-                    verify_meta = verify_meta_by_row.get(int(row_pos))
+                    verify_meta = ctx.verify_meta_by_row.get(int(row_pos))
                     if verify_meta is None:
-                        _meta_start = time.time()
+                        meta_start = time.time()
                         verify_meta = self.spec.build_verify_metadata(
                             request_id=rid,
                             row_pos=int(row_pos),
@@ -5106,278 +3834,43 @@ class eSurgeRunner:
                             token_ids_window_cpu=token_ids_window_cpu,
                             token_offset=int(window_token_offsets[int(row_pos)]),
                         )
-                        total_spec_meta_time += time.time() - _meta_start
+                        step_perf.spec_meta_time += time.time() - meta_start
                     draft_tokens_for_verify = verify_meta.buffer_draft_tokens
-                    accepted = 0
-                    projected_target_tokens: list[int] = []
-                    hidden_rows: jax.Array | None = None
                     greedy_spec = self.spec.is_greedy_request(req_state)
                     want_output_scores = rid in requested_logprobs or self.enable_sampler_metrics
-                    output_score_rows: list[jax.Array] = []
-                    recurrent_state_advanced_by_suffix = False
-                    required_hidden_len = int(verify_meta.bonus_local_index) + 1
-                    can_project_full_hidden = has_token_hidden_layout and hidden_np_len >= required_hidden_len
-                    _bv = batched_verify_by_row.get(int(row_pos)) if can_project_full_hidden else None
-                    _bv_emitted_override: list[int] | None = None
-                    _bv_known_len_override: int | None = None
-                    if _bv is not None:
-                        # Batched greedy fast path: this request's verify-row LM-head
-                        # projection and greedy argmax were computed once in the
-                        # per-step pre-pass over the whole running batch. Consume the
-                        # host argmaxes (or fused device-resolved emission for overlapped
-                        # async rows) and the shared gathered hidden; no per-request
-                        # project / argmax / device->host sync happens here.
-                        if _bv.emitted is not None and _bv.accepted is not None:
-                            accepted = int(_bv.accepted)
-                            _bv_emitted_override = list(_bv.emitted)
-                            corrected_token = (
-                                int(_bv_emitted_override[-1])
-                                if _bv_emitted_override
-                                else int(_bv.argmaxes[min(accepted, len(_bv.argmaxes) - 1)])
-                            )
-                            _bv_known_len_override = _bv.known_len
-                        else:
-                            for draft_idx, draft_token in enumerate(draft_tokens_for_verify):
-                                if int(_bv.argmaxes[draft_idx]) != int(draft_token):
-                                    break
-                                accepted += 1
-                            corrected_token = int(_bv.argmaxes[accepted])
-                        if str(rid) in early_draft_by_rid:
-                            # This request's next drafts were already dispatched by
-                            # the early batched-draft pre-pass, which also fetched
-                            # its seed hidden row in the fused gather — skip the
-                            # per-request device slice on the hot loop.
-                            seed_hidden = None
-                        else:
-                            seed_hidden = _bv.gathered_hidden[_bv.offset + accepted]
-                        if self.spec_decode_debug_max_traces > 0:
-                            self.spec.record_verify_trace(
-                                meta=verify_meta,
-                                logits_rows=_bv.batched_logits[_bv.offset : _bv.offset + _bv.count],
-                                accepted=accepted,
-                                corrected_token=corrected_token,
-                                greedy=True,
-                                source="full-hidden-batched",
-                            )
-                    elif can_project_full_hidden:
-                        spec_hidden_indices = np.asarray(
-                            [*verify_meta.target_local_indices, verify_meta.bonus_local_index],
-                            dtype=np.int32,
-                        )
-                        hidden_rows = hidden_states_for_spec[spec_hidden_indices]
-                        project_timer_start = time.time()
-                        logits_rows = self.spec.project_hidden_rows(hidden_rows)
-                        total_spec_project_time += time.time() - project_timer_start
-                        if greedy_spec:
-                            _argmax_start = time.time()
-                            # A lone (or otherwise unpooled) penalised request is penalised here too.
-                            _penalized_argmax = self.spec.penalized_verify_argmaxes(
-                                logits_rows,
-                                [(verify_meta, 0, int(logits_rows.shape[0]))],
-                            )
-                            if _penalized_argmax is not None:
-                                projected_target_tokens = np.asarray(_penalized_argmax).astype(np.int64).tolist()
-                            else:
-                                projected_target_tokens = (
-                                    np.asarray(jnp.argmax(logits_rows, axis=-1)).astype(np.int64).tolist()
-                                )
-                            total_spec_argmax_sync_time += time.time() - _argmax_start
-                            for draft_idx, draft_token in enumerate(draft_tokens_for_verify):
-                                if int(projected_target_tokens[draft_idx]) != int(draft_token):
-                                    break
-                                accepted += 1
-                            corrected_token = int(projected_target_tokens[accepted])
-                            if self.spec_decode_recurrent_candidates and self.spec_decode_recurrent_replay:
-                                # Opt-in exact sequential-GDN replay (`EASYDEL_SPEC_RECURRENT_REPLAY=1`;
-                                # defaults to False in `flags.py`): advance this row's live recurrent state
-                                # via sequential single-token replay (restoring only this row's slot) and
-                                # re-derive the corrected token + seed hidden from it.
-                                corrected_token, replay_hidden = _replay_prefix_sequential(
-                                    int(row_pos),
-                                    prefix_len=int(real_count + accepted),
-                                )
-                                _penalized_token = self.spec.penalized_replay_token(
-                                    meta=verify_meta,
-                                    req_state=req_state,
-                                    hidden_row=replay_hidden,
-                                    draft_prefix=int(accepted),
-                                )
-                                if _penalized_token is not None:
-                                    corrected_token = _penalized_token
-                                hidden_rows = hidden_rows.at[accepted].set(replay_hidden)
-                                recurrent_state_advanced_by_suffix = True
-                        else:
-                            if want_output_scores:
-                                output_score_rows = list(self.spec.filtered_log_probs(logits_rows, req_state))
-                            draft_fulls = self.spec.draft_full_log_probs_by_req.pop(str(rid), None)
-                            if draft_fulls is None or int(draft_fulls.shape[0]) < len(draft_tokens_for_verify):
-                                target_fulls = self.spec.filtered_log_probs(logits_rows, req_state)
-                                corrected_token = self.spec.sample_distribution(
-                                    target_fulls[:1],
-                                    req_state,
-                                    position=int(verify_meta.start_pos + real_count),
-                                )
-                            else:
-                                accepted, corrected_token = self.spec.verify_sampled_window(
-                                    target_logits=logits_rows,
-                                    draft_log_probs=draft_fulls[: len(draft_tokens_for_verify)],
-                                    draft_tokens=draft_tokens_for_verify,
-                                    req_state=req_state,
-                                    start_position=int(verify_meta.start_pos + real_count),
-                                )
-                        # Whole-block drafters (DSpark) draft after this loop from the rows handed over by
-                        # ``observe_window_hidden`` and never read ``seed_hidden``; skip the per-request device slice.
-                        seed_hidden = (
-                            None if (whole_block_batch_ok and spec_token_ids_all is not None) else hidden_rows[accepted]
-                        )
-                        self.spec.record_verify_trace(
-                            meta=verify_meta,
-                            logits_rows=logits_rows,
-                            accepted=accepted,
-                            corrected_token=corrected_token,
-                            greedy=greedy_spec,
-                            source="full-hidden",
-                        )
-                    else:
-                        corrected_token = sampled_token_at(row_pos)
-                        seed_hidden = window_hidden_row(
-                            hidden_states_for_spec,
-                            row_pos=int(row_pos),
-                            token_offset=int(window_token_offsets[int(row_pos)]),
-                            token_index=max(0, scheduled_n - 1),
-                            total_window_tokens=int(total_scheduled),
-                            padded_reqs=int(padded_num_reqs),
-                            output_layout=hidden_layout,
-                        )
-                        trace_logits_rows: list[jax.Array] = []
-                        want_trace_logits = (
-                            self.spec_decode_debug_max_traces > 0
-                            and len(self.spec_decode_debug_traces) < self.spec_decode_debug_max_traces
-                        )
-                        if greedy_spec:
-                            for draft_idx, draft_token in enumerate(draft_tokens_for_verify):
-                                target_token, target_hidden = _replay_prefix_sample(row_pos, real_count + draft_idx)
-                                _penalized_token = self.spec.penalized_replay_token(
-                                    meta=verify_meta,
-                                    req_state=req_state,
-                                    hidden_row=target_hidden,
-                                    draft_prefix=int(draft_idx),
-                                )
-                                if _penalized_token is not None:
-                                    target_token = _penalized_token
-                                corrected_token = int(target_token)
-                                seed_hidden = target_hidden
-                                if want_trace_logits:
-                                    trace_logits_rows.append(self.spec.project_hidden_rows(target_hidden[None, :])[0])
-                                if int(target_token) != int(draft_token):
-                                    break
-                                accepted += 1
-                            if accepted == len(draft_tokens_for_verify):
-                                corrected_token, seed_hidden = _replay_prefix_sample(row_pos, real_count + accepted)
-                                _penalized_token = self.spec.penalized_replay_token(
-                                    meta=verify_meta,
-                                    req_state=req_state,
-                                    hidden_row=seed_hidden,
-                                    draft_prefix=int(accepted),
-                                )
-                                if _penalized_token is not None:
-                                    corrected_token = _penalized_token
-                        else:
-                            draft_fulls = self.spec.draft_full_log_probs_by_req.pop(str(rid), None)
-                            if draft_fulls is not None and int(draft_fulls.shape[0]) >= len(draft_tokens_for_verify):
-                                for draft_idx, draft_token in enumerate(draft_tokens_for_verify):
-                                    _target_token, target_hidden = _replay_prefix_sample(
-                                        row_pos,
-                                        real_count + draft_idx,
-                                    )
-                                    target_full = self.spec.filtered_log_probs(
-                                        self.spec.project_hidden_rows(target_hidden[None, :]),
-                                        req_state,
-                                    )
-                                    if want_trace_logits:
-                                        trace_logits_rows.append(target_full[0])
-                                    if want_output_scores:
-                                        output_score_rows.append(target_full[0])
-                                    draft_full = draft_fulls[draft_idx : draft_idx + 1]
-                                    step_pos = int(verify_meta.start_pos + real_count + draft_idx)
-                                    step_rng = self.spec.request_rng_key(req_state, position=step_pos, stream=2)
-                                    acc_i, emit_i = spec_rejection_sample(
-                                        jnp.stack([target_full[0], target_full[0]], axis=0)[None, :, :],
-                                        draft_full[:, None, :],
-                                        jnp.asarray([[int(draft_token)]], dtype=jnp.int32),
-                                        jnp.asarray([1], dtype=jnp.int32),
-                                        step_rng,
-                                        jnp.asarray([step_pos], dtype=jnp.int32),
-                                    )
-                                    seed_hidden = target_hidden
-                                    if int(np.asarray(acc_i).reshape(-1)[0]) == 1:
-                                        accepted += 1
-                                        continue
-                                    corrected_token = int(np.asarray(emit_i)[0, 0])
-                                    break
-                                else:
-                                    _target_token, seed_hidden = _replay_prefix_sample(row_pos, real_count + accepted)
-                                    bonus_full = self.spec.filtered_log_probs(
-                                        self.spec.project_hidden_rows(seed_hidden[None, :]),
-                                        req_state,
-                                    )
-                                    corrected_token = self.spec.sample_distribution(
-                                        bonus_full,
-                                        req_state,
-                                        position=int(verify_meta.start_pos + real_count + accepted),
-                                    )
-                                    if want_output_scores:
-                                        output_score_rows.append(bonus_full[0])
-                            else:
-                                # SP1: the drafter distributions are missing/short, so
-                                # every draft must be rejected (accepted stays 0).
-                                # Resample the target at the FIRST draft position, whose
-                                # context is the real tokens only — mirroring the
-                                # full-hidden branch (target_fulls[:1]). The pre-set
-                                # fallback `corrected_token = sampled_token_at(row_pos)` is the
-                                # bonus-position sample taken with the drafts as context
-                                # and must not be emitted.
-                                _target_token, target_hidden = _replay_prefix_sample(row_pos, real_count)
-                                target_full = self.spec.filtered_log_probs(
-                                    self.spec.project_hidden_rows(target_hidden[None, :]),
-                                    req_state,
-                                )
-                                corrected_token = self.spec.sample_distribution(
-                                    target_full,
-                                    req_state,
-                                    position=int(verify_meta.start_pos + real_count),
-                                )
-                                seed_hidden = target_hidden
-                                if want_output_scores:
-                                    output_score_rows.append(target_full[0])
-                                if want_trace_logits:
-                                    trace_logits_rows.append(target_full[0])
+                    (
+                        accepted,
+                        corrected_token,
+                        seed_hidden,
+                        output_score_rows,
+                        recurrent_state_advanced_by_suffix,
+                        bv_emitted_override,
+                        bv_known_len_override,
+                    ) = self._verify_spec_row(
+                        ctx,
+                        row_pos=row_pos,
+                        rid=rid,
+                        req_state=req_state,
+                        scheduled_n=scheduled_n,
+                        real_count=real_count,
+                        verify_meta=verify_meta,
+                        greedy_spec=greedy_spec,
+                        want_output_scores=want_output_scores,
+                    )
 
-                        self.spec.record_verify_trace(
-                            meta=verify_meta,
-                            logits_rows=jnp.stack(trace_logits_rows, axis=0) if trace_logits_rows else None,
-                            accepted=accepted,
-                            corrected_token=corrected_token,
-                            greedy=greedy_spec,
-                            source="replay",
-                        )
-
-                    _emit_write_start = time.time()
+                    emit_write_start = time.time()
                     emitted = (
-                        list(_bv_emitted_override)
-                        if _bv_emitted_override is not None
+                        list(bv_emitted_override)
+                        if bv_emitted_override is not None
                         else ([int(t) for t in draft_tokens_for_verify[:accepted]] + [int(corrected_token)])
                     )
                     if want_output_scores:
                         emitted_array = jnp.asarray(emitted, dtype=jnp.int32)
-                        if greedy_spec:
-                            output_log_probs = jnp.where(
-                                jnp.arange(_logits.shape[-1])[None, :] == emitted_array[:, None], 0.0, -jnp.inf
-                            )
-                        else:
-                            # Rejection sampling emits the target policy marginal,
-                            # not the proposal or the conditional rejection residual.
-                            output_log_probs = jnp.stack(output_score_rows[: len(emitted)])
+                        output_log_probs = (
+                            jnp.where(jnp.arange(_logits.shape[-1])[None, :] == emitted_array[:, None], 0.0, -jnp.inf)
+                            if greedy_spec
+                            else jnp.stack(output_score_rows[: len(emitted)])
+                        )
                         logprob_payloads[rid] = tuple(
                             jax.copy_to_host_async(array)
                             for array in summarize_logprobs(
@@ -5390,87 +3883,59 @@ class eSurgeRunner:
                             token_logprobs[rid] = float(np.asarray(logprob_payloads[rid][1])[-1, 0])
                     host_emitted_by_out[len(sampled_token_ids_all)] = list(emitted)
                     sampled_token_ids_all.append(emitted)
-                    req_state.output_token_ids.extend(emitted)
-
-                    if _bv_known_len_override is not None:
-                        known_len = int(_bv_known_len_override)
+                    if bv_known_len_override is not None:
+                        known_len = int(bv_known_len_override)
                         emit_start = max(0, known_len - len(emitted))
                     else:
                         emit_start = int(num_computed_tokens_window_cpu[row_pos]) + real_count
                         known_len = emit_start + len(emitted)
-                    emit_end = emit_start + len(emitted)
-                    if emit_end <= self.max_model_len:
-                        self.sequence_buffer.token_ids[req_idx, emit_start:emit_end] = np.asarray(
-                            emitted,
-                            dtype=np.int32,
-                        )
-                    self.sequence_buffer.num_tokens_no_spec[req_idx] = min(known_len, self.max_model_len)
-                    self.sequence_buffer.num_tokens[req_idx] = min(known_len, self.max_model_len)
-                    total_spec_emit_write_time += time.time() - _emit_write_start
+                    self._write_emitted_to_buffer(req_idx, req_state, emit_start, emitted, known_len)
+                    step_perf.spec_emit_write_time += time.time() - emit_write_start
 
-                    self.spec.record_acceptance(
-                        rid,
-                        accepted=int(accepted),
-                        num_drafts=len(draft_tokens_for_verify),
-                    )
-                    if str(rid) in early_draft_by_rid:
-                        # Drafts already dispatched by the early batched-draft
-                        # pre-pass; reserve the output slot and write back after
-                        # the loop (finish_batched_draft).
-                        spec_idx = len(spec_token_ids_all)
+                    self.spec.record_acceptance(rid, accepted=int(accepted), num_drafts=len(draft_tokens_for_verify))
+                    seed_tok, seed_pos = int(emitted[-1]), max(0, int(known_len) - 2)
+                    if str(rid) in ctx.early_draft_by_rid:
+                        ctx.early_draft_by_rid[str(rid)] = (int(req_idx), int(known_len), len(spec_token_ids_all))
                         spec_token_ids_all.append([])
-                        early_draft_by_rid[str(rid)] = (int(req_idx), int(known_len), spec_idx)
-                    elif whole_block_batch_ok and spec_token_ids_all is not None:
-                        # Reserve the output slot; drafted with the window's other requests after the loop.
-                        spec_idx = len(spec_token_ids_all)
-                        spec_token_ids_all.append([])
-                        pending_whole_block_drafts.append(
+                    elif ctx.whole_block_batch_ok and spec_token_ids_all is not None:
+                        ctx.pending_whole_block_drafts.append(
                             (
                                 str(rid),
                                 int(req_idx),
-                                int(emitted[-1]),
-                                max(0, int(known_len) - 2),
+                                seed_tok,
+                                seed_pos,
                                 req_state,
                                 int(known_len),
-                                spec_idx,
+                                len(spec_token_ids_all),
                             )
                         )
-                    elif self.spec.can_batch_draft(req_state) and step_allows_batch and spec_token_ids_all is not None:
-                        # Defer to the post-loop batched draft (see callsite above).
-                        spec_idx = len(spec_token_ids_all)
                         spec_token_ids_all.append([])
+                    elif self.spec.can_batch_draft(req_state) and step_allows_batch and spec_token_ids_all is not None:
                         pending_batched_drafts.append(
                             (
                                 rid,
                                 int(req_idx),
-                                int(emitted[-1]),
-                                max(0, int(known_len) - 2),
+                                seed_tok,
+                                seed_pos,
                                 seed_hidden,
                                 req_state,
                                 int(known_len),
-                                spec_idx,
+                                len(spec_token_ids_all),
                             )
                         )
+                        spec_token_ids_all.append([])
                     else:
-                        draft_timer_start = time.time()
+                        draft_start = time.time()
                         next_drafts = self.spec.draft_next(
                             req_id=rid,
-                            seed_token=int(emitted[-1]),
-                            seed_position=max(0, int(known_len) - 2),
+                            seed_token=seed_tok,
+                            seed_position=seed_pos,
                             seed_hidden=seed_hidden,
                             req_state=req_state,
-                            # Stable KV-pool slot (see the sequential-greedy call above).
                             row_pos=int(req_idx),
                         )
-                        total_spec_draft_time += time.time() - draft_timer_start
-                        if next_drafts:
-                            draft_start = known_len
-                            draft_end = min(draft_start + len(next_drafts), self.max_model_len)
-                            self.sequence_buffer.token_ids[req_idx, draft_start:draft_end] = np.asarray(
-                                next_drafts[: draft_end - draft_start],
-                                dtype=np.int32,
-                            )
-                            self.sequence_buffer.num_tokens[req_idx] = draft_end
+                        step_perf.spec_draft_time += time.time() - draft_start
+                        self._write_drafts_to_buffer(req_idx, known_len, next_drafts)
                         if spec_token_ids_all is not None:
                             spec_token_ids_all.append(next_drafts)
                     if accepted_spec_tokens_by_req is not None:
@@ -5481,156 +3946,54 @@ class eSurgeRunner:
                     self.spec_decode_num_verify_steps += 1
                     spec_commit_scheduled_list[row_pos] = int(real_count + accepted)
                     spec_window_needs_commit = True
-                    committed_candidate = True
-                    if self.spec.rolls_back_cache and not self.spec_decode_recurrent_candidates:
-                        # DSpark on a per-slot compressed-window cache: nothing commits implicitly, so a rejected
-                        # draft must restore the pre-verify snapshot and replay the accepted prefix.
-                        committed_candidate = False
+                    committed_candidate = not (self.spec.rolls_back_cache and not self.spec_decode_recurrent_candidates)
                     if (
                         self.spec_decode_recurrent_candidates
                         and int(real_count) > 0
                         and not recurrent_state_advanced_by_suffix
                     ):
-                        commit_timer_start = time.time()
+                        commit_start = time.time()
                         committed_candidate = self.spec.queue_or_commit_recurrent_candidate_state(
                             req_id=str(rid),
                             row_pos=int(row_pos),
                             prefix_len=int(real_count + accepted),
                             defer=not bool(getattr(self.drafter, "requires_target_kv_cache", False)),
                         )
-                        total_spec_commit_time += time.time() - commit_timer_start
-                    if not committed_candidate:
-                        if self.spec.recurrent_candidate_count() > 0:
-                            spec_window_requires_replay = True
-                        elif accepted < len(draft_tokens_for_verify) and self.spec.cache_replay_required():
-                            spec_window_requires_replay = True
-                    tid = int(emitted[-1])
+                        step_perf.spec_commit_time += time.time() - commit_start
+                    if not committed_candidate and (
+                        self.spec.recurrent_candidate_count() > 0
+                        or (accepted < len(draft_tokens_for_verify) and self.spec.cache_replay_required())
+                    ):
+                        spec_window_requires_replay = True
                 else:
                     tid = sampled_token_at(row_pos)
                     if req_state is not None and seq_len is not None:
-                        if req_idx is not None:
-                            if 0 <= seq_len < self.max_model_len:
-                                self.sequence_buffer.token_ids[req_idx, seq_len] = tid
-                            known_len_now = min(int(seq_len) + 1, self.max_model_len)
-                            self.sequence_buffer.num_tokens_no_spec[req_idx] = known_len_now
-                            self.sequence_buffer.num_tokens[req_idx] = known_len_now
-                        host_emitted_by_out[len(sampled_token_ids_all)] = [tid]
-                        sampled_token_ids_all.append([tid])
-                        req_state.output_token_ids.append(tid)
-                    else:
-                        host_emitted_by_out[len(sampled_token_ids_all)] = [tid]
-                        sampled_token_ids_all.append([tid])
+                        self._write_emitted_to_buffer(req_idx, req_state, int(seq_len), [tid], int(seq_len) + 1)
+                    host_emitted_by_out[len(sampled_token_ids_all)] = [tid]
+                    sampled_token_ids_all.append([tid])
 
                     if spec_token_ids_all is not None:
-                        next_drafts = []
-                        if (
-                            self.drafter is not None
-                            and req_state is not None
-                            and req_idx is not None
-                            and seq_len is not None
-                            and self.spec.is_spec_request(req_state)
-                        ):
-                            known_len = int(seq_len) + 1
-                            token_offset_i = int(window_token_offsets[int(row_pos)])
-                            # Row of this window's hidden output at the request's last scheduled token: the seed.
-                            seed_row = window_hidden_index(
-                                hidden_np_len,
-                                row_pos=int(row_pos),
-                                token_offset=token_offset_i,
-                                token_index=max(0, scheduled_n - 1),
-                                total_window_tokens=int(total_scheduled),
-                                padded_reqs=int(padded_num_reqs),
-                                output_layout=hidden_layout,
+                        next_drafts = (
+                            self._emit_non_spec_draft(
+                                ctx,
+                                row_pos=row_pos,
+                                rid=rid,
+                                req_state=req_state,
+                                req_idx=req_idx,
+                                seq_len=seq_len,
+                                tid=tid,
+                                scheduled_n=scheduled_n,
+                                spec_slot=len(spec_token_ids_all),
                             )
-                            seed_hidden = None
                             if (
-                                not whole_block_batch_ok
-                                and first_window_pool_ok
-                                and hidden_np_len > 0
-                                and self.spec.can_batch_draft(req_state)
-                            ):
-                                # Drafted after this loop with the window's other requests that have no drafts to
-                                # verify, in one pass of the pooled program the runner precompiles: the per-request
-                                # draft below runs programs compiled for each prompt length. The drafter row starts
-                                # at the seed (the target hidden carries the prompt).
-                                first_window_by_rid[str(rid)] = (int(req_idx), int(known_len), len(spec_token_ids_all))
-                                first_window_seeds.append(
-                                    (str(rid), int(req_idx), int(tid), max(0, int(known_len) - 2), int(seed_row))
-                                )
-                            else:
-                                seed_hidden = hidden_states_for_spec[seed_row]
-                                prefix_input_ids = None
-                                prefix_hidden_states = None
-                                prefix_position_ids = None
-                                if (
-                                    scheduled_n > 1
-                                    and bool(getattr(self.drafter, "supports_prefix_draft", False))
-                                    and has_token_hidden_layout
-                                    and hidden_np_len >= token_offset_i + int(scheduled_n)
-                                ):
-                                    prefix_start = int(num_computed_tokens_window_cpu[int(row_pos)])
-                                    row_tokens = np.asarray(token_ids_window_cpu[int(row_pos)])
-                                    shifted = row_tokens[prefix_start + 1 : prefix_start + int(scheduled_n)]
-                                    if int(shifted.shape[0]) == int(scheduled_n) - 1:
-                                        prefix_input_ids = jnp.asarray(
-                                            np.concatenate(
-                                                [shifted.astype(np.int32), np.asarray([tid], dtype=np.int32)],
-                                                axis=0,
-                                            )[None, :],
-                                            dtype=jnp.int32,
-                                        )
-                                        prefix_hidden_states = hidden_states_for_spec[
-                                            token_offset_i : token_offset_i + int(scheduled_n)
-                                        ][None, :, :]
-                                        prefix_position_ids = jnp.arange(
-                                            prefix_start,
-                                            prefix_start + int(scheduled_n),
-                                            dtype=jnp.int32,
-                                        )[None, :]
-                                if whole_block_batch_ok:
-                                    # Whole-block drafters ignore the prefix inputs: draft with the window's other
-                                    # requests after the loop; the flush fills the slot reserved by the append below
-                                    # (``next_drafts`` stays ``[]`` here) and writes the drafts into the buffer.
-                                    pending_whole_block_drafts.append(
-                                        (
-                                            str(rid),
-                                            int(req_idx),
-                                            int(tid),
-                                            max(0, int(known_len) - 2),
-                                            req_state,
-                                            int(known_len),
-                                            len(spec_token_ids_all),
-                                        )
-                                    )
-                                else:
-                                    draft_timer_start = time.time()
-                                    next_drafts = self.spec.draft_next(
-                                        req_id=rid,
-                                        seed_token=tid,
-                                        seed_position=max(0, int(known_len) - 2),
-                                        seed_hidden=seed_hidden,
-                                        req_state=req_state,
-                                        prefix_input_ids=prefix_input_ids,
-                                        prefix_hidden_states=prefix_hidden_states,
-                                        prefix_position_ids=prefix_position_ids,
-                                        # Stable KV-pool slot (see the sequential-greedy call above).
-                                        row_pos=int(req_idx),
-                                    )
-                                    total_spec_draft_time += time.time() - draft_timer_start
-                            self.sequence_buffer.num_tokens_no_spec[req_idx] = min(known_len, self.max_model_len)
-                            self.sequence_buffer.num_tokens[req_idx] = min(known_len, self.max_model_len)
-                            if next_drafts:
-                                draft_start = known_len
-                                draft_end = min(draft_start + len(next_drafts), self.max_model_len)
-                                self.sequence_buffer.token_ids[req_idx, draft_start:draft_end] = np.asarray(
-                                    next_drafts[: draft_end - draft_start],
-                                    dtype=np.int32,
-                                )
-                                self.sequence_buffer.num_tokens[req_idx] = draft_end
-                            if hidden_states_by_req is not None and seed_hidden is not None:
-                                hidden_states_by_req[rid] = seed_hidden
-                            if accepted_spec_tokens_by_req is not None:
-                                accepted_spec_tokens_by_req.setdefault(rid, 0)
+                                self.drafter is not None
+                                and req_state is not None
+                                and req_idx is not None
+                                and seq_len is not None
+                                and self.spec.is_spec_request(req_state)
+                            )
+                            else []
+                        )
                         spec_token_ids_all.append(next_drafts)
 
                 if (
@@ -5641,146 +4004,50 @@ class eSurgeRunner:
                 ):
                     token_logprobs[rid] = float(logits_np[row_pos])
 
-            if first_window_seeds and spec_token_ids_all is not None:
-                # One pass of the pooled program for this window's requests that had no drafts to verify; their
-                # drafts are read back with the step's other pooled drafts after the last window.
-                draft_timer_start = time.time()
+            if ctx.first_window_seeds and spec_token_ids_all is not None:
+                draft_start = time.time()
                 early_draft_batches.append(
                     (
-                        self.spec.begin_batched_draft(first_window_seeds, seed_hidden_matrix=hidden_states_for_spec),
-                        first_window_by_rid,
+                        self.spec.begin_batched_draft(ctx.first_window_seeds, seed_hidden_matrix=hidden_states_for_spec),
+                        ctx.first_window_by_rid,
                     )
                 )
-                total_spec_draft_time += time.time() - draft_timer_start
+                step_perf.spec_draft_time += time.time() - draft_start
 
-            if pending_whole_block_drafts and spec_token_ids_all is not None:
-                draft_timer_start = time.time()
-                whole_block_drafts = self.spec.draft_whole_block_batched(
-                    [
-                        (rid_, tok_, pos_, rs_, idx_)
-                        for (rid_, idx_, tok_, pos_, rs_, _kl, _si) in pending_whole_block_drafts
-                    ]
+            if ctx.pending_whole_block_drafts and spec_token_ids_all is not None:
+                draft_start = time.time()
+                whole_drafts = self.spec.draft_whole_block_batched(
+                    [(r, tok, pos, rs, idx) for (r, idx, tok, pos, rs, _kl, _si) in ctx.pending_whole_block_drafts]
                 )
-                for rid_, idx_, _tok, _pos, _rs, known_len_, spec_idx_ in pending_whole_block_drafts:
-                    next_drafts = whole_block_drafts.get(rid_, [])
-                    if next_drafts:
-                        draft_end = min(known_len_ + len(next_drafts), self.max_model_len)
-                        self.sequence_buffer.token_ids[idx_, known_len_:draft_end] = np.asarray(
-                            next_drafts[: draft_end - known_len_], dtype=np.int32
-                        )
-                        self.sequence_buffer.num_tokens[idx_] = draft_end
-                    spec_token_ids_all[spec_idx_] = next_drafts
-                total_spec_draft_time += time.time() - draft_timer_start
+                for r, idx, _tok, _pos, _rs, kl, si in ctx.pending_whole_block_drafts:
+                    next_drafts = whole_drafts.get(r, [])
+                    self._write_drafts_to_buffer(idx, kl, next_drafts)
+                    spec_token_ids_all[si] = next_drafts
+                step_perf.spec_draft_time += time.time() - draft_start
 
             if spec_window_needs_commit and spec_window_requires_replay and pre_step_kv_pages is not None:
-                commit_timer_start = time.time()
+                commit_start = time.time()
                 self.spec.commit_cache_replay(
-                    pre_step_kv_pages=pre_step_kv_pages,
+                    **replay_common_kwargs,
                     commit_scheduled_list=spec_commit_scheduled_list,
                     window_row_indices=window_row_indices_cpu,
-                    recurrent_slot_indices_cpu=recurrent_slot_indices_cpu,
                     num_tokens_static_original=num_tokens_static,
-                    padded_num_reqs=padded_num_reqs,
-                    token_ids_window_cpu=token_ids_window_cpu,
-                    num_computed_tokens_window_cpu=num_computed_tokens_window_cpu,
-                    temperature_window_cpu=temperature_window_cpu,
-                    top_p_window_cpu=top_p_window_cpu,
-                    top_k_window_cpu=top_k_window_cpu,
-                    min_p_window_cpu=min_p_window_cpu,
-                    frequency_penalties_window_cpu=frequency_penalties_window_cpu,
-                    presence_penalties_window_cpu=presence_penalties_window_cpu,
-                    repetition_penalties_window_cpu=repetition_penalties_window_cpu,
-                    page_table_window_cpu=page_table_window_cpu,
-                    page_table_window_version=page_table_window_version,
-                    mrope_position_ids_cpu=mrope_position_ids_cpu,
-                    prefill_embeds_cpu=prefill_embeds_cpu,
-                    prefill_embeds_mask_cpu=prefill_embeds_mask_cpu,
-                    visual_pos_masks_cpu=visual_pos_masks_cpu,
-                    deepstack_visual_embeds_cpu=deepstack_visual_embeds_cpu,
                 )
                 if rng_after_verify is not None:
                     self.executor_manager.rng_key = rng_after_verify
-                total_spec_commit_time += time.time() - commit_timer_start
+                step_perf.spec_commit_time += time.time() - commit_start
 
-            total_post_proc_time += time.time() - up_wtime
-
+            step_perf.post_proc_time += time.time() - up_wtime
             start_index = next_start_index
 
-        pre_async_repair_pending = False
-        pending_pre_async_results = None
-
         self._apply_recurrent_snapshot_saves(scheduler_output)
-
-        # Draft every collected greedy inline-MTP request in ONE batched pass over
-        # the pooled MTP cache (``k`` batched forwards for the whole running batch,
-        # not ``N * k`` batch-1 forwards). Only reached when ``step_allows_batch`` (>= 2
-        # collected requests, or 1 when no replay rollback follows the verify); otherwise
-        # requests draft in-loop through the exact per-request path above. Runs after the
-        # window loop so all per-request fallback drafts (prefix / first window) have
-        # already advanced their pool rows; the batched pass leaves those rows
-        # untouched. The drafts are scattered back into each request's reserved output
-        # slot and sequence buffer exactly as the per-request path would have written
-        # them.
-        # Read back the early-dispatched batched drafts (their device work
-        # overlapped the emission loop above) and write them into the sequence
-        # buffer / output slots exactly as the legacy post-loop path would.
-        if (early_draft_batches or fused_draft_batches) and spec_token_ids_all is not None:
-            draft_timer_start = time.time()
-            resolved_batches = [
-                # Two-dispatch handles need the strategy readback; fused batches
-                # already carry host drafts (their single sync happened in the
-                # pre-pass together with the argmaxes).
-                *((self.spec.finish_batched_draft(_handle), _by_rid) for _handle, _by_rid in early_draft_batches),
-                *fused_draft_batches,
-            ]
-            for early_drafts, _by_rid in resolved_batches:
-                for _rid3, _entry in _by_rid.items():
-                    if len(_entry) != 3:
-                        continue
-                    _req_idx3, _known_len3, _spec_idx3 = _entry
-                    next_drafts = early_drafts.get(_rid3, [])
-                    if next_drafts:
-                        draft_start = int(_known_len3)
-                        draft_end = min(draft_start + len(next_drafts), self.max_model_len)
-                        self.sequence_buffer.token_ids[_req_idx3, draft_start:draft_end] = np.asarray(
-                            next_drafts[: draft_end - draft_start],
-                            dtype=np.int32,
-                        )
-                        self.sequence_buffer.num_tokens[_req_idx3] = draft_end
-                    spec_token_ids_all[_spec_idx3] = next_drafts
-            total_spec_draft_time += time.time() - draft_timer_start
-
-        if pending_batched_drafts and spec_token_ids_all is not None:
-            draft_timer_start = time.time()
-            batched_drafts = self.spec.draft_next_batched(
-                [
-                    (rid, req_idx, seed_token, seed_position, seed_hidden)
-                    for (rid, req_idx, seed_token, seed_position, seed_hidden, _rs, _known_len, _spec_idx) in (
-                        pending_batched_drafts
-                    )
-                ]
-            )
-            for (
-                rid,
-                req_idx,
-                _seed_token,
-                _seed_position,
-                _seed_hidden,
-                _req_state,
-                known_len,
-                spec_idx,
-            ) in pending_batched_drafts:
-                next_drafts = batched_drafts.get(rid, [])
-                if next_drafts:
-                    draft_start = known_len
-                    draft_end = min(draft_start + len(next_drafts), self.max_model_len)
-                    self.sequence_buffer.token_ids[req_idx, draft_start:draft_end] = np.asarray(
-                        next_drafts[: draft_end - draft_start],
-                        dtype=np.int32,
-                    )
-                    self.sequence_buffer.num_tokens[req_idx] = draft_end
-                spec_token_ids_all[spec_idx] = next_drafts
-            total_spec_draft_time += time.time() - draft_timer_start
+        self._flush_deferred_draft_batches(
+            early_draft_batches=early_draft_batches,
+            fused_draft_batches=fused_draft_batches,
+            pending_batched_drafts=pending_batched_drafts,
+            spec_token_ids_all=spec_token_ids_all,
+            step_perf=step_perf,
+        )
 
         req_id_to_row_index = {
             rid: int(req_idx)
@@ -5789,17 +4056,26 @@ class eSurgeRunner:
         }
         req_id_to_out_index = {rid: i for i, rid in enumerate(req_ids_all)}
 
-        if not self._spec_recorded_this_step:
+        if not getattr(self, "_spec_recorded_this_step", False):
             self._record_plain_spec_out(async_windows)
 
         accepted_packed = getattr(self.spec, "last_spec_accepted", None)
-        if accepted_packed is None and self._spec_carry is not None and self._spec_recorded_this_step:
-            accepted_packed = self._spec_carry.spec_out[:, int(self.num_draft_tokens) + 1]
+        spec_carry = getattr(self, "_spec_carry", None)
+        if accepted_packed is None and spec_carry is not None and getattr(self, "_spec_recorded_this_step", False):
+            accepted_packed = spec_carry.spec_out[:, int(self.num_draft_tokens) + 1]
         if accepted_packed is not None and accepted_spec_tokens_by_req is not None:
             for rid, row in req_id_to_row_index.items():
                 if 0 <= int(row) < len(accepted_packed) and int(accepted_packed[row]) >= 0:
                     accepted_spec_tokens_by_req[rid] = int(accepted_packed[row])
 
+        output_common = dict(
+            req_ids=req_ids_all,
+            req_id_to_out_index=req_id_to_out_index,
+            req_id_to_row_index=req_id_to_row_index,
+            spec_token_ids=spec_token_ids_all,
+            accepted_spec_tokens_by_req=accepted_spec_tokens_by_req,
+            hidden_states_by_req=hidden_states_by_req,
+        )
         final_output: ModelRunnerOutput | _AsyncExecutionHandle
         if needs_async_output:
             if host_emitted_by_out:
@@ -5808,34 +4084,17 @@ class eSurgeRunner:
                     if out_idx < len(sync_finalize_entries):
                         sync_finalize_entries[out_idx] = (None, None, None)
             if scheduler_output.async_scheduling:
-                self._update_placeholder(
-                    discard_sampled_tokens_req_indices,
-                    request_seq_lens,
-                )
+                self._update_placeholder(discard_sampled_tokens_req_indices, request_seq_lens)
                 async_request_seq_lens = list(request_seq_lens)
-                async_pre_results = AsyncPreResults(
-                    windows=async_windows,
-                    request_seq_lens=async_request_seq_lens,
-                )
+                async_pre_results = AsyncPreResults(windows=async_windows, request_seq_lens=async_request_seq_lens)
                 self._pre_async_results = async_pre_results
             else:
-                async_request_seq_lens = []
-                async_pre_results = None
+                async_request_seq_lens, async_pre_results = [], None
 
             def _finalize_sync_runner_state(sampled_token_ids: list[list[int]]) -> None:
-                """Apply sampled tokens to host buffers for the synchronous overlap path.
-
-                Mirrors what the async finalizer does, but for the case where the
-                runner produced sampled tokens synchronously (no
-                :class:`AsyncPreResults` to consume on the next step). Walks
-                ``sync_finalize_entries`` in lockstep with the per-request
-                sampled-id lists and writes the last sampled token id into both
-                the device-side ``sequence_buffer.token_ids`` row and the host
-                ``output_token_ids`` queue of the corresponding
-                :class:`CachedRequestState`.
-                """
-                for sampled_ids, entry in zip(sampled_token_ids, sync_finalize_entries, strict=False):
-                    req_state, req_idx, seq_len = entry
+                for sampled_ids, (req_state, req_idx, seq_len) in zip(
+                    sampled_token_ids, sync_finalize_entries, strict=False
+                ):
                     if not sampled_ids or req_state is None or seq_len is None:
                         continue
                     tid = int(sampled_ids[-1])
@@ -5844,30 +4103,18 @@ class eSurgeRunner:
                     req_state.output_token_ids.append(tid)
 
             async_output = _AsyncExecutionHandle(
-                model_runner_output=ModelRunnerOutput(
-                    req_ids=req_ids_all,
-                    req_id_to_index=req_id_to_out_index,
-                    req_id_to_row_index=req_id_to_row_index,
+                model_runner_output=self._build_runner_output(
+                    **output_common,
                     sampled_token_ids=[],
-                    spec_token_ids=spec_token_ids_all,
                     logprobs=None,
-                    prompt_logprobs_dict={rid: None for rid in req_ids_all},
-                    finished_sending=None,
-                    finished_recving=None,
                     token_logprobs=None,
-                    num_accepted_spec_tokens=accepted_spec_tokens_by_req,
-                    hidden_states=hidden_states_by_req,
-                    spec_emitted=self._spec_output_views()[0],
-                    spec_drafts=getattr(self.spec, "last_spec_drafts", None),
+                    materialize_spec_views=False,
                 ),
                 windows=async_windows,
                 host_rows=host_emitted_by_out,
                 host_token_logprobs=token_logprobs,
                 resolve_logprobs=partial(
-                    _materialize_logprobs,
-                    req_ids_all,
-                    payloads=logprob_payloads,
-                    requested=requested_logprobs,
+                    _materialize_logprobs, req_ids_all, payloads=logprob_payloads, requested=requested_logprobs
                 ),
                 finalize=(
                     partial(
@@ -5883,26 +4130,16 @@ class eSurgeRunner:
                 final_output = async_output
             else:
                 token_materialize_start = time.time()
-                resolved_output = async_output.get_output()
-                total_token_materialize_time += time.time() - token_materialize_start
-                final_output = resolved_output
-                token_logprobs = resolved_output.token_logprobs or token_logprobs
+                final_output = async_output.get_output()
+                step_perf.token_materialize_time += time.time() - token_materialize_start
+                token_logprobs = final_output.token_logprobs or token_logprobs
         else:
-            final_output = ModelRunnerOutput(
-                req_ids=req_ids_all,
-                req_id_to_index=req_id_to_out_index,
-                req_id_to_row_index=req_id_to_row_index,
+            final_output = self._build_runner_output(
+                **output_common,
                 sampled_token_ids=sampled_token_ids_all,
-                spec_token_ids=spec_token_ids_all,
                 logprobs=_materialize_logprobs(req_ids_all, sampled_token_ids_all, logprob_payloads, requested_logprobs),
-                prompt_logprobs_dict={rid: None for rid in req_ids_all},
-                finished_sending=None,
-                finished_recving=None,
                 token_logprobs=token_logprobs or None,
-                num_accepted_spec_tokens=accepted_spec_tokens_by_req,
-                hidden_states=hidden_states_by_req,
-                spec_emitted=_host_packed_rows(self._spec_output_views()[0]),
-                spec_drafts=_host_packed_rows(getattr(self.spec, "last_spec_drafts", None)),
+                materialize_spec_views=True,
             )
 
         metrics_start = time.time()
@@ -5916,311 +4153,31 @@ class eSurgeRunner:
             metrics_collector.record_step_tokens(step_prefill_tokens, step_decode_tokens)
         metrics_time = time.time() - metrics_start
 
-        total_time = time.time() - execution_start_time
-        self._perf_iteration += 1
-
-        total_tokens = int(scheduler_output.total_num_scheduled_tokens)
-        agg_tps = total_tokens / total_time if total_time > 0 else 0.0
-        num_scheduled_reqs = sum(1 for n in scheduler_output.num_scheduled_tokens.values() if int(n) > 0)
-        req_tps = agg_tps / num_scheduled_reqs if num_scheduled_reqs > 0 else 0.0
-        self._perf_last_agg_tps = agg_tps
-        self._perf_last_req_tps = req_tps
-        self._perf_last_total_time = total_time
-        self._perf_last_total_tokens = total_tokens
-        if self._perf_tps_ema is None:
-            self._perf_tps_ema = agg_tps
-        else:
-            self._perf_tps_ema = self._perf_alpha * agg_tps + (1.0 - self._perf_alpha) * self._perf_tps_ema
-
-        def _fmt_bucket(values: set[int]) -> str:
-            """Format a set of compile-bucket sizes as a compact log string.
-
-            Returns ``"?"`` for empty sets, the lone value as-is for singletons,
-            and ``"min-max"`` for multi-value sets, used purely for human-readable
-            performance log lines so wide windows do not spam every distinct
-            bucket count.
-            """
-            if not values:
-                return "?"
-            if len(values) == 1:
-                return str(next(iter(values)))
-            vals = sorted(values)
-            return f"{vals[0]}-{vals[-1]}"
-
-        num_new = len(scheduler_output.scheduled_new_reqs)
-        num_cached = scheduler_output.scheduled_cached_reqs.num_reqs
-        num_finished = len(scheduler_output.finished_req_ids)
-        self._perf_history.append(
-            RunnerPerfSample(
-                iteration=self._perf_iteration,
-                total_tokens=total_tokens,
-                num_scheduled_reqs=num_scheduled_reqs,
-                num_new=num_new,
-                num_cached=num_cached,
-                num_finished=num_finished,
-                total_time=total_time,
-                agg_tps=agg_tps,
-                req_tps=req_tps,
-                ema_tps=float(self._perf_tps_ema),
-            )
-        )
-
-        step_gap_time = total_step_time - (total_prep_time + total_exec_time + total_sample_time)
-        step_gap_time = max(0.0, step_gap_time)
-
-        misc_time = total_time - (
-            updating_states_time
-            + prev_async_time
-            + total_runner_host_time
-            + total_async_copy_enqueue_time
-            + total_token_materialize_time
-            + total_post_proc_time
-            + total_prep_time
-            + total_exec_time
-            + total_sample_time
-            + total_execute_overhead_time
-            + step_gap_time
-            + metrics_time
-        )
-        misc_time = max(0.0, misc_time)
-
-        self._perf_phase_history.append(
-            {
-                "iteration": self._perf_iteration,
-                "total_tokens": total_tokens,
-                "num_scheduled_reqs": num_scheduled_reqs,
-                "num_new": num_new,
-                "num_cached": num_cached,
-                "num_finished": num_finished,
-                "num_windows": num_windows,
-                "token_buckets": sorted(int(v) for v in token_buckets_used),
-                "req_buckets": sorted(int(v) for v in req_buckets_used),
-                "agg_tps": agg_tps,
-                "req_tps": req_tps,
-                "ema_tps": float(self._perf_tps_ema),
-                "total_time": total_time,
-                "runner_time": total_runner_host_time,
-                "copy_enqueue_time": total_async_copy_enqueue_time,
-                "token_materialize_time": total_token_materialize_time,
-                "prep_time": total_prep_time,
-                "prep_host_time": total_prep_host_time,
-                "prep_put_time": total_prep_put_time,
-                "prep_extra_put_time": total_prep_extra_put_time,
-                "prep_batch_metadata_time": total_prep_batch_metadata_time,
-                "prep_handoff_time": total_prep_handoff_time,
-                "prep_sampler_window_time": total_prep_sampler_window_time,
-                "prep_ensure_variants_time": total_prep_ensure_variants_time,
-                "prep_pack_inputs_time": total_prep_pack_inputs_time,
-                "forward_time": total_exec_time,
-                "model_enqueue_time": total_model_enqueue_time,
-                "sampler_enqueue_time": total_sampler_enqueue_time,
-                "greedy_argmax_time": total_greedy_argmax_time,
-                "greedy_argmax_fastpath": total_greedy_argmax_fastpath,
-                "logits_wait_time": total_logits_wait_time,
-                "exec_enqueue_time": total_exec_enqueue_time,
-                "exec_wait_time": total_exec_wait_time,
-                "sample_time": total_sample_time,
-                "sampler_wait_time": total_sampler_wait_time,
-                "execute_overhead_time": total_execute_overhead_time,
-                "metrics_time": metrics_time,
-                "prev_async_time": prev_async_time,
-                "step_time": total_step_time,
-                "step_gap_time": step_gap_time,
-                "sync_time": updating_states_time,
-                "post_time": total_post_proc_time,
-                "spec_project_time": total_spec_project_time,
-                "spec_argmax_sync_time": total_spec_argmax_sync_time,
-                "spec_meta_time": total_spec_meta_time,
-                "spec_emit_write_time": total_spec_emit_write_time,
-                "spec_draft_time": total_spec_draft_time,
-                "spec_suffix_time": self._spec_suffix_time_acc,
-                "spec_replay_time": self._spec_replay_time_acc,
-                "spec_commit_time": total_spec_commit_time,
-                "misc_time": misc_time,
-                "pp_stage_dispatch_time": total_pp_stage_dispatch_time,
-                "pp_queue_wait_time": total_pp_queue_wait_time,
-                "pp_stage_launches": total_pp_stage_launches,
-                "pp_stage_compute_time": total_pp_stage_compute_time,
-                "pp_stage_max_time": total_pp_stage_max_time,
-                "pp_prepare_time": total_pp_prepare_time,
-                "pp_submit_time": total_pp_submit_time,
-                "pp_assemble_time": total_pp_assemble_time,
-                "pp_backbone_time": total_pp_backbone_time,
-                "pp_combine_time": total_pp_combine_time,
-                "pp_lm_head_time": total_pp_lm_head_time,
-                "pp_sampler_enqueue_time": total_pp_sampler_enqueue_time,
-                "pp_microbatch_scratch_time": total_pp_microbatch_scratch_time,
-                "pp_microbatch_metadata_time": total_pp_microbatch_metadata_time,
-                "pp_microbatch_handoff_time": total_pp_microbatch_handoff_time,
-                "pp_sampler_window_time": total_pp_sampler_window_time,
-                "pp_ensure_variants_time": total_pp_ensure_variants_time,
-            }
-        )
-
-        prep_detail = ""
-        if (total_prep_host_time + total_prep_put_time + total_prep_extra_put_time) > 0:
-            prep_detail = (
-                f"(host={total_prep_host_time * 1e3:.2f}ms put={total_prep_put_time * 1e3:.2f}ms "
-                f"extra={total_prep_extra_put_time * 1e3:.2f}ms) "
-            )
-        if (
-            total_prep_batch_metadata_time
-            + total_prep_handoff_time
-            + total_prep_sampler_window_time
-            + total_prep_ensure_variants_time
-            + total_prep_pack_inputs_time
-        ) > 0:
-            prep_detail += (
-                f"(batch={total_prep_batch_metadata_time * 1e3:.2f}ms "
-                f"handoff={total_prep_handoff_time * 1e3:.2f}ms "
-                f"samplerwin={total_prep_sampler_window_time * 1e3:.2f}ms "
-                f"ensure={total_prep_ensure_variants_time * 1e3:.2f}ms "
-                f"pack={total_prep_pack_inputs_time * 1e3:.2f}ms) "
-            )
-
-        queue_detail = (
-            f"q(run={int(getattr(scheduler_output, 'num_running_reqs', 0))},"
-            f"wait={int(getattr(scheduler_output, 'num_waiting_reqs', 0))},"
-            f"freep={getattr(scheduler_output, 'free_pages', '?')},"
-            f"budget={getattr(scheduler_output, 'token_budget_remaining', '?')}/"
-            f"{getattr(scheduler_output, 'token_budget_initial', '?')}) "
-        )
-        pp_detail = (
-            f"pp(stage={total_pp_stage_launches},dispatch={total_pp_stage_dispatch_time * 1e3:.2f}ms,"
-            f"queue={total_pp_queue_wait_time * 1e3:.2f}ms)"
-        )
-        if (
-            total_pp_prepare_time
-            + total_pp_submit_time
-            + total_pp_assemble_time
-            + total_pp_backbone_time
-            + total_pp_combine_time
-            + total_pp_lm_head_time
-            + total_pp_sampler_enqueue_time
-        ) > 0:
-            pp_detail += (
-                f" ppd(prep={total_pp_prepare_time * 1e3:.1f}ms,submit={total_pp_submit_time * 1e3:.1f}ms,"
-                f"asm={total_pp_assemble_time * 1e3:.1f}ms,bb={total_pp_backbone_time * 1e3:.1f}ms,"
-                f"comb={total_pp_combine_time * 1e3:.1f}ms,lm={total_pp_lm_head_time * 1e3:.1f}ms,"
-                f"sampq={total_pp_sampler_enqueue_time * 1e3:.1f}ms)"
-            )
-        if pp_stage_submit_times_by_index:
-            submit_detail = ",".join(
-                f"s{stage_idx}={stage_time * 1e3:.1f}ms"
-                for stage_idx, stage_time in sorted(pp_stage_submit_times_by_index.items())
-            )
-            pp_detail += f" pp_submit({submit_detail})"
-        if pp_stage_assemble_times_by_index or pp_stage_execute_times_by_index:
-            assemble_detail = ",".join(
-                f"s{stage_idx}={stage_time * 1e3:.1f}ms"
-                for stage_idx, stage_time in sorted(pp_stage_assemble_times_by_index.items())
-            )
-            execute_detail = ",".join(
-                f"s{stage_idx}={stage_time * 1e3:.1f}ms"
-                for stage_idx, stage_time in sorted(pp_stage_execute_times_by_index.items())
-            )
-            pp_detail += f" pp_split(asm=[{assemble_detail}],jit=[{execute_detail}])"
-        if (
-            total_pp_microbatch_scratch_time
-            + total_pp_microbatch_metadata_time
-            + total_pp_microbatch_handoff_time
-            + total_pp_sampler_window_time
-            + total_pp_ensure_variants_time
-        ) > 0:
-            pp_detail += (
-                f" ppmb(scratch={total_pp_microbatch_scratch_time * 1e3:.1f}ms,"
-                f"meta={total_pp_microbatch_metadata_time * 1e3:.1f}ms,"
-                f"handoff={total_pp_microbatch_handoff_time * 1e3:.1f}ms,"
-                f"samplerwin={total_pp_sampler_window_time * 1e3:.1f}ms,"
-                f"ensure={total_pp_ensure_variants_time * 1e3:.1f}ms)"
-            )
-        if total_pp_stage_compute_time > 0:
-            stage_detail = ",".join(
-                f"s{stage_idx}={stage_time * 1e3:.1f}ms"
-                for stage_idx, stage_time in sorted(pp_stage_times_by_index.items())
-            )
-            pp_detail = (
-                f"pp(stage={total_pp_stage_launches},compute={total_pp_stage_compute_time * 1e3:.2f}ms,"
-                f"max={total_pp_stage_max_time * 1e3:.2f}ms" + (f",{stage_detail}" if stage_detail else "") + ")"
-            )
-
         self.log_it(
-            f"[perf] it={self._perf_iteration:06d} "
-            f"win={num_windows} "
-            f"reqs={len(req_ids_all)}(new={num_new},cached={num_cached},fin={num_finished},pad={_fmt_bucket(req_buckets_used)}) "
-            f"tok={total_tokens}/b{_fmt_bucket(token_buckets_used)} "
-            f"{queue_detail}"
-            f"agg_tps={agg_tps:,.0f} req_tps={req_tps:,.1f} ema={self._perf_tps_ema:,.0f} "
-            f"{pp_detail} "
-            f"runner={total_runner_host_time * 1e3:.2f}ms "
-            f"copyq={total_async_copy_enqueue_time * 1e3:.2f}ms "
-            f"token_wait={total_token_materialize_time * 1e3:.2f}ms "
-            f"prep={total_prep_time * 1e3:.2f}ms {prep_detail}"
-            f"fwd={total_exec_time * 1e3:.2f}ms samp={total_sample_time * 1e3:.2f}ms "
-            f"ovh={total_execute_overhead_time * 1e3:.2f}ms metrics={metrics_time * 1e3:.2f}ms "
-            f"async={prev_async_time * 1e3:.2f}ms "
-            f"step={total_step_time * 1e3:.2f}ms gap={step_gap_time * 1e3:.2f}ms "
-            f"sync={updating_states_time * 1e3:.2f}ms post={total_post_proc_time * 1e3:.2f}ms misc={misc_time * 1e3:.2f}ms "
-            f"total={total_time * 1e3:.2f}ms"
+            step_perf.finalize(
+                self.perf,
+                scheduler_output=scheduler_output,
+                num_reqs_all=len(req_ids_all),
+                total_time=time.time() - execution_start_time,
+                updating_states_time=updating_states_time,
+                prev_async_time=prev_async_time,
+                metrics_time=metrics_time,
+                spec_suffix_time=self._spec_suffix_time_acc,
+                spec_replay_time=self._spec_replay_time_acc,
+            )
         )
-
         return final_output
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:
-        """Execute the model synchronously on scheduled requests.
-
-        Main public entry point for model execution. Delegates to the internal
-        implementation which handles state synchronization, batch processing,
-        and token generation.
-
-        Args:
-            scheduler_output: Output from the scheduler containing requests to
-                process, tokens to generate per request, and lifecycle information.
-
-        Returns:
-            ModelRunnerOutput containing request IDs, sampled tokens, and optional
-            log probabilities and timing information.
-
-        Note:
-            This is the synchronous version. For async execution that allows
-            overlapping with scheduling, use execute_model_async() instead.
-        """
+        """Execute scheduled requests synchronously and return a finalized :class:`ModelRunnerOutput`."""
         return typing.cast(ModelRunnerOutput, self._execute_model_impl(scheduler_output))
 
     def execute_model_async(self, scheduler_output: SchedulerOutput) -> _AsyncExecutionHandle:
-        """Dispatch model work and defer the host-side token materialization.
-
-        TPU/JAX dispatch is already asynchronous on the calling thread. This
-        method exploits that by keeping execution on the scheduler thread,
-        returning an async handle once the device work and host copies have been
-        queued, and letting the lifecycle loop do scheduler prefetch work before
-        calling wait_for_execution().
-
-        Args:
-            scheduler_output: Scheduler decision for the current step.
-
-        Returns:
-            An :class:`_AsyncExecutionHandle` whose ``get_output()`` blocks on
-            the device-to-host copies and finalizes the
-            :class:`ModelRunnerOutput`.
-        """
+        """Dispatch model work on the calling thread and defer host token materialization."""
         return typing.cast(_AsyncExecutionHandle, self._execute_model_impl(scheduler_output, return_async_output=True))
 
     def initialize_async_executor(self) -> None:
-        """Retire any legacy background executor and confirm same-thread overlap.
-
-        Historical context: an earlier version of the overlap path moved
-        compiled-step dispatch to a :class:`ThreadPoolExecutor` so the
-        scheduler thread could prepare the next batch while the current
-        one was in flight. TPU/JAX dispatch turned out to be unreliable
-        across threads (different XLA-runtime contexts), so the design
-        was changed to keep dispatch on the scheduler thread and use
-        host-async copies (:meth:`execute_model_async`) for the overlap.
-        This method is retained for API compatibility: if a stale
-        executor is still attached (older callers), it is shut down
-        cleanly; otherwise it is a no-op that just records the chosen
-        overlap strategy.
-        """
+        """Retire any legacy background executor and use same-thread async execution handles."""
         if self._executor is not None:
             logger.debug("Shutting down legacy async executor")
             self._executor.shutdown(wait=True)
@@ -6228,27 +4185,10 @@ class eSurgeRunner:
         logger.debug("Using same-thread async execution handles for overlap")
 
     def reset_state(self) -> None:
-        """Forget every in-flight request and drop pending async results.
-
-        Wipes the runner's three state containers:
-
-        * ``self.requests`` — the dict of :class:`CachedRequestState` that
-          tracks per-request prompt tokens, vision data, and sample state.
-        * ``self.sequence_buffer`` — the per-row scheduler view (token ids,
-          positions, sampling params) backing the model step.
-        * ``self._pre_async_results`` — any deferred sampled-token payload
-          from the previous overlap window.
-
-        Required precondition (callers should enforce): no requests are
-        currently in flight, otherwise their device-side rows will become
-        unreachable. The method itself does not check, so the engine
-        :meth:`update_model_weights` / :meth:`pause` paths gate the call
-        on ``num_running_requests + num_pending_requests == 0``.
-        """
+        """Clear all active requests, sequence buffers, slot pools, and pending async/spec state."""
         self.requests.clear()
         self.sequence_buffer.clear()
-        slot_pool = getattr(self, "slot_pool", None)
-        if slot_pool is not None:
+        if (slot_pool := getattr(self, "slot_pool", None)) is not None:
             slot_pool.reset()
         self._pre_async_results = None
         self._spec_carry = None
@@ -6257,47 +4197,19 @@ class eSurgeRunner:
             self._pending_spec_recurrent_commit_by_req.clear()
         if hasattr(self, "_spec_recurrent_commit_cpu"):
             self._spec_recurrent_commit_cpu.fill(0)
-        if getattr(self, "executor_manager", None) is not None:
-            self.executor_manager.last_batch_metadata = None
-            self.executor_manager.last_spec_window_delta = None
-            drop_snaps = getattr(self.executor_manager, "drop_recurrent_snapshots", None)
-            if callable(drop_snaps):
-                drop_snaps()
-            reset_bases = getattr(self.executor_manager, "reset_recurrent_bases", None)
-            if callable(reset_bases):
-                reset_bases()
-            elif hasattr(self.executor_manager, "_recurrent_base_by_slot"):
-                self.executor_manager._recurrent_base_by_slot.fill(0)
-        spec = getattr(self, "spec", None)
-        if spec is not None:
+        if (em := getattr(self, "executor_manager", None)) is not None:
+            em.last_batch_metadata = None
+            em.last_spec_window_delta = None
+            _reset_executor_recurrent_state(em, zero_base_fallback=True)
+        if (spec := getattr(self, "spec", None)) is not None:
             spec.on_reset()
 
     def wait_for_execution(self, future: Future | _AsyncExecutionHandle) -> ModelRunnerOutput:
-        """Wait for an async execution to complete and return the result.
-
-        Args:
-            future: The async handle returned by execute_model_async()
-
-        Returns:
-            ModelRunnerOutput: The completed model execution output
-
-        Note:
-            This call blocks until sampled tokens have been copied to the host
-            and any deferred runner-side state updates have been applied.
-        """
-        if isinstance(future, _AsyncExecutionHandle):
-            return future.get_output()
-        return future.result()
+        """Wait for an async handle or future to complete and return its :class:`ModelRunnerOutput`."""
+        return future.get_output() if isinstance(future, _AsyncExecutionHandle) else future.result()
 
     def shutdown(self) -> None:
-        """Tear down legacy thread executor and forward to executor manager.
-
-        Engine-teardown path: drains any leftover background executor
-        retained for backward compat, then defers to
-        :meth:`ExecutionManager.shutdown` so resident PP-stage worker
-        threads inside :class:`ModelStepExecutor` are joined. Safe to
-        invoke when the runner has already been shut down.
-        """
+        """Shut down any legacy thread executor and forward shutdown to the executor manager."""
         self._side_input_provider = None
         if getattr(self, "_executor", None) is not None:
             logger.debug("Shutting down async executor")
@@ -6307,72 +4219,39 @@ class eSurgeRunner:
             self.executor_manager.shutdown()
 
     def close(self) -> None:
-        """Terminal teardown: drop drafter/VLM/executor references and break all runner cycles.
-
-        Called from :meth:`eSurge.close` (leaving :meth:`shutdown` restartable for
-        :meth:`eSurge.terminate` / :meth:`eSurge.initiate`). Idempotent.
-        """
+        """Terminal, idempotent teardown releasing drafter, VLM, executor, and model references."""
         if getattr(self, "_closed", False):
             return
         self._closed = True
         if getattr(self, "requests", None) is not None and getattr(self, "sequence_buffer", None) is not None:
-            try:
-                self.reset_state()
-            except Exception:
-                logger.debug("eSurgeRunner close: reset_state failed", exc_info=True)
+            _safe_close_step("reset_state", self.reset_state)
         if getattr(self, "executor_manager", None) is not None:
-            try:
-                self.destroy_kv_cache()
-            except Exception:
-                logger.debug("eSurgeRunner close: destroy_kv_cache failed", exc_info=True)
-            try:
-                if getattr(self, "model", None) is not None:
-                    self.release_model_state(clear_compiled_cache=True)
-            except Exception:
-                logger.debug("eSurgeRunner close: release_model_state failed", exc_info=True)
-        try:
-            self.shutdown()
-        except Exception:
-            logger.debug("eSurgeRunner close: shutdown failed", exc_info=True)
-        spec = getattr(self, "spec", None)
-        if spec is not None:
+            _safe_close_step("destroy_kv_cache", self.destroy_kv_cache)
+            if getattr(self, "model", None) is not None:
+                _safe_close_step("release_model_state", lambda: self.release_model_state(clear_compiled_cache=True))
+        _safe_close_step("shutdown", self.shutdown)
+        if (spec := getattr(self, "spec", None)) is not None:
             if callable(getattr(spec, "close", None)):
-                try:
-                    spec.close()
-                except Exception:
-                    logger.debug("eSurgeRunner close: spec.close failed", exc_info=True)
+                _safe_close_step("spec.close", spec.close)
             else:
-                if hasattr(spec, "drafter"):
-                    spec.drafter = None
-                if hasattr(spec, "_runner"):
-                    spec._runner = None
+                for attr in ("drafter", "_runner"):
+                    if hasattr(spec, attr):
+                        setattr(spec, attr, None)
             self.spec = None
-        drafter = getattr(self, "drafter", None)
-        if drafter is not None:
-            release_target = getattr(drafter, "release_target_model", None)
-            if callable(release_target):
-                try:
-                    release_target()
-                except Exception:
-                    logger.debug("eSurgeRunner close: drafter.release_target_model failed", exc_info=True)
+        if (drafter := getattr(self, "drafter", None)) is not None:
+            if callable(release_target := getattr(drafter, "release_target_model", None)):
+                _safe_close_step("drafter.release_target_model", release_target)
             self.drafter = None
-        vlm = getattr(self, "vlm", None)
-        if vlm is not None:
+        if (vlm := getattr(self, "vlm", None)) is not None:
             if callable(getattr(vlm, "close", None)):
                 vlm.close()
             elif hasattr(vlm, "model_getter"):
                 vlm.model_getter = None
             self.vlm = None
-        em = getattr(self, "executor_manager", None)
-        if em is not None:
+        if (em := getattr(self, "executor_manager", None)) is not None:
             if callable(getattr(em, "close", None)):
-                try:
-                    em.close()
-                except Exception:
-                    logger.debug("eSurgeRunner close: executor_manager.close failed", exc_info=True)
+                _safe_close_step("executor_manager.close", em.close)
             self.executor_manager = None
-        if hasattr(self, "_state_sync"):
-            self._state_sync = None
-        self._side_input_provider = None
-        self._side_input_tokenizer_state = None
-        self.model = None
+        for attr in ("_state_sync", "_side_input_provider", "_side_input_tokenizer_state", "model"):
+            if attr != "_state_sync" or hasattr(self, attr):
+                setattr(self, attr, None)

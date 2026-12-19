@@ -35,30 +35,13 @@ def paged_block_topk(
     precision: tp.Any = None,
     kernel_mesh: object | None = None,
 ) -> jax.Array:
-    """Select exact top-k logical block ids while reading only live page-table entries.
-
-    Args:
-        query: Roped indexer queries ``[tokens, heads, dim]``.
-        block_keys: Roped, normalized keys ``[physical_pages, blocks_per_page, dim]``.
-        block_tables: Request page table ``[requests, pages_per_request]``.
-        seq_ids: Request row for each query ``[tokens]``.
-        num_reachable: Complete logical block count for each query ``[tokens]``.
-        k: Number of block ids to keep.
-        precision: Matmul precision for the paged selector.
-        kernel_mesh: Mesh used by the shared paged top-k implementation.
-
-    Returns:
-        Sorted logical block ids ``[tokens, min(k, table_capacity)]``, padded with ``-1``.
-    """
+    """Select exact top-k logical block ids while reading only live page-table entries."""
     num_pages, blocks_per_page, dim = block_keys.shape
     max_blocks = int(block_tables.shape[1]) * int(blocks_per_page)
     width = min(int(k), max_blocks)
     if width == 0 or query.shape[0] == 0:
         return jnp.full((query.shape[0], width), -1, jnp.int32)
-
     weights = jnp.full(query.shape[:2], jax.lax.rsqrt(jnp.asarray(dim, jnp.float32)), jnp.float32)
-    # Match block_keys dtype when bf16 so the TPU Pallas kernel scores in a single exact bf16 MXU pass
-    # with f32 accumulation; otherwise score in float32.
     score_q = query.astype(jnp.bfloat16) if block_keys.dtype == jnp.bfloat16 else query.astype(jnp.float32)
     ids = _run_pool_topk(
         kernel_mesh,

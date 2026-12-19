@@ -12,13 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Ring-window and selected-entry helpers for sliding-window + compressed-KV attention.
-
-A sliding window of ``window`` token KV vectors is stored as a ring: stream position ``p`` lives in slot
-``p % window``. The helpers here write that ring (prefill and single-token decode), recover which stream position each
-slot currently holds, and gather the compressed entries an indexer selected. They are pure array functions with no
-model-config dependency.
-"""
+"""Ring-window and selected-entry helpers for sliding-window + compressed-KV attention."""
 
 from __future__ import annotations
 
@@ -47,32 +41,12 @@ __all__ = (
 )
 
 MASK_MIN = float(jnp.finfo(jnp.float32).min)
-"""Additive fp32 bias for keys a query may not see (shared by ring, entry and selection masks)."""
-
-# Platform of the compressed-window decode attend, passed per call to the registered ``CompressedWindowDecodeAttn``
-# adapter. "xla" is the GSPMD-partitionable, numerically exact reference; the adapter builds the head-parallel
-# ``shard_map`` itself whenever a Pallas kernel is selected on a multi-device mesh.
 DECODE_ATTEND_PLATFORM = "xla"
-
-# Platform of the training / prefill (full-sequence) attend through ``CompressedWindowAttn``: ``None`` lets the
-# adapter choose (tiled-flash Pallas on TPU -- KV streaming, online softmax, sliding-window band skip -- and the
-# differentiable XLA reference elsewhere, identical f32 math).
 TRAIN_ATTEND_PLATFORM: str | None = None
 
 
 def entry_reach(positions: Int[Array, "..."], rate: int) -> Int[Array, "..."]:
-    """Number of compressed entries a query at ``positions`` may see: ``(position + 1) // rate``.
-
-    Entry ``w`` pools tokens ``[w * rate, (w + 1) * rate)``, so it is complete (and causal) for a query at ``t`` iff
-    ``w < (t + 1) // rate``. A position of ``-1`` reaches nothing.
-
-    Args:
-        positions: Query (or stream) positions, any shape.
-        rate: Source tokens per entry.
-
-    Returns:
-        int32 entry counts, same shape as ``positions``.
-    """
+    """Number of compressed entries visible to ``positions``: ``(position + 1) // rate``."""
     return (positions.astype(jnp.int32) + 1) // rate
 
 
@@ -83,18 +57,7 @@ def entry_visibility(
     *,
     emitted_position: Int[Array, " batch"] | None = None,
 ) -> Bool[Array, "batch seq entries"]:
-    """Causal visibility of compressed-entry slots: query ``t`` sees entry ``w`` iff ``w < (t + 1) // rate``.
-
-    Args:
-        positions: Query positions ``[B, S]``.
-        num_entries: Width of the entry axis.
-        rate: Source tokens per entry.
-        emitted_position: Optional per-row stream position of the newest token written to a cache ``[B]``. Entries
-            not yet emitted (``w >= (emitted_position + 1) // rate``) are hidden too (decode over a padded buffer).
-
-    Returns:
-        Boolean visibility ``[B, S, num_entries]``.
-    """
+    """Causal visibility of compressed-entry slots ``[B, S, num_entries]``."""
     entries = jnp.arange(num_entries, dtype=jnp.int32)
     visible = entries[None, None, :] < entry_reach(positions, rate)[..., None]
     if emitted_position is not None:
@@ -103,28 +66,24 @@ def entry_visibility(
 
 
 def window_visible(q_pos: Int[Array, "..."], k_pos: Int[Array, "..."], window: int) -> Bool[Array, "..."]:
-    """Sliding-window causal visibility: key ``k_pos`` is visible to query ``q_pos`` iff ``q_pos - window < k_pos <=
-    q_pos`` (broadcasting)."""
+    """Sliding-window causal visibility: ``q_pos - window < k_pos <= q_pos``."""
     return (k_pos <= q_pos) & (k_pos > q_pos - window)
 
 
 def window_token_bias(token_valid: Bool[Array, "batch seq"], window: int) -> Float[Array, "batch 1 seq seq"]:
-    """Dense additive bias of a sequence's own sliding-window token region.
-
-    Key ``k`` is visible to query ``q`` iff ``q - window < k <= q`` and ``token_valid[k]``. Only dense fallback paths
-    need this; the registered compressed-window op builds the same mask in-kernel from ``token_valid``.
-
-    Args:
-        token_valid: Per-key validity ``[B, S]``.
-        window: Sliding-window size.
-
-    Returns:
-        Additive fp32 bias ``[B, 1, S, S]``.
-    """
+    """Dense additive fp32 bias ``[B, 1, S, S]`` for a sequence's sliding-window token region."""
     positions = jnp.arange(token_valid.shape[1], dtype=jnp.int32)
-    allowed = window_visible(positions[:, None], positions[None, :], window)[None, None]
-    allowed = allowed & token_valid.astype(bool)[:, None, None, :]
+    allowed = (
+        window_visible(positions[:, None], positions[None, :], window)[None, None]
+        & token_valid.astype(bool)[:, None, None, :]
+    )
     return jnp.where(allowed, 0.0, MASK_MIN).astype(jnp.float32)
+
+
+def _sink_softmax(parts: list[Array], sinks: Array, batch: int, heads: int, seq: int) -> Array:
+    sink = jnp.broadcast_to(sinks.astype(jnp.float32).reshape(1, heads, 1, 1), (batch, heads, seq, 1))
+    combined = jnp.concatenate([*parts, sink], axis=-1)
+    return jax.nn.softmax(combined - jnp.max(combined, axis=-1, keepdims=True), axis=-1)
 
 
 def sink_attention(
@@ -136,30 +95,10 @@ def sink_attention(
     scaling: float,
     precision: tp.Any = None,
 ) -> Float[Array, "batch heads seq dim"]:
-    """Dense sink-augmented shared-KV attention (``K == V``, one KV head broadcast over all query heads).
-
-    ``softmax([scaling * q.kv + bias, sink[h]])`` in fp32 with the sink column dropped before weighting the values:
-    the sink only enters the denominator. This is the reference math of the compressed-window attention operations
-    and the fallback the DeepSeek-V4 family uses when the fused op is off.
-
-    Args:
-        q: Rotated queries ``[B, H, S, D]``.
-        kv: Shared key/value axis ``[B, T, D]``.
-        attn_bias: Additive fp32 bias ``[B, 1, S, T]`` (head-broadcast).
-        sinks: Per-head sink logits ``[H]``.
-        scaling: Logit scale.
-        precision: Matmul precision.
-
-    Returns:
-        Attention output ``[B, H, S, D]`` in ``kv``'s dtype.
-    """
+    """Dense sink-augmented shared-KV attention (``K == V``, one KV head broadcast over all query heads)."""
     batch, heads, seq, _ = q.shape
-    logits = jnp.einsum("bhsd,btd->bhst", q, kv, precision=precision).astype(jnp.float32)
-    logits = logits * scaling + attn_bias
-    sink = jnp.broadcast_to(sinks.astype(jnp.float32).reshape(1, heads, 1, 1), (batch, heads, seq, 1))
-    combined = jnp.concatenate([logits, sink], axis=-1)
-    combined = combined - jnp.max(combined, axis=-1, keepdims=True)
-    probs = jax.nn.softmax(combined, axis=-1)
+    logits = jnp.einsum("bhsd,btd->bhst", q, kv, precision=precision).astype(jnp.float32) * scaling + attn_bias
+    probs = _sink_softmax([logits], sinks, batch, heads, seq)
     return jnp.einsum("bhst,btd->bhsd", probs[..., :-1].astype(kv.dtype), kv, precision=precision)
 
 
@@ -170,21 +109,10 @@ def ring_prefill_write(
     *,
     start_position: int = 0,
 ) -> Float[Array, "batch window dim"]:
-    """Seed a ring with the last ``window`` token KVs of a prefill.
-
-    Args:
-        ring: Ring buffer ``[B, window, D]``.
-        kv: Prefill token KVs ``[B, S, D]``.
-        window: Ring length.
-        start_position: Absolute position of the first KV, for pre-projected prompt tails.
-
-    Returns:
-        The updated ring (slot ``p % window`` holds position ``p`` for the last ``window`` positions).
-    """
+    """Seed a ring buffer with the trailing ``window`` token KVs of a prefill."""
     seq = kv.shape[1]
     start = max(0, seq - window)
-    slot_idx = (start_position + jnp.arange(start, seq)) % window
-    return ring.at[:, slot_idx].set(kv[:, start:].astype(ring.dtype))
+    return ring.at[:, (start_position + jnp.arange(start, seq)) % window].set(kv[:, start:].astype(ring.dtype))
 
 
 def ring_decode_write(
@@ -193,66 +121,28 @@ def ring_decode_write(
     position: Int[Array, " batch"],
     window: int,
 ) -> Float[Array, "batch window dim"]:
-    """Write one token KV per row into slot ``position % window``.
-
-    Args:
-        ring: Ring buffer ``[B, window, D]``.
-        kv_t: The new token KV per row ``[B, D]``.
-        position: Stream position of that token per row ``[B]``.
-        window: Ring length.
-
-    Returns:
-        The updated ring.
-    """
-    rows = jnp.arange(kv_t.shape[0])
-    return ring.at[rows, position % window].set(kv_t.astype(ring.dtype))
+    """Write one token KV per row into ring slot ``position % window``."""
+    return ring.at[jnp.arange(kv_t.shape[0]), position % window].set(kv_t.astype(ring.dtype))
 
 
 def ring_slot_positions(position: Int[Array, " batch"], window: int) -> Int[Array, "batch window"]:
-    """Stream position held by every ring slot once ``position`` has been written.
-
-    Slot ``s`` holds the latest position ``<= position`` congruent to ``s`` modulo ``window``; a negative value
-    means the slot has not been written yet.
-
-    Args:
-        position: Newest written position per row ``[B]``.
-        window: Ring length.
-
-    Returns:
-        Integer positions ``[B, window]``.
-    """
+    """Stream position held by every ring slot once ``position`` has been written (negative = empty)."""
     return position[:, None] - ((position[:, None] - jnp.arange(window)[None, :]) % window)
 
 
 def ring_visibility_bias(slot_positions: Int[Array, "batch window"]) -> Float[Array, "batch window"]:
-    """Additive fp32 bias that hides ring slots which have not been written (``slot_positions < 0``)."""
+    """Additive fp32 bias hiding unwritten ring slots (``slot_positions < 0``)."""
     return jnp.where(slot_positions >= 0, 0.0, MASK_MIN).astype(jnp.float32)
 
 
 def block_token_bias(
-    positions: Int[Array, "batch block"],
-    valid: Bool[Array, "batch block"],
-    window: int,
+    positions: Int[Array, "batch block"], valid: Bool[Array, "batch block"], window: int
 ) -> Float[Array, "batch block keys"]:
-    """Token-region bias for a block of queries attending to ``[pre-block ring | the block's own keys]``.
-
-    Each row's valid cells are a prefix of the block at consecutive positions starting at ``positions[:, 0]``. A query
-    sees a ring slot when it was written before the block and is still inside the query's window, and a block key when
-    it is valid and not after the query. This is the same visibility as running a single-token decode per column.
-
-    Args:
-        positions: Stream positions ``[B, blk]`` (garbage at invalid cells).
-        valid: ``[B, blk]`` bool, a prefix per row.
-        window: Ring length (sliding window).
-
-    Returns:
-        Additive fp32 bias ``[B, blk, window + blk]``.
-    """
+    """Token-region bias ``[B, blk, window + blk]`` for a query block attending to ``[pre-block ring | block keys]``."""
     positions = positions.astype(jnp.int32)
-    block = positions.shape[1]
-    slot_pos = ring_slot_positions(positions[:, 0] - 1, window)  # pre-block ring contents (negative = empty)
+    slot_pos = ring_slot_positions(positions[:, 0] - 1, window)
     ring_vis = (slot_pos[:, None, :] >= 0) & (slot_pos[:, None, :] > positions[:, :, None] - window)
-    col = jnp.arange(block, dtype=jnp.int32)
+    col = jnp.arange(positions.shape[1], dtype=jnp.int32)
     block_vis = (col[None, None, :] <= col[None, :, None]) & valid[:, None, :]
     return jnp.where(jnp.concatenate([ring_vis, block_vis], axis=-1), 0.0, MASK_MIN).astype(jnp.float32)
 
@@ -268,35 +158,18 @@ def block_sink_attention(
     gathered_bias: Float[Array, "batch block k"] | None = None,
     precision: tp.Any = None,
 ) -> Float[Array, "batch heads block dim"]:
-    """Sink-augmented shared-KV attention of a query block over shared token keys plus per-query gathered entries.
-
-    ``softmax([scaling * q.k + bias | scaling * q.e + entry_bias | sink])`` in fp32, the sink entering only the
-    denominator (the block form of :func:`sink_attention`; ``K == V``). Gathered entries differ per query, so they are
-    contracted separately and never broadcast into a ``[B, blk, blk * k]`` key axis.
-
-    Args:
-        q: Rotated queries ``[B, H, blk, D]``.
-        token_keys: Keys shared by the block ``[B, L, D]`` (ring + block).
-        token_bias: Additive fp32 bias ``[B, blk, L]`` (see :func:`block_token_bias`).
-        sinks: Per-head sink logits ``[H]``.
-        scaling: Logit scale.
-        gathered: Optional per-query selected entries ``[B, blk, k, D]``.
-        gathered_bias: Their fp32 validity bias ``[B, blk, k]`` (required with ``gathered``).
-        precision: Matmul precision.
-
-    Returns:
-        ``[B, H, blk, D]`` in ``token_keys``' dtype.
-    """
+    """Sink-augmented shared-KV attention over shared token keys plus optional per-query gathered entries."""
     batch, heads, block, _ = q.shape
-    dtype = token_keys.dtype
-    logits = jnp.einsum("shqd,skd->shqk", q, token_keys, precision=precision).astype(jnp.float32)
-    parts = [logits * scaling + token_bias[:, None]]
+    parts = [
+        jnp.einsum("shqd,skd->shqk", q, token_keys, precision=precision).astype(jnp.float32) * scaling
+        + token_bias[:, None]
+    ]
     if gathered is not None:
-        entry_logits = jnp.einsum("shqd,sqkd->shqk", q, gathered, precision=precision).astype(jnp.float32)
-        parts.append(entry_logits * scaling + gathered_bias[:, None])
-    sink = jnp.broadcast_to(sinks.astype(jnp.float32).reshape(1, heads, 1, 1), (batch, heads, block, 1))
-    combined = jnp.concatenate([*parts, sink], axis=-1)
-    probs = jax.nn.softmax(combined - jnp.max(combined, axis=-1, keepdims=True), axis=-1).astype(dtype)
+        parts.append(
+            jnp.einsum("shqd,sqkd->shqk", q, gathered, precision=precision).astype(jnp.float32) * scaling
+            + gathered_bias[:, None]
+        )
+    probs = _sink_softmax(parts, sinks, batch, heads, block).astype(token_keys.dtype)
     n_tok = token_keys.shape[1]
     out = jnp.einsum("shqk,skd->shqd", probs[..., :n_tok], token_keys, precision=precision)
     if gathered is not None:
@@ -305,23 +178,10 @@ def block_sink_attention(
 
 
 def gather_selected_entries(
-    entries: Float[Array, "batch entries dim"],
-    topk: Int[Array, "batch k"],
+    entries: Float[Array, "batch entries dim"], topk: Int[Array, "batch k"]
 ) -> tuple[Float[Array, "batch k dim"], Float[Array, "batch k"]]:
-    """Gather the compressed entries picked by one decode step and their validity bias.
-
-    Args:
-        entries: Compressed entries ``[B, T, D]``.
-        topk: Selected entry offsets ``[B, k]``; ``-1`` means no entry.
-
-    Returns:
-        ``(gathered [B, k, D], bias [B, k])``; the fp32 bias is ``0`` for valid picks and the fp32 minimum otherwise.
-    """
-    # Padding picks (``-1``) read distinct rows instead of all hitting row 0: on TPU a gather whose padding cells all
-    # target one address measured ~2.7x slower than the same gather over spread rows (DeepSeek-V4.1 verify block,
-    # [8 slots, 8 cells x 512] over [8, 262144, 512] bf16). Their bias is the fp32 minimum, so the row read is unused.
+    """Gather selected compressed entries ``[B, k, D]`` and their validity bias ``[B, k]``."""
     valid = topk >= 0
     spread = jnp.broadcast_to(jnp.arange(topk.shape[-1], dtype=topk.dtype) % entries.shape[1], topk.shape)
     gathered = jnp.take_along_axis(entries, jnp.where(valid, topk, spread)[..., None], axis=1)
-    bias = jnp.where(valid, 0.0, MASK_MIN).astype(jnp.float32)
-    return gathered, bias
+    return gathered, jnp.where(valid, 0.0, MASK_MIN).astype(jnp.float32)

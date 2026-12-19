@@ -12,26 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek-V4 DSpark draft model (``DeepSeek-V4-Flash-0731`` ``mtp.N.*``; reference ``inference/model.py``).
-
-The released V4 checkpoint ships a DSpark speculative-decoding module (``DSparkBlock`` x ``n_mtp_layers``, block size
-``dspark_block_size``) even though its ``config.json`` keeps ``num_nextn_predict_layers: 1``; the stage count is the
-number of ``mtp.N`` prefixes in the checkpoint (``n_mtp_layers`` in ``inference/config.json``).
-
-The orchestration (stage-0 main projection, ring seeding, block drafting, Markov loop, confidence head, loading) is the
-shared :class:`~easydel.modules.dspark.DSparkStageStack`. What is V4-specific:
-
-- stages are plain V4 blocks: every sublayer reads the streams through its own hyper-connection ``pre`` mix (no delayed
-  ``pre`` carried between stages); the MoE is the backbone's (learned top-k, the backbone expert counts);
-- the draft query gets the unweighted per-head RMS norm of V4 attention after ``wq_b`` (``q_head_norm_eps``);
-- the last stage collapses the streams with its own learned head (``hc_head_{fn,base,scale}``) instead of a ``pre``
-  mix, and its Markov head stores ``markov_w1`` (embedding) / ``markov_w2`` (projection);
-- the backbone's main hidden of target layer ``i`` is the stream mean of that layer's OUTPUT (V4.1: its input); see
-  ``DeepseekV4Model.forward(output_dspark_hidden=True)``.
-
-MTP stages have compress ratio 0, so they use the plain (``"main"``) rope without YaRN. As in the V4.1 port, the fp8
-activation fake-quantization of the window K/V is not emulated and drafting is greedy only.
-"""
+"""DeepSeek-V4 DSpark draft model on the shared :class:`~easydel.modules.dspark.DSparkStageStack`."""
 
 from __future__ import annotations
 

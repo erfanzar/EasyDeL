@@ -12,34 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Spectrax implementation of NVIDIA's Nemotron-H hybrid architecture family.
-
-Supports:
-- **NVIDIA-Nemotron-3-Nano-30B-A3B**: Interleaved Mamba-2 (``M``), NoPE GQA
-  Attention (``*``), and non-gated squared-ReLU MoE (``E``) blocks.
-- **NVIDIA-Nemotron-3-Super-120B-A12B**: Adds LatentMoE bottlenecks
-  (``fc1_latent_proj`` / ``fc2_latent_proj`` around ``moe_latent_size``) and
-  MTP checkpoint key filtering (``mtp.*``).
-- **NVIDIA-Nemotron-3.5-Lightning-30B-A3B** and **Nemotron-3.5 VL text backbones**:
-  Explicit ``layers_block_type`` schedules, both per-expert (``experts.{i}.{up,down}_proj.weight``)
-  and stacked 3D (``experts.{up,down}_proj``) HF weight formats, and both
-  ``backbone.*`` and ``model.*`` checkpoint prefixes.
-
-Building blocks:
-- :class:`NemotronHMamba2Mixer` — Mamba-2 selective state-space mixer using
-  shared :class:`ChannelMajorConv1D` and :class:`RMSNormGated`, backed by
-  :class:`OperationRegistry` (``"ssm2"``) with packed eSurge decode/prefill support.
-- :class:`NemotronHAttention` — :class:`UnifiedAttention` subclass using NoPE GQA.
-- :class:`NemotronHMLP` — ungated two-layer MLP (squared ReLU by default).
-- :class:`NemotronHTopkRouter` — fp32 sigmoid grouped top-k router with
-  ``e_score_correction_bias``.
-- :class:`NemotronHExperts` — ungated stacked MoE expert bank.
-- :class:`NemotronHMoE` — :class:`BaseMoeModule` supporting standard MoE and LatentMoE
-  with shared experts.
-- :class:`NemotronHBlock` — pre-norm residual wrapper around one of the four mixers.
-- :class:`NemotronHModel` — base decoder trunk (``TaskType.BASE_MODULE``).
-- :class:`NemotronHForCausalLM` — causal LM head (``TaskType.CAUSAL_LM``).
-"""
+"""Spectrax implementation of NVIDIA's Nemotron-H hybrid Mamba-2 / NoPE GQA / MoE architecture."""
 
 from __future__ import annotations
 
@@ -51,7 +24,7 @@ import jax.numpy as jnp
 import spectrax as spx
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Bool, Float, Int
-from spectrax import PartitionAxis, apply_logical_sharding, common_types, nn
+from spectrax import PartitionAxis, apply_logical_sharding, common_types
 
 from easydel.caching import (
     HybridCache,
@@ -67,32 +40,19 @@ from easydel.caching import (
     TransformerMetadata,
     UnifiedAttentionCacheView,
 )
-from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
-from easydel.infra.utils import auto_remat, blockwise_ffn
-from easydel.layers import (
-    BaseMoeModule,
-    ColumnParallelLinear,
-    Embed,
-    MoeLoadBalancingStrategy,
-    MoeRoutingStrategy,
-    RMSNorm,
-    RowParallelLinear,
-    TopKRouter,
-    UngatedMLP,
-)
+from easydel.infra.utils import blockwise_ffn
+from easydel.layers import ColumnParallelLinear, RMSNorm, RowParallelLinear, TopKRouter, UngatedMLP
 from easydel.layers.attention import MaskInfo, UnifiedAttention
 from easydel.layers.linear_attention import Mamba2Mixer
 from easydel.layers.moe import UngatedMoEExperts, make_sigmoid_bias_select_hook
-from easydel.modules._base import BaseCausalLMModule
+from easydel.layers.moe._sparse_block import SharedExpertMoeBlock
+from easydel.modules._base import BaseCausalLMModule, BaseDecoderModel
 from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Rewrite
 
 from .nemotron_h_configuration import NemotronHConfig
 
-# Checkpoint key normalization rules covering Nano-3 (``backbone.*``), Super-3
-# (``backbone.*`` / ``model.*`` + ``mtp.*`` + legacy ``embedding.weight``),
-# Lightning-3.5 (``model.*`` + ``mtp.*``), and upstream transformers v5.
 NEMOTRON_H_CAUSAL_LM_KEY_RULES = KeyRuleSet(
     [
         Map(r"^mtp\..*", None),
@@ -116,12 +76,7 @@ NEMOTRON_H_BASE_KEY_RULES = KeyRuleSet(
 
 
 class NemotronHMamba2Mixer(Mamba2Mixer):
-    """Mamba-2 selective state-space dual (SSD) mixer for Nemotron-H ``M`` blocks.
-
-    Thin :class:`~easydel.layers.linear_attention.Mamba2Mixer` specialization
-    mapping Nemotron-H's ``mamba_*`` config attributes, grouped gated RMSNorm,
-    S4D-real ``A_log`` initialization, and ``resure`` hook.
-    """
+    """Mamba-2 selective state-space dual (SSD) mixer for Nemotron-H ``M`` blocks."""
 
     def __init__(
         self,
@@ -133,16 +88,6 @@ class NemotronHMamba2Mixer(Mamba2Mixer):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the Nemotron-H Mamba-2 mixer.
-
-        Args:
-            config: Model configuration carrying Mamba-2 hyperparameters.
-            layer_idx: Zero-based layer index in the decoder stack.
-            dtype: Activation compute dtype.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul precision setting.
-            rngs: Random number generator state.
-        """
         time_step_limit = (
             (float(config.time_step_limit[0]), float(config.time_step_limit[1]))
             if config.time_step_limit is not None
@@ -181,14 +126,7 @@ class NemotronHMamba2Mixer(Mamba2Mixer):
 
 
 class NemotronHAttention(UnifiedAttention):
-    """NoPE grouped-query causal self-attention for Nemotron-H ``*`` blocks.
-
-    Nemotron-H attention layers omit rotary position embeddings entirely (NoPE),
-    relying on the interleaved Mamba-2 layers for positional structure. Subclassing
-    :class:`UnifiedAttention` and returning ``None`` from :meth:`_create_rotary`
-    disables RoPE while retaining fused QKV layouts, checkpoint ``reform_param``
-    rules, and full EasyDeL/eSurge attention kernel dispatch.
-    """
+    """NoPE grouped-query causal self-attention for Nemotron-H ``*`` blocks."""
 
     def __init__(
         self,
@@ -200,16 +138,6 @@ class NemotronHAttention(UnifiedAttention):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize a Nemotron-H NoPE GQA layer.
-
-        Args:
-            config: Model configuration with attention geometry.
-            layer_idx: Zero-based layer index in the decoder stack.
-            dtype: Activation compute dtype.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul precision setting.
-            rngs: Random number generator state.
-        """
         super().__init__(
             config=config,
             dtype=dtype,
@@ -223,19 +151,12 @@ class NemotronHAttention(UnifiedAttention):
         )
 
     def _create_rotary(self, config: NemotronHConfig, dtype: jnp.dtype):
-        """Disable RoPE (Nemotron-H uses NoPE attention)."""
         del config, dtype
         return None
 
 
 class NemotronHMLP(UngatedMLP):
-    """Ungated two-layer MLP (``down_proj(act_fn(up_proj(x)))``) for Nemotron-H.
-
-    Thin :class:`~easydel.layers.UngatedMLP` subclass used for both standalone
-    ``-`` MLP layers (with ``config.intermediate_size``) and MoE shared experts
-    (with ``config.moe_shared_expert_intermediate_size``). Defaults to squared
-    ReLU (``mlp_hidden_act="relu2"``).
-    """
+    """Ungated two-layer MLP (squared ReLU by default) for Nemotron-H."""
 
     def __init__(
         self,
@@ -248,17 +169,6 @@ class NemotronHMLP(UngatedMLP):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the Nemotron-H ungated MLP.
-
-        Args:
-            config: Model configuration.
-            intermediate_size: Hidden FFN width; defaults to ``config.intermediate_size``.
-            hidden_size: Input/output width; defaults to ``config.hidden_size``.
-            dtype: Activation compute dtype.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul precision setting.
-            rngs: Random number generator state.
-        """
         super().__init__(
             config=config,
             dtype=dtype,
@@ -273,11 +183,7 @@ class NemotronHMLP(UngatedMLP):
 
 
 class NemotronHTopkRouter(TopKRouter):
-    """Nemotron-H MoE router emitting fp32 logits plus ``e_score_correction_bias``.
-
-    Thin :class:`TopKRouter` subclass preserving ``gate.weight`` and
-    ``gate.e_score_correction_bias`` (fp32, replicated, standalone ``spx.Module``).
-    """
+    """Nemotron-H MoE router emitting fp32 logits plus ``e_score_correction_bias``."""
 
     def __init__(
         self,
@@ -288,15 +194,6 @@ class NemotronHTopkRouter(TopKRouter):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the Nemotron-H MoE router.
-
-        Args:
-            config: Model configuration with MoE routing parameters.
-            dtype: Compute dtype metadata.
-            param_dtype: Storage dtype for the router weight matrix.
-            precision: JAX matmul precision setting.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.n_routed_experts = int(config.n_routed_experts)
         self.gating_dim = int(config.hidden_size)
@@ -315,12 +212,7 @@ class NemotronHTopkRouter(TopKRouter):
 
 
 class NemotronHExperts(UngatedMoEExperts):
-    """Stacked ungated routed experts for Nemotron-H MoE / LatentMoE blocks.
-
-    Thin :class:`~easydel.layers.moe.UngatedMoEExperts` specialization preserving
-    Nemotron-H's ``experts.{up_proj,down_proj}`` HF parameter paths, LatentMoE
-    input/output width (``config.moe_expert_hidden_size``), and checkpoint tags.
-    """
+    """Stacked ungated routed experts for Nemotron-H MoE / LatentMoE blocks."""
 
     def __init__(
         self,
@@ -331,15 +223,6 @@ class NemotronHExperts(UngatedMoEExperts):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the Nemotron-H stacked routed expert bank.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation compute dtype.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul precision setting.
-            rngs: Random number generator state.
-        """
         super().__init__(
             config=config,
             num_experts=config.n_routed_experts,
@@ -359,19 +242,25 @@ class NemotronHExperts(UngatedMoEExperts):
         )
 
 
-class NemotronHMoE(BaseMoeModule):
-    """Sparse MoE and LatentMoE block for Nemotron-H ``E`` layers.
+class NemotronHMoE(SharedExpertMoeBlock):
+    """Sparse MoE and LatentMoE block for Nemotron-H ``E`` layers."""
 
-    - Routes tokens on full-width ``hidden_states`` via :class:`NemotronHTopkRouter`
-      and :func:`moe_group_topk_select` (sigmoid + ``e_score_correction_bias`` +
-      optional grouped top-k + normalization + ``routed_scaling_factor``).
-    - When ``config.moe_latent_size`` is set (Nemotron-3 Super LatentMoE), projects
-      hidden states down via ``fc1_latent_proj`` before routing through ungated
-      experts (``gated=False``) in latent space and projects back via
-      ``fc2_latent_proj``.
-    - Always adds the full-width ``shared_experts`` branch on the block input when
-      ``config.n_shared_experts > 0``.
-    """
+    _num_experts_attr = "n_routed_experts"
+    _hidden_size_attr = "moe_expert_hidden_size"
+    _experts_class = NemotronHExperts
+    _gate_class = NemotronHTopkRouter
+    _gate_up_proj_attr = None
+    _wi_proj_attr = "up_proj"
+    _down_proj_attr = "down_proj"
+    _gated_experts = False
+    _pass_expert_biases = True
+    _identity_normalize_gate_logits = True
+    _apply_output_sharding = True
+    _pass_layer_idx_to_moe_call = True
+    _shared_expert_attr = "shared_experts"
+    _shared_expert_class = NemotronHMLP
+    _shared_expert_intermediate_size_attr = "moe_shared_expert_intermediate_size"
+    _shared_expert_optional = True
 
     def __init__(
         self,
@@ -383,82 +272,37 @@ class NemotronHMoE(BaseMoeModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the Nemotron-H MoE / LatentMoE block.
-
-        Args:
-            config: Model configuration with MoE / LatentMoE hyperparameters.
-            layer_idx: Zero-based layer index in the decoder stack.
-            dtype: Activation compute dtype.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul precision setting.
-            rngs: Random number generator state.
-        """
-        expert_hidden_size = int(config.moe_expert_hidden_size)
         super().__init__(
             config=config,
-            n_routed_experts=config.n_routed_experts,
-            num_experts_per_tok=config.num_experts_per_tok,
-            hidden_size=expert_hidden_size,
-            lbl_coef=getattr(config, "router_aux_loss_coef", None),
-            rzl_coef=getattr(config, "router_z_loss_coef", None),
-            routing_strategy=MoeRoutingStrategy.TOP_K,
-            load_balancing_strategy=MoeLoadBalancingStrategy.STANDARD,
-        )
-        self.config = config
-        self.layer_idx = int(layer_idx)
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        self.experts = NemotronHExperts(
-            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
+            layer_idx=int(layer_idx),
         )
-        self.gate = NemotronHTopkRouter(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        # The select hook applies sigmoid scoring itself on the fp32 router logits.
-        self.moe_hooks = self.moe_hooks.replace(normalize_gate_logits=lambda x: x)
 
-        if config.n_shared_experts > 0:
-            self.shared_experts: NemotronHMLP | None = NemotronHMLP(
-                config=config,
-                intermediate_size=config.moe_shared_expert_intermediate_size,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-        else:
+    def _should_create_shared_expert(self, config: NemotronHConfig) -> bool:
+        return config.n_shared_experts > 0
+
+    def _post_init(self, config, dtype, param_dtype, precision, rngs) -> None:
+        super()._post_init(config, dtype, param_dtype, precision, rngs)
+        if not hasattr(self, "shared_experts"):
             self.shared_experts = None
-
         if config.moe_latent_size is not None:
-            self.fc1_latent_proj: ColumnParallelLinear | None = ColumnParallelLinear(
-                config.hidden_size,
-                config.moe_latent_size,
+            init = jax.nn.initializers.normal(config.initializer_range)
+            proj_kwargs = dict(
                 use_bias=config.mlp_bias,
                 dtype=dtype,
                 param_dtype=param_dtype,
                 precision=precision,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
+                kernel_init=init,
                 rngs=rngs,
+            )
+            self.fc1_latent_proj: ColumnParallelLinear | None = ColumnParallelLinear(
+                config.hidden_size, config.moe_latent_size, **proj_kwargs
             )
             self.fc2_latent_proj: RowParallelLinear | None = RowParallelLinear(
-                config.moe_latent_size,
-                config.hidden_size,
-                use_bias=config.mlp_bias,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-                rngs=rngs,
+                config.moe_latent_size, config.hidden_size, **proj_kwargs
             )
         else:
             self.fc1_latent_proj = None
@@ -482,80 +326,37 @@ class NemotronHMoE(BaseMoeModule):
         )
 
     def forward(self, hidden_states: Array) -> tuple[Array, Array]:
-        """Run routed experts (optionally in latent space) plus shared experts.
-
-        Args:
-            hidden_states: Input activations ``(batch, seq_len, hidden_size)``.
-
-        Returns:
-            Tuple ``(output, router_logits)`` where ``output`` has shape
-            ``(batch, seq_len, hidden_size)`` and ``router_logits`` has shape
-            ``(batch * seq_len, n_routed_experts)``.
-        """
-        residuals = hidden_states
-        select_hook = self._select_hook(self.config, self.gate.e_score_correction_bias.value)
-        hooks = self.moe_hooks.replace(select_hook=select_hook)
-
-        wi_bias = self.experts.up_proj.bias.value if self.config.mlp_bias else None
-        wd_bias = self.experts.down_proj.bias.value if self.config.mlp_bias else None
-
+        """Run routed experts (optionally in latent space) plus shared experts."""
+        hooks = self.moe_hooks.replace(
+            select_hook=self._select_hook(self.config, self.gate.e_score_correction_bias.value)
+        )
+        kernels = self._extract_expert_kernels(self.experts)
+        call_kwargs: dict[str, tp.Any] = {
+            "gate_layer": self.gate,
+            "expert_layer": self.experts,
+            "wu_kernel": None,
+            "act_fn": self.experts.act_fn,
+            "gated": False,
+            "hooks": hooks,
+            "layer_idx": self.layer_idx,
+            "shared_expert": None,
+            **kernels,
+        }
         if self.fc1_latent_proj is not None and self.fc2_latent_proj is not None:
             expert_input = checkpoint_name(self.fc1_latent_proj(hidden_states), "moe_latent_down")
             routed_out, router_logits = self.moe_call(
-                hidden_state=expert_input,
-                gate_hidden_state=hidden_states,
-                gate_layer=self.gate,
-                expert_layer=self.experts,
-                wi_kernel=self.experts.up_proj.kernel_view(),
-                wu_kernel=None,
-                wd_kernel=self.experts.down_proj.kernel_view(),
-                wi_bias=wi_bias,
-                wd_bias=wd_bias,
-                act_fn=self.experts.act_fn,
-                gated=False,
-                hooks=hooks,
-                layer_idx=self.layer_idx,
-                shared_expert=None,
+                hidden_state=expert_input, gate_hidden_state=hidden_states, **call_kwargs
             )
             out = checkpoint_name(self.fc2_latent_proj(routed_out), "moe_latent_up")
         else:
-            out, router_logits = self.moe_call(
-                hidden_state=hidden_states,
-                gate_layer=self.gate,
-                expert_layer=self.experts,
-                wi_kernel=self.experts.up_proj.kernel_view(),
-                wu_kernel=None,
-                wd_kernel=self.experts.down_proj.kernel_view(),
-                wi_bias=wi_bias,
-                wd_bias=wd_bias,
-                act_fn=self.experts.act_fn,
-                gated=False,
-                hooks=hooks,
-                layer_idx=self.layer_idx,
-                shared_expert=None,
-            )
-
+            out, router_logits = self.moe_call(hidden_state=hidden_states, **call_kwargs)
         if self.shared_experts is not None:
-            shared_out = self.shared_experts(residuals)
-            out = out + shared_out.astype(out.dtype)
-
-        out = apply_logical_sharding(
-            out,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_logits, "moe_router_logits")
+            out = out + self.shared_experts(hidden_states).astype(out.dtype)
+        return self._postprocess_output(out, router_logits, hidden_states)
 
 
 class NemotronHBlock(spx.Module):
-    """Single pre-norm residual decoder block in the Nemotron-H hybrid stack.
-
-    Instantiates one mixer chosen by ``config.layers_block_type[layer_idx]``:
-    - ``"linear_attention"`` -> :class:`NemotronHMamba2Mixer`
-    - ``"full_attention"`` -> :class:`NemotronHAttention`
-    - ``"mlp"`` -> :class:`NemotronHMLP`
-    - ``"moe"`` -> :class:`NemotronHMoE`
-    """
+    """Single pre-norm residual decoder block in the Nemotron-H hybrid stack."""
 
     def __init__(
         self,
@@ -567,19 +368,6 @@ class NemotronHBlock(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize a Nemotron-H decoder block.
-
-        Args:
-            config: Model configuration.
-            layer_idx: Zero-based layer index selecting ``layers_block_type[layer_idx]``.
-            dtype: Activation compute dtype.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul precision setting.
-            rngs: Random number generator state.
-
-        Raises:
-            ValueError: If ``layers_block_type[layer_idx]`` is unrecognized.
-        """
         self.config = config
         self.layer_idx = int(layer_idx)
         self.dtype = dtype
@@ -598,42 +386,15 @@ class NemotronHBlock(spx.Module):
             rngs=rngs,
         )
 
+        common = dict(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
         if self.block_type == "linear_attention":
-            self.mixer: spx.Module = NemotronHMamba2Mixer(
-                config=config,
-                layer_idx=self.layer_idx,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
+            self.mixer: spx.Module = NemotronHMamba2Mixer(layer_idx=self.layer_idx, **common)
         elif self.block_type == "full_attention":
-            self.mixer = NemotronHAttention(
-                config=config,
-                layer_idx=self.layer_idx,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
+            self.mixer = NemotronHAttention(layer_idx=self.layer_idx, **common)
         elif self.block_type == "mlp":
-            self.mixer = NemotronHMLP(
-                config=config,
-                intermediate_size=config.intermediate_size,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
+            self.mixer = NemotronHMLP(intermediate_size=config.intermediate_size, **common)
         elif self.block_type == "moe":
-            self.mixer = NemotronHMoE(
-                config=config,
-                layer_idx=self.layer_idx,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
+            self.mixer = NemotronHMoE(layer_idx=self.layer_idx, **common)
         else:
             raise ValueError(f"Unsupported Nemotron-H block_type {self.block_type!r} at layer {self.layer_idx}.")
 
@@ -654,42 +415,26 @@ class NemotronHBlock(spx.Module):
         cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
         output_attentions: bool = False,
         output_router_logits: bool = False,
+        frequencies: tp.Any = None,
     ) -> DecoderLayerOutput:
-        """Apply pre-norm, the block's single mixer, and residual addition.
-
-        Args:
-            hidden_states: Input activations ``(batch, seq_len, hidden_size)``.
-            mask_info: Mask / packing metadata.
-            position_ids: Token positions ``(batch, seq_len)``.
-            mode: EasyDeL runtime mode (train/prefill/decode).
-            cache_view: Per-layer cache view (``None`` for stateless MLP/MoE blocks).
-            cache_metadata: Runtime cache/eSurge metadata.
-            output_attentions: Whether to return attention probabilities on attention blocks.
-            output_router_logits: Whether to return router logits on MoE blocks.
-
-        Returns:
-            :class:`DecoderLayerOutput` with updated hidden states and optional cache/diagnostics.
-        """
-        residual = hidden_states
+        """Apply pre-norm, the block's single mixer, and residual addition."""
+        del frequencies
+        residual = hidden_states.astype(jnp.float32) if self.residual_in_fp32 else hidden_states
         hidden_states = self.norm(hidden_states)
-        if self.residual_in_fp32:
-            residual = residual.astype(jnp.float32)
 
         attention_weight = None
         router_logits = None
         updated_cache_view = cache_view
 
         if self.block_type == "linear_attention":
-            mixer = tp.cast(NemotronHMamba2Mixer, self.mixer)
-            hidden_states, updated_cache_view = mixer(
+            hidden_states, updated_cache_view = tp.cast(NemotronHMamba2Mixer, self.mixer)(
                 hidden_states,
                 mask_info=mask_info,
                 cache_view=tp.cast("RecurrentCacheView | HybridCacheView | None", cache_view),
                 cache_metadata=tp.cast("OperationsMetadata | None", cache_metadata),
             )
         elif self.block_type == "full_attention":
-            attn = tp.cast(NemotronHAttention, self.mixer)
-            attn_out = attn(
+            attn_out = tp.cast(NemotronHAttention, self.mixer)(
                 hidden_states,
                 mask_info=mask_info,
                 position_ids=position_ids,
@@ -704,25 +449,23 @@ class NemotronHBlock(spx.Module):
             updated_cache_view = attn_out.cache_view
         elif self.block_type == "mlp":
             mlp = tp.cast(NemotronHMLP, self.mixer)
-            if self.config.use_scan_mlp:
-                hidden_states = blockwise_ffn(mlp, hidden_states, self.config.scan_mlp_chunk_size)
-            else:
-                hidden_states = mlp(hidden_states)
+            hidden_states = (
+                blockwise_ffn(mlp, hidden_states, self.config.scan_mlp_chunk_size)
+                if self.config.use_scan_mlp
+                else mlp(hidden_states)
+            )
         elif self.block_type == "moe":
-            moe = tp.cast(NemotronHMoE, self.mixer)
-            hidden_states, moe_router_logits = moe(hidden_states)
+            hidden_states, moe_router_logits = tp.cast(NemotronHMoE, self.mixer)(hidden_states)
             if output_router_logits:
                 router_logits = moe_router_logits
         else:
             raise ValueError(f"Unsupported Nemotron-H block_type: {self.block_type!r}")
 
-        hidden_states = residual + hidden_states
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            residual + hidden_states,
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-
         return DecoderLayerOutput(
             hidden_states=hidden_states,
             attention_weight=attention_weight,
@@ -732,13 +475,7 @@ class NemotronHBlock(spx.Module):
 
 
 class _NemotronHCacheMixin:
-    """Recurrent cache-geometry override for Nemotron-H's Mamba-2 layers.
-
-    Stateless MoE/MLP layers (``view_class is None``) and per-layer cache view
-    allocation are handled directly by :meth:`EasyGenerationMixin.init_operations_cache_config`
-    and :meth:`EasyGenerationMixin.init_operations_cache`. This mixin supplies only
-    Nemotron-H's Mamba-2 recurrent dimensions.
-    """
+    """Recurrent cache-geometry override for Nemotron-H's Mamba-2 layers."""
 
     def create_recurrent_cache_config(self, batch_size: int) -> RecurrentCacheConfig:
         """Create a :class:`RecurrentCacheConfig` matching Nemotron-H's Mamba-2 geometry."""
@@ -762,82 +499,30 @@ class _NemotronHCacheMixin:
 
 
 @register_module(TaskType.BASE_MODULE, config=NemotronHConfig, model_type="nemotron_h")
-class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
-    """Nemotron-H hybrid decoder backbone (registered as ``TaskType.BASE_MODULE``).
+class NemotronHModel(_NemotronHCacheMixin, BaseDecoderModel):
+    """Nemotron-H hybrid decoder backbone (``TaskType.BASE_MODULE``)."""
 
-    Composes token embeddings, a heterogeneous stack of :class:`NemotronHBlock`
-    layers (Mamba-2 / NoPE GQA / squared-ReLU MLP / MoE or LatentMoE), and a final
-    fp32-scaled RMSNorm (``norm_f``).
-    """
+    _layer_class = NemotronHBlock
+    _embed_attr = "embeddings"
+    _norm_attr = "norm_f"
+    _norm_eps_attr = "layer_norm_epsilon"
+    _init_loop_modules_enabled = False
+    _use_frequencies = False
+    _output_router_logits_supported = True
+    _validate_sequence_length = False
 
     checkpoint_key_rules: ClassVar[KeyRuleSet] = NEMOTRON_H_BASE_KEY_RULES
     fp32_param_patterns: ClassVar[tuple[str, ...]] = ("e_score_correction_bias",)
 
-    def __init__(
-        self,
-        config: NemotronHConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize the Nemotron-H base decoder backbone.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation compute dtype.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul precision setting.
-            rngs: Random number generator state.
-        """
-        super().__init__(
-            config=config,
+    def _build_norm(self, config, dtype, param_dtype, rngs):
+        return RMSNorm(
+            config.hidden_size,
+            eps=config.layer_norm_epsilon,
             dtype=dtype,
             param_dtype=param_dtype,
-            precision=precision,
+            fp32_scale=True,
             rngs=rngs,
         )
-
-        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
-            self.embeddings = Embed(
-                num_embeddings=config.vocab_size,
-                features=config.hidden_size,
-                embedding_init=jax.nn.initializers.normal(stddev=config.initializer_range),
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-
-        remat_block = auto_remat(
-            NemotronHBlock,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
-        self.layers = nn.ModuleList([])
-        for layer_idx in range(config.num_hidden_layers):
-            with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(
-                    remat_block(
-                        config=config,
-                        layer_idx=layer_idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-
-        with self.assign_layer_stage(config.num_hidden_layers - 1, total_layers=config.num_hidden_layers):
-            self.norm_f = RMSNorm(
-                config.hidden_size,
-                eps=config.layer_norm_epsilon,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                fp32_scale=True,
-                rngs=rngs,
-            )
 
     def forward(
         self,
@@ -853,170 +538,50 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
         output_hidden_states: bool | None = None,
         output_router_logits: bool | None = None,
     ) -> MoeModelOutput:
-        """Forward pass through the Nemotron-H decoder trunk.
-
-        Args:
-            input_ids: Token indices ``(batch, seq_len)``. Mutually exclusive with
-                ``inputs_embeds``.
-            inputs_embeds: Pre-computed embeddings ``(batch, seq_len, hidden_size)``.
-            attention_mask: Token validity mask ``(batch, seq_len)``.
-            mask_info: Pre-built :class:`MaskInfo` (overrides ``attention_mask``).
-            position_ids: Token positions ``(batch, seq_len)``.
-            mode: EasyDeL runtime mode; inferred automatically when ``None``.
-            past_key_values: Hybrid/Transformer/Paged cache threaded across layers.
-            cache_metadata: Runtime cache or eSurge packed metadata.
-            output_attentions: Whether to collect attention weights from attention blocks.
-            output_hidden_states: Whether to collect hidden states before each block and
-                after ``norm_f``.
-            output_router_logits: Whether to collect router logits from MoE blocks.
-
-        Returns:
-            :class:`MoeModelOutput` containing ``last_hidden_state``, optional
-            ``hidden_states`` / ``attentions`` / ``router_logits``, and updated
-            ``past_key_values``.
-
-        Raises:
-            ValueError: If neither or both of ``input_ids`` and ``inputs_embeds`` are given.
-        """
+        """Forward pass through the Nemotron-H decoder trunk."""
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of `input_ids` or `inputs_embeds`.")
-
-        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
-        output_hidden_states = (
-            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
-        )
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
-
-        if inputs_embeds is None:
-            inputs_embeds = checkpoint_name(self.embeddings(input_ids.astype("i4")), "embeddings")
-
-        sequence_length = inputs_embeds.shape[1]
-        mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-        )
-        if position_ids is None:
-            position_ids = mask_info.q_position_ids
-
+        seq_len = inputs_embeds.shape[1] if inputs_embeds is not None else input_ids.shape[1]
         if mode is None:
-            if sequence_length == 1 and past_key_values is not None:
+            if seq_len == 1 and past_key_values is not None:
                 mode = common_types.MODE_DECODE
             elif past_key_values is not None:
                 mode = common_types.MODE_PREFILL
             else:
                 mode = common_types.MODE_TRAIN
-
         if past_key_values is None:
             past_key_values = HybridCache.init_empty(self.config.num_cache_layers)
 
-        hidden_states = apply_logical_sharding(
-            inputs_embeds,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
+        embed_dtype = inputs_embeds.dtype if inputs_embeds is not None else self.dtype
+        residual_dtype_changes = bool(self.config.residual_in_fp32 and embed_dtype != jnp.float32)
 
-        views = past_key_values.views if past_key_values is not None else None
-        has_cache_views = views is not None and any(v is not None for v in views)
-        needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-        residual_dtype_changes = bool(self.config.residual_in_fp32 and hidden_states.dtype != jnp.float32)
-
-        trace_layers = self._layer_scan_trace(
-            False,
-            output_hidden_states=bool(output_hidden_states),
-            output_attentions=bool(output_attentions),
-            cache_views=views,
-            extra=needs_trace_cache or bool(output_router_logits) or residual_dtype_changes,
-        )
-        cache_views = views if trace_layers else None
-
-        all_hidden_states = () if output_hidden_states else None
-        all_attentions = () if output_attentions else None
-        all_router_logits = () if output_router_logits else None
-
-        def _layer_loop(block, carry):
-            hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx = carry
-            if output_hidden_states:
-                all_hidden_states += (hidden_states,)
-
-            with self._layer_stage_context(idx, layers=self.layers):
-                layer_outputs = block(
-                    hidden_states=hidden_states,
-                    mask_info=mask_info,
-                    position_ids=position_ids,
-                    mode=mode,
-                    cache_view=self._layer_cache_view_at(cv, idx, enabled=trace_layers, cache=past_key_values),
-                    cache_metadata=cache_metadata,
-                    output_attentions=bool(output_attentions),
-                    output_router_logits=bool(output_router_logits),
-                )
-
-            hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
-
-            if output_attentions and layer_outputs.attention_weight is not None:
-                all_attentions += (layer_outputs.attention_weight,)
-
-            cv = self._layer_cache_view_update(
-                cv,
-                idx,
-                layer_outputs.cache_view,
-                enabled=trace_layers,
-                cache=past_key_values,
-            )
-
-            if output_router_logits and layer_outputs.router_logits is not None:
-                all_router_logits += (layer_outputs.router_logits,)
-
-            return hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx + 1
-
-        hidden_states, _, all_hidden_states, all_attentions, all_router_logits, _ = self.layers.scan(
-            _layer_loop,
-            (hidden_states, cache_views, all_hidden_states, all_attentions, all_router_logits, 0),
-            trace=trace_layers,
-            **self._layer_scan_kwargs("text"),
-        )
-
-        hidden_states = checkpoint_name(self.norm_f(hidden_states), "model_output")
-        if output_hidden_states:
-            all_hidden_states += (hidden_states,)
-
-        return MoeModelOutput(
-            last_hidden_state=hidden_states,
-            hidden_states=all_hidden_states,
-            attentions=all_attentions,
+        outputs = self._run_decoder(
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
             past_key_values=past_key_values,
-            router_logits=all_router_logits,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            output_router_logits=output_router_logits,
+            force_trace_layers=residual_dtype_changes,
         )
-
-    def get_encoder(self):
-        """Raise :class:`NotImplementedError` (Nemotron-H is decoder-only)."""
-        raise NotImplementedError("Nemotron-H is a decoder-only model and does not have an encoder.")
-
-    def get_decoder(self):
-        """Return the decoder trunk."""
-        return self
-
-    def get_lm_head(self):
-        """Raise :class:`NotImplementedError` (base backbone has no LM head)."""
-        raise NotImplementedError("NemotronHModel does not have a language model head.")
-
-    def get_embedding(self):
-        """Return the token embedding module."""
-        return self.embeddings
+        attentions = tuple(a for a in outputs.attentions if a is not None) if outputs.attentions is not None else None
+        return MoeModelOutput(
+            last_hidden_state=outputs.last_hidden_state,
+            hidden_states=outputs.hidden_states,
+            attentions=attentions,
+            past_key_values=outputs.past_key_values,
+            router_logits=outputs.router_logits,
+        )
 
 
 @register_module(TaskType.CAUSAL_LM, config=NemotronHConfig, model_type="nemotron_h")
 class NemotronHForCausalLM(_NemotronHCacheMixin, BaseCausalLMModule[NemotronHModel, NemotronHConfig]):  # type: ignore
-    """Nemotron-H causal language model (registered as ``TaskType.CAUSAL_LM``).
-
-    Wraps :class:`NemotronHModel` with an unbiased ``lm_head`` projection and
-    supports Nano-3, Super-3 (LatentMoE), and Lightning-3.5 HF checkpoints via
-    :data:`NEMOTRON_H_CAUSAL_LM_KEY_RULES` (renaming ``backbone.*`` -> ``model.*``
-    and ignoring ``mtp.*`` weights).
-    """
+    """Nemotron-H causal language model (``TaskType.CAUSAL_LM``)."""
 
     _task_type = TaskType.CAUSAL_LM
     _model_type = "nemotron_h"
@@ -1034,15 +599,6 @@ class NemotronHForCausalLM(_NemotronHCacheMixin, BaseCausalLMModule[NemotronHMod
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the Nemotron-H causal LM.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation compute dtype.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul precision setting.
-            rngs: Random number generator state.
-        """
         super().__init__(
             config=config,
             base_model_class=NemotronHModel,
@@ -1072,26 +628,7 @@ class NemotronHForCausalLM(_NemotronHCacheMixin, BaseCausalLMModule[NemotronHMod
         output_hidden_states: bool | None = None,
         output_router_logits: bool | None = None,
     ) -> MoeCausalLMOutput:
-        """Forward pass for causal language modeling with MoE diagnostics.
-
-        Args:
-            input_ids: Token indices ``(batch, seq_len)``.
-            inputs_embeds: Pre-computed embeddings ``(batch, seq_len, hidden_size)``.
-            attention_mask: Token validity mask ``(batch, seq_len)``.
-            mask_info: Pre-built :class:`MaskInfo`.
-            position_ids: Token positions ``(batch, seq_len)``.
-            mode: EasyDeL runtime mode.
-            past_key_values: Hybrid/Transformer/Paged cache.
-            cache_metadata: Runtime cache or eSurge packed metadata.
-            apply_lm_head: Whether to project hidden states to vocabulary logits.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return per-layer hidden states.
-            output_router_logits: Whether to return MoE router logits.
-
-        Returns:
-            :class:`MoeCausalLMOutput` containing logits, hidden states, cache, and
-            optional MoE router logits / auxiliary loss.
-        """
+        """Forward pass for causal language modeling with MoE diagnostics."""
         return self.forward_moe(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,

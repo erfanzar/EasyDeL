@@ -12,20 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Wire protocol constants and hashing utilities for eSurge distributed control-plane.
-
-This module defines the command vocabulary and serialization helpers shared by the
-leader (:class:`~.leader_client.WorkerRpcClient`) and worker
-(:class:`~.worker_server.WorkerControlServer`) sides of the distributed control-plane.
-
-Constants:
-
-Functions:
-    make_config_fingerprint: Generates a deterministic SHA-256 digest of an engine
-        configuration mapping so the leader can verify all workers run identical configs.
-    compute_sampled_digest: Hashes request IDs together with their sampled token IDs
-        to verify that every host produced the same sampling results after a step.
-"""
+"""Config-fingerprint and sampled-token digest hashing for eSurge distributed coordination."""
 
 from __future__ import annotations
 
@@ -36,122 +23,41 @@ from collections.abc import Mapping
 
 
 def _canonicalize(value: tp.Any) -> tp.Any:
-    """Convert an arbitrary Python value into a stable, JSON-serializable structure.
-
-    The function recursively walks *value* and normalises every leaf so that
-    ``json.dumps`` with ``sort_keys=True`` always produces the same byte
-    string for semantically equal inputs.  This is required by
-    :func:`_hash_payload` to generate reproducible SHA-256 digests.
-
-    Handled types:
-        * ``None``, ``str``, ``bool``, ``int``, ``float`` — returned as-is.
-        * ``bytes`` — decoded to UTF-8 (with ``errors="replace"``).
-        * ``dict`` — keys are stringified, values recursed, items sorted by key.
-        * ``list`` / ``tuple`` — elements recursed in order.
-        * ``set`` — sorted by ``repr`` then recursed.
-        * NumPy / JAX scalars — converted via ``.tolist()`` or ``.item()``.
-        * Anything else — falls back to ``repr(value)``.
-
-    Args:
-        value: The value to canonicalize.
-
-    Returns:
-        A JSON-serializable representation of *value*.
-    """
-
+    """Recursively convert ``value`` into a deterministic JSON-serializable structure."""
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
-
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
-
     if isinstance(value, dict):
         return {str(k): _canonicalize(v) for k, v in sorted(value.items(), key=lambda item: str(item[0]))}
-
     if isinstance(value, (list, tuple)):
         return [_canonicalize(v) for v in value]
-
     if isinstance(value, set):
         return [_canonicalize(v) for v in sorted(value, key=repr)]
-
-    # numpy / jax scalar compatibility without importing heavy deps.
-    tolist = getattr(value, "tolist", None)
-    if callable(tolist):
-        try:
-            return _canonicalize(tolist())
-        except Exception:
-            pass
-
-    item = getattr(value, "item", None)
-    if callable(item):
-        try:
-            return _canonicalize(item())
-        except Exception:
-            pass
-
+    for method in ("tolist", "item"):
+        fn = getattr(value, method, None)
+        if callable(fn):
+            try:
+                return _canonicalize(fn())
+            except Exception:
+                pass
     return repr(value)
 
 
 def _hash_payload(payload: tp.Any) -> str:
-    """Return the SHA-256 hex digest of *payload* after canonicalization.
-
-    The payload is first canonicalized via :func:`_canonicalize`, then
-    serialized to a compact JSON byte string with sorted keys, and finally
-    hashed with SHA-256.
-
-    Args:
-        payload: Arbitrary data to hash.
-
-    Returns:
-        A 64-character lowercase hexadecimal SHA-256 digest string.
-    """
-    encoded = json.dumps(
-        _canonicalize(payload),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
+    encoded = json.dumps(_canonicalize(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
 def make_config_fingerprint(config: Mapping[str, tp.Any]) -> str:
-    """Build a stable SHA-256 fingerprint of an engine configuration mapping.
-
-    The leader sends its fingerprint during the handshake and compares it
-    against each worker's fingerprint to guarantee that every host in the
-    cluster is running an identical engine configuration.
-
-    Args:
-        config: Engine configuration as a string-keyed mapping (e.g. the
-            serialized :class:`~easydel.inference.esurge.config.Config`).
-
-    Returns:
-        A 64-character hexadecimal SHA-256 digest of the canonicalized config.
-    """
-
+    """Return a deterministic SHA-256 hex digest of an engine configuration mapping."""
     return _hash_payload(dict(config))
 
 
 def compute_sampled_digest(req_ids: list[str], sampled_token_ids: list[list[int]]) -> str:
-    """Hash request IDs and sampled token IDs to verify lockstep sampling consistency.
-
-    After every inference step the leader computes this digest from its own
-    outputs and compares it to the digests reported by each worker.  A mismatch
-    signals that the hosts have diverged (e.g. due to non-deterministic sampling
-    or mismatched batches).
-
-    Args:
-        req_ids: Ordered list of request identifiers included in the step.
-        sampled_token_ids: Parallel list of sampled token-ID sequences, one
-            per request, in the same order as *req_ids*.
-
-    Returns:
-        A 64-character hexadecimal SHA-256 digest string.
-    """
-
-    req_ids_norm = [str(rid) for rid in req_ids]
-    tokens_norm: list[list[int]] = []
-    for row in sampled_token_ids:
-        tokens_norm.append([int(tok) for tok in row])
-
-    return _hash_payload({"req_ids": req_ids_norm, "sampled_token_ids": tokens_norm})
+    """Return a SHA-256 hex digest of ``req_ids`` and ``sampled_token_ids`` for lockstep verification."""
+    return _hash_payload(
+        {"req_ids": [str(r) for r in req_ids], "sampled_token_ids": [[int(t) for t in row] for row in sampled_token_ids]}
+    )

@@ -12,40 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compilation utilities for JAX function optimization.
-
-Thin EasyDeL-facing layer over the hardened ejkernel ``callib`` implementation:
-the enhanced ``ejit`` decorator, the compiled-function save/load helpers, the
-hashing utilities, and the cache-control constants all live in
-``ejkernel.callib`` (the single source of truth) and are re-exported here for
-backward-compatible ``easydel.utils.compiling_utils`` imports.
-
-Functions:
-    ejit: Enhanced JIT with persistent caching
-    save_compiled_fn: Save compiled function to disk
-    load_compiled_fn: Load compiled function from disk
-    load_cached_functions: Load multiple cached functions
-    hash_fn / get_safe_hash_int / get_hash_of_lowering: hashing helpers
-
-Constants:
-    RECOMPILE_FORCE: Force recompilation flag
-    ECACHE_COMPILES: Enable compilation caching
-    CACHE_DIR: EasyDeL cache directory path
-    COMPILE_FUNC_DIR: Environment-namespaced compiled-functions directory
-    COMPILED_FILE_NAME / COMPILED_CACHE: on-disk name + in-memory cache
-
-Example:
-    >>> from easydel.utils.compiling_utils import ejit
-    >>>
-    >>> @ejit
-    ... def optimized_fn(x, y):
-    ...     return x @ y + x.T @ y.T
-    >>>
-    >>> # First call compiles and caches
-    >>> result = optimized_fn(a, b)
-    >>> # Next run loads from cache
-    >>> result = optimized_fn(a, b)
-"""
+"""EasyDeL-facing re-exports of ejkernel ``callib`` compilation and hashing utilities."""
 
 from __future__ import annotations
 
@@ -73,17 +40,7 @@ if tp.TYPE_CHECKING:
 
 
 def __getattr__(name: str) -> Path:
-    """Resolve documented cache paths without evaluating them on import.
-
-    Args:
-        name: Compatibility attribute requested from this module.
-
-    Returns:
-        The EasyDeL cache path or environment-namespaced executable cache path.
-
-    Raises:
-        AttributeError: If the attribute is not a supported compatibility name.
-    """
+    """Lazily resolve ``CACHE_DIR`` and ``COMPILE_FUNC_DIR`` compatibility attributes."""
     if name == "CACHE_DIR":
         from .helpers import get_cache_dir
 

@@ -20,13 +20,16 @@ from ejkernel.modules import state_space_v1  # pyright: ignore[reportMissingType
 from jax import numpy as jnp
 from jaxtyping import Array, Float
 
-from easydel.caching import RecurrentCacheView
 from easydel.infra.sequence_packing import normalize_packed_segment_ids
-from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
-from .._operation_impl import OperationImpl, OperationRegistry
-from ..requirements import CacheType, MetadataField
+from .._operation_impl import OperationRegistry
+from ._recurrent_common import (
+    RecurrentOperationBase,
+    force_native_runtime,
+    segment_valid_and_reset,
+    zero_or_cast_state,
+)
 
 
 def _single_step_ssm1_fwd(
@@ -63,11 +66,7 @@ def _reference_ssm1_fwd(
 ) -> tuple[Array, Array]:
     """Run float32 affine SSM1 transitions with sequential or associative scan."""
     batch, length, intermediate = hidden_states.shape
-    state0 = (
-        jnp.zeros((batch, intermediate, A_real.shape[-1]), dtype=jnp.float32)
-        if ssm_state is None
-        else ssm_state.astype(jnp.float32)
-    )
+    state0 = zero_or_cast_state(ssm_state, (batch, intermediate, A_real.shape[-1]))
     if length == 0:
         return jnp.zeros(hidden_states.shape, dtype=jnp.float32), state0
 
@@ -83,6 +82,7 @@ def _reference_ssm1_fwd(
         transition = jnp.where(valid[..., None, None], transition, 1.0)
         update = jnp.where(valid[..., None, None], update, 0.0)
 
+    d_f32 = D.astype(jnp.float32)
     if use_associative_scan:
         prefix_a, prefix_b = jax.lax.associative_scan(
             lambda left, right: (right[0] * left[0], right[0] * left[1] + right[1]),
@@ -91,22 +91,20 @@ def _reference_ssm1_fwd(
         )
         states = prefix_a * state0[:, None, :, :] + prefix_b
         final_state = states[:, -1]
-        outputs = jnp.sum(states * c[:, :, None, :], axis=-1) + D.astype(jnp.float32)[None, None, :] * x
+        outputs = jnp.sum(states * c[:, :, None, :], axis=-1) + d_f32[None, None, :] * x
     else:
 
         def step(state, values):
             a_t, b_t, c_t, x_t = values
             next_state = a_t * state + b_t
-            return next_state, jnp.sum(next_state * c_t[:, None, :], axis=-1) + D.astype(jnp.float32)[None, :] * x_t
+            return next_state, jnp.sum(next_state * c_t[:, None, :], axis=-1) + d_f32[None, :] * x_t
 
         final_state, outputs = jax.lax.scan(step, state0, tuple(v.swapaxes(0, 1) for v in (transition, update, c, x)))
         outputs = outputs.swapaxes(0, 1)
 
     if gate is not None and act_fn is not None:
-        gate = gate.astype(jnp.float32)
-        if valid is not None:
-            gate = jnp.where(valid[..., None], gate, 0.0)
-        outputs = outputs * act_fn(gate)
+        g = gate.astype(jnp.float32)
+        outputs = outputs * act_fn(jnp.where(valid[..., None], g, 0.0) if valid is not None else g)
     if valid is not None:
         outputs = jnp.where(valid[..., None], outputs, 0.0)
     return outputs, final_state
@@ -156,11 +154,9 @@ def _segmented_ssm1_fwd(
     use_associative_scan: bool = False,
 ) -> tuple[Float[Array, "batch seq_len intermediate_size"], Float[Array, "batch intermediate_size ssm_state_size"]]:
     """Run either reference scan, resetting state between packed documents."""
-    segment_ids = normalize_packed_segment_ids(segment_ids, hidden_states.shape[1], pad_from_last=False)
-    valid = segment_ids >= 0
-    previous = jnp.concatenate((jnp.full_like(segment_ids[:, :1], -1), segment_ids[:, :-1]), axis=1)
-    seen_before = jnp.cumsum(valid.astype(jnp.int32), axis=1) - valid.astype(jnp.int32) > 0
-    reset = valid & seen_before & (segment_ids != previous)
+    valid, reset = segment_valid_and_reset(
+        segment_ids, hidden_states.shape[1], normalize_fn=normalize_packed_segment_ids, xp=jnp
+    )
     return _reference_ssm1_fwd(
         hidden_states,
         A_real,
@@ -186,17 +182,11 @@ class SSM1Output(AttentionOutput):
 
 
 @OperationRegistry.register
-class SSM1Op(OperationImpl):
+class SSM1Op(RecurrentOperationBase):
     """SSM1 (Mamba1-style) selective state space operation."""
 
     impl_name = ("ssm1", "mamba1", "mamba")
     requirements_name = "ssm1"
-    required_metadata = (
-        MetadataField.SEQ_LENS | MetadataField.POSITIONS | MetadataField.HAS_INITIAL_STATE | MetadataField.STATE_INDICES
-    )
-    optional_metadata = MetadataField.LOGITS_INDICES
-    supported_cache = CacheType.RECURRENT | CacheType.HYBRID
-    cache_view_class = RecurrentCacheView
 
     @jax.named_scope("easydel-ssm1-ejkernel")
     def forward_native(
@@ -224,61 +214,50 @@ class SSM1Op(OperationImpl):
         act_fn = ACT2FN.get(activation, jax.nn.silu) if gate is not None else None
         associative = bool(use_associative_scan) if use_associative_scan is not None else bool(use_mambapy)
 
-        if segment_ids is not None:
-            y, new_ssm_state = _segmented_ssm1_fwd(
-                hidden_states=hidden_states,
-                A_real=A_real,
-                B=B,
-                C=C,
-                D=D,
-                discrete_time_step=discrete_time_step,
-                segment_ids=segment_ids,
-                gate=gate,
-                ssm_state=ssm_state,
-                act_fn=act_fn,
-                use_associative_scan=associative,
-            )
-            return SSM1Output(
-                attention_outputs=y.astype(dtype),
-                attention_weights=None,
-                conv_state=conv_state,
-                ssm_state=new_ssm_state.astype(dtype),
-            )
-
-        if use_mambapy or hidden_states.shape[1] == 0:
-            y, new_ssm_state = _reference_ssm1_fwd(
+        if segment_ids is not None or use_mambapy or hidden_states.shape[1] == 0:
+            if segment_ids is not None:
+                y, new_ssm_state = _segmented_ssm1_fwd(
+                    hidden_states,
+                    A_real,
+                    B,
+                    C,
+                    D,
+                    discrete_time_step,
+                    segment_ids,
+                    gate=gate,
+                    ssm_state=ssm_state,
+                    act_fn=act_fn,
+                    use_associative_scan=associative,
+                )
+            else:
+                y, new_ssm_state = _reference_ssm1_fwd(
+                    hidden_states,
+                    A_real,
+                    B,
+                    C,
+                    D,
+                    discrete_time_step,
+                    ssm_state=ssm_state,
+                    gate=gate,
+                    act_fn=act_fn,
+                    use_associative_scan=associative,
+                )
+            new_conv_state = conv_state
+        else:
+            y, new_ssm_state, new_conv_state = state_space_v1(
                 hidden_states,
                 A_real,
                 B,
                 C,
                 D,
                 discrete_time_step,
-                ssm_state=ssm_state,
                 gate=gate,
-                act_fn=act_fn,
-                use_associative_scan=associative,
-            )
-            return SSM1Output(
-                attention_outputs=y.astype(dtype),
-                attention_weights=None,
+                initial_state=ssm_state,
                 conv_state=conv_state,
-                ssm_state=new_ssm_state.astype(dtype),
+                act_fn=act_fn,
+                platform="xla" if force_native_runtime() else None,
+                use_associative_scan=use_associative_scan,
             )
-
-        y, new_ssm_state, new_conv_state = state_space_v1(
-            hidden_states,
-            A_real,
-            B,
-            C,
-            D,
-            discrete_time_step,
-            gate=gate,
-            initial_state=ssm_state,
-            conv_state=conv_state,
-            act_fn=act_fn,
-            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
-            use_associative_scan=use_associative_scan,
-        )
         return SSM1Output(
             attention_outputs=y.astype(dtype),
             attention_weights=None,

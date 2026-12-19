@@ -31,16 +31,21 @@ logger = get_logger("EvalTracker")
 _DEFAULT_EVAL_PROJECT = "easydel-eval"
 _DEFAULT_EVAL_TAGS: tuple[str, ...] = ("EasyDeL", "Eval")
 _HTTP_SCHEMES = ("http://", "https://")
+_RUN_CFG_KEYS = ("reasoning_effort", "k", "max_tokens", "temperature", "top_p", "agent", "concurrency", "limit")
+_TRACK_CFG_KEYS = ("name", "experiment", "group", "tags", "project", "owner", "visibility")
 
 
 def _is_finite_number(value: tp.Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(float(value))
 
 
+def _clean_str(value: tp.Any) -> str | None:
+    return s if isinstance(value, str) and (s := value.strip()) else None
+
+
 def _resolve_store_uri_from_tracker_url(url: str, *, timeout_s: float = 2.0) -> str | None:
     """Query ``<url>/api/v1/tracking/health`` and extract its non-HTTP ``store`` URI."""
-    base = url.strip().rstrip("/")
-    if not base:
+    if not (base := url.strip().rstrip("/")):
         return None
     health_url = base if base.endswith("/api/v1/tracking/health") else f"{base}/api/v1/tracking/health"
     try:
@@ -51,17 +56,13 @@ def _resolve_store_uri_from_tracker_url(url: str, *, timeout_s: float = 2.0) -> 
     except (OSError, urllib.error.URLError, ValueError, TypeError) as exc:
         logger.debug("Unable to reach eyvan-tracker at %s (%s); skipping remote store resolution.", health_url, exc)
         return None
-    store = payload.get("store") if isinstance(payload, dict) else None
-    if isinstance(store, str) and store.strip() and not store.strip().startswith(_HTTP_SCHEMES):
-        return store.strip()
-    return None
+    store = _clean_str(payload.get("store")) if isinstance(payload, dict) else None
+    return store if store and not store.startswith(_HTTP_SCHEMES) else None
 
 
 def _extract_numeric_metrics(payload: tp.Mapping[str, tp.Any], *, prefix: str) -> dict[str, float]:
     return {
-        (key if key.startswith("eval/") else f"{prefix}{key}"): float(value)
-        for key, value in payload.items()
-        if _is_finite_number(value)
+        (k if k.startswith("eval/") else f"{prefix}{k}"): float(v) for k, v in payload.items() if _is_finite_number(v)
     }
 
 
@@ -87,9 +88,8 @@ class EvalTracker:
     ) -> None:
         self._requested_enabled, self._name, self._experiment, self._group = bool(enabled), name, experiment, group
         self._tags = tuple(str(t) for t in tags) if tags is not None else ()
-        self._project = (project or _DEFAULT_EVAL_PROJECT).strip() or _DEFAULT_EVAL_PROJECT
-        self._url = url.strip() if isinstance(url, str) and url.strip() else None
-        self._uri = uri.strip() if isinstance(uri, str) and uri.strip() else None
+        self._project = _clean_str(project) or _DEFAULT_EVAL_PROJECT
+        self._url, self._uri = _clean_str(url), _clean_str(uri)
         self._owner, self._visibility = owner, visibility
         self._config = dict(config) if isinstance(config, collections.abc.Mapping) else {}
         self._flush_interval_s = float(flush_interval_s) if flush_interval_s > 0 else 2.0
@@ -107,21 +107,24 @@ class EvalTracker:
     def tracker(self) -> tp.Any | None:
         return self._tracker
 
+    def _safe_call(self, label: str, fn: tp.Callable[[], tp.Any]) -> None:
+        try:
+            fn()
+        except Exception as exc:
+            logger.debug("EvalTracker.%s failed: %s", label, exc)
+
     def _resolve_target_uri(self) -> tuple[bool, str | None]:
-        raw_target = self._uri or self._url
-        if raw_target is None:
-            return True, None
-        if raw_target.startswith(_HTTP_SCHEMES):
-            resolved = _resolve_store_uri_from_tracker_url(raw_target)
-            if resolved is None:
-                logger.warning(
-                    "Eyvan tracker URL %s is unavailable or did not report a store URI; "
-                    "continuing evaluation without live Eyvan tracking.",
-                    raw_target,
-                )
-                return False, None
+        raw = self._uri or self._url
+        if raw is None or not raw.startswith(_HTTP_SCHEMES):
+            return True, raw
+        if (resolved := _resolve_store_uri_from_tracker_url(raw)) is not None:
             return True, resolved
-        return True, raw_target
+        logger.warning(
+            "Eyvan tracker URL %s is unavailable or did not report a store URI; "
+            "continuing evaluation without live Eyvan tracking.",
+            raw,
+        )
+        return False, None
 
     def _initialize_tracker(self) -> None:
         ok, resolved_uri = self._resolve_target_uri()
@@ -134,17 +137,10 @@ class EvalTracker:
             logger.warning("`eyvan` is not installed; continuing evaluation without Eyvan tracking.")
             self._disabled = True
             return
-
         try:
             from easydel.utils.eyvan_helpers import _ensure_local_eyvan_store_writable
 
             _ensure_local_eyvan_store_writable(resolved_uri, project=self._project, org="default")
-        except Exception as exc:
-            logger.warning("Eyvan tracking store is not writable (%s); disabling eval tracking.", exc)
-            self._disabled = True
-            return
-
-        try:
             tracker = EyvanTracker(
                 enabled=True,
                 uri=resolved_uri,
@@ -176,6 +172,10 @@ class EvalTracker:
             self._step += 1
             return self._step
 
+    def _flush_active_run(self) -> None:
+        if (run := getattr(self._tracker, "active_run", None)) is not None and hasattr(run, "flush"):
+            run.flush()
+
     def log_progress(
         self,
         benchmark: str,
@@ -196,15 +196,9 @@ class EvalTracker:
         }
         if isinstance(metrics, collections.abc.Mapping):
             payload.update(_extract_numeric_metrics(metrics, prefix=prefix))
-        try:
-            self._tracker.log_metrics(payload, step=self._next_step(step))
-        except Exception as exc:
-            logger.debug("EvalTracker.log_progress failed for %s: %s", benchmark, exc)
-
-    def _flush_active_run(self) -> None:
-        run = getattr(self._tracker, "active_run", None)
-        if run is not None and hasattr(run, "flush"):
-            run.flush()
+        self._safe_call(
+            f"log_progress({benchmark})", lambda: self._tracker.log_metrics(payload, step=self._next_step(step))
+        )
 
     def log_benchmark_result(
         self, benchmark: str, summary: collections.abc.Mapping[str, tp.Any], *, step: int | None = None
@@ -215,22 +209,21 @@ class EvalTracker:
         if not (scalars := _extract_numeric_metrics(summary, prefix=f"eval/{benchmark}/")):
             return
         self._benchmark_scores[benchmark] = dict(scalars)
-        try:
+
+        def _write() -> None:
             self._tracker.log_metrics(scalars, step=self._next_step(step))
-            if hasattr(self._tracker, "log_eval_summary"):
-                self._tracker.log_eval_summary(scalars)
-            elif hasattr(self._tracker, "log_summary"):
-                self._tracker.log_summary(scalars)
+            summary_fn = getattr(self._tracker, "log_eval_summary", None) or getattr(self._tracker, "log_summary", None)
+            if summary_fn is not None:
+                summary_fn(scalars)
             self._flush_active_run()
-        except Exception as exc:
-            logger.debug("EvalTracker.log_benchmark_result failed for %s: %s", benchmark, exc)
+
+        self._safe_call(f"log_benchmark_result({benchmark})", _write)
 
     def log_lm_eval_results(self, results: collections.abc.Mapping[str, tp.Any], *, step: int | None = None) -> None:
         """Log all numeric task metrics from an ``lm-evaluation-harness`` result dict."""
         if not self.enabled or not isinstance(results, collections.abc.Mapping):
             return
-        task_results = results.get("results")
-        if not isinstance(task_results, collections.abc.Mapping):
+        if not isinstance(task_results := results.get("results"), collections.abc.Mapping):
             return
         for task_name, metrics in task_results.items():
             if isinstance(metrics, collections.abc.Mapping) and (
@@ -249,13 +242,14 @@ class EvalTracker:
             merged.update(
                 {str(k): v for k, v in extra_summary.items() if _is_finite_number(v) or isinstance(v, str | bool)}
             )
-        try:
+
+        def _write() -> None:
             if hasattr(self._tracker, "log_summary"):
                 self._tracker.log_summary(merged)
             if hasattr(self._tracker, "log_final_summary"):
                 self._tracker.log_final_summary(final_step=self._step, final_eval_metrics=merged)
-        except Exception as exc:
-            logger.debug("EvalTracker.log_final_summary failed: %s", exc)
+
+        self._safe_call("log_final_summary", _write)
 
     def close(self, status: str = "finished") -> None:
         """Flush and close the underlying Eyvan tracking run idempotently."""
@@ -264,13 +258,14 @@ class EvalTracker:
         self._closed = True
         if self._tracker is None:
             return
-        try:
-            if self._owns_tracker and hasattr(self._tracker, "close"):
+        self._safe_call(
+            "close",
+            lambda: (
                 self._tracker.close(status=status)
-            else:
-                self._flush_active_run()
-        except Exception as exc:
-            logger.debug("EvalTracker.close failed: %s", exc)
+                if self._owns_tracker and hasattr(self._tracker, "close")
+                else self._flush_active_run()
+            ),
+        )
 
     def __enter__(self) -> EvalTracker:
         return self
@@ -291,33 +286,20 @@ def create_eval_tracker_from_config(
     """Build an :class:`EvalTracker` from an eLarge ``eval`` config mapping."""
     cfg = dict(eval_config or {})
     raw_enabled, url, uri = cfg.get("use_eyvan_track"), cfg.get("eyvan_track_url"), cfg.get("eyvan_track_uri")
-    enabled = (
-        bool(raw_enabled)
-        if isinstance(raw_enabled, bool)
-        else bool((isinstance(url, str) and url.strip()) or (isinstance(uri, str) and uri.strip()))
-    )
-
-    run_config: dict[str, tp.Any] = {"tasks": [t if isinstance(t, str) else str(t) for t in tasks]}
-    if model_name:
-        run_config["model"] = str(model_name)
-    for key in ("reasoning_effort", "k", "max_tokens", "temperature", "top_p", "agent", "concurrency", "limit"):
-        if cfg.get(key) is not None:
-            run_config[key] = cfg[key]
-
+    enabled = bool(raw_enabled) if isinstance(raw_enabled, bool) else bool(_clean_str(url) or _clean_str(uri))
+    run_config: dict[str, tp.Any] = {
+        "tasks": [t if isinstance(t, str) else str(t) for t in tasks],
+        **({"model": str(model_name)} if model_name else {}),
+        **{k: cfg[k] for k in _RUN_CFG_KEYS if cfg.get(k) is not None},
+    }
     return EvalTracker(
         enabled=enabled,
         url=url,
         uri=uri,
         config=run_config,
         flush_interval_s=float(cfg.get("eyvan_track_flush_interval_s") or 2.0),
-        **{
-            k: cfg.get(f"eyvan_track_{k}")
-            for k in ("name", "experiment", "group", "tags", "project", "owner", "visibility")
-        },
+        **{k: cfg.get(f"eyvan_track_{k}") for k in _TRACK_CFG_KEYS},
     )
 
 
-__all__ = (
-    "EvalTracker",
-    "create_eval_tracker_from_config",
-)
+__all__ = ("EvalTracker", "create_eval_tracker_from_config")

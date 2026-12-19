@@ -34,13 +34,11 @@ from jax.sharding import PartitionSpec
 from jaxtyping import Array, Bool, Float
 from spectrax import with_sharding_constraint
 
-from easydel.caching import RecurrentCacheView
 from easydel.utils import is_inference_mode
-from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
-from .._operation_impl import OperationImpl, OperationRegistry
-from ..requirements import CacheType, MetadataField
+from .._operation_impl import OperationRegistry
+from ._recurrent_common import RecurrentOperationBase, force_native_runtime
 
 
 @auto_pytree
@@ -52,17 +50,11 @@ class GatedDeltaRuleOutput(AttentionOutput):
 
 
 @OperationRegistry.register
-class GatedDeltaRuleOp(OperationImpl):
+class GatedDeltaRuleOp(RecurrentOperationBase):
     """Gated Delta Rule linear attention operation (registered as ``"gated_delta_rule"`` / ``"gdr"``)."""
 
     impl_name = ("gated_delta_rule", "gdr")
     requirements_name = "gated_delta_rule"
-    required_metadata = (
-        MetadataField.SEQ_LENS | MetadataField.POSITIONS | MetadataField.HAS_INITIAL_STATE | MetadataField.STATE_INDICES
-    )
-    optional_metadata = MetadataField.LOGITS_INDICES
-    supported_cache = CacheType.RECURRENT | CacheType.HYBRID
-    cache_view_class = RecurrentCacheView
 
     def grouped_gdr_decode(
         self,
@@ -72,18 +64,15 @@ class GatedDeltaRuleOp(OperationImpl):
         beta: Float[Array, "batch num_k_heads expand_ratio"],
         decay: Float[Array, "batch num_k_heads expand_ratio"] | None,
         recurrent_state: Float[Array, "batch num_v_heads head_dim value_dim"],
-    ) -> tuple[
-        Float[Array, "batch num_v_heads value_dim"],
-        Float[Array, "batch num_v_heads head_dim value_dim"],
-    ]:
+    ) -> tuple[Float[Array, "batch num_v_heads value_dim"], Float[Array, "batch num_v_heads head_dim value_dim"]]:
         """Single grouped GDR decode step delegating to eJKernel ``gated_delta_rule_grouped_decode``."""
-        runtime_dtype = self.metadata.runtime_dtype
+        dt = self.metadata.runtime_dtype
         return _ejkernel_gated_delta_rule_grouped_decode(
-            query.astype(runtime_dtype),
-            key.astype(runtime_dtype),
-            value.astype(runtime_dtype),
-            beta.astype(runtime_dtype),
-            decay.astype(runtime_dtype) if decay is not None else None,
+            query.astype(dt),
+            key.astype(dt),
+            value.astype(dt),
+            beta.astype(dt),
+            decay.astype(dt) if decay is not None else None,
             recurrent_state,
             platform="xla",
         )
@@ -96,10 +85,7 @@ class GatedDeltaRuleOp(OperationImpl):
         beta: Float[Array, "batch num_k_heads expand_ratio"],
         decay: Float[Array, "batch num_k_heads expand_ratio"] | None,
         recurrent_state: Float[Array, "batch num_v_heads head_dim value_dim"],
-    ) -> tuple[
-        Float[Array, "batch num_v_heads value_dim"],
-        Float[Array, "batch num_v_heads head_dim value_dim"],
-    ]:
+    ) -> tuple[Float[Array, "batch num_v_heads value_dim"], Float[Array, "batch num_v_heads head_dim value_dim"]]:
         """Pure-JAX compatibility wrapper over eJKernel XLA ``gated_delta_rule_grouped_decode``."""
         return _ejkernel_gated_delta_rule_grouped_decode(query, key, value, beta, decay, recurrent_state, platform="xla")
 
@@ -124,13 +110,13 @@ class GatedDeltaRuleOp(OperationImpl):
         """Per-prefix GDN recurrent states over a speculative verify window."""
         extra = {}
         if mesh is not None and head_axis is not None:
-            head_spec = PartitionSpec(None, None, head_axis)
+            hs = PartitionSpec(None, None, head_axis)
             extra = dict(
                 mesh=mesh,
                 in_specs=(
-                    head_spec,
-                    head_spec,
-                    head_spec,
+                    hs,
+                    hs,
+                    hs,
                     PartitionSpec(head_axis),
                     PartitionSpec(head_axis),
                     PartitionSpec(None, None),
@@ -161,10 +147,7 @@ class GatedDeltaRuleOp(OperationImpl):
         kernel: Float[Array, "conv_dim d_conv"],
         *,
         output_dtype: jnp.dtype,
-    ) -> tuple[
-        Float[Array, "num_slots conv_dim d_conv"],
-        Float[Array, "num_slots conv_dim"],
-    ]:
+    ) -> tuple[Float[Array, "num_slots conv_dim d_conv"], Float[Array, "num_slots conv_dim"]]:
         """Fused conv-state shift, depthwise convolution, and SiLU activation via eJKernel."""
         return _ejkernel_fused_conv_decode(conv_state, new_tokens, kernel, output_dtype=output_dtype, platform="xla")
 
@@ -176,10 +159,7 @@ class GatedDeltaRuleOp(OperationImpl):
         *,
         output_dtype: jnp.dtype,
         activation: Callable[[jax.Array], jax.Array] | None = jax.nn.silu,
-    ) -> tuple[
-        Float[Array, "num_slots conv_dim d_conv"],
-        Float[Array, "num_slots conv_dim"],
-    ]:
+    ) -> tuple[Float[Array, "num_slots conv_dim d_conv"], Float[Array, "num_slots conv_dim"]]:
         """Pure-JAX compatibility wrapper over eJKernel XLA ``fused_conv_decode``."""
         return _ejkernel_fused_conv_decode(
             conv_state,
@@ -205,7 +185,7 @@ class GatedDeltaRuleOp(OperationImpl):
         **kwargs,
     ) -> GatedDeltaRuleOutput:
         """Forward pass for gated delta rule attention via eJKernel."""
-        force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        force_xla = force_native_runtime()
         seq_len = query.shape[1]
         kernel_cfg = self.metadata.get_operation_config("gated_delta_rule")
         seg_ids = kwargs.get("seg_ids", None)
@@ -222,47 +202,39 @@ class GatedDeltaRuleOp(OperationImpl):
             else:
                 adaptive = min(max(16, seq_len), 64)
                 kernel_cfg = GatedDeltaRuleConfig(
-                    platform="xla",
-                    backend="any",
-                    chunk_size=1 << (adaptive.bit_length() - 1),
-                    use_chunked=True,
+                    platform="xla", backend="any", chunk_size=1 << (adaptive.bit_length() - 1), use_chunked=True
                 )
         use_chunked_gdr = bool(getattr(kernel_cfg, "use_chunked", True)) and not is_inference_mode()
 
-        mode = self.get_mode(query=query, BTHD=True)
-        shardings_bthd = self.metadata.get_shardings(mode, layout="bthd")
-
-        runtime_dtype = self.metadata.runtime_dtype
-        query, key, value, beta = (x.astype(runtime_dtype) for x in (query, key, value, beta))
+        shardings_bthd = self.metadata.get_shardings(self.get_mode(query=query, BTHD=True), layout="bthd")
+        dt = self.metadata.runtime_dtype
+        query, key, value, beta = (x.astype(dt) for x in (query, key, value, beta))
         if beta.ndim == 4 and beta.shape[-1] == 1:
             beta = beta[..., 0]
         if decay is not None:
-            decay = decay.astype(runtime_dtype)
+            decay = decay.astype(dt)
             if decay.ndim == 4 and decay.shape[-1] == 1:
                 decay = decay[..., 0]
 
-        query_sharding = self.create_stable_sharding(shardings_bthd.query, tensor=query, preserved_indices=[0, 1, 2])
-        key_sharding = self.create_stable_sharding(shardings_bthd.key, tensor=key, preserved_indices=[0, 1, 2])
-        value_sharding = self.create_stable_sharding(shardings_bthd.value, tensor=value, preserved_indices=[0, 1, 2])
-        beta_source = PartitionSpec(shardings_bthd.value[0], shardings_bthd.value[1], shardings_bthd.value[2])
-        beta_sharding = self.create_stable_sharding(beta_source, tensor=beta, preserved_indices=[0, 1, 2])
-        decay_sharding = self.create_stable_sharding(beta_source, dep=decay, tensor=decay, preserved_indices=[0, 1, 2])
-        state_source = (
-            PartitionSpec(value_sharding[0], value_sharding[2], None, None) if value_sharding is not None else None
+        q_s = self.create_stable_sharding(shardings_bthd.query, tensor=query, preserved_indices=[0, 1, 2])
+        k_s = self.create_stable_sharding(shardings_bthd.key, tensor=key, preserved_indices=[0, 1, 2])
+        v_s = self.create_stable_sharding(shardings_bthd.value, tensor=value, preserved_indices=[0, 1, 2])
+        b_src = PartitionSpec(shardings_bthd.value[0], shardings_bthd.value[1], shardings_bthd.value[2])
+        b_s = self.create_stable_sharding(b_src, tensor=beta, preserved_indices=[0, 1, 2])
+        d_s = self.create_stable_sharding(b_src, dep=decay, tensor=decay, preserved_indices=[0, 1, 2])
+        st_src = PartitionSpec(v_s[0], v_s[2], None, None) if v_s is not None else None
+        st_in = self.create_stable_sharding(st_src, dep=recurrent_state, tensor=recurrent_state)
+        st_out = self.create_stable_sharding(st_src, tensor=recurrent_state)
+        out_s = self.create_stable_sharding(shardings_bthd.output, tensor=value, preserved_indices=[0, 1, 2])
+        seg_s = self.create_stable_sharding(
+            PartitionSpec(q_s[0], q_s[1]) if q_s is not None else None, dep=seg_ids, tensor=seg_ids
         )
-        state_in_sharding = self.create_stable_sharding(state_source, dep=recurrent_state, tensor=recurrent_state)
-        state_out_sharding = self.create_stable_sharding(state_source, tensor=recurrent_state)
-        output_sharding = self.create_stable_sharding(shardings_bthd.output, tensor=value, preserved_indices=[0, 1, 2])
-        seg_source = PartitionSpec(query_sharding[0], query_sharding[1]) if query_sharding is not None else None
-        seg_sharding = self.create_stable_sharding(seg_source, dep=seg_ids, tensor=seg_ids)
 
         in_specs = out_specs = None
         mesh = self.metadata.mesh
         if mesh is not None:
-            in_specs = (query_sharding, key_sharding, value_sharding, beta_sharding, decay_sharding, state_in_sharding)
-            if seg_ids is not None:
-                in_specs = (*in_specs, seg_sharding)
-            out_specs = (output_sharding, state_out_sharding)
+            in_specs = (q_s, k_s, v_s, b_s, d_s, st_in) + ((seg_s,) if seg_ids is not None else ())
+            out_specs = (out_s, st_out)
 
         outputs, new_recurrent_state = gated_delta_rule(
             query,
@@ -286,10 +258,7 @@ class GatedDeltaRuleOp(OperationImpl):
             with mesh:
                 outputs = with_sharding_constraint(arr=outputs, sharding=shardings_bthd.output, mesh=mesh)
         return GatedDeltaRuleOutput(
-            attention_outputs=outputs,
-            attention_weights=None,
-            conv_state=conv_state,
-            recurrent_state=new_recurrent_state,
+            attention_outputs=outputs, attention_weights=None, conv_state=conv_state, recurrent_state=new_recurrent_state
         )
 
     def forward_ragged(
@@ -306,32 +275,24 @@ class GatedDeltaRuleOp(OperationImpl):
         chunk_size: int = 64,
     ) -> GatedDeltaRuleOutput:
         """Ragged GDR forward for packed continuous-batching inference."""
-        runtime_dtype = self.metadata.runtime_dtype
-        query, key, value, beta = (x.astype(runtime_dtype) for x in (query, key, value, beta))
-        decay = jnp.zeros_like(beta) if decay is None else decay.astype(runtime_dtype)
+        dt = self.metadata.runtime_dtype
+        query, key, value, beta = (x.astype(dt) for x in (query, key, value, beta))
+        decay = jnp.zeros_like(beta) if decay is None else decay.astype(dt)
 
-        force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        force_xla = force_native_runtime()
         mesh = self.metadata.mesh
         platform = "xla" if force_xla else None
         in_specs = out_specs = None
         if mesh is not None and jax.default_backend() == "tpu":
-            mode = self.get_mode(query=jnp.expand_dims(query, 0), BTHD=False)
-            shardings_bthd = self.metadata.get_shardings(mode, layout="bthd")
-            head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
-            token_head_spec = PartitionSpec(None, head_axis, None)
-            beta_spec = PartitionSpec(None, head_axis)
-            state_spec = PartitionSpec(None, head_axis, None, None)
-            in_specs = (
-                token_head_spec,
-                token_head_spec,
-                token_head_spec,
-                beta_spec,
-                beta_spec,
-                state_spec,
-                PartitionSpec(),
-                PartitionSpec(),
+            shardings_bthd = self.metadata.get_shardings(
+                self.get_mode(query=jnp.expand_dims(query, 0), BTHD=False), layout="bthd"
             )
-            out_specs = (token_head_spec, state_spec)
+            head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
+            tok_s = PartitionSpec(None, head_axis, None)
+            beta_s = PartitionSpec(None, head_axis)
+            st_s = PartitionSpec(None, head_axis, None, None)
+            in_specs = (tok_s, tok_s, tok_s, beta_s, beta_s, st_s, PartitionSpec(), PartitionSpec())
+            out_specs = (tok_s, st_s)
             if not force_xla:
                 platform = "pallas"
 

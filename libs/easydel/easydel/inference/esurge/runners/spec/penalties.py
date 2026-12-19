@@ -12,32 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""History penalties (presence / frequency / repetition) on the greedy speculative verify path.
-
-A history penalty is a deterministic function of the already-emitted prefix, so greedy verification stays lossless
-under it: when every verify row is penalised with the count state of its own prefix (committed history plus the
-drafts that precede that row), the emitted stream is exactly the target's penalised greedy stream. Only the
-acceptance rate changes.
-
-Sampled verification is deliberately not covered. Rejection sampling reads the drafter's own proposal
-distribution, and penalising the target while that distribution stays unpenalised biases the acceptance ratio, so
-sampled requests that carry a penalty keep the plain decode path.
-
-Parity with the non-speculative sampler is by construction: the device kernel gathers only the penalised logit
-rows, rebuilds their dense count rows from sparse ``(token, count)`` entries and calls
-:func:`~easydel.inference.esurge.core.sampler.apply_history_penalties_from_counts`, the same function and dtypes
-(uint32 counts cast to the logits dtype, float32 penalties cast to the logits dtype) the sampler applies, then takes
-the same ``argmax``. The logits never leave the device: only the sparse entries travel host-to-device and only one
-int32 per logit row comes back.
-
-Costs:
-    * Host: :class:`HistoryCountCache` keeps each penalised request's committed-history counts incrementally, so a
-      step costs O(new committed tokens) to update plus O(distinct history tokens) to pack the sparse entries
-      (one entry list per request, shared by all of its verify rows; drafts add O(k^2) entries).
-    * Device: transient ``[request groups, vocab]`` and ``[penalised rows, vocab]`` uint32 count matrices inside the
-      kernel (both bucketed to powers of two), no larger than the verify logits already materialised.
-    * Compiles: one kernel variant per (logit-row count, group bucket, row bucket, entry bucket, draft bucket).
-"""
+"""History penalties (presence / frequency / repetition) on the greedy speculative verify path."""
 
 from __future__ import annotations
 
@@ -62,17 +37,7 @@ __all__ = (
 
 
 def history_penalty_params(sampling_params: typing.Any) -> tuple[float, float, float] | None:
-    """Return ``(presence, frequency, repetition)`` when any history penalty is active.
-
-    Mirrors the sampler's ``need_history_penalties`` predicate: presence and frequency are additive (``0`` is
-    inactive) and repetition is multiplicative (``1`` is inactive).
-
-    Args:
-        sampling_params: Request sampling parameters (``SamplingParams`` or any object with the penalty attributes).
-
-    Returns:
-        The three penalties as floats, or ``None`` when none of them changes the logits.
-    """
+    """Return ``(presence, frequency, repetition)`` when any history penalty is active, else ``None``."""
     presence = float(getattr(sampling_params, "presence_penalty", 0.0) or 0.0)
     frequency = float(getattr(sampling_params, "frequency_penalty", 0.0) or 0.0)
     repetition_raw = getattr(sampling_params, "repetition_penalty", 1.0)
@@ -83,20 +48,11 @@ def history_penalty_params(sampling_params: typing.Any) -> tuple[float, float, f
 
 
 class HistoryCounts:
-    """Append-only token-count state of one token history.
-
-    Attributes:
-        length: Number of history positions consumed so far (negative ids are consumed but not counted).
-    """
+    """Append-only distinct token-count state for one request history."""
 
     __slots__ = ("_counts", "_ids", "_index", "_size", "length")
 
     def __init__(self, capacity: int = 64) -> None:
-        """Create an empty history.
-
-        Args:
-            capacity: Initial number of distinct ids the backing arrays hold before growing.
-        """
         capacity = max(1, int(capacity))
         self._ids = np.empty((capacity,), dtype=np.int32)
         self._counts = np.empty((capacity,), dtype=np.int32)
@@ -105,11 +61,7 @@ class HistoryCounts:
         self.length = 0
 
     def extend(self, tokens: Iterable[int]) -> None:
-        """Consume the next history positions.
-
-        Args:
-            tokens: Token ids at the following positions, in order.
-        """
+        """Consume subsequent history token ids in order (negative ids advance length only)."""
         for token in tokens:
             self.length += 1
             tok = int(token)
@@ -129,38 +81,18 @@ class HistoryCounts:
             self._size += 1
 
     def arrays(self) -> tuple[np.ndarray, np.ndarray]:
-        """Return snapshots of the distinct ids and their counts.
-
-        The snapshots are copies (O(distinct ids), the same cost as packing them), so later :meth:`extend` calls
-        never mutate arrays a caller still holds.
-
-        Returns:
-            ``(token_ids, counts)`` int32 arrays of equal length, in first-seen order.
-        """
+        """Return defensive copies of ``(token_ids, counts)`` in first-seen order."""
         return self._ids[: self._size].copy(), self._counts[: self._size].copy()
 
 
 class HistoryCountCache:
-    """Per-request :class:`HistoryCounts`, advanced incrementally across steps."""
+    """Per-request :class:`HistoryCounts` advanced incrementally across steps."""
 
     def __init__(self) -> None:
-        """Create an empty cache."""
         self._entries: dict[str, HistoryCounts] = {}
 
     def counts(self, req_id: str, token_at: Callable[[int], int], upto: int) -> tuple[np.ndarray, np.ndarray]:
-        """Return the counts of a request's history positions ``[0, upto)``.
-
-        Positions already consumed are reused; a shorter ``upto`` than the cached length (a recomputed request)
-        restarts the history from scratch.
-
-        Args:
-            req_id: Request identifier.
-            token_at: Maps an absolute sequence position to its committed token id.
-            upto: Exclusive end of the history.
-
-        Returns:
-            ``(token_ids, counts)`` as returned by :meth:`HistoryCounts.arrays`.
-        """
+        """Return ``(token_ids, counts)`` for ``req_id`` over history positions ``[0, upto)``."""
         upto = max(0, int(upto))
         entry = self._entries.get(req_id)
         if entry is None or entry.length > upto:
@@ -171,39 +103,21 @@ class HistoryCountCache:
         return entry.arrays()
 
     def drop(self, req_id: str) -> None:
-        """Forget one request's history.
-
-        Args:
-            req_id: Request identifier.
-        """
+        """Remove cached history for ``req_id``."""
         self._entries.pop(req_id, None)
 
     def clear(self) -> None:
-        """Forget every history."""
+        """Remove all cached histories."""
         self._entries.clear()
 
     def __contains__(self, req_id: object) -> bool:
-        """Whether ``req_id`` has a cached history."""
+        """Return whether ``req_id`` has cached counts."""
         return req_id in self._entries
 
 
 @dataclass(frozen=True)
 class VerifyPenaltyRows:
-    """Penalty state of one request's consecutive verify rows.
-
-    Logit row ``offset + i`` is penalised with ``history`` plus ``draft_tokens[: draft_prefix + i]``.
-
-    Attributes:
-        offset: First logit row of the request.
-        num_rows: Number of consecutive logit rows.
-        history_ids: Distinct committed-history token ids.
-        history_counts: Count of each id in ``history_ids``.
-        draft_tokens: Drafts following the committed history, in order.
-        presence_penalty: Additive penalty for every token with a non-zero count.
-        frequency_penalty: Additive penalty per occurrence.
-        repetition_penalty: Sign-dependent multiplicative penalty; ``1`` disables it.
-        draft_prefix: Number of drafts already preceding the first row.
-    """
+    """Penalty specification for one request's consecutive verify logit rows."""
 
     offset: int
     num_rows: int
@@ -217,7 +131,7 @@ class VerifyPenaltyRows:
 
 
 def _bucket(n: int) -> int:
-    """Return the smallest power of two that is ``>= max(n, 1)``."""
+    """Return the smallest power of two ``>= max(n, 1)``."""
     n = max(1, int(n))
     return 1 << (n - 1).bit_length()
 
@@ -239,30 +153,7 @@ def _penalized_argmax_kernel(
     *,
     num_groups: int,
 ) -> jax.Array:
-    """Greedy argmax of every row, with the listed rows penalised exactly as the sampler would.
-
-    Only the penalised rows are gathered; their dense count rows are rebuilt from sparse entries and fed to
-    :func:`apply_history_penalties_from_counts`. Padding entries carry an out-of-range group, row or logit-row index
-    and are dropped by the scatters.
-
-    Args:
-        logits: Verify logits ``[rows, vocab]``.
-        penalized_rows: Logit row of every penalised slot ``[slots]``.
-        row_group: Request group of every penalised slot ``[slots]``.
-        history_group: Group of every committed-history entry ``[entries]``.
-        history_token: Token id of every committed-history entry ``[entries]``.
-        history_count: Count of every committed-history entry ``[entries]``.
-        draft_row: Penalised slot of every draft entry ``[drafts]``.
-        draft_token: Token id of every draft entry ``[drafts]``.
-        presence: Presence penalty per slot ``[slots]``.
-        frequency: Frequency penalty per slot ``[slots]``.
-        repetition: Repetition penalty per slot ``[slots]``.
-        active: Slots that hold a real penalised row ``[slots]``.
-        num_groups: Static group-axis size.
-
-    Returns:
-        ``[rows]`` int32 argmax ids.
-    """
+    """Compute greedy argmaxes on device with sampler-identical history penalties on selected rows."""
     num_rows, vocab = logits.shape
     plain = jnp.argmax(logits, axis=-1).astype(jnp.int32)
     selected = logits[jnp.clip(penalized_rows, 0, num_rows - 1)]
@@ -286,28 +177,24 @@ def _penalized_argmax_kernel(
 
 
 def penalized_verify_argmax(logits: jax.Array, rows: Sequence[VerifyPenaltyRows]) -> np.ndarray:
-    """Greedy argmax of every logit row, penalising the rows covered by ``rows``.
-
-    Rows not covered by any entry keep their plain argmax.
+    """Compute greedy argmaxes for every logit row, applying history penalties on covered ranges.
 
     Args:
-        logits: Verify logits ``[total_rows, vocab]`` (device array; never copied to host).
-        rows: Penalty state per penalised request; row ranges must not overlap.
+        logits: ``[total_rows, vocab]`` device verify logits.
+        rows: Non-overlapping per-request penalty specifications.
 
     Returns:
-        ``[total_rows]`` int64 token ids.
+        ``[total_rows]`` int64 argmax token ids on host.
 
     Raises:
-        ValueError: If ``logits`` is not rank 2, or a row range falls outside it or overlaps another.
+        ValueError: If ``logits`` is not rank 2, or any row range is invalid/overlapping.
     """
     if logits.ndim != 2:
         raise ValueError(f"logits must be [rows, vocab], got shape {tuple(logits.shape)}")
     total_rows, vocab = int(logits.shape[0]), int(logits.shape[1])
     num_groups = _bucket(len(rows))
-    num_slots = sum(max(0, int(spec.num_rows)) for spec in rows)
-    slots_pad = _bucket(num_slots)
+    slots_pad = _bucket(sum(max(0, int(spec.num_rows)) for spec in rows))
 
-    # Padding slots point past the logits (dropped by the final scatter) and stay inactive.
     slot_row = np.full((slots_pad,), total_rows, dtype=np.int32)
     slot_group = np.full((slots_pad,), num_groups, dtype=np.int32)
     active = np.zeros((slots_pad,), dtype=np.bool_)
@@ -323,12 +210,13 @@ def penalized_verify_argmax(logits: jax.Array, rows: Sequence[VerifyPenaltyRows]
 
     slot = 0
     for group, spec in enumerate(rows):
-        start, stop = int(spec.offset), int(spec.offset) + int(spec.num_rows)
-        if start < 0 or stop > total_rows or spec.num_rows <= 0:
+        n_rows = int(spec.num_rows)
+        start, stop = int(spec.offset), int(spec.offset) + n_rows
+        if start < 0 or stop > total_rows or n_rows <= 0:
             raise ValueError(f"penalty rows [{start}, {stop}) fall outside {total_rows} logit rows")
         if bool(covered[start:stop].any()):
             raise ValueError(f"penalty rows [{start}, {stop}) overlap another request")
-        if int(spec.draft_prefix) + int(spec.num_rows) - 1 > len(spec.draft_tokens):
+        if int(spec.draft_prefix) + n_rows - 1 > len(spec.draft_tokens):
             raise ValueError("penalty rows need more draft tokens than were provided")
         covered[start:stop] = True
 
@@ -341,18 +229,19 @@ def penalized_verify_argmax(logits: jax.Array, rows: Sequence[VerifyPenaltyRows]
         hist_token.append(ids[keep].astype(np.int32))
         hist_count.append(counts[keep].astype(np.uint32))
 
-        for i in range(int(spec.num_rows)):
-            slot_row[slot] = start + i
-            slot_group[slot] = group
-            active[slot] = True
-            presence[slot] = spec.presence_penalty
-            frequency[slot] = spec.frequency_penalty
-            repetition[slot] = spec.repetition_penalty
+        slot_end = slot + n_rows
+        slot_row[slot:slot_end] = np.arange(start, stop, dtype=np.int32)
+        slot_group[slot:slot_end] = group
+        active[slot:slot_end] = True
+        presence[slot:slot_end] = spec.presence_penalty
+        frequency[slot:slot_end] = spec.frequency_penalty
+        repetition[slot:slot_end] = spec.repetition_penalty
+        for i in range(n_rows):
             for tok in spec.draft_tokens[: int(spec.draft_prefix) + i]:
                 if 0 <= int(tok) < vocab:
-                    draft_slots.append(slot)
+                    draft_slots.append(slot + i)
                     draft_tokens.append(int(tok))
-            slot += 1
+        slot = slot_end
 
     num_entries = sum(int(part.shape[0]) for part in hist_group)
     entries_pad = _bucket(num_entries)

@@ -270,30 +270,23 @@ def _is_torch_tensor(x: tp.Any) -> bool:
     return hasattr(x, "detach") and str(getattr(x, "dtype", "")).startswith("torch.")
 
 
+def _reorder_inkling2_gate_up(tensor: tp.Any, *, to_concat: bool) -> tp.Any:
+    num_experts, two_i, hidden = tensor.shape
+    shape = (num_experts, two_i // 2, 2, hidden) if to_concat else (num_experts, 2, two_i // 2, hidden)
+    if _is_torch_tensor(tensor):
+        return tensor.reshape(*shape).transpose(1, 2).reshape(num_experts, two_i, hidden)
+    arr = tensor if isinstance(tensor, jax.Array) else np.asarray(tensor)
+    return arr.reshape(*shape).transpose(0, 2, 1, 3).reshape(num_experts, two_i, hidden)
+
+
 def deinterleave_inkling2_gate_up(tensor: tp.Any) -> tp.Any:
     """Convert interleaved ``[E, 2 * I, H]`` (`[g0, u0, g1, u1, ...]`) to concatenated ``[gate | up]``."""
-    num_experts, two_i, hidden = tensor.shape
-    if _is_torch_tensor(tensor):
-        return tensor.reshape(num_experts, two_i // 2, 2, hidden).transpose(1, 2).reshape(num_experts, two_i, hidden)
-    if isinstance(tensor, jax.Array):
-        return (
-            tensor.reshape(num_experts, two_i // 2, 2, hidden).transpose(0, 2, 1, 3).reshape(num_experts, two_i, hidden)
-        )
-    arr = np.asarray(tensor)
-    return arr.reshape(num_experts, two_i // 2, 2, hidden).transpose(0, 2, 1, 3).reshape(num_experts, two_i, hidden)
+    return _reorder_inkling2_gate_up(tensor, to_concat=True)
 
 
 def interleave_inkling2_gate_up(tensor: tp.Any) -> tp.Any:
     """Inverse of :func:`deinterleave_inkling2_gate_up`: concatenated ``[gate | up]`` -> interleaved."""
-    num_experts, two_i, hidden = tensor.shape
-    if _is_torch_tensor(tensor):
-        return tensor.reshape(num_experts, 2, two_i // 2, hidden).transpose(1, 2).reshape(num_experts, two_i, hidden)
-    if isinstance(tensor, jax.Array):
-        return (
-            tensor.reshape(num_experts, 2, two_i // 2, hidden).transpose(0, 2, 1, 3).reshape(num_experts, two_i, hidden)
-        )
-    arr = np.asarray(tensor)
-    return arr.reshape(num_experts, 2, two_i // 2, hidden).transpose(0, 2, 1, 3).reshape(num_experts, two_i, hidden)
+    return _reorder_inkling2_gate_up(tensor, to_concat=False)
 
 
 def dequantize_inkling2_experts(

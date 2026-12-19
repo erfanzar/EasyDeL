@@ -12,86 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Spectrax implementation of DeepSeek-V4 (stateless forward).
+"""SpectraX implementation of DeepSeek-V4 (stateless, cached, and eSurge packed forward).
 
-DeepSeek-V4 combines several genuinely novel components:
-
-- **Manifold-constrained hyper-connections (mHC)**: the residual stream is a
-  stack of ``hc_mult`` parallel streams ``[B, S, hc, D]``; two
-  :class:`DeepseekV4HyperConnection` modules per decoder layer collapse the
-  streams into each sub-layer's input and re-expand the sub-layer output,
-  mixing streams through a Sinkhorn-projected doubly-stochastic matrix.
-  A final :class:`DeepseekV4HyperHead` collapses the streams before the final
-  norm. All mHC math runs in float32.
-- **Shared-KV MQA attention** with per-head learnable sinks (gpt-oss style),
-  partial *interleaved* RoPE on the trailing ``qk_rope_head_dim`` channels
-  (two rope bases: "main" for sliding layers, "compress" for CSA/HCA layers),
-  an inverse rotation applied to the attention output (because ``V == K``
-  carries RoPE), and a grouped block-diagonal low-rank output projection.
-- **Compressed attention**: CSA/HCA layers run a compressor that emits one
-  compressed KV entry per window of ``compress_rate`` source tokens; entries
-  are concatenated after the token KVs with an additive per-query
-  ``block_bias``. CSA additionally runs a Lightning Indexer that keeps only
-  the ``index_topk`` best entries per query.
-- **MoE on every layer**: ``sqrtsoftplus`` scoring, top-k selection on
-  ``scores + e_score_correction_bias`` with weights gathered from the raw
-  scores, clamped-SwiGLU experts and shared expert, and hash routing on the
-  first ``mlp_layer_types == "hash_moe"`` layers via a frozen
-  ``tid2eid[input_ids]`` table.
-
-Two execution regimes are supported:
-
-- **Stateless** forward (training / ``use_cache=False``): only complete
-  compression windows are compressed; the remainder tokens are discarded,
-  exactly like the HF reference in stateless mode.
-- **Cached prefill + decode** via :class:`~easydel.caching.CompressedWindowCache`
-  (see ``easydel/caching/compressed_window``): every layer keeps a
-  ``sliding_window`` K==V ring; CSA/HCA layers additionally keep fixed-shape
-  compressor stream state (open-window kv/gate buffers, preallocated
-  compressed entries, CSA Ca-overlap slices). A window closes exactly when
-  the stream position ``p`` satisfies ``(p + 1) % rate == 0``; the closing
-  step emits one compressed entry under ``jnp.where`` selection, keeping all
-  shapes static for ``jax.jit`` / ``lax.while_loop`` generation loops.
-  Cache rows keep independent per-row stream counters. The vanilla
-  ``generate()`` path advances all rows in lockstep and its batched prefill
-  must start from an empty cache at position 0 without left padding.
-- **eSurge packed serving**: the engine allocates the cache with one row per
-  request slot (``batch = max_num_reqs``) and hands the model a flat
-  ``[1, T]`` packed multi-request stream plus ragged metadata
-  (``query_start_loc`` / ``num_seqs`` / ``recurrent_state_indices``). The
-  model scatters the stream into a ``[num_slots, T]`` grid and each
-  attention layer ``lax.scan``s the grid columns through the single-token
-  decode step (:class:`PackedSlotMeta`), so prefill, chunked prefill,
-  and decode all resume from per-slot positions. The XLA scan path is the
-  correctness reference; a fused ragged kernel is a planned TPU follow-up.
-
-With ``indexer_aux_loss_coef > 0``, stateless CSA layers train their indexers
-against detached dense sink-augmented attention targets. Only indexer
-parameters receive the auxiliary gradient; the LM-loss selection STE is
-replaced by this warm-up objective. HCA and cached calls do not participate.
-The default coefficient ``0.0`` retains the existing forward and STE.
+Combines manifold-constrained hyper-connections (mHC), shared-KV MQA attention with per-head
+learnable sinks and interleaved partial RoPE, CSA/HCA compressed-window attention with Lightning
+Indexer, and clamped-SwiGLU MoE with learned or hash (``tid2eid``) routing.
 
 Note:
-    The fused compressed-window decode kernel stays on the ``"xla"`` platform by
-    default. Measured on v5p-8 at cc32 with A16W4, ``"xla"`` is the faster
-    default end to end even though the Pallas kernel itself is now the faster
-    kernel: in isolation it runs at 1.09x median against XLA (up to 1.60x at
-    kv_len 640, batch 128) after fixing its sublane layout and dropping a
-    redundant KV pad, yet in the model it still loses, 889.7 tok/s against
-    905.4. Two reasons, both structural rather than tuning:
-
-    * a Mosaic custom call cannot be auto-partitioned, so the pallas path is
-      wrapped in ``shard_map`` under a multi-device mesh, and its
-      full-to-shard / shard-to-full conversions cost more than the kernel
-      saves -- the XLA path pays nothing because GSPMD partitions it;
-    * V4 mixes layer types, and the kernel only wins on the
-      ``compressed_sparse`` shape (kv_len 640, 21 layers, 1.27x). The
-      ``heavily_compressed`` shape (kv_len 144, 20 layers) is still 0.90x,
-      roughly cancelling the gain.
-
-    Attention is only ~3.8% of a decode step in any case, so the ceiling here is
-    under a percent. Do not flip this default without re-measuring end to end; a
-    faster kernel is not the same thing as a faster model.
+    The fused compressed-window decode kernel stays on ``"xla"`` by default (end-to-end faster on
+    TPU under multi-device GSPMD than shard-mapped Mosaic across mixed CSA/HCA layers).
 """
 
 import typing as tp
@@ -108,11 +37,7 @@ from spectrax import apply_logical_sharding, common_types, nn
 from easydel.caching import CompressedWindowCache, CompressedWindowCacheConfig, CompressedWindowCacheView
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
-from easydel.infra.modeling_outputs import (
-    DecoderLayerOutput,
-    MoeCausalLMOutput,
-    MoeModelOutput,
-)
+from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
 from easydel.infra.sharding import inference_mode_forces_decode
 from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat
 from easydel.layers import (
@@ -177,65 +102,52 @@ from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Nested, Rewrite
 
 from .deepseek_v4_configuration import DeepseekV4Config
 
-# Attend platforms (shared defaults in ``easydel.layers.compressed_window``); module globals so tests can pin a
-# backend per family.
+# Attend platforms (shared defaults in ``easydel.layers.compressed_window``); module globals so tests can pin a backend.
 _DECODE_KERNEL_PLATFORM = DECODE_ATTEND_PLATFORM
 _TRAIN_KERNEL_ENABLED = True
 _TRAIN_KERNEL_PLATFORM = TRAIN_ATTEND_PLATFORM
 
 
-def _pure_window_segments(
-    q_segment_ids: Array,
-    n_windows: int,
-    rate: int,
-    *,
-    two_series: bool = False,
-) -> Array:
-    """Return segment ID per compressed window, or ``-1`` if the window straddles documents or padding.
-
-    When ``two_series=True`` (CSA ``Ca/Cb`` overlap), entry ``g > 0`` also pools window
-    ``g - 1``'s ``Ca`` half, so entry ``g`` is marked ``-1`` unless window ``g - 1`` belongs
-    to the same valid segment as window ``g``.
-    """
+def _pure_window_segments(q_segment_ids: Array, n_windows: int, rate: int, *, two_series: bool = False) -> Array:
+    """Return segment ID per compressed window, or ``-1`` if the window straddles documents or padding."""
     batch = q_segment_ids.shape[0]
     win_segs = q_segment_ids[:, : n_windows * rate].reshape(batch, n_windows, rate)
     first = win_segs[:, :, 0]
     pure = jnp.all(win_segs == win_segs[:, :, :1], axis=-1) & (first >= 0)
     seg = jnp.where(pure, first, -1).astype(jnp.int32)
     if two_series and n_windows > 1:
-        prev_same = jnp.concatenate(
-            [jnp.ones((batch, 1), dtype=jnp.bool_), seg[:, 1:] == seg[:, :-1]],
-            axis=1,
-        )
+        prev_same = jnp.concatenate([jnp.ones((batch, 1), dtype=jnp.bool_), seg[:, 1:] == seg[:, :-1]], axis=1)
         seg = jnp.where(prev_same, seg, -1).astype(jnp.int32)
     return seg
 
 
-def _entry_causal_bias(
+def _entry_vis_with_segments(
     position_ids: Array,
     n_entries: int,
     rate: int,
     q_segment_ids: Array | None = None,
+    *,
+    two_series: bool = False,
 ) -> Array:
+    """Boolean causal (+ optional segment) visibility ``[B, S, n_entries]`` over compressed entries."""
+    if q_segment_ids is None:
+        return entry_visibility(position_ids, n_entries, rate)
+    phys_pos = jnp.broadcast_to(jnp.arange(q_segment_ids.shape[1], dtype=jnp.int32)[None, :], q_segment_ids.shape)
+    entry_seg = _pure_window_segments(q_segment_ids, n_entries, rate, two_series=two_series)
+    return (
+        entry_visibility(phys_pos, n_entries, rate)
+        & (entry_seg[:, None, :] == q_segment_ids[:, :, None])
+        & (entry_seg[:, None, :] >= 0)
+    )
+
+
+def _entry_causal_bias(position_ids: Array, n_entries: int, rate: int, q_segment_ids: Array | None = None) -> Array:
     """Additive fp32 causal (+ optional segment) bias ``[B, 1, S, n_entries]`` over compressed entries."""
-    if q_segment_ids is not None:
-        phys_pos = jnp.broadcast_to(jnp.arange(q_segment_ids.shape[1], dtype=jnp.int32)[None, :], q_segment_ids.shape)
-        entry_seg = _pure_window_segments(q_segment_ids, n_entries, rate)
-        visible = (
-            entry_visibility(phys_pos, n_entries, rate)
-            & (entry_seg[:, None, :] == q_segment_ids[:, :, None])
-            & (entry_seg[:, None, :] >= 0)
-        )
-    else:
-        visible = entry_visibility(position_ids, n_entries, rate)
+    visible = _entry_vis_with_segments(position_ids, n_entries, rate, q_segment_ids=q_segment_ids)
     return jnp.where(visible, 0.0, MASK_MIN)[:, None].astype(jnp.float32)
 
 
-def _window_token_bias_with_segments(
-    token_valid: Array,
-    window: int,
-    q_segment_ids: Array | None = None,
-) -> Array:
+def _window_token_bias_with_segments(token_valid: Array, window: int, q_segment_ids: Array | None = None) -> Array:
     """Dense sliding-window causal + validity (+ optional segment) bias ``[B, 1, S, S]`` for fallback paths."""
     bias = window_token_bias(token_valid, window)
     if q_segment_ids is not None:
@@ -252,14 +164,7 @@ def _decode_entry_visibility(position_ids: Array, cache_position: Array, n_entri
 
 
 def _entry_finalizer(config: DeepseekV4Config, kv_norm: RMSNorm, rate: int):
-    """Entry norm + RoPE applied to pooled compressor groups (shared by every V4 compressor stream).
-
-    Pooling itself is the registered ``gated_pool_compress`` operation; a pooled group ``g`` is normed with the
-    stream's weighted RMSNorm and rotated with the ``"compress"`` rope at its first token, ``g * rate``.
-
-    Returns:
-        ``finalize(pooled [B, G, D], entry [B, G]) -> [B, G, D]``.
-    """
+    """Return ``finalize(pooled [B, G, D], entry [B, G]) -> [B, G, D]`` applying norm + compress RoPE."""
 
     def finalize(pooled: Array, entry: Array) -> Array:
         compressed = kv_norm(pooled)
@@ -278,21 +183,7 @@ def _compress_prefill(
     rate: int,
     series_dim: int | None = None,
 ) -> tuple[Array, Array | None, Array | None]:
-    """Compress the complete windows of a prefill into post-RoPE entries.
-
-    Args:
-        config: Model config (compress rope).
-        kv_norm: The stream's entry norm.
-        position_bias: Learned within-window bias ``[rate, F]``.
-        kv: Raw kv projections ``[B, n_windows * rate, F]``.
-        gate: Raw gate projections, same shape.
-        rate: Compression rate.
-        series_dim: Per-series width of a two-series (Ca/Cb) stream, else ``None``.
-
-    Returns:
-        ``(entries [B, n_windows, D], overlap_kv, overlap_gate)``; the overlaps (two-series only) are the last
-        window's Ca kv and biased fp32 Ca gate ``[B, rate, D]`` a cache carries into the next window.
-    """
+    """Compress complete prefill windows into post-RoPE entries and optional two-series overlap state."""
     out = compress_windows(kv, gate, rate, position_bias=position_bias, series_dim=series_dim)
     batch, groups = out.pooled.shape[:2]
     entry = jnp.broadcast_to(jnp.arange(groups, dtype=jnp.int32)[None], (batch, groups))
@@ -324,16 +215,11 @@ class DeepseekV4HyperHead(ManifoldHyperHead):
         self.config = config
 
 
-class DeepseekV4HCACompressor(spx.Module):
-    """Heavily Compressed Attention compressor (stateless mode).
+class _DeepseekV4CompressorBase(spx.Module):
+    """Shared projection, norm, remainder-buffer, and stream-advance scaffolding for HCA and CSA compressors."""
 
-    Compresses every ``compress_rate`` (m' = 128) source tokens into a single
-    compressed KV entry via a per-window softmax-gated sum
-    (``gate + position_bias`` softmaxed over the window dim in fp32), followed
-    by a weighted RMSNorm and interleaved RoPE ("compress" base) at the
-    window-start absolute position. Only complete windows are compressed; the
-    remainder is discarded (stateless semantics).
-    """
+    _compress_key: tp.ClassVar[str]
+    _two_series: tp.ClassVar[bool] = False
 
     def __init__(
         self,
@@ -344,21 +230,13 @@ class DeepseekV4HCACompressor(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the HCA compressor.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
-        self.compress_rate = config.compress_rates["heavily_compressed_attention"]
+        self.compress_rate = config.compress_rates[self._compress_key]
         self.head_dim = config.head_dim
+        proj_dim = (2 if self._two_series else 1) * self.head_dim
         linear_kwargs = dict(
             use_bias=False,
             dtype=dtype,
@@ -367,21 +245,81 @@ class DeepseekV4HCACompressor(spx.Module):
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
             rngs=rngs,
         )
-        self.kv_proj = ColumnParallelLinear(config.hidden_size, self.head_dim, **linear_kwargs)
-        self.gate_proj = ColumnParallelLinear(config.hidden_size, self.head_dim, **linear_kwargs)
+        self.kv_proj = ColumnParallelLinear(config.hidden_size, proj_dim, **linear_kwargs)
+        self.gate_proj = ColumnParallelLinear(config.hidden_size, proj_dim, **linear_kwargs)
         self.position_bias = ArrayParam.bound(
-            shape=(self.compress_rate, self.head_dim),
-            dtype=param_dtype,
-            init_method="zeros",
-            key=rngs.param,
+            shape=(self.compress_rate, proj_dim), dtype=param_dtype, init_method="zeros", key=rngs.param
         )
         self.kv_norm = RMSNorm(
-            dim=self.head_dim,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
+            dim=self.head_dim, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
+
+    def _write_prefill_remainder(
+        self, cache_view: CompressedWindowCacheView, kv: Array, gate: Array, usable: int
+    ) -> CompressedWindowCacheView:
+        remainder = kv.shape[1] - usable
+        if remainder <= 0:
+            return cache_view
+        return cache_view.replace(
+            compressor_buffer_kv=cache_view.compressor_buffer_kv.at[:, :remainder].set(
+                kv[:, usable:].astype(cache_view.compressor_buffer_kv.dtype)
+            ),
+            compressor_buffer_gate=cache_view.compressor_buffer_gate.at[:, :remainder].set(
+                gate[:, usable:].astype(cache_view.compressor_buffer_gate.dtype)
+            ),
+        )
+
+    def _advance_stream(
+        self,
+        kv: Array,
+        gate: Array,
+        cache_view: CompressedWindowCacheView,
+        *,
+        position: Array | None = None,
+        positions: Array | None = None,
+        valid: Array | None = None,
+    ) -> tuple[Array, CompressedWindowCacheView]:
+        rate = self.compress_rate
+        trace_pos = cache_view.cache_position[:, None] if positions is None else positions
+        trace_valid = (None if valid is None else valid[:, None]) if positions is None else valid
+        trace_kwargs: dict[str, tp.Any] = dict(
+            kv=kv, gate=gate, positions=trace_pos, valid=trace_valid, rate=rate, head_dim=self.head_dim
+        )
+        adv_kwargs: dict[str, tp.Any] = dict(
+            kv=kv,
+            gate=gate,
+            buffer_kv=cache_view.compressor_buffer_kv,
+            buffer_gate=cache_view.compressor_buffer_gate,
+            entries=cache_view.compressor_entries,
+            position_bias=self.position_bias.value,
+            rate=rate,
+            valid=valid,
+            finalize=_entry_finalizer(self.config, self.kv_norm, rate),
+        )
+        if positions is None:
+            adv_kwargs["position"] = position
+        else:
+            adv_kwargs["positions"] = positions
+        if self._two_series:
+            trace_kwargs["position_bias"] = self.position_bias.value
+            adv_kwargs["overlap_kv"] = cache_view.compressor_overlap_kv
+            adv_kwargs["overlap_gate"] = cache_view.compressor_overlap_gate
+        cache_view = trace_compressor_stream(cache_view, "compressor", **trace_kwargs)
+        entries, buffer_kv, buffer_gate, overlap_kv, overlap_gate = advance_compressor_stream(**adv_kwargs)
+        updates: dict[str, tp.Any] = dict(
+            compressor_buffer_kv=buffer_kv, compressor_buffer_gate=buffer_gate, compressor_entries=entries
+        )
+        if self._two_series:
+            updates["compressor_overlap_kv"] = overlap_kv
+            updates["compressor_overlap_gate"] = overlap_gate
+        return entries, cache_view.replace(**updates)
+
+
+class DeepseekV4HCACompressor(_DeepseekV4CompressorBase):
+    """Heavily Compressed Attention compressor (single-series softmax-gated pooling)."""
+
+    _compress_key = "heavily_compressed_attention"
+    _two_series = False
 
     def forward(
         self,
@@ -390,33 +328,17 @@ class DeepseekV4HCACompressor(spx.Module):
         position_ids: Int[Array, "batch seq"],
         q_segment_ids: Int[Array, "batch seq"] | None = None,
     ) -> tuple[Array | None, Array | None]:
-        """Produce compressed KV entries and the per-query block bias.
-
-        Args:
-            hidden_states: Attention-input hidden states ``[B, S, D_model]``.
-            q_residual: Normed query LoRA residual (unused by HCA; kept for a
-                uniform compressor interface).
-            position_ids: Query positions ``[B, S]``.
-            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
-
-        Returns:
-            Tuple ``(compressed_kv, block_bias)`` where ``compressed_kv`` is
-            ``[B, T, head_dim]`` (``T = S // compress_rate``) and
-            ``block_bias`` is an additive fp32 mask ``[B, 1, S, T]``; both are
-            ``None`` when no complete window fits.
-        """
+        """Produce compressed KV entries and per-query additive block bias."""
         del q_residual
-        _batch, seq_len, _ = hidden_states.shape
         rate = self.compress_rate
-        n_windows = seq_len // rate
+        n_windows = hidden_states.shape[1] // rate
         if n_windows == 0:
             return None, None
         usable = n_windows * rate
-        kv = self.kv_proj(hidden_states)[:, :usable]
-        gate = self.gate_proj(hidden_states)[:, :usable]
-        compressed = self._compress_windows(kv, gate)
-        block_bias = _entry_causal_bias(position_ids, n_windows, rate, q_segment_ids=q_segment_ids)
-        return compressed, block_bias
+        compressed = self._compress_windows(
+            self.kv_proj(hidden_states)[:, :usable], self.gate_proj(hidden_states)[:, :usable]
+        )
+        return compressed, _entry_causal_bias(position_ids, n_windows, rate, q_segment_ids=q_segment_ids)
 
     def _compress_windows(self, kv: Array, gate: Array) -> Array:
         """Post-RoPE entries ``[B, n_windows, head_dim]`` of complete windows of raw projections."""
@@ -432,29 +354,10 @@ class DeepseekV4HCACompressor(spx.Module):
         q_segment_ids: Int[Array, "batch seq"] | None = None,
         return_topk: bool = False,
     ) -> tuple[Array | None, Array | None, CompressedWindowCacheView]:
-        """Run the HCA compressor with cache state (prefill or decode).
-
-        Args:
-            hidden_states: Attention-input hidden states ``[B, S, D_model]``.
-            q_residual: Unused by HCA (uniform compressor interface).
-            position_ids: Query positions ``[B, S]``.
-            cache_view: This layer's cache view.
-            valid: Optional per-row bool mask ``[B]`` for decode steps; rows
-                with ``False`` leave state untouched.
-            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
-            return_topk: Ignored by HCA (HCA attends all reachable entries).
-
-        Returns:
-            Tuple ``(compressed_kv, block_bias, updated_view)``:
-            ``compressed_kv`` is ``[B, T, head_dim]`` on prefill (unpadded,
-            ``T = S // rate``; ``None`` when no complete window fits) and the
-            padded ``[B, n_slots, head_dim]`` entry array on decode.
-        """
+        """Run the HCA compressor with cache state (prefill or decode)."""
         del q_residual, return_topk
-        seq_len = hidden_states.shape[1]
-        kv = self.kv_proj(hidden_states)
-        gate = self.gate_proj(hidden_states)
-        if seq_len > 1:
+        kv, gate = self.kv_proj(hidden_states), self.gate_proj(hidden_states)
+        if hidden_states.shape[1] > 1:
             return self._cached_prefill(kv, gate, position_ids, cache_view, q_segment_ids=q_segment_ids)
         return self._cached_decode(kv, gate, position_ids, cache_view, valid=valid)
 
@@ -466,13 +369,10 @@ class DeepseekV4HCACompressor(spx.Module):
         cache_view: CompressedWindowCacheView,
         q_segment_ids: Array | None = None,
     ) -> tuple[Array | None, Array | None, CompressedWindowCacheView]:
-        """Prefill-from-empty: stateless window compression plus state writes."""
-        seq_len = kv.shape[1]
         rate = self.compress_rate
-        n_windows = min(seq_len // rate, cache_view.num_entry_slots)
+        n_windows = min(kv.shape[1] // rate, cache_view.num_entry_slots)
         usable = n_windows * rate
-        compressed = None
-        block_bias = None
+        compressed = block_bias = None
         if n_windows > 0:
             compressed = self._compress_windows(kv[:, :usable], gate[:, :usable])
             block_bias = _entry_causal_bias(position_ids, n_windows, rate, q_segment_ids=q_segment_ids)
@@ -481,17 +381,7 @@ class DeepseekV4HCACompressor(spx.Module):
                     compressed.astype(cache_view.compressor_entries.dtype)
                 ),
             )
-        remainder = seq_len - usable
-        if remainder > 0:
-            cache_view = cache_view.replace(
-                compressor_buffer_kv=cache_view.compressor_buffer_kv.at[:, :remainder].set(
-                    kv[:, usable:].astype(cache_view.compressor_buffer_kv.dtype)
-                ),
-                compressor_buffer_gate=cache_view.compressor_buffer_gate.at[:, :remainder].set(
-                    gate[:, usable:].astype(cache_view.compressor_buffer_gate.dtype)
-                ),
-            )
-        return compressed, block_bias, cache_view
+        return compressed, block_bias, self._write_prefill_remainder(cache_view, kv, gate, usable)
 
     def _cached_decode(
         self,
@@ -501,41 +391,12 @@ class DeepseekV4HCACompressor(spx.Module):
         cache_view: CompressedWindowCacheView,
         valid: Array | None = None,
     ) -> tuple[Array | None, Array | None, CompressedWindowCacheView]:
-        """Single-token step: fill the window buffer, emit on window close."""
-        rate = self.compress_rate
         n_slots = cache_view.num_entry_slots
         if n_slots == 0:
             return None, None, cache_view
-        cache_view = trace_compressor_stream(
-            cache_view,
-            "compressor",
-            kv=kv,
-            gate=gate,
-            positions=cache_view.cache_position[:, None],
-            valid=None if valid is None else valid[:, None],
-            rate=rate,
-            head_dim=self.head_dim,
-        )
-        entries, buffer_kv, buffer_gate, _, _ = advance_compressor_stream(
-            kv=kv,
-            gate=gate,
-            buffer_kv=cache_view.compressor_buffer_kv,
-            buffer_gate=cache_view.compressor_buffer_gate,
-            entries=cache_view.compressor_entries,
-            position_bias=self.position_bias.value,
-            position=cache_view.cache_position,
-            rate=rate,
-            valid=valid,
-            finalize=_entry_finalizer(self.config, self.kv_norm, rate),
-        )
-        cache_view = cache_view.replace(
-            compressor_buffer_kv=buffer_kv,
-            compressor_buffer_gate=buffer_gate,
-            compressor_entries=entries,
-        )
-        visible = _decode_entry_visibility(position_ids, cache_view.cache_position, n_slots, rate)
-        block_bias = jnp.where(visible, 0.0, MASK_MIN)[:, None, :, :].astype(jnp.float32)
-        return entries, block_bias, cache_view
+        entries, cache_view = self._advance_stream(kv, gate, cache_view, position=cache_view.cache_position, valid=valid)
+        visible = _decode_entry_visibility(position_ids, cache_view.cache_position, n_slots, self.compress_rate)
+        return entries, jnp.where(visible, 0.0, MASK_MIN)[:, None, :, :].astype(jnp.float32), cache_view
 
     def cached_extend(
         self,
@@ -545,40 +406,14 @@ class DeepseekV4HCACompressor(spx.Module):
         valid: Array,
         cache_view: CompressedWindowCacheView,
     ) -> tuple[None, CompressedWindowCacheView]:
-        """Advance the HCA stream by a block of tokens per row (batched packed prefill).
-
-        Returns ``(None, view)``: HCA attends every reachable entry (no selection).
-        """
+        """Advance the HCA stream by a block of tokens per row (batched packed prefill)."""
         del q_residual
         if cache_view.num_entry_slots == 0:
             return None, cache_view
-        kv_blk = self.kv_proj(hidden_states)
-        gate_blk = self.gate_proj(hidden_states)
-        cache_view = trace_compressor_stream(
-            cache_view,
-            "compressor",
-            kv=kv_blk,
-            gate=gate_blk,
-            positions=positions,
-            valid=valid,
-            rate=self.compress_rate,
-            head_dim=self.head_dim,
+        _, cache_view = self._advance_stream(
+            self.kv_proj(hidden_states), self.gate_proj(hidden_states), cache_view, positions=positions, valid=valid
         )
-        entries, buffer_kv, buffer_gate, _, _ = advance_compressor_stream(
-            kv=kv_blk,
-            gate=gate_blk,
-            buffer_kv=cache_view.compressor_buffer_kv,
-            buffer_gate=cache_view.compressor_buffer_gate,
-            entries=cache_view.compressor_entries,
-            position_bias=self.position_bias.value,
-            positions=positions,
-            valid=valid,
-            rate=self.compress_rate,
-            finalize=_entry_finalizer(self.config, self.kv_norm, self.compress_rate),
-        )
-        return None, cache_view.replace(
-            compressor_buffer_kv=buffer_kv, compressor_buffer_gate=buffer_gate, compressor_entries=entries
-        )
+        return None, cache_view
 
 
 class _DeepseekV4IndexerAdapter:
@@ -639,13 +474,11 @@ class DeepseekV4Indexer(CompressedIndexer):
         self.config = config
 
 
-class DeepseekV4CSACompressor(spx.Module):
-    """Compressed Sparse Attention compressor (stateless mode).
+class DeepseekV4CSACompressor(_DeepseekV4CompressorBase):
+    """Compressed Sparse Attention compressor (two-series Ca/Cb pooling + :class:`DeepseekV4Indexer`)."""
 
-    Runs the two-series (Ca/Cb) window compression at ``head_dim`` and a
-    :class:`DeepseekV4Indexer` that gates per-query visibility of the
-    compressed entries down to ``index_topk`` picks.
-    """
+    _compress_key = "compressed_sparse_attention"
+    _two_series = True
 
     def __init__(
         self,
@@ -656,51 +489,8 @@ class DeepseekV4CSACompressor(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the CSA compressor.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.compress_rate = config.compress_rates["compressed_sparse_attention"]
-        self.head_dim = config.head_dim
-        linear_kwargs = dict(
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            rngs=rngs,
-        )
-        self.kv_proj = ColumnParallelLinear(config.hidden_size, 2 * self.head_dim, **linear_kwargs)
-        self.gate_proj = ColumnParallelLinear(config.hidden_size, 2 * self.head_dim, **linear_kwargs)
-        self.position_bias = ArrayParam.bound(
-            shape=(self.compress_rate, 2 * self.head_dim),
-            dtype=param_dtype,
-            init_method="zeros",
-            key=rngs.param,
-        )
-        self.kv_norm = RMSNorm(
-            dim=self.head_dim,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        self.indexer = DeepseekV4Indexer(
-            config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        super().__init__(config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.indexer = DeepseekV4Indexer(config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
 
     def forward(
         self,
@@ -711,52 +501,23 @@ class DeepseekV4CSACompressor(spx.Module):
         return_topk: bool = False,
         q_segment_ids: Int[Array, "batch seq"] | None = None,
     ) -> tuple[Array | None, Array | None] | tuple[Array | None, Array | None, Array | None]:
-        """Produce compressed KV entries and either top-k indices or additive block bias.
-
-        Args:
-            hidden_states: Attention-input hidden states ``[B, S, D_model]``.
-            q_residual: Normed query LoRA residual shared with core attention.
-            position_ids: Query positions ``[B, S]``.
-            return_scores: Return detached-input indexer scores for warm-up
-                instead of adding the LM-loss straight-through gradient.
-            return_topk: When ``True``, avoid expanding a dense ``[B, 1, S, T]``
-                ``block_bias``; return ``(compressed, entry_topk, extra)`` where
-                ``extra`` is full-domain warm-up scores (when ``return_scores=True``)
-                or per-pick ``selected_scores`` ``[B, S, k]`` for STE (otherwise).
-            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
-
-        Returns:
-            With ``return_topk=False`` (legacy/fallback): ``(compressed_kv, block_bias)``
-            or ``(compressed_kv, block_bias, scores)``. With ``return_topk=True``:
-            ``(compressed_kv, entry_topk, scores_or_selected_scores)``.
-        """
-        seq_len = hidden_states.shape[1]
+        """Produce compressed KV entries and either top-k indices or additive block bias."""
         rate = self.compress_rate
-        n_windows = seq_len // rate
+        n_windows = hidden_states.shape[1] // rate
         if n_windows == 0:
             return (None, None, None) if (return_scores or return_topk) else (None, None)
         usable = n_windows * rate
-        kv = self.kv_proj(hidden_states)[:, :usable]
-        gate = self.gate_proj(hidden_states)[:, :usable]
-        compressed, _, _ = self._compress_windows(kv, gate)
+        compressed, _, _ = self._compress_windows(
+            self.kv_proj(hidden_states)[:, :usable], self.gate_proj(hidden_states)[:, :usable]
+        )
 
         def _entry_vis() -> Array:
-            if q_segment_ids is not None:
-                phys_pos = jnp.broadcast_to(
-                    jnp.arange(q_segment_ids.shape[1], dtype=jnp.int32)[None, :], q_segment_ids.shape
-                )
-                entry_seg = _pure_window_segments(q_segment_ids, n_windows, rate, two_series=True)
-                return (
-                    entry_visibility(phys_pos, n_windows, rate)
-                    & (entry_seg[:, None, :] == q_segment_ids[:, :, None])
-                    & (entry_seg[:, None, :] >= 0)
-                )
-            return entry_visibility(position_ids, n_windows, rate)
+            return _entry_vis_with_segments(position_ids, n_windows, rate, q_segment_ids=q_segment_ids, two_series=True)
 
         def _segment_topk(raw_scores: Array, vis: Array) -> Array:
-            masked = jnp.where(vis, raw_scores, -jnp.inf)
-            k = min(self.indexer.index_topk, n_windows)
-            top_vals, top_idx = jax.lax.top_k(masked, k)
+            top_vals, top_idx = jax.lax.top_k(
+                jnp.where(vis, raw_scores, -jnp.inf), min(self.indexer.index_topk, n_windows)
+            )
             return jnp.where(top_vals > -jnp.inf, top_idx, -1).astype(jnp.int32)
 
         if return_scores:
@@ -769,31 +530,32 @@ class DeepseekV4CSACompressor(spx.Module):
             vis = _entry_vis()
             if q_segment_ids is not None:
                 indices = _segment_topk(scores, vis)
-            # CompressedIndexer returns raw scores; distillation requires the
-            # full causal (+ segment) domain, NOT just the selected top-k subset.
             scores = jnp.where(vis, scores, -jnp.inf)
-            if return_topk:
-                return compressed, indices, scores
-            return compressed, selection_bias(indices, n_windows), scores
+            return (
+                (compressed, indices, scores)
+                if return_topk
+                else (compressed, selection_bias(indices, n_windows), scores)
+            )
 
         if return_topk:
             indices, scores = self.indexer(hidden_states, q_residual, position_ids, return_scores=True)
             if q_segment_ids is not None:
                 indices = _segment_topk(scores, _entry_vis())
             valid_pick = indices >= 0
-            safe_idx = jnp.where(valid_pick, indices, 0)
-            selected_scores = jnp.where(valid_pick, jnp.take_along_axis(scores, safe_idx, axis=-1), 0.0)
+            selected_scores = jnp.where(
+                valid_pick, jnp.take_along_axis(scores, jnp.where(valid_pick, indices, 0), axis=-1), 0.0
+            )
             return compressed, indices, selected_scores
 
         if q_segment_ids is not None:
             indices, scores = self.indexer(hidden_states, q_residual, position_ids, return_scores=True)
             indices = _segment_topk(scores, _entry_vis())
-            block_bias = selection_bias(indices, n_windows, score_proxy=scores)
-            return compressed, block_bias
+            return compressed, selection_bias(indices, n_windows, score_proxy=scores)
 
         selection = self.indexer(hidden_states, q_residual, position_ids, return_selection=True)
-        block_bias = selection_bias(selection.indices, n_windows, score_proxy=selection.score_proxy, mask=selection.mask)
-        return compressed, block_bias
+        return compressed, selection_bias(
+            selection.indices, n_windows, score_proxy=selection.score_proxy, mask=selection.mask
+        )
 
     def _compress_windows(self, kv: Array, gate: Array) -> tuple[Array, Array, Array]:
         """Two-series post-RoPE entries plus the last window's Ca kv / biased fp32 Ca gate."""
@@ -811,34 +573,10 @@ class DeepseekV4CSACompressor(spx.Module):
         q_segment_ids: Int[Array, "batch seq"] | None = None,
         return_topk: bool = False,
     ) -> tuple[Array | None, Array | None, CompressedWindowCacheView]:
-        """Run the CSA compressor + indexer with cache state (prefill or decode).
-
-        Args:
-            hidden_states: Attention-input hidden states ``[B, S, D_model]``.
-            q_residual: Normed query LoRA residual shared with core attention.
-            position_ids: Query positions ``[B, S]``.
-            cache_view: This layer's cache view.
-            valid: Optional per-row bool mask ``[B]`` for decode steps; rows
-                with ``False`` leave state untouched.
-            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
-            return_topk: On cached prefill (``S > 1``), return raw ``top_k_indices``
-                instead of expanding a dense ``[B, 1, S, T]`` ``block_bias``.
-
-        Returns:
-            Tuple ``(compressed_kv, block_bias_or_topk, updated_view)``:
-            ``compressed_kv`` is ``[B, T, head_dim]`` on prefill (unpadded;
-            ``None`` when no complete window fits) and the padded
-            ``[B, n_slots, head_dim]`` entry array on decode.
-        """
-        seq_len = hidden_states.shape[1]
-        if seq_len > 1:
+        """Run the CSA compressor + indexer with cache state (prefill or decode)."""
+        if hidden_states.shape[1] > 1:
             return self._cached_prefill(
-                hidden_states,
-                q_residual,
-                position_ids,
-                cache_view,
-                q_segment_ids=q_segment_ids,
-                return_topk=return_topk,
+                hidden_states, q_residual, position_ids, cache_view, q_segment_ids=q_segment_ids, return_topk=return_topk
             )
         return self._cached_decode(hidden_states, q_residual, position_ids, cache_view, valid=valid)
 
@@ -851,13 +589,10 @@ class DeepseekV4CSACompressor(spx.Module):
         q_segment_ids: Array | None = None,
         return_topk: bool = False,
     ) -> tuple[Array | None, Array | None, CompressedWindowCacheView]:
-        """Prefill-from-empty: stateless CSA math plus state writes."""
-        seq_len = hidden_states.shape[1]
         rate = self.compress_rate
-        n_windows = min(seq_len // rate, cache_view.num_entry_slots)
+        n_windows = min(hidden_states.shape[1] // rate, cache_view.num_entry_slots)
         usable = n_windows * rate
-        kv = self.kv_proj(hidden_states)
-        gate = self.gate_proj(hidden_states)
+        kv, gate = self.kv_proj(hidden_states), self.gate_proj(hidden_states)
         compressed = None
         if n_windows > 0:
             compressed, ca_kv, ca_gate = self._compress_windows(kv[:, :usable], gate[:, :usable])
@@ -868,16 +603,7 @@ class DeepseekV4CSACompressor(spx.Module):
                 compressor_overlap_kv=ca_kv.astype(cache_view.compressor_overlap_kv.dtype),
                 compressor_overlap_gate=ca_gate.astype(jnp.float32),
             )
-        remainder = seq_len - usable
-        if remainder > 0:
-            cache_view = cache_view.replace(
-                compressor_buffer_kv=cache_view.compressor_buffer_kv.at[:, :remainder].set(
-                    kv[:, usable:].astype(cache_view.compressor_buffer_kv.dtype)
-                ),
-                compressor_buffer_gate=cache_view.compressor_buffer_gate.at[:, :remainder].set(
-                    gate[:, usable:].astype(cache_view.compressor_buffer_gate.dtype)
-                ),
-            )
+        cache_view = self._write_prefill_remainder(cache_view, kv, gate, usable)
         top_k_indices, cache_view = self.indexer.cached_forward(hidden_states, q_residual, position_ids, cache_view)
         if q_segment_ids is not None and n_windows > 0 and top_k_indices is not None:
             entry_seg = _pure_window_segments(q_segment_ids, n_windows, rate, two_series=True)
@@ -888,10 +614,7 @@ class DeepseekV4CSACompressor(spx.Module):
             top_k_indices = jnp.where(same_seg, top_k_indices, -1).astype(jnp.int32)
         if return_topk:
             return compressed, (top_k_indices if n_windows > 0 else None), cache_view
-        block_bias = None
-        if n_windows > 0:
-            block_bias = selection_bias(top_k_indices, n_windows)
-        return compressed, block_bias, cache_view
+        return compressed, (selection_bias(top_k_indices, n_windows) if n_windows > 0 else None), cache_view
 
     def _cached_decode(
         self,
@@ -901,93 +624,33 @@ class DeepseekV4CSACompressor(spx.Module):
         cache_view: CompressedWindowCacheView,
         valid: Array | None = None,
     ) -> tuple[Array | None, Array | None, CompressedWindowCacheView]:
-        """Single-token step: advance both compressor and indexer streams."""
-        _batch = hidden_states.shape[0]
         rate = self.compress_rate
         n_slots = cache_view.num_entry_slots
         if n_slots == 0:
             return None, None, cache_view
-        kv = self.kv_proj(hidden_states)
-        gate = self.gate_proj(hidden_states)
-        cache_view = trace_compressor_stream(
+        entries, cache_view = self._advance_stream(
+            self.kv_proj(hidden_states),
+            self.gate_proj(hidden_states),
             cache_view,
-            "compressor",
-            kv=kv,
-            gate=gate,
-            positions=cache_view.cache_position[:, None],
-            valid=None if valid is None else valid[:, None],
-            rate=rate,
-            head_dim=self.head_dim,
-            position_bias=self.position_bias.value,
-        )
-        entries, buffer_kv, buffer_gate, overlap_kv, overlap_gate = advance_compressor_stream(
-            kv=kv,
-            gate=gate,
-            buffer_kv=cache_view.compressor_buffer_kv,
-            buffer_gate=cache_view.compressor_buffer_gate,
-            entries=cache_view.compressor_entries,
-            position_bias=self.position_bias.value,
             position=cache_view.cache_position,
-            rate=rate,
-            overlap_kv=cache_view.compressor_overlap_kv,
-            overlap_gate=cache_view.compressor_overlap_gate,
             valid=valid,
-            finalize=_entry_finalizer(self.config, self.kv_norm, rate),
-        )
-        cache_view = cache_view.replace(
-            compressor_buffer_kv=buffer_kv,
-            compressor_buffer_gate=buffer_gate,
-            compressor_entries=entries,
-            compressor_overlap_kv=overlap_kv,
-            compressor_overlap_gate=overlap_gate,
         )
         top_k_indices, cache_view = self.indexer.cached_forward(
             hidden_states, q_residual, position_ids, cache_view, valid=valid
         )
-        # Gather the selected entries instead of handing the attention the full
-        # padded entry axis with everything else masked out.
-        #
-        # The indexer picks `index_topk` entries (512); the entry axis is
-        # `max_length / rate` (65536 at a 262144 context). Returning all of
-        # them made the attention compute 65536 columns per head per layer per
-        # step and throw away 99.2% of them via an additive -inf bias. Ablation
-        # put that attention at ~68% of the decode step. The gather moves
-        # ~512x512x2 bytes per layer instead.
-        #
-        # `-1` marks an invalid pick, exactly as `selection_bias` treats
-        # it: index 0 is substituted so the gather stays in bounds and the bias
-        # masks the column out, so the attended set is unchanged.
         picks = top_k_indices[:, 0]  # [B, K]
         k_sel = picks.shape[-1]
 
         def _by_gather(_):
             picked = picks >= 0
             g = jnp.take_along_axis(entries, jnp.where(picked, picks, 0)[:, :, None], axis=1)
-            b = jnp.where(picked, 0.0, MASK_MIN)[:, None, None, :].astype(jnp.float32)
-            return g, b
+            return g, jnp.where(picked, 0.0, MASK_MIN)[:, None, None, :].astype(jnp.float32)
 
         def _by_prefix(_):
-            # Every live entry is selected, so the picked set IS the live
-            # prefix. Attention is permutation-invariant over the key axis, so
-            # reading that prefix contiguously gives the same result as
-            # gathering the same rows scattered -- at a fraction of the cost.
-            # Computed over the full entry axis and sliced, rather than asked
-            # for at k_sel width: the narrow form is strictly less arithmetic
-            # but measured 15.8 -> 11.1 tok/s, XLA fusing the wide version
-            # better. Identical values either way (visibility of entry i
-            # depends only on i).
+            # When live <= k_sel, all live entries are selected; reading the contiguous prefix avoids scattered gather.
             vis = _decode_entry_visibility(position_ids, cache_view.cache_position, n_slots, rate)
-            g = entries[:, :k_sel]
-            b = jnp.where(vis[:, :, :k_sel], 0.0, MASK_MIN)[:, None, :, :].astype(jnp.float32)
-            return g, b
+            return entries[:, :k_sel], jnp.where(vis[:, :, :k_sel], 0.0, MASK_MIN)[:, None, :, :].astype(jnp.float32)
 
-        # `index_topk` picks out of `max_length / rate` entries. Until the
-        # context outgrows `index_topk * rate` tokens there are fewer live
-        # entries than picks, so the selection cannot exclude anything and the
-        # scattered gather is buying nothing. Measured: the gather is ~50 ms of
-        # a 92 ms decode step, three orders off the HBM roofline for the bytes
-        # it moves, because 512 separate 1 KB rows is the worst case for the
-        # memory system. The contiguous branch is the same rows in order.
         live = jnp.max((cache_view.cache_position.astype(jnp.int32) + 1) // rate)
         gathered, sel_bias = jax.lax.cond(live <= k_sel, _by_prefix, _by_gather, operand=None)
         return gathered, sel_bias, cache_view
@@ -1000,47 +663,11 @@ class DeepseekV4CSACompressor(spx.Module):
         valid: Array,
         cache_view: CompressedWindowCacheView,
     ) -> tuple[Array | None, CompressedWindowCacheView]:
-        """Advance the CSA compressor and indexer streams by a block of tokens per row (batched packed prefill).
-
-        Returns:
-            ``(top_k [B, blk, k] or None, view)``: ``None`` when the indexer selection is vacuous (every reachable
-            entry is attended).
-        """
+        """Advance the CSA compressor and indexer streams by a block of tokens per row."""
         if cache_view.num_entry_slots == 0:
             return None, cache_view
-        kv_blk = self.kv_proj(hidden_states)
-        gate_blk = self.gate_proj(hidden_states)
-        cache_view = trace_compressor_stream(
-            cache_view,
-            "compressor",
-            kv=kv_blk,
-            gate=gate_blk,
-            positions=positions,
-            valid=valid,
-            rate=self.compress_rate,
-            head_dim=self.head_dim,
-            position_bias=self.position_bias.value,
-        )
-        entries, buffer_kv, buffer_gate, overlap_kv, overlap_gate = advance_compressor_stream(
-            kv=kv_blk,
-            gate=gate_blk,
-            buffer_kv=cache_view.compressor_buffer_kv,
-            buffer_gate=cache_view.compressor_buffer_gate,
-            entries=cache_view.compressor_entries,
-            position_bias=self.position_bias.value,
-            positions=positions,
-            valid=valid,
-            rate=self.compress_rate,
-            overlap_kv=cache_view.compressor_overlap_kv,
-            overlap_gate=cache_view.compressor_overlap_gate,
-            finalize=_entry_finalizer(self.config, self.kv_norm, self.compress_rate),
-        )
-        cache_view = cache_view.replace(
-            compressor_buffer_kv=buffer_kv,
-            compressor_buffer_gate=buffer_gate,
-            compressor_entries=entries,
-            compressor_overlap_kv=overlap_kv,
-            compressor_overlap_gate=overlap_gate,
+        _, cache_view = self._advance_stream(
+            self.kv_proj(hidden_states), self.gate_proj(hidden_states), cache_view, positions=positions, valid=valid
         )
         return self.indexer.cached_extend(
             hidden_states, q_residual, positions, valid, cache_view, kernel_mesh=getattr(self.config, "mesh", None)
@@ -1055,25 +682,7 @@ _COMPRESSOR_CLASSES: dict[str, type | None] = {
 
 
 class DeepseekV4Attention(CompressedWindowAttention):
-    """DeepSeek-V4 shared-KV MQA attention with sinks and compressed KV.
-
-    Differences from classic attention (all mirrored from the HF reference):
-
-    - Query path ``q_a_proj -> q_a_norm (weighted) -> q_b_proj -> q_b_norm``
-      where ``q_b_norm`` is an *unweighted* per-head RMSNorm.
-    - Single shared KV head: ``kv_proj`` projects to one ``head_dim`` vector
-      per token; the same tensor is read as both key and value.
-    - Partial interleaved RoPE on the trailing ``qk_rope_head_dim`` channels
-      ("main" base on sliding layers, "compress" base on CSA/HCA layers).
-    - Sliding-window causal masking of the token-KV part on ALL layers;
-      CSA/HCA layers concatenate compressed entries after the token KVs with
-      the compressor's additive ``block_bias``.
-    - Per-head learnable sink logits appended as an extra softmax column
-      whose probability mass is discarded.
-    - Inverse rotation (``cos, -sin`` at the query positions) applied to the
-      attention output's rope slice (``V == K`` carried RoPE).
-    - Grouped block-diagonal output projection ``o_a_proj`` + ``o_b_proj``.
-    """
+    """DeepSeek-V4 shared-KV MQA attention with sinks, inverse RoPE, and compressed KV."""
 
     def __init__(
         self,
@@ -1085,16 +694,6 @@ class DeepseekV4Attention(CompressedWindowAttention):
         rngs: spx.Rngs,
         layer_idx: int,
     ):
-        """Initialize V4 attention for one layer.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-            layer_idx: Layer index (selects ``layer_types[layer_idx]``).
-        """
         layer_type = config.layer_types[layer_idx]
         super().__init__(
             config,
@@ -1104,7 +703,7 @@ class DeepseekV4Attention(CompressedWindowAttention):
             rngs=rngs,
             layer_idx=layer_idx,
             rope_label="main" if layer_type == "sliding_attention" else "compress",
-            q_head_norm_eps=config.rms_norm_eps,  # HF q_b_norm (unweighted, per head)
+            q_head_norm_eps=config.rms_norm_eps,
         )
         self.layer_type = layer_type
         compressor_class = _COMPRESSOR_CLASSES[layer_type]
@@ -1132,56 +731,25 @@ class DeepseekV4Attention(CompressedWindowAttention):
         cache_view: CompressedWindowCacheView,
         valid: Array | None = None,
     ) -> tuple[Array, CompressedWindowCacheView]:
-        """Single-token cached decode over the fixed-shape state (per-row).
-
-        Every batch row advances its own stream by (at most) one token: the
-        rotated token KV is written to its row's ring slot
-        ``cache_position[b] % window``, the compressor streams advance, and
-        the query attends over the ring plus the compressed entries.
-
-        Args:
-            q: Rotated queries ``[B, H, 1, head_dim]``.
-            kv: Rotated token KV ``[B, 1, head_dim]``.
-            hidden_states: Attention-input hidden states ``[B, 1, D_model]``
-                (compressor projections are token-wise).
-            q_residual: Normed query LoRA residual ``[B, 1, q_lora]``.
-            position_ids: Query positions ``[B, 1]``.
-            cache_view: This layer's cache state (per-row positions).
-            valid: Optional per-row bool mask ``[B]``; rows with ``False``
-                leave state untouched and produce ignorable outputs.
-
-        Returns:
-            Tuple of raw attention output ``[B, H, 1, head_dim]`` (before the
-            inverse output rotation) and the updated cache view.
-        """
+        """Single-token cached decode over the fixed-shape sliding-window ring and compressed entries."""
         batch = q.shape[0]
         window = self.sliding_window
-        stream_position = cache_view.cache_position.astype(jnp.int32)  # [B] pre-advance stream index
+        stream_position = cache_view.cache_position.astype(jnp.int32)
         rows = jnp.arange(batch)
-        write_slot = jnp.mod(stream_position, window)  # [B]
-        write_kv = kv[:, 0].astype(cache_view.window_kv.dtype)  # [B, head_dim]
+        write_slot = jnp.mod(stream_position, window)
+        write_kv = kv[:, 0].astype(cache_view.window_kv.dtype)
         if valid is not None:
             write_kv = jnp.where(valid[:, None], write_kv, cache_view.window_kv[rows, write_slot])
         ring = cache_view.window_kv.at[rows, write_slot].set(write_kv)
-        # Ring slot j holds absolute position p - ((p - j) mod W); slots
-        # never written yet resolve to negative positions.
         slots = jnp.arange(window, dtype=jnp.int32)
         slot_positions = stream_position[:, None] - jnp.mod(stream_position[:, None] - slots[None, :], window)
-        ring_bias = jnp.where(slot_positions >= 0, 0.0, MASK_MIN).astype(jnp.float32)  # [B, W]
-        attn_bias = ring_bias[:, None, None, :]  # [B, 1, 1, W]
+        attn_bias = jnp.where(slot_positions >= 0, 0.0, MASK_MIN).astype(jnp.float32)[:, None, None, :]
         kv_axis = ring
         if self.compressor is not None:
-            # The compressor reads cache_view.cache_position, so it must
-            # run before the position advances below.
             compressed_kv, block_bias, cache_view = self.compressor.cached_forward(
                 hidden_states, q_residual, position_ids, cache_view, valid=valid
             )
             if compressed_kv is not None:
-                # Rejoin rather than attending twice and merging. The split
-                # existed to avoid concatenating a 65536-wide entry axis; the
-                # selection now returns `index_topk` (512) rows, so the concat
-                # is small and one fused call should beat two plus a softmax
-                # merge.
                 kv_axis = jnp.concatenate([ring, compressed_kv.astype(ring.dtype)], axis=1)
                 attn_bias = jnp.concatenate([attn_bias, block_bias], axis=-1)
         advance = 1 if valid is None else valid.astype(jnp.int32)
@@ -1198,32 +766,14 @@ class DeepseekV4Attention(CompressedWindowAttention):
         valid: Array,
         cache_view: CompressedWindowCacheView,
     ) -> tuple[Array, CompressedWindowCacheView]:
-        """Advance every row by a block of up to ``sliding_window`` tokens in one pass (batched packed prefill).
-
-        Same visible set as :meth:`_decode_attend` applied column by column: each query sees the pre-block ring slots
-        still inside its window, the block's own keys up to itself, and the compressed entries below its reach
-        (all of them for HCA / a vacuous CSA selection, its indexer picks otherwise). Built on the shared
-        ``layers.compressed_window`` block helpers.
-
-        Args:
-            q: Rotated queries ``[S, H, blk, D]``.
-            kv: Rotated token KV ``[S, blk, D]``.
-            hidden_states: ``[S, blk, D_model]``.
-            q_residual: ``[S, blk, q_lora]``.
-            positions: Stream positions ``[S, blk]`` (garbage at invalid cells).
-            valid: ``[S, blk]`` bool, a prefix per row.
-            cache_view: This layer's cache state.
-
-        Returns:
-            ``(attention [S, H, blk, D] before the inverse output rotation, view)``.
-        """
+        """Advance every row by a block of up to ``sliding_window`` tokens in one pass (batched packed prefill)."""
         slots, block = positions.shape
         window = self.sliding_window
         positions = positions.astype(jnp.int32)
         n_valid = jnp.sum(valid, axis=1).astype(jnp.int32)
         rows = jnp.arange(slots)[:, None]
         ring = cache_view.window_kv
-        token_bias = block_token_bias(positions, valid, window)  # [S, blk, W + blk]
+        token_bias = block_token_bias(positions, valid, window)
         token_keys = jnp.concatenate([ring.astype(kv.dtype), kv], axis=1)
         write_slot = jnp.where(valid, positions % window, window)
         ring = ring.at[rows, write_slot].set(kv.astype(ring.dtype), mode="drop")
@@ -1232,7 +782,6 @@ class DeepseekV4Attention(CompressedWindowAttention):
             top_k, cache_view = self.compressor.cached_extend(hidden_states, q_residual, positions, valid, cache_view)
             entries = cache_view.compressor_entries
             if entries is not None and top_k is None:
-                # Every reachable entry: shared by the block's queries, masked per query by its reach.
                 reach = (positions + 1) // self.compressor.compress_rate
                 visible = jnp.arange(entries.shape[1], dtype=jnp.int32)[None, None, :] < reach[..., None]
                 token_keys = jnp.concatenate([token_keys, entries.astype(kv.dtype)], axis=1)
@@ -1252,8 +801,6 @@ class DeepseekV4Attention(CompressedWindowAttention):
             scaling=self.scaling,
             gathered=gathered,
             gathered_bias=gathered_bias,
-            # Same numerics as the per-column path this replaces: the registered compressed-window decode op runs
-            # both contractions at HIGHEST (TPU default precision is single-pass bf16, ~1e-2 logit error).
             precision=jax.lax.Precision.HIGHEST,
         )
         new_position = jnp.where(n_valid > 0, positions[:, 0] + n_valid, cache_view.cache_position)
@@ -1267,121 +814,61 @@ class DeepseekV4Attention(CompressedWindowAttention):
         cache_view: CompressedWindowCacheView,
         packed_meta: "PackedSlotMeta",
     ) -> tuple[Array, CompressedWindowCacheView]:
-        """Serve a packed multi-request token stream against per-slot state.
-
-        eSurge hands the layer a flat ``[1, T]`` stream that concatenates
-        each scheduled request's new tokens. The stream is scattered into a
-        dense ``[num_slots, T]`` grid (one row per cache slot) and a
-        ``lax.scan`` over the columns advances every slot by one token per
-        column via :meth:`_decode_attend` — decode-only steps have a single
-        column; prefill/chunked-prefill spans several. Padding cells carry
-        ``valid=False`` and freeze their slot's state. Outputs are gathered
-        back into the packed layout.
-
-        Args:
-            hidden_states: Packed hidden states ``[1, T, D_model]``.
-            position_embeddings: Half-size rope tables at the packed
-                positions ``[1, T, rope // 2]`` per rope type.
-            position_ids: Packed absolute positions ``[1, T]``.
-            cache_view: Slot-major cache state (``batch = num_slots``).
-            packed_meta: Token-to-grid mapping (see
-                :class:`PackedSlotMeta`).
-
-        Returns:
-            Tuple of the attention output ``[1, T, D_model]`` (garbage at
-            padded token positions, which downstream never reads) and the
-            updated cache view.
-
-        Note:
-            A pure-decode bucket takes a fast path. There every request
-            contributes exactly one token -- the invariant the executor derives
-            the bucket's decode layout from, ``model_executor.py``'s
-            ``decode_mode_specs(num_tokens == padded_num_reqs)`` -- so
-            ``col_of_token`` is 0 everywhere and the ``[num_slots, T, ...]`` grid
-            degenerates to ``[num_slots, ...]``. Building the full grid anyway is
-            quadratic in the request count and dominates the step: profiling a
-            cc128 decode measured 14126 device ops, 59.8% of them data movement,
-            with ``broadcast`` alone at 13.8 ms (210 ops x 65.7 us -- the
-            ``jnp.zeros`` for q_grid/attn_columns is 1.07 GB per layer at cc128)
-            and the column ``while`` at 13.6 ms, against 2.3 ms (3.6%) for the
-            actual expert matmul. Collapsing the token axis removes both: one
-            ``_decode_attend`` on ``[num_slots, ...]`` state, no scratch grid, no
-            loop.
-
-        Note:
-            The general path below covers prefill and chunked prefill, where a
-            slot really can carry several tokens in one step; pure decode is
-            handled by the fast path above, under the static
-            :func:`inference_mode_forces_decode` signal, and never reaches it.
-        """
+        """Serve a packed multi-request token stream against per-slot cache state."""
+        del position_ids
         _, total_tokens, _ = hidden_states.shape
         num_slots = cache_view.cache_position.shape[0]
         cos, sin = position_embeddings[self.rope_label]
 
-        # Prefill-from-empty self-heal: a valid chunk whose first token sits
-        # at absolute position 0 starts a brand-new stream, so its slot's
-        # state is re-initialized before processing. This makes slot reuse
-        # robust to any stale state (engine warmup runs, preemption
-        # restarts) without relying on out-of-band clears.
         restart = packed_meta.valid_grid[:, 0] & (packed_meta.positions_grid[:, 0] == 0)
         cache_view = cache_view.reset_rows(restart)
 
-        q_residual, q = self.project_query(hidden_states, cos, sin)  # [1, T, q_lora], [1, H, T, head_dim]
-        kv = self.project_kv(hidden_states, cos, sin)  # [1, T, head_dim]
+        q_residual, q = self.project_query(hidden_states, cos, sin)
+        kv = self.project_kv(hidden_states, cos, sin)
 
-        slot_tok = packed_meta.slot_of_token  # [T] (== num_slots for padding -> dropped)
-        col_tok = packed_meta.col_of_token  # [T]
+        slot_tok, col_tok = packed_meta.slot_of_token, packed_meta.col_of_token
         safe_slot = jnp.minimum(slot_tok, num_slots - 1)
 
         def _decode_fast(cache_view):
-            """One token per slot (pure decode): a single ``_decode_attend`` over ``[num_slots, ...]`` state."""
-
             def _to_slots(values: Array) -> Array:
-                """Scatter per-token values ``[T, ...]`` into ``[num_slots, ...]``."""
-                out = jnp.zeros((num_slots, *values.shape[1:]), dtype=values.dtype)
-                return out.at[slot_tok].set(values, mode="drop")
+                return (
+                    jnp.zeros((num_slots, *values.shape[1:]), dtype=values.dtype).at[slot_tok].set(values, mode="drop")
+                )
 
             attn_col, cache_view = self._decode_attend(
-                q=_to_slots(q[0].transpose(1, 0, 2))[:, :, None, :],  # [S, H, 1, head_dim]
-                kv=_to_slots(kv[0])[:, None, :],  # [S, 1, head_dim]
-                hidden_states=_to_slots(hidden_states[0])[:, None, :],  # [S, 1, D]
-                q_residual=_to_slots(q_residual[0])[:, None, :],  # [S, 1, q_lora]
-                position_ids=packed_meta.positions_grid[:, :1],  # [S, 1]
+                q=_to_slots(q[0].transpose(1, 0, 2))[:, :, None, :],
+                kv=_to_slots(kv[0])[:, None, :],
+                hidden_states=_to_slots(hidden_states[0])[:, None, :],
+                q_residual=_to_slots(q_residual[0])[:, None, :],
+                position_ids=packed_meta.positions_grid[:, :1],
                 cache_view=cache_view,
-                valid=packed_meta.valid_grid[:, 0],  # [S]
+                valid=packed_meta.valid_grid[:, 0],
             )
-            attn_packed = attn_col[:, :, 0, :][safe_slot][None, ...]  # [1, T, H, head_dim]
-            return self.project_output(attn_packed, cos, sin), cache_view
+            return self.project_output(attn_col[:, :, 0, :][safe_slot][None, ...], cos, sin), cache_view
 
         def _grid_path(cache_view, block: int):
-            """Grid path with a static ``block`` of columns per loop step (prefill, chunked prefill, verify)."""
-            # Shared packed driver (``layers.compressed_window``, also used by DeepSeek-V4.1): prefill / chunked-prefill
-            # buckets advance a block of columns per loop step through :meth:`_extend_attend`; buckets with at most one
-            # token per slot keep the single-column :meth:`_decode_attend`. Only occupied columns are visited.
             width = -(-total_tokens // block) * block
 
             def _to_grid(values: Array) -> Array:
-                """Scatter per-token values ``[T, ...]`` into ``[num_slots, width, ...]``."""
                 return tokens_to_grid(values, slot_tok, col_tok, num_slots, width)
 
             def _pad_cols(grid: Array) -> Array:
                 return grid if width == total_tokens else jnp.pad(grid, ((0, 0), (0, width - total_tokens)))
 
-            hidden_grid = _to_grid(hidden_states[0])  # [S, W, D]
-            qres_grid = _to_grid(q_residual[0])  # [S, W, q_lora]
-            q_grid = _to_grid(q[0].transpose(1, 0, 2))  # [S, W, H, head_dim]
-            kv_grid = _to_grid(kv[0])  # [S, W, head_dim]
+            hidden_grid = _to_grid(hidden_states[0])
+            qres_grid = _to_grid(q_residual[0])
+            q_grid = _to_grid(q[0].transpose(1, 0, 2))
+            kv_grid = _to_grid(kv[0])
             pos_grid = _pad_cols(packed_meta.positions_grid)
             valid_grid = _pad_cols(packed_meta.valid_grid)
             num_used = occupied_columns(valid_grid)
             attn_columns = jnp.zeros((width, num_slots, self.num_heads, self.head_dim), dtype=cache_view.window_kv.dtype)
 
             def _block_step(start: Array, carry):
-                """Advance every slot by the ``block`` columns starting at ``start``."""
                 view, acc = carry
 
-                def cols(grid: Array) -> Array:
-                    return jax.lax.dynamic_slice_in_dim(grid, start, block, axis=1)
+                def cols(g: Array) -> Array:
+                    return jax.lax.dynamic_slice_in_dim(g, start, block, axis=1)
 
                 attn, view = self._extend_attend(
                     q=cols(q_grid).transpose(0, 2, 1, 3),
@@ -1398,46 +885,31 @@ class DeepseekV4Attention(CompressedWindowAttention):
                 return view, acc
 
             def _column_step(col: Array, carry):
-                """Advance every slot by one grid column (column ``col``)."""
                 view, acc = carry
-                hidden_col = jax.lax.dynamic_index_in_dim(hidden_grid, col, axis=1, keepdims=False)  # [S, D]
-                qres_col = jax.lax.dynamic_index_in_dim(qres_grid, col, axis=1, keepdims=False)  # [S, q_lora]
-                q_col = jax.lax.dynamic_index_in_dim(q_grid, col, axis=1, keepdims=False)  # [S, H, head_dim]
-                kv_col = jax.lax.dynamic_index_in_dim(kv_grid, col, axis=1, keepdims=False)  # [S, head_dim]
-                pos_col = jax.lax.dynamic_index_in_dim(pos_grid, col, axis=1, keepdims=False)  # [S]
-                valid_col = jax.lax.dynamic_index_in_dim(valid_grid, col, axis=1, keepdims=False)  # [S]
+
+                def idx(g: Array) -> Array:
+                    return jax.lax.dynamic_index_in_dim(g, col, axis=1, keepdims=False)
+
                 attn_col, view = self._decode_attend(
-                    q=q_col[:, :, None, :],
-                    kv=kv_col[:, None, :],
-                    hidden_states=hidden_col[:, None, :],
-                    q_residual=qres_col[:, None, :],
-                    position_ids=pos_col[:, None],
+                    q=idx(q_grid)[:, :, None, :],
+                    kv=idx(kv_grid)[:, None, :],
+                    hidden_states=idx(hidden_grid)[:, None, :],
+                    q_residual=idx(qres_grid)[:, None, :],
+                    position_ids=idx(pos_grid)[:, None],
                     cache_view=view,
-                    valid=valid_col,
+                    valid=idx(valid_grid),
                 )
                 acc = jax.lax.dynamic_update_index_in_dim(acc, attn_col[:, :, 0, :].astype(acc.dtype), col, axis=0)
                 return view, acc
 
             cache_view, attn_columns = run_column_blocks(
-                _block_step if block > 1 else _column_step,
-                (cache_view, attn_columns),
-                num_used=num_used,
-                block=block,
-            )  # attn_columns: [W, S, H, head_dim]
-
-            attn_packed = grid_to_tokens(attn_columns, slot_tok, col_tok, num_slots)[None, ...]  # [1, T, H, head_dim]
-            return self.project_output(attn_packed, cos, sin), cache_view
+                _block_step if block > 1 else _column_step, (cache_view, attn_columns), num_used=num_used, block=block
+            )
+            return self.project_output(
+                grid_to_tokens(attn_columns, slot_tok, col_tok, num_slots)[None, ...], cos, sin
+            ), cache_view
 
         def _general(cache_view):
-            """Grid path: any number of tokens per slot, block width chosen at run time.
-
-            The bucket's default block is wide (``min(64, T, window)``). A speculative verify step (``1 + k`` tokens on
-            every slot) occupies few columns, so one bucket-wide block is mostly padding (measured on DeepSeek-V4-Flash:
-            cc=8 verify forward 275.6 ms vs 124.6 ms with a slot-share block). The narrow block (one slot's share of the
-            bucket) is used only when every occupied column fits in ONE narrow block -- the same single loop step,
-            narrower -- so prefill steps keep the original wide-block program (a static narrow block made single-request
-            prefill 196 -> 273 ms median).
-            """
             wide = packed_block_size(total_tokens, num_slots, self.sliding_window)
             narrow = packed_block_size(total_tokens, num_slots, self.sliding_window, cap_by_slot_share=True)
             if narrow >= wide:
@@ -1451,9 +923,6 @@ class DeepseekV4Attention(CompressedWindowAttention):
 
         if not inference_mode_forces_decode():
             return _general(cache_view)
-        # The decode-layout scope only says the bucket holds as many tokens as request slots. A speculative verify
-        # window puts 1 + k tokens on ONE slot of such a bucket, so the one-token-per-slot fast path runs only when
-        # at most one grid column is occupied (pure decode); otherwise every token goes through the grid path.
         return jax.lax.cond(occupied_columns(packed_meta.valid_grid) <= 1, _decode_fast, _general, cache_view)
 
     def _attend(
@@ -1468,15 +937,7 @@ class DeepseekV4Attention(CompressedWindowAttention):
         selected_scores: Array | None = None,
         q_segment_ids: Array | None = None,
     ) -> Array:
-        """Full-sequence attention over ``[own token KVs | compressed entries]``.
-
-        When ``_TRAIN_KERNEL_ENABLED`` is true and no explicit dense ``token_bias`` was
-        passed, packed multi-document calls route through the registered
-        ``"packed_compressed_window_attention"`` operation and unpacked calls pass
-        ``token_valid`` (plus ``entry_topk`` and optional ``selected_scores`` STE for CSA)
-        to ``"compressed_window_attention"`` so neither ``[B, 1, S, S]`` nor CSA
-        ``[B, 1, S, T]`` fp32 biases are materialized.
-        """
+        """Full-sequence attention over ``[own token KVs | compressed entries]``."""
         batch, _, seq_len, _ = q.shape
         num_entries = kv.shape[1] - seq_len
         if _TRAIN_KERNEL_ENABLED and token_bias is None:
@@ -1528,13 +989,7 @@ class DeepseekV4Attention(CompressedWindowAttention):
             entry_bias = (
                 block_bias[:, 0] if block_bias is not None else jnp.zeros((batch, seq_len, num_entries), jnp.float32)
             )
-            return self.fused_full_attend(
-                q,
-                kv,
-                entry_bias,
-                platform=_TRAIN_KERNEL_PLATFORM,
-                token_valid=token_valid,
-            )
+            return self.fused_full_attend(q, kv, entry_bias, platform=_TRAIN_KERNEL_PLATFORM, token_valid=token_valid)
 
         tok_bias = (
             token_bias
@@ -1567,38 +1022,7 @@ class DeepseekV4Attention(CompressedWindowAttention):
         token_valid: Bool[Array, "batch seq"] | None = None,
         q_segment_ids: Int[Array, "batch seq"] | None = None,
     ) -> tuple[Array, CompressedWindowCacheView | None] | tuple[Array, CompressedWindowCacheView | None, Array | None]:
-        """Run V4 attention (stateless, cached prefill, decode, or packed).
-
-        The regime is selected statically: no ``cache_view`` means the
-        stateless forward; with a view and ``packed_meta`` the eSurge packed
-        multi-request path runs; otherwise ``S > 1`` runs a prefill from an
-        empty stream (stateless math plus state writes) and ``S == 1`` runs
-        a single decode step over the fixed-shape cache state.
-
-        Args:
-            hidden_states: Normed, stream-collapsed hidden states
-                ``[B, S, D_model]``.
-            position_embeddings: ``{"main": (cos, sin), "compress": (cos, sin)}``
-                half-size rope tables at the query positions.
-            position_ids: Query positions ``[B, S]``.
-            token_bias: Optional legacy additive fp32 sliding-window causal
-                mask ``[B, 1, S, S]``; when ``None``, derived lazily from
-                ``token_valid`` inside the fused kernel.
-            cache_view: Optional per-layer cache state.
-            packed_meta: Optional packed-serving token-to-slot mapping; when
-                given (with ``cache_view``), the flat ``[1, T]`` stream is
-                served against per-slot state.
-            return_indexer_aux_loss: Append the unscaled CSA warm-up loss to
-                the returned tuple (``None`` when inactive or without entries).
-            token_valid: Optional per-key validity ``[B, S]`` (replaces dense
-                ``token_bias`` on training/prefill).
-            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
-
-        Returns:
-            Tuple of the attention output ``[B, S, D_model]`` and the
-            updated cache view (``None`` when running stateless), optionally
-            followed by the indexer auxiliary loss.
-        """
+        """Run V4 attention (stateless, cached prefill, decode, or packed)."""
         if cache_view is not None and packed_meta is not None:
             output, cache_view = self._packed_forward(
                 hidden_states, position_embeddings, position_ids, cache_view, packed_meta
@@ -1608,13 +1032,10 @@ class DeepseekV4Attention(CompressedWindowAttention):
         indexer_aux_loss = None
         batch, seq_len, _ = hidden_states.shape
         cos, sin = position_embeddings[self.rope_label]
-
         q_residual, q = self.project_query(hidden_states, cos, sin)
-        kv = self.project_kv(hidden_states, cos, sin)  # [B, S, head_dim]
+        kv = self.project_kv(hidden_states, cos, sin)
 
         if cache_view is None or seq_len > 1:
-            # Stateless forward and cached prefill share the exact same
-            # attention math; prefill additionally writes the cache state.
             if cache_view is not None:
                 window = self.sliding_window
                 ring = cache_view.window_kv
@@ -1623,10 +1044,7 @@ class DeepseekV4Attention(CompressedWindowAttention):
                     ring = ring.at[:, slot_idx].set(kv[:, seq_len - window :].astype(ring.dtype))
                 else:
                     ring = ring.at[:, :seq_len].set(kv.astype(ring.dtype))
-                cache_view = cache_view.replace(
-                    window_kv=ring,
-                    cache_position=cache_view.cache_position + seq_len,
-                )
+                cache_view = cache_view.replace(window_kv=ring, cache_position=cache_view.cache_position + seq_len)
             if q_segment_ids is not None and q_segment_ids.ndim == 3:
                 q_segment_ids = q_segment_ids[:, 0, :]
             if token_valid is None:
@@ -1642,9 +1060,7 @@ class DeepseekV4Attention(CompressedWindowAttention):
                 resolved_token_valid = resolved_token_valid & (q_segment_ids >= 0)
 
             use_topk_path = _TRAIN_KERNEL_ENABLED and token_bias is None
-            block_bias = None
-            entry_topk = None
-            selected_scores = None
+            block_bias = entry_topk = selected_scores = None
             if self.compressor is not None:
                 is_csa = isinstance(self.compressor, DeepseekV4CSACompressor)
                 index_scores = None
@@ -1660,51 +1076,35 @@ class DeepseekV4Attention(CompressedWindowAttention):
                         )
                     else:
                         compressed_kv, block_bias, index_scores = self.compressor(
-                            hidden_states,
-                            q_residual,
-                            position_ids,
-                            return_scores=True,
-                            q_segment_ids=q_segment_ids,
+                            hidden_states, q_residual, position_ids, return_scores=True, q_segment_ids=q_segment_ids
                         )
                 elif cache_view is None:
                     if is_csa and use_topk_path:
                         compressed_kv, entry_topk, selected_scores = self.compressor(
-                            hidden_states,
-                            q_residual,
-                            position_ids,
-                            return_topk=True,
-                            q_segment_ids=q_segment_ids,
+                            hidden_states, q_residual, position_ids, return_topk=True, q_segment_ids=q_segment_ids
                         )
                     else:
                         compressed_kv, block_bias = self.compressor(
-                            hidden_states,
-                            q_residual,
-                            position_ids,
-                            q_segment_ids=q_segment_ids,
+                            hidden_states, q_residual, position_ids, q_segment_ids=q_segment_ids
                         )
+                elif is_csa and use_topk_path:
+                    compressed_kv, entry_topk, cache_view = self.compressor.cached_forward(
+                        hidden_states,
+                        q_residual,
+                        position_ids,
+                        cache_view,
+                        q_segment_ids=q_segment_ids,
+                        return_topk=True,
+                    )
                 else:
-                    if is_csa and use_topk_path:
-                        compressed_kv, entry_topk, cache_view = self.compressor.cached_forward(
-                            hidden_states,
-                            q_residual,
-                            position_ids,
-                            cache_view,
-                            q_segment_ids=q_segment_ids,
-                            return_topk=True,
-                        )
-                    else:
-                        compressed_kv, block_bias, cache_view = self.compressor.cached_forward(
-                            hidden_states,
-                            q_residual,
-                            position_ids,
-                            cache_view,
-                            q_segment_ids=q_segment_ids,
-                        )
+                    compressed_kv, block_bias, cache_view = self.compressor.cached_forward(
+                        hidden_states, q_residual, position_ids, cache_view, q_segment_ids=q_segment_ids
+                    )
                 if index_scores is not None and compressed_kv is not None:
-                    rate = self.compressor.compress_rate
-                    n_windows = compressed_kv.shape[1]
                     entry_seg = (
-                        _pure_window_segments(q_segment_ids, n_windows, rate, two_series=is_csa)
+                        _pure_window_segments(
+                            q_segment_ids, compressed_kv.shape[1], self.compressor.compress_rate, two_series=is_csa
+                        )
                         if q_segment_ids is not None
                         else None
                     )
@@ -1743,18 +1143,12 @@ class DeepseekV4Attention(CompressedWindowAttention):
                 cache_view=cache_view,
             )
 
-        # V == K carried RoPE: project_output undoes it at the query positions, then the grouped output projection.
         output = self.project_output(attn_output.transpose(0, 2, 1, 3), cos, sin)
         return (output, cache_view, indexer_aux_loss) if return_indexer_aux_loss else (output, cache_view)
 
 
 class DeepseekV4MLP(spx.Module):
-    """Clamped SwiGLU MLP used as the DeepSeek-V4 shared expert.
-
-    ``down_proj(silu(clamp(gate, max=limit)) * clamp(up, -limit, limit))``
-    with ``limit = config.swiglu_limit`` and width
-    ``config.moe_intermediate_size``.
-    """
+    """Clamped SwiGLU MLP used as the DeepSeek-V4 shared expert."""
 
     def __init__(
         self,
@@ -1765,15 +1159,6 @@ class DeepseekV4MLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the shared-expert MLP.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
@@ -1781,35 +1166,24 @@ class DeepseekV4MLP(spx.Module):
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.moe_intermediate_size
         self.limit = config.swiglu_limit
-        # ejkernel's ``clamped_swiglu`` combine hard-codes silu, so declaring it
-        # for a non-silu ``hidden_act`` would silently compute silu here while
-        # the experts (which clamp around ``ACT2FN[hidden_act]``) keep the
-        # configured activation. Declare only when the two agree; every other
-        # activation keeps the explicit composition in ``forward``.
         if str(config.hidden_act).lower() in ("silu", "swish"):
             self.fused_act_name = "clamped_swiglu"
             self.fused_act_params = (float(config.swiglu_limit),)
+        linear_kwargs = dict(
+            dtype=dtype,
+            param_dtype=param_dtype,
+            use_bias=config.mlp_bias,
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            precision=precision,
+            rngs=rngs,
+        )
         self.gate_up_proj = ColumnParallelLinear(
             self.hidden_size,
             (self.intermediate_size, self.intermediate_size),
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=config.mlp_bias,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
             layout=dense_gate_up_layout(self.intermediate_size),
+            **linear_kwargs,
         )
-        self.down_proj = RowParallelLinear(
-            self.intermediate_size,
-            self.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=config.mlp_bias,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-        )
+        self.down_proj = RowParallelLinear(self.intermediate_size, self.hidden_size, **linear_kwargs)
         self.act_fn = ACT2FN[config.hidden_act]
 
     @property
@@ -1818,37 +1192,18 @@ class DeepseekV4MLP(spx.Module):
         return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
 
     def forward(self, hidden_states: Float[Array, "batch seq hidden"]) -> Float[Array, "batch seq hidden"]:
-        """Clamped-SwiGLU MLP.
-
-        With a silu ``hidden_act`` this delegates to
-        :func:`easydel.layers.gated_mlp_forward`, whose declared
-        ``clamped_swiglu`` combine runs on both the fused and fallback paths.
-        Any other activation keeps the explicit composition, which clamps
-        around ``ACT2FN[hidden_act]`` exactly like the routed experts do.
-
-        Args:
-            hidden_states: Input ``[B, S, D_model]``.
-
-        Returns:
-            Output ``[B, S, D_model]``.
-        """
+        """Apply the clamped SwiGLU shared-expert MLP."""
         if getattr(self, "fused_act_name", None) is not None:
             return gated_mlp_forward(self, hidden_states)
         gate_up = checkpoint_name(self.gate_up_proj(hidden_states), "mlp_gate_up")
         gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        activated = clamped_swiglu(gate, up, limit=self.limit, act_fn=self.act_fn)
-        return checkpoint_name(self.down_proj(activated), "mlp_down")
+        return checkpoint_name(
+            self.down_proj(clamped_swiglu(gate, up, limit=self.limit, act_fn=self.act_fn)), "mlp_down"
+        )
 
 
 class DeepseekV4Experts(spx.Module):
-    """Stacked routed experts with the clamped SwiGLU activation.
-
-    The HF checkpoint ships fused 3-D tensors ``experts.gate_up_proj``
-    ``[E, 2M, H]`` (gate rows first, ``chunk(2)`` semantics) and
-    ``experts.down_proj`` ``[E, H, M]`` in ``F.linear`` orientation; the
-    ``reform_param`` rules split/transpose them into EasyDeL's
-    ``[E, H, M]`` / ``[E, M, H]`` MoE-parallel layouts.
-    """
+    """Stacked routed experts with clamped SwiGLU activation and HF 3-D tensor reform rules."""
 
     def __init__(
         self,
@@ -1859,15 +1214,6 @@ class DeepseekV4Experts(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the stacked expert projections.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
@@ -1886,22 +1232,13 @@ class DeepseekV4Experts(spx.Module):
             param_dtype=param_dtype,
         )
         self.gate_proj = ColumnParallelMoELinear(
-            num_experts=self.num_experts,
-            in_features=self.hidden_size,
-            out_features=self.intermediate_size,
-            **moe_kwargs,
+            num_experts=self.num_experts, in_features=self.hidden_size, out_features=self.intermediate_size, **moe_kwargs
         )
         self.up_proj = ColumnParallelMoELinear(
-            num_experts=self.num_experts,
-            in_features=self.hidden_size,
-            out_features=self.intermediate_size,
-            **moe_kwargs,
+            num_experts=self.num_experts, in_features=self.hidden_size, out_features=self.intermediate_size, **moe_kwargs
         )
         self.down_proj = RowParallelMoELinear(
-            num_experts=self.num_experts,
-            in_features=self.intermediate_size,
-            out_features=self.hidden_size,
-            **moe_kwargs,
+            num_experts=self.num_experts, in_features=self.intermediate_size, out_features=self.hidden_size, **moe_kwargs
         )
         self.act_fn = ACT2FN[config.hidden_act]
 
@@ -1912,62 +1249,31 @@ class DeepseekV4Experts(spx.Module):
         return {
             "gate_up_proj$": {
                 "splits": [
-                    {
-                        "name": "gate_proj.weight",
-                        "spliter": lambda x: x[:, :intermediate_size, :].permute(0, 2, 1),
-                    },
-                    {
-                        "name": "up_proj.weight",
-                        "spliter": lambda x: x[:, intermediate_size:, :].permute(0, 2, 1),
-                    },
+                    {"name": "gate_proj.weight", "spliter": lambda x: x[:, :intermediate_size, :].permute(0, 2, 1)},
+                    {"name": "up_proj.weight", "spliter": lambda x: x[:, intermediate_size:, :].permute(0, 2, 1)},
                 ],
                 "inverse_spliter": lambda torch, gate, up: torch.cat(
                     (gate.permute(0, 2, 1), up.permute(0, 2, 1)), dim=1
                 ),
             },
             "down_proj$": {
-                "splits": [
-                    {"name": "down_proj.weight", "spliter": lambda x: x.permute(0, 2, 1)},
-                ],
+                "splits": [{"name": "down_proj.weight", "spliter": lambda x: x.permute(0, 2, 1)}],
                 "inverse_spliter": lambda x: x.permute(0, 2, 1),
             },
         }
 
-    def forward(
-        self,
-        hidden_states: Array,
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply the clamped SwiGLU expert FFN over expert-grouped tokens.
-
-        Args:
-            hidden_states: Expert-grouped token representations.
-            group_sizes: Per-expert group sizes.
-            sorted_experts: Optional sorted expert indices.
-
-        Returns:
-            Expert outputs in the grouped layout.
-        """
+    def forward(self, hidden_states: Array, group_sizes: Array, sorted_experts: Array | None = None) -> Array:
+        """Apply the clamped SwiGLU expert FFN over expert-grouped tokens."""
         gate = self.gate_proj(hidden_states, group_sizes, sorted_experts)
         up = self.up_proj(hidden_states, group_sizes, sorted_experts)
-        activated = clamped_swiglu(gate, up, limit=self.limit, act_fn=self.act_fn)
-        return self.down_proj(activated, group_sizes, sorted_experts)
+        return self.down_proj(
+            clamped_swiglu(gate, up, limit=self.limit, act_fn=self.act_fn), group_sizes, sorted_experts
+        )
 
 
 class DeepseekV4TopKRouter(TopKRouter):
-    """Learned V4 router: ``sqrtsoftplus`` scores + ``e_score_correction_bias`` selection.
+    """Learned V4 router: ``sqrtsoftplus``/``softmax``/``sigmoid`` scores + optional ``e_score_correction_bias``."""
 
-    ``forward`` returns the raw per-expert *scores* (not logits); expert
-    selection adds the persistent correction bias, while routing weights are
-    gathered from the raw scores (see the select hook installed by
-    :class:`DeepseekV4SparseMoeBlock`).
-    """
-
-    #: Whether this router selects experts with ``e_score_correction_bias``.
-    #: Subclasses that select some other way must clear it so the parameter is
-    #: not declared: an unused parameter is still a REQUIRED one at load time,
-    #: and the published checkpoint has no value for it.
     uses_score_correction: tp.ClassVar[bool] = True
 
     def __init__(
@@ -1979,15 +1285,6 @@ class DeepseekV4TopKRouter(TopKRouter):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the learned router.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-        """
         self.config = config
         self.top_k = config.num_experts_per_tok
         self.hidden_dim = config.hidden_size
@@ -2016,29 +1313,12 @@ class DeepseekV4TopKRouter(TopKRouter):
         raise NotImplementedError(f"Unsupported DeepSeek-V4 scoring_func: {self.scoring_func!r}")
 
     def forward(self, hidden_states: Array) -> Array:
-        """Compute per-expert routing scores.
-
-        Args:
-            hidden_states: Flat token representations ``[tokens, D_model]``.
-
-        Returns:
-            Raw routing scores ``[tokens, n_routed_experts]`` (fp32).
-        """
+        """Compute per-expert raw routing scores ``[tokens, n_routed_experts]`` (fp32)."""
         return self._score(super().forward(hidden_states))
 
 
 class DeepseekV4HashRouter(DeepseekV4TopKRouter):
-    """Hash router used on ``mlp_layer_types == "hash_moe"`` layers.
-
-    Expert *indices* come from the frozen ``tid2eid[input_ids]`` lookup table;
-    the learned gate still provides the scores that weight the selected
-    experts. ``tid2eid`` is stored in float32 (expert ids are exact up to
-    2**24; bf16 would round odd ids above 256) and cast to int32 at lookup
-    time.
-
-    Selection never consults ``e_score_correction_bias`` here, and DeepSeek
-    does not ship one for these layers, so the parameter is not declared.
-    """
+    """Hash router for ``mlp_layer_types == "hash_moe"`` layers using frozen fp32 ``tid2eid[input_ids]``."""
 
     uses_score_correction: tp.ClassVar[bool] = False
 
@@ -2051,23 +1331,9 @@ class DeepseekV4HashRouter(DeepseekV4TopKRouter):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the hash router.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-        """
         super().__init__(config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
-        # float32, not param_dtype: bf16 holds only even integers past 256, and
-        # V4-Pro routes over 384 experts.
         self.tid2eid = ArrayParam.bound(
-            shape=(config.vocab_size, self.top_k),
-            dtype=jnp.float32,
-            init_method="zeros",
-            key=rngs.param,
+            shape=(config.vocab_size, self.top_k), dtype=jnp.float32, init_method="zeros", key=rngs.param
         )
 
     @property
@@ -2077,22 +1343,13 @@ class DeepseekV4HashRouter(DeepseekV4TopKRouter):
             "tid2eid$": {
                 "splits": [{"name": "tid2eid", "spliter": lambda tensor: tensor.float()}],
                 "inverse_spliter": lambda tensor: tensor,
-                # The generic converter casts every leaf to param_dtype. Keep
-                # the fp32 table exact even when the other weights use bf16.
                 "preserve_dtype": True,
             }
         }
 
 
 class DeepseekV4SparseMoeBlock(BaseMoeModule):
-    """DeepSeek-V4 MoE block: routed experts + clamped shared expert.
-
-    Selection: top-k on ``scores + e_score_correction_bias`` (learned layers)
-    or a frozen ``tid2eid[input_ids]`` lookup (hash layers). Weights: raw
-    scores gathered at the selected indices, normalized
-    (``/(sum + 1e-20)``) when ``norm_topk_prob``, scaled by
-    ``routed_scaling_factor``. Output: ``routed + shared_experts(residual)``.
-    """
+    """DeepSeek-V4 MoE block: learned or hash-routed clamped-SwiGLU experts + shared expert."""
 
     def __init__(
         self,
@@ -2104,16 +1361,6 @@ class DeepseekV4SparseMoeBlock(BaseMoeModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the MoE block for one layer.
-
-        Args:
-            config: Model configuration.
-            layer_idx: Layer index (selects ``mlp_layer_types[layer_idx]``).
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-        """
         super().__init__(
             config=config,
             n_routed_experts=config.n_routed_experts,
@@ -2131,50 +1378,18 @@ class DeepseekV4SparseMoeBlock(BaseMoeModule):
         self.layer_idx = layer_idx
         self.is_hash = config.mlp_layer_types[layer_idx] == "hash_moe"
         self.routed_scaling_factor = config.routed_scaling_factor
-        # Pin an identity refine hook: the V4 select hook already normalizes and
-        # applies `routed_scaling_factor`, and `moe_call`'s strategy defaults
-        # would otherwise install a re-normalizing refine_weights_hook on
-        # `self.moe_hooks` after the first call (dividing the scaling away on
-        # every subsequent forward).
+        # Keep identity refine hook so moe_call defaults do not undo routed_scaling_factor.
         self.moe_hooks = self.moe_hooks.replace(refine_weights_hook=lambda weights: weights)
+        common = dict(dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
         router_class = DeepseekV4HashRouter if self.is_hash else DeepseekV4TopKRouter
-        self.gate = router_class(
-            config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.experts = DeepseekV4Experts(
-            config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.shared_experts = DeepseekV4MLP(
-            config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        self.gate = router_class(config, **common)
+        self.experts = DeepseekV4Experts(config, **common)
+        self.shared_experts = DeepseekV4MLP(config, **common)
 
     def _select_hook(
         self, e_score_correction_bias: Array
     ) -> tp.Callable[[Array, Array | None, int], tuple[Array, Array]]:
-        """Learned-layer routing via :func:`make_group_topk_select_hook`.
-
-        Selects the top-k of ``scores + e_score_correction_bias`` over the gate's already-scored output and weights
-        them with the unbiased scores, renormalized when ``norm_topk_prob`` and scaled by ``routed_scaling_factor``.
-
-        Args:
-            e_score_correction_bias: Selection bias ``[n_routed_experts]`` or per token
-                ``[tokens, n_routed_experts]``.
-
-        Returns:
-            Callable ``select_hook`` taking ``(gate_scores, pre_bias_logits, k)``.
-        """
+        """Learned-layer routing via :func:`make_group_topk_select_hook`."""
         return make_group_topk_select_hook(
             n_routed_experts=self.config.n_routed_experts,
             score_fn="none",
@@ -2194,16 +1409,8 @@ class DeepseekV4SparseMoeBlock(BaseMoeModule):
         drop_extra_router_cols: bool = False,
     ) -> tuple[Array, Array]:
         """Run clamped-SwiGLU MoE dispatch shared by V4 learned/hash and V4.1 image-bias routing."""
-        hooks = self.moe_hooks.replace(
-            normalize_gate_logits=lambda logits: logits,
-            select_hook=select_hook,
-        )
+        hooks = self.moe_hooks.replace(normalize_gate_logits=lambda logits: logits, select_hook=select_hook)
         limit = self.config.swiglu_limit
-
-        def ffn_activation(gate: Array, up: Array) -> Array:
-            """Clamped SwiGLU: ``silu(clamp(gate, max=limit)) * clamp(up, +-limit)``."""
-            return clamped_swiglu(gate, up, limit=limit, act_fn=self.experts.act_fn)
-
         out, router_scores = self.moe_call(
             hidden_state=hidden_states,
             gate_layer=gate_layer,
@@ -2212,7 +1419,7 @@ class DeepseekV4SparseMoeBlock(BaseMoeModule):
             wu_kernel=self.experts.up_proj.kernel_view(),
             wd_kernel=self.experts.down_proj.kernel_view(),
             act_fn=self.experts.act_fn,
-            ffn_activation=ffn_activation,
+            ffn_activation=lambda gate, up: clamped_swiglu(gate, up, limit=limit, act_fn=self.experts.act_fn),
             hooks=hooks,
             layer_idx=self.layer_idx,
             shared_expert=self.shared_experts,
@@ -2229,21 +1436,7 @@ class DeepseekV4SparseMoeBlock(BaseMoeModule):
         *,
         post_write_gate: Float[Array, "batch seq hc"] | None = None,
     ) -> tuple[Array, Array]:
-        """Route tokens through experts and add the shared expert.
-
-        Args:
-            hidden_states: Post-norm hidden states ``[B, S, D_model]``.
-            input_ids: Token ids ``[B, S]``; required on hash-MoE layers.
-            post_write_gate: Optional mHC write gate ``[B, S, hc]`` (cast to stream dtype). When the chunked
-                fused MoE path fuses it, returns the 4-D ``post * (routed + shared)`` stream contribution.
-
-        Returns:
-            Tuple of the MoE output (``[B, S, D_model]`` or 4-D expanded stream write) and the router scores
-            (``[B * S, n_routed_experts]``).
-
-        Raises:
-            ValueError: If ``input_ids`` is missing on a hash-MoE layer.
-        """
+        """Route tokens through experts and add the shared expert."""
         num_experts = self.config.n_routed_experts
         gate_layer = self.gate
         if self.is_hash:
@@ -2252,20 +1445,13 @@ class DeepseekV4SparseMoeBlock(BaseMoeModule):
                     "DeepSeek-V4 hash-MoE layers route via tid2eid[input_ids]; "
                     "`input_ids` must be provided (inputs_embeds-only forward is unsupported on hash layers)."
                 )
-            table = self.gate.tid2eid.value
-            hash_indices = jnp.take(table, input_ids.reshape(-1).astype(jnp.int32), axis=0)
+            hash_indices = jnp.take(self.gate.tid2eid.value, input_ids.reshape(-1).astype(jnp.int32), axis=0)
 
-            # The select hook runs inside the fused-MoE shard_map on
-            # token-sharded slices, so the frozen indices must ride along the
-            # token axis. Append them as extra float columns on the gate
-            # output (the expert axis is never sharded there); expert ids are
-            # small integers, exactly representable in fp32.
             def _hash_gate(flat_hidden: Array) -> Array:
                 scores = self.gate(flat_hidden)
                 return jnp.concatenate([scores, hash_indices.astype(scores.dtype)], axis=-1)
 
             gate_layer = _hash_gate
-
             norm_topk_prob = self.config.norm_topk_prob
 
             def _select_hash(augmented_scores: Array, pre_bias_logits: Array | None, k: int) -> tuple[Array, Array]:
@@ -2298,15 +1484,7 @@ class _DeepseekV4DecoderLayerOutput(DecoderLayerOutput):
 
 
 class DeepseekV4DecoderLayer(spx.Module):
-    """DeepSeek-V4 decoder block with hyper-connection residual streams.
-
-    The residual is a stack of ``hc_mult`` streams ``[B, S, hc, D]``. Each
-    sub-layer site (attention, MoE) collapses the streams via its
-    :class:`DeepseekV4HyperConnection` (``pre`` weights), runs the sub-layer on
-    the normed collapsed input, then updates the streams as
-    ``post[..., None] * out[..., None, :] + comb^T @ streams`` (``comb``
-    applied transposed; both cast back to the stream dtype first).
-    """
+    """DeepSeek-V4 decoder block with manifold-constrained hyper-connection residual streams."""
 
     def __init__(
         self,
@@ -2318,59 +1496,22 @@ class DeepseekV4DecoderLayer(spx.Module):
         rngs: spx.Rngs,
         layer_idx: int,
     ):
-        """Initialize one decoder layer.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-            layer_idx: Layer index.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         self.layer_idx = layer_idx
         self.attention_type = config.layer_types[layer_idx]
-
-        self.self_attn = DeepseekV4Attention(
-            config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            layer_idx=layer_idx,
+        common = dict(dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        norm_kwargs = dict(
+            dim=config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
-        self.mlp = DeepseekV4SparseMoeBlock(
-            config,
-            layer_idx,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.input_layernorm = RMSNorm(
-            dim=config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        self.post_attention_layernorm = RMSNorm(
-            dim=config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        self.attn_hc = DeepseekV4HyperConnection(
-            config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
-        )
-        self.ffn_hc = DeepseekV4HyperConnection(
-            config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
-        )
+        self.self_attn = DeepseekV4Attention(config, layer_idx=layer_idx, **common)
+        self.mlp = DeepseekV4SparseMoeBlock(config, layer_idx, **common)
+        self.input_layernorm = RMSNorm(**norm_kwargs)
+        self.post_attention_layernorm = RMSNorm(**norm_kwargs)
+        self.attn_hc = DeepseekV4HyperConnection(config, **common)
+        self.ffn_hc = DeepseekV4HyperConnection(config, **common)
 
     def forward(
         self,
@@ -2385,28 +1526,7 @@ class DeepseekV4DecoderLayer(spx.Module):
         token_valid: Bool[Array, "batch seq"] | None = None,
         q_segment_ids: Int[Array, "batch seq"] | None = None,
     ) -> DecoderLayerOutput:
-        """Run one V4 decoder block over the residual streams.
-
-        Args:
-            hidden_streams: Residual streams ``[B, S, hc, D]``.
-            position_embeddings: Per-rope-type half-size cos/sin tables.
-            position_ids: Query positions ``[B, S]``.
-            token_bias: Optional legacy additive sliding-window causal mask
-                ``[B, 1, S, S]``; ``None`` when using bias-free ``token_valid``.
-            input_ids: Token ids (threaded to hash-MoE routing).
-            output_router_logits: Whether to surface router scores.
-            cache_view: Optional per-layer compressed sliding-window cache
-                state.
-            packed_meta: Optional eSurge packed-serving token-to-slot
-                mapping (threaded to attention).
-            token_valid: Optional per-key validity ``[B, S]``.
-            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
-
-        Returns:
-            DecoderLayerOutput with the updated streams in ``hidden_states``,
-            the updated ``cache_view`` and an optional unscaled
-            ``indexer_aux_loss`` for stateless CSA warm-up.
-        """
+        """Run one V4 decoder block over the residual streams."""
         post, comb, collapsed = self.attn_hc(hidden_streams)
         aux_active = self.self_attn._indexer_aux_active(cache_view)
         attn_result = self.self_attn(
@@ -2420,11 +1540,11 @@ class DeepseekV4DecoderLayer(spx.Module):
             token_valid=token_valid,
             q_segment_ids=q_segment_ids,
         )
-        indexer_aux_loss = None
         if aux_active:
             attn_output, cache_view, indexer_aux_loss = attn_result
         else:
             attn_output, cache_view = attn_result
+            indexer_aux_loss = None
         hidden_streams = manifold_residual_write(hidden_streams, attn_output, post, comb, precision=self.precision)
 
         post, comb, collapsed = self.ffn_hc(hidden_streams)
@@ -2446,9 +1566,8 @@ class DeepseekV4DecoderLayer(spx.Module):
 
 def _reject_nonempty_cached_prefill(past_key_values) -> None:
     """Reject multi-token continuation that would overwrite compressor state."""
-    cache_position = past_key_values[0].cache_position
     raise_if_runtime_true(
-        jnp.any(cache_position != 0),
+        jnp.any(past_key_values[0].cache_position != 0),
         "DeepSeek-V4 cached multi-token prefill requires an empty cache; "
         "use one-token decode or reset the cache before prefill.",
     )
@@ -2456,11 +1575,7 @@ def _reject_nonempty_cached_prefill(past_key_values) -> None:
 
 @auto_pytree
 class DeepseekV4ModelOutput(MoeModelOutput):
-    """:class:`MoeModelOutput` plus the DSpark main hidden states (only with ``output_dspark_hidden=True``).
-
-    Attributes:
-        main_hidden: ``[B, S, len(dspark_target_layer_ids) * D]`` concatenated target-layer output stream means.
-    """
+    """:class:`MoeModelOutput` plus DSpark ``main_hidden`` (when ``output_dspark_hidden=True``)."""
 
     main_hidden: Array | None = None
 
@@ -2474,20 +1589,9 @@ class DeepseekV4CausalLMOutput(MoeCausalLMOutput):
 
 @register_module(TaskType.BASE_MODULE, config=DeepseekV4Config, model_type="deepseek_v4")
 class DeepseekV4Model(EasyDeLBaseModule):
-    """The base DeepSeek-V4 decoder.
-
-    Embeddings are broadcast into ``hc_mult`` hyper-connection streams, the
-    decoder layers update the streams, and the final
-    :class:`DeepseekV4HyperHead` collapses them before the shared RMSNorm.
-
-    Supports the stateless forward (training / ``use_cache=False``),
-    cached prefill + decode via
-    :class:`~easydel.caching.CompressedWindowCache`, and eSurge packed
-    serving against per-slot cache rows (see the module docstring).
-    """
+    """The base DeepSeek-V4 decoder backbone (stateless, cached prefill/decode, and eSurge packed serving)."""
 
     esurge_cache_family: tp.ClassVar[str] = "compressed_window"
-
     fp32_param_patterns: tp.ClassVar[tuple[str, ...]] = ("e_score_correction_bias",)
 
     def __init__(
@@ -2499,31 +1603,12 @@ class DeepseekV4Model(EasyDeLBaseModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the DeepSeek-V4 backbone.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
+        super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        num_layers = config.num_hidden_layers
+        with self.assign_layer_stage(0, total_layers=num_layers):
             self.embed_tokens = Embed(
-                config.vocab_size,
-                config.hidden_size,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
+                config.vocab_size, config.hidden_size, dtype=dtype, param_dtype=param_dtype, rngs=rngs
             )
-
         remat_layer_block = auto_remat(
             DeepseekV4DecoderLayer,
             policy=config.gradient_checkpointing,
@@ -2531,8 +1616,8 @@ class DeepseekV4Model(EasyDeLBaseModule):
             exclude_names=config.gradient_checkpointing_targets,
         )
         self.layers = nn.ModuleList([])
-        for layer_idx in range(config.num_hidden_layers):
-            with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
+        for layer_idx in range(num_layers):
+            with self.assign_layer_stage(layer_idx, total_layers=num_layers):
                 self.layers.append(
                     remat_layer_block(
                         config=config,
@@ -2543,18 +1628,12 @@ class DeepseekV4Model(EasyDeLBaseModule):
                         rngs=rngs,
                     )
                 )
-
-        final_layer_idx = max(0, config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
+        with self.assign_layer_stage(max(0, num_layers - 1), total_layers=num_layers):
             self.hc_head = DeepseekV4HyperHead(
                 config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
             )
             self.norm = RMSNorm(
-                dim=config.hidden_size,
-                eps=config.rms_norm_eps,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
+                dim=config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
             )
 
     def forward(
@@ -2572,54 +1651,8 @@ class DeepseekV4Model(EasyDeLBaseModule):
         cache_metadata: tp.Any = None,
         output_dspark_hidden: bool = False,
     ) -> MoeModelOutput:
-        """Forward pass through the V4 decoder stack (stateless or cached).
-
-        Without ``past_key_values`` this is the stateless forward (training /
-        ``use_cache=False``). With a :class:`CompressedWindowCache`, ``S > 1``
-        runs a prefill from an empty stream and ``S == 1`` runs one decode
-        step; cached streams advance in lockstep across the batch and prompts
-        must not be left-padded (see the module docstring).
-
-        Args:
-            input_ids: Token ids ``[B, S]``. Required on hash-MoE layers.
-            inputs_embeds: Optional precomputed embeddings ``[B, S, D]``.
-            attention_mask: Padding mask ``[B, S]`` (1 = attend).
-            mask_info: Optional precomputed mask info (positions/padding);
-                ignored in cached mode (generation hands in a max-length
-                padded MaskInfo that does not match the step shapes).
-            position_ids: Positions ``[B, S]``; defaults to mask-derived
-                (stateless/prefill) or the cache stream position (decode).
-            output_attentions: Unsupported (weights are not materialized per
-                layer); accepted for interface parity.
-            output_hidden_states: Whether to collect per-layer streams.
-            output_router_logits: Whether to collect per-layer router scores.
-            mode: Runtime mode (accepted for interface parity).
-            past_key_values: Optional :class:`CompressedWindowCache` with
-                initialized views (from ``init_cache`` /
-                ``init_operations_cache``).
-            cache_metadata: Optional runtime metadata. When it carries
-                ragged packed-serving fields (``query_start_loc`` and
-                ``num_seqs``, i.e. eSurge's ``RaggedPagesMetadata``) with a
-                flat ``[1, T]`` input, the packed multi-request path runs
-                against per-slot cache rows; otherwise unused.
-            output_dspark_hidden: Also return ``main_hidden`` ``[B, S, T * D]``: for every ``i`` in
-                ``config.dspark_target_layer_ids`` (ascending) the stream mean of layer ``i``'s OUTPUT (reference
-                ``Transformer.forward`` ``main_hiddens``; the DSpark draft model's input). The output is then a
-                :class:`DeepseekV4ModelOutput`. Off by default (no extra work, unchanged program).
-
-        Returns:
-            MoeModelOutput with the collapsed final hidden state and, in
-            cached mode, the updated cache in ``past_key_values``. During
-            stateless CSA warm-up, ``indexer_aux_loss`` holds the unscaled
-            per-layer KL sum; the task head applies the coefficient once.
-
-        Raises:
-            TypeError: If ``past_key_values`` is not a
-                :class:`CompressedWindowCache`.
-            ValueError: If neither/both of ``input_ids``/``inputs_embeds``
-                are given, or the cache views are uninitialized.
-        """
-        del mode
+        """Forward pass through the V4 decoder stack (stateless, cached, or packed)."""
+        del mode, output_attentions
         cached = past_key_values is not None
         if cached:
             if not isinstance(past_key_values, CompressedWindowCache):
@@ -2634,12 +1667,8 @@ class DeepseekV4Model(EasyDeLBaseModule):
                     "CompressedWindowCache views are uninitialized; build the cache via "
                     "init_cache/init_operations_cache (init_empty placeholders cannot be decoded into)."
                 )
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
-        output_hidden_states = (
-            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
-        )
+        output_router_logits = self.config.output_router_logits if output_router_logits is None else output_router_logits
+        output_hidden_states = self.config.output_hidden_states if output_hidden_states is None else output_hidden_states
         all_hidden_states = () if output_hidden_states else None
         all_router_logits = () if output_router_logits else None
         dspark_targets: frozenset[int] = frozenset()
@@ -2671,9 +1700,7 @@ class DeepseekV4Model(EasyDeLBaseModule):
                     "unpacked batch (CSA/HCA compression follows physical offsets)."
                 )
 
-        packed_meta = None
-        token_valid = None
-        q_segment_ids = None
+        packed_meta = token_valid = q_segment_ids = None
         if is_packed:
             if position_ids is None:
                 raise ValueError("Packed eSurge serving requires explicit position_ids for the token stream.")
@@ -2686,15 +1713,11 @@ class DeepseekV4Model(EasyDeLBaseModule):
             )
         elif is_decode:
             if position_ids is None:
-                stream_position = past_key_values[0].cache_position.astype(jnp.int32)  # [B]
-                position_ids = stream_position[:, None]  # [B, 1]
+                position_ids = past_key_values[0].cache_position.astype(jnp.int32)[:, None]
         else:
             raw_q_seg = None
             if cached:
                 _reject_nonempty_cached_prefill(past_key_values)
-                # Cached prefill assumes an unpadded, position-0 stream; the
-                # (max-length padded) generation MaskInfo is ignored unless it
-                # carries explicit query positions.
                 if position_ids is None:
                     if attention_mask is not None:
                         am = attention_mask.astype(bool)
@@ -2707,19 +1730,16 @@ class DeepseekV4Model(EasyDeLBaseModule):
                         )
             else:
                 mask_info = MaskInfo.dynamic_init(
-                    mask_info=mask_info,
-                    input_ids=input_ids,
-                    inputs_embeds=inputs_embeds,
-                    attention_mask=attention_mask,
+                    mask_info=mask_info, input_ids=input_ids, inputs_embeds=inputs_embeds, attention_mask=attention_mask
                 )
                 if position_ids is None:
                     position_ids = mask_info.q_position_ids
                 raw_q_seg = getattr(mask_info, "_q_segment_ids", None)
                 if raw_q_seg is not None and raw_q_seg.ndim == 3:
                     raw_q_seg = raw_q_seg[:, 0, :]
-                has_packed_segments = raw_q_seg is not None and not getattr(mask_info, "padding_only", False)
-                q_segment_ids = raw_q_seg if has_packed_segments else None
-            # Per-key validity only: window/causal/entry masks are built in-kernel (no [B, 1, L, L] bias).
+                q_segment_ids = (
+                    raw_q_seg if (raw_q_seg is not None and not getattr(mask_info, "padding_only", False)) else None
+                )
             if attention_mask is not None:
                 token_valid = attention_mask.astype(bool)
             elif raw_q_seg is not None:
@@ -2730,22 +1750,19 @@ class DeepseekV4Model(EasyDeLBaseModule):
                 token_valid = token_valid & (raw_q_seg >= 0)
 
         position_embeddings = {
-            "main": labeled_rope_cos_sin(self.config, "main", position_ids, inputs_embeds.dtype),
-            "compress": labeled_rope_cos_sin(self.config, "compress", position_ids, inputs_embeds.dtype),
+            label: labeled_rope_cos_sin(self.config, label, position_ids, inputs_embeds.dtype)
+            for label in ("main", "compress")
         }
-
-        hidden_streams = jnp.broadcast_to(
-            inputs_embeds[:, :, None, :],
-            (batch, sequence_length, self.config.hc_mult, self.config.hidden_size),
-        ).astype(inputs_embeds.dtype)
         hidden_streams = apply_logical_sharding(
-            hidden_streams,
+            jnp.broadcast_to(
+                inputs_embeds[:, :, None, :],
+                (batch, sequence_length, self.config.hc_mult, self.config.hidden_size),
+            ).astype(inputs_embeds.dtype),
             dynamic_axes=HyperStreamSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
 
         def _layer_loop(block, carry):
-            """Run one decoder layer inside the (python-loop) layer scan."""
             hidden_streams, all_hidden_states, all_router_logits, captures, indexer_aux_loss, idx = carry
             if output_hidden_states:
                 all_hidden_states += (hidden_streams,)
@@ -2768,16 +1785,12 @@ class DeepseekV4Model(EasyDeLBaseModule):
             if output_router_logits:
                 all_router_logits += (layer_outputs.router_logits,)
             if idx in dspark_targets:
-                # DSpark main hidden: the stream mean of the target layer's OUTPUT (V4.1 reads its input instead).
                 captures += (hidden_streams.mean(axis=2),)
             layer_aux = layer_outputs.indexer_aux_loss
             if layer_aux is not None:
                 indexer_aux_loss = layer_aux if indexer_aux_loss is None else indexer_aux_loss + layer_aux
             return hidden_streams, all_hidden_states, all_router_logits, captures, indexer_aux_loss, idx + 1
 
-        # NOTE: layers are structurally heterogeneous (per-layer compressor /
-        # rope selection), so this always uses the python-loop path;
-        # `scan_layers=True` is unsupported for this family.
         hidden_streams, all_hidden_states, all_router_logits, captures, indexer_aux_loss, _ = self.layers.scan(
             _layer_loop,
             (hidden_streams, all_hidden_states, all_router_logits, () if output_dspark_hidden else None, None, 0),
@@ -2785,19 +1798,7 @@ class DeepseekV4Model(EasyDeLBaseModule):
             **self._layer_scan_kwargs("text"),
         )
         hidden_states = self.norm(self.hc_head(hidden_streams))
-
-        if output_dspark_hidden:
-            return DeepseekV4ModelOutput(
-                last_hidden_state=hidden_states,
-                hidden_states=all_hidden_states,
-                attentions=None,
-                router_logits=all_router_logits,
-                past_key_values=past_key_values if cached else None,
-                indexer_aux_loss=indexer_aux_loss,
-                main_hidden=jnp.concatenate(captures, axis=-1),  # appended in ascending layer order
-            )
-
-        return MoeModelOutput(
+        out_kwargs = dict(
             last_hidden_state=hidden_states,
             hidden_states=all_hidden_states,
             attentions=None,
@@ -2805,23 +1806,14 @@ class DeepseekV4Model(EasyDeLBaseModule):
             past_key_values=past_key_values if cached else None,
             indexer_aux_loss=indexer_aux_loss,
         )
+        if output_dspark_hidden:
+            return DeepseekV4ModelOutput(**out_kwargs, main_hidden=jnp.concatenate(captures, axis=-1))
+        return MoeModelOutput(**out_kwargs)
 
     def create_compressed_window_cache_config(
-        self,
-        batch_size: int,
-        max_length: int,
-        spec_trace_len: int = 0,
+        self, batch_size: int, max_length: int, spec_trace_len: int = 0
     ) -> CompressedWindowCacheConfig:
-        """Build the cache configuration for this model's layer schedule.
-
-        Args:
-            batch_size: Number of lockstep sequences.
-            max_length: Maximum supported stream length (prefill + decode).
-            spec_trace_len: Projection trace length for replay-free speculative rollback (``0`` = no traces).
-
-        Returns:
-            CompressedWindowCacheConfig: Validated static configuration.
-        """
+        """Build the cache configuration for this model's layer schedule."""
         config = self.config
         return CompressedWindowCacheConfig.create(
             num_hidden_layers=config.num_hidden_layers,
@@ -2838,36 +1830,9 @@ class DeepseekV4Model(EasyDeLBaseModule):
         )
 
     def init_operations_cache(
-        self,
-        batch_size: int,
-        max_length: int,
-        starts=None,
-        dtype: jnp.dtype | None = None,
-        **kwargs,
+        self, batch_size: int, max_length: int, starts=None, dtype: jnp.dtype | None = None, **kwargs
     ) -> CompressedWindowCache:
-        """Allocate the compressed sliding-window decode cache.
-
-        Overrides the generic mixin: DeepSeek-V4's compressor state is not
-        representable by the operation-discovery cache families, so the
-        model owns its cache construction. ``starts`` is accepted for
-        interface parity but must be zero — cached streams start at
-        position 0 and left-padded prompts are unsupported. Under eSurge
-        ``batch_size`` is ``max_num_reqs`` and each row is an independent
-        request slot at its own stream position.
-
-        Args:
-            batch_size: Number of cache rows (lockstep sequences for
-                ``generate()``; request slots for eSurge).
-            max_length: Maximum supported stream length.
-            starts: Ignored (interface parity with the generation mixin).
-            dtype: Cache storage dtype; defaults to the module compute dtype.
-            **kwargs: Engine-oriented arguments. ``spec_trace_len`` (eSurge
-                speculative decoding) sizes the replay-free rollback traces;
-                the rest (page_size, hbm_utilization, quantizer, ...) are ignored.
-
-        Returns:
-            CompressedWindowCache: Initialized cache for all layers.
-        """
+        """Allocate the compressed sliding-window decode cache."""
         spec_trace_len = int(kwargs.pop("spec_trace_len", 0) or 0)
         del starts, kwargs
         return CompressedWindowCache.init_cache(
@@ -2878,67 +1843,38 @@ class DeepseekV4Model(EasyDeLBaseModule):
         )
 
     def init_cache(
-        self,
-        batch_size: int,
-        max_length: int,
-        starts=None,
-        shardings=None,
-        pad_token_id=None,
+        self, batch_size: int, max_length: int, starts=None, shardings=None, pad_token_id=None
     ) -> CompressedWindowCache:
-        """Allocate the compressed sliding-window decode cache.
-
-        Args:
-            batch_size: Number of lockstep sequences.
-            max_length: Maximum supported stream length.
-            starts: Ignored (streams start at position 0).
-            shardings: Ignored (state is replicated).
-            pad_token_id: Ignored.
-
-        Returns:
-            CompressedWindowCache: Initialized cache for all layers.
-        """
+        """Allocate the compressed sliding-window decode cache."""
         del shardings, pad_token_id
         return self.init_operations_cache(batch_size=batch_size, max_length=max_length, starts=starts)
 
     def get_encoder(self):
-        """Decoder-only model: no encoder."""
         raise NotImplementedError("This is a decoder-only model and does not have an encoder.")
 
     def get_decoder(self):
-        """Return the decoder (self)."""
         return self
 
     def get_lm_head(self):
-        """Base model has no LM head."""
         raise NotImplementedError("The base model does not have a language model head.")
 
     def get_embedding(self):
-        """Return the token embedding layer."""
         return self.embed_tokens
 
 
 # ---------------------------------------------------------------- checkpoint keys
-# DeepSeek publishes V4 (Flash and Pro) only in its own inference naming (``layers.N.attn.wq_a``,
-# ``layers.N.ffn.experts.<i>.w1``); the transformers form is the *input* of its ``inference/convert.py`` and was never
-# released. These rules are the inverse of that script's renames. Per-expert stacking and gate/up fusion stay in
-# ``reform_param``.
 
-#: Module-name renames applied to the trailing module (before ``.weight`` / ``.scale``, else the last segment).
 DEEPSEEK_V4_LEAF_ALIASES: dict[str, str] = {
-    # MLA attention projections
     "wq_a": "q_a_proj",
     "wq_b": "q_b_proj",
     "wkv": "kv_proj",
     "wo_a": "o_a_proj",
     "wo_b": "o_b_proj",
     "q_norm": "q_a_norm",
-    # the compressor's own sub-projections
     "wgate": "gate_proj",
     "norm": "kv_norm",
     "ape": "position_bias",
-    # MoE router
     "bias": "e_score_correction_bias",
-    # per-expert SwiGLU triple (w1 = gate, w3 = up, w2 = down)
     "w1": "gate_proj",
     "w3": "up_proj",
     "w2": "down_proj",
@@ -2957,8 +1893,8 @@ _V4_HC_ALIASES = {
 
 DEEPSEEK_V4_KEY_RULES = KeyRuleSet(
     [
-        Map(r"(?:model\.)?mtp\..*", None),  # the DSpark stack belongs to the draft model
-        Map(r"(?:model|lm_head)\..*", KEEP),  # HF / already-normalized names
+        Map(r"(?:model\.)?mtp\..*", None),
+        Map(r"(?:model|lm_head)\..*", KEEP),
         Map(
             r"(?P<root>embed\.weight|head\.weight|norm\.weight|hc_head_(?:base|fn|scale))",
             "{root}",
@@ -2971,8 +1907,6 @@ DEEPSEEK_V4_KEY_RULES = KeyRuleSet(
             rename={"hc": _V4_HC_ALIASES},
         ),
         Map(r"layers\.(?P<i>\d+)\.attn\.attn_sink", "model.layers.{i}.self_attn.sinks"),
-        # The lightning indexer nests the other way round: the checkpoint puts the compressor inside the indexer
-        # (``attn.indexer.compressor.wkv``), EasyDeL the indexer inside the compressor, with scoring under ``scorer``.
         Rewrite(r"^(?P<p>layers\.\d+\.)attn\.indexer\.compressor\.", "{p}self_attn.compressor.indexer."),
         Rewrite(
             r"^(?P<p>layers\.\d+\.)attn\.indexer\.weights_proj", "{p}self_attn.compressor.indexer.scorer.weights_proj"
@@ -3008,8 +1942,6 @@ def mtp_stage_block_rule(block_rules: KeyRuleSet) -> Nested:
     )
 
 
-#: Native DSpark keys (``mtp.N.*``) -> :class:`DeepseekV4DSpark` names. The tied ``mtp.N.embed`` / ``mtp.N.head``
-#: (shared with the backbone) are unowned.
 DEEPSEEK_V4_MTP_KEY_RULES = KeyRuleSet(
     [
         Map(r"stages\..*", KEEP),
@@ -3032,20 +1964,13 @@ DEEPSEEK_V4_MTP_KEY_RULES = KeyRuleSet(
 
 @register_module(TaskType.CAUSAL_LM, config=DeepseekV4Config, model_type="deepseek_v4")
 class DeepseekV4ForCausalLM(BaseCausalLMModule[DeepseekV4Model, DeepseekV4Config]):  # type: ignore
-    """DeepSeek-V4 with a causal language modeling head.
-
-    Supports the stateless forward (training), cached prefill + decode
-    generation via :class:`~easydel.caching.CompressedWindowCache`, and
-    eSurge packed serving (see the module docstring).
-    """
+    """DeepSeek-V4 with a causal language modeling head."""
 
     _task_type = TaskType.CAUSAL_LM
     _model_type = "deepseek_v4"
     _config_class = DeepseekV4Config
     esurge_cache_family: tp.ClassVar[str] = "compressed_window"
-    # DeepSeek publishes V4 only in its own inference naming (see DEEPSEEK_V4_KEY_RULES).
     checkpoint_key_rules: tp.ClassVar[KeyRuleSet] = DEEPSEEK_V4_KEY_RULES
-
     fp32_param_patterns: tp.ClassVar[tuple[str, ...]] = ("e_score_correction_bias",)
 
     def __init__(
@@ -3057,15 +1982,6 @@ class DeepseekV4ForCausalLM(BaseCausalLMModule[DeepseekV4Model, DeepseekV4Config
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the causal LM head over the V4 backbone.
-
-        Args:
-            config: Model configuration.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators.
-        """
         super().__init__(
             config=config,
             base_model_class=DeepseekV4Model,
@@ -3094,29 +2010,7 @@ class DeepseekV4ForCausalLM(BaseCausalLMModule[DeepseekV4Model, DeepseekV4Config
         apply_lm_head: bool = True,
         output_dspark_hidden: bool = False,
     ) -> MoeCausalLMOutput:
-        """Forward pass producing vocabulary logits.
-
-        Args:
-            input_ids: Token ids ``[B, S]``.
-            inputs_embeds: Optional precomputed embeddings.
-            attention_mask: Padding mask ``[B, S]``.
-            mask_info: Optional precomputed mask info.
-            position_ids: Optional positions ``[B, S]``.
-            output_attentions: Interface parity (per-layer weights are not
-                materialized).
-            output_hidden_states: Whether to collect per-layer streams.
-            output_router_logits: Whether to collect router scores.
-            mode: Runtime mode (interface parity).
-            past_key_values: Optional :class:`CompressedWindowCache` for
-                cached prefill/decode.
-            cache_metadata: Accepted for interface parity (unused).
-            apply_lm_head: Whether to project to vocabulary logits.
-            output_dspark_hidden: Also return the DSpark ``main_hidden`` (see :meth:`DeepseekV4Model.forward`); the
-                output is then a :class:`DeepseekV4CausalLMOutput`.
-
-        Returns:
-            MoeCausalLMOutput with logits and optional per-layer outputs.
-        """
+        """Forward pass producing vocabulary logits and optional DSpark main hidden states."""
         if output_dspark_hidden:
             if output_router_logits is None:
                 output_router_logits = getattr(self.config, "output_router_logits", False)
@@ -3134,9 +2028,9 @@ class DeepseekV4ForCausalLM(BaseCausalLMModule[DeepseekV4Model, DeepseekV4Config
                 cache_metadata=cache_metadata,
                 output_dspark_hidden=True,
             )
-            logits = None
-            if apply_lm_head:
-                logits = self.compute_lm_logits(self.prepare_lm_head_inputs(outputs.last_hidden_state))
+            logits = (
+                self.compute_lm_logits(self.prepare_lm_head_inputs(outputs.last_hidden_state)) if apply_lm_head else None
+            )
             return DeepseekV4CausalLMOutput(
                 aux_loss=self.compute_aux_loss(outputs, attention_mask=attention_mask),
                 indexer_aux_loss=outputs.indexer_aux_loss,
@@ -3165,60 +2059,19 @@ class DeepseekV4ForCausalLM(BaseCausalLMModule[DeepseekV4Model, DeepseekV4Config
         )
 
     def init_operations_cache(
-        self,
-        batch_size: int,
-        max_length: int,
-        starts=None,
-        dtype: jnp.dtype | None = None,
-        **kwargs,
+        self, batch_size: int, max_length: int, starts=None, dtype: jnp.dtype | None = None, **kwargs
     ) -> CompressedWindowCache:
-        """Allocate the compressed sliding-window decode cache (delegates to the base model).
-
-        Args:
-            batch_size: Number of lockstep sequences.
-            max_length: Maximum supported stream length.
-            starts: Ignored (streams start at position 0; left padding is
-                unsupported).
-            dtype: Cache storage dtype; defaults to the module compute dtype.
-            **kwargs: Ignored engine-oriented arguments.
-
-        Returns:
-            CompressedWindowCache: Initialized cache for all layers.
-        """
+        """Allocate the compressed sliding-window decode cache (delegates to the base model)."""
         return self.model.init_operations_cache(
-            batch_size=batch_size,
-            max_length=max_length,
-            starts=starts,
-            dtype=dtype,
-            **kwargs,
+            batch_size=batch_size, max_length=max_length, starts=starts, dtype=dtype, **kwargs
         )
 
     def init_cache(
-        self,
-        batch_size: int,
-        max_length: int,
-        starts=None,
-        shardings=None,
-        pad_token_id=None,
+        self, batch_size: int, max_length: int, starts=None, shardings=None, pad_token_id=None
     ) -> CompressedWindowCache:
-        """Allocate the compressed sliding-window decode cache (delegates to the base model).
-
-        Args:
-            batch_size: Number of lockstep sequences.
-            max_length: Maximum supported stream length.
-            starts: Ignored (streams start at position 0).
-            shardings: Ignored (state is replicated).
-            pad_token_id: Ignored.
-
-        Returns:
-            CompressedWindowCache: Initialized cache for all layers.
-        """
+        """Allocate the compressed sliding-window decode cache (delegates to the base model)."""
         return self.model.init_cache(
-            batch_size=batch_size,
-            max_length=max_length,
-            starts=starts,
-            shardings=shardings,
-            pad_token_id=pad_token_id,
+            batch_size=batch_size, max_length=max_length, starts=starts, shardings=shardings, pad_token_id=pad_token_id
         )
 
 

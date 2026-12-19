@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 """Single-Rollout Asynchronous Optimization trainer."""
 
 from __future__ import annotations
@@ -36,42 +35,10 @@ if tp.TYPE_CHECKING:
 
 
 @Registry.register(
-    "trainer",
-    ["sao", "single-rollout-asynchronous-optimization", "single_rollout_asynchronous_optimization"],
+    "trainer", ["sao", "single-rollout-asynchronous-optimization", "single_rollout_asynchronous_optimization"]
 )
 class SAOTrainer(OnlineActorCriticTrainer):
-    """Train an actor with SAO's direct double-sided importance sampling.
-
-    The trainer consumes one rollout per prompt, updates a separate critic
-    before computing actor advantages, bridges GAE across observation tokens,
-    and runs one policy update using the strict DIS interval.  Behavior-policy
-    ratios are detached in the score-function surrogate.
-
-    A custom ``rollout_provider`` enables multi-turn environments and bounded
-    completion-order asynchronous collection.  It must return full trajectory
-    rows with an ``attention_mask`` and a target-aligned ``action_mask``.
-    Without a provider, SAO reuses EasyDeL's synchronous prompt-only rollout
-    path and recomputes behavior log probabilities from the rollout snapshot.
-
-    Args:
-        arguments: SAO hyperparameters.
-        model: Actor module or state.
-        reward_funcs: Reward functions/models.
-        critic_model: Optional independently initialized critic base model.
-        critic_state: Optional prebuilt value-head critic state.
-        critic_trainable_selector: Exact SpectraX selector for critic
-            parameters. Overrides ``critic_trainable_mode``.
-        rollout_provider: Optional multi-turn/asynchronous rollout callable.
-        environment_factory: Optional environment factory exposed to the
-            rollout provider.
-        tools: Optional tool definitions exposed to the rollout provider and
-            inherited prompt chat template.
-        train_dataset: Prompt-only training dataset.
-        eval_dataset: Optional evaluation dataset(s).
-        processing_class: Tokenizer/processor.
-        reward_processing_classes: Optional reward-model processors.
-        data_tokenize_fn: Optional tokenizer override.
-    """
+    """Actor-critic trainer using SAO's direct double-sided importance sampling."""
 
     actor_algorithm: tp.ClassVar[tp.Literal["sao", "ppo"]] = "sao"
     arguments: SAOConfig
@@ -94,7 +61,6 @@ class SAOTrainer(OnlineActorCriticTrainer):
         reward_processing_classes: ProcessingClassType | None = None,
         data_tokenize_fn: tp.Callable | None = None,
     ) -> None:
-        """Initialize SAO actor, reference, critic, and rollout surfaces."""
         if not isinstance(arguments, SAOConfig):
             raise TypeError(f"arguments must be SAOConfig, got {type(arguments)}")
         if tools is not None:

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Layer-facing entry point of the indexer warm-up objective (the registered ``indexer_distill_kl`` operation)."""
+"""Layer-facing entry point of the registered ``indexer_distill_kl`` operation."""
 
 from __future__ import annotations
 
@@ -43,39 +43,7 @@ def indexer_distillation_loss(
     q_segment_ids: Array | None = None,
     entry_segment_ids: Array | None = None,
 ) -> Array:
-    """Indexer warm-up KL ``KL(stop_grad(p) || softmax(scores))``; scalar fp32 mean over queries reaching an entry.
-
-    ``p`` is the dense attention distribution over ``entries`` (sink-augmented softmax over
-    ``[window tokens | entries | sink]``, summed over heads, L1-normalized per query). Only ``scores`` receives
-    gradient. ``window`` / ``window_kv`` and ``sinks`` are optional: without them the target is a plain softmax over
-    the entries (token DSA, entries = tokens). See :class:`easydel.operations.kernels.IndexerDistillKLOp`.
-
-    Args:
-        q: Attention queries ``[B, H, S, D]``.
-        entries: Candidate keys ``[B, T, D]`` (shared) or ``[B, H, T, D]``.
-        scores: Indexer scores ``[B, S, T]`` (``-inf`` = unreachable) or lazy
-            :class:`~easydel.layers.indexer.IndexerScoreInputs`.
-        scaling: Attention logit scale.
-        window_kv: Sliding-window token keys; required with ``window``.
-        sinks: Optional per-head sinks ``[H]``.
-        token_valid: Optional per-key validity of the window region ``[B, S]``.
-        window: Sliding-window size, or ``None`` for no token region.
-        precision: Matmul precision.
-        block_q: Queries per tile.
-        entry_group: Entries per indexer candidate (pooled / block indexers); ``scores`` then has
-            ``ceil(T / entry_group)`` columns and the target is the attention mass summed per group.
-        entry_valid: Optional per-entry validity ``[B, T]`` on the attention side.
-        q_positions: Optional query positions ``[B, S]``; with ``entry_positions`` ``[B, T]`` enforces token-level
-            causality on the attention side.
-        entry_positions: See ``q_positions``.
-        q_segment_ids: Optional packed-sequence ids ``[B, S]``; with ``entry_segment_ids`` ``[B, T]`` restricts the
-            attention side to the query's segment.
-        entry_segment_ids: See ``q_segment_ids``.
-
-    Returns:
-        Scalar fp32 loss.
-    """
-    # Imported lazily: ``easydel.operations`` imports ``easydel.layers``.
+    """Indexer warm-up KL ``KL(stop_grad(p) || softmax(scores))``; scalar fp32 mean over queries reaching an entry."""
     from jax import numpy as jnp
 
     from easydel.operations import resolve_operation

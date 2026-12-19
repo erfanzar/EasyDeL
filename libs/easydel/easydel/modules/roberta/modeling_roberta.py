@@ -12,20 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RoBERTa model implementation for EasyDeL.
-
-This module implements Facebook AI's RoBERTa encoder-only transformer.
-RoBERTa is a BERT-derivative trained with dynamic masking and larger
-batches; architecturally it uses absolute (learned) position
-embeddings, LayerNorm, GELU activations, and a token-type-free
-embedding setup.
-
-Exposes :class:`RobertaModel` (encoder trunk) and the task wrappers
-:class:`RobertaForCausalLM`, :class:`RobertaForMaskedLM`,
-:class:`RobertaForSequenceClassification`,
-:class:`RobertaForTokenClassification`,
-:class:`RobertaForMultipleChoice`, and :class:`RobertaForQuestionAnswering`.
-"""
+"""RoBERTa encoder/decoder transformer and task head implementations for EasyDeL."""
 
 import jax
 import spectrax as spx
@@ -75,142 +62,48 @@ from .roberta_configuration import RobertaConfig as RobertaConfig
 
 
 class RobertaEmbeddings(EasyDeLLayerStackMixin, spx.Module):
-    """Embedding layer for RoBERTa model.
-
-    This layer constructs the combined embeddings from word, position, and
-    token type embeddings used in the RoBERTa encoder. It includes layer
-    normalization and dropout for regularization.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations. Defaults to jnp.float32.
-        param_dtype (jnp.dtype): Data type for parameters. Defaults to jnp.float32.
-        precision (lax.Precision): Precision setting for JAX operations.
-        word_embeddings (Embed): Token embedding layer.
-        position_embeddings (Embed): Position embedding layer.
-        token_type_embeddings (Embed): Token type (segment) embedding layer.
-        LayerNorm (LayerNorm): Layer normalization applied after embedding sum.
-        dropout (nn.Dropout): Dropout layer for regularization.
-    """
+    """Word + learned position + token-type embeddings with LayerNorm and dropout."""
 
     def __init__(
         self,
         config: RobertaConfig,
-        dtype: jnp.dtype = jnp.float32,  # the dtype of the computation
+        dtype: jnp.dtype = jnp.float32,
         param_dtype: jnp.dtype = jnp.float32,
         precision: lax.Precision | None = None,
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa embeddings layer.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.float32.
-            param_dtype: Data type for parameters. Defaults to jnp.float32.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
-        with self.assign_layer_stage(0, total_layers=self.config.num_hidden_layers):
-            self.word_embeddings = Embed(
-                num_embeddings=self.config.vocab_size,
-                features=self.config.hidden_size,
-                embedding_init=jax.nn.initializers.normal(stddev=self.config.initializer_range),
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-        with self.assign_layer_stage(0, total_layers=self.config.num_hidden_layers):
-            self.position_embeddings = Embed(
-                num_embeddings=self.config.max_position_embeddings,
-                features=self.config.hidden_size,
-                embedding_init=jax.nn.initializers.normal(stddev=self.config.initializer_range),
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-        with self.assign_layer_stage(0, total_layers=self.config.num_hidden_layers):
-            self.token_type_embeddings = Embed(
-                num_embeddings=self.config.type_vocab_size,
-                features=self.config.hidden_size,
-                embedding_init=jax.nn.initializers.normal(stddev=self.config.initializer_range),
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-        with self.assign_layer_stage(0, total_layers=self.config.num_hidden_layers):
-            self.LayerNorm = LayerNorm(
-                self.config.hidden_size,
-                epsilon=self.config.layer_norm_eps,
-                param_dtype=param_dtype,
-                dtype=dtype,
-                rngs=rngs,
-            )
-        self.dropout = nn.Dropout(
-            rate=self.config.hidden_dropout_prob,
-            rngs=rngs,
+        init = jax.nn.initializers.normal(stddev=config.initializer_range)
+        embed_kwargs = dict(
+            features=config.hidden_size, embedding_init=init, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
+        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
+            self.word_embeddings = Embed(num_embeddings=config.vocab_size, **embed_kwargs)
+            self.position_embeddings = Embed(num_embeddings=config.max_position_embeddings, **embed_kwargs)
+            self.token_type_embeddings = Embed(num_embeddings=config.type_vocab_size, **embed_kwargs)
+            self.LayerNorm = LayerNorm(
+                config.hidden_size, epsilon=config.layer_norm_eps, param_dtype=param_dtype, dtype=dtype, rngs=rngs
+            )
+        self.dropout = nn.Dropout(rate=config.hidden_dropout_prob, rngs=rngs)
 
-    def forward(
-        self,
-        input_ids,
-        token_type_ids,
-        position_ids,
-        attention_mask,
-    ):
-        """Forward pass of the RobertaEmbeddings layer.
-
-        Computes the combined embeddings by summing word, position, and token type
-        embeddings, then applies layer normalization and dropout.
-
-        Args:
-            input_ids (Array): Input token IDs of shape (batch_size, sequence_length).
-            token_type_ids (Array): Token type IDs of shape (batch_size, sequence_length)
-                for distinguishing different segments (e.g., sentence A vs B).
-            position_ids (Array): Position IDs of shape (batch_size, sequence_length)
-                for positional encoding.
-            attention_mask (Array): Attention mask of shape (batch_size, sequence_length)
-                indicating which tokens to attend to.
-
-        Returns:
-            Array: Combined embeddings of shape (batch_size, sequence_length, hidden_size)
-                after layer normalization and dropout.
-        """
-        inputs_embeds = self.word_embeddings(input_ids.astype("i4"))
-        position_embeds = self.position_embeddings(position_ids.astype("i4"))
-        token_type_embeddings = self.token_type_embeddings(token_type_ids.astype("i4"))
-
-        hidden_states = checkpoint_name(inputs_embeds + token_type_embeddings + position_embeds, "embeddings")
-
-        hidden_states = self.LayerNorm(hidden_states)
-        hidden_states = self.dropout(hidden_states)
-        return hidden_states
+    def forward(self, input_ids, token_type_ids, position_ids, attention_mask):
+        """Sum word, position, and token-type embeddings, then apply LayerNorm and dropout."""
+        del attention_mask
+        hidden_states = checkpoint_name(
+            self.word_embeddings(input_ids.astype("i4"))
+            + self.token_type_embeddings(token_type_ids.astype("i4"))
+            + self.position_embeddings(position_ids.astype("i4")),
+            "embeddings",
+        )
+        return self.dropout(self.LayerNorm(hidden_states))
 
 
 class RobertaSelfAttention(AttentionModule):
-    """Multi-head self-attention module for RoBERTa.
-
-    This module implements the standard multi-head self-attention mechanism used
-    throughout RoBERTa encoder layers. It supports both self-attention and
-    cross-attention configurations.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        causal (bool): Whether to apply causal (unidirectional) attention masking.
-            Defaults to False for bidirectional attention.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        head_dim (int): Dimension of each attention head.
-        attention_performer (FlexibleAttentionModule): Module for computing attention.
-        query (ColumnParallelLinear): Query projection layer.
-        key (ColumnParallelLinear): Key projection layer.
-        value (ColumnParallelLinear): Value projection layer.
-    """
+    """Multi-head self-attention / cross-attention module for RoBERTa."""
 
     def __init__(
         self,
@@ -222,84 +115,39 @@ class RobertaSelfAttention(AttentionModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa self-attention module.
-
-        Args:
-            config: RoBERTa model configuration.
-            causal: Whether to apply causal (unidirectional) masking. Defaults to False.
-            dtype: Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-
-        Raises:
-            ValueError: If hidden_size is not divisible by num_attention_heads.
-        """
         super().__init__(config)
         self.causal = causal
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         self.rngs = rngs
-        self.head_dim = self.config.hidden_size // self.config.num_attention_heads
-        if self.config.hidden_size % self.config.num_attention_heads != 0:
+        self.head_dim = config.hidden_size // config.num_attention_heads
+        if config.hidden_size % config.num_attention_heads != 0:
             raise ValueError(
-                "`config.hidden_size`: {self.config.hidden_size} has to be a multiple of `config.num_attention_heads` "
-                "                   : {self.config.num_attention_heads}"
+                f"`config.hidden_size`: {config.hidden_size} has to be a multiple of `config.num_attention_heads`: "
+                f"{config.num_attention_heads}"
             )
         self.attention_performer = FlexibleAttentionModule(
             rngs=rngs,
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
-            dropout_prob=self.config.attention_probs_dropout_prob,
-            requires_cache=False,  # RoBERTa is encoder-only, doesn't need KV cache
+            dropout_prob=config.attention_probs_dropout_prob,
+            requires_cache=False,
         )
-        self.query = ColumnParallelLinear(
-            self.config.hidden_size,
-            self.config.hidden_size,
+        proj_kwargs = dict(
             dtype=dtype,
             param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             rngs=rngs,
         )
-        self.key = ColumnParallelLinear(
-            self.config.hidden_size,
-            self.config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
-            rngs=rngs,
-        )
-        self.value = ColumnParallelLinear(
-            self.config.hidden_size,
-            self.config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
-            rngs=rngs,
-        )
+        self.query = ColumnParallelLinear(config.hidden_size, config.hidden_size, **proj_kwargs)
+        self.key = ColumnParallelLinear(config.hidden_size, config.hidden_size, **proj_kwargs)
+        self.value = ColumnParallelLinear(config.hidden_size, config.hidden_size, **proj_kwargs)
 
     def _split_heads(self, hidden_states):
-        """Splits the hidden states into multiple attention heads.
-
-        Args:
-            hidden_states (Array): Hidden states of shape (batch, seq_len, hidden_size).
-
-        Returns:
-            Array: Reshaped states of shape (batch, seq_len, num_heads, head_dim).
-        """
         return hidden_states.reshape((*hidden_states.shape[:2], self.config.num_attention_heads, self.head_dim))
 
     def _merge_heads(self, hidden_states):
-        """
-        Merges the attention heads into a single hidden state tensor.
-
-        Args:
-            hidden_states (Array): The hidden states with separate head dimensions.
-
-        Returns:
-            Array: The hidden states with merged head dimensions.
-        """
         return hidden_states.reshape((*hidden_states.shape[:2], self.config.hidden_size))
 
     def forward(
@@ -313,54 +161,16 @@ class RobertaSelfAttention(AttentionModule):
         key_value_states: Float[Array, "batch seq_len hidden_dim"] | None = None,
         output_attentions: bool = False,
     ):
-        """Forward pass of the RobertaSelfAttention module.
-
-        Computes multi-head self-attention (or cross-attention if key_value_states
-        is provided) on the input hidden states.
-
-        Args:
-            hidden_states (Array): Input hidden states of shape (batch, seq_len, hidden_dim).
-            mask_info (MaskInfo, optional): Pre-computed mask information for attention.
-            layer_head_mask (Array, optional): Mask for individual attention heads of shape
-                (num_heads,). Used to selectively disable specific heads.
-            mode (RUNTIME_MODE_TYPES): Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER).
-            cache_view (TransformerCacheView | RaggedPagesCacheView, optional): Cache view
-                for key/value states in autoregressive generation.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata, optional): Metadata
-                for cache handling.
-            key_value_states (Array, optional): Key/value states for cross-attention.
-                If provided, performs cross-attention instead of self-attention.
-            output_attentions (bool): Whether to return attention weights.
-
-        Returns:
-            AttentionLayerOutput: Named tuple containing:
-                - attention_output: Attention output of shape (batch, seq_len, hidden_dim)
-                - attention_weight: Attention weights if output_attentions=True, else None
-                - cache_view: Updated cache view
-        """
+        """Compute multi-head self-attention or cross-attention."""
         is_cross_attention = key_value_states is not None
+        kv_source = key_value_states if is_cross_attention else hidden_states
 
-        query_states = checkpoint_name(self.query(hidden_states), "attn_query")
-        if is_cross_attention:
-            key_states = checkpoint_name(self.key(key_value_states), "attn_key")
-            value_states = checkpoint_name(self.value(key_value_states), "attn_value")
-        else:
-            key_states = checkpoint_name(self.key(hidden_states), "attn_key")
-            value_states = checkpoint_name(self.value(hidden_states), "attn_value")
-
-        query_states = self._split_heads(query_states)
-        key_states = self._split_heads(key_states)
-        value_states = self._split_heads(value_states)
+        query_states = self._split_heads(checkpoint_name(self.query(hidden_states), "attn_query"))
+        key_states = self._split_heads(checkpoint_name(self.key(kv_source), "attn_key"))
+        value_states = self._split_heads(checkpoint_name(self.value(kv_source), "attn_value"))
         query_states, key_states, value_states = self.apply_qkv_shardings(query_states, key_states, value_states)
 
-        (
-            key_states,
-            value_states,
-            mask_info,
-            init_attention_bias,
-            cache_view,
-            cache_metadata,
-        ) = self.concatenate(
+        key_states, value_states, mask_info, init_attention_bias, cache_view, cache_metadata = self.concatenate(
             query=query_states,
             key=key_states,
             value=value_states,
@@ -394,7 +204,6 @@ class RobertaSelfAttention(AttentionModule):
         attn_output = checkpoint_name(
             self.shard_attention_prod(attn_output.reshape((*attn_output.shape[:2], -1))), "attn_output"
         )
-
         return AttentionLayerOutput(
             attention_output=attn_output,
             attention_weight=attn_weights if output_attentions else None,
@@ -403,20 +212,7 @@ class RobertaSelfAttention(AttentionModule):
 
 
 class RobertaSelfOutput(spx.Module):
-    """Output projection layer following RoBERTa self-attention.
-
-    This module applies a dense projection, dropout, and residual connection
-    with layer normalization after the self-attention operation.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        dense (RowParallelLinear): Dense projection layer.
-        LayerNorm (LayerNorm): Layer normalization for residual connection.
-        dropout (nn.Dropout): Dropout layer for regularization.
-    """
+    """Post-attention dense projection, dropout, and residual LayerNorm."""
 
     def __init__(
         self,
@@ -427,71 +223,31 @@ class RobertaSelfOutput(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa self-output projection layer.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         self.dense = RowParallelLinear(
-            self.config.hidden_size,
-            self.config.hidden_size,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
+            config.hidden_size,
+            config.hidden_size,
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
         )
         self.LayerNorm = LayerNorm(
-            self.config.hidden_size,
-            epsilon=self.config.layer_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
+            config.hidden_size, epsilon=config.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
-        self.dropout = nn.Dropout(rate=self.config.hidden_dropout_prob, rngs=rngs)
+        self.dropout = nn.Dropout(rate=config.hidden_dropout_prob, rngs=rngs)
 
     def forward(self, hidden_states, input_tensor):
-        """Forward pass of the RobertaSelfOutput layer.
-
-        Args:
-            hidden_states (Array): Output from the self-attention layer of shape
-                (batch, seq_len, hidden_dim).
-            input_tensor (Array): Original input to the attention block for residual
-                connection of shape (batch, seq_len, hidden_dim).
-
-        Returns:
-            Array: Output hidden states of shape (batch, seq_len, hidden_dim) after
-                projection, dropout, and layer normalization with residual connection.
-        """
-        hidden_states = checkpoint_name(self.dense(hidden_states), "attn_dense")
-        hidden_states = self.dropout(hidden_states)
-        hidden_states = checkpoint_name(self.LayerNorm(hidden_states + input_tensor), "residual")
-        return hidden_states
+        hidden_states = self.dropout(checkpoint_name(self.dense(hidden_states), "attn_dense"))
+        return checkpoint_name(self.LayerNorm(hidden_states + input_tensor), "residual")
 
 
 class RobertaAttention(spx.Module):
-    """Full attention module combining self-attention and output projection.
-
-    This module wraps the self-attention mechanism and its output projection,
-    providing the complete attention sub-layer used in each RoBERTa encoder layer.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        causal (bool): Whether to apply causal attention masking.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        self (RobertaSelfAttention): Self-attention module.
-        output (RobertaSelfOutput): Output projection module.
-    """
+    """Attention sub-layer combining :class:`RobertaSelfAttention` and :class:`RobertaSelfOutput`."""
 
     def __init__(
         self,
@@ -503,36 +259,14 @@ class RobertaAttention(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa attention module.
-
-        Args:
-            config: RoBERTa model configuration.
-            causal: Whether to apply causal masking. Defaults to False.
-            dtype: Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.causal = causal
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
-        self.self = RobertaSelfAttention(
-            config=config,
-            causal=causal,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.output = RobertaSelfOutput(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        common = dict(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.self = RobertaSelfAttention(causal=causal, **common)
+        self.output = RobertaSelfOutput(**common)
 
     def forward(
         self,
@@ -545,24 +279,6 @@ class RobertaAttention(spx.Module):
         key_value_states=None,
         output_attentions: bool = False,
     ):
-        """Forward pass of the RobertaAttention module.
-
-        Args:
-            hidden_states (Array): Input hidden states of shape (batch, seq_len, hidden_dim).
-            mask_info (MaskInfo, optional): Pre-computed mask information for attention.
-            layer_head_mask (Array): Mask for individual attention heads.
-            mode (RUNTIME_MODE_TYPES): Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER).
-            cache_view (TransformerCacheView | RaggedPagesCacheView, optional): Cache view
-                for key/value states.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata, optional): Metadata
-                for cache handling.
-            key_value_states (Array, optional): Key/value states for cross-attention.
-            output_attentions (bool): Whether to return attention weights.
-
-        Returns:
-            AttentionLayerOutput: Output containing attention results with residual connection
-                and layer normalization applied.
-        """
         attn_outputs = self.self(
             hidden_states=hidden_states,
             mask_info=mask_info,
@@ -573,27 +289,11 @@ class RobertaAttention(spx.Module):
             key_value_states=key_value_states,
             output_attentions=output_attentions,
         )
-
-        hidden_states = self.output(attn_outputs.attention_output, hidden_states)
-
-        return attn_outputs.replace(attention_output=hidden_states)
+        return attn_outputs.replace(attention_output=self.output(attn_outputs.attention_output, hidden_states))
 
 
 class RobertaIntermediate(spx.Module):
-    """Intermediate (up-projection) layer of the RoBERTa feed-forward network.
-
-    This module implements the first dense layer of the two-layer MLP used
-    in each RoBERTa encoder layer, expanding the hidden dimension to the
-    intermediate size and applying an activation function.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        dense (ColumnParallelLinear): Dense layer projecting to intermediate size.
-        activation (callable): Activation function (typically GELU).
-    """
+    """MLP up-projection and activation for a RoBERTa layer."""
 
     def __init__(
         self,
@@ -604,64 +304,29 @@ class RobertaIntermediate(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa intermediate (up-projection) layer.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         self.dense = ColumnParallelLinear(
-            self.config.hidden_size,
-            self.config.intermediate_size,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
+            config.hidden_size,
+            config.intermediate_size,
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
         )
-        self.activation = ACT2FN[self.config.hidden_act]
+        self.activation = ACT2FN[config.hidden_act]
 
     def forward(
         self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
     ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Forward pass of the RobertaIntermediate layer.
-
-        Args:
-            hidden_states (Array): Input hidden states of shape
-                (batch, seq_len, hidden_dim).
-
-        Returns:
-            Array: Intermediate hidden states of shape (batch, seq_len, intermediate_size)
-                after dense projection and activation.
-        """
-        hidden_states = checkpoint_name(self.dense(hidden_states), "mlp_up")
-        hidden_states = checkpoint_name(self.activation(hidden_states), "mlp_gate")
-        return hidden_states
+        return checkpoint_name(self.activation(checkpoint_name(self.dense(hidden_states), "mlp_up")), "mlp_gate")
 
 
 class RobertaOutput(spx.Module):
-    """Output (down-projection) layer of the RoBERTa feed-forward network.
-
-    This module implements the second dense layer of the two-layer MLP,
-    projecting back from intermediate size to hidden size. Includes dropout
-    for regularization and layer normalization with residual connection.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        dense (RowParallelLinear): Dense layer projecting back to hidden size.
-        dropout (nn.Dropout): Dropout layer for regularization.
-        LayerNorm (LayerNorm): Layer normalization for residual connection.
-    """
+    """MLP down-projection, dropout, and residual LayerNorm for a RoBERTa layer."""
 
     def __init__(
         self,
@@ -672,77 +337,31 @@ class RobertaOutput(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa output (down-projection) layer.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         self.dense = RowParallelLinear(
-            self.config.intermediate_size,
-            self.config.hidden_size,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
+            config.intermediate_size,
+            config.hidden_size,
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
         )
-        self.dropout = nn.Dropout(
-            rate=self.config.hidden_dropout_prob,
-            rngs=rngs,
-        )
+        self.dropout = nn.Dropout(rate=config.hidden_dropout_prob, rngs=rngs)
         self.LayerNorm = LayerNorm(
-            self.config.hidden_size,
-            epsilon=self.config.layer_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
+            config.hidden_size, epsilon=config.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
 
     def forward(self, hidden_states, attention_output):
-        """Forward pass of the RobertaOutput layer.
-
-        Args:
-            hidden_states (Array): Intermediate hidden states from RobertaIntermediate
-                of shape (batch, seq_len, intermediate_size).
-            attention_output (Array): Output from the attention sub-layer for residual
-                connection of shape (batch, seq_len, hidden_dim).
-
-        Returns:
-            Array: Output hidden states of shape (batch, seq_len, hidden_dim) after
-                down-projection, dropout, and layer normalization with residual.
-        """
-        hidden_states = checkpoint_name(self.dense(hidden_states), "mlp_down")
-        hidden_states = self.dropout(hidden_states)
-        hidden_states = checkpoint_name(self.LayerNorm(hidden_states + attention_output), "layer_output")
-        return hidden_states
+        hidden_states = self.dropout(checkpoint_name(self.dense(hidden_states), "mlp_down"))
+        return checkpoint_name(self.LayerNorm(hidden_states + attention_output), "layer_output")
 
 
 class RobertaLayer(spx.Module):
-    """Single RoBERTa transformer encoder layer.
-
-    This module represents a complete encoder layer in the RoBERTa model,
-    containing self-attention, optional cross-attention, and feed-forward
-    sub-layers with residual connections and layer normalization.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        attention (RobertaAttention): Self-attention sub-layer.
-        intermediate (RobertaIntermediate): MLP up-projection sub-layer.
-        output (RobertaOutput): MLP down-projection sub-layer.
-        crossattention (RobertaAttention, optional): Cross-attention sub-layer
-            for encoder-decoder configurations.
-    """
+    """Single RoBERTa transformer block (self-attention, optional cross-attention, FFN)."""
 
     def __init__(
         self,
@@ -753,50 +372,16 @@ class RobertaLayer(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize a single RoBERTa encoder layer.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
-        self.attention = RobertaAttention(
-            config=config,
-            causal=config.is_decoder,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.intermediate = RobertaIntermediate(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.output = RobertaOutput(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        if self.config.add_cross_attention:
-            self.crossattention = RobertaAttention(
-                config=config,
-                causal=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
+        common = dict(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.attention = RobertaAttention(causal=config.is_decoder, **common)
+        self.intermediate = RobertaIntermediate(**common)
+        self.output = RobertaOutput(**common)
+        if config.add_cross_attention:
+            self.crossattention = RobertaAttention(causal=False, **common)
 
     def forward(
         self,
@@ -810,33 +395,7 @@ class RobertaLayer(spx.Module):
         encoder_mask_info: MaskInfo | None = None,
         output_attentions: bool = False,
     ):
-        """Forward pass of a single RobertaLayer.
-
-        Processes input through self-attention, optional cross-attention (if
-        encoder_hidden_states provided), and feed-forward sub-layers.
-
-        Args:
-            hidden_states (Array): Input hidden states of shape (batch, seq_len, hidden_dim).
-            mask_info (MaskInfo, optional): Pre-computed mask information for self-attention.
-            layer_head_mask (Array): Mask for individual attention heads.
-            mode (RUNTIME_MODE_TYPES): Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER).
-            cache_view (TransformerCacheView | RaggedPagesCacheView, optional): Cache view
-                for key/value states.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata, optional): Metadata
-                for cache handling.
-            encoder_hidden_states (Array, optional): Hidden states from encoder for
-                cross-attention in encoder-decoder configurations.
-            encoder_mask_info (MaskInfo, optional): Mask information for encoder states.
-            output_attentions (bool): Whether to return attention weights.
-
-        Returns:
-            DecoderLayerOutput: Named tuple containing:
-                - hidden_states: Output hidden states of shape (batch, seq_len, hidden_dim)
-                - attention_weight: Self-attention weights if output_attentions=True
-                - cross_attention: Cross-attention weights if encoder_hidden_states provided
-                  and output_attentions=True
-                - cache_view: Updated cache view
-        """
+        """Run self-attention, optional cross-attention, and feed-forward block."""
         attention_outputs = self.attention(
             hidden_states=hidden_states,
             mask_info=mask_info,
@@ -854,14 +413,12 @@ class RobertaLayer(spx.Module):
                 hidden_states=attention_output,
                 mask_info=encoder_mask_info,
                 layer_head_mask=layer_head_mask,
-                cache_view=None,  # Cross-attention typically doesn't use cache
+                cache_view=None,
                 mode=mode,
                 cache_metadata=None,
                 key_value_states=encoder_hidden_states,
                 output_attentions=output_attentions,
             )
-            # HF feeds the cross-attention output (not the self-attention
-            # output) into the feed-forward block.
             attention_output = cross_attention_outputs.attention_output
             cross_attention = cross_attention_outputs.attention_weight
 
@@ -872,8 +429,7 @@ class RobertaLayer(spx.Module):
                 self.config.scan_mlp_chunk_size,
             )
         else:
-            hidden_states = self.intermediate(attention_output)
-            hidden_states = self.output(hidden_states, attention_output)
+            hidden_states = self.output(self.intermediate(attention_output), attention_output)
 
         return DecoderLayerOutput(
             hidden_states=hidden_states,
@@ -884,19 +440,7 @@ class RobertaLayer(spx.Module):
 
 
 class RobertaEncoder(EasyDeLLayerStackMixin, spx.Module):
-    """Stack of RoBERTa encoder layers.
-
-    This module contains the stack of transformer encoder layers that form
-    the core of the RoBERTa model. Supports gradient checkpointing for
-    memory-efficient training of deep models.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        layer (list[RobertaLayer]): List of encoder layers.
-    """
+    """Stack of RoBERTa transformer layers with scan and pipeline-stage support."""
 
     def __init__(
         self,
@@ -907,37 +451,21 @@ class RobertaEncoder(EasyDeLLayerStackMixin, spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the RoBERTa encoder layer stack.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
-        block = RobertaLayer
         block = auto_remat(
-            block,
+            RobertaLayer,
             policy=config.gradient_checkpointing,
             save_names=config.gradient_checkpointing_targets,
             exclude_names=config.gradient_checkpointing_targets,
         )
         self.layer = nn.ModuleList([])
-        for _ in range(config.num_hidden_layers):
-            with self.assign_layer_stage(_, total_layers=config.num_hidden_layers):
+        for i in range(config.num_hidden_layers):
+            with self.assign_layer_stage(i, total_layers=config.num_hidden_layers):
                 self.layer.append(
-                    block(
-                        config=config,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
+                    block(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
                 )
 
     def forward(
@@ -953,58 +481,21 @@ class RobertaEncoder(EasyDeLLayerStackMixin, spx.Module):
         output_attentions: bool = False,
         output_hidden_states: bool = False,
     ):
-        """Forward pass through all RoBERTa encoder layers.
-
-        Processes input through the full stack of encoder layers, optionally
-        collecting intermediate hidden states and attention weights.
-
-        Args:
-            hidden_states (Array): Input hidden states from embeddings of shape
-                (batch, seq_len, hidden_dim).
-            mask_info (MaskInfo, optional): Pre-computed mask information for attention.
-            head_mask (Array): Mask for attention heads with shape (num_layers, num_heads).
-            mode (RUNTIME_MODE_TYPES): Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER).
-            encoder_hidden_states (Array, optional): Hidden states from encoder for
-                cross-attention in encoder-decoder configurations.
-            encoder_mask_info (MaskInfo, optional): Mask information for encoder states.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache, optional):
-                Cached key/value states for efficient autoregressive generation.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata, optional): Metadata
-                for cache handling.
-            output_attentions (bool): Whether to return attention weights from all layers.
-            output_hidden_states (bool): Whether to return hidden states from all layers.
-
-        Returns:
-            BaseModelOutputWithPastAndCrossAttentions: Named tuple containing:
-                - last_hidden_state: Final layer output of shape (batch, seq_len, hidden_dim)
-                - past_key_values: Updated cache for next generation step
-                - hidden_states: Tuple of all layer outputs if output_hidden_states=True
-                - attentions: Tuple of attention weights if output_attentions=True
-                - cross_attentions: Tuple of cross-attention weights if output_attentions=True
-                  and encoder_hidden_states is provided
-
-        Raises:
-            ValueError: If head_mask has incorrect number of layers specified.
-        """
+        """Run all RoBERTa encoder layers."""
         all_attentions = () if output_attentions else None
         all_hidden_states = () if output_hidden_states else None
         all_cross_attentions = () if (output_attentions and encoder_hidden_states is not None) else None
 
-        if head_mask is not None:
-            if head_mask.shape[0] != (len(self.layer)):
-                raise ValueError(
-                    f"The head_mask should be specified for {len(self.layer)} layer, but it is for                  "
-                    f"       {head_mask.shape[0]}."
-                )
+        if head_mask is not None and head_mask.shape[0] != len(self.layer):
+            raise ValueError(
+                f"The head_mask should be specified for {len(self.layer)} layer, but it is for {head_mask.shape[0]}."
+            )
         if past_key_values is None:
             past_key_values = TransformerCache.init_empty(len(self.layer))
 
         views = past_key_values.views if past_key_values is not None else None
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-        # Cross-attention aggregation grows a python tuple per layer and
-        # ``head_mask`` is indexed per layer at the python level — both force
-        # the trace path.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,
@@ -1015,21 +506,12 @@ class RobertaEncoder(EasyDeLLayerStackMixin, spx.Module):
         cache_views = views if trace_layers else None
 
         def _layer_loop(layer, carry):
-            """Apply a single encoder layer inside the layer-stack scan.
-
-            Body of ``self.layer.scan``; carries ``(hidden_states,
-            cache_views, all_hidden_states, all_attentions,
-            all_cross_attentions, layer_index)``, optionally accumulating
-            per-layer hidden states, self-attention weights and
-            cross-attention weights.
-            """
-            hidden_states, cv, all_hidden_states, all_attentions, all_cross_attentions, i = carry
+            hs, cv, all_hs, all_attn, all_cross, i = carry
             if output_hidden_states:
-                all_hidden_states += (hidden_states,)
-
+                all_hs += (hs,)
             with self._layer_stage_context(i, layers=self.layer):
                 layer_outputs = layer(
-                    hidden_states=hidden_states,
+                    hidden_states=hs,
                     mask_info=mask_info,
                     layer_head_mask=head_mask[i] if head_mask is not None else None,
                     mode=mode,
@@ -1039,24 +521,15 @@ class RobertaEncoder(EasyDeLLayerStackMixin, spx.Module):
                     encoder_mask_info=encoder_mask_info,
                     output_attentions=output_attentions,
                 )
-
-            hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, i, layers=self.layer)
-
+            hs = self._mark_layer_stage_boundary(layer_outputs.hidden_states, i, layers=self.layer)
             if output_attentions:
-                all_attentions += (layer_outputs.attention_weight,)
-
+                all_attn += (layer_outputs.attention_weight,)
             cv = self._layer_cache_view_update(
-                cv,
-                i,
-                layer_outputs.cache_view,
-                enabled=trace_layers,
-                cache=past_key_values,
+                cv, i, layer_outputs.cache_view, enabled=trace_layers, cache=past_key_values
             )
-
             if output_attentions and encoder_hidden_states is not None:
-                all_cross_attentions += (layer_outputs.cross_attention,)
-
-            return hidden_states, cv, all_hidden_states, all_attentions, all_cross_attentions, i + 1
+                all_cross += (layer_outputs.cross_attention,)
+            return hs, cv, all_hs, all_attn, all_cross, i + 1
 
         hidden_states, _, all_hidden_states, all_attentions, all_cross_attentions, _ = self.layer.scan(
             _layer_loop,
@@ -1077,19 +550,7 @@ class RobertaEncoder(EasyDeLLayerStackMixin, spx.Module):
 
 
 class RobertaPooler(spx.Module):
-    """Pooling layer for sequence-level representations.
-
-    This module extracts the representation of the first token ([CLS] token)
-    and projects it through a dense layer with tanh activation, producing
-    a fixed-size vector for sequence classification tasks.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        dense (RowParallelLinear): Dense projection layer for pooled output.
-    """
+    """Sequence pooler projecting the first (``[CLS]``) token through dense + tanh."""
 
     def __init__(
         self,
@@ -1100,67 +561,26 @@ class RobertaPooler(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa pooler layer.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         self.dense = RowParallelLinear(
-            self.config.hidden_size,
-            self.config.hidden_size,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
+            config.hidden_size,
+            config.hidden_size,
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
         )
 
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Forward pass of the RobertaPooler layer.
-
-        Extracts the first token representation and applies dense projection
-        with tanh activation.
-
-        Args:
-            hidden_states (Array): Hidden states from encoder of shape
-                (batch, seq_len, hidden_dim).
-
-        Returns:
-            Array: Pooled output of shape (batch, hidden_dim) representing
-                the sequence-level encoding.
-        """
-        cls_hidden_state = hidden_states[:, 0]
-        cls_hidden_state = self.dense(cls_hidden_state)
-        return jax.nn.tanh(cls_hidden_state)
+    def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]):
+        return jax.nn.tanh(self.dense(hidden_states[:, 0]))
 
 
 class RobertaLMHead(spx.Module):
-    """Language modeling head for masked language modeling.
-
-    This module implements the prediction head for masked language modeling (MLM)
-    tasks on top of RoBERTa. It consists of a dense layer, GELU activation,
-    layer normalization, and a decoder layer projecting to vocabulary size.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        dense (RowParallelLinear): Dense transformation layer.
-        layer_norm (LayerNorm): Layer normalization.
-        decoder (RowParallelLinear): Projection layer to vocabulary size.
-        bias (ArrayParam): Output bias for vocabulary predictions.
-    """
+    """RoBERTa language modeling head (dense -> GELU -> LayerNorm -> decoder + bias)."""
 
     def __init__(
         self,
@@ -1171,126 +591,58 @@ class RobertaLMHead(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa language modeling head.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
+        init = jax.nn.initializers.normal(config.initializer_range)
         self.dense = RowParallelLinear(
-            self.config.hidden_size,
-            self.config.hidden_size,
+            config.hidden_size,
+            config.hidden_size,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
+            kernel_init=init,
             rngs=rngs,
         )
         self.layer_norm = LayerNorm(
-            self.config.hidden_size,
-            epsilon=self.config.layer_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
+            config.hidden_size, epsilon=config.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.decoder = RowParallelLinear(
-            self.config.hidden_size,
-            self.config.vocab_size,
+            config.hidden_size,
+            config.vocab_size,
             dtype=dtype,
             use_bias=False,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
+            kernel_init=init,
             rngs=rngs,
         )
         self.bias = ArrayParam.bound(
-            shape=(self.config.vocab_size,),
-            dtype=self.param_dtype,
-            init_method="zeros",
-            key=rngs.parameters,
+            shape=(config.vocab_size,), dtype=self.param_dtype, init_method="zeros", key=rngs.parameters
         )
+
+    def _apply_head(self, hidden_states, shared_embedding, dense_fn, decoder_fn):
+        hidden_states = self.layer_norm(ACT2FN["gelu"](dense_fn(hidden_states)))
+        hidden_states = decoder_fn(hidden_states, w=shared_embedding.T if shared_embedding is not None else None)
+        return hidden_states + self.bias.astype(self.dtype)
 
     def native_forward(self, hidden_states, shared_embedding=None):
-        """Trace-safe LM-head forward bypassing ``auto_remat`` wrappers.
-
-        Args:
-            hidden_states (Array): Hidden states from encoder of shape
-                (batch, seq_len, hidden_dim).
-            shared_embedding (Array, optional): Shared embedding weights for
-                weight tying. If provided, uses transposed embeddings as decoder weights.
-
-        Returns:
-            Array: Vocabulary logits of shape (batch, seq_len, vocab_size).
-        """
-        dense_forward = getattr(self.dense, "native_forward", self.dense)
-        decoder_forward = getattr(self.decoder, "native_forward", self.decoder)
-        hidden_states = dense_forward(hidden_states)
-        hidden_states = ACT2FN["gelu"](hidden_states)
-        hidden_states = self.layer_norm(hidden_states)
-        hidden_states = decoder_forward(
+        """Trace-safe LM-head forward bypassing ``auto_remat`` wrappers."""
+        return self._apply_head(
             hidden_states,
-            w=shared_embedding.T if shared_embedding is not None else None,
+            shared_embedding,
+            getattr(self.dense, "native_forward", self.dense),
+            getattr(self.decoder, "native_forward", self.decoder),
         )
-        bias = self.bias.astype(self.dtype)
-        hidden_states += bias
-        return hidden_states
 
     def forward(self, hidden_states, shared_embedding=None):
-        """Forward pass of the RobertaLMHead.
-
-        Transforms hidden states through dense layer, GELU activation,
-        layer normalization, and decoder projection to produce vocabulary logits.
-
-        Args:
-            hidden_states (Array): Hidden states from encoder of shape
-                (batch, seq_len, hidden_dim).
-            shared_embedding (Array, optional): Shared embedding weights for
-                weight tying. If provided, uses transposed embeddings as decoder weights.
-
-        Returns:
-            Array: Vocabulary logits of shape (batch, seq_len, vocab_size).
-        """
-        hidden_states = self.dense(hidden_states)
-        hidden_states = ACT2FN["gelu"](hidden_states)
-        hidden_states = self.layer_norm(hidden_states)
-
-        # Tied weights are passed read-only as the kernel override: assigning
-        # decoder.weight.value here mutates parameters under a transform
-        # (IllegalMutationError), matching the apply_lm_head tied-head pattern.
-        hidden_states = self.decoder(
-            hidden_states,
-            w=shared_embedding.T if shared_embedding is not None else None,
-        )
-
-        bias = self.bias.astype(self.dtype)
-        hidden_states += bias
-        return hidden_states
+        """Project hidden states to vocabulary logits."""
+        return self._apply_head(hidden_states, shared_embedding, self.dense, self.decoder)
 
 
 class RobertaClassificationHead(spx.Module):
-    """Classification head for sequence-level classification tasks.
-
-    This module implements the classification head used for sequence
-    classification tasks like sentiment analysis. It takes the [CLS] token
-    representation and applies dropout, dense layer, tanh activation,
-    another dropout, and final projection to class logits.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        dense (RowParallelLinear): Hidden layer projection.
-        dropout (nn.Dropout): Dropout for regularization.
-        out_proj (RowParallelLinear): Output projection to number of labels.
-    """
+    """Sequence classification head over the ``[CLS]`` token."""
 
     def __init__(
         self,
@@ -1301,142 +653,41 @@ class RobertaClassificationHead(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa classification head.
-
-        Args:
-            config: RoBERTa model configuration with num_labels attribute.
-            dtype: Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
-        self.dense = RowParallelLinear(
-            self.config.hidden_size,
-            self.config.hidden_size,
-            dtype=dtype,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        classifier_dropout = (
-            self.config.classifier_dropout
-            if self.config.classifier_dropout is not None
-            else self.config.hidden_dropout_prob
-        )
-        self.dropout = nn.Dropout(
-            rate=classifier_dropout,
-            rngs=rngs,
-        )
-        self.out_proj = RowParallelLinear(
-            self.config.hidden_size,
-            self.config.num_labels,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=jax.nn.initializers.normal(self.config.initializer_range),
-            rngs=rngs,
-        )
+        init = jax.nn.initializers.normal(config.initializer_range)
+        proj_kwargs = dict(dtype=dtype, param_dtype=param_dtype, precision=precision, kernel_init=init, rngs=rngs)
+        self.dense = RowParallelLinear(config.hidden_size, config.hidden_size, **proj_kwargs)
+        dropout_rate = config.classifier_dropout if config.classifier_dropout is not None else config.hidden_dropout_prob
+        self.dropout = nn.Dropout(rate=dropout_rate, rngs=rngs)
+        self.out_proj = RowParallelLinear(config.hidden_size, config.num_labels, **proj_kwargs)
 
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Forward pass of the RobertaClassificationHead.
-
-        Extracts [CLS] token, applies transformations, and projects to class logits.
-
-        Args:
-            hidden_states (Array): Hidden states from encoder of shape
-                (batch, seq_len, hidden_dim).
-
-        Returns:
-            Array: Classification logits of shape (batch, num_labels).
-        """
-        hidden_states = hidden_states[:, 0, :]
-        hidden_states = self.dropout(hidden_states)
-        hidden_states = self.dense(hidden_states)
-        hidden_states = jax.nn.tanh(hidden_states)
-        hidden_states = self.dropout(hidden_states)
-        hidden_states = self.out_proj(hidden_states)
-        return hidden_states
+    def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]):
+        x = self.dropout(jax.nn.tanh(self.dense(self.dropout(hidden_states[:, 0, :]))))
+        return self.out_proj(x)
 
 
 @register_module(TaskType.BASE_MODULE, config=RobertaConfig, model_type="roberta")
 class RobertaModel(EasyDeLBaseModule):
-    """RoBERTa base model implementation.
-
-    This class implements the main RoBERTa encoder architecture, consisting of
-    embedding layers (word, position, and token type), multiple encoder layers,
-    and an optional pooling layer. RoBERTa uses dynamic masking and removes the
-    next sentence prediction objective compared to BERT.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        embeddings (RobertaEmbeddings): Embedding layer for input processing.
-        encoder (RobertaEncoder): Stack of transformer encoder layers.
-        pooler (RobertaPooler, optional): Pooling layer for sequence-level representations.
-        add_pooling_layer (bool): Whether to include the pooling layer.
-    """
+    """RoBERTa base transformer encoder/decoder trunk."""
 
     def __init__(
         self,
         config: RobertaConfig,
-        dtype: jnp.dtype = jnp.float32,  # the dtype of the computation
+        dtype: jnp.dtype = jnp.float32,
         param_dtype: jnp.dtype = jnp.float32,
         precision: lax.Precision | None = None,
         add_pooling_layer: bool = True,
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the RoBERTa base model.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.float32.
-            param_dtype: Data type for parameters. Defaults to jnp.float32.
-            precision: JAX precision setting for operations. Defaults to None.
-            add_pooling_layer: Whether to add a pooling layer on top. Defaults to True.
-            rngs: Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.embeddings = RobertaEmbeddings(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.encoder = RobertaEncoder(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.pooler = (
-            RobertaPooler(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-            if add_pooling_layer
-            else None
-        )
+        super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        common = dict(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.embeddings = RobertaEmbeddings(**common)
+        self.encoder = RobertaEncoder(**common)
+        self.pooler = RobertaPooler(**common) if add_pooling_layer else None
         self.add_pooling_layer = add_pooling_layer
 
     def forward(
@@ -1455,54 +706,13 @@ class RobertaModel(EasyDeLBaseModule):
         cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
         mode: common_types.RUNTIME_MODE_TYPES | None = None,  # type: ignore
     ):
-        """Forward pass through the RoBERTa model.
-
-        Processes input tokens through embeddings, encoder layers, and optional
-        pooling layer. Supports bidirectional encoding and optional cross-attention
-        for encoder-decoder configurations.
-
-        Args:
-            input_ids (Array): Input token IDs of shape (batch_size, sequence_length).
-            attention_mask (Array, optional): Boolean mask of shape (batch_size, sequence_length)
-                indicating which tokens to attend to (True) and which to ignore (False).
-                Auto-generated as all ones if not provided.
-            token_type_ids (Array, optional): Token type IDs of shape (batch_size, sequence_length)
-                for distinguishing segments. Defaults to zeros if not provided.
-            position_ids (Array, optional): Position indices of shape (batch_size, sequence_length).
-                Auto-generated following RoBERTa's scheme if not provided.
-            head_mask (Array, optional): Mask for attention heads with shape (num_layers, num_heads).
-            encoder_hidden_states (Array, optional): Hidden states from encoder for cross-attention.
-            encoder_attention_mask (Array, optional): Mask for encoder hidden states.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache, optional):
-                Cached key/value states for efficient generation.
-            output_attentions (bool): Whether to return attention weights from all layers.
-            output_hidden_states (bool): Whether to return hidden states from all layers.
-            mask_info (MaskInfo, optional): Pre-computed mask information. When given it is used
-                as-is instead of deriving the mask from ``attention_mask``.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata, optional):
-                Metadata for cache handling (including eSurge paged-attention metadata).
-            mode (RUNTIME_MODE_TYPES, optional): Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER).
-                Defaults to ``MODE_TRAIN`` when omitted.
-
-        Returns:
-            BaseModelOutputWithPoolingAndCrossAttentions: Named tuple containing:
-                - last_hidden_state: Final layer output of shape (batch, seq_len, hidden_size)
-                - pooler_output: Pooled [CLS] representation if add_pooling_layer=True
-                - hidden_states: Tuple of all layer outputs if output_hidden_states=True
-                - attentions: Tuple of attention weights if output_attentions=True
-                - cross_attentions: Tuple of cross-attention weights if applicable
-        """
+        """Forward pass through RoBERTa embeddings, encoder stack, and optional pooler."""
         if token_type_ids is None:
             token_type_ids = jnp.zeros_like(input_ids)
-
-        if attention_mask is None:
-            attention_mask = jnp.ones_like(input_ids, dtype=jnp.bool_)
-        else:
-            attention_mask = attention_mask.astype(jnp.bool_)
+        attention_mask = (
+            jnp.ones_like(input_ids, dtype=jnp.bool_) if attention_mask is None else attention_mask.astype(jnp.bool_)
+        )
         if position_ids is None:
-            # Match HuggingFace RoBERTa's `create_position_ids_from_input_ids`:
-            # non-padding tokens (input_ids != padding_idx) count up from
-            # `padding_idx + 1`; padding tokens stay at `padding_idx`.
             padding_idx = getattr(self.config, "pad_token_id", 0) or 0
             not_pad = (input_ids != padding_idx).astype("i4")
             previous_length = 0
@@ -1515,38 +725,22 @@ class RobertaModel(EasyDeLBaseModule):
             )
 
         hidden_states = self.embeddings(
-            input_ids=input_ids,
-            token_type_ids=token_type_ids,
-            position_ids=position_ids,
-            attention_mask=attention_mask,
+            input_ids=input_ids, token_type_ids=token_type_ids, position_ids=position_ids, attention_mask=attention_mask
         )
-
         mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=input_ids,
-            inputs_embeds=hidden_states,
-            attention_mask=attention_mask,
+            mask_info=mask_info, input_ids=input_ids, inputs_embeds=hidden_states, attention_mask=attention_mask
         )
 
         encoder_mask_info = None
         if encoder_hidden_states is not None:
-            batch_size = hidden_states.shape[0]
-            decoder_seq_len = hidden_states.shape[1]
+            batch_size, decoder_seq_len = hidden_states.shape[:2]
             encoder_seq_len = encoder_hidden_states.shape[1]
-
-            # Create cross-attention mask: [batch, decoder_seq, encoder_seq]
-            if encoder_attention_mask is not None:
-                # Broadcast encoder mask to match decoder queries
-                # encoder_attention_mask: [batch, encoder_seq] -> [batch, decoder_seq, encoder_seq]
-                cross_attn_mask = jnp.broadcast_to(
-                    encoder_attention_mask[:, None, :], (batch_size, decoder_seq_len, encoder_seq_len)
-                )
-            else:
-                cross_attn_mask = jnp.ones((batch_size, decoder_seq_len, encoder_seq_len), dtype=jnp.bool_)
-
-            encoder_mask_info = MaskInfo.from_attention_mask(
-                attention_mask=cross_attn_mask[:, None, :, :],
+            cross_attn_mask = (
+                jnp.broadcast_to(encoder_attention_mask[:, None, :], (batch_size, decoder_seq_len, encoder_seq_len))
+                if encoder_attention_mask is not None
+                else jnp.ones((batch_size, decoder_seq_len, encoder_seq_len), dtype=jnp.bool_)
             )
+            encoder_mask_info = MaskInfo.from_attention_mask(attention_mask=cross_attn_mask[:, None, :, :])
 
         outputs = self.encoder(
             hidden_states=hidden_states,
@@ -1560,19 +754,14 @@ class RobertaModel(EasyDeLBaseModule):
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
         )
-        hidden_states = checkpoint_name(outputs.last_hidden_state, "model_output")
-
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            checkpoint_name(outputs.last_hidden_state, "model_output"),
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-
-        pooled = self.pooler(hidden_states) if self.add_pooling_layer else None
-
         return BaseModelOutputWithPoolingAndCrossAttentions(
             last_hidden_state=hidden_states,
-            pooler_output=pooled,
+            pooler_output=self.pooler(hidden_states) if self.add_pooling_layer else None,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             cross_attentions=outputs.cross_attentions,
@@ -1580,74 +769,55 @@ class RobertaModel(EasyDeLBaseModule):
         )
 
     def get_encoder(self):
-        """
-        Returns the encoder part of the model's graph definition.
-        """
         return self
 
     def get_decoder(self):
-        """
-        Returns the decoder part of the model's graph definition.
-        RoBERTa is an encoder-only model.
-        """
         raise NotImplementedError("This is an encoder-only model and does not have a decoder.")
 
     def get_lm_head(self):
-        """
-        Returns the language model head of the module.
-        Base Models don't have a Language Model Head.
-        """
         raise NotImplementedError("The base model does not have a language model head.")
 
     def get_embedding(self):
-        """
-        Returns the embedding layer of the module.
-        """
         return self.embeddings
 
 
+class _RobertaEncoderTaskMixin:
+    """Shared encoder-model accessors for RoBERTa downstream task heads."""
+
+    _no_lm_head_msg: str = "This model does not have a language model head."
+
+    def get_encoder(self):
+        return self.roberta
+
+    def get_decoder(self):
+        raise NotImplementedError("This is an encoder-only model and does not have a decoder.")
+
+    def get_lm_head(self):
+        raise NotImplementedError(self._no_lm_head_msg)
+
+    def get_embedding(self):
+        return self.roberta.get_embedding()
+
+
 @register_module(TaskType.SEQUENCE_CLASSIFICATION, config=RobertaConfig, model_type="roberta")
-class RobertaForSequenceClassification(BaseSequenceClassificationModule[RobertaModel, RobertaConfig]):  # type: ignore
-    """RoBERTa model with a classification head for sequence classification.
+class RobertaForSequenceClassification(
+    _RobertaEncoderTaskMixin, BaseSequenceClassificationModule[RobertaModel, RobertaConfig]
+):  # type: ignore
+    """RoBERTa model with a sequence classification head."""
 
-    This model extends the base RoBERTa model by adding a classification head
-    on top for sequence-level classification tasks such as sentiment analysis,
-    natural language inference, or text categorization.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        roberta (RobertaModel): Base RoBERTa encoder model.
-        classifier (RobertaClassificationHead): Classification head for sequence labels.
-    """
+    _no_lm_head_msg = "This model has a sequence classification head, not a language model head."
 
     def __init__(
         self,
         config: RobertaConfig,
-        dtype: jnp.dtype = jnp.float32,  # the dtype of the computation
+        dtype: jnp.dtype = jnp.float32,
         param_dtype: jnp.dtype = jnp.float32,
         precision: lax.Precision | None = None,
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa for sequence classification.
-
-        Args:
-            config: RoBERTa model configuration with num_labels attribute.
-            dtype: Data type for computation. Defaults to jnp.float32.
-            param_dtype: Data type for parameters. Defaults to jnp.float32.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         roberta = RobertaModel(
-            config=config,
-            dtype=dtype,
-            add_pooling_layer=False,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, dtype=dtype, add_pooling_layer=False, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         BaseTaskModule.__init__(
             self,
@@ -1661,11 +831,7 @@ class RobertaForSequenceClassification(BaseSequenceClassificationModule[RobertaM
             pooling_strategy="first",
         )
         self.classifier = RobertaClassificationHead(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
 
     def forward(
@@ -1678,23 +844,7 @@ class RobertaForSequenceClassification(BaseSequenceClassificationModule[RobertaM
         output_attentions: bool = False,
         output_hidden_states: bool = False,
     ):
-        """Forward pass for sequence classification.
-
-        Args:
-            input_ids (Array): Input token IDs of shape (batch_size, sequence_length).
-            attention_mask (Array, optional): Attention mask of shape (batch_size, sequence_length).
-            token_type_ids (Array, optional): Token type IDs for segment distinction.
-            position_ids (Array, optional): Position indices for positional encoding.
-            head_mask (Array, optional): Mask for attention heads.
-            output_attentions (bool): Whether to return attention weights.
-            output_hidden_states (bool): Whether to return all hidden states.
-
-        Returns:
-            SequenceClassifierOutput: Named tuple containing:
-                - logits: Classification logits of shape (batch, num_labels)
-                - hidden_states: Tuple of hidden states if output_hidden_states=True
-                - attentions: Tuple of attention weights if output_attentions=True
-        """
+        """Forward pass for sequence classification."""
         outputs = self.roberta(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -1704,122 +854,35 @@ class RobertaForSequenceClassification(BaseSequenceClassificationModule[RobertaM
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
         )
-
-        sequence_output = outputs[0]
-        logits = self.classifier(sequence_output)
-
         return SequenceClassifierOutput(
-            logits=logits,
+            logits=self.classifier(outputs[0]),
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
 
-    def get_encoder(self):
-        """Return the underlying RoBERTa transformer encoder.
-
-        Returns:
-            RobertaModel: The encoder stack that produces token hidden
-            states; the classifier consumes only the ``[CLS]``-position
-            output.
-        """
-        return self.roberta
-
-    def get_decoder(self):
-        """RoBERTa is encoder-only — no decoder is available.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("This is an encoder-only model and does not have a decoder.")
-
-    def get_lm_head(self):
-        """No LM head — this wrapper provides a classification head.
-
-        Raises:
-            NotImplementedError: Always. Use
-                :class:`RobertaForMaskedLM` for masked-LM logits.
-        """
-        raise NotImplementedError("This model has a sequence classification head, not a language model head.")
-
-    def get_embedding(self):
-        """Return the RoBERTa word/position/type embedding stack.
-
-        Returns:
-            spx.Module: The embedding module exposed by
-            :meth:`RobertaModel.get_embedding`.
-        """
-        return self.roberta.get_embedding()
-
     def get_task_head(self):
-        """Return the sequence-level classification head.
-
-        Returns:
-            RobertaClassificationHead: The MLP that maps the ``[CLS]``
-            hidden state to ``num_labels`` class logits.
-        """
         return self.classifier
 
 
-class RobertaForMultipleChoice(EasyDeLBaseModule):
-    """RoBERTa model for multiple-choice classification tasks.
+class RobertaForMultipleChoice(_RobertaEncoderTaskMixin, EasyDeLBaseModule):
+    """RoBERTa model for multiple-choice classification tasks."""
 
-    This model extends RoBERTa for multiple-choice tasks where each example
-    has several possible answers. The input is reshaped to process all choices
-    in parallel, and the model outputs a score for each choice.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        roberta (RobertaModel): Base RoBERTa encoder model with pooling.
-        dropout (nn.Dropout): Dropout layer for regularization.
-        classifier (ColumnParallelLinear): Linear layer projecting to single score per choice.
-    """
+    _no_lm_head_msg = "This model has a multiple choice classification head, not a language model head."
 
     def __init__(
         self,
         config: RobertaConfig,
-        dtype: jnp.dtype = jnp.float32,  # the dtype of the computation
+        dtype: jnp.dtype = jnp.float32,
         param_dtype: jnp.dtype = jnp.float32,
         precision: lax.Precision | None = None,
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa for multiple-choice classification.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.float32.
-            param_dtype: Data type for parameters. Defaults to jnp.float32.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.roberta = RobertaModel(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.dropout = nn.Dropout(
-            rate=self.config.hidden_dropout_prob,
-            rngs=rngs,
-        )
+        super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.roberta = RobertaModel(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.dropout = nn.Dropout(rate=config.hidden_dropout_prob, rngs=rngs)
         self.classifier = ColumnParallelLinear(
-            self.config.hidden_size,
-            1,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config.hidden_size, 1, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
 
     def forward(
@@ -1832,131 +895,41 @@ class RobertaForMultipleChoice(EasyDeLBaseModule):
         output_attentions: bool = False,
         output_hidden_states: bool = False,
     ):
-        """Forward pass for multiple-choice classification.
-
-        Reshapes inputs from (batch, num_choices, seq_len) to (batch*num_choices, seq_len),
-        processes through RoBERTa, and produces scores for each choice.
-
-        Args:
-            input_ids (Array): Input token IDs of shape (batch, num_choices, seq_len).
-            attention_mask (Array): Attention mask of shape (batch, num_choices, seq_len).
-            token_type_ids (Array): Token type IDs of shape (batch, num_choices, seq_len).
-            position_ids (Array): Position IDs of shape (batch, num_choices, seq_len).
-            head_mask (Array): Mask for attention heads.
-            output_attentions (bool): Whether to return attention weights.
-            output_hidden_states (bool): Whether to return all hidden states.
-
-        Returns:
-            MultipleChoiceModelOutput: Named tuple containing:
-                - logits: Choice scores of shape (batch, num_choices)
-                - hidden_states: Tuple of hidden states if output_hidden_states=True
-                - attentions: Tuple of attention weights if output_attentions=True
-        """
+        """Forward pass scoring multiple-choice candidates."""
         num_choices = input_ids.shape[1]
-        input_ids = input_ids.reshape(-1, input_ids.shape[-1]) if input_ids is not None else None
-        attention_mask = attention_mask.reshape(-1, attention_mask.shape[-1]) if attention_mask is not None else None
-        token_type_ids = token_type_ids.reshape(-1, token_type_ids.shape[-1]) if token_type_ids is not None else None
-        position_ids = position_ids.reshape(-1, position_ids.shape[-1]) if position_ids is not None else None
-
         outputs = self.roberta(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            token_type_ids=token_type_ids,
-            position_ids=position_ids,
+            input_ids=input_ids.reshape(-1, input_ids.shape[-1]),
+            attention_mask=attention_mask.reshape(-1, attention_mask.shape[-1]) if attention_mask is not None else None,
+            token_type_ids=token_type_ids.reshape(-1, token_type_ids.shape[-1]) if token_type_ids is not None else None,
+            position_ids=position_ids.reshape(-1, position_ids.shape[-1]) if position_ids is not None else None,
             head_mask=head_mask,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
         )
-
-        pooled_output = outputs[1]
-        pooled_output = self.dropout(pooled_output)
-        logits = self.classifier(pooled_output)
-
-        reshaped_logits = logits.reshape(-1, num_choices)
-
+        logits = self.classifier(self.dropout(outputs[1])).reshape(-1, num_choices)
         return MultipleChoiceModelOutput(
-            logits=reshaped_logits,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
+            logits=logits, hidden_states=outputs.hidden_states, attentions=outputs.attentions
         )
 
-    def get_encoder(self):
-        """Return the underlying RoBERTa transformer encoder.
 
-        Returns:
-            RobertaModel: The encoder stack run independently for each
-            of the reshaped ``num_choices`` candidates before pooling.
-        """
-        return self.roberta
+class RobertaForTokenClassification(
+    _RobertaEncoderTaskMixin, BaseTokenClassificationModule[RobertaModel, RobertaConfig]
+):  # type: ignore
+    """RoBERTa model with a per-token classification head."""
 
-    def get_decoder(self):
-        """RoBERTa is encoder-only — no decoder is available.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("This is an encoder-only model and does not have a decoder.")
-
-    def get_lm_head(self):
-        """No LM head — this wrapper produces a per-choice score.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("This model has a multiple choice classification head, not a language model head.")
-
-    def get_embedding(self):
-        """Return the RoBERTa embedding stack.
-
-        Returns:
-            spx.Module: Same word/position/type embedding the encoder
-            uses; shared across all choices in the batch.
-        """
-        return self.roberta.get_embedding()
-
-
-class RobertaForTokenClassification(BaseTokenClassificationModule[RobertaModel, RobertaConfig]):  # type: ignore
-    """RoBERTa model with a token classification head.
-
-    This model extends RoBERTa for token-level classification tasks such as
-    Named Entity Recognition (NER) or Part-of-Speech (POS) tagging, where
-    each token in the sequence receives a label.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        roberta (RobertaModel): Base RoBERTa encoder model without pooling.
-        dropout (nn.Dropout): Dropout layer for regularization.
-        classifier (nn.Linear): Linear layer projecting to number of labels per token.
-    """
+    _no_lm_head_msg = "This model has a token classification head, not a language model head."
 
     def __init__(
         self,
         config: RobertaConfig,
-        dtype: jnp.dtype = jnp.float32,  # the dtype of the computation
+        dtype: jnp.dtype = jnp.float32,
         param_dtype: jnp.dtype = jnp.float32,
         precision: lax.Precision | None = None,
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa for token classification.
-
-        Args:
-            config: RoBERTa model configuration with num_labels attribute.
-            dtype: Data type for computation. Defaults to jnp.float32.
-            param_dtype: Data type for parameters. Defaults to jnp.float32.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         roberta = RobertaModel(
-            config=config,
-            dtype=dtype,
-            add_pooling_layer=False,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, dtype=dtype, add_pooling_layer=False, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         classifier_dropout = (
             config.classifier_dropout if config.classifier_dropout is not None else config.hidden_dropout_prob
@@ -1983,23 +956,7 @@ class RobertaForTokenClassification(BaseTokenClassificationModule[RobertaModel, 
         output_attentions: bool = False,
         output_hidden_states: bool = False,
     ):
-        """Forward pass for token classification.
-
-        Args:
-            input_ids (Array): Input token IDs of shape (batch_size, sequence_length).
-            attention_mask (Array): Attention mask of shape (batch_size, sequence_length).
-            token_type_ids (Array): Token type IDs for segment distinction.
-            position_ids (Array): Position indices for positional encoding.
-            head_mask (Array): Mask for attention heads.
-            output_attentions (bool): Whether to return attention weights.
-            output_hidden_states (bool): Whether to return all hidden states.
-
-        Returns:
-            TokenClassifierOutput: Named tuple containing:
-                - logits: Token classification logits of shape (batch, seq_len, num_labels)
-                - hidden_states: Tuple of hidden states if output_hidden_states=True
-                - attentions: Tuple of attention weights if output_attentions=True
-        """
+        """Forward pass for per-token classification."""
         outputs = self.roberta(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -2009,109 +966,37 @@ class RobertaForTokenClassification(BaseTokenClassificationModule[RobertaModel, 
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
         )
-
-        hidden_states = outputs.last_hidden_state
-
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            outputs.last_hidden_state,
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-
-        hidden_states = self.dropout(hidden_states)
-        logits = self.classifier(hidden_states)
-
         return TokenClassifierOutput(
-            logits=logits,
+            logits=self.classifier(self.dropout(hidden_states)),
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
 
-    def get_encoder(self):
-        """Return the underlying RoBERTa transformer encoder.
-
-        Returns:
-            RobertaModel: Encoder used to compute per-token contextual
-            representations consumed by the per-token classifier.
-        """
-        return self.roberta
-
-    def get_decoder(self):
-        """RoBERTa is encoder-only — no decoder is available.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("This is an encoder-only model and does not have a decoder.")
-
-    def get_lm_head(self):
-        """No LM head — this wrapper provides a token-level classifier.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("This model has a token classification head, not a language model head.")
-
-    def get_embedding(self):
-        """Return the RoBERTa embedding stack.
-
-        Returns:
-            spx.Module: The shared word/position/type embedding module.
-        """
-        return self.roberta.get_embedding()
-
     def get_task_head(self):
-        """Return the per-token classification head.
-
-        Returns:
-            ColumnParallelLinear: Linear layer mapping each token's
-            hidden state to ``num_labels`` class logits.
-        """
         return self.classifier
 
 
-class RobertaForQuestionAnswering(BaseQuestionAnsweringModule[RobertaModel, RobertaConfig]):  # type: ignore
-    """RoBERTa model for extractive question answering.
+class RobertaForQuestionAnswering(_RobertaEncoderTaskMixin, BaseQuestionAnsweringModule[RobertaModel, RobertaConfig]):  # type: ignore
+    """RoBERTa model for extractive question answering."""
 
-    This model extends RoBERTa for extractive QA tasks where the answer is
-    a span within the input context. It predicts start and end positions
-    of the answer span.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        roberta (RobertaModel): Base RoBERTa encoder model without pooling.
-        qa_outputs (nn.Linear): Linear layer for start/end position predictions.
-    """
+    _no_lm_head_msg = "This model has a question answering head, not a language model head."
 
     def __init__(
         self,
         config: RobertaConfig,
-        dtype: jnp.dtype = jnp.float32,  # the dtype of the computation
+        dtype: jnp.dtype = jnp.float32,
         param_dtype: jnp.dtype = jnp.float32,
         precision: lax.Precision | None = None,
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa for extractive question answering.
-
-        Args:
-            config: RoBERTa model configuration with num_labels=2 for
-                start/end span prediction.
-            dtype: Data type for computation. Defaults to jnp.float32.
-            param_dtype: Data type for parameters. Defaults to jnp.float32.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         roberta = RobertaModel(
-            config=config,
-            dtype=dtype,
-            add_pooling_layer=False,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, dtype=dtype, add_pooling_layer=False, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         super().__init__(
             config=config,
@@ -2133,24 +1018,7 @@ class RobertaForQuestionAnswering(BaseQuestionAnsweringModule[RobertaModel, Robe
         output_attentions: bool = False,
         output_hidden_states: bool = False,
     ):
-        """Forward pass for question answering.
-
-        Args:
-            input_ids (Array): Input token IDs of shape (batch_size, sequence_length).
-            attention_mask (Array): Attention mask of shape (batch_size, sequence_length).
-            token_type_ids (Array): Token type IDs for segment distinction.
-            position_ids (Array): Position indices for positional encoding.
-            head_mask (Array): Mask for attention heads.
-            output_attentions (bool): Whether to return attention weights.
-            output_hidden_states (bool): Whether to return all hidden states.
-
-        Returns:
-            QuestionAnsweringModelOutput: Named tuple containing:
-                - start_logits: Start position logits of shape (batch, seq_len)
-                - end_logits: End position logits of shape (batch, seq_len)
-                - hidden_states: Tuple of hidden states if output_hidden_states=True
-                - attentions: Tuple of attention weights if output_attentions=True
-        """
+        """Forward pass predicting answer span start and end logits."""
         outputs = self.roberta(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -2160,87 +1028,26 @@ class RobertaForQuestionAnswering(BaseQuestionAnsweringModule[RobertaModel, Robe
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
         )
-
-        hidden_states = outputs.last_hidden_state
-
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            outputs.last_hidden_state,
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-
-        logits = self.qa_outputs(hidden_states)
-        start_logits, end_logits = jnp.split(logits, 2, axis=-1)
-        start_logits = start_logits.squeeze(-1)
-        end_logits = end_logits.squeeze(-1)
-
+        start_logits, end_logits = jnp.split(self.qa_outputs(hidden_states), 2, axis=-1)
         return QuestionAnsweringModelOutput(
-            start_logits=start_logits,
-            end_logits=end_logits,
+            start_logits=start_logits.squeeze(-1),
+            end_logits=end_logits.squeeze(-1),
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
 
-    def get_encoder(self):
-        """Return the underlying RoBERTa transformer encoder.
-
-        Returns:
-            RobertaModel: Encoder used to compute per-token representations
-            consumed by the QA span head.
-        """
-        return self.roberta
-
-    def get_decoder(self):
-        """RoBERTa is encoder-only — no decoder is available.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("This is an encoder-only model and does not have a decoder.")
-
-    def get_lm_head(self):
-        """No LM head — this wrapper produces span start/end logits.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("This model has a question answering head, not a language model head.")
-
-    def get_embedding(self):
-        """Return the RoBERTa embedding stack.
-
-        Returns:
-            spx.Module: The shared word/position/type embedding module.
-        """
-        return self.roberta.get_embedding()
-
     def get_task_head(self):
-        """Return the QA span-prediction head.
-
-        Returns:
-            ColumnParallelLinear: A 2-output linear layer whose two
-            channels are split into ``start_logits`` and ``end_logits``
-            in :meth:`forward`.
-        """
         return self.qa_outputs
 
 
 @register_module(TaskType.CAUSAL_LM, config=RobertaConfig, model_type="roberta")
 class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # type: ignore
-    """RoBERTa model with a causal language modeling head.
-
-    This model adapts RoBERTa for causal (autoregressive) language modeling,
-    predicting the next token in a sequence. It uses a language modeling head
-    with dense projection, GELU activation, and output vocabulary projection.
-
-    Attributes:
-        config (RobertaConfig): Configuration object for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (lax.Precision): Precision setting for JAX operations.
-        roberta (RobertaModel): Base RoBERTa encoder model without pooling.
-        lm_head (RobertaLMHead): Language modeling head for next token prediction.
-    """
+    """RoBERTa model with a causal language modeling head."""
 
     _task_type = TaskType.CAUSAL_LM
     _model_type = "roberta"
@@ -2249,28 +1056,14 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
     def __init__(
         self,
         config: RobertaConfig,
-        dtype: jnp.dtype = jnp.float32,  # the dtype of the computation
+        dtype: jnp.dtype = jnp.float32,
         param_dtype: jnp.dtype = jnp.float32,
         precision: lax.Precision | None = None,
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize RoBERTa for causal language modeling.
-
-        Args:
-            config: RoBERTa model configuration.
-            dtype: Data type for computation. Defaults to jnp.float32.
-            param_dtype: Data type for parameters. Defaults to jnp.float32.
-            precision: JAX precision setting for operations. Defaults to None.
-            rngs: Random number generator state.
-        """
         roberta = RobertaModel(
-            config=config,
-            add_pooling_layer=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, add_pooling_layer=False, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         BaseTaskModule.__init__(
             self,
@@ -2283,43 +1076,23 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
             rngs=rngs,
         )
         self._lm_head_name = "lm_head"
-        lm_head_block = RobertaLMHead
         lm_head_block = auto_remat(
-            lm_head_block,
+            RobertaLMHead,
             policy=config.gradient_checkpointing,
             save_names=config.gradient_checkpointing_targets,
             exclude_names=config.gradient_checkpointing_targets,
         )
-        self.lm_head = lm_head_block(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        self.lm_head = lm_head_block(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
 
     def apply_lm_head(self, hidden_states: Array) -> Array:
-        """Apply the language modeling head to hidden states.
-
-        Args:
-            hidden_states (Array): Hidden states from encoder of shape
-                (batch, seq_len, hidden_dim).
-
-        Returns:
-            Array: Vocabulary logits of shape (batch, seq_len, vocab_size).
-        """
+        """Apply the RoBERTa LM head with optional embedding weight tying."""
         shared_embedding = (
             self.roberta.embeddings.word_embeddings.weight.value if self.config.tie_word_embeddings else None
         )
         return self.lm_head(hidden_states, shared_embedding=shared_embedding)
 
     def make_lm_head_fn(self, vocab_shard_stage: int | None = None):
-        """Return a trace-safe RoBERTa LM-head projection callable.
-
-        Bypasses ``auto_remat`` on ``self.lm_head`` via :meth:`RobertaLMHead.native_forward`
-        so chunked cross-entropy and preference/RL trainers can invoke the head
-        inside ``jax.checkpoint`` / ``jax.lax.scan`` without Variable mutation errors.
-        """
+        """Return a trace-safe RoBERTa LM-head projection callable."""
         del vocab_shard_stage
         head = self.lm_head
         shared_embedding = (
@@ -2350,37 +1123,7 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
         cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
         mode: common_types.RUNTIME_MODE_TYPES | None = None,  # type: ignore
     ):
-        """Forward pass for causal language modeling.
-
-        Args:
-            input_ids (Array): Input token IDs of shape (batch_size, sequence_length).
-            attention_mask (Array, optional): Attention mask of shape (batch_size, sequence_length).
-            mask_info (MaskInfo, optional): Pre-computed mask information.
-            position_ids (Array, optional): Position indices for positional encoding.
-            token_type_ids (Array, optional): Token type IDs for segment distinction.
-            head_mask (Array, optional): Mask for attention heads.
-            encoder_hidden_states (Array, optional): Hidden states from encoder for cross-attention.
-            encoder_attention_mask (Array, optional): Mask for encoder hidden states.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache, optional):
-                Cached key/value states for efficient autoregressive generation.
-            output_attentions (bool): Whether to return attention weights.
-            output_hidden_states (bool): Whether to return all hidden states.
-            apply_lm_head (bool): Whether to project ``last_hidden_state`` to vocabulary
-                logits. Set to ``False`` for chunked LM-head loss. Defaults to ``True``.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata, optional):
-                Metadata for cache handling (including eSurge paged-attention metadata).
-            mode (RUNTIME_MODE_TYPES, optional): Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER).
-
-        Returns:
-            CausalLMOutputWithCrossAttentions: Named tuple containing:
-                - logits: Vocabulary logits of shape (batch, seq_len, vocab_size)
-                  when ``apply_lm_head=True``, else ``None``.
-                - hidden_states: Tuple of hidden states if output_hidden_states=True
-                - last_hidden_state: Final decoder hidden states of shape
-                  (batch, seq_len, hidden_size).
-                - attentions: Tuple of attention weights if output_attentions=True
-                - cross_attentions: Tuple of cross-attention weights if applicable
-        """
+        """Forward pass for causal language modeling."""
         outputs = self.roberta(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -2396,17 +1139,12 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
             cache_metadata=cache_metadata,
             mode=mode,
         )
-
-        hidden_states = outputs.last_hidden_state
-
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            outputs.last_hidden_state,
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-
         logits = self.compute_lm_logits(hidden_states) if apply_lm_head else None
-
         return CausalLMOutputWithCrossAttentions(
             logits=logits,
             hidden_states=outputs.hidden_states,
@@ -2417,40 +1155,13 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
         )
 
     def get_encoder(self):
-        """Returns the encoder part of the model.
-
-        Raises:
-            NotImplementedError: This causal LM model does not have a separate encoder.
-        """
         raise NotImplementedError("This CausalLM model does not have a separate encoder.")
 
     def get_decoder(self):
-        """Return the RoBERTa transformer used as a causal decoder.
-
-        The same encoder layers are reused but with a causal attention
-        mask supplied by the wrapper, plus optional cross-attention to
-        ``encoder_hidden_states`` for sequence-to-sequence settings.
-
-        Returns:
-            spx.Module: The underlying ``RobertaModel`` decoder.
-        """
         return self.roberta
 
     def get_lm_head(self):
-        """Return the masked-language-modelling-style LM head.
-
-        Returns:
-            spx.Module: The :class:`RobertaLMHead` projecting hidden
-            states through a dense + GELU + LayerNorm stack to vocabulary
-            logits, with the bias term applied separately.
-        """
         return self.lm_head
 
     def get_embedding(self):
-        """Return the RoBERTa embedding stack.
-
-        Returns:
-            spx.Module: The shared word/position/type embedding module
-            from the underlying ``RobertaModel``.
-        """
         return self.roberta.get_embedding()

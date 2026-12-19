@@ -12,46 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen3Next model implementation for EasyDeL.
-
-This module implements the Qwen3Next hybrid attention architecture, which combines:
-
-- Full attention layers with sigmoid output gating and partial RoPE.
-- Linear attention layers using GatedDeltaNet (a recurrent gated delta-rule
-  state-space attention).
-- Mixture-of-Experts feedforward blocks with both routed and (optionally)
-  shared experts.
-
-The hybrid layout interleaves linear-attention layers — which scale
-linearly with sequence length and carry their state in a per-head
-recurrent matrix — with periodic full-attention layers that retain the
-expressive power of standard softmax attention. This gives long-context
-prefill and decode at near-linear cost while preserving accuracy.
-
-Performance notes (decode):
-    - On TPU, single-token decode dispatches to a fused Pallas kernel
-      (``GatedDeltaRuleOp.grouped_gdr_decode`` and
-      ``GatedDeltaRuleOp.fused_conv_decode``) that performs the depthwise
-      conv shift, gated-delta-rule recurrent update, and output gather
-      inside VMEM in a single kernel launch. The fused decode path
-      avoids materializing the 5-D intermediate state ratio between
-      query/key heads and value heads (see commit 090a03b2 for the
-      gather + compute + scatter consolidation).
-    - The packed-batch ``apply_qwen3_next_packed_updates`` pipeline
-      implements a single-token "fast lane" alongside a scan-based
-      multi-token prefill path so mixed decode/prefill batches share one
-      kernel launch per linear-attention layer.
-
-Public surface:
-    - :class:`Qwen3NextRMSNorm`, :class:`Qwen3NextMLP`,
-      :class:`Qwen3NextMLPStack`, :class:`Qwen3NextSparseMoeBlock`,
-      :class:`Qwen3NextFullAttention`, :class:`Qwen3NextLinearAttention`,
-      :class:`Qwen3NextDecoderLayer` provide the per-layer building
-      blocks.
-    - :class:`Qwen3NextModel` is the transformer trunk.
-    - :class:`Qwen3NextForCausalLM` is the causal-LM task wrapper and
-      computes the routed-MoE auxiliary load-balancing loss.
-"""
+"""Qwen3Next hybrid full-attention, GatedDeltaNet linear-attention, and MoE implementation."""
 
 import math
 import typing
@@ -87,7 +48,6 @@ from easydel.caching import (
     TransformerMetadata,
 )
 from easydel.caching.shared_prefix import is_shared_prefix_recurrent_view
-from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.mixins.looping import compute_loop_gate_stats, materialize_missing_loop_state
 from easydel.infra.modeling_outputs import (
@@ -106,17 +66,13 @@ from easydel.infra.sharding import (
     mesh_axis_size,
     resolve_stage_mesh,
 )
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import ACT2FN, ArrayParam, blockwise_ffn
 from easydel.layers import (
-    BaseMoeModule,
     ColumnParallelLinear,
-    Embed,
     FusedColumnLayout,
     FusedSegment,
     GatedMoEExperts,
     LoopGate,
-    MoeLoadBalancingStrategy,
-    MoeRoutingStrategy,
     RMSNormGated,
     RowParallelLinear,
     build_fused_gate_up_projection,
@@ -138,8 +94,9 @@ from easydel.layers.linear_attention import (
     apply_mask_to_padding_states,
 )
 from easydel.layers.linears import tp_sharded_column_linear, tp_sharded_column_matmul
+from easydel.layers.moe._sparse_block import SharedExpertMoeBlock
 from easydel.layers.norms import RMSNorm, lowfloats
-from easydel.modules._base import BaseCausalLMModule
+from easydel.modules._base import BaseCausalLMModule, BaseDecoderModel
 from easydel.operations import OperationMetadata, resolve_operation
 from easydel.operations.kernels import (
     GatedDeltaRuleOp,
@@ -156,46 +113,13 @@ from .qwen3_next_configuration import Qwen3NextConfig
 logger = get_logger(__name__)
 
 
-def l2norm_decode(
-    x: Array,
-    *,
-    axis: int = -1,
-    eps: float = 1e-6,
-) -> Array:
-    """Decode-time L2 normalisation that matches ejkernel's reference path.
-
-    Recomputes ``x / sqrt(sum(x**2) + eps)`` along ``axis`` using
-    :func:`jax.lax.rsqrt` so the numerics line up bit-for-bit with the
-    Pallas-fused decode kernel inside ``ejkernel.GatedDeltaRuleOp``.
-    Used outside the kernel by the python-side Q/K normalisation step
-    that runs immediately before grouped GDR dispatch — keeping a
-    single normalised representation prevents drift between the
-    fast-path kernel and the fallback math.
-
-    Args:
-        x: Input tensor with the channel dim to be normalised at
-            ``axis``.
-        axis: Axis along which to compute the L2 norm.
-        eps: Numerical-stability constant added inside the square
-            root.
-
-    Returns:
-        Tensor with the same shape and dtype as ``x``, normalised
-        along ``axis``.
-    """
-    inv_norm = jax.lax.rsqrt(jnp.sum(x * x, axis=axis, keepdims=True) + eps)
-    return x * inv_norm
+def l2norm_decode(x: Array, *, axis: int = -1, eps: float = 1e-6) -> Array:
+    """Decode-time L2 normalization matching ejkernel's rsqrt reference path."""
+    return x * jax.lax.rsqrt(jnp.sum(x * x, axis=axis, keepdims=True) + eps)
 
 
 def _apply_tp_last_axis_sharding(x: Array, config: Qwen3NextConfig) -> Array:
-    """Keep projection products local on the TP axis while residuals stay replicated.
-
-    Thin wrapper around :func:`with_tp_last_axis_sharding` that consumes
-    the Qwen3-Next config object directly. Used immediately after the
-    Q/K/V matmul (and after the attention output merge) to pin the
-    trailing channel axis to the tensor-parallel mesh axis so the next
-    row-parallel projection can avoid an all-gather.
-    """
+    """Pin projection outputs to the TP axis while keeping residuals replicated."""
     return with_tp_last_axis_sharding(x, config)
 
 
@@ -212,16 +136,11 @@ _qwen3_next_tp_sharded_column_linear = tp_sharded_column_linear
 def _qwen3_next_local_head_count(heads: int, config: Qwen3NextConfig) -> int:
     """Return the static local head count after sanitized TP head sharding."""
     tp_size = _qwen3_next_tp_size(config)
-    if tp_size <= 1 or heads % tp_size != 0:
-        return heads
-    return heads // tp_size
+    return heads if tp_size <= 1 or heads % tp_size != 0 else heads // tp_size
 
 
 def _qwen3_next_grouped_gdr_prefill_is_local_valid(
-    *,
-    num_k_heads: int,
-    num_v_heads: int,
-    config: Qwen3NextConfig,
+    *, num_k_heads: int, num_v_heads: int, config: Qwen3NextConfig
 ) -> bool:
     """Whether grouped-GDR prefill remains valid after local TP head sharding."""
     local_k_heads = _qwen3_next_local_head_count(num_k_heads, config)
@@ -230,17 +149,7 @@ def _qwen3_next_grouped_gdr_prefill_is_local_valid(
 
 
 def _qwen3_next_full_attention_layout(*, q_size: int, kv_size: int) -> FusedColumnLayout:
-    """Build the fused ``[Q | K | V]`` column-parallel layout for full attention.
-
-    Args:
-        q_size: Number of output channels in the Q (or Q+gate) segment.
-        kv_size: Number of output channels in each of the K and V segments.
-
-    Returns:
-        :class:`FusedColumnLayout` describing the three labelled segments
-        used by checkpoint reform and split helpers in
-        :class:`Qwen3NextFullAttention`.
-    """
+    """Build the fused ``[Q | K | V]`` column-parallel layout for full attention."""
     return FusedColumnLayout(
         segments=(
             FusedSegment("q", q_size, "q_proj"),
@@ -253,14 +162,7 @@ def _qwen3_next_full_attention_layout(*, q_size: int, kv_size: int) -> FusedColu
 
 @dataclass(frozen=True, slots=True)
 class Qwen3NextLinearAttentionLayout:
-    """Packed Qwen3-Next linear-attention checkpoint layout.
-
-    Qwen3-Next's linear attention is not stock dense QKV: HF stores
-    ``in_proj_qkv`` plus a separate ``in_proj_z``, while the packed runtime
-    projection is ``[q | k | v | z]``. Beta/alpha are similarly packed as
-    ``[b | a]``. This layout owns that checkpoint reform contract so the
-    model body no longer carries ad-hoc fuser functions.
-    """
+    """Packed Qwen3-Next linear-attention ``[q|k|v|z]`` and ``[b|a]`` checkpoint/runtime layout."""
 
     key_dim: int
     value_dim: int
@@ -268,55 +170,21 @@ class Qwen3NextLinearAttentionLayout:
 
     @property
     def qkvz_segment_sizes(self) -> tuple[int, int, int, int]:
-        """Per-segment widths of the packed ``[q | k | v | z]`` projection.
-
-        Returns:
-            Tuple ``(key_dim, key_dim, value_dim, value_dim)`` matching the
-            four channel groups in the packed runtime projection.
-        """
+        """Per-segment widths ``(key_dim, key_dim, value_dim, value_dim)``."""
         return (self.key_dim, self.key_dim, self.value_dim, self.value_dim)
 
     def split_projected_qkvz(self, projected_qkvz: Array) -> tuple[Array, Array]:
-        """Split the packed runtime ``[q | k | v | z]`` projection.
-
-        Uses the TP-aware interleaved-segment helpers when the layout was
-        interleaved by the parallel projection (so each TP rank holds a
-        contiguous slice of every segment); falls back to a vanilla
-        :func:`jnp.split` when the helpers report a non-interleaved
-        layout.
-
-        Args:
-            projected_qkvz: Packed projection output, shape ``(..., key_dim
-                * 2 + value_dim * 2)``.
-
-        Returns:
-            Tuple ``(conv_input, z)`` where ``conv_input`` carries the
-            ``[q | k | v]`` slice fed to the depthwise conv and ``z`` is
-            the gate stream used by the gated RMSNorm.
-        """
+        """Split packed ``[q|k|v|z]`` into ``(conv_input, z)`` respecting TP interleaving."""
         conv_input = keep_interleaved_segments_last_axis(
-            projected_qkvz,
-            self.qkvz_segment_sizes,
-            (0, 1, 2),
-            config=self.config,
+            projected_qkvz, self.qkvz_segment_sizes, (0, 1, 2), config=self.config
         )
-        z_parts = split_interleaved_segments_last_axis(
-            projected_qkvz,
-            self.qkvz_segment_sizes,
-            config=self.config,
-        )
+        z_parts = split_interleaved_segments_last_axis(projected_qkvz, self.qkvz_segment_sizes, config=self.config)
         if conv_input is None or z_parts is None:
             return tuple(jnp.split(projected_qkvz, [self.key_dim * 2 + self.value_dim], axis=-1))
         return conv_input, z_parts[3]
 
     def split_projected_qkvz_pre_sharded(self, projected_qkvz: Array) -> tuple[Array, Array]:
-        """Split TP-interleaved ``[q | k | v | z]`` keeping ``conv_input`` in per-shard ``[Q_r | K_r | V_r]`` order.
-
-        Performs a strictly shard-local slice with zero ICI collectives: each TP
-        rank already holds ``[Q_r | K_r | V_r | Z_r]``, so slicing off ``Z_r``
-        leaves ``conv_input`` ready for head-sharded depthwise conv1d and GDN
-        without ``reorder_conv_features_for_sharding``.
-        """
+        """Shard-local split of TP-interleaved ``[q|k|v|z]`` keeping ``[Q_r|K_r|V_r]`` order."""
         tp_size = _qwen3_next_tp_size(self.config)
         conv_dim = self.key_dim * 2 + self.value_dim
         if (
@@ -332,72 +200,23 @@ class Qwen3NextLinearAttentionLayout:
         interleaved = jnp.reshape(projected_qkvz, (*projected_qkvz.shape[:-1], tp_size, local_conv + local_z))
         conv_local = jnp.reshape(interleaved[..., :local_conv], (*projected_qkvz.shape[:-1], conv_dim))
         z_local = jnp.reshape(interleaved[..., local_conv:], (*projected_qkvz.shape[:-1], self.value_dim))
-        return (
-            with_tp_last_axis_sharding(conv_local, self.config),
-            with_tp_last_axis_sharding(z_local, self.config),
-        )
+        return with_tp_last_axis_sharding(conv_local, self.config), with_tp_last_axis_sharding(z_local, self.config)
 
     def split_projected_ba(self, projected_ba: Array, num_v_heads: int) -> tuple[Array, Array]:
-        """Split the packed ``[beta | alpha]`` projection into its halves.
-
-        Args:
-            projected_ba: Packed beta/alpha projection output, shape
-                ``(..., 2 * num_v_heads)``.
-            num_v_heads: Number of value heads — half of the packed
-                channel dimension.
-
-        Returns:
-            Tuple ``(beta, alpha)`` of per-value-head gating streams.
-        """
-        ba_parts = split_interleaved_segments_last_axis(
-            projected_ba,
-            (num_v_heads, num_v_heads),
-            config=self.config,
-        )
+        """Split packed ``[beta|alpha]`` into per-value-head ``(beta, alpha)``."""
+        ba_parts = split_interleaved_segments_last_axis(projected_ba, (num_v_heads, num_v_heads), config=self.config)
         if ba_parts is None:
             return tuple(jnp.split(projected_ba, [num_v_heads], axis=-1))
         return ba_parts
 
     def reform_param(self) -> dict[str, typing.Any]:
-        """Build the HuggingFace -> EasyDeL checkpoint reform rules.
-
-        Produces a mapping that fuses the HF tensors ``in_proj_qkv`` and
-        ``in_proj_z`` into the runtime ``in_proj_qkvz`` projection (and
-        analogously ``in_proj_b`` / ``in_proj_a`` into ``in_proj_ba``)
-        while respecting the TP interleave imposed by the column-parallel
-        projection layout. The inverse direction (EasyDeL -> HF) is
-        provided via ``inverse_fuser`` callbacks so the same registry is
-        usable for round-trip conversion.
-
-        Returns:
-            Dictionary keyed by EasyDeL parameter-name regexes whose
-            values describe the fuser / inverse_fuser callables consumed
-            by :class:`StateDictConverter`.
-        """
+        """Build HF <-> EasyDeL checkpoint reform rules for QKVZ and BA projections."""
 
         def _qkvz(torch, qkv, z):
-            """Fuse HF ``in_proj_qkv`` + ``in_proj_z`` into TP-interleaved QKVZ.
-
-            Splits the HF ``in_proj_qkv`` tensor along axis 0 into its
-            Q/K/V slices and re-interleaves them with the ``in_proj_z``
-            tensor along the channel axis so each TP rank ends up with a
-            contiguous slice of every segment.
-            """
             q, k, v = torch.split(qkv, (self.key_dim, self.key_dim, self.value_dim), dim=0)
-            return torch_interleave_segments_for_tp(
-                torch,
-                (q, k, v, z),
-                tp_size=_qwen3_next_tp_size(self.config),
-            )
+            return torch_interleave_segments_for_tp(torch, (q, k, v, z), tp_size=_qwen3_next_tp_size(self.config))
 
         def _qkvz_inverse(torch, qkvz):
-            """Inverse of :func:`_qkvz` — split TP-interleaved QKVZ back to HF.
-
-            Deinterleaves the runtime ``in_proj_qkvz`` tensor into the
-            individual Q/K/V/Z segments and re-concatenates Q/K/V to
-            reproduce HF's ``in_proj_qkv`` plus the original
-            ``in_proj_z``.
-            """
             z_dim = int(qkvz.shape[0]) - self.key_dim - self.key_dim - self.value_dim
             q, k, v, z = torch_deinterleave_segments_for_tp(
                 torch,
@@ -408,19 +227,11 @@ class Qwen3NextLinearAttentionLayout:
             return torch.cat((q, k, v), dim=0).contiguous(), z
 
         def _qkvz_native(qkv, z):
-            """Fuse native EasyDeL split QKV/Z leaves into runtime QKVZ layout."""
             q, k, v = jnp.split(qkv, [self.key_dim, self.key_dim * 2], axis=-1)
-            return interleave_segments_last_axis(
-                (q, k, v, z),
-                tp_size=_qwen3_next_tp_size(self.config),
-            )
+            return interleave_segments_last_axis((q, k, v, z), tp_size=_qwen3_next_tp_size(self.config))
 
         def _ba_native(beta, alpha):
-            """Fuse native EasyDeL split beta/alpha leaves into runtime BA layout."""
-            return interleave_segments_last_axis(
-                (beta, alpha),
-                tp_size=_qwen3_next_tp_size(self.config),
-            )
+            return interleave_segments_last_axis((beta, alpha), tp_size=_qwen3_next_tp_size(self.config))
 
         reform_param = {
             "in_proj_qkvz.weight$": {
@@ -444,65 +255,18 @@ class Qwen3NextLinearAttentionLayout:
 
 
 def _build_qwen3_next_linear_attention_fusion_reform_param(
-    *,
-    key_dim: int,
-    value_dim: int,
-    config: Qwen3NextConfig,
+    *, key_dim: int, value_dim: int, config: Qwen3NextConfig
 ) -> dict[str, typing.Any]:
-    """Build the linear-attention QKVZ/BA fusion reform-param dict.
-
-    Thin shim that instantiates :class:`Qwen3NextLinearAttentionLayout`
-    with the layer's per-segment widths and forwards to its
-    :meth:`reform_param` so callers do not have to manage the layout
-    object lifetime.
-
-    Args:
-        key_dim: Total key dimension (``num_k_heads * head_k_dim``).
-        value_dim: Total value dimension (``num_v_heads * head_v_dim``).
-        config: Owning :class:`Qwen3NextConfig` carrying TP and partition
-            info needed by the layout helpers.
-
-    Returns:
-        Reform-param mapping suitable for merging into a layer's
-        ``reform_param`` registry.
-    """
-    return Qwen3NextLinearAttentionLayout(
-        key_dim=key_dim,
-        value_dim=value_dim,
-        config=config,
-    ).reform_param()
+    """Build linear-attention QKVZ/BA fusion reform-param rules."""
+    return Qwen3NextLinearAttentionLayout(key_dim=key_dim, value_dim=value_dim, config=config).reform_param()
 
 
 def _build_qwen3_next_linear_attention_reform_param(
-    *,
-    key_dim: int,
-    value_dim: int,
-    config: Qwen3NextConfig,
-    include_qkvz_fusion: bool,
+    *, key_dim: int, value_dim: int, config: Qwen3NextConfig, include_qkvz_fusion: bool
 ) -> dict[str, typing.Any]:
-    """Build the full linear-attention checkpoint reform-param dict.
-
-    Combines the conv1d weight permutation rule (HF stores conv weights
-    as ``[conv_dim, 1, kernel_size]``; EasyDeL wants
-    ``[kernel_size, 1, conv_dim]``) with, optionally, the QKVZ/BA
-    fusion rules from
-    :func:`_build_qwen3_next_linear_attention_fusion_reform_param` when
-    the layer uses the merged-split projection variant.
-
-    Args:
-        key_dim: Total key dimension (``num_k_heads * head_k_dim``).
-        value_dim: Total value dimension (``num_v_heads * head_v_dim``).
-        config: Owning :class:`Qwen3NextConfig`.
-        include_qkvz_fusion: When ``True``, also include the QKVZ/BA
-            packing rules; used only by the merged-split projection
-            variant.
-
-    Returns:
-        Reform-param mapping consumed by :class:`StateDictConverter`.
-    """
+    """Build conv1d permutation and optional QKVZ/BA fusion checkpoint reform rules."""
 
     def _conv1d_weight(tensor):
-        """Permute HF conv1d weight ``[conv_dim, 1, k]`` into EasyDeL's ``[k, 1, conv_dim]``."""
         if include_qkvz_fusion:
             tp_size = _qwen3_next_tp_size(config)
             if tp_size > 1 and key_dim % tp_size == 0 and value_dim % tp_size == 0:
@@ -510,8 +274,7 @@ def _build_qwen3_next_linear_attention_reform_param(
 
                 q, k, v = torch.split(tensor, (key_dim, key_dim, value_dim), dim=0)
                 tensor = torch_interleave_segments_for_tp(torch, (q, k, v), tp_size=tp_size)
-        tensor = tensor.permute(2, 1, 0)
-        return tensor.contiguous()
+        return tensor.permute(2, 1, 0).contiguous()
 
     def _conv1d_weight_inverse(torch, kernel):
         out = kernel.permute(2, 1, 0).contiguous()
@@ -530,11 +293,7 @@ def _build_qwen3_next_linear_attention_reform_param(
     }
     if include_qkvz_fusion:
         reform_param.update(
-            _build_qwen3_next_linear_attention_fusion_reform_param(
-                key_dim=key_dim,
-                value_dim=value_dim,
-                config=config,
-            )
+            _build_qwen3_next_linear_attention_fusion_reform_param(key_dim=key_dim, value_dim=value_dim, config=config)
         )
     return reform_param
 
@@ -545,35 +304,9 @@ def _preserve_array_sharding(
     partition_manager: RuntimeShardingResolver | None,
     partition_axis: PartitionAxis | None,
 ) -> Array:
-    """Re-impose recurrent-state sharding constraints on a freshly built array.
-
-    The grouped-decode fast path constructs new recurrent-state
-    tensors outside the fused Pallas kernel (which usually owns the
-    sharding) and therefore drops the partitioning that the rest of
-    the pipeline expects. This helper re-applies the canonical
-    recurrent-state sharding spec
-    (``[BATCH, HEAD, EMPTY, EMPTY]`` under ``MODE_PREFILL``) using
-    :func:`with_sharding_constraint`, mirroring the layout the kernel
-    would have produced.
-
-    No-ops gracefully when there is no resolver / mesh available
-    (e.g. during unit tests with a single-device default mesh) so the
-    same code path runs in both sharded and unsharded settings.
-
-    Args:
-        value: Array whose sharding should be re-imposed.
-        partition_manager: Active sharding resolver, or ``None`` to
-            skip.
-        partition_axis: Active partition axis policy, or ``None`` to
-            skip.
-
-    Returns:
-        ``value`` with the sharding constraint applied when possible,
-        otherwise the input unchanged.
-    """
+    """Re-impose canonical recurrent-state sharding on a freshly built array."""
     if partition_manager is None or partition_axis is None:
         return value
-
     mesh = resolve_stage_mesh(getattr(partition_manager, "mesh", None))
     if mesh is None:
         return value
@@ -600,46 +333,7 @@ def apply_grouped_single_step_gdr(
     Float[Array, "batch 1 num_v_heads value_dim"],
     Float[Array, "batch num_v_heads head_dim value_dim"],
 ]:
-    """Decode-only GDR step for Qwen's repeated-q/k head layout.
-
-    Qwen linear attention stores one recurrent state per value head, but the
-    query/key heads are shared across groups of value heads. This helper keeps
-    the recurrent-state layout unchanged while avoiding materializing repeated
-    q/k heads during single-token decode.
-
-    On TPU, dispatches to a fused Pallas kernel that performs the entire
-    grouped state update in VMEM without materializing the 5D intermediate.
-
-    Args:
-        query: Per-step query, shape ``(batch, 1, num_k_heads, head_dim)``.
-        key: Per-step key, same shape as ``query``.
-        value: Per-step value with one entry per value head,
-            shape ``(batch, 1, num_v_heads, value_dim)``.
-        beta: Per-step beta (write-strength), shape
-            ``(batch, 1, num_v_heads)``.
-        decay: Per-step decay factor, shape ``(batch, 1, num_v_heads)``
-            or ``None`` for pure delta updates with no exponential decay.
-        recurrent_state: Carried per-value-head state, shape
-            ``(batch, num_v_heads, head_dim, value_dim)``.
-        gdr_op: Optional :class:`GatedDeltaRuleOp` providing the fused
-            Pallas decode kernel. When ``None``, falls back to the pure
-            JAX reference path (slower but device-agnostic).
-        use_qk_l2norm: When ``True`` (the default) the Q/K are
-            L2-normalised channel-wise via :func:`l2norm_decode` before
-            being handed to the kernel — matches the runtime numerics
-            elsewhere in the model.
-
-    Returns:
-        Tuple ``(output, new_recurrent_state)`` where ``output`` has
-        shape ``(batch, 1, num_v_heads, value_dim)`` in the original
-        ``query`` dtype and ``new_recurrent_state`` has the same shape
-        as the input ``recurrent_state``.
-
-    Raises:
-        ValueError: If ``num_v_heads`` is not divisible by ``num_k_heads``.
-        RuntimeError: When the underlying kernel returns ``None`` for the
-            attention output.
-    """
+    """Single-token grouped GDR decode step without materializing repeated Q/K heads."""
     batch_size, _, num_k_heads, _head_dim = query.shape
     num_v_heads = value.shape[2]
     if num_v_heads % num_k_heads != 0:
@@ -651,36 +345,16 @@ def apply_grouped_single_step_gdr(
         key = l2norm_decode(key, axis=-1, eps=1e-6)
 
     input_dtype = query.dtype
-    q_2d = query[:, 0, :, :]  # [batch, num_k_heads, head_dim]
-    k_2d = key[:, 0, :, :]
-    v_grouped = value[:, 0, :, :].reshape(batch_size, num_k_heads, expand_ratio, -1)
-    beta_grouped = beta[:, 0, :].reshape(batch_size, num_k_heads, expand_ratio)
-
-    decay_grouped = decay[:, 0, :].reshape(batch_size, num_k_heads, expand_ratio) if decay is not None else None
-
-    if gdr_op is not None:
-        output, new_state = gdr_op.grouped_gdr_decode(
-            query=q_2d,
-            key=k_2d,
-            value=v_grouped,
-            beta=beta_grouped,
-            decay=decay_grouped,
-            recurrent_state=recurrent_state,
-        )
-    else:
-        output, new_state = GatedDeltaRuleOp.grouped_gdr_decode_jax(
-            query=q_2d,
-            key=k_2d,
-            value=v_grouped,
-            beta=beta_grouped,
-            decay=decay_grouped,
-            recurrent_state=recurrent_state,
-        )
-
-    return (
-        output.reshape(batch_size, 1, num_v_heads, -1).astype(input_dtype),
-        new_state,
+    decode_fn = gdr_op.grouped_gdr_decode if gdr_op is not None else GatedDeltaRuleOp.grouped_gdr_decode_jax
+    output, new_state = decode_fn(
+        query=query[:, 0, :, :],
+        key=key[:, 0, :, :],
+        value=value[:, 0, :, :].reshape(batch_size, num_k_heads, expand_ratio, -1),
+        beta=beta[:, 0, :].reshape(batch_size, num_k_heads, expand_ratio),
+        decay=decay[:, 0, :].reshape(batch_size, num_k_heads, expand_ratio) if decay is not None else None,
+        recurrent_state=recurrent_state,
     )
+    return output.reshape(batch_size, 1, num_v_heads, -1).astype(input_dtype), new_state
 
 
 QWEN3_NEXT_PACKED_PREFILL_BATCH_CAP = 8
@@ -692,26 +366,7 @@ def _apply_qwen3_next_depthwise_conv_sequence(
     *,
     output_dtype: jnp.dtype,
 ) -> Float[Array, "batch seq_len conv_dim"]:
-    """Run a causal depthwise 1-D convolution over a dense sequence batch.
-
-    Delegates to the registered ``"causal_conv1d"`` EasyDeL operation with
-    float32 accumulation and fused SiLU activation so each output position
-    depends only on current and prior input positions.
-
-    This is used during the prefill phase of packed batching, where each
-    request's tokens are laid out contiguously and can be processed as a
-    standard sequence convolution rather than the incremental shift-and-convolve
-    used in single-token decode.
-
-    Args:
-        inputs: Dense input sequences, shape ``[batch, seq_len, conv_dim]``.
-        kernel: Depthwise conv kernel, shape ``[conv_dim, d_conv]``.
-        output_dtype: Desired dtype for the output tensor.
-
-    Returns:
-        Convolution output with SiLU activation applied,
-        shape ``[batch, seq_len, conv_dim]``.
-    """
+    """Run causal depthwise 1-D convolution + SiLU over a dense sequence batch."""
     target_dtype = jnp.dtype(output_dtype)
     conv_op = resolve_operation("causal_conv1d", runtime_dtype=target_dtype)
     conv_inputs = (
@@ -729,57 +384,16 @@ def _scatter_qwen3_next_selected_updates(
     valid: Bool[Array, "selected_slots"],
     updates: Array,
 ) -> Array:
-    """Scatter selected row updates into a base array via sequential ``dynamic_update_slice``.
-
-    Given a set of ``updates`` indexed by ``slots``, this function writes each
-    valid update row into the corresponding slot position of ``base``. Invalid
-    entries (where ``valid[i]`` is False) leave the base unchanged at that slot.
-
-    Implementation uses ``jax.lax.fori_loop`` with per-slot
-    ``dynamic_update_slice_in_dim`` calls, which translates to per-slot DMA
-    writes on TPU. This is more efficient than the alternative dense approach
-    of building a one-hot index matrix and performing a full tensordot scatter,
-    which would incur O(chunk_size * num_slots * D) HBM traffic versus the
-    O(chunk_size * D) traffic of the sequential approach.
-
-    Args:
-        base: The target array to scatter into, shape ``[num_slots, ...]``.
-        slots: Integer indices indicating which row of ``base`` each update
-            should be written to, shape ``[selected_slots]``.
-        valid: Boolean mask indicating which updates are active,
-            shape ``[selected_slots]``. When ``valid[i]`` is False, the
-            existing row in ``base`` at ``slots[i]`` is preserved.
-        updates: The update values to scatter, shape ``[selected_slots, ...]``.
-            Must have the same trailing dimensions as ``base``.
-
-    Returns:
-        A new array with the same shape and dtype as ``base``, with valid
-        updates written at the specified slot positions.
-    """
-    num_updates = slots.shape[0]
+    """Scatter valid row updates into ``base`` via sequential ``dynamic_update_slice``."""
 
     def _scatter_one(i, acc):
-        """``fori_loop`` body: write one update row into ``acc``.
-
-        For iteration ``i``: reads ``slots[i]`` to find the destination
-        row in ``acc``, ``valid[i]`` to decide whether to overwrite,
-        and ``updates[i]`` for the new row contents. When the slot is
-        not valid, the existing row at ``acc[slots[i]]`` is preserved
-        (i.e. the write is a no-op for that position) so downstream
-        code does not need a separate guard.
-
-        Compiles to a per-slot ``dynamic_update_slice_in_dim`` plus a
-        single ``where`` per row, which the XLA compiler folds into a
-        DMA-friendly write pattern on TPU.
-        """
         slot = slots[i]
-        is_valid = valid[i]
         update_row = jax.lax.dynamic_index_in_dim(updates, i, axis=0, keepdims=False)
         existing_row = jax.lax.dynamic_index_in_dim(acc, slot, axis=0, keepdims=False)
-        row = jnp.where(is_valid, update_row.astype(acc.dtype), existing_row)
+        row = jnp.where(valid[i], update_row.astype(acc.dtype), existing_row)
         return jax.lax.dynamic_update_slice_in_dim(acc, row[None], slot, axis=0)
 
-    return jax.lax.fori_loop(0, num_updates, _scatter_one, base)
+    return jax.lax.fori_loop(0, slots.shape[0], _scatter_one, base)
 
 
 def _finalize_qwen3_next_conv_state_from_combined(
@@ -789,55 +403,112 @@ def _finalize_qwen3_next_conv_state_from_combined(
     d_conv: int,
     output_dtype: jnp.dtype,
 ) -> Float[Array, "batch conv_dim d_conv"]:
-    """Extract the trailing conv-state window from combined (prefix + new tokens) sequences.
-
-    After running a full causal depthwise convolution over the concatenation of
-    the old conv state prefix and new input tokens, the conv state for
-    subsequent decode steps is the last ``d_conv`` positions of that combined
-    sequence. This function extracts that trailing window for each slot using
-    ``jax.lax.dynamic_slice``, vectorized over the batch axis via ``jax.vmap``.
-
-    The dynamic_slice approach produces contiguous DMA reads per slot on TPU,
-    which is more efficient than a ``take_along_axis`` gather that would
-    require non-contiguous index lookups.
-
-    The output is transposed from ``[d_conv, conv_dim]`` to
-    ``[conv_dim, d_conv]`` to match the conv-state layout convention used
-    throughout the codebase.
-
-    Args:
-        combined_inputs: Concatenated old-state prefix and new input tokens,
-            shape ``[batch, total_seq_len, conv_dim]``. ``total_seq_len``
-            equals ``d_conv + request_seq_len``.
-        total_lengths: The effective length of each slot's combined sequence,
-            shape ``[batch]``. Used to compute the start index of the trailing
-            window as ``clip(total_lengths - d_conv, 0, ...)``.
-        d_conv: The convolution kernel width (number of positions to retain).
-        output_dtype: Desired dtype for the output conv state.
-
-    Returns:
-        Extracted conv states, shape ``[batch, conv_dim, d_conv]``.
-    """
+    """Extract the trailing ``d_conv`` conv-state window per slot in ``[conv_dim, d_conv]`` layout."""
     conv_dim = combined_inputs.shape[2]
     max_seq = combined_inputs.shape[1]
 
     def _extract_one(row, length):
-        """``vmap`` body: trailing ``d_conv`` window of one slot's combined input.
-
-        For one slot, the new conv state is the last ``d_conv``
-        positions of the (prefix + new tokens) sequence. This helper
-        computes the start index as ``clip(length - d_conv, 0,
-        max_seq - d_conv)`` so short slots stay anchored at the
-        beginning of the buffer, then uses :func:`jax.lax.dynamic_slice`
-        to read a contiguous ``[d_conv, conv_dim]`` chunk and
-        transposes it to the canonical ``[conv_dim, d_conv]`` conv-
-        state layout used by the rest of the pipeline.
-        """
         start = jnp.clip(length - d_conv, 0, max_seq - d_conv)
-        window = jax.lax.dynamic_slice(row, (start, 0), (d_conv, conv_dim))
-        return window.T.astype(output_dtype)  # [conv_dim, d_conv]
+        return jax.lax.dynamic_slice(row, (start, 0), (d_conv, conv_dim)).T.astype(output_dtype)
 
     return jax.vmap(_extract_one)(combined_inputs, total_lengths)
+
+
+def _commit_spec_candidates(
+    conv_states: Array,
+    recurrent_states: Array,
+    spec_recurrent_commit: Array | None,
+    *,
+    num_slots: int,
+    slot_ids: Array,
+    candidate_count: int,
+) -> tuple[Array, Array]:
+    """Promote accepted speculative prefix states from prefix-major candidate rows into base slots."""
+    if candidate_count <= 0 or spec_recurrent_commit is None:
+        return conv_states, recurrent_states
+    num_pool_slots = conv_states.shape[0]
+    commit = jnp.asarray(spec_recurrent_commit, dtype=jnp.int32)
+    raw_prefix = commit[1, :num_slots]
+    commit_active = (commit[0, :num_slots] > 0) & (raw_prefix > 0) & (raw_prefix <= int(candidate_count))
+    candidate_rows = num_slots + (raw_prefix - 1) * num_slots + slot_ids
+    safe_rows = jnp.clip(candidate_rows, 0, num_pool_slots - 1)
+    row_valid = commit_active & (candidate_rows < num_pool_slots)
+    conv_states = conv_states.at[:num_slots].set(
+        jnp.where(row_valid[:, None, None], conv_states[safe_rows], conv_states[:num_slots]).astype(conv_states.dtype)
+    )
+    recurrent_states = recurrent_states.at[:num_slots].set(
+        jnp.where(row_valid[:, None, None, None], recurrent_states[safe_rows], recurrent_states[:num_slots]).astype(
+            recurrent_states.dtype
+        )
+    )
+    return conv_states, recurrent_states
+
+
+def _step_single_conv_gdr(
+    *,
+    conv_states_i: Array,
+    recurrent_states_i: Array,
+    token_outputs_i: Array,
+    conv_input: Array,
+    beta: Array,
+    decay: Array,
+    kernel: Array,
+    safe_positions: Array,
+    valid_mask: Array,
+    num_slots: int,
+    key_dim: int,
+    num_k_heads: int,
+    head_k_dim: int,
+    num_v_heads: int,
+    head_v_dim: int,
+    expand_ratio: int,
+    conv_output_dtype: jnp.dtype,
+    gdr_op: GatedDeltaRuleOp,
+) -> tuple[Array, Array, Array]:
+    """Run one masked fused-conv + GDR decode step across ``num_slots`` and accumulate outputs."""
+    shifted_conv, conv_out = GatedDeltaRuleOp.fused_conv_decode(
+        conv_state=conv_states_i,
+        new_tokens=conv_input[0, safe_positions, :],
+        kernel=kernel,
+        output_dtype=conv_output_dtype,
+    )
+    q_mask = valid_mask[:, None, None, None]
+    t_mask = valid_mask[:, None, None]
+    query = jnp.where(q_mask, conv_out[:, :key_dim].reshape(num_slots, 1, num_k_heads, head_k_dim), 0)
+    key = jnp.where(q_mask, conv_out[:, key_dim : key_dim * 2].reshape(num_slots, 1, num_k_heads, head_k_dim), 0)
+    value = jnp.where(q_mask, conv_out[:, key_dim * 2 :].reshape(num_slots, 1, num_v_heads, head_v_dim), 0)
+    beta_step = jnp.where(t_mask, beta[0, safe_positions].reshape(num_slots, 1, num_v_heads), 0)
+    decay_step = jnp.where(t_mask, decay[0, safe_positions].reshape(num_slots, 1, num_v_heads), 0)
+
+    if expand_ratio > 1:
+        step_out, step_rec = apply_grouped_single_step_gdr(
+            query=query,
+            key=key,
+            value=value,
+            beta=beta_step,
+            decay=decay_step,
+            recurrent_state=recurrent_states_i,
+            gdr_op=gdr_op,
+        )
+    else:
+        gdr_res: GatedDeltaRuleOutput = gdr_op(
+            query=query,
+            key=key,
+            value=value,
+            beta=beta_step,
+            decay=decay_step,
+            recurrent_state=recurrent_states_i,
+        )
+        step_out, step_rec = gdr_res.attention_outputs, gdr_res.recurrent_state
+    if step_out is None:
+        raise RuntimeError("Grouped delta rule did not return attention outputs.")
+
+    conv_states_i = jnp.where(valid_mask[:, None, None], shifted_conv.astype(conv_states_i.dtype), conv_states_i)
+    recurrent_states_i = jnp.where(q_mask, step_rec.astype(recurrent_states_i.dtype), recurrent_states_i)
+    token_outputs_i = token_outputs_i.at[safe_positions].add(
+        jnp.where(t_mask, step_out[:, 0].astype(token_outputs_i.dtype), 0)
+    )
+    return token_outputs_i, conv_states_i, recurrent_states_i
 
 
 def _apply_qwen3_next_packed_updates_unified(
@@ -869,60 +540,7 @@ def _apply_qwen3_next_packed_updates_unified(
     Float[Array, "num_slots num_v_heads head_dim value_dim"],
     Float[Array, "seq_len num_v_heads head_v_dim"],
 ]:
-    """Unified packed update implementation with a single-token fast lane and scan-based prefill.
-
-    This is the production implementation for packed-batch inference in
-    Qwen3Next's linear-attention layers. It handles mixed decode (single-token)
-    and prefill (multi-token) requests within a single packed batch, optimizing
-    each case separately.
-
-    **Single-token fast lane**: Slots with exactly one scheduled token are
-    detected via ``single_slot_mask`` and processed in a single batched
-    operation (no loop). The conv state is updated using
-    ``GatedDeltaRuleOp.fused_conv_decode``, and the GDR recurrent update is
-    applied in parallel across all single-token slots. This path is guarded
-    by ``jax.lax.cond`` so it is skipped entirely when there are no
-    single-token slots.
-
-    **Scan-based prefill**: Multi-token slots are grouped into chunks of
-    ``QWEN3_NEXT_PACKED_PREFILL_BATCH_CAP`` and processed via
-    ``jax.lax.scan`` (rather than ``fori_loop``), which enables XLA to
-    overlap computation and memory transfers more effectively. Each chunk:
-    - Gathers per-slot tokens and prepends the conv-state prefix.
-    - Runs a full causal depthwise convolution over the combined sequence.
-    - Applies the chunked GDR recurrent update.
-    - Collects updated conv and recurrent states as scan outputs.
-
-    After the scan, all prefill state updates are scattered back to the
-    slot arrays in a single pass using ``_scatter_qwen3_next_selected_updates``.
-
-    Unlike the legacy implementation, this function does NOT carry the full
-    state arrays through the scan body, reducing loop-carry overhead and
-    improving TPU performance.
-
-    Args:
-        conv_states: Per-slot conv state, shape ``[num_slots, conv_dim, d_conv]``.
-        recurrent_states: Per-slot recurrent state,
-            shape ``[num_slots, num_v_heads, head_dim, value_dim]``.
-        conv_input: Packed input, shape ``[batch, seq_len, conv_dim]``.
-        beta: Gating coefficients, shape ``[batch, seq_len, num_v_heads]``.
-        decay: Decay factors, shape ``[batch, seq_len, num_v_heads]``.
-        kernel: Depthwise conv kernel, shape ``[conv_dim, d_conv]``.
-        query_start_loc: Cumulative token offsets, length ``num_slots + 1``.
-        num_requests: Scalar number of active requests.
-        key_dim: Total key dimension.
-        num_k_heads: Number of key/query heads.
-        head_k_dim: Per-head key dimension.
-        num_v_heads: Number of value heads.
-        head_v_dim: Per-head value dimension.
-        expand_ratio: Value-head expansion ratio.
-        conv_output_dtype: Dtype for conv outputs.
-        gdr_op: GatedDeltaRuleOp instance.
-
-    Returns:
-        A tuple of (updated conv_states, updated recurrent_states,
-        token_outputs of shape ``[seq_len, num_v_heads, head_v_dim]``).
-    """
+    """Unified packed linear-attention update: single-token fast lane, spec windows, and prefill scan."""
     seq_len = conv_input.shape[1]
     d_conv = kernel.shape[1]
     num_slots = min(conv_states.shape[0], query_start_loc.shape[0] - 1)
@@ -939,116 +557,55 @@ def _apply_qwen3_next_packed_updates_unified(
     if num_slots == 0:
         return conv_states, recurrent_states, token_outputs
 
-    candidate_conv_states, candidate_recurrent_states = conv_states, recurrent_states
     extra_slots = conv_states.shape[0] - num_slots
     candidate_count = extra_slots // num_slots if num_slots > 0 and extra_slots > 0 else 0
     has_spec_candidates = candidate_count > 0
-    if has_spec_candidates and spec_recurrent_commit is not None:
-        commit = jnp.asarray(spec_recurrent_commit, dtype=jnp.int32)
-        raw_prefix = commit[1, :num_slots]
-        commit_active = (commit[0, :num_slots] > 0) & (raw_prefix > 0) & (raw_prefix <= int(candidate_count))
-        # Prefix-major candidate layout: base + prefix * num_slots + slot.
-        candidate_rows = num_slots + (raw_prefix - 1) * num_slots + slot_ids
-        safe_rows = jnp.clip(candidate_rows, 0, conv_states.shape[0] - 1)
-        row_valid = commit_active & (candidate_rows < conv_states.shape[0])
-        conv_states = conv_states.at[:num_slots].set(
-            jnp.where(row_valid[:, None, None], conv_states[safe_rows], conv_states[:num_slots]).astype(
-                conv_states.dtype
-            )
-        )
-        recurrent_states = recurrent_states.at[:num_slots].set(
-            jnp.where(
-                row_valid[:, None, None, None],
-                recurrent_states[safe_rows],
-                recurrent_states[:num_slots],
-            ).astype(recurrent_states.dtype)
-        )
-        candidate_conv_states, candidate_recurrent_states = conv_states, recurrent_states
-    if context_lens is None:
-        context_lens_i = scheduled_tokens
-    else:
-        context_lens_i = jnp.asarray(context_lens, dtype=jnp.int32)[:num_slots]
+    conv_states, recurrent_states = _commit_spec_candidates(
+        conv_states,
+        recurrent_states,
+        spec_recurrent_commit,
+        num_slots=num_slots,
+        slot_ids=slot_ids,
+        candidate_count=candidate_count,
+    )
+    candidate_conv_states, candidate_recurrent_states = conv_states, recurrent_states
+    context_lens_i = scheduled_tokens if context_lens is None else jnp.asarray(context_lens, dtype=jnp.int32)[:num_slots]
     context_before = context_lens_i - scheduled_tokens
-    spec_slot_mask = jnp.zeros_like(active_slots)
-    if has_spec_candidates:
-        spec_slot_mask = (
-            active_slots & (scheduled_tokens > 1) & (scheduled_tokens <= int(candidate_count)) & (context_before > 0)
-        )
+    spec_slot_mask = (
+        active_slots & (scheduled_tokens > 1) & (scheduled_tokens <= int(candidate_count)) & (context_before > 0)
+        if has_spec_candidates
+        else jnp.zeros_like(active_slots)
+    )
 
     prefix_conv_states = conv_states[:num_slots]
     prefix_recurrent_states = recurrent_states[:num_slots]
     safe_single_indices = jnp.clip(starts, 0, seq_len - 1)
-    single_tokens = conv_input[0, safe_single_indices, :]
+    step_common = dict(
+        conv_input=conv_input,
+        beta=beta,
+        decay=decay,
+        kernel=kernel,
+        num_slots=num_slots,
+        key_dim=key_dim,
+        num_k_heads=num_k_heads,
+        head_k_dim=head_k_dim,
+        num_v_heads=num_v_heads,
+        head_v_dim=head_v_dim,
+        expand_ratio=expand_ratio,
+        conv_output_dtype=conv_output_dtype,
+        gdr_op=gdr_op,
+    )
 
     def _apply_single_token_fast_lane(operand):
-        """Single-token decode fast lane for the unified packed update.
-
-        Applies the fused depthwise-conv decode + grouped GDR step in
-        VMEM for the single-token slots in the packed batch, then
-        scatters the per-slot conv-state and recurrent-state updates
-        back into the bulk buffers without materializing the 5-D
-        intermediate state. See module docstring for performance notes
-        on the fused Pallas decode kernel.
-        """
         token_outputs_i, conv_states_i, recurrent_states_i = operand
-        shifted_conv_states, conv_output = GatedDeltaRuleOp.fused_conv_decode(
-            conv_state=conv_states_i,
-            new_tokens=single_tokens,
-            kernel=kernel,
-            output_dtype=conv_output_dtype,
+        return _step_single_conv_gdr(
+            conv_states_i=conv_states_i,
+            recurrent_states_i=recurrent_states_i,
+            token_outputs_i=token_outputs_i,
+            safe_positions=safe_single_indices,
+            valid_mask=single_slot_mask,
+            **step_common,
         )
-        query_single = conv_output[:, :key_dim].reshape(num_slots, 1, num_k_heads, head_k_dim)
-        key_single = conv_output[:, key_dim : key_dim * 2].reshape(num_slots, 1, num_k_heads, head_k_dim)
-        value_single = conv_output[:, key_dim * 2 :].reshape(num_slots, 1, num_v_heads, head_v_dim)
-        beta_single = beta[0, safe_single_indices].reshape(num_slots, 1, num_v_heads)
-        decay_single = decay[0, safe_single_indices].reshape(num_slots, 1, num_v_heads)
-
-        single_query_mask = single_slot_mask[:, None, None, None]
-        single_token_mask = single_slot_mask[:, None, None]
-        query_single = jnp.where(single_query_mask, query_single, 0)
-        key_single = jnp.where(single_query_mask, key_single, 0)
-        value_single = jnp.where(single_query_mask, value_single, 0)
-        beta_single = jnp.where(single_token_mask, beta_single, 0)
-        decay_single = jnp.where(single_token_mask, decay_single, 0)
-
-        if expand_ratio > 1:
-            single_output, single_recurrent = apply_grouped_single_step_gdr(
-                query=query_single,
-                key=key_single,
-                value=value_single,
-                beta=beta_single,
-                decay=decay_single,
-                recurrent_state=recurrent_states_i,
-                gdr_op=gdr_op,
-            )
-        else:
-            gdr_single: GatedDeltaRuleOutput = gdr_op(
-                query=query_single,
-                key=key_single,
-                value=value_single,
-                beta=beta_single,
-                decay=decay_single,
-                recurrent_state=recurrent_states_i,
-            )
-            single_output = gdr_single.attention_outputs
-            single_recurrent = gdr_single.recurrent_state
-
-        if single_output is None:
-            raise RuntimeError("Grouped delta rule did not return attention outputs.")
-        conv_states_i = jnp.where(
-            single_slot_mask[:, None, None],
-            shifted_conv_states.astype(conv_states_i.dtype),
-            conv_states_i,
-        )
-        recurrent_states_i = jnp.where(
-            single_slot_mask[:, None, None, None],
-            single_recurrent.astype(recurrent_states_i.dtype),
-            recurrent_states_i,
-        )
-        token_outputs_i = token_outputs_i.at[safe_single_indices].add(
-            jnp.where(single_token_mask, single_output[:, 0].astype(token_outputs_i.dtype), 0)
-        )
-        return token_outputs_i, conv_states_i, recurrent_states_i
 
     token_outputs, base_conv_states, base_recurrent_states = jax.lax.cond(
         jnp.any(single_slot_mask),
@@ -1058,96 +615,23 @@ def _apply_qwen3_next_packed_updates_unified(
     )
 
     def _apply_spec_decode_windows(operand):
-        """Step the spec-decode draft window for every candidate prefix.
-
-        Conditional branch invoked when ``spec_slot_mask`` is non-empty.
-        Iterates over the ``candidate_count`` draft positions, advancing
-        a rolling ``(conv, recurrent)`` state per slot using
-        :meth:`GatedDeltaRuleOp.fused_conv_decode` plus a manual
-        single-step gated-delta-rule, stacking each intermediate state and
-        writing all candidate rows with one ``dynamic_update_slice`` in the
-        prefix-major ``base + prefix * num_slots + slot`` layout so that
-        later acceptance/rejection can rewind to any prefix length.
-        """
         token_outputs_i, conv_states_i, recurrent_states_i, candidate_conv_i, candidate_recurrent_i = operand
-        rolling_conv = conv_states_i
-        rolling_recurrent = recurrent_states_i
+        rolling_conv, rolling_recurrent = conv_states_i, recurrent_states_i
         stacked_conv: list[Array] = []
         stacked_recurrent: list[Array] = []
 
         for prefix_idx in range(candidate_count):
             prefix_pos = jnp.asarray(prefix_idx, dtype=jnp.int32)
-            token_positions = starts + prefix_pos
-            safe_positions = jnp.clip(token_positions, 0, seq_len - 1)
+            safe_positions = jnp.clip(starts + prefix_pos, 0, seq_len - 1)
             prefix_valid = spec_slot_mask & (prefix_pos < scheduled_tokens)
-
-            new_tokens = conv_input[0, safe_positions, :]
-            shifted_conv_states, conv_output = GatedDeltaRuleOp.fused_conv_decode(
-                conv_state=rolling_conv,
-                new_tokens=new_tokens,
-                kernel=kernel,
-                output_dtype=conv_output_dtype,
-            )
-            query = conv_output[:, :key_dim].reshape(num_slots, 1, num_k_heads, head_k_dim)
-            key = conv_output[:, key_dim : key_dim * 2].reshape(num_slots, 1, num_k_heads, head_k_dim)
-            value = conv_output[:, key_dim * 2 :].reshape(num_slots, 1, num_v_heads, head_v_dim)
-            beta_step = beta[0, safe_positions].reshape(num_slots, 1, num_v_heads)
-            decay_step = decay[0, safe_positions].reshape(num_slots, 1, num_v_heads)
-
-            query_mask = prefix_valid[:, None, None, None]
-            token_mask = prefix_valid[:, None, None]
-            query = jnp.where(query_mask, query, 0)
-            key = jnp.where(query_mask, key, 0)
-            value = jnp.where(query_mask, value, 0)
-            beta_step = jnp.where(token_mask, beta_step, 0)
-            decay_step = jnp.where(token_mask, decay_step, 0)
-
-            # Advance the draft state with the EXACT same op the single-token
-            # decode fast lane uses (`apply_grouped_single_step_gdr` / `gdr_op`),
-            # not a hand-inlined formula. The op keeps bf16 activation inputs
-            # separate from the recurrent cache dtype (normally fp32) and delegates
-            # the grouped update to eJKernel's XLA implementation. A manual copy can
-            # still lower with different operation ordering and produce
-            # low-bit-different candidate states. Reusing the op makes each
-            # candidate row bit-identical to sequentially decoding the accepted
-            # prefix, which is what lets the cheap candidate-commit rewind be exact
-            # (no replay forward needed). See `_apply_single_token_fast_lane` above.
-            if expand_ratio > 1:
-                step_output, step_recurrent = apply_grouped_single_step_gdr(
-                    query=query,
-                    key=key,
-                    value=value,
-                    beta=beta_step,
-                    decay=decay_step,
-                    recurrent_state=rolling_recurrent,
-                    gdr_op=gdr_op,
-                )
-            else:
-                gdr_step: GatedDeltaRuleOutput = gdr_op(
-                    query=query,
-                    key=key,
-                    value=value,
-                    beta=beta_step,
-                    decay=decay_step,
-                    recurrent_state=rolling_recurrent,
-                )
-                step_output = gdr_step.attention_outputs
-                step_recurrent = gdr_step.recurrent_state
-            if step_output is None:
-                raise RuntimeError("Grouped delta rule did not return attention outputs.")
-
-            rolling_conv = jnp.where(
-                prefix_valid[:, None, None],
-                shifted_conv_states.astype(rolling_conv.dtype),
-                rolling_conv,
-            )
-            rolling_recurrent = jnp.where(
-                prefix_valid[:, None, None, None],
-                step_recurrent.astype(rolling_recurrent.dtype),
-                rolling_recurrent,
-            )
-            token_outputs_i = token_outputs_i.at[safe_positions].add(
-                jnp.where(token_mask, step_output[:, 0].astype(token_outputs_i.dtype), 0)
+            # Reuse the exact single-token decode op so candidate rows match sequential decode bit-for-bit.
+            token_outputs_i, rolling_conv, rolling_recurrent = _step_single_conv_gdr(
+                conv_states_i=rolling_conv,
+                recurrent_states_i=rolling_recurrent,
+                token_outputs_i=token_outputs_i,
+                safe_positions=safe_positions,
+                valid_mask=prefix_valid,
+                **step_common,
             )
             stacked_conv.append(rolling_conv.astype(candidate_conv_i.dtype))
             stacked_recurrent.append(rolling_recurrent.astype(candidate_recurrent_i.dtype))
@@ -1158,7 +642,6 @@ def _apply_qwen3_next_packed_updates_unified(
         candidate_recurrent_i = jax.lax.dynamic_update_slice_in_dim(
             candidate_recurrent_i, jnp.concatenate(stacked_recurrent, axis=0), num_slots, axis=0
         )
-
         conv_states_i = jnp.where(spec_slot_mask[:, None, None], rolling_conv, conv_states_i)
         recurrent_states_i = jnp.where(spec_slot_mask[:, None, None, None], rolling_recurrent, recurrent_states_i)
         return token_outputs_i, conv_states_i, recurrent_states_i, candidate_conv_i, candidate_recurrent_i
@@ -1214,27 +697,9 @@ def _apply_qwen3_next_packed_updates_unified(
             Bool[Array, "chunk"],
         ],
     ]:
-        """``jax.lax.scan`` body that prefills one prefill-chunk per step.
-
-        Gathers the active slots for this chunk, prepends each slot's
-        conv-state prefix to its packed token stream, runs the full
-        causal depthwise conv + chunked gated-delta-rule update, and
-        accumulates per-token outputs while emitting the updated
-        ``(conv, recurrent)`` slices for downstream scatter. Dispatches
-        between ``_apply_chunk`` and ``_skip_chunk`` based on the
-        chunk's validity mask to keep dead chunks free of work.
-        """
         chunk_slots, chunk_valid = scan_inputs
 
         def _apply_chunk(operand):
-            """Run the conv + GDR prefill update for a non-empty chunk.
-
-            Active branch of the chunk-validity ``lax.cond`` inside
-            ``_prefill_chunk_step``. Constructs per-slot token windows,
-            applies the depthwise conv with state-prefix concatenation,
-            runs the chunked gated-delta-rule, and accumulates the
-            resulting per-token outputs into ``token_outputs_j``.
-            """
             token_outputs_j, chunk_slots_j, chunk_valid_j = operand
             chunk_starts = starts[chunk_slots_j]
             chunk_lengths = scheduled_tokens[chunk_slots_j]
@@ -1319,19 +784,8 @@ def _apply_qwen3_next_packed_updates_unified(
             )
 
         def _skip_chunk(operand):
-            """No-op branch of the chunk-validity ``lax.cond``.
-
-            Emits zeroed conv and recurrent updates and passes
-            ``token_outputs_j`` through unchanged so the scan's pytree
-            shape stays consistent with the active branch.
-            """
             token_outputs_j, chunk_slots_j, chunk_valid_j = operand
-            return token_outputs_j, (
-                empty_conv_updates,
-                empty_recurrent_updates,
-                chunk_slots_j,
-                chunk_valid_j,
-            )
+            return token_outputs_j, (empty_conv_updates, empty_recurrent_updates, chunk_slots_j, chunk_valid_j)
 
         return jax.lax.cond(
             jnp.any(chunk_valid),
@@ -1341,14 +795,6 @@ def _apply_qwen3_next_packed_updates_unified(
         )
 
     def _run_prefill_scan(operand):
-        """Drive the prefill scan and scatter results back to the slot pool.
-
-        Active branch of the prefill-slot ``lax.cond``: kicks off
-        ``jax.lax.scan(_prefill_chunk_step, ...)`` over the packed
-        prefill chunks, then writes the per-chunk conv/recurrent
-        updates back into the slot-indexed buffers via
-        :func:`_scatter_qwen3_next_selected_updates`.
-        """
         token_outputs_i, conv_states_i, recurrent_states_i = operand
         token_outputs_i, scan_outputs = jax.lax.scan(
             _prefill_chunk_step,
@@ -1402,38 +848,7 @@ def _qwen3_next_spec_window_prep(
     mesh=None,
     head_axis=None,
 ) -> tuple[Int[Array, "base_slots num_steps"], Bool[Array, "base_slots num_steps"], int, Array] | None:
-    """Speculative-window metadata + candidate CONV block for the extra cache rows.
-
-    eSurge stores live recurrent state in rows ``[0, max_num_reqs)``. When the
-    runner allocates speculative candidate rows, they are laid out PREFIX-MAJOR:
-    ``base + prefix_index * max_num_reqs + request_row``. Prefix index 0 is
-    the state after the real decode token, index 1 after the first accepted
-    draft, and so on.
-
-    This helper computes the per-slot window token positions and validity mask
-    (consumed by the fused ragged-GDN-plus-window-states operation, which
-    produces the RECURRENT candidate blocks inside the main pass's shard_map
-    region) and the candidate CONV blocks, which are pure data movement: the
-    conv state after ``p`` window tokens is the trailing ``d_conv`` window of
-    ``[state columns .. window tokens]``. When the head-sharded conv is active
-    the persistent conv-state pool lives in the interleaved per-shard feature
-    layout, so the window token columns are reordered into that layout first.
-
-    Rows whose slot is not in this step's spec window receive copies of that
-    slot's (unchanged) window-entry state. Those rows are dead data: a
-    candidate row is only ever read by the commit gather at the top of a LATER
-    step, and a commit is only queued for a request that went through a spec
-    window in THIS step — which wrote its rows here. For the same reason the
-    blocks are computed UNconditionally whenever candidate rows exist (no
-    ``lax.cond``): a conditional would force the full state pool through the
-    cond output every step, which costs more than the block computation, and
-    non-spec windows in a speculative runner are rare.
-
-    Returns:
-        ``(safe_positions, step_valid, candidate_count, conv_block)`` — or
-        ``None`` when the cache carries no candidate rows (non-speculative
-        runners).
-    """
+    """Build prefix-major speculative window positions, masks, and candidate conv blocks."""
     base_slots = query_start_loc.shape[0] - 1
     if base_slots <= 0:
         return None
@@ -1509,6 +924,79 @@ def _normalize_axis_key(axis: object | None) -> object | None:
     if isinstance(axis, tuple) and len(axis) == 1:
         return axis[0]
     return axis
+
+
+def _resolve_gdr_head_sharding(
+    *,
+    ragged_gdr_op: RaggedGatedDeltaRule,
+    conv_input: Array,
+    num_k_heads: int,
+    head_k_dim: int,
+    num_v_heads: int,
+    head_v_dim: int,
+    mode_query: Array | None = None,
+    config: Qwen3NextConfig | None = None,
+    pre_sharded_conv: bool = False,
+    excluded_axes: set[object] | None = None,
+) -> tuple[object | None, object | None, int, int, tuple[int, int, int], bool, bool]:
+    """Resolve ``(stage_mesh, head_axis, tp_size, cfg_tp_size, split_sizes, use_head_sharded, pre_sharded_ok)``."""
+    gdr_metadata = ragged_gdr_op.get_impl_metadata()
+    gdr_mode = ragged_gdr_op.get_mode(query=conv_input if mode_query is None else mode_query, BTHD=False)
+    shardings_bthd = gdr_metadata.get_shardings(gdr_mode, layout="bthd")
+    head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
+    if head_axis is not None and excluded_axes:
+        head_axis_set = {head_axis} if isinstance(head_axis, str) else set(head_axis)
+        if excluded_axes & head_axis_set:
+            head_axis = None
+    stage_mesh = resolve_stage_mesh(gdr_metadata.mesh, arr=conv_input) or gdr_metadata.mesh
+    tp_size = int(mesh_axis_size(stage_mesh, head_axis))
+    cfg_tp_axis = tensor_parallel_axis(gdr_metadata.base_config if config is None else config)
+    cfg_tp_size = int(mesh_axis_size(stage_mesh, cfg_tp_axis))
+    split_sizes = (int(num_k_heads * head_k_dim), int(num_k_heads * head_k_dim), int(num_v_heads * head_v_dim))
+    use_head_sharded = (
+        stage_mesh is not None
+        and head_axis is not None
+        and tp_size > 1
+        and int(num_k_heads) % tp_size == 0
+        and int(num_v_heads) % tp_size == 0
+        and all(size % tp_size == 0 for size in split_sizes)
+    )
+    pre_sharded_ok = (
+        pre_sharded_conv
+        and use_head_sharded
+        and _normalize_axis_key(head_axis) == _normalize_axis_key(cfg_tp_axis)
+        and tp_size == cfg_tp_size
+    )
+    return stage_mesh, head_axis, tp_size, cfg_tp_size, split_sizes, use_head_sharded, pre_sharded_ok
+
+
+def _build_single_token_decode_slot_maps(
+    *,
+    qsl: Array,
+    num_requests: Array,
+    row_slots: Array,
+    context_lens: Array | None,
+    num_rows: int,
+    seq_len: int,
+    num_pool_slots: int,
+) -> tuple[Array, Array]:
+    """Map single-token decode rows onto per-token pool slot indices and init-state masks."""
+    row_ids = jnp.arange(num_rows, dtype=jnp.int32)
+    starts = qsl[:-1]
+    lens = qsl[1:] - starts
+    advance = (
+        (row_ids < num_requests)
+        & (lens == 1)
+        & (starts >= 0)
+        & (starts < seq_len)
+        & (row_slots >= 0)
+        & (row_slots < num_pool_slots)
+    )
+    has_prefix = jnp.ones((num_rows,), dtype=jnp.bool_) if context_lens is None else (context_lens - lens) > 0
+    dest = jnp.where(advance, jnp.clip(starts, 0, seq_len - 1), seq_len)
+    token_slots = jnp.full((seq_len,), -1, dtype=jnp.int32).at[dest].set(row_slots, mode="drop")
+    token_init = jnp.zeros((seq_len,), dtype=jnp.bool_).at[dest].set(has_prefix, mode="drop")
+    return token_slots, token_init
 
 
 def _qwen3_next_fast_pallas_chunk_eligible(
@@ -1611,84 +1099,7 @@ def _apply_qwen3_next_packed_updates_ragged(
     Float[Array, "num_slots num_v_heads head_dim value_dim"],
     Float[Array, "seq_len num_v_heads head_v_dim"],
 ]:
-    """Packed update for ragged inference: one ragged conv + one ragged GDN.
-
-    the entire per-layer linear-attention update collapses into exactly two
-    kernel calls, sharing a single ``(query_start_loc, state_indices,
-    distribution)`` triple to describe the packed batch layout. Decode
-    (single-token) requests and prefill (multi-token) requests are handled
-    uniformly — no separate fast lane, no scan over slot chunks.
-
-    Stage A — Ragged depthwise conv + SiLU
-        :func:`ragged_causal_conv1d` consumes the packed token stream
-        ``conv_input[0]`` together with the per-slot rolling state
-        ``conv_states``. It produces one conv output per token and refreshes
-        the conv state for every valid slot in a single pass.
-
-    Stage B — Ragged chunked gated delta rule
-        ``ragged_gdr_op`` (a :class:`RaggedGatedDeltaRule`) consumes the
-        post-conv stream plus the raw gating inputs (``alpha_raw`` /
-        ``beta_raw`` / ``A_log`` / ``dt_bias``) and dispatches internally to
-        either its decode-only branch (when all active slots have length 1)
-        or its chunked mixed-prefill branch.
-
-    The ``distribution`` tensor is built as
-    ``(decode_count, num_rows, num_rows)`` where ``num_rows`` is the positional
-    row prefix (``min(num_requests, num_slots)``, empty rows included — the
-    kernels skip them). The middle slot is identical to the last slot because
-    in Qwen3-Next every non-decode slot is a pure prefill — there is no
-    chunked-prefill-mixed-with-decode class that would need a separate index.
-    ``decode_count`` is ``num_rows`` when no row carries more than one token,
-    so the ragged GDN branch predicate ``distribution[0] == distribution[2]``
-    selects decode-only vs. mixed-prefill correctly.
-
-    Args:
-        conv_states: Rolling conv state pool,
-            shape ``(num_slots, conv_dim, d_conv)``.
-        recurrent_states: GDN state pool,
-            shape ``(num_slots, num_v_heads, head_k_dim, head_v_dim)``.
-        conv_input: Packed pre-conv tokens, shape ``(1, seq_len, conv_dim)``.
-            The leading batch axis is unused beyond this function and always 1.
-        kernel: Depthwise conv kernel, shape ``(conv_dim, d_conv)``.
-        query_start_loc: Cumulative token offsets per slot, length
-            ``num_slots + 1``; the trailing entry is the total number of
-            valid packed tokens.
-        num_requests: Scalar number of active requests in this batch.
-        num_k_heads: Number of key/query heads.
-        head_k_dim: Per-head key/query dimension.
-        num_v_heads: Number of value heads.
-        head_v_dim: Per-head value dimension.
-        conv_output_dtype: Dtype for the post-conv tensor handed to GDN.
-        ragged_gdr_op: Instance of :class:`RaggedGatedDeltaRule` used for
-            Stage B. Built once per ``Qwen3NextLinearAttention`` module and
-            passed in to share sharding metadata.
-        alpha_raw: Raw alpha gating inputs from the A / B projection,
-            shape ``(1, seq_len, num_v_heads)``. Consumed by the GDN op
-            directly (the GDN op applies the
-            ``-exp(A_log) * softplus(alpha + dt_bias)`` transform internally).
-        beta_raw: Raw beta gating inputs, shape ``(1, seq_len, num_v_heads)``.
-            The GDN op applies ``sigmoid`` internally.
-        A_log: Per-value-head log-decay parameter, shape ``(num_v_heads,)``.
-        dt_bias: Per-value-head delta-time bias, shape ``(num_v_heads,)``.
-
-    Returns:
-        A tuple of:
-
-        - ``updated_conv_states``: Refreshed conv-state pool, same shape and
-          dtype as ``conv_states``.
-        - ``new_recurrent_state``: Refreshed GDN-state pool, same shape and
-          dtype as ``recurrent_states``.
-        - ``token_outputs``: Per-token linear-attention output,
-          shape ``(seq_len, num_v_heads, head_v_dim)``, in ``conv_output_dtype``
-          (or ``float32`` on speculative window passes / empty batches),
-          consumed by :class:`RMSNormGated` which normalizes in ``float32``.
-
-    Notes:
-        When ``num_slots == 0`` (no active slots in the static shape) the
-        function returns the inputs unchanged with a zeroed output tensor —
-        this guards against degenerate eSurge configurations where the
-        packed buffer is entirely padding.
-    """
+    """Packed ragged update: one ragged causal conv1d + one ragged GDN call."""
     seq_len = conv_input.shape[1]
     d_conv = kernel.shape[1]
     token_outputs = jnp.zeros((seq_len, num_v_heads, head_v_dim), dtype=jnp.float32)
@@ -1713,26 +1124,14 @@ def _apply_qwen3_next_packed_updates_ragged(
         active_slots = (slot_ids < num_requests) & (scheduled_tokens > 0)
         extra_slots = num_pool_slots - num_slots
         candidate_count = extra_slots // num_slots if num_slots > 0 and extra_slots > 0 else 0
-        if candidate_count > 0 and spec_recurrent_commit is not None:
-            commit = jnp.asarray(spec_recurrent_commit, dtype=jnp.int32)
-            raw_prefix = commit[1, :num_slots]
-            commit_active = (commit[0, :num_slots] > 0) & (raw_prefix > 0) & (raw_prefix <= int(candidate_count))
-            # Prefix-major candidate layout: base + prefix * num_slots + slot.
-            candidate_rows = num_slots + (raw_prefix - 1) * num_slots + slot_ids
-            safe_rows = jnp.clip(candidate_rows, 0, num_pool_slots - 1)
-            row_valid = commit_active & (candidate_rows < num_pool_slots)
-            conv_states = conv_states.at[:num_slots].set(
-                jnp.where(row_valid[:, None, None], conv_states[safe_rows], conv_states[:num_slots]).astype(
-                    conv_states.dtype
-                )
-            )
-            recurrent_states = recurrent_states.at[:num_slots].set(
-                jnp.where(
-                    row_valid[:, None, None, None],
-                    recurrent_states[safe_rows],
-                    recurrent_states[:num_slots],
-                ).astype(recurrent_states.dtype)
-            )
+        conv_states, recurrent_states = _commit_spec_candidates(
+            conv_states,
+            recurrent_states,
+            spec_recurrent_commit,
+            num_slots=num_slots,
+            slot_ids=slot_ids,
+            candidate_count=candidate_count,
+        )
 
     qsl = query_start_loc[: num_slots + 1]
     if context_lens is None:
@@ -1740,51 +1139,30 @@ def _apply_qwen3_next_packed_updates_ragged(
     else:
         context_lens_i = jnp.asarray(context_lens, dtype=jnp.int32)[:num_slots]
         has_initial_state = ((context_lens_i - scheduled_tokens) > 0) & active_slots
-    # Rows are positional: the kernels treat ``distribution[2]`` as the row
-    # prefix ``[0, num_rows)`` and skip empty (q_len == 0) rows inside it, so it
-    # must count rows, not active rows. Empty rows count as decode rows when no
-    # row carries more than one token, keeping such batches on the decode path.
+    # Rows are positional: distribution[2] counts rows [0, num_rows); empty rows count as decode when no row > 1 token.
     num_rows = jnp.clip(jnp.asarray(num_requests, dtype=jnp.int32), 0, num_slots)
     has_multi_token_row = jnp.any(active_slots & (scheduled_tokens > 1))
     single_count = jnp.sum(active_slots & (scheduled_tokens == 1), dtype=jnp.int32)
     decode_count = jnp.where(has_multi_token_row, single_count, num_rows)
     distribution = jnp.stack([decode_count, num_rows, num_rows]).astype(jnp.int32)
 
-    gdr_metadata = ragged_gdr_op.get_impl_metadata()
     if already_sharded_in_shard_map:
-        head_axis = None
-        stage_mesh = None
-        tp_size = 1
-        cfg_tp_axis = None
-        cfg_tp_size = 1
+        stage_mesh, head_axis, cfg_tp_size = None, None, 1
+        split_sizes = (int(num_k_heads * head_k_dim), int(num_k_heads * head_k_dim), int(num_v_heads * head_v_dim))
+        use_head_sharded_conv, pre_sharded_matches_head = False, False
     else:
-        gdr_mode = ragged_gdr_op.get_mode(query=jnp.expand_dims(conv_input[0], 0), BTHD=False)
-        shardings_bthd = gdr_metadata.get_shardings(gdr_mode, layout="bthd")
-        head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
-        mesh = gdr_metadata.mesh
-        stage_mesh = resolve_stage_mesh(mesh, arr=conv_input) or mesh
-        tp_size = int(mesh_axis_size(stage_mesh, head_axis))
-        cfg_tp_axis = tensor_parallel_axis(gdr_metadata.base_config)
-        cfg_tp_size = int(mesh_axis_size(stage_mesh, cfg_tp_axis))
-    split_sizes = (
-        int(num_k_heads * head_k_dim),
-        int(num_k_heads * head_k_dim),
-        int(num_v_heads * head_v_dim),
-    )
-    use_head_sharded_conv = (
-        stage_mesh is not None
-        and head_axis is not None
-        and tp_size > 1
-        and int(num_k_heads) % tp_size == 0
-        and int(num_v_heads) % tp_size == 0
-        and all(size % tp_size == 0 for size in split_sizes)
-    )
-    pre_sharded_matches_head = (
-        pre_sharded_conv
-        and use_head_sharded_conv
-        and _normalize_axis_key(head_axis) == _normalize_axis_key(cfg_tp_axis)
-        and tp_size == cfg_tp_size
-    )
+        stage_mesh, head_axis, _, cfg_tp_size, split_sizes, use_head_sharded_conv, pre_sharded_matches_head = (
+            _resolve_gdr_head_sharding(
+                ragged_gdr_op=ragged_gdr_op,
+                conv_input=conv_input,
+                mode_query=jnp.expand_dims(conv_input[0], 0),
+                num_k_heads=num_k_heads,
+                head_k_dim=head_k_dim,
+                num_v_heads=num_v_heads,
+                head_v_dim=head_v_dim,
+                pre_sharded_conv=pre_sharded_conv,
+            )
+        )
     if pre_sharded_conv and not pre_sharded_matches_head and cfg_tp_size > 1:
         conv_input, kernel = _deinterleave_pre_sharded_conv_inputs(conv_input, kernel, split_sizes, cfg_tp_size)
     effective_chunk_size = int(ragged_gdr_chunk_size)
@@ -1820,18 +1198,6 @@ def _apply_qwen3_next_packed_updates_ragged(
     )
 
     def _run_normal_ragged_path(_):
-        """Run the standard ragged conv + ragged GDR fast path.
-
-        Composes :func:`ragged_causal_conv1d_head_sharded` with the
-        chunked / decode-only branches of :class:`RaggedGatedDeltaRule`,
-        sharing one ``(query_start_loc, state_indices, distribution)``
-        triple. On speculative runners the per-prefix candidate recurrent
-        states are computed INSIDE the main pass's shard_map region
-        (:meth:`RaggedGatedDeltaRule.forward_with_window_states`) so the
-        window scan adds no extra region boundary; the candidate conv
-        windows (pure data movement) are built outside and both blocks are
-        merged into the freshly produced pools in place.
-        """
         conv_outputs_flat, updated_conv_states = ragged_causal_conv1d_head_sharded(
             conv_input[0],
             conv_states,
@@ -1975,38 +1341,7 @@ def _apply_qwen3_next_packed_updates(
     Float[Array, "num_slots num_v_heads head_dim value_dim"],
     Float[Array, "seq_len num_v_heads head_v_dim"],
 ]:
-    """Dispatch function that selects the packed update implementation.
-
-    This is the public entry point called by ``Qwen3NextLinearAttention`` during
-    packed-batch (continuous batching) inference. In inference mode it uses the
-    Rank-major ragged conv + ragged GDR path by default; the older unified path
-    remains the non-inference fallback.
-
-    Args:
-        conv_states: Per-slot conv state, shape ``[num_slots, conv_dim, d_conv]``.
-        recurrent_states: Per-slot recurrent state,
-            shape ``[num_slots, num_v_heads, head_dim, value_dim]``.
-        conv_input: Packed input, shape ``[batch, seq_len, conv_dim]``.
-        beta: Gating coefficients, shape ``[batch, seq_len, num_v_heads]``.
-        decay: Decay factors, shape ``[batch, seq_len, num_v_heads]``.
-        kernel: Depthwise conv kernel, shape ``[conv_dim, d_conv]``.
-        query_start_loc: Cumulative token offsets, length ``num_slots + 1``.
-        num_requests: Scalar number of active requests.
-        key_dim: Total key dimension.
-        num_k_heads: Number of key/query heads.
-        head_k_dim: Per-head key dimension.
-        num_v_heads: Number of value heads.
-        head_v_dim: Per-head value dimension.
-        expand_ratio: Value-head expansion ratio.
-        conv_output_dtype: Dtype for conv outputs.
-        gdr_op: GatedDeltaRuleOp instance for the unified path.
-        ragged_gdr_op: RaggedGatedDeltaRule instance for the ragged fast path.
-
-    Returns:
-        A tuple of (updated conv_states, updated recurrent_states,
-        token_outputs of shape ``[seq_len, num_v_heads, head_v_dim]``).
-    """
-
+    """Dispatch packed linear-attention updates to the ragged or unified path."""
     use_ragged = is_inference_mode() and bool(use_ragged_gdr)
     if not use_ragged:
         deinterleaved_tp = 1
@@ -2112,17 +1447,7 @@ class Qwen3NextRMSNorm(RMSNorm):
 
 
 class Qwen3NextMLP(spx.Module):
-    """Qwen3Next dense MLP module.
-
-    Standard gated MLP with SiLU activation, used for layers
-    that don't use MoE.
-
-    Attributes:
-        config: Model configuration.
-        dtype: Computation data type.
-        param_dtype: Parameter data type.
-        precision: JAX precision setting.
-    """
+    """Qwen3Next gated SwiGLU dense MLP with optional separate gate/up TP-ring projection."""
 
     def __init__(
         self,
@@ -2134,30 +1459,19 @@ class Qwen3NextMLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Qwen3Next MLP block.
-
-        Args:
-            config (Qwen3NextConfig): Model configuration with MLP parameters.
-            intermediate_size (int | None, optional): Override intermediate dimension.
-                Uses config.intermediate_size if None. Defaults to None.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         intermediate_size = intermediate_size if intermediate_size is not None else config.intermediate_size
+        kinit = jax.nn.initializers.normal(config.initializer_range)
         self.down_proj = RowParallelLinear(
             intermediate_size,
             config.hidden_size,
             dtype=dtype,
             param_dtype=param_dtype,
             use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            kernel_init=kinit,
             precision=precision,
             rngs=rngs,
         )
@@ -2169,32 +1483,21 @@ class Qwen3NextMLP(spx.Module):
             precision=precision,
             rngs=rngs,
             use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            kernel_init=kinit,
         )
         self.act_fn = ACT2FN[config.hidden_act]
 
     @property
     def reform_param(self):
-        """Return the checkpoint reform rule for the fused gate/up projection.
-
-        The HF Qwen3-Next checkpoint stores ``gate_proj`` and
-        ``up_proj`` as two separate tensors; EasyDeL fuses them into a
-        single ``gate_up_proj`` column-parallel projection. This
-        property exposes the corresponding fuser registered on the
-        fused projection layout.
-        """
+        """Checkpoint reform rule fusing HF ``gate_proj``/``up_proj`` into ``gate_up_proj``."""
         return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
 
     def _separate_gate_up_projection(self, hidden_states: Array) -> tuple[Array, Array]:
         """Project gate/up halves with two matmuls using the fused checkpoint weight."""
         if self.gate_up_proj.bias is not None:
             raise ValueError("separate_mlp_gate_up_proj does not support biased fused gate/up projections.")
-
         weight_var = getattr(self.gate_up_proj, "weight", None)
         if weight_var is None:
-            # Quantized ParallelLinear twins carry codes/scales, not a dense
-            # `weight`; splitting fused quant codes is not implemented — fail
-            # loud instead of AttributeError deep in the split helper.
             raise NotImplementedError(
                 "separate_mlp_gate_up_proj cannot split a QUANTIZED fused gate/up projection. "
                 "Exclude qwen3_next `gate_up_proj` from the quantization pattern or disable "
@@ -2205,65 +1508,29 @@ class Qwen3NextMLP(spx.Module):
             hidden_states = jnp.asarray(hidden_states, dtype=self.gate_up_proj.dtype)
             gate_kernel = jnp.asarray(gate_kernel, dtype=self.gate_up_proj.dtype)
             up_kernel = jnp.asarray(up_kernel, dtype=self.gate_up_proj.dtype)
-        gate_out = int(gate_kernel.shape[-1])
-        up_out = int(up_kernel.shape[-1])
-        gate_raw = None
-        if self.config.use_tp_ring_mlp_column_matmul:
-            gate_raw = tp_sharded_column_linear(
-                self.gate_up_proj,
-                hidden_states,
-                gate_kernel,
-                config=self.config,
-                precision=self.precision,
-            )
-        if gate_raw is None:
-            with jax.named_scope(f"easydel/linear/ColumnParallelLinear/in{self.gate_up_proj.in_features}/out{gate_out}"):
-                gate_raw = jnp.einsum(
-                    "...i,io->...o",
-                    hidden_states,
-                    gate_kernel,
-                    precision=self.precision,
-                )
-                gate_raw = self.gate_up_proj._scale_operator(gate_raw)
 
-        up = None
-        if self.config.use_tp_ring_mlp_column_matmul:
-            up = tp_sharded_column_linear(
-                self.gate_up_proj,
-                hidden_states,
-                up_kernel,
-                config=self.config,
-                precision=self.precision,
-            )
-        if up is None:
-            with jax.named_scope(f"easydel/linear/ColumnParallelLinear/in{self.gate_up_proj.in_features}/out{up_out}"):
-                up = jnp.einsum(
-                    "...i,io->...o",
-                    hidden_states,
-                    up_kernel,
-                    precision=self.precision,
+        def _project(kernel: Array) -> Array:
+            out = (
+                tp_sharded_column_linear(
+                    self.gate_up_proj, hidden_states, kernel, config=self.config, precision=self.precision
                 )
-                up = self.gate_up_proj._scale_operator(up)
+                if self.config.use_tp_ring_mlp_column_matmul
+                else None
+            )
+            if out is None:
+                scope = (
+                    f"easydel/linear/ColumnParallelLinear/in{self.gate_up_proj.in_features}/out{int(kernel.shape[-1])}"
+                )
+                with jax.named_scope(scope):
+                    out = self.gate_up_proj._scale_operator(
+                        jnp.einsum("...i,io->...o", hidden_states, kernel, precision=self.precision)
+                    )
+            return with_tp_last_axis_sharding(out, self.config)
 
-        assert gate_raw is not None
-        assert up is not None
-        return with_tp_last_axis_sharding(gate_raw, self.config), with_tp_last_axis_sharding(up, self.config)
+        return _project(gate_kernel), _project(up_kernel)
 
     def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> jnp.ndarray:
-        """Apply SwiGLU feedforward transformation.
-
-        The standard fused path delegates to
-        :func:`easydel.layers.gated_mlp_forward` (ejkernel fused MLP where
-        supported, legacy composition otherwise). The separate-projection
-        branch (which also hosts the TP-ring column matmul) keeps its
-        specialized implementation.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim].
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim].
-        """
+        """Apply SwiGLU feedforward transformation."""
         if self.config.separate_mlp_gate_up_proj:
             hidden_states = apply_logical_sharding(
                 hidden_states,
@@ -2285,12 +1552,7 @@ class Qwen3NextMLP(spx.Module):
 
 
 class Qwen3NextMLPStack(GatedMoEExperts):
-    """Qwen3Next MoE MLP using parallel MoE linear layers.
-
-    Thin :class:`GatedMoEExperts` subclass implementing the expert MLPs for the
-    Mixture of Experts architecture with fused ``gate_up_proj`` and
-    ``down_proj`` layers.
-    """
+    """Qwen3Next MoE MLP using parallel MoE linear layers."""
 
     def __init__(
         self,
@@ -2301,16 +1563,6 @@ class Qwen3NextMLPStack(GatedMoEExperts):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Qwen3Next MoE MLP stack.
-
-        Args:
-            config (Qwen3NextConfig): Model configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
         super().__init__(
             config=config,
             num_experts=config.num_experts,
@@ -2323,134 +1575,25 @@ class Qwen3NextMLPStack(GatedMoEExperts):
         )
 
 
-class Qwen3NextSparseMoeBlock(BaseMoeModule):
-    """Sparse Mixture of Experts block for Qwen3Next.
+class Qwen3NextSparseMoeBlock(SharedExpertMoeBlock):
+    """Sparse Mixture of Experts block for Qwen3Next with sigmoid-gated shared expert."""
 
-    Routes input to selected experts and combines outputs.
-    Includes optional shared expert that processes all tokens.
+    _lbl_coef_attr = None
+    _rzl_coef_attr = None
+    _routing_strategy_from_norm_topk = True
+    _experts_class = Qwen3NextMLPStack
+    _shared_expert_attr = "shared_expert"
+    _shared_expert_class = Qwen3NextMLP
+    _shared_expert_intermediate_size_attr = "shared_expert_intermediate_size"
+    _shared_expert_gate_attr = "shared_expert_gate"
 
-    Attributes:
-        config: Model configuration.
-        gate: Router linear layer.
-        experts: Stack of expert MLPs.
-        shared_expert: Optional shared expert MLP.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3NextConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize Qwen3Next Sparse MoE block.
-
-        Args:
-            config (Qwen3NextConfig): Model configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            n_routed_experts=config.num_experts,
-            num_experts_per_tok=config.num_experts_per_tok,
-            hidden_size=config.hidden_size,
-            lbl_coef=None,
-            rzl_coef=None,
-            routing_strategy=MoeRoutingStrategy.TOP_K if config.norm_topk_prob else MoeRoutingStrategy.TOP_K_NDIV,
-            load_balancing_strategy=MoeLoadBalancingStrategy.STANDARD,
-        )
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate = ColumnParallelLinear(
-            config.hidden_size,
-            config.num_experts,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-        )
-
-        self.experts = Qwen3NextMLPStack(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        self.shared_expert = Qwen3NextMLP(
-            config=config,
-            intermediate_size=config.shared_expert_intermediate_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        self.shared_expert_gate = ColumnParallelLinear(
-            config.hidden_size,
-            1,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-        )
-
-    def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> tuple[Array, Array]:
-        """Route inputs through selected experts and combine outputs.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim].
-
-        Returns:
-            Tuple of (output tensor, router logits) where output includes
-            both routed expert outputs and shared expert contribution.
-        """
-        out, router_logits = self.moe_call(
-            hidden_state=hidden_states,
-            gate_layer=self.gate,
-            expert_layer=self.experts,
-            gate_up_kernel=self.experts.gate_up_proj.kernel_view(),
-            wd_kernel=self.experts.down_proj.kernel_view(),
-            act_fn=self.experts.act_fn,
-            shared_expert=self.gated_shared_expert_call(
-                self.shared_expert,
-                self.shared_expert_gate,
-                fp32_combine=self.dtype in lowfloats,
-            ),
-        )
-        return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_logits, "moe_router_logits")
+    def _post_init(self, config, dtype, param_dtype, precision, rngs):
+        self._shared_expert_gate_fp32_combine = dtype in lowfloats
+        super()._post_init(config, dtype, param_dtype, precision, rngs)
 
 
 class Qwen3NextFullAttention(UnifiedAttention):
-    """Qwen3Next full attention layer with sigmoid gating and partial RoPE.
-
-    Features:
-    - q_proj outputs 2x dimension (query + gate), matching HF structure
-    - Per-head RMSNorm on Q/K
-    - Sigmoid gating applied to attention output
-
-    HuggingFace-compatible structure:
-    - q_proj: [hidden_size -> num_heads * head_dim * 2] (query + gate concatenated)
-    - k_proj, v_proj, o_proj: Standard projections
-    - q_norm, k_norm: Per-head RMSNorm
-
-    Attributes:
-        config: Model configuration.
-        layer_idx: Index of this layer.
-    """
+    """Qwen3Next full attention with optional sigmoid query output gate, Q/K RMSNorm, and partial RoPE."""
 
     def __init__(
         self,
@@ -2462,16 +1605,6 @@ class Qwen3NextFullAttention(UnifiedAttention):
         rngs: spx.Rngs,
         layer_idx: int,
     ):
-        """Initialize Qwen3Next full attention layer.
-
-        Args:
-            config (Qwen3NextConfig): Model configuration with attention parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer in the model.
-        """
         super().__init__(
             config,
             dtype,
@@ -2488,37 +1621,11 @@ class Qwen3NextFullAttention(UnifiedAttention):
         self.attn_output_gate = bool(getattr(config, "attn_output_gate", True))
 
     def _q_proj_multiplier(self) -> int:
-        """Return ``2`` when the query projection also produces an output gate.
-
-        Qwen3-Next's full-attention layers use a doubled-width query
-        projection so the second half of the matmul can serve as a
-        per-head sigmoid gate applied to the attention output. When the
-        ``attn_output_gate`` config field is disabled, the projection
-        falls back to a vanilla ``num_heads * head_dim`` output and this
-        helper returns ``1``.
-        """
+        """Return ``2`` when query projection includes the output gate, else ``1``."""
         return 2 if bool(getattr(self, "attn_output_gate", True)) else 1
 
     def _create_fused_qkv_proj(self, config, dtype, param_dtype, precision, rngs):
-        """Create packed ``[Q(+gate) | K | V]`` projection.
-
-        Builds a single column-parallel projection whose output is
-        partitioned into Q (optionally doubled for the gate), K, and V
-        segments by a :class:`FusedColumnLayout`. This lets the runtime
-        issue one matmul per layer instead of three and lets the
-        downstream split helpers reuse the layout for both runtime
-        ``split`` and checkpoint reform.
-
-        Args:
-            config: Owning :class:`Qwen3NextConfig`.
-            dtype: Compute dtype for the projection.
-            param_dtype: Parameter dtype for the kernel.
-            precision: JAX precision flag forwarded to the matmul.
-            rngs: Random number generator state for initialisation.
-
-        Returns:
-            :class:`ColumnParallelLinear` carrying the QKV layout.
-        """
+        """Create packed ``[Q(+gate) | K | V]`` column-parallel projection."""
         q_out = self.num_heads * self.head_dim * (2 if getattr(config, "attn_output_gate", True) else 1)
         kv_out = self.num_key_value_heads * self.head_dim
         layout = _qwen3_next_full_attention_layout(q_size=q_out, kv_size=kv_out)
@@ -2535,55 +1642,16 @@ class Qwen3NextFullAttention(UnifiedAttention):
         )
 
     def _create_q_norm(self, config, dtype, param_dtype, rngs):
-        """Build the per-head Qwen3-Next RMSNorm for the query projection.
-
-        Qwen3-Next normalises the query per-head before attention
-        using its own ``Qwen3NextRMSNorm`` layer (the ``(1 + weight)``
-        variant). This override replaces the default RMSNorm so the
-        normalisation matches the upstream PyTorch numerics exactly.
-
-        Returns:
-            Qwen3NextRMSNorm: Per-head norm of size ``head_dim``.
-        """
-        return Qwen3NextRMSNorm(
-            self.head_dim,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
+        """Build per-head zero-centered ``Qwen3NextRMSNorm`` for queries."""
+        return Qwen3NextRMSNorm(self.head_dim, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
 
     def _create_k_norm(self, config, dtype, param_dtype, rngs):
-        """Build the per-head Qwen3-Next RMSNorm for the key projection.
-
-        Mirrors :meth:`_create_q_norm` for the key projection so that
-        Q and K are normalised symmetrically before attention.
-
-        Returns:
-            Qwen3NextRMSNorm: Per-head norm of size ``head_dim``.
-        """
-        return Qwen3NextRMSNorm(
-            self.head_dim,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
+        """Build per-head zero-centered ``Qwen3NextRMSNorm`` for keys."""
+        return Qwen3NextRMSNorm(self.head_dim, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
 
     def _postprocess_qkv(self, query_states, key_states, value_states):
-        """Apply Q/K normalization after computing query, key, and value projections.
-
-        Args:
-            query_states: Query tensor from projection layer.
-            key_states: Key tensor from projection layer.
-            value_states: Value tensor from projection layer.
-
-        Returns:
-            Tuple of normalized query, normalized key, and value tensors.
-        """
-        query_states = self.query_normalization(query_states)
-        key_states = self.key_normalization(key_states)
-        return query_states, key_states, value_states
+        """Apply per-head Q/K normalization."""
+        return self.query_normalization(query_states), self.key_normalization(key_states), value_states
 
     def forward(
         self,
@@ -2599,27 +1667,7 @@ class Qwen3NextFullAttention(UnifiedAttention):
         shared_global_kv: tuple[Array, Array, MaskInfo | None, Array | None] | None = None,
         return_shared_kv: bool = False,
     ) -> AttentionLayerOutput | tuple[AttentionLayerOutput, tuple[Array, Array, MaskInfo | None, Array | None]]:
-        """Forward pass for Qwen3Next full attention with gated query.
-
-        The q_proj outputs 2x dimension (query + gate), which is split and the gate
-        is applied to attention output via sigmoid activation.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-            mask_info (MaskInfo | None): Attention mask information including causal masks.
-            position_ids (Array): Position indices for tokens, shape (batch, seq_len).
-            mode (RUNTIME_MODE_TYPES): Runtime mode (train, decode) for optimization.
-            cache_view (TransformerCacheView | RaggedPagesCacheView | RecurrentCacheView | None, optional):
-                Cache view for KV caching. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesCacheView | OperationsMetadata | None, optional):
-                Cache metadata. Defaults to None.
-            output_attentions (bool, optional): Whether to return attention weights. Defaults to False.
-            frequencies (Array | None, optional): Precomputed RoPE frequencies. Defaults to None.
-            alibi (Array | None, optional): ALiBi attention biases. Defaults to None.
-
-        Returns:
-            AttentionLayerOutput: Contains attention output, optional weights, and cache view.
-        """
+        """Forward pass for Qwen3Next full attention with optional sigmoid output gate."""
         batch_size = hidden_states.shape[0]
         sequence_length = hidden_states.shape[1]
 
@@ -2705,31 +1753,8 @@ class Qwen3NextFullAttention(UnifiedAttention):
 
 
 class Qwen3NextLinearAttention(spx.Module):
-    """Qwen3Next linear attention layer using GatedDeltaNet.
+    """Qwen3Next GatedDeltaNet linear attention (causal depthwise conv1d + GDR + gated RMSNorm)."""
 
-    Implements linear attention with:
-    - Causal 1D convolution for local context
-    - Gated delta rule recurrence for global context
-    - Learnable decay for state forgetting (A_log parameter)
-    - Mamba-style dt_bias for time discretization
-
-    HuggingFace-compatible parameter naming:
-    - Packed mode (Qwen3-Next): in_proj_qkvz and in_proj_ba
-    - Split mode (Qwen3.5): in_proj_qkv, in_proj_z, in_proj_b, and in_proj_a
-    - Merged-split mode: load split HF tensors into packed TP-interleaved projections
-    - A_log: Log of decay matrix A
-    - dt_bias: Time discretization bias
-    - conv1d: Causal convolution
-    - norm: Gated RMSNorm
-    - out_proj: Output projection
-
-    Attributes:
-        config: Model configuration.
-        layer_idx: Index of this layer.
-    """
-
-    # eSurge (runners/slot_contract.py): row r of every serving step reads and writes pool slot
-    # cache_metadata.recurrent_state_indices[r], so requests keep stable slots across row moves and row windows.
     esurge_recurrent_slot_contract: typing.ClassVar[str] = "slots"
 
     def __init__(
@@ -2744,21 +1769,6 @@ class Qwen3NextLinearAttention(spx.Module):
         output_gate_activation: str | None = None,
         state_dtype: jnp.dtype | None = None,
     ):
-        """Initialize Qwen3Next linear attention layer.
-
-        Args:
-            config (Qwen3NextConfig): Model configuration with linear attention parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer in the model.
-            output_gate_activation (str | None, optional): Optional gating activation for
-                :class:`RMSNormGated` (e.g. ``"sigmoid"`` or ``"silu"``). Defaults to
-                ``None``, which uses ``"silu"``.
-            state_dtype (jnp.dtype | None, optional): Optional runtime state dtype override
-                for the GatedDeltaRule operations. Defaults to ``None``, which uses ``dtype``.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
@@ -2774,9 +1784,7 @@ class Qwen3NextLinearAttention(spx.Module):
         self.value_dim = self.num_v_heads * self.head_v_dim
         self.conv_dim = self.key_dim * 2 + self.value_dim
         self.linear_attention_layout = Qwen3NextLinearAttentionLayout(
-            key_dim=self.key_dim,
-            value_dim=self.value_dim,
-            config=config,
+            key_dim=self.key_dim, value_dim=self.value_dim, config=config
         )
 
         requested_split_proj = bool(config.linear_attention_separate_proj)
@@ -2792,102 +1800,20 @@ class Qwen3NextLinearAttention(spx.Module):
         )
         self.uses_merged_split_proj = requested_merged_split_proj and can_merge_tp
         self.uses_split_proj = requested_split_proj or (requested_merged_split_proj and not self.uses_merged_split_proj)
-        if self.uses_merged_split_proj:
-            self.in_proj_qkvz = ColumnParallelLinear(
-                config.hidden_size,
-                self.key_dim * 2 + self.value_dim * 2,
-                use_bias=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            )
-
-            self.in_proj_ba = ColumnParallelLinear(
-                config.hidden_size,
-                self.num_v_heads * 2,
-                use_bias=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            )
-        elif self.uses_split_proj:
-            self.in_proj_qkv = ColumnParallelLinear(
-                config.hidden_size,
-                self.key_dim * 2 + self.value_dim,
-                use_bias=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            )
-            self.in_proj_z = ColumnParallelLinear(
-                config.hidden_size,
-                self.value_dim,
-                use_bias=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            )
-            self.in_proj_b = ColumnParallelLinear(
-                config.hidden_size,
-                self.num_v_heads,
-                use_bias=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            )
-            self.in_proj_a = ColumnParallelLinear(
-                config.hidden_size,
-                self.num_v_heads,
-                use_bias=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            )
-        else:
-            self.in_proj_qkvz = ColumnParallelLinear(
-                config.hidden_size,
-                self.key_dim * 2 + self.value_dim * 2,
-                use_bias=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            )
-
-            self.in_proj_ba = ColumnParallelLinear(
-                config.hidden_size,
-                self.num_v_heads * 2,
-                use_bias=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            )
-
-        self.out_proj = RowParallelLinear(
-            self.value_dim,
-            config.hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+        kinit = jax.nn.initializers.normal(config.initializer_range)
+        lin_kw = dict(
+            use_bias=False, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs, kernel_init=kinit
         )
+        if self.uses_split_proj:
+            self.in_proj_qkv = ColumnParallelLinear(config.hidden_size, self.key_dim * 2 + self.value_dim, **lin_kw)
+            self.in_proj_z = ColumnParallelLinear(config.hidden_size, self.value_dim, **lin_kw)
+            self.in_proj_b = ColumnParallelLinear(config.hidden_size, self.num_v_heads, **lin_kw)
+            self.in_proj_a = ColumnParallelLinear(config.hidden_size, self.num_v_heads, **lin_kw)
+        else:
+            self.in_proj_qkvz = ColumnParallelLinear(config.hidden_size, self.key_dim * 2 + self.value_dim * 2, **lin_kw)
+            self.in_proj_ba = ColumnParallelLinear(config.hidden_size, self.num_v_heads * 2, **lin_kw)
+
+        self.out_proj = RowParallelLinear(self.value_dim, config.hidden_size, **lin_kw)
         self.norm = RMSNormGated(
             self.head_v_dim,
             eps=config.rms_norm_eps,
@@ -2896,7 +1822,6 @@ class Qwen3NextLinearAttention(spx.Module):
             activation=output_gate_activation if output_gate_activation is not None else "silu",
             rngs=rngs,
         )
-
         self.conv1d = nn.Conv1d(
             in_channels=self.conv_dim,
             out_channels=self.conv_dim,
@@ -2908,37 +1833,25 @@ class Qwen3NextLinearAttention(spx.Module):
             use_bias=False,
             precision=precision,
         )
-
-        # ``init_method`` is what ``sequential_init`` uses, since it cannot
-        # replay the log-uniform draw: the log of the draw's midpoint.
+        # ``init_method`` is used by ``sequential_init`` (midpoint of log-uniform [1, 16]).
         self.A_log = ArrayParam.bound(
             shape=(self.num_v_heads,),
             dtype=param_dtype,
             init_method="constant",
             init_kwargs={"value": math.log(8.5)},
             value=jnp.log(
-                jax.random.uniform(
-                    rngs.parameters,
-                    (self.num_v_heads,),
-                    dtype=param_dtype,
-                    minval=1.0,
-                    maxval=16.0,
-                )
+                jax.random.uniform(rngs.parameters, (self.num_v_heads,), dtype=param_dtype, minval=1.0, maxval=16.0)
             ),
         )
-
         self.dt_bias = ArrayParam.bound(
             shape=(self.num_v_heads,),
             dtype=param_dtype,
             init_method="ones",
             value=jnp.ones((self.num_v_heads,), dtype=param_dtype),
         )
-
         resolved_state_dtype = self.dtype if state_dtype is None else jnp.dtype(state_dtype)
         metadata = OperationMetadata(
-            runtime_dtype=resolved_state_dtype,
-            runtime_softmax_dtype=jnp.float32,
-            base_config=self.config,
+            runtime_dtype=resolved_state_dtype, runtime_softmax_dtype=jnp.float32, base_config=self.config
         )
         self.gdr_op = GatedDeltaRuleOp(metadata)
         self.ragged_gdr_op = RaggedGatedDeltaRule(metadata)
@@ -2953,30 +1866,9 @@ class Qwen3NextLinearAttention(spx.Module):
         )
 
     def _stage_replicated_depthwise_conv(
-        self,
-        conv_input: Float[Array, "batch seq conv_dim"],
+        self, conv_input: Float[Array, "batch seq conv_dim"]
     ) -> Float[Array, "batch seq conv_dim"]:
-        """Run the causal depthwise conv with a stable stage-local contract.
-
-        Qwen3-Next's linear-attention convolution has ``groups == conv_dim``.
-        On a TP-sharded stage the channel axis is split, which works for many
-        SPMD graphs but can produce invalid grouped-convolution layouts once
-        SpectraX also slices the program into PP stages. We therefore replicate
-        only the channel axis (and the small depthwise kernel) on the current
-        physical PP stage while preserving batch and sequence-parallel
-        sharding ``(batch, sp, None)`` so GSPMD exchanges only the
-        ``kernel_size - 1`` token halo across ``sp`` instead of a full-sequence
-        ``all_gather``.
-
-        Args:
-            conv_input: Convolution input, shape
-                ``(batch, seq, conv_dim)``; expected to be the
-                concatenation of the Q/K/V projection streams.
-
-        Returns:
-            Convolution output with the same shape as ``conv_input``,
-            constrained to the same ``(batch, seq, None)`` ``PartitionSpec``.
-        """
+        """Run causal depthwise conv with channel replication and ``(batch, sp, None)`` sharding."""
         stage_mesh = resolve_stage_mesh(self.config.mesh, arr=conv_input)
         replicated_3d = PartitionSpec(None, None, None)
         if stage_mesh is not None:
@@ -3015,23 +1907,7 @@ class Qwen3NextLinearAttention(spx.Module):
         conv_input: Float[Array, "batch seq conv_dim"],
         seg_ids: Int[Array, "batch seq"],
     ) -> Float[Array, "batch seq conv_dim"]:
-        """Causal depthwise conv that does not mix across packed-document boundaries.
-
-        The standard causal conv computes
-        ``out[t] = sum_j w[j] * in[t - (K-1) + j]`` (left-padded by ``K-1``). For sequence
-        packing, any tap whose source position ``t - (K-1) + j`` belongs to a different
-        document than ``t`` must be dropped, otherwise the first ``K-1`` tokens of a packed
-        document leak the previous document's tail. Implemented as an explicit shifted sum
-        (``K`` is small, e.g. 4) with a per-tap same-segment mask — numerically identical to
-        the monolithic conv when there are no boundaries.
-
-        Args:
-            conv_input: ``(batch, seq, conv_dim)`` Q/K/V projection stream.
-            seg_ids: ``(batch, seq)`` per-token document id (padding may be ``-1``).
-
-        Returns:
-            Convolution output, same shape as ``conv_input`` (pre-activation).
-        """
+        """Causal depthwise conv that zeros taps crossing packed-document boundaries."""
         kernel = self.conv1d.weight.value  # [kernel_size, 1, conv_dim] (HIO, depthwise)
         acc_dtype = jnp.promote_types(jnp.promote_types(conv_input.dtype, kernel.dtype), jnp.float32)
         return causal_depthwise_conv1d_sp(
@@ -3050,28 +1926,7 @@ class Qwen3NextLinearAttention(spx.Module):
         mixed_qkvz: Float[Array, "batch seq proj_dim"],
         mixed_ba: Float[Array, "batch seq ba_dim"],
     ):
-        """Unpack HF's grouped packed QKVZ/beta-alpha runtime layout.
-
-        Qwen3-Next stores ``q``, ``k``, ``v``, ``z`` per *query head*
-        (interleaved within the channel axis) and ``b``/``a`` per *value
-        head* (also interleaved). This helper splits the packed
-        projections into the four QKVZ streams plus the two BA streams
-        with the correct per-head reshapes so the downstream
-        gated-delta-rule code sees one tensor per logical role.
-
-        Args:
-            mixed_qkvz: Output of the packed ``in_proj_qkvz`` projection,
-                shape ``(batch, seq, num_k_heads * (2 * head_k_dim +
-                2 * expand_ratio * head_v_dim))``.
-            mixed_ba: Output of the packed ``in_proj_ba`` projection,
-                shape ``(batch, seq, num_k_heads * 2 * expand_ratio)``.
-
-        Returns:
-            Six-tuple ``(query, key, value, z, beta, alpha)`` with shapes
-            ``(batch, seq, num_k_heads, head_k_dim)`` for query/key,
-            ``(batch, seq, num_v_heads, head_v_dim)`` for value/z, and
-            ``(batch, seq, num_v_heads)`` for beta/alpha.
-        """
+        """Unpack HF's grouped packed QKVZ/BA projections into ``(query, key, value, z, beta, alpha)``."""
         batch, seq, _ = mixed_qkvz.shape
 
         expand_ratio = self.num_v_heads // self.num_k_heads
@@ -3108,23 +1963,7 @@ class Qwen3NextLinearAttention(spx.Module):
         cache_view: RecurrentCacheView | None = None,
         cache_metadata: RecurrentMetadata | None = None,
     ) -> AttentionLayerOutput:
-        """Forward pass through the linear attention layer.
-
-        Uses GatedDeltaNet for efficient linear complexity attention with:
-        - Causal 1D convolution for local context
-        - Delta rule recurrence for global context
-        - Gated output normalization
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-            mask_info (MaskInfo): Mask information for padding handling.
-            cache_view (RecurrentCacheView | None, optional): Cache view for incremental
-                decoding with conv and recurrent states. Defaults to None.
-            cache_metadata (RecurrentMetadata | None, optional): Cache metadata. Defaults to None.
-
-        Returns:
-            AttentionLayerOutput: Contains attention output and updated cache view.
-        """
+        """Forward pass through GatedDeltaNet linear attention."""
         if mask_info is not None:
             q_mask: Array | None = typing.cast("Array | None", mask_info.q_attention_mask)
             if q_mask is not None and q_mask.shape[1] != hidden_states.shape[1]:
@@ -3312,51 +2151,42 @@ class Qwen3NextLinearAttention(spx.Module):
 
                 if use_dp_shard_map:
                     assert gdr_meta_dp is not None
-                    gdr_mode_dp = self.ragged_gdr_op.get_mode(query=conv_input, BTHD=False)
-                    shardings_dp = gdr_meta_dp.get_shardings(gdr_mode_dp, layout="bthd")
-                    raw_head_axis = shardings_dp.query[2] if shardings_dp.query is not None else None
                     dp_axis_set = {dp_axis} if isinstance(dp_axis, str) else set(dp_axis)
-                    if raw_head_axis is not None:
-                        head_axis_set = {raw_head_axis} if isinstance(raw_head_axis, str) else set(raw_head_axis)
-                        if dp_axis_set & head_axis_set:
-                            raw_head_axis = None
-                    tp_size_dp = int(mesh_axis_size(stage_mesh_dp, raw_head_axis))
-                    split_sizes_dp = (self.key_dim, self.key_dim, self.value_dim)
-                    can_head_shard_dp = (
-                        raw_head_axis is not None
-                        and tp_size_dp > 1
-                        and self.num_k_heads % tp_size_dp == 0
-                        and self.num_v_heads % tp_size_dp == 0
-                        and all(s % tp_size_dp == 0 for s in split_sizes_dp)
+                    (
+                        _,
+                        raw_head_axis,
+                        tp_size_dp,
+                        cfg_tp_size_dp,
+                        split_sizes_dp,
+                        can_head_shard_dp,
+                        pre_sharded_matches_head_dp,
+                    ) = _resolve_gdr_head_sharding(
+                        ragged_gdr_op=self.ragged_gdr_op,
+                        conv_input=conv_input,
+                        num_k_heads=self.num_k_heads,
+                        head_k_dim=self.head_k_dim,
+                        num_v_heads=self.num_v_heads,
+                        head_v_dim=self.head_v_dim,
+                        config=self.config,
+                        pre_sharded_conv=pre_sharded_conv,
+                        excluded_axes=dp_axis_set,
                     )
                     head_axis_dp = raw_head_axis if can_head_shard_dp else None
                     local_n_kq = self.num_k_heads // tp_size_dp if can_head_shard_dp else self.num_k_heads
                     local_n_v = self.num_v_heads // tp_size_dp if can_head_shard_dp else self.num_v_heads
-
-                    cfg_tp_axis_dp = tensor_parallel_axis(self.config)
-                    cfg_tp_size_dp = int(mesh_axis_size(stage_mesh_dp, cfg_tp_axis_dp))
-                    pre_sharded_matches_head_dp = (
-                        pre_sharded_conv
-                        and can_head_shard_dp
-                        and _normalize_axis_key(head_axis_dp) == _normalize_axis_key(cfg_tp_axis_dp)
-                        and tp_size_dp == cfg_tp_size_dp
-                    )
                     if pre_sharded_matches_head_dp:
                         conv_input_dp, kernel_dp = conv_input, kernel
-                    elif can_head_shard_dp:
-                        base_conv_in, base_kernel = (
-                            _deinterleave_pre_sharded_conv_inputs(conv_input, kernel, split_sizes_dp, cfg_tp_size_dp)
-                            if (pre_sharded_conv and cfg_tp_size_dp > 1)
-                            else (conv_input, kernel)
-                        )
-                        conv_input_dp = reorder_conv_features_for_sharding(base_conv_in, split_sizes_dp, tp_size_dp, -1)
-                        kernel_dp = reorder_conv_features_for_sharding(base_kernel, split_sizes_dp, tp_size_dp, 0)
                     else:
                         conv_input_dp, kernel_dp = (
                             _deinterleave_pre_sharded_conv_inputs(conv_input, kernel, split_sizes_dp, cfg_tp_size_dp)
                             if (pre_sharded_conv and cfg_tp_size_dp > 1)
                             else (conv_input, kernel)
                         )
+                        if can_head_shard_dp:
+                            conv_input_dp = reorder_conv_features_for_sharding(
+                                conv_input_dp, split_sizes_dp, tp_size_dp, -1
+                            )
+                            kernel_dp = reorder_conv_features_for_sharding(kernel_dp, split_sizes_dp, tp_size_dp, 0)
 
                     local_meta_dp = OperationMetadata(
                         runtime_dtype=gdr_meta_dp.runtime_dtype,
@@ -3372,43 +2202,18 @@ class Qwen3NextLinearAttention(spx.Module):
                     use_single_token_decode_dp = inference_mode_single_token_rows()
                     jax_stage_mesh_dp = getattr(stage_mesh_dp, "jax_mesh", stage_mesh_dp)
 
-                    def _dp_shard_body(
-                        l_x,
-                        l_b,
-                        l_a,
-                        l_w,
-                        l_cp,
-                        l_rp,
-                        l_A,
-                        l_dt,
-                        l_qsl,
-                        l_num_req,
-                        l_ctx,
-                        l_slots,
-                    ):
-                        qsl_i = l_qsl[0]
-                        num_req_i = l_num_req[0]
-                        ctx_i = l_ctx[0]
-                        slots_i = l_slots[0]
+                    def _dp_shard_body(l_x, l_b, l_a, l_w, l_cp, l_rp, l_A, l_dt, l_qsl, l_num_req, l_ctx, l_slots):
+                        qsl_i, num_req_i, ctx_i, slots_i = l_qsl[0], l_num_req[0], l_ctx[0], l_slots[0]
                         if use_single_token_decode_dp:
-                            row_ids = jnp.arange(rows_per_rank, dtype=jnp.int32)
-                            starts = qsl_i[:-1]
-                            lens = qsl_i[1:] - starts
-                            advance = (
-                                (row_ids < num_req_i)
-                                & (lens == 1)
-                                & (starts >= 0)
-                                & (starts < seq_len)
-                                & (slots_i >= 0)
-                                & (slots_i < rows_per_rank)
+                            token_slots, token_init = _build_single_token_decode_slot_maps(
+                                qsl=qsl_i,
+                                num_requests=num_req_i,
+                                row_slots=slots_i,
+                                context_lens=ctx_i if use_context_lens else None,
+                                num_rows=rows_per_rank,
+                                seq_len=seq_len,
+                                num_pool_slots=rows_per_rank,
                             )
-                            has_prefix = (
-                                (ctx_i - lens) > 0 if use_context_lens else jnp.ones((rows_per_rank,), dtype=jnp.bool_)
-                            )
-                            tok = jnp.clip(starts, 0, seq_len - 1)
-                            dest = jnp.where(advance, tok, seq_len)
-                            token_slots = jnp.full((seq_len,), -1, dtype=jnp.int32).at[dest].set(slots_i, mode="drop")
-                            token_init = jnp.zeros((seq_len,), dtype=jnp.bool_).at[dest].set(has_prefix, mode="drop")
                             out_i, new_cp, new_rp = local_ragged_gdr_op.forward_conv_decode(
                                 l_x[0],
                                 l_b[0],
@@ -3646,63 +2451,42 @@ class Qwen3NextLinearAttention(spx.Module):
                     and num_pool_slots > 0
                 )
                 if single_token_eligible and inference_mode_single_token_rows():
-                    # eSurge's single-token decode twin: every row carries at most one token.
-                    # Run the fused in-place Conv1D + SiLU + L2Norm + GDN decode kernel
-                    # directly on the full state pools (zero lax.switch, zero gather/scatter).
-                    row_ids = jnp.arange(num_rows, dtype=jnp.int32)
-                    starts = query_start_loc[:-1]
-                    lens = query_start_loc[1:] - starts
-                    if packed_recurrent_state_indices is None:
-                        row_slots = row_ids
-                    else:
-                        row_slots = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)[:num_rows]
-                    advance = (
-                        (row_ids < num_requests)
-                        & (lens == 1)
-                        & (starts >= 0)
-                        & (starts < seq_len)
-                        & (row_slots >= 0)
-                        & (row_slots < num_pool_slots)
+                    row_slots = (
+                        jnp.arange(num_rows, dtype=jnp.int32)
+                        if packed_recurrent_state_indices is None
+                        else jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)[:num_rows]
                     )
-                    if packed_context_lens is None:
-                        has_prefix = jnp.ones((num_rows,), dtype=jnp.bool_)
-                    else:
-                        ctx_i = jnp.asarray(packed_context_lens, dtype=jnp.int32).reshape(-1)[:num_rows]
-                        has_prefix = (ctx_i - lens) > 0
-                    tok = jnp.clip(starts, 0, seq_len - 1)
-                    dest = jnp.where(advance, tok, seq_len)
-                    token_slots = jnp.full((seq_len,), -1, dtype=jnp.int32).at[dest].set(row_slots, mode="drop")
-                    token_init = jnp.zeros((seq_len,), dtype=jnp.bool_).at[dest].set(has_prefix, mode="drop")
-
-                    gdr_metadata = self.ragged_gdr_op.get_impl_metadata()
-                    gdr_mode = self.ragged_gdr_op.get_mode(query=conv_input, BTHD=False)
-                    shardings_bthd = gdr_metadata.get_shardings(gdr_mode, layout="bthd")
-                    head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
-                    stage_mesh_dec = resolve_stage_mesh(gdr_metadata.mesh, arr=conv_input) or gdr_metadata.mesh
-                    tp_size_dec = int(mesh_axis_size(stage_mesh_dec, head_axis))
-                    split_sizes_dec = (self.key_dim, self.key_dim, self.value_dim)
-                    use_head_sharded_dec = (
-                        stage_mesh_dec is not None
-                        and head_axis is not None
-                        and tp_size_dec > 1
-                        and self.num_k_heads % tp_size_dec == 0
-                        and self.num_v_heads % tp_size_dec == 0
-                        and all(s % tp_size_dec == 0 for s in split_sizes_dec)
+                    ctx_i = (
+                        None
+                        if packed_context_lens is None
+                        else jnp.asarray(packed_context_lens, dtype=jnp.int32).reshape(-1)[:num_rows]
                     )
-                    cfg_tp_axis_dec = tensor_parallel_axis(self.config)
-                    cfg_tp_size_dec = int(mesh_axis_size(stage_mesh_dec, cfg_tp_axis_dec))
-                    pre_sharded_dec = (
-                        pre_sharded_conv
-                        and use_head_sharded_dec
-                        and _normalize_axis_key(head_axis) == _normalize_axis_key(cfg_tp_axis_dec)
-                        and tp_size_dec == cfg_tp_size_dec
+                    token_slots, token_init = _build_single_token_decode_slot_maps(
+                        qsl=query_start_loc,
+                        num_requests=num_requests,
+                        row_slots=row_slots,
+                        context_lens=ctx_i,
+                        num_rows=num_rows,
+                        seq_len=seq_len,
+                        num_pool_slots=num_pool_slots,
                     )
-                    if pre_sharded_conv and not pre_sharded_dec and cfg_tp_size_dec > 1:
-                        conv_input_dec, kernel_dec = _deinterleave_pre_sharded_conv_inputs(
-                            conv_input, kernel, split_sizes_dec, cfg_tp_size_dec
+                    stage_mesh_dec, head_axis, _, cfg_tp_size_dec, split_sizes_dec, _, pre_sharded_dec = (
+                        _resolve_gdr_head_sharding(
+                            ragged_gdr_op=self.ragged_gdr_op,
+                            conv_input=conv_input,
+                            num_k_heads=self.num_k_heads,
+                            head_k_dim=self.head_k_dim,
+                            num_v_heads=self.num_v_heads,
+                            head_v_dim=self.head_v_dim,
+                            config=self.config,
+                            pre_sharded_conv=pre_sharded_conv,
                         )
-                    else:
-                        conv_input_dec, kernel_dec = conv_input, kernel
+                    )
+                    conv_input_dec, kernel_dec = (
+                        _deinterleave_pre_sharded_conv_inputs(conv_input, kernel, split_sizes_dec, cfg_tp_size_dec)
+                        if (pre_sharded_conv and not pre_sharded_dec and cfg_tp_size_dec > 1)
+                        else (conv_input, kernel)
+                    )
                     token_outputs, conv_states, recurrent_states = self.ragged_gdr_op.forward_conv_decode(
                         conv_input_dec[0],
                         beta_raw[0, :seq_len],
@@ -3729,14 +2513,16 @@ class Qwen3NextLinearAttention(spx.Module):
                     )
                     output = token_outputs[None, ...]
                 else:
-                    # Direct-pool ragged mode avoids outer gather/scatter of the full state pools
-                    # when using the in-place chunked Pallas GDN kernel (cs in {64, 128}).
                     if use_ragged:
-                        _dp_meta = self.ragged_gdr_op.get_impl_metadata()
-                        _dp_mode = self.ragged_gdr_op.get_mode(query=conv_input, BTHD=False)
-                        _dp_shardings = _dp_meta.get_shardings(_dp_mode, layout="bthd")
-                        _dp_head_axis = _dp_shardings.query[2] if _dp_shardings.query is not None else None
-                        _dp_mesh = resolve_stage_mesh(_dp_meta.mesh, arr=conv_input) or _dp_meta.mesh
+                        _dp_mesh, _dp_head_axis, *_ = _resolve_gdr_head_sharding(
+                            ragged_gdr_op=self.ragged_gdr_op,
+                            conv_input=conv_input,
+                            num_k_heads=self.num_k_heads,
+                            head_k_dim=self.head_k_dim,
+                            num_v_heads=self.num_v_heads,
+                            head_v_dim=self.head_v_dim,
+                            config=self.config,
+                        )
                         _dp_chunk_size = int(self.config.ragged_gdr_chunk_size)
                         if _dp_chunk_size == 128 and int(seq_len) <= 64:
                             _dp_chunk_size = 64
@@ -4021,17 +2807,7 @@ class Qwen3NextLinearAttention(spx.Module):
 
 
 class Qwen3NextDecoderLayer(spx.Module):
-    """Qwen3Next transformer decoder layer.
-
-    Combines either full or linear attention with MoE or dense MLP,
-    based on layer configuration.
-
-    Attributes:
-        config: Model configuration.
-        layer_idx: Index of this layer.
-        is_full_attention: Whether this layer uses full attention.
-        is_moe: Whether this layer uses MoE FFN.
-    """
+    """Qwen3Next decoder layer combining full or linear attention with MoE or dense MLP."""
 
     def __init__(
         self,
@@ -4043,75 +2819,24 @@ class Qwen3NextDecoderLayer(spx.Module):
         rngs: spx.Rngs,
         layer_idx: int,
     ):
-        """Initialize Qwen3Next decoder layer.
-
-        Args:
-            config (Qwen3NextConfig): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer in the model.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         self.layer_idx = layer_idx
-
         self.is_full_attention = config.is_full_attention_layer(layer_idx)
         self.is_moe = config.is_moe_layer(layer_idx)
 
+        common = dict(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
         if self.is_full_attention:
-            self.self_attn = Qwen3NextFullAttention(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-                layer_idx=layer_idx,
-            )
+            self.self_attn = Qwen3NextFullAttention(**common, layer_idx=layer_idx)
         else:
-            self.linear_attn = Qwen3NextLinearAttention(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-                layer_idx=layer_idx,
-            )
+            self.linear_attn = Qwen3NextLinearAttention(**common, layer_idx=layer_idx)
 
-        if self.is_moe:
-            self.mlp = Qwen3NextSparseMoeBlock(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-        else:
-            self.mlp = Qwen3NextMLP(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-
-        self.input_layernorm = Qwen3NextRMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        self.post_attention_layernorm = Qwen3NextRMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
+        self.mlp = Qwen3NextSparseMoeBlock(**common) if self.is_moe else Qwen3NextMLP(**common)
+        norm_kw = dict(eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
+        self.input_layernorm = Qwen3NextRMSNorm(config.hidden_size, **norm_kw)
+        self.post_attention_layernorm = Qwen3NextRMSNorm(config.hidden_size, **norm_kw)
 
     def forward(
         self,
@@ -4127,30 +2852,8 @@ class Qwen3NextDecoderLayer(spx.Module):
         shared_global_kv: tuple[Array, Array, MaskInfo | None, Array | None] | None = None,
         return_shared_kv: bool = False,
     ) -> DecoderLayerOutput | tuple[DecoderLayerOutput, tuple[Array, Array, MaskInfo | None, Array | None] | None]:
-        """Forward pass through the decoder layer.
-
-        Applies pre-normalization architecture with either full or linear attention,
-        followed by either MoE or dense MLP based on layer configuration.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-            mask_info (MaskInfo): Attention mask information including causal masks.
-            position_ids (Array): Position indices for tokens, shape (batch, seq_len).
-            mode (RUNTIME_MODE_TYPES): Runtime mode (train, decode) for optimization.
-            cache_view (TransformerCacheView | RaggedPagesCacheView | RecurrentCacheView | None, optional):
-                Cache view for KV or recurrent state caching. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesCacheView | OperationsMetadata | None, optional):
-                Cache metadata. Defaults to None.
-            output_attentions (bool, optional): Whether to return attention weights. Defaults to False.
-            output_router_logits (bool, optional): Whether to return MoE router logits. Defaults to False.
-            frequencies (Array | None, optional): Precomputed RoPE frequencies. Defaults to None.
-
-        Returns:
-            DecoderLayerOutput: Contains hidden states, optional attention weights,
-                optional router logits, and cache view.
-        """
+        """Forward pass through one Qwen3Next decoder layer."""
         normed_hidden = self.input_layernorm(hidden_states)
-
         captured_kv = None
         if self.is_full_attention:
             attn_res = self.self_attn(
@@ -4165,63 +2868,37 @@ class Qwen3NextDecoderLayer(spx.Module):
                 shared_global_kv=shared_global_kv,
                 return_shared_kv=return_shared_kv,
             )
-            if return_shared_kv:
-                attn_outputs, captured_kv = attn_res
-            else:
-                attn_outputs = attn_res
+            attn_outputs, captured_kv = attn_res if return_shared_kv else (attn_res, None)
         else:
-            attn_outputs = self.linear_attn(
-                normed_hidden,
-                mask_info,
-                cache_view,
-                cache_metadata,
-            )
+            attn_outputs = self.linear_attn(normed_hidden, mask_info, cache_view, cache_metadata)
 
-        attn_output = attn_outputs.attention_output
-        attn_weight = attn_outputs.attention_weight
-        cache_view = attn_outputs.cache_view
-        hidden_states = checkpoint_name(hidden_states + attn_output, "residual")
-
+        hidden_states = checkpoint_name(hidden_states + attn_outputs.attention_output, "residual")
         feed_forward_input = self.post_attention_layernorm(hidden_states)
 
         router_logits = None
         if self.is_moe:
-            feed_forward_output = self.mlp(feed_forward_input)
-            feed_forward_output, router_logits = feed_forward_output
+            feed_forward_output, router_logits = self.mlp(feed_forward_input)
         elif self.config.use_scan_mlp:
-            feed_forward_output = blockwise_ffn(
-                self.mlp,
-                feed_forward_input,
-                self.config.scan_mlp_chunk_size,
-            )
+            feed_forward_output = blockwise_ffn(self.mlp, feed_forward_input, self.config.scan_mlp_chunk_size)
         else:
             feed_forward_output = self.mlp(feed_forward_input)
 
-        hidden_states = checkpoint_name(hidden_states + feed_forward_output, "residual")
-
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            checkpoint_name(hidden_states + feed_forward_output, "residual"),
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-
         decoder_out = DecoderLayerOutput(
             hidden_states=checkpoint_name(hidden_states, "layer_output"),
-            attention_weight=attn_weight if output_attentions else None,
+            attention_weight=attn_outputs.attention_weight if output_attentions else None,
             router_logits=router_logits if output_router_logits else None,
-            cache_view=cache_view,
+            cache_view=attn_outputs.cache_view,
         )
-        if return_shared_kv:
-            return decoder_out, captured_kv
-        return decoder_out
+        return (decoder_out, captured_kv) if return_shared_kv else decoder_out
 
 
 class Qwen3NextLoopGate(LoopGate):
-    """Per-token Gated Progressive Update block for Qwen3Next / Qwen3.5 looped execution.
-
-    Thin alias of :class:`easydel.layers.LoopGate` pinned to :class:`Qwen3NextRMSNorm`
-    for backward compatibility with existing Qwen3Next / Qwen3.5 checkpoints and imports.
-    """
+    """Per-token Gated Progressive Update block pinned to :class:`Qwen3NextRMSNorm`."""
 
     def __init__(
         self,
@@ -4245,18 +2922,13 @@ class Qwen3NextLoopGate(LoopGate):
 
 
 @register_module(TaskType.BASE_MODULE, config=Qwen3NextConfig, model_type="qwen3_next")
-class Qwen3NextModel(EasyDeLBaseModule):
-    """Qwen3Next base transformer model.
+class Qwen3NextModel(BaseDecoderModel):
+    """Qwen3Next base transformer model with hybrid full/linear attention and MoE."""
 
-    Implements the core transformer architecture with hybrid attention
-    (alternating between full and linear attention) and MoE FFN layers.
-
-    Attributes:
-        config: Model configuration.
-        embed_tokens: Token embedding layer.
-        layers: List of decoder layers.
-        norm: Final layer normalization.
-    """
+    _layer_class = Qwen3NextDecoderLayer
+    _norm_class = Qwen3NextRMSNorm
+    _output_router_logits_supported = True
+    _init_loop_modules_enabled = False
 
     def __init__(
         self,
@@ -4267,64 +2939,30 @@ class Qwen3NextModel(EasyDeLBaseModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Qwen3Next base model.
-
-        Args:
-            config (Qwen3NextConfig): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
         config.validate_loop_config()
+        super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
 
-        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
-            self.embed_tokens = Embed(
-                config.vocab_size,
-                config.hidden_size,
-                embedding_init=jax.nn.initializers.normal(stddev=config.initializer_range),
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-        remat_layer_block = auto_remat(
+    def _build_norm(self, config, dtype, param_dtype, rngs):
+        return Qwen3NextRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+        )
+
+    def _post_init(self, config, dtype, param_dtype, precision, rngs):
+        from easydel.infra.utils import auto_remat
+
+        remat_layer = auto_remat(
             Qwen3NextDecoderLayer,
             policy=config.gradient_checkpointing,
             save_names=config.gradient_checkpointing_targets,
             exclude_names=config.gradient_checkpointing_targets,
         )
-
-        def _build_layer(layer_idx: int) -> Qwen3NextDecoderLayer:
-            return remat_layer_block(
-                config=config,
-                layer_idx=layer_idx,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-
-        self.layers = nn.ModuleList([])
-        for layer_idx in range(config.num_hidden_layers):
-            with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(_build_layer(layer_idx))
-        self._init_loop_modules(rngs=rngs, norm_cls=Qwen3NextRMSNorm, layer_builder=_build_layer)
-        final_layer_idx = max(0, config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
-            self.norm = Qwen3NextRMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
+        self._init_loop_modules(
+            rngs=rngs,
+            norm_cls=Qwen3NextRMSNorm,
+            layer_builder=lambda i: remat_layer(
+                config=config, layer_idx=i, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
+            ),
+        )
 
     def forward(
         self,
@@ -4341,50 +2979,31 @@ class Qwen3NextModel(EasyDeLBaseModule):
         cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
         trace: bool = False,
     ) -> MoeModelOutput:
-        """Forward pass through the Qwen3Next base model.
+        """Forward pass through the Qwen3Next base model."""
+        if past_key_values is None:
+            past_key_values = HybridCache.init_empty(self.config.num_cache_layers)
+        if not self.config.is_looped:
+            return self._run_decoder(  # pyright: ignore[reportReturnType]
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                mask_info=mask_info,
+                position_ids=position_ids,
+                mode=mode,
+                past_key_values=past_key_values,
+                cache_metadata=cache_metadata,
+                output_attentions=output_attentions,
+                output_hidden_states=output_hidden_states,
+                output_router_logits=output_router_logits,
+                trace=trace,
+            )
 
-        Processes input tokens through embedding, all decoder layers with hybrid
-        attention (full and linear), optional MoE layers, and final normalization.
-
-        Args:
-            input_ids (Array | None, optional): Input token IDs of shape (batch, seq_len).
-                Must be provided if inputs_embeds is None.
-            inputs_embeds (Array | None, optional): Pre-computed input embeddings of shape
-                (batch, seq_len, hidden_size). Defaults to None.
-            attention_mask (Array | None, optional): Boolean mask to avoid attention on
-                padding tokens, shape (batch, seq_len). Defaults to None.
-            mask_info (MaskInfo | None, optional): Advanced mask information for attention
-                operations. Defaults to None.
-            position_ids (Array | None, optional): Position indices for each token, shape
-                (batch, seq_len). Defaults to None.
-            output_attentions (bool | None, optional): Whether to return attention weights
-                from all layers. Defaults to None.
-            output_hidden_states (bool | None, optional): Whether to return hidden states
-                from all layers. Defaults to None.
-            output_router_logits (bool | None, optional): Whether to return MoE router
-                logits from all MoE layers. Defaults to None.
-            mode (RUNTIME_MODE_TYPES | None, optional): Runtime mode (train/decode) for
-                optimizations. Auto-detected if None. Defaults to None.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache | None, optional):
-                Cache with precomputed states for generation. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Metadata for cache management. Defaults to None.
-
-        Returns:
-            MoeModelOutput: Contains last_hidden_state, optional hidden_states, optional
-                attentions, updated past_key_values, and optional router_logits.
-
-        Raises:
-            ValueError: If both input_ids and inputs_embeds are provided or both are None.
-            AssertionError: If sequence_length exceeds max_position_embeddings.
-        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError(
                 "You cannot specify both input_ids and inputs_embeds at the same time, and must specify either one"
             )
         if inputs_embeds is None:
             inputs_embeds = checkpoint_name(self.embed_tokens(input_ids.astype("i4")), "embeddings")
-
         sequence_length = inputs_embeds.shape[1]
         output_router_logits = (
             output_router_logits if output_router_logits is not None else self.config.output_router_logits
@@ -4392,202 +3011,84 @@ class Qwen3NextModel(EasyDeLBaseModule):
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
-        all_router_logits = () if output_router_logits else None
-        all_attentions = () if output_attentions else None
-        all_hidden_states = () if output_hidden_states else None
         assert sequence_length <= self.config.max_position_embeddings, (
-            f"Maximum Position Embedding Reached ! "
-            f"(Expected <= {self.config.max_position_embeddings} got {sequence_length})"
+            f"Maximum Position Embedding Reached ! (Expected <= {self.config.max_position_embeddings} got {sequence_length})"
         )
         mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
+            mask_info=mask_info, input_ids=input_ids, inputs_embeds=inputs_embeds, attention_mask=attention_mask
         )
         if position_ids is None:
             position_ids = mask_info.q_position_ids
-
-        hidden_states = inputs_embeds
         if mode is None:
             mode = (
                 common_types.MODE_DECODE
                 if sequence_length == 1 and past_key_values is not None
                 else common_types.MODE_TRAIN
             )
-        if past_key_values is None:
-            past_key_values = HybridCache.init_empty(self.config.num_cache_layers)
-
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            inputs_embeds,
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
         views = past_key_values.views if past_key_values is not None else None
-        has_cache_views = views is not None and any(v is not None for v in views)
-        needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-
+        needs_trace_cache = mode == common_types.MODE_DECODE or (views is not None and any(v is not None for v in views))
         trace_layers = self._layer_scan_trace(
             trace,
             output_hidden_states=output_hidden_states,
             output_attentions=output_attentions,
             cache_views=views,
-            extra=needs_trace_cache or output_router_logits or self.config.is_looped,
+            extra=True,
         )
-        cache_views = views if trace_layers else None
-
         frequencies = self.frequencies
 
-        loop_aux_hidden_states: tuple[Array, ...] | None = None
-        if self.config.is_looped:
-
-            def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
-                return block(
-                    hidden_states=h,
-                    mask_info=mask_info,
-                    position_ids=position_ids,
-                    mode=mode,
-                    cache_view=cache_view,
-                    cache_metadata=cache_metadata,
-                    output_attentions=output_attentions,
-                    output_router_logits=output_router_logits,
-                    frequencies=frequencies,
-                    shared_global_kv=shared_global_kv,
-                    return_shared_kv=return_shared_kv,
-                )
-
-            (
-                hidden_states,
-                all_hidden_states,
-                all_attentions,
-                all_router_logits,
-                loop_aux_hidden_states,
-            ) = self._run_looped_layers(
-                layers=self.layers,
-                hidden_states=hidden_states,
-                step_fn=_loop_step,
+        def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
+            return block(
+                hidden_states=h,
                 mask_info=mask_info,
-                cache_views=cache_views,
-                past_key_values=past_key_values,
-                trace_layers=trace_layers,
-                can_scan=not trace and not needs_trace_cache,
-                scan_scope="text",
-                output_hidden_states=output_hidden_states,
+                position_ids=position_ids,
+                mode=mode,
+                cache_view=cache_view,
+                cache_metadata=cache_metadata,
                 output_attentions=output_attentions,
                 output_router_logits=output_router_logits,
-                return_loop_aux_states=True,
+                frequencies=frequencies,
+                shared_global_kv=shared_global_kv,
+                return_shared_kv=return_shared_kv,
             )
-        else:
 
-            def _layer_loop(block, carry):
-                """Apply a single Qwen3Next decoder layer inside the layer-stack scan.
-
-                Body of ``self.layers.scan``; runs ``block`` on the current
-                hidden states (alternating full-attention and linear-attention
-                layers), optionally accumulates per-layer hidden states,
-                attention weights, and MoE router logits, and returns the
-                updated carry tuple.
-                """
-                hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx = carry
-                if output_hidden_states:
-                    all_hidden_states += (hidden_states,)
-
-                with self._layer_stage_context(idx, layers=self.layers):
-                    layer_outputs = block(
-                        hidden_states=hidden_states,
-                        mask_info=mask_info,
-                        position_ids=position_ids,
-                        mode=mode,
-                        cache_view=self._layer_cache_view_at(cv, idx, enabled=trace_layers, cache=past_key_values),
-                        cache_metadata=cache_metadata,
-                        output_attentions=output_attentions,
-                        output_router_logits=output_router_logits,
-                        frequencies=frequencies,
-                    )
-                hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
-                if output_attentions:
-                    all_attentions += (layer_outputs.attention_weight,)
-
-                cv = self._layer_cache_view_update(
-                    cv,
-                    idx,
-                    layer_outputs.cache_view,
-                    enabled=trace_layers,
-                    cache=past_key_values,
-                )
-                if output_router_logits and layer_outputs.router_logits is not None:
-                    all_router_logits += (layer_outputs.router_logits,)
-
-                return hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx + 1
-
-            hidden_states, _, all_hidden_states, all_attentions, all_router_logits, _ = self.layers.scan(
-                _layer_loop,
-                (hidden_states, cache_views, all_hidden_states, all_attentions, all_router_logits, 0),
-                trace=trace_layers,
-                **self._layer_scan_kwargs("text"),
-            )
-        hidden_states = self.norm(hidden_states)
-        hidden_states = checkpoint_name(hidden_states, "model_output")
-        if loop_aux_hidden_states is not None:
-            loop_aux_hidden_states = tuple(
-                checkpoint_name(self.norm(aux_h), "model_output") for aux_h in loop_aux_hidden_states
-            )
+        hidden_states, all_hidden_states, all_attentions, all_router_logits, loop_aux = self._run_looped_layers(
+            layers=self.layers,
+            hidden_states=hidden_states,
+            step_fn=_loop_step,
+            mask_info=mask_info,
+            cache_views=views if trace_layers else None,
+            past_key_values=past_key_values,
+            trace_layers=trace_layers,
+            can_scan=not trace and not needs_trace_cache,
+            scan_scope="text",
+            output_hidden_states=output_hidden_states,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+            return_loop_aux_states=True,
+        )
+        hidden_states = checkpoint_name(self.norm(hidden_states), "model_output")
+        if loop_aux is not None:
+            loop_aux = tuple(checkpoint_name(self.norm(aux_h), "model_output") for aux_h in loop_aux)
         if output_hidden_states:
             all_hidden_states += (hidden_states,)
-
         return MoeModelOutput(
             last_hidden_state=hidden_states,
             hidden_states=all_hidden_states,
             attentions=all_attentions,
             past_key_values=past_key_values,
             router_logits=all_router_logits,
-            loop_aux_hidden_states=loop_aux_hidden_states,
+            loop_aux_hidden_states=loop_aux,
         )
-
-    def get_encoder(self) -> None:
-        """Get the encoder component of the model.
-
-        Raises:
-            NotImplementedError: Qwen3Next is a decoder-only model.
-        """
-        raise NotImplementedError("This is a decoder-only model and does not have an encoder.")
-
-    def get_decoder(self) -> "Qwen3NextModel":
-        """Get the decoder component of the model.
-
-        Returns:
-            The model itself as Qwen3Next is a decoder-only architecture.
-        """
-        return self
-
-    def get_lm_head(self) -> None:
-        """Get the language model head.
-
-        Raises:
-            NotImplementedError: Base model does not have a language model head.
-        """
-        raise NotImplementedError("The base model does not have a language model head.")
-
-    def get_embedding(self) -> Embed:
-        """Get the embedding layer of the model.
-
-        Returns:
-            The token embedding layer.
-        """
-        return self.embed_tokens
 
 
 @register_module(TaskType.CAUSAL_LM, config=Qwen3NextConfig, model_type="qwen3_next")
 class Qwen3NextForCausalLM(BaseCausalLMModule[Qwen3NextModel, Qwen3NextConfig]):  # type: ignore
-    """Qwen3Next model with a causal language modeling head.
-
-    Extends the base Qwen3NextModel with a linear output layer for
-    next-token prediction.
-
-    Attributes:
-        model: Base Qwen3NextModel.
-        lm_head: Linear projection to vocabulary.
-    """
+    """Qwen3Next model with a causal language modeling head."""
 
     _task_type = TaskType.CAUSAL_LM
     _model_type = "qwen3_next"
@@ -4602,15 +3103,6 @@ class Qwen3NextForCausalLM(BaseCausalLMModule[Qwen3NextModel, Qwen3NextConfig]):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Qwen3Next model for causal language modeling.
-
-        Args:
-            config (Qwen3NextConfig): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
         super().__init__(
             config=config,
             base_model_class=Qwen3NextModel,
@@ -4638,38 +3130,7 @@ class Qwen3NextForCausalLM(BaseCausalLMModule[Qwen3NextModel, Qwen3NextConfig]):
         cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
         apply_lm_head: bool = True,
     ) -> MoeCausalLMOutput:
-        """Forward pass for causal language modeling with MoE auxiliary loss.
-
-        Args:
-            input_ids (Array | None, optional): Input token IDs of shape (batch, seq_len).
-                Must be provided if inputs_embeds is None.
-            inputs_embeds (Array | None, optional): Pre-computed input embeddings of shape
-                (batch, seq_len, hidden_size). Defaults to None.
-            attention_mask (Array | None, optional): Boolean mask to avoid attention on
-                padding tokens, shape (batch, seq_len). Defaults to None.
-            mask_info (MaskInfo | None, optional): Advanced mask information for attention
-                operations. Defaults to None.
-            position_ids (Array | None, optional): Position indices for each token, shape
-                (batch, seq_len). Defaults to None.
-            output_attentions (bool | None, optional): Whether to return attention weights
-                from all layers. Defaults to None.
-            output_hidden_states (bool | None, optional): Whether to return hidden states
-                from all layers. Defaults to None.
-            output_router_logits (bool | None, optional): Whether to return MoE router
-                logits from all MoE layers. Defaults to None.
-            mode (RUNTIME_MODE_TYPES | None, optional): Runtime mode (train/decode) for
-                optimizations. Auto-detected if None. Defaults to None.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache | None, optional):
-                Cache with precomputed states for generation. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Metadata for cache management. Defaults to None.
-            apply_lm_head (bool, optional): Whether to apply the language model head
-                projection. Defaults to True.
-
-        Returns:
-            MoeCausalLMOutput: Contains logits, optional hidden_states, optional attentions,
-                updated past_key_values, optional router_logits, and optional aux_loss.
-        """
+        """Forward pass for causal language modeling with MoE auxiliary loss."""
         return self.forward_moe(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,

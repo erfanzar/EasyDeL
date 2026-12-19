@@ -16,18 +16,17 @@
 from __future__ import annotations
 
 import inspect
-import pickle
 import typing as tp
 from collections.abc import Mapping
 
 import jax
 import numpy as np
-from jax.experimental import multihost_utils
 
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.base_state import EasyDeLState
 from easydel.utils import Registry
 
+from .._policy_gradient_base import broadcast_object_from_host0 as _broadcast_object_from_host0
 from .._shared.environment import ToolEnvWrapper
 from ..group_relative_policy_optimization import GRPOTrainer
 from ..training_utils import filter_kwargs_for_callable
@@ -44,42 +43,35 @@ from .nemo_gym_config import NeMoGymConfig
 
 
 def _is_array_like(value: object) -> bool:
-    """Return True for NumPy or JAX array containers (excluding strings/bytes/mappings)."""
     if isinstance(value, str | bytes | bytearray | Mapping | list | tuple | np.generic):
         return False
     return isinstance(value, np.ndarray | jax.Array)
 
 
+def _to_host_arr(value: object) -> np.ndarray:
+    return np.asarray(jax.device_get(value)) if isinstance(value, jax.Array) else np.asarray(value)
+
+
 def _to_python_scalar_or_value(value: object) -> object:
-    """Convert 0-d arrays and NumPy scalars to native Python values."""
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, np.ndarray | jax.Array):
-        arr = np.asarray(jax.device_get(value)) if isinstance(value, jax.Array) else value
-        if arr.ndim == 0:
-            return arr.item()
-        return arr.tolist()
+        arr = _to_host_arr(value)
+        return arr.item() if arr.ndim == 0 else arr.tolist()
     return value
 
 
 def _collect_pytree_batch_info(tree: Mapping[tp.Any, tp.Any]) -> tuple[bool, int | None, bool]:
-    """Inspect a nested mapping to check if all leaves share a single batch length.
-
-    Returns ``(all_batch_like, batch_len, has_array_leaf)``.
-    """
     batch_len: int | None = None
-    has_leaf = False
-    has_array_leaf = False
+    has_leaf = has_array_leaf = False
 
     def _visit(node: object) -> bool:
         nonlocal batch_len, has_leaf, has_array_leaf
         if isinstance(node, Mapping):
-            if not node:
-                return False
-            return all(_visit(v) for v in node.values())
+            return bool(node) and all(_visit(v) for v in node.values())
         has_leaf = True
         if _is_array_like(node):
-            arr = np.asarray(jax.device_get(node)) if isinstance(node, jax.Array) else np.asarray(node)
+            arr = _to_host_arr(node)
             if arr.ndim == 0:
                 return False
             has_array_leaf = True
@@ -90,88 +82,41 @@ def _collect_pytree_batch_info(tree: Mapping[tp.Any, tp.Any]) -> tuple[bool, int
             return False
         if batch_len is None:
             batch_len = length
-        elif batch_len != length:
-            return False
-        return True
+        return batch_len == length
 
-    ok = _visit(tree)
-    return (ok and has_leaf), batch_len, has_array_leaf
+    return (_visit(tree) and has_leaf), batch_len, has_array_leaf
 
 
 def _slice_pytree_mapping(tree: Mapping[tp.Any, tp.Any], index: int) -> dict[tp.Any, tp.Any]:
-    """Extract row ``index`` from a PyTree-transposed mapping."""
-    out: dict[tp.Any, tp.Any] = {}
-    for key, value in tree.items():
-        if isinstance(value, Mapping):
-            out[key] = _slice_pytree_mapping(value, index)
-        elif _is_array_like(value):
-            arr = np.asarray(jax.device_get(value)) if isinstance(value, jax.Array) else np.asarray(value)
-            out[key] = _to_python_scalar_or_value(arr[index])
-        elif isinstance(value, list | tuple):
-            out[key] = _to_python_scalar_or_value(value[index])
-        else:
-            out[key] = _to_python_scalar_or_value(value)
-    return out
+    return {
+        k: _slice_pytree_mapping(v, index)
+        if isinstance(v, Mapping)
+        else _to_python_scalar_or_value(
+            _to_host_arr(v)[index] if _is_array_like(v) else (v[index] if isinstance(v, list | tuple) else v)
+        )
+        for k, v in tree.items()
+    }
 
 
 def _unbatch_sidechannel_column(value: object, *, expected_len: int | None = None) -> list[object]:
-    """Convert a batched side-channel column into a per-example Python list.
-
-    Handles Python lists/tuples, 1D/0D NumPy & JAX arrays, and PyTree-transposed
-    nested mappings emitted by ``grain.Batch``.
-    """
     if value is None:
         return []
     if isinstance(value, list | tuple):
-        return [_to_python_scalar_or_value(item) for item in value]
+        return [_to_python_scalar_or_value(x) for x in value]
     if _is_array_like(value):
-        arr = np.asarray(jax.device_get(value)) if isinstance(value, jax.Array) else np.asarray(value)
-        if arr.ndim == 0:
-            return [arr.item()]
-        return [_to_python_scalar_or_value(item) for item in arr]
+        arr = _to_host_arr(value)
+        return [arr.item()] if arr.ndim == 0 else [_to_python_scalar_or_value(x) for x in arr]
     if isinstance(value, Mapping):
-        all_batch_like, batch_len, has_array_leaf = _collect_pytree_batch_info(value)
-        if all_batch_like and batch_len is not None:
-            # When leaves are pure Python lists (not arrays) and expected_len
-            # disagrees, treat as a single dict with a list field rather than a batch.
-            if has_array_leaf or expected_len is None or batch_len == expected_len:
-                return [_slice_pytree_mapping(value, i) for i in range(batch_len)]
+        ok, batch_len, has_arr = _collect_pytree_batch_info(value)
+        if ok and batch_len is not None and (has_arr or expected_len is None or batch_len == expected_len):
+            return [_slice_pytree_mapping(value, i) for i in range(batch_len)]
         return [dict(value)]
     return [_to_python_scalar_or_value(value)]
 
 
-def _broadcast_bytes_from_host0(data: bytes | None) -> bytes:
-    """Broadcast a variable-length byte buffer from host 0 to all JAX hosts."""
-    if jax.process_count() <= 1:
-        return data if data is not None else b""
-    is_root = jax.process_index() == 0
-    raw = data if is_root and data is not None else b""
-    length_arr = np.array([len(raw)], dtype=np.int64)
-    length = int(np.asarray(multihost_utils.broadcast_one_to_all(length_arr))[0])
-    if length == 0:
-        return b""
-    buf = np.frombuffer(raw, dtype=np.uint8) if is_root else np.zeros(length, dtype=np.uint8)
-    synced = np.asarray(multihost_utils.broadcast_one_to_all(buf), dtype=np.uint8)
-    return synced.tobytes()
-
-
-def _broadcast_object_from_host0(obj: object) -> object:
-    """Broadcast a picklable Python object from host 0 to all JAX hosts."""
-    if jax.process_count() <= 1:
-        return obj
-    raw = pickle.dumps(obj) if jax.process_index() == 0 else None
-    synced = _broadcast_bytes_from_host0(raw)
-    return pickle.loads(synced)
-
-
 @Registry.register("trainer", "nemo_gym")
 class NeMoGymTrainer(GRPOTrainer):
-    """GRPO trainer for NeMo Gym style environments using local eSurge rollouts.
-
-    The trainer carries task metadata and agent references from each prompt
-    batch into environment construction, generates actions with EasyDeL/eSurge,
-    and converts environment step results into GRPO reward side channels.
-    """
+    """GRPO trainer for NeMo Gym style environments using local eSurge rollouts."""
 
     arguments: NeMoGymConfig
 
@@ -188,46 +133,15 @@ class NeMoGymTrainer(GRPOTrainer):
         tools: list[dict | str | tp.Callable[..., object]] | None = None,
         environment_factory: tp.Callable[..., object] | None = None,
     ) -> None:
-        """Create a GRPO trainer that routes generated actions through environments.
-
-        Args:
-            arguments: NeMo Gym config controlling eSurge generation, metadata
-                column names, timeout handling, and the environment reward
-                scale.
-            model: Initialized EasyDeL policy module or state used by the
-                inherited GRPO rollout and optimization path.
-            reward_funcs: Optional extra reward functions. When omitted, the
-                trainer installs the environment reward collector and zeroes the
-                normal GRPO reward weights so only environment feedback affects
-                the batch.
-            train_dataset: Prompt dataset. Rows may include metadata and agent
-                reference columns named by the config.
-            eval_dataset: Optional evaluation dataset or named evaluation
-                dataset mapping.
-            processing_class: Tokenizer or processor used for prompt encoding
-                and completion decoding.
-            reward_processing_classes: Optional processors for non-environment
-                reward functions.
-            data_tokenize_fn: Optional dataset tokenization override accepted
-                by the GRPO base trainer.
-            tools: Tool definitions exposed to the generation path.
-            environment_factory: Callable that builds one environment per
-                generated action; supported signatures are filtered at runtime.
-
-        Raises:
-            TypeError: If ``arguments`` is not a ``NeMoGymConfig``.
-        """
         if not isinstance(arguments, NeMoGymConfig):
             raise TypeError(f"arguments must be NeMoGymConfig, got {type(arguments)}")
         self._nemo_active_metadata: list[dict[str, object]] = []
         self._nemo_active_agent_refs: list[object] = []
         using_default_reward = reward_funcs is None
-        if reward_funcs is None:
-            reward_funcs = _environment_reward_func
         super().__init__(
             arguments=arguments,
             model=model,
-            reward_funcs=reward_funcs,
+            reward_funcs=_environment_reward_func if reward_funcs is None else reward_funcs,
             train_dataset=train_dataset,
             eval_dataset=eval_dataset,
             processing_class=processing_class,
@@ -240,134 +154,76 @@ class NeMoGymTrainer(GRPOTrainer):
             self.reward_weights = self.reward_weights * 0.0
 
     def _get_preprocess_transform(self):
-        """Wrap GRPO preprocessing so ``metadata_key`` and ``agent_ref_key`` are never dropped."""
-        base_transform = super()._get_preprocess_transform()
-        if base_transform is None:
+        base = super()._get_preprocess_transform()
+        if base is None:
             return None
         return _NeMoGymPreprocessTransform(
-            base_transform=base_transform,
-            metadata_key=self.arguments.metadata_key,
-            agent_ref_key=self.arguments.agent_ref_key,
+            base, metadata_key=self.arguments.metadata_key, agent_ref_key=self.arguments.agent_ref_key
         )
 
     def create_grain_collect_function(
-        self,
-        max_sequence_length: int,
-        truncation_mode: tp.Literal["keep_end", "keep_start"] = "keep_end",
+        self, max_sequence_length: int, truncation_mode: tp.Literal["keep_end", "keep_start"] = "keep_end"
     ) -> tp.Callable:
-        """Wrap the GRPO Grain collator so NeMo sidechannels bypass numeric coercion."""
-        base_collator = super().create_grain_collect_function(
-            max_sequence_length=max_sequence_length,
-            truncation_mode=truncation_mode,
-        )
         return _NeMoGymGrainCollator(
-            base_collator=base_collator,
+            super().create_grain_collect_function(max_sequence_length, truncation_mode),
             metadata_key=self.arguments.metadata_key,
             agent_ref_key=self.arguments.agent_ref_key,
         )
 
     def create_tfds_collect_function(
-        self,
-        max_sequence_length: int,
-        truncation_mode: tp.Literal["keep_end", "keep_start"] = "keep_end",
+        self, max_sequence_length: int, truncation_mode: tp.Literal["keep_end", "keep_start"] = "keep_end"
     ) -> tp.Callable:
-        """Wrap the GRPO TFDS collator so NeMo sidechannels stay Python lists."""
-        base_collator = super().create_tfds_collect_function(
-            max_sequence_length=max_sequence_length,
-            truncation_mode=truncation_mode,
-        )
         return _NeMoGymTFDSCollator(
-            base_collator=base_collator,
+            super().create_tfds_collect_function(max_sequence_length, truncation_mode),
             metadata_key=self.arguments.metadata_key,
             agent_ref_key=self.arguments.agent_ref_key,
         )
 
     def _extract_nemo_sidechannels(
-        self,
-        batch: Mapping[str, object] | tp.Sequence[Mapping[str, object]],
+        self, batch: Mapping[str, object] | tp.Sequence[Mapping[str, object]]
     ) -> tuple[list[dict[str, object]], list[object]]:
-        """Extract per-prompt NeMo metadata and agent references from a batch.
-
-        Supports collated dicts (including ``np.ndarray`` / ``jax.Array``
-        columns and PyTree-transposed ``dict[str, np.ndarray]`` structures
-        from ``grain.Batch``) as well as uncollated ``list[dict]`` batches.
-        Agent reference extraction is independent of whether metadata is present.
-        """
-        metadata_key = self.arguments.metadata_key
-        agent_ref_key = self.arguments.agent_ref_key
-
+        m_key, a_key = self.arguments.metadata_key, self.arguments.agent_ref_key
         if isinstance(batch, list | tuple):
-            has_metadata = any(isinstance(row, Mapping) and row.get(metadata_key) is not None for row in batch)
+            has_meta = any(isinstance(r, Mapping) and r.get(m_key) is not None for r in batch)
+            metadata = [_as_mapping(r.get(m_key)) if isinstance(r, Mapping) else {} for r in batch] if has_meta else []
+            has_refs = any(isinstance(r, Mapping) and r.get(a_key) is not None for r in batch)
+            raw_refs = (
+                [_decode_json_container_if_needed(r.get(a_key)) if isinstance(r, Mapping) else None for r in batch]
+                if has_refs
+                else None
+            )
+        elif isinstance(batch, Mapping):
+            input_ids = batch.get("input_ids")
+            exp_len: int | None = None
+            if _is_array_like(input_ids) and (arr := _to_host_arr(input_ids)).ndim >= 1:
+                exp_len = int(arr.shape[0])
+            elif isinstance(input_ids, list | tuple):
+                exp_len = len(input_ids)
             metadata = (
-                [
-                    _as_mapping(row.get(metadata_key)) if isinstance(row, Mapping) else {}
-                    for row in batch
-                ]
-                if has_metadata
+                [_as_mapping(v) for v in _unbatch_sidechannel_column(mv, expected_len=exp_len)]
+                if (mv := batch.get(m_key)) is not None
                 else []
             )
-            has_agent_refs = any(isinstance(row, Mapping) and row.get(agent_ref_key) is not None for row in batch)
-            if has_agent_refs:
-                agent_refs = [
-                    _decode_json_container_if_needed(row.get(agent_ref_key)) if isinstance(row, Mapping) else None
-                    for row in batch
-                ]
-                if metadata and len(agent_refs) == len(metadata):
-                    agent_refs = [
-                        ref if ref is not None else metadata[i].get(agent_ref_key)
-                        for i, ref in enumerate(agent_refs)
-                    ]
-            elif metadata:
-                agent_refs = [item.get(agent_ref_key) for item in metadata]
-            else:
-                agent_refs = []
-            return metadata, agent_refs
-
-        if not isinstance(batch, Mapping):
+            raw_refs = (
+                [_decode_json_container_if_needed(v) for v in _unbatch_sidechannel_column(av, expected_len=exp_len)]
+                if (av := batch.get(a_key)) is not None
+                else None
+            )
+        else:
             return [], []
 
-        expected_len: int | None = None
-        input_ids = batch.get("input_ids")
-        if _is_array_like(input_ids):
-            arr = np.asarray(jax.device_get(input_ids)) if isinstance(input_ids, jax.Array) else np.asarray(input_ids)
-            if arr.ndim >= 1:
-                expected_len = int(arr.shape[0])
-        elif isinstance(input_ids, list | tuple):
-            expected_len = len(input_ids)
-
-        metadata_values = batch.get(metadata_key)
-        agent_ref_values = batch.get(agent_ref_key)
-
-        if metadata_values is not None:
-            unbatched_metadata = _unbatch_sidechannel_column(metadata_values, expected_len=expected_len)
-            metadata = [_as_mapping(value) for value in unbatched_metadata]
+        if raw_refs is not None:
+            agent_refs = (
+                [ref if ref is not None else metadata[i].get(a_key) for i, ref in enumerate(raw_refs)]
+                if (metadata and len(raw_refs) == len(metadata))
+                else list(raw_refs)
+            )
         else:
-            metadata = []
-
-        if agent_ref_values is not None:
-            unbatched_refs = _unbatch_sidechannel_column(agent_ref_values, expected_len=expected_len)
-            agent_refs = [_decode_json_container_if_needed(value) for value in unbatched_refs]
-            if metadata and len(agent_refs) == len(metadata):
-                agent_refs = [
-                    ref if ref is not None else metadata[i].get(agent_ref_key)
-                    for i, ref in enumerate(agent_refs)
-                ]
-        elif metadata:
-            agent_refs = [item.get(agent_ref_key) for item in metadata]
-        else:
-            agent_refs = []
-
-        return metadata, list(agent_refs)
+            agent_refs = [item.get(a_key) for item in metadata] if metadata else []
+        return metadata, agent_refs
 
     @staticmethod
     def _expand_sidechannel(values: list[object], target_len: int) -> list[object | None]:
-        """Repeat side-channel values to match generated completion count.
-
-        A batch may have one metadata row per prompt while generation produces
-        multiple completions per prompt. Requires exact divisibility
-        (``target_len % len(values) == 0``) instead of silently truncating or
-        repeating ``values[-1]``.
-        """
         if target_len < 0:
             raise ValueError(f"target_len must be non-negative, got {target_len}.")
         if not values:
@@ -382,135 +238,88 @@ class NeMoGymTrainer(GRPOTrainer):
                 f"{target_len} is not divisible by {len(values)}."
             )
         repeat = target_len // len(values)
-        return [value for value in values for _ in range(repeat)]
+        return [v for v in values for _ in range(repeat)]
 
     def _make_nemo_environment(self, metadata: object, agent_ref: object) -> object:
-        """Construct one NeMo environment using supported factory arguments.
-
-        Resolve filtered keyword, metadata-positional, and no-argument
-        signatures before calling the factory exactly once. Exceptions from
-        inside the factory propagate unchanged without repeating side effects.
-        """
         if self.environment_factory is None:
             raise ValueError("NeMoGymTrainer requires `environment_factory` for environment reward feedback.")
-        kwargs = {"metadata": metadata, "agent_ref": agent_ref, "request_timeout": self.arguments.request_timeout}
-        filtered = filter_kwargs_for_callable(self.environment_factory, kwargs)
+        filtered = filter_kwargs_for_callable(
+            self.environment_factory,
+            {"metadata": metadata, "agent_ref": agent_ref, "request_timeout": self.arguments.request_timeout},
+        )
         try:
-            signature = inspect.signature(self.environment_factory)
+            sig = inspect.signature(self.environment_factory)
         except (TypeError, ValueError):
             return self.environment_factory(**filtered)
-        for args, call_kwargs in (((), filtered), ((metadata,), {}), ((), {})):
+        for args, kw in (((), filtered), ((metadata,), {}), ((), {})):
             try:
-                signature.bind(*args, **call_kwargs)
+                sig.bind(*args, **kw)
             except TypeError:
                 continue
-            return self.environment_factory(*args, **call_kwargs)
-        raise TypeError(f"Unsupported NeMo environment factory signature: {signature}")
+            return self.environment_factory(*args, **kw)
+        raise TypeError(f"Unsupported NeMo environment factory signature: {sig}")
 
     def _execute_environment_feedback_local(
-        self,
-        *,
-        action_texts: list[str],
-        tool_calls: list[object | None],
+        self, *, action_texts: list[str], tool_calls: list[object | None]
     ) -> dict[str, list[object]]:
-        """Execute NeMo environment feedback locally for each generated action."""
-        metadata_rows = self._expand_sidechannel(self._nemo_active_metadata, len(action_texts))
+        meta_rows = self._expand_sidechannel(self._nemo_active_metadata, len(action_texts))
         agent_refs = self._expand_sidechannel(self._nemo_active_agent_refs, len(action_texts))
         env_tools = getattr(self, "_environment_tools", None)
         tool_parser = getattr(self, "_environment_tool_parser", None)
-
-        observations: list[object] = []
-        rewards: list[object] = []
-        terminated: list[object] = []
-        truncated: list[object] = []
-        infos: list[object] = []
+        obs_l, rew_l, term_l, trunc_l, info_l = [], [], [], [], []
 
         for idx, action_text in enumerate(action_texts):
-            env = self._make_nemo_environment(metadata_rows[idx], agent_refs[idx])
+            env = self._make_nemo_environment(meta_rows[idx], agent_refs[idx])
             if env_tools and not isinstance(env, ToolEnvWrapper):
-                cloned_tools = [
-                    tool.clone_for_episode() if hasattr(tool, "clone_for_episode") else tool for tool in env_tools
-                ]
                 env = ToolEnvWrapper(
                     env=env,
-                    tools=cloned_tools,
+                    tools=[t.clone_for_episode() if hasattr(t, "clone_for_episode") else t for t in env_tools],
                     tool_call_parser=tool_parser,
                     max_tool_calls_per_step=self.arguments.max_tool_calls_per_step,
                 )
             try:
-                reset = getattr(env, "reset", None)
-                if callable(reset):
+                if callable(reset := getattr(env, "reset", None)):
+                    payload = {"metadata": meta_rows[idx], "agent_ref": agent_refs[idx]}
                     if isinstance(env, ToolEnvWrapper):
-                        inner_reset = getattr(env.env, "reset", None)
-                        if callable(inner_reset):
-                            reset_payload = filter_kwargs_for_callable(
-                                inner_reset,
-                                {"metadata": metadata_rows[idx], "agent_ref": agent_refs[idx]},
-                            )
-                            env.reset(**reset_payload)
+                        if callable(inner_reset := getattr(env.env, "reset", None)):
+                            env.reset(**filter_kwargs_for_callable(inner_reset, payload))
                         else:
                             env._tool_calls_this_step = 0
                             env._reset_tools()
                     else:
-                        reset_payload = filter_kwargs_for_callable(
-                            reset,
-                            {"metadata": metadata_rows[idx], "agent_ref": agent_refs[idx]},
-                        )
-                        reset(**reset_payload)
-
-                step_with_tool_calls = getattr(env, "step_with_tool_calls", None)
-                if callable(step_with_tool_calls):
-                    step_result = step_with_tool_calls(
-                        action_text,
-                        tool_calls=tool_calls[idx] if idx < len(tool_calls) else None,
-                    )
+                        reset(**filter_kwargs_for_callable(reset, payload))
+                if callable(step_tc := getattr(env, "step_with_tool_calls", None)):
+                    step_res = step_tc(action_text, tool_calls=tool_calls[idx] if idx < len(tool_calls) else None)
                 else:
-                    run = getattr(env, "run", None)
-                    step = getattr(env, "step", None)
-                    runner = run if callable(run) else step
-                    if not callable(runner):
+                    runner = next((fn for name in ("run", "step") if callable(fn := getattr(env, name, None))), None)
+                    if runner is None:
                         raise TypeError("NeMo Gym environments must provide run(action) or step(action).")
-                    step_result = runner(action_text)
-
-                observation, reward, done, is_truncated, info = _normalize_step_result(step_result)
-                observations.append(observation)
-                rewards.append(float(reward) * float(self.arguments.environment_reward_weight))
-                terminated.append(done)
-                truncated.append(is_truncated)
-                infos.append(info)
+                    step_res = runner(action_text)
+                obs, rew, done, trunc, info = _normalize_step_result(step_res)
+                obs_l.append(obs)
+                rew_l.append(float(rew) * float(self.arguments.environment_reward_weight))
+                term_l.append(done)
+                trunc_l.append(trunc)
+                info_l.append(info)
             finally:
-                close = getattr(env, "close", None)
-                if callable(close):
+                if callable(close := getattr(env, "close", None)):
                     close()
 
         return {
-            "environment_observations": observations,
-            "environment_rewards": rewards,
-            "environment_terminated": terminated,
-            "environment_truncated": truncated,
-            "environment_infos": infos,
+            "environment_observations": obs_l,
+            "environment_rewards": rew_l,
+            "environment_terminated": term_l,
+            "environment_truncated": trunc_l,
+            "environment_infos": info_l,
         }
 
     def _run_environment_feedback(
-        self,
-        *,
-        action_texts: list[str],
-        tool_calls: list[object | None],
+        self, *, action_texts: list[str], tool_calls: list[object | None]
     ) -> dict[str, list[object]] | None:
-        """Run NeMo environment feedback for generated actions.
-
-        Each generated action receives a fresh environment (wrapped in
-        :class:`ToolEnvWrapper` when ``self._environment_tools`` is configured).
-        On multi-host runs (``jax.process_count() > 1``), process 0 executes
-        all environments once and broadcasts results to follower hosts so
-        external environments never suffer redundant per-host side effects.
-        """
         if self.environment_factory is None:
             return None
-
         if jax.process_count() <= 1:
             return self._execute_environment_feedback_local(action_texts=action_texts, tool_calls=tool_calls)
-
         if jax.process_index() == 0:
             try:
                 feedback = self._execute_environment_feedback_local(action_texts=action_texts, tool_calls=tool_calls)
@@ -519,47 +328,33 @@ class NeMoGymTrainer(GRPOTrainer):
                 raise
             _broadcast_object_from_host0({"ok": True, "payload": feedback})
             return feedback
-
-        envelope = _broadcast_object_from_host0(None)
-        if not isinstance(envelope, dict) or not envelope.get("ok"):
-            err_type = envelope.get("type", "RuntimeError") if isinstance(envelope, dict) else "RuntimeError"
-            err_msg = envelope.get("message", "unknown error") if isinstance(envelope, dict) else str(envelope)
-            raise RuntimeError(f"Host 0 NeMo environment feedback failed ({err_type}): {err_msg}")
-        return envelope["payload"]
+        env = _broadcast_object_from_host0(None)
+        if not isinstance(env, dict) or not env.get("ok"):
+            et = env.get("type", "RuntimeError") if isinstance(env, dict) else "RuntimeError"
+            em = env.get("message", "unknown error") if isinstance(env, dict) else str(env)
+            raise RuntimeError(f"Host 0 NeMo environment feedback failed ({et}): {em}")
+        return env["payload"]
 
     def _preprocess_batch_input(
-        self,
-        state: EasyDeLState,
-        batch: dict[str, object] | list[dict[str, object]],
-        is_train: bool,
+        self, state: EasyDeLState, batch: dict[str, object] | list[dict[str, object]], is_train: bool
     ) -> tuple[dict[str, object], dict[str, float | int | str]]:
-        """Expose NeMo sidechannels during GRPO generation and scoring.
-
-        The active metadata is stored only around the parent GRPO preprocessing
-        call and cleared in ``finally``. This prevents stale side-channel data
-        from leaking into later batches if generation or scoring raises.
-        """
         batch = self._apply_user_data_collator(batch)
         metadata, agent_refs = self._extract_nemo_sidechannels(batch)
         if isinstance(batch, Mapping):
-            normalized_batch: dict[str, object] = dict(batch)
-            if self.arguments.metadata_key in normalized_batch and metadata:
-                normalized_batch[self.arguments.metadata_key] = metadata
-            if self.arguments.agent_ref_key in normalized_batch and agent_refs:
-                normalized_batch[self.arguments.agent_ref_key] = agent_refs
-            parent_batch: object = normalized_batch
+            parent_batch: object = dict(batch)
+            if self.arguments.metadata_key in parent_batch and metadata:
+                parent_batch[self.arguments.metadata_key] = metadata
+            if self.arguments.agent_ref_key in parent_batch and agent_refs:
+                parent_batch[self.arguments.agent_ref_key] = agent_refs
         else:
             parent_batch = batch
-        self._nemo_active_metadata = metadata
-        self._nemo_active_agent_refs = agent_refs
+        self._nemo_active_metadata, self._nemo_active_agent_refs = metadata, agent_refs
         try:
             model_batch, metrics = super()._preprocess_batch_input(state=state, batch=parent_batch, is_train=is_train)
         finally:
-            self._nemo_active_metadata = []
-            self._nemo_active_agent_refs = []
-        metrics = {
+            self._nemo_active_metadata, self._nemo_active_agent_refs = [], []
+        return model_batch, {
             **metrics,
             "nemo_gym/environment_enabled": int(self.environment_factory is not None),
             "nemo_gym/metadata_rows": len(metadata),
         }
-        return model_batch, metrics

@@ -12,22 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Startup check of the recurrent slot contract that eSurge serving layers declare.
+"""Startup validation of the recurrent slot contract declared by serving layers.
 
-A shared recurrent serving layer class (for example the KDA or GDN linear-attention layer) declares in the class
-attribute ``esurge_recurrent_slot_contract`` how far it follows the eSurge recurrent step contract:
-
-* ``"slots"``: on every step row ``r`` reads and writes pool slot ``cache_metadata.recurrent_state_indices[r]``, so a
-  request keeps its state in one stable slot across SequenceBuffer row moves, several row windows per step and sparse
-  row packing.
-* ``"verify"``: ``"slots"`` plus the speculative verify contract: every request owns a contiguous group of
-  ``W = 1 + K_max`` slots, a row reads slot ``g + recurrent_read_offset[r]`` and writes the state after each of its
-  uncertain tokens into ``g + j`` (``recurrent_commit_lens``).
-
-The runner reads the declarations once at startup (:func:`resolve_recurrent_slot_contract`); shared code reads only the
-declaration, never a model name or class. A model whose recurrent layers do not all declare a level keeps the identity
-layout: slot = row, one row window per step and no sparse row packing (:func:`check_identity_layout_row_windows`).
-A declaring model gets pooled slots exactly where the row layout needs them (:func:`uses_pooled_recurrent_slots`).
+Layers declare ``esurge_recurrent_slot_contract`` as ``"none"``, ``"slots"``
+(reads/writes ``cache_metadata.recurrent_state_indices[r]``), or ``"verify"``
+(``"slots"`` plus speculative per-token commit groups).
 """
 
 from __future__ import annotations
@@ -37,24 +26,11 @@ import typing
 import spectrax as spx
 
 RECURRENT_SLOT_CONTRACT_ATTR = "esurge_recurrent_slot_contract"
-"""Class attribute through which a recurrent serving layer declares its contract level."""
-
 SLOT_CONTRACT_LEVELS: tuple[str, ...] = ("none", "slots", "verify")
-"""Contract levels, weakest first."""
 
 
 def declared_slot_contract(module: typing.Any) -> str | None:
-    """Return the contract level declared by ``module``'s class.
-
-    Args:
-        module: Any object; only its class attribute :data:`RECURRENT_SLOT_CONTRACT_ATTR` is read.
-
-    Returns:
-        The declared level, or ``None`` when the class declares none.
-
-    Raises:
-        ValueError: If the declared level is not one of :data:`SLOT_CONTRACT_LEVELS`.
-    """
+    """Return the validated contract level declared on ``type(module)``, or ``None``."""
     level = getattr(type(module), RECURRENT_SLOT_CONTRACT_ATTR, None)
     if level is None:
         return None
@@ -66,16 +42,7 @@ def declared_slot_contract(module: typing.Any) -> str | None:
 
 
 def lowest_slot_contract(declared: typing.Iterable[str], *, num_recurrent_layers: int) -> str:
-    """Combine per-module declarations into the model's contract level.
-
-    Args:
-        declared: The levels declared by the model's modules, one entry per declaring module.
-        num_recurrent_layers: Recurrent layers of the model (from its layer types).
-
-    Returns:
-        ``"none"`` when the model has no recurrent layer or fewer declaring modules than recurrent layers, otherwise
-        the weakest declared level.
-    """
+    """Return the weakest declared level across recurrent layers, or ``"none"`` if incomplete."""
     levels = list(declared)
     if int(num_recurrent_layers) <= 0 or len(levels) < int(num_recurrent_layers):
         return "none"
@@ -83,22 +50,14 @@ def lowest_slot_contract(declared: typing.Iterable[str], *, num_recurrent_layers
 
 
 def resolve_recurrent_slot_contract(model: typing.Any, *, num_recurrent_layers: int) -> str:
-    """Walk ``model``'s module tree once and return its recurrent slot contract level.
-
-    Args:
-        model: The served model (a :class:`spectrax.Module` tree).
-        num_recurrent_layers: Recurrent layers of the model (from its layer types).
-
-    Returns:
-        One of :data:`SLOT_CONTRACT_LEVELS`, combined by :func:`lowest_slot_contract`.
-    """
+    """Walk ``model`` once and resolve its effective recurrent slot contract level."""
     if int(num_recurrent_layers) <= 0 or not isinstance(model, spx.Module):
         return "none"
-    declared: list[str] = []
-    for module in spx.iter_modules(model, with_path=False):
-        level = declared_slot_contract(module)
-        if level is not None:
-            declared.append(level)
+    declared = [
+        level
+        for module in spx.iter_modules(model, with_path=False)
+        if (level := declared_slot_contract(module)) is not None
+    ]
     return lowest_slot_contract(declared, num_recurrent_layers=num_recurrent_layers)
 
 
@@ -109,21 +68,7 @@ def check_identity_layout_row_windows(
     max_num_reqs: int,
     speculative_candidate_rows: bool,
 ) -> None:
-    """Refuse several row windows per step for recurrent pools kept in the identity layout (slot = row).
-
-    In the identity layout window row ``r`` owns pool slot ``r``. A step that runs as several row windows (more
-    resident requests than one forward takes) would let every later window read and overwrite the first window's
-    states.
-
-    Args:
-        family: Model family name, used in the error message only.
-        rows_per_forward: Request rows one forward takes, ``min(metadata.get_max_num_seqs(), max_num_reqs)``.
-        max_num_reqs: Request rows the runner keeps resident.
-        speculative_candidate_rows: Whether the pools hold speculative candidate rows (laid out by the row count).
-
-    Raises:
-        ValueError: When ``rows_per_forward < max_num_reqs``.
-    """
+    """Reject multi-window steps when recurrent pools use identity layout (slot == window row)."""
     if int(rows_per_forward) >= int(max_num_reqs):
         return
     reason = (
@@ -154,33 +99,11 @@ def uses_pooled_recurrent_slots(
     sparse_row_packing: bool,
     group_size: int,
 ) -> bool:
-    """Decide once, at runner init, whether requests own pooled recurrent-state slots shipped with every step.
-
-    Pooled slots (:class:`~easydel.inference.esurge.runners.slot_pool.RecurrentSlotPool`) give every request a stable
-    group of ``group_size`` slots, shipped as ``cache_metadata.recurrent_state_indices``. They are required where a row
-    can sit past its window-local index (several row windows per step, sparse packing of zero-token rows) and where a
-    request owns more than one slot. Elsewhere the identity layout (window row ``r`` owns slot ``r``) is kept: explicit
-    slots make the recurrent drivers gather and scatter the pool rows instead of updating them in place.
-
-    Args:
-        family: Model family name, used in error messages only.
-        contract: The model's slot contract level (:func:`resolve_recurrent_slot_contract`).
-        has_recurrent_layers: Whether the model keeps per-request recurrent state.
-        slot_indexed_cache: Whether the cache keeps all decode state in per-request slots (compressed-window caches);
-            such caches are always pooled.
-        rank_major_dp: Whether rank-major SPMD DP runs the steps; its per-rank slot blocks are handled separately.
-        speculative_candidate_rows: Whether the pools hold speculative candidate rows (laid out by the row count).
-        rows_per_forward: Request rows one forward takes, ``min(metadata.get_max_num_seqs(), max_num_reqs)``.
-        max_num_reqs: Request rows the runner keeps resident.
-        sparse_row_packing: Whether zero-token rows may be packed out of a window (DP 1 without async scheduling).
-        group_size: Slots per request, ``W``.
-
-    Returns:
-        ``True`` for pooled slots, ``False`` for the identity layout (and for rank-major DP).
+    """Return whether requests own pooled recurrent-state slots instead of identity row slots.
 
     Raises:
-        ValueError: When ``group_size > 1`` without the ``"verify"`` contract, or when the identity layout would need
-            several row windows per step (:func:`check_identity_layout_row_windows`).
+        ValueError: If ``group_size > 1`` without ``"verify"``, or if identity layout requires
+            multiple row windows per step.
     """
     if slot_indexed_cache:
         return True

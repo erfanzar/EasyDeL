@@ -12,19 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Vision encoder and 2x2 spatial-merge projector for the Inkling 2 family.
-
-Implements Thinking Machines' ViT encoder using EasyDeL's shared primitives:
-
-- Patch coordinates and bilinear position-embedding resampling from
-  :mod:`easydel.layers.rotary` (:func:`vision_grid_position_ids`,
-  :func:`vision_grid_pos_embed_interpolation_indices_and_weights`,
-  :func:`apply_rope_interleaved`).
-- Multi-head attention via :class:`~easydel.layers.attention.AttentionModule`
-  and :class:`~easydel.layers.attention.FlexibleAttentionModule` (stage-mesh
-  aware under MPMD and wired for ``attention_dropout``).
-- Layer-stack scanning via :meth:`~spectrax.nn.ModuleList.scan`.
-"""
+"""Vision encoder and 2x2 spatial-merge projector for the Inkling 2 family."""
 
 from __future__ import annotations
 
@@ -58,19 +46,13 @@ from ._checkpoint import INKLING2_VISION_KEY_RULES, Inkling2KeyNormalizer
 from .inkling2_configuration import Inkling2VisionConfig
 
 
-def apply_rotary_pos_emb_vision(
-    q: Array,
-    k: Array,
-    cos: Array,
-    sin: Array,
-) -> tuple[Array, Array]:
+def apply_rotary_pos_emb_vision(q: Array, k: Array, cos: Array, sin: Array) -> tuple[Array, Array]:
     """Apply interleaved axial 2-D rotary embeddings in float32 using :func:`apply_rope_interleaved`."""
-    orig_q_dtype, orig_k_dtype = q.dtype, k.dtype
-    cos_h = cos[:, None, :].astype(jnp.float32)
-    sin_h = sin[:, None, :].astype(jnp.float32)
-    q_rot = apply_rope_interleaved(q.astype(jnp.float32), cos_h, sin_h).astype(orig_q_dtype)
-    k_rot = apply_rope_interleaved(k.astype(jnp.float32), cos_h, sin_h).astype(orig_k_dtype)
-    return q_rot, k_rot
+    cos_h, sin_h = cos[:, None, :].astype(jnp.float32), sin[:, None, :].astype(jnp.float32)
+    return (
+        apply_rope_interleaved(q.astype(jnp.float32), cos_h, sin_h).astype(q.dtype),
+        apply_rope_interleaved(k.astype(jnp.float32), cos_h, sin_h).astype(k.dtype),
+    )
 
 
 class Inkling2VisionRotaryEmbedding(spx.Module):
@@ -84,13 +66,9 @@ class Inkling2VisionRotaryEmbedding(spx.Module):
         self.theta = float(config.rope_theta)
 
     def forward(self, positions: Int[Array, "seq_len 2"]) -> tuple[Array, Array]:
-        """Compute half-width ``(cos, sin)`` tables of shape ``[seq_len, head_dim // 2]``."""
         inv_freq = 1.0 / (self.theta ** (jnp.arange(0, self.dim, 2, dtype=jnp.float32) / self.dim))
         pos_f32 = positions.astype(jnp.float32)
-        # Upstream Inkling 2 packs width frequencies first and height frequencies second.
-        freqs_h = pos_f32[:, 0:1] * inv_freq[None, :]
-        freqs_w = pos_f32[:, 1:2] * inv_freq[None, :]
-        freqs = jnp.concatenate([freqs_w, freqs_h], axis=-1)  # [seq_len, head_dim // 2]
+        freqs = jnp.concatenate([pos_f32[:, 1:2] * inv_freq[None, :], pos_f32[:, 0:1] * inv_freq[None, :]], axis=-1)
         return jnp.cos(freqs), jnp.sin(freqs)
 
 
@@ -118,47 +96,18 @@ class Inkling2VisionAttention(AttentionModule):
                 f"Vision hidden_size ({self.embed_dim}) must be divisible by num_attention_heads ({self.num_heads})."
             )
         self.scaling = float(self.head_dim**-0.5)
-        init = jax.nn.initializers.normal(config.initializer_range)
-        self.q_proj = ColumnParallelLinear(
-            self.embed_dim,
-            self.embed_dim,
+        linear_kw = dict(
             use_bias=True,
             dtype=dtype,
             param_dtype=param_dtype,
-            kernel_init=init,
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
         )
-        self.k_proj = ColumnParallelLinear(
-            self.embed_dim,
-            self.embed_dim,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=init,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.v_proj = ColumnParallelLinear(
-            self.embed_dim,
-            self.embed_dim,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=init,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.out_proj = RowParallelLinear(
-            self.embed_dim,
-            self.embed_dim,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=init,
-            precision=precision,
-            rngs=rngs,
-        )
+        self.q_proj = ColumnParallelLinear(self.embed_dim, self.embed_dim, **linear_kw)
+        self.k_proj = ColumnParallelLinear(self.embed_dim, self.embed_dim, **linear_kw)
+        self.v_proj = ColumnParallelLinear(self.embed_dim, self.embed_dim, **linear_kw)
+        self.out_proj = RowParallelLinear(self.embed_dim, self.embed_dim, **linear_kw)
         self.attention_performer = FlexibleAttentionModule(
             base_config=config,
             softmax_scale=self.scaling,
@@ -179,10 +128,7 @@ class Inkling2VisionAttention(AttentionModule):
         q = self.q_proj(hidden_states).reshape(seq_len, self.num_heads, self.head_dim)
         k = self.k_proj(hidden_states).reshape(seq_len, self.num_heads, self.head_dim)
         v = self.v_proj(hidden_states).reshape(seq_len, self.num_heads, self.head_dim)
-
-        cos, sin = position_embeddings
-        q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
-
+        q, k = apply_rotary_pos_emb_vision(q, k, *position_embeddings)
         attn_res = run_dense_encoder_attention(
             self.attention_performer,
             query_states=q[None, ...],
@@ -194,8 +140,7 @@ class Inkling2VisionAttention(AttentionModule):
             precision=self.precision,
             compute_dtype=self.dtype,
         )
-        attn_out = attn_res.attention_outputs[0].reshape(seq_len, self.embed_dim)
-        attn_out = self.out_proj(attn_out)
+        attn_out = self.out_proj(attn_res.attention_outputs[0].reshape(seq_len, self.embed_dim))
         return attn_out, (attn_res.attention_weights if output_attentions else None)
 
 
@@ -212,27 +157,16 @@ class Inkling2VisionMLP(spx.Module):
         rngs: spx.Rngs,
     ):
         self.activation_fn = ACT2FN[config.hidden_act]
-        init = jax.nn.initializers.normal(config.initializer_range)
-        self.fc1 = ColumnParallelLinear(
-            config.hidden_size,
-            config.intermediate_size,
+        linear_kw = dict(
             use_bias=True,
             dtype=dtype,
             param_dtype=param_dtype,
-            kernel_init=init,
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
         )
-        self.fc2 = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=init,
-            precision=precision,
-            rngs=rngs,
-        )
+        self.fc1 = ColumnParallelLinear(config.hidden_size, config.intermediate_size, **linear_kw)
+        self.fc2 = RowParallelLinear(config.intermediate_size, config.hidden_size, **linear_kw)
 
     def forward(self, hidden_states: Array) -> Array:
         return self.fc2(self.activation_fn(self.fc1(hidden_states)))
@@ -250,24 +184,16 @@ class Inkling2VisionEncoderLayer(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        self.self_attn = Inkling2VisionAttention(
-            config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
-        )
-        self.mlp = Inkling2VisionMLP(config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
-        self.layernorm_before = LayerNorm(
-            config.hidden_size, epsilon=config.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
-        )
-        self.layernorm_after = LayerNorm(
-            config.hidden_size, epsilon=config.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
-        )
-        self.lambda_1 = spx.Parameter(
-            jnp.full((config.hidden_size,), config.layer_scale_init_value, dtype=param_dtype),
-            sharding=sharding_for_layout(common_types.Replicated),
-        )
-        self.lambda_2 = spx.Parameter(
-            jnp.full((config.hidden_size,), config.layer_scale_init_value, dtype=param_dtype),
-            sharding=sharding_for_layout(common_types.Replicated),
-        )
+        common = dict(dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        norm_kw = dict(epsilon=config.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
+        self.self_attn = Inkling2VisionAttention(config, **common)
+        self.mlp = Inkling2VisionMLP(config, **common)
+        self.layernorm_before = LayerNorm(config.hidden_size, **norm_kw)
+        self.layernorm_after = LayerNorm(config.hidden_size, **norm_kw)
+        ls_init = jnp.full((config.hidden_size,), config.layer_scale_init_value, dtype=param_dtype)
+        rep = sharding_for_layout(common_types.Replicated)
+        self.lambda_1 = spx.Parameter(ls_init, sharding=rep)
+        self.lambda_2 = spx.Parameter(ls_init, sharding=rep)
 
     def forward(
         self,
@@ -276,19 +202,15 @@ class Inkling2VisionEncoderLayer(spx.Module):
         position_embeddings: tuple[Array, Array],
         output_attentions: bool = False,
     ) -> tuple[Array, Array | None]:
-        residual = hidden_states
         attn_out, attn_weights = self.self_attn(
             self.layernorm_before(hidden_states),
             mask_info=mask_info,
             position_embeddings=position_embeddings,
             output_attentions=output_attentions,
         )
-        hidden_states = residual + self.lambda_1.value.astype(attn_out.dtype) * attn_out
-
-        residual = hidden_states
+        hidden_states = hidden_states + self.lambda_1.value.astype(attn_out.dtype) * attn_out
         mlp_out = self.mlp(self.layernorm_after(hidden_states))
-        hidden_states = residual + self.lambda_2.value.astype(mlp_out.dtype) * mlp_out
-        return hidden_states, attn_weights
+        return hidden_states + self.lambda_2.value.astype(mlp_out.dtype) * mlp_out, attn_weights
 
 
 class Inkling2VisionEmbeddings(spx.Module):
@@ -307,67 +229,54 @@ class Inkling2VisionEmbeddings(spx.Module):
         self.merge_size = config.spatial_merge_size
         self.grid_size = config.posemb_grid_size
         self.patch_in_features = config.num_channels * (config.patch_size**2)
+        init = jax.nn.initializers.normal(config.initializer_range)
         self.patch_embedding = ColumnParallelLinear(
             self.patch_in_features,
             config.hidden_size,
             use_bias=False,
             dtype=dtype,
             param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            kernel_init=init,
             precision=precision,
             rngs=rngs,
         )
         self.position_embedding = Embed(
             num_embeddings=config.posemb_grid_size**2,
             features=config.hidden_size,
-            embedding_init=jax.nn.initializers.normal(config.initializer_range),
+            embedding_init=init,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
         )
-        self.class_embedding = ArrayParam.bound(
+        param_kw = dict(
             shape=(config.hidden_size,),
             dtype=param_dtype,
             init_method="normal",
             init_kwargs={"stddev": config.initializer_range},
-            key=rngs.param,
         )
-        self.cls_position_embedding = ArrayParam.bound(
-            shape=(config.hidden_size,),
-            dtype=param_dtype,
-            init_method="normal",
-            init_kwargs={"stddev": config.initializer_range},
-            key=rngs.param,
-        )
+        self.class_embedding = ArrayParam.bound(**param_kw, key=rngs.param)
+        self.cls_position_embedding = ArrayParam.bound(**param_kw, key=rngs.param)
 
-    def forward(
-        self,
-        pixel_values: Array,
-        patch_grid_thw_np: np.ndarray,
-        patch_index: Array,
-    ) -> Array:
+    def forward(self, pixel_values: Array, patch_grid_thw_np: np.ndarray, patch_index: Array) -> Array:
         merge, patch = self.merge_size, self.patch_size
-        channels = pixel_values.shape[-1]
-        # (num_image_tokens, merge*patch, merge*patch, C) -> (num_image_tokens * merge^2, patch^2 * C)
-        patches = pixel_values.reshape(-1, merge, patch, merge, patch, channels).transpose(0, 1, 3, 2, 4, 5)
-        patch_embeddings = self.patch_embedding(patches.reshape(-1, self.patch_in_features))
-
-        interp_indices_np, interp_weights_np = vision_grid_pos_embed_interpolation_indices_and_weights(
-            patch_grid_thw_np,
-            num_grid_per_side=self.grid_size,
-            spatial_merge_size=merge,
-            align_corners=False,
+        patches = pixel_values.reshape(-1, merge, patch, merge, patch, pixel_values.shape[-1]).transpose(
+            0, 1, 3, 2, 4, 5
         )
-        interp_indices = jnp.asarray(interp_indices_np, dtype=jnp.int32)
-        interp_weights = jnp.asarray(interp_weights_np, dtype=jnp.float32)
-        pos_embs = self.position_embedding(interp_indices).astype(jnp.float32)
-        position_embeddings = jnp.sum(pos_embs * interp_weights[:, :, None], axis=1)
-        patch_embeddings = patch_embeddings + position_embeddings.astype(patch_embeddings.dtype)
-
+        patch_embeddings = self.patch_embedding(patches.reshape(-1, self.patch_in_features))
+        interp_indices_np, interp_weights_np = vision_grid_pos_embed_interpolation_indices_and_weights(
+            patch_grid_thw_np, num_grid_per_side=self.grid_size, spatial_merge_size=merge, align_corners=False
+        )
+        pos_embs = self.position_embedding(jnp.asarray(interp_indices_np, dtype=jnp.int32)).astype(jnp.float32)
+        patch_embeddings = patch_embeddings + jnp.sum(
+            pos_embs * jnp.asarray(interp_weights_np, dtype=jnp.float32)[:, :, None], axis=1
+        ).astype(patch_embeddings.dtype)
         cls_embedding = (self.class_embedding.value + self.cls_position_embedding.value).astype(patch_embeddings.dtype)
         total_seq = patch_embeddings.shape[0] + int(patch_grid_thw_np.shape[0])
-        embeddings = jnp.broadcast_to(cls_embedding[None, :], (total_seq, patch_embeddings.shape[-1]))
-        return embeddings.at[patch_index].set(patch_embeddings)
+        return (
+            jnp.broadcast_to(cls_embedding[None, :], (total_seq, patch_embeddings.shape[-1]))
+            .at[patch_index]
+            .set(patch_embeddings)
+        )
 
 
 class Inkling2VisionMerger(spx.Module):
@@ -382,28 +291,19 @@ class Inkling2VisionMerger(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        init = jax.nn.initializers.normal(config.initializer_range)
-        self.linear_1 = ColumnParallelLinear(
-            (config.spatial_merge_size**2) * config.hidden_size,
-            config.projection_hidden_dim,
+        linear_kw = dict(
             use_bias=config.projector_bias,
             dtype=dtype,
             param_dtype=param_dtype,
-            kernel_init=init,
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
+        )
+        self.linear_1 = ColumnParallelLinear(
+            (config.spatial_merge_size**2) * config.hidden_size, config.projection_hidden_dim, **linear_kw
         )
         self.act = ACT2FN[config.hidden_act]
-        self.linear_2 = RowParallelLinear(
-            config.projection_hidden_dim,
-            config.text_hidden_size,
-            use_bias=config.projector_bias,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=init,
-            precision=precision,
-            rngs=rngs,
-        )
+        self.linear_2 = RowParallelLinear(config.projection_hidden_dim, config.text_hidden_size, **linear_kw)
 
     def forward(self, image_features: Array) -> Array:
         return self.linear_2(self.act(self.linear_1(image_features)))
@@ -435,16 +335,9 @@ class Inkling2VisionModel(EasyDeLBaseModule):
         *,
         rngs: spx.Rngs,
     ):
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.embeddings = Inkling2VisionEmbeddings(
-            config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
-        )
+        super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        common = dict(dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.embeddings = Inkling2VisionEmbeddings(config, **common)
         self.pre_layernorm = LayerNorm(
             config.hidden_size, epsilon=config.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
@@ -455,13 +348,8 @@ class Inkling2VisionModel(EasyDeLBaseModule):
             save_names=config.gradient_checkpointing_targets,
             exclude_names=config.gradient_checkpointing_targets,
         )
-        self.layers = nn.ModuleList(
-            [
-                remat_layer(config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
-                for _ in range(config.num_hidden_layers)
-            ]
-        )
-        self.merger = Inkling2VisionMerger(config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.layers = nn.ModuleList([remat_layer(config, **common) for _ in range(config.num_hidden_layers)])
+        self.merger = Inkling2VisionMerger(config, **common)
 
     def forward(
         self,
@@ -471,40 +359,31 @@ class Inkling2VisionModel(EasyDeLBaseModule):
         output_hidden_states: bool | None = None,
     ) -> Inkling2VisionModelOutput:
         merge = self.config.spatial_merge_size
-        grid_np = np.asarray(image_grid_thw, dtype=np.int64)
-        patch_grid_np = grid_np * np.array([1, merge, merge], dtype=np.int64)
+        patch_grid_np = np.asarray(image_grid_thw, dtype=np.int64) * np.array([1, merge, merge], dtype=np.int64)
         patches_per_image = patch_grid_np.prod(axis=-1)
         num_images = int(patch_grid_np.shape[0])
         num_patches = int(pixel_values.shape[0]) * (merge**2)
         total_seq = num_patches + num_images
 
-        image_ids = np.arange(1, num_images + 1, dtype=np.int64)
-        patch_index_np = np.arange(num_patches, dtype=np.int64) + np.repeat(image_ids, patches_per_image)
+        patch_index_np = np.arange(num_patches, dtype=np.int64) + np.repeat(
+            np.arange(1, num_images + 1, dtype=np.int64), patches_per_image
+        )
         patch_index = jnp.asarray(patch_index_np, dtype=jnp.int32)
+        mask_info = MaskInfo.from_segments(
+            jnp.asarray(np.repeat(np.arange(num_images, dtype=np.int32), patches_per_image + 1))[None, :]
+        )
 
-        seg_lengths = patches_per_image + 1
-        segment_ids_np = np.repeat(np.arange(num_images, dtype=np.int32), seg_lengths)
-        mask_info = MaskInfo.from_segments(jnp.asarray(segment_ids_np)[None, :])
-
-        pixel_values = pixel_values.astype(self.dtype)
-        hidden_states = self.embeddings(pixel_values, patch_grid_np, patch_index)
-        hidden_states = self.pre_layernorm(hidden_states)
-
-        # Patches are 1-indexed (row, col); per-image CLS tokens sit at (0, 0).
-        patch_pos_np = vision_grid_position_ids(patch_grid_np, merge)
+        hidden_states = self.pre_layernorm(self.embeddings(pixel_values.astype(self.dtype), patch_grid_np, patch_index))
         full_pos_np = np.zeros((total_seq, 2), dtype=np.int32)
-        full_pos_np[patch_index_np] = patch_pos_np + 1
+        full_pos_np[patch_index_np] = vision_grid_position_ids(patch_grid_np, merge) + 1
         position_embeddings = self.rotary_emb(jnp.asarray(full_pos_np, dtype=jnp.int32))
 
         output_attentions = self.config.output_attentions if output_attentions is None else output_attentions
         output_hidden_states = self.config.output_hidden_states if output_hidden_states is None else output_hidden_states
         all_hidden_states = () if output_hidden_states else None
         all_attentions = () if output_attentions else None
-
         trace_layers = self._layer_scan_trace(
-            False,
-            output_hidden_states=bool(output_hidden_states),
-            output_attentions=bool(output_attentions),
+            False, output_hidden_states=bool(output_hidden_states), output_attentions=bool(output_attentions)
         )
 
         def _layer_loop(block, carry):
@@ -530,8 +409,7 @@ class Inkling2VisionModel(EasyDeLBaseModule):
         if output_hidden_states:
             all_hidden_states = (*all_hidden_states, hidden_states)
 
-        patch_states = hidden_states[patch_index]
-        pooler_output = self.merger(patch_states.reshape(-1, (merge**2) * hidden_states.shape[-1]))
+        pooler_output = self.merger(hidden_states[patch_index].reshape(-1, (merge**2) * hidden_states.shape[-1]))
         return Inkling2VisionModelOutput(
             last_hidden_state=hidden_states,
             pooler_output=pooler_output,

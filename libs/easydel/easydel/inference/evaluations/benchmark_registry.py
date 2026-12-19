@@ -27,15 +27,7 @@ from dataclasses import dataclass
 BenchmarkCategory = tp.Literal["math", "science", "coding", "agentic", "lm_eval"]
 BenchmarkRunner = tp.Literal["api", "harbor", "lm_eval"]
 BenchmarkGrader = tp.Literal[
-    "math_int",
-    "math_expr",
-    "mcqa",
-    "short_answer",
-    "ifeval",
-    "livecodebench",
-    "evalplus",
-    "harbor_verifier",
-    "lm_eval",
+    "math_int", "math_expr", "mcqa", "short_answer", "ifeval", "livecodebench", "evalplus", "harbor_verifier", "lm_eval"
 ]
 
 
@@ -474,22 +466,25 @@ def _normalize_lookup_key(name: str) -> str:
     return name.strip().lower().replace("-", "_")
 
 
-BENCHMARKS_BY_ID: dict[str, BenchmarkSpec] = {spec.id: spec for spec in BENCHMARK_SPECS}
+BENCHMARKS_BY_ID: dict[str, BenchmarkSpec] = {}
 _ALIAS_TO_ID: dict[str, str] = {}
+
+
+def _index_spec(spec: BenchmarkSpec) -> None:
+    BENCHMARKS_BY_ID[spec.id] = spec
+    for key in (spec.id, *spec.aliases):
+        _ALIAS_TO_ID[_normalize_lookup_key(key)] = spec.id
+
+
 for _spec in BENCHMARK_SPECS:
-    _ALIAS_TO_ID[_normalize_lookup_key(_spec.id)] = _spec.id
-    for _alias in _spec.aliases:
-        _ALIAS_TO_ID[_normalize_lookup_key(_alias)] = _spec.id
+    _index_spec(_spec)
 
 
 def register_benchmark(spec: BenchmarkSpec, *, overwrite: bool = False) -> BenchmarkSpec:
     """Register an additional :class:`BenchmarkSpec` at runtime."""
     if spec.id in BENCHMARKS_BY_ID and not overwrite:
         raise ValueError(f"Benchmark {spec.id!r} is already registered.")
-    BENCHMARKS_BY_ID[spec.id] = spec
-    _ALIAS_TO_ID[_normalize_lookup_key(spec.id)] = spec.id
-    for alias in spec.aliases:
-        _ALIAS_TO_ID[_normalize_lookup_key(alias)] = spec.id
+    _index_spec(spec)
     return spec
 
 
@@ -497,45 +492,33 @@ def get_benchmark_spec(name: str) -> BenchmarkSpec | None:
     """Look up a registered :class:`BenchmarkSpec` by canonical id or alias."""
     if not isinstance(name, str) or not name.strip():
         return None
-    direct = BENCHMARKS_BY_ID.get(name)
-    if direct is not None:
+    if (direct := BENCHMARKS_BY_ID.get(name)) is not None:
         return direct
     canonical = _ALIAS_TO_ID.get(_normalize_lookup_key(name))
     return BENCHMARKS_BY_ID.get(canonical) if canonical is not None else None
 
 
 def list_benchmarks(
-    *,
-    category: BenchmarkCategory | None = None,
-    runner: BenchmarkRunner | None = None,
+    *, category: BenchmarkCategory | None = None, runner: BenchmarkRunner | None = None
 ) -> list[BenchmarkSpec]:
     """Return registered benchmarks optionally filtered by category or runner."""
     return [
-        spec
-        for spec in BENCHMARKS_BY_ID.values()
-        if (category is None or spec.category == category) and (runner is None or spec.runner == runner)
+        s
+        for s in BENCHMARKS_BY_ID.values()
+        if (category is None or s.category == category) and (runner is None or s.runner == runner)
     ]
 
 
-def partition_eval_tasks(
-    tasks: str | collections.abc.Sequence[tp.Any],
-) -> tuple[list[str], list[str], list[tp.Any]]:
+def partition_eval_tasks(tasks: str | collections.abc.Sequence[tp.Any]) -> tuple[list[str], list[str], list[tp.Any]]:
     """Partition heterogeneous eval tasks into ``(api_tasks, harbor_tasks, lm_eval_tasks)``."""
-    task_list = [tasks] if isinstance(tasks, str) else list(tasks)
-    api_tasks: list[str] = []
-    harbor_tasks: list[str] = []
-    lm_eval_tasks: list[tp.Any] = []
-    for task in task_list:
-        if isinstance(task, str):
-            spec = get_benchmark_spec(task)
-            if spec is not None and spec.runner == "api":
-                api_tasks.append(spec.id)
-                continue
-            if spec is not None and spec.runner == "harbor":
-                harbor_tasks.append(spec.id)
-                continue
-        lm_eval_tasks.append(task)
-    return api_tasks, harbor_tasks, lm_eval_tasks
+    buckets: dict[str, list[tp.Any]] = {"api": [], "harbor": [], "lm_eval": []}
+    for task in [tasks] if isinstance(tasks, str) else tasks:
+        spec = get_benchmark_spec(task) if isinstance(task, str) else None
+        if spec is not None and spec.runner in ("api", "harbor"):
+            buckets[spec.runner].append(spec.id)
+        else:
+            buckets["lm_eval"].append(task)
+    return buckets["api"], buckets["harbor"], buckets["lm_eval"]
 
 
 __all__ = (

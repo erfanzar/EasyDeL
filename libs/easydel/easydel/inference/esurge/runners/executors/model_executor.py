@@ -12,58 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Model-step compilation/execution for eSurge.
-
-This module isolates the model forward pass (KV-cache update + logits/hidden-states)
-from the rest of the execution manager. The ModelStepExecutor is responsible for
-building and caching compiled variants of the model step for different token/batch
-bucket combinations.
-
-The model step performs:
-    1. Reconstruct the full model from split graph components
-    2. Prepare cache metadata for paged attention
-    3. Execute the transformer forward pass with paged KV cache
-    4. Extract hidden states and compute logits for sampling positions
-    5. Return updated KV cache and outputs
-
-This separation from the execution manager allows:
-    - Independent optimization of the model forward pass
-    - Cleaner caching strategy with well-defined keys
-    - Easier testing and profiling of model execution
-    - Support for different model architectures via the graphdef
-
-Classes:
-    ModelStepExecutor: Manages compilation, caching, and execution of the
-        model forward pass function.
-
-Example:
-    >>> executor = ModelStepExecutor(
-    ...     model=model,
-    ...     mesh=mesh,
-    ...     metadata=cache_config,
-    ...     kv_pages_template=kv_cache,
-    ...     graphstate_template=graphstate,
-    ...     graphother_template=graphother,
-    ...     max_num_reqs=32,
-    ...     graphdef=graphdef,
-    ...     empty_sharding=sharding,
-    ...     use_aot_forward=True,
-    ... )
-    >>>
-    >>> # Compile for expected configurations
-    >>> executor.compile(
-    ...     num_tokens=256,
-    ...     padded_num_reqs=16,
-    ...     graphdef=graphdef,
-    ...     graphstate=graphstate,
-    ...     graphother=graphother,
-    ...     inputs=dummy_inputs,
-    ... )
-    >>>
-    >>> # Execute model step
-    >>> model_fn = executor.get_compiled(num_tokens=256, padded_num_reqs=16)
-    >>> outputs = model_fn(graphstate, graphother, kv_pages, batch_metadata)
-"""
+"""Model-step compilation, caching, and execution for eSurge (SPMD and MPMD PP)."""
 
 from __future__ import annotations
 
@@ -107,106 +56,56 @@ if tp.TYPE_CHECKING:
     from easydel.infra import EasyDeLBaseModule
     from easydel.infra.etils import MpMdSchedulers
 
-
 _MAX_RELAYOUT_SHARED_BYTES = 256 * 1024**2
-"""Per-device budget for graph-argument leaves copied into the layout the decode program prefers.
-
-Leaves the executor owns (stacked :class:`StatePacker` groups) are relayouted in place of their old buffer; leaves
-shared with the model state (passthrough leaves) coexist with the model's copy, so only those count against this budget.
-"""
-
 DECODE_LAYOUT_MAX_TOKENS_PER_REQ = 4
-"""Largest token bucket, in slots per request-bucket slot, whose general SPMD model step traces under the decode layout.
-
-The decode layout (:func:`~easydel.infra.sharding.decode_mode_specs`) keeps the residual stream replicated over the
-tensor axis, which removes per-layer collectives and pays off while a step carries few tokens per request; it changes
-sharding only, so every row shape (decode, prefill chunk, verify window) runs under it. Measured on 16 TPU v5p chips
-(GLM-5.3-Flash W8A8 at ep4 x tp4, request bucket 32) on compile-shaped inputs, general program against its
-decode-layout twin: 32.57 / 28.63 ms at 64 tokens, 38.55 / 35.37 at 128, 45.21 / 45.00 at 256 and 57.85 / 66.09 at
-512. Pairs up to this ratio therefore trace their one program under the decode layout (mixed steps with a short prefill
-chunk and speculative verify windows run it too); larger pairs keep the general layout and get a pure-decode twin only
-where a pure-decode window lands on them (see ``CompileOrchestrator._decode_layout_pairs``). A pair within the ratio gets
-that twin too when tracing its general program asked whether every row holds at most one token
-(:func:`~easydel.infra.sharding.inference_mode_single_token_rows`): the twin is traced under that promise.
-"""
-
-
-def traces_decode_layout(num_tokens: int, padded_num_reqs: int) -> bool:
-    """Whether the general SPMD model step of a bucket pair traces under the decode layout.
-
-    Args:
-        num_tokens: Token bucket.
-        padded_num_reqs: Request bucket.
-
-    Returns:
-        ``True`` when ``num_tokens <= DECODE_LAYOUT_MAX_TOKENS_PER_REQ * padded_num_reqs``.
-    """
-    return int(num_tokens) <= DECODE_LAYOUT_MAX_TOKENS_PER_REQ * int(padded_num_reqs)
-
-
 _RECURRENT_LAYER_TYPES = frozenset(
     {"linear_attention", "kda_linear_attention", "parallel_hybrid", "hybrid", "hybrid_sliding"}
 )
 
 
-def resolve_serving_vocab_size(config_or_model: tp.Any) -> int:
-    """Resolve the effective output vocabulary width for eSurge serving.
+def traces_decode_layout(num_tokens: int, padded_num_reqs: int) -> bool:
+    """Whether the general SPMD model step of ``(num_tokens, padded_num_reqs)`` traces under decode layout."""
+    return int(num_tokens) <= DECODE_LAYOUT_MAX_TOKENS_PER_REQ * int(padded_num_reqs)
 
-    Matches :func:`easydel.infra.loss_utils._resolve_module_vocab_size` so
-    sampler buffers, penalty tables, and AOT compilation agree with the
-    model's LM head output width:
 
-    1. ``total_vocab_size`` (joint multimodal/auxiliary output vocabulary)
-    2. ``unpadded_vocab_size`` (unpadded LM head narrower than padded embeddings)
-    3. ``vocab_size`` (standard vocabulary width)
-
-    Args:
-        config_or_model: Either an :class:`EasyDeLBaseModule` or a config object.
-
-    Returns:
-        Positive integer vocabulary width emitted by the LM head.
-
-    Raises:
-        AttributeError: If no positive vocabulary width can be resolved.
-    """
+def _iter_model_configs(config_or_model: tp.Any) -> list[tp.Any]:
+    """Return ``[root_config, *nested_text_configs]`` without duplicates or ``None`` entries."""
     config = getattr(config_or_model, "config", config_or_model)
-    module = config_or_model if hasattr(config_or_model, "config") else None
-
-    nested_text_configs: list[tp.Any] = []
-    if config is not None:
-        get_text_config = getattr(config, "get_text_config", None)
-        if callable(get_text_config):
-            try:
-                nested_text_configs.append(get_text_config())
-            except TypeError:
-                nested_text_configs.append(get_text_config(True))
-            except Exception:
-                pass
-        text_cfg = getattr(config, "text_config", None)
-        if text_cfg is not None and text_cfg not in nested_text_configs:
-            nested_text_configs.append(text_cfg)
-
-    candidates: list[tp.Any] = [
-        getattr(config, "total_vocab_size", None),
-        *(getattr(tc, "total_vocab_size", None) for tc in nested_text_configs),
-        getattr(config, "unpadded_vocab_size", None),
-        getattr(module, "unpadded_vocab_size", None) if module is not None else None,
-        *(getattr(tc, "unpadded_vocab_size", None) for tc in nested_text_configs),
-        getattr(config, "vocab_size", None),
-        getattr(module, "vocab_size", None) if module is not None else None,
-        *(getattr(tc, "vocab_size", None) for tc in nested_text_configs),
-    ]
-
-    for candidate in candidates:
-        if candidate is None:
-            continue
+    if config is None:
+        return []
+    configs: list[tp.Any] = [config]
+    get_text_config = getattr(config, "get_text_config", None)
+    if callable(get_text_config):
         try:
-            value = int(candidate)
-        except (TypeError, ValueError):
-            continue
-        if value > 0:
-            return value
+            tc = get_text_config()
+        except TypeError:
+            tc = get_text_config(True)
+        except Exception:
+            tc = None
+        if tc is not None and tc not in configs:
+            configs.append(tc)
+    text_cfg = getattr(config, "text_config", None)
+    if text_cfg is not None and text_cfg not in configs:
+        configs.append(text_cfg)
+    return configs
 
+
+def resolve_serving_vocab_size(config_or_model: tp.Any) -> int:
+    """Resolve LM-head output vocabulary width (``total_vocab_size`` > ``unpadded_vocab_size`` > ``vocab_size``)."""
+    configs = _iter_model_configs(config_or_model)
+    module = config_or_model if hasattr(config_or_model, "config") else None
+    root, nested = (configs[0] if configs else None), configs[1:]
+    for attr, include_module in (("total_vocab_size", False), ("unpadded_vocab_size", True), ("vocab_size", True)):
+        for src in (root, *((module,) if include_module and module is not None else ()), *nested):
+            candidate = getattr(src, attr, None)
+            if candidate is None:
+                continue
+            try:
+                value = int(candidate)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
     raise AttributeError(
         f"Could not resolve serving vocabulary size from {type(config_or_model).__name__}; "
         "expected one of `total_vocab_size`, `unpadded_vocab_size`, or `vocab_size`."
@@ -214,53 +113,20 @@ def resolve_serving_vocab_size(config_or_model: tp.Any) -> int:
 
 
 def resolve_lm_logit_postprocess(model: "EasyDeLBaseModule") -> tp.Callable[[jax.Array], jax.Array] | None:
-    """Resolve the model's final logit post-processing for stage-local LM heads.
-
-    The split pipeline-parallel LM-head executables only hold the exported
-    projection module, so they cannot call ``model.compute_lm_logits``. Models
-    whose ``compute_lm_logits`` applies extra logic on top of the projection
-    expose it through an optional ``get_lm_logit_postprocess()`` method returning
-    a *pure* ``logits -> logits`` callable (it must close over scalars or
-    parameter-free modules only, never over large arrays). That hook is
-    authoritative. Models without the hook have no extra post-processing;
-    configuration attributes alone cannot specify the family's transform order.
-
-    Args:
-        model: Live bound model.
-
-    Returns:
-        A ``logits -> logits`` callable, or ``None`` when no post-processing applies.
-    """
+    """Return the model's authoritative ``get_lm_logit_postprocess()`` callable, or ``None``."""
     hook = getattr(model, "get_lm_logit_postprocess", None)
-    if callable(hook):
-        return hook()
-    return None
+    return hook() if callable(hook) else None
 
 
 def resolve_model_logits_dtype(model: "EasyDeLBaseModule") -> jnp.dtype:
-    """Resolve the output dtype of ``model``'s LM logits for AOT sampler compilation.
-
-    Models whose ``get_lm_logit_postprocess()`` promotes logits (for example,
-    float32 softcapping on Inkling 2) emit logits in a wider dtype than
-    ``model.dtype``. Inferring the post-processed dtype via zero-compute
-    :func:`jax.eval_shape` keeps AOT sampler and compaction programs aligned
-    with the model step without executing any accelerator computation.
-
-    Args:
-        model: Live bound model.
-
-    Returns:
-        ``jnp.dtype`` of the logits returned by the model step.
-    """
+    """Infer LM-head output dtype (accounting for post-processing promotion) via zero-compute ``eval_shape``."""
     explicit = getattr(model, "lm_logits_dtype", None)
     if explicit is not None:
         return jnp.dtype(explicit)
-
     base_dtype = jnp.dtype(getattr(model, "dtype", jnp.bfloat16))
     postprocess = resolve_lm_logit_postprocess(model)
     if postprocess is None:
         return base_dtype
-
     for shape in ((1, 1), (1,)):
         try:
             inferred = jax.eval_shape(postprocess, jax.ShapeDtypeStruct(shape, base_dtype))
@@ -270,6 +136,39 @@ def resolve_model_logits_dtype(model: "EasyDeLBaseModule") -> jnp.dtype:
         except Exception:
             continue
     return base_dtype
+
+
+def _projection_dim(projection: tp.Any, attr: str, shape_idx: int) -> int | None:
+    """Resolve an input/output width from a projection attribute or its 2D weight shape."""
+    dim = getattr(projection, attr, None)
+    if dim is None:
+        shape = getattr(getattr(getattr(projection, "weight", None), "value", None), "shape", ())
+        if len(shape) == 2:
+            dim = shape[shape_idx]
+    return dim
+
+
+def _vocab_sharded_argmax(logits: jax.Array, jax_mesh: tp.Any, tp_vocab_axis: str) -> jax.Array:
+    """Compute global argmax over vocab-sharded logits via one packed uint32 all-gather."""
+
+    def _local(local_logits: jax.Array) -> jax.Array:
+        local_v = int(local_logits.shape[-1])
+        local_idx = jnp.argmax(local_logits, axis=-1).astype(jnp.int32)
+        local_max = jnp.take_along_axis(local_logits, local_idx[:, None], axis=-1)[:, 0].astype(jnp.float32)
+        global_idx = local_idx + jax.lax.axis_index(tp_vocab_axis).astype(jnp.int32) * local_v
+        packed = jnp.stack([jax.lax.bitcast_convert_type(local_max, jnp.uint32), global_idx.astype(jnp.uint32)], axis=1)
+        all_packed = jax.lax.all_gather(packed, tp_vocab_axis, axis=1, tiled=True)
+        all_max = jax.lax.bitcast_convert_type(all_packed[:, 0::2], jnp.float32)
+        all_idx = all_packed[:, 1::2].astype(jnp.int32)
+        return jnp.take_along_axis(all_idx, jnp.argmax(all_max, axis=1)[:, None], axis=1)[:, 0]
+
+    return jax.shard_map(
+        _local,
+        mesh=jax_mesh,
+        in_specs=PartitionSpec(None, tp_vocab_axis),
+        out_specs=PartitionSpec(),
+        check_vma=False,
+    )(logits)
 
 
 def _project_stage_lm_head(
@@ -282,41 +181,20 @@ def _project_stage_lm_head(
     scope: str,
     tied_precision: tp.Any = None,
 ) -> jax.Array:
-    """Project hidden rows through the exported stage-local LM head and post-process.
-
-    Shared by the split ``compile_lm_head`` and ``get_pipeline_lm_head`` jits so the
-    tied/untied projection and the logit post-processing live in one place.
-
-    Args:
-        lm_head_graphdef: Graph definition of the exported projection module.
-        head_state: State of the exported projection module.
-        hidden: ``[rows, hidden_dim]`` hidden rows.
-        uses_tied_projection: Whether the projection is the tied embedding.
-        postprocess: Optional ``logits -> logits`` callable.
-        scope: ``jax.named_scope`` prefix for the emitted sub-scopes.
-        tied_precision: Matmul precision of the model's own tied LM head, so the
-            split tied projection matches the full forward path numerically.
-
-    Returns:
-        ``[rows, vocab]`` logits.
-    """
+    """Project hidden rows through the exported stage-local LM head and apply optional post-processing."""
     with jax.named_scope(f"{scope}/project"):
         projection = spx.bind(lm_head_graphdef, head_state)
         if uses_tied_projection:
             attend = getattr(projection, "attend", None)
             if attend is None:
-                weight = projection.weight.value
-                logits = jnp.dot(hidden, weight.T, precision=tied_precision)
+                logits = jnp.dot(hidden, projection.weight.value.T, precision=tied_precision)
             elif "precision" in inspect.signature(attend).parameters:
                 logits = attend(hidden, precision=tied_precision)
             else:
                 logits = attend(hidden)
         else:
             native_forward = getattr(projection, "native_forward", None)
-            if native_forward is None:
-                logits = projection(hidden)
-            else:
-                logits = native_forward(hidden)
+            logits = projection(hidden) if native_forward is None else native_forward(hidden)
     with jax.named_scope(f"{scope}/logit_postprocess"):
         if postprocess is not None:
             logits = postprocess(logits)
@@ -324,43 +202,7 @@ def _project_stage_lm_head(
 
 
 class ModelStepExecutor:
-    """Compile, cache, and execute the model forward step.
-
-    The ModelStepExecutor manages compilation and execution of the model
-    forward pass, which computes hidden states and logits while updating
-    the paged KV cache. It retains compiled function variants for different
-    input dimensions until the cache is explicitly cleared.
-
-    The executor separates graph definition (static model structure) from
-    graph state (weights) and graph other (auxiliary data), allowing weight
-    updates without recompilation.
-
-    Attributes:
-        model (EasyDeLBaseModule): The EasyDeL model instance.
-        mesh (Any): JAX sharding mesh for distributed execution.
-        metadata (RaggedPagesCacheConfig | UnifiedAttentionCacheConfig):
-            KV cache configuration.
-        max_num_reqs (int): Maximum number of concurrent requests.
-        graphdef (Any): Model graph definition (static structure).
-        use_aot_forward (bool): Whether to use AOT compilation.
-
-    Example:
-        >>> executor = ModelStepExecutor(
-        ...     model=model,
-        ...     mesh=mesh,
-        ...     metadata=cache_config,
-        ...     kv_pages_template=kv_cache,
-        ...     graphstate_template=graphstate,
-        ...     graphother_template=graphother,
-        ...     max_num_reqs=32,
-        ...     graphdef=graphdef,
-        ...     empty_sharding=sharding,
-        ...     use_aot_forward=True,
-        ... )
-        >>> outputs = executor.get_compiled(num_tokens=256, padded_num_reqs=16)(
-        ...     graphstate, graphother, kv_pages, batch_metadata
-        ... )
-    """
+    """Compile, cache, and execute SPMD and MPMD pipeline-parallel model steps."""
 
     supports_cache_groups = True
 
@@ -389,37 +231,8 @@ class ModelStepExecutor:
         cache_group_configs: tuple[RaggedPagesCacheConfig | UnifiedAttentionCacheConfig, ...] = (),
         layer_to_cache_group: tuple[int, ...] = (),
     ) -> None:
-        """Initialize the ModelStepExecutor.
-
-        Args:
-            model: The EasyDeL model instance.
-            mesh: JAX sharding mesh for distributed execution.
-            metadata: KV cache configuration (ragged pages or unified attention).
-            kv_pages_template: Template KV cache for shape/sharding inference.
-            graphstate_template: Template graph state for sharding inference.
-            graphother_template: Template graph other for sharding inference.
-            max_num_reqs: Maximum number of concurrent requests.
-            graphdef: Model graph definition (static structure).
-            empty_sharding: Default JAX sharding for replicated arrays.
-            use_aot_forward: If True, use AOT compilation via lower().compile().
-                If False, use JIT compilation on first call.
-            cache_capacity: Deprecated compatibility argument. Compiled
-                variants are retained until ``clear_cache()`` is called.
-            mpmd_scheduler: Optional ``spectrax.runtime.schedules.Schedule``
-                forwarded to ``spx.jit(schedule=...)`` when the mesh is MPMD.
-                ``None`` ⇒ forward-only marker-cluster MPMD path. Ignored on SPMD.
-            full_hidden_state_max_tokens: Fused SPMD model-step buckets at or
-                below this token count return all token hidden rows rather than
-                only sampled rows. Speculative verification uses this for tiny
-                draft windows while larger prompt buckets keep compact outputs.
-            slot_indexed_state: If True (requests own pooled state slots: compressed-window caches and recurrent
-                layers that declare the eSurge slot contract), the compiled steps thread
-                ``recurrent_state_indices`` from the batch metadata into the model's cache metadata even without
-                SPMD DP.
-            cache_group_configs: Independent pool configurations in runtime group
-                order, fixed before compilation. Empty preserves single-pool inputs.
-            layer_to_cache_group: Static model-layer to pool-index ownership mapping.
-        """
+        """Initialize compiled-step builders, leaf packers, caches, and optional PP stage runtime."""
+        del cache_capacity
         self.model = model
         self.mesh = mesh
         self.metadata = metadata
@@ -434,6 +247,7 @@ class ModelStepExecutor:
                 raise ValueError("Grouped cache configs require a valid layer_to_cache_group mapping")
         elif self.layer_to_cache_group:
             raise ValueError("layer_to_cache_group requires cache_group_configs")
+
         self._metadata_version = metadata.version
         self._use_slot_mapping = self._metadata_version == "v2"
         self._empty_sharding = empty_sharding
@@ -444,10 +258,7 @@ class ModelStepExecutor:
         self.pipeline_plan = pipeline_plan
         self.enable_spec_recurrent_commit = bool(enable_spec_recurrent_commit)
         self._slot_indexed_state = bool(slot_indexed_state)
-        # W > 1: every request owns W recurrent slots (speculative verify contract, see runners/slot_contract.py).
         self.recurrent_slot_group_size = max(1, int(recurrent_slot_group_size))
-        # DSpark speculative decoding: the fused SPMD model step returns ``concat([last_hidden, main_hidden])`` rows.
-        # Set by the runner before the first trace; read inside the traced step.
         self.main_hidden_enabled = False
         self._input_sharding = input_sharding if input_sharding is not None else empty_sharding
         self._flat_state_args = not self._uses_mpmd_mesh()
@@ -474,10 +285,9 @@ class ModelStepExecutor:
                     )
                     / 1024**2,
                 )
+
         self._runtime_graphstate_arg: tp.Any = graphstate_template
         self._runtime_graphother_arg: tp.Any = graphother_template
-        # Per flat graph argument: the ``Format`` the compiled programs expect, or ``None`` (default layout). ``None``
-        # for the whole attribute until the first SPMD model step is compiled (see ``_adopt_decode_graph_layouts``).
         self._graph_arg_formats: tuple[tuple[tp.Any, ...], tuple[tp.Any, ...]] | None = None
         self._graph_arg_formats_resolved = False
         self.set_runtime_graph_args(graphstate_template, graphother_template)
@@ -486,151 +296,74 @@ class ModelStepExecutor:
         )
         self._lm_head_uses_tied_projection = self._uses_tied_lm_head() if self._uses_mpmd_mesh() else False
         self._lm_head_hidden_sharding_cache: dict[tuple[int, ...], NamedSharding | None] = {}
-        del cache_capacity
 
-        self._backbone_fn = self._build_backbone_fn(
+        step_templates = dict(
             kv_pages_template=kv_pages_template,
             graphstate_template=graphstate_template,
             graphother_template=graphother_template,
         )
-        # Separate spx.jit instance for decode-layout traces: the plan/jit
-        # caches inside a jitted callable key on shape signatures only, so a
-        # single shared fn would serve whichever layout compiled FIRST to
-        # both variants (decode_mode_specs would silently no-op on the plan-
-        # cache hit). Two instances give the two layouts disjoint caches.
-        self._backbone_fn_decode = self._build_backbone_fn(
-            kv_pages_template=kv_pages_template,
-            graphstate_template=graphstate_template,
-            graphother_template=graphother_template,
-        )
-        self._model_step_fn = (
-            None
+        # Disjoint jit instances keep standard and decode-layout trace caches separate.
+        self._backbone_fn, self._backbone_fn_decode = (self._build_backbone_fn(**step_templates) for _ in range(2))
+        self._model_step_fn, self._model_step_fn_decode = (
+            (None, None)
             if self._uses_mpmd_mesh()
-            else self._build_model_step_fn(
-                kv_pages_template=kv_pages_template,
-                graphstate_template=graphstate_template,
-                graphother_template=graphother_template,
-            )
-        )
-        # Pure-decode twin of ``_model_step_fn`` (decode layout and the single-token promise, ``single_token_rows``):
-        # for pairs whose general program keeps the general layout (``traces_decode_layout`` is False) but serve
-        # pure-decode windows (a token-bucket floor far above the request bucket), and for pairs whose general trace
-        # asked for the promise. A separate jit keeps its trace cache disjoint from the general program of the same
-        # shapes, as for ``_backbone_fn_decode``.
-        self._model_step_fn_decode = (
-            None
-            if self._uses_mpmd_mesh()
-            else self._build_model_step_fn(
-                kv_pages_template=kv_pages_template,
-                graphstate_template=graphstate_template,
-                graphother_template=graphother_template,
-            )
+            else tuple(self._build_model_step_fn(**step_templates) for _ in range(2))
         )
         self._can_fuse_pipeline_model_step = (
             self._uses_mpmd_mesh()
             and not self._lm_head_uses_tied_projection
             and not self._model_uses_hybrid_linear_attention()
         )
-        self._pipeline_model_step_templates: tuple[tp.Any, tp.Any, tp.Any] = (
-            self._resolve_sharding_structure(kv_pages_template),
-            self._resolve_sharding_structure(graphstate_template),
-            self._resolve_sharding_structure(graphother_template),
+        self._pipeline_model_step_templates: tuple[tp.Any, tp.Any, tp.Any] = tuple(
+            self._resolve_sharding_structure(t) for t in (kv_pages_template, graphstate_template, graphother_template)
         )
         self._weight_generation: int = 0
         self._lm_head_fn = self._build_lm_head_fn(
-            graphstate_template=graphstate_template,
-            graphother_template=graphother_template,
+            graphstate_template=graphstate_template, graphother_template=graphother_template
         )
-        # Backbone cache: keyed by (num_tokens, "backbone", mode, use_pipeline_runtime)
         self._backbone_cache: OrderedDict[tuple[int, str, str, bool], tp.Any] = OrderedDict()
-        # LM-head cache: keyed by (padded_num_reqs, "lm_head", mode)
         self._lm_head_cache: OrderedDict[tuple[int, str, str], tp.Any] = OrderedDict()
         self._pipeline_model_step_fn_cache: OrderedDict[tuple[int, str], tp.Any] = OrderedDict()
         self._pipeline_lm_head_cache: OrderedDict[tuple[int, tuple[int, ...], tuple[int, ...], str, str], tp.Any] = (
             OrderedDict()
         )
-        # Legacy combined cache (kept for backward compat with tests)
         self._cache: OrderedDict[tuple[int, int, str, str], tp.Any] = OrderedDict()
-        # (num_tokens, padded_num_reqs) pairs whose general SPMD trace asked for the single-token promise. A property
-        # of the model's code, so it survives ``clear_cache`` (a later lowering may reuse the trace and not ask again).
         self._single_token_pairs: set[tuple[int, int]] = set()
         self._pipeline_kv_carry_map_cache: dict[tuple[int, tuple[tp.Hashable, ...]], dict[int, dict[int, int]]] = {}
         self._lm_head_graphdef: tp.Any | None = None
         self._lm_head_state: tp.Any | None = None
         self._lm_head_postprocess: tp.Callable[[jax.Array], jax.Array] | None = None
         if self._uses_mpmd_mesh():
-            self.refresh_lm_head_state(
-                graphdef=graphdef,
-                graphstate=graphstate_template,
-                graphother=graphother_template,
-            )
+            self.refresh_lm_head_state(graphdef=graphdef, graphstate=graphstate_template, graphother=graphother_template)
 
     def set_runtime_graph_args(self, graphstate: tp.Any, graphother: tp.Any) -> None:
-        """Cache the graph-state call arguments used on every decode step.
-
-        Pre-flattens the graph state to a tuple of leaves when the executor
-        runs on SPMD (so the hot-path call into the compiled jit does not pay
-        the per-step pytree traversal cost), then packs same-(shape, dtype,
-        sharding) leaf groups into stacked buffers via :class:`StatePacker`
-        so the per-leaf dispatch cost shrinks with the argument count. On
-        MPMD the original pytrees are kept because SpectraX's stage-aware
-        dispatch wants the nested structure.
-
-        Args:
-            graphstate: Live mutable parameter pytree.
-            graphother: Live auxiliary buffer pytree.
-        """
-        if self._flat_state_args:
-            gs_leaves, gs_treedef = jax.tree_util.tree_flatten(graphstate)
-            go_leaves, go_treedef = jax.tree_util.tree_flatten(graphother)
-            # The StatePacker's leaf grouping was computed from the template
-            # pytrees at construction; a structurally different pytree would
-            # silently pack leaves into the wrong stacked buffers. Fail loud.
-            if gs_treedef != self._graphstate_treedef or go_treedef != self._graphother_treedef:
-                raise ValueError(
-                    "set_runtime_graph_args received graph pytrees whose treedef does not match the "
-                    "templates this executor's StatePacker was built from "
-                    f"(graphstate match={gs_treedef == self._graphstate_treedef}, "
-                    f"graphother match={go_treedef == self._graphother_treedef}). "
-                    "Rebuild the executor when the model graph structure changes."
-                )
-            gs_leaves = tuple(gs_leaves)
-            go_leaves = tuple(go_leaves)
-            self._runtime_graphstate_arg = (
-                self._graphstate_packer.pack(gs_leaves) if self._graphstate_packer is not None else gs_leaves
-            )
-            self._runtime_graphother_arg = (
-                self._graphother_packer.pack(go_leaves) if self._graphother_packer is not None else go_leaves
-            )
-            self._runtime_graphstate_arg, self._runtime_graphother_arg = self._apply_graph_arg_formats(
-                self._runtime_graphstate_arg, self._runtime_graphother_arg
-            )
-            self._packed_source_leaves = (gs_leaves, go_leaves)
-        else:
+        """Cache hot-path graph-state call arguments (flattened/packed on SPMD, nested on MPMD)."""
+        if not self._flat_state_args:
             self._runtime_graphstate_arg = graphstate
             self._runtime_graphother_arg = graphother
+            return
+        gs_leaves, gs_treedef = jax.tree_util.tree_flatten(graphstate)
+        go_leaves, go_treedef = jax.tree_util.tree_flatten(graphother)
+        if gs_treedef != self._graphstate_treedef or go_treedef != self._graphother_treedef:
+            raise ValueError(
+                "set_runtime_graph_args received graph pytrees whose treedef does not match the "
+                "templates this executor's StatePacker was built from "
+                f"(graphstate match={gs_treedef == self._graphstate_treedef}, "
+                f"graphother match={go_treedef == self._graphother_treedef}). "
+                "Rebuild the executor when the model graph structure changes."
+            )
+        gs_leaves, go_leaves = tuple(gs_leaves), tuple(go_leaves)
+        gs_arg = self._graphstate_packer.pack(gs_leaves) if self._graphstate_packer is not None else gs_leaves
+        go_arg = self._graphother_packer.pack(go_leaves) if self._graphother_packer is not None else go_leaves
+        self._runtime_graphstate_arg, self._runtime_graphother_arg = self._apply_graph_arg_formats(gs_arg, go_arg)
+        self._packed_source_leaves = (gs_leaves, go_leaves)
 
     def runtime_graph_args(self) -> tuple[tp.Any, tp.Any]:
         """Return cached graph-state arguments for hot-path dispatch."""
         return self._runtime_graphstate_arg, self._runtime_graphother_arg
 
     def _graph_call_args(self, graphstate: tp.Any, graphother: tp.Any) -> tuple[tp.Any, tp.Any]:
-        """Convert graph pytrees into the compiled-call argument form.
-
-        On SPMD this is the flat leaf tuple, packed by the executor's
-        :class:`StatePacker` when one is active — so compile-time lowering
-        sees the same avals the packed runtime arguments carry. When the
-        pytrees are leaf-identical to the last :meth:`set_runtime_graph_args`
-        state, the cached packed tuples are reused instead of re-stacking on
-        device.
-
-        Args:
-            graphstate: Parameter pytree to convert.
-            graphother: Auxiliary pytree to convert.
-
-        Returns:
-            ``(graphstate_arg, graphother_arg)`` in compiled-call form.
-        """
+        """Convert graph pytrees into compiled-call form, reusing cached packed buffers when leaf-identical."""
         if not self._flat_state_args:
             return graphstate, graphother
         gs_leaves = tuple(jax.tree_util.tree_leaves(graphstate))
@@ -649,29 +382,17 @@ class ModelStepExecutor:
         return self._apply_graph_arg_formats(gs_arg, go_arg)
 
     def _apply_graph_arg_formats(self, gs_arg: tp.Any, go_arg: tp.Any) -> tuple[tp.Any, tp.Any]:
-        """Place flat graph arguments in the layouts the compiled programs were built for.
-
-        Layouts never change values: this is a device copy into another physical layout, done when the graph state
-        is (re)bound, so the compiled programs do not re-copy those weights on every call.
-
-        Args:
-            gs_arg: Flat (possibly packed) graphstate argument tuple.
-            go_arg: Flat (possibly packed) graphother argument tuple.
-
-        Returns:
-            ``(gs_arg, go_arg)`` with every leaf that has a recorded format placed in it.
-        """
+        """Place flat graph arguments into any adopted decode-program physical layouts."""
         if self._graph_arg_formats is None:
             return gs_arg, go_arg
         placed = []
         for arg, formats in zip((gs_arg, go_arg), self._graph_arg_formats, strict=True):
             leaves = list(arg)
             for idx, fmt in enumerate(formats):
-                if fmt is None:
-                    continue
-                current = getattr(leaves[idx], "format", None)
-                if current is None or current.layout != fmt.layout:
-                    leaves[idx] = jax.device_put(leaves[idx], fmt)
+                if fmt is not None:
+                    current = getattr(leaves[idx], "format", None)
+                    if current is None or current.layout != fmt.layout:
+                        leaves[idx] = jax.device_put(leaves[idx], fmt)
             placed.append(tuple(leaves))
         return placed[0], placed[1]
 
@@ -680,38 +401,17 @@ class ModelStepExecutor:
         auto_fn: tp.Callable[..., tp.Any],
         lower_args: tuple[tp.Any, ...],
     ) -> tp.Any | None:
-        """Compile the first (decode-layout) model step with free graph-argument layouts and adopt them.
-
-        Weights stored in the default row-major layout are re-laid out by a program that consumes them transposed
-        (e.g. a ``[rank, heads * dim]`` projection contracted on its leading axis) on EVERY call. Compiling the first
-        model step with ``Layout.AUTO`` graph arguments lets XLA pick the layouts that program wants; the arguments
-        are then stored in those layouts once, and every later program is compiled against the committed arrays, so
-        it follows them. Values are untouched (a layout is a physical arrangement of the same elements).
-
-        Args:
-            auto_fn: The model-step jit whose graph-argument ``in_shardings`` carry ``Layout.AUTO``.
-            lower_args: ``(graphdef, gs_arg, go_arg, kv_pages, metadata, padded_num_reqs)`` as for the plain jit.
-
-        Returns:
-            The compiled AUTO executable when every chosen layout was adopted (it can serve the bucket directly),
-            else ``None`` (the caller compiles the plain program against the adopted arguments).
-        """
+        """Compile the first decode step with ``Layout.AUTO`` graph inputs and adopt integer-leaf layouts."""
         graphdef, gs_arg, go_arg, *rest = lower_args
-
-        def _abstract(arg):
-            return jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=arg.sharding)
-
+        _abstract = lambda arg: jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=arg.sharding)  # noqa: E731
         compiled = auto_fn.lower(  # pyright: ignore[reportFunctionMemberAccess]
             graphdef, tuple(map(_abstract, gs_arg)), tuple(map(_abstract, go_arg)), *rest
         ).compile()
         arg_formats = compiled.input_formats[0]
         if len(arg_formats) < 2 or len(arg_formats[0]) != len(gs_arg) or len(arg_formats[1]) != len(go_arg):
             return None
-        budget = _MAX_RELAYOUT_SHARED_BYTES
-        all_adopted = True
-        over_budget = 0
-        adopted_bytes = 0
-        num_adopted = 0
+
+        budget, all_adopted, over_budget, adopted_bytes, num_adopted = _MAX_RELAYOUT_SHARED_BYTES, True, 0, 0, 0
         formats_out = []
         for arg, formats, packer in (
             (gs_arg, arg_formats[0], self._graphstate_packer),
@@ -720,17 +420,13 @@ class ModelStepExecutor:
             owned = len(packer.groups) if packer is not None else 0
             targets: list[tp.Any] = []
             for idx, (leaf, fmt) in enumerate(zip(arg, formats, strict=True)):
-                current = getattr(leaf, "format", None)
-                layout = getattr(fmt, "layout", None)
+                current, layout = getattr(leaf, "format", None), getattr(fmt, "layout", None)
                 if (
                     not isinstance(layout, Layout)
                     or current is None
                     or current.layout == layout
                     or not jnp.issubdtype(leaf.dtype, jnp.integer)
                 ):
-                    # Only integer leaves (quantized codes) are relaid: their consumers are integer dots whose
-                    # accumulation is exact in any order. A floating leaf in another layout can change the fusion
-                    # and the f32 accumulation order of its consumer, so it keeps the default layout.
                     if isinstance(layout, Layout) and current is not None and current.layout != layout:
                         all_adopted = False
                     targets.append(None)
@@ -746,6 +442,7 @@ class ModelStepExecutor:
                 num_adopted += 1
                 targets.append(Format(layout, leaf.sharding))
             formats_out.append(tuple(targets))
+
         self._graph_arg_formats = (formats_out[0], formats_out[1])
         if num_adopted:
             self._runtime_graphstate_arg, self._runtime_graphother_arg = self._apply_graph_arg_formats(
@@ -761,64 +458,37 @@ class ModelStepExecutor:
         return compiled if all_adopted else None
 
     def _uses_spmd_dp(self) -> bool:
-        """Return whether compiled model inputs use rank-major DP layout."""
+        """Whether compiled model inputs use rank-major DP layout."""
         return int(getattr(self.metadata, "data_parallel_size", 1)) > 1
 
     def _as_model_batch(self, flat: jax.Array) -> jax.Array:
-        """View a flat token buffer as the model batch expected by the active mode."""
+        """View a flat token buffer as ``[1, T, ...]`` or ``[dp, T / dp, ...]``."""
         if not self._uses_spmd_dp():
             return jnp.expand_dims(flat, 0)
         dp_size = int(getattr(self.metadata, "data_parallel_size", 1))
         return flat.reshape((dp_size, int(flat.shape[0]) // dp_size, *flat.shape[1:]))
 
     def _model_side_inputs(self, metadata: BatchMetadata) -> dict[str, tp.Any]:
-        """Batch model-declared per-token side inputs in the same layout as token IDs.
-
-        Rank-major DP views each ``[T, ...]`` payload as ``[dp, T / dp, ...]``;
-        the single-rank path retains the existing ``[1, T, ...]`` contract.
-        """
+        """Batch model-declared per-token side inputs identically to token IDs."""
         side = metadata.model_side_inputs
-        if not side:
-            return {}
-        return {name: self._as_model_batch(value) for name, value in side.items()}
+        return {name: self._as_model_batch(value) for name, value in side.items()} if side else {}
 
     def _flatten_model_hidden(self, hidden_states: jax.Array) -> jax.Array:
-        """Flatten model hidden states back to token-major rows."""
-        if not self._uses_spmd_dp():
-            return hidden_states.squeeze(0)
-        return hidden_states.reshape((-1, hidden_states.shape[-1]))
+        """Flatten model hidden states back to token-major rows ``[T, hidden]``."""
+        return hidden_states.reshape((-1, hidden_states.shape[-1])) if self._uses_spmd_dp() else hidden_states.squeeze(0)
 
     @property
     def _plain_recurrent_slots(self) -> bool:
-        """Whether non-DP steps thread the per-row recurrent slots into ``cache_metadata.recurrent_state_indices``.
-
-        True when requests own pooled state slots (compressed-window caches, recurrent layers that declare the slot
-        contract). Read through ``getattr`` so executors assembled without ``__init__`` (tests) keep working.
-        """
+        """Whether non-DP steps pass per-row pooled recurrent slots into ``cache_metadata``."""
         return bool(getattr(self, "_slot_indexed_state", False))
 
     def _build_cache_metadata(self, metadata: BatchMetadata, num_reqs_max_model_len: int) -> RaggedPagesMetadata:
-        """Build the per-step :class:`RaggedPagesMetadata` from packed batch metadata.
-
-        Shared by the backbone, fused PP and fused SPMD step builders so the
-        cache-metadata construction cannot drift between them.
-
-        Args:
-            metadata: Device-resident packed batch metadata for the step.
-            num_reqs_max_model_len: Request-row cap for the context/query arrays.
-
-        Returns:
-            The cache metadata consumed by the paged attention layers.
-        """
+        """Construct per-step :class:`RaggedPagesMetadata` from packed :class:`BatchMetadata`."""
         use_spmd_dp = self._uses_spmd_dp()
         spec_recurrent_commit = metadata.spec_recurrent_commit
         group = int(getattr(self, "recurrent_slot_group_size", 1) or 1)
         read_offset = commit_lens = None
         if group > 1 and spec_recurrent_commit is not None and not use_spmd_dp:
-            # Slot groups of W slots: the host ships, per row, the tokens covered by slot g after the request's last
-            # step (row 0 of the payload). A row reads slot g + o with o = (context before this step) - base, which is
-            # the drafts its previous verify step accepted; fresh rows read nothing (o = 0). Every short row captures
-            # its state after each token (commit length 1).
             rows = num_reqs_max_model_len
             qsl = metadata.query_start_loc[: rows + 1]
             before = metadata.seq_lens[:rows] - (qsl[1:] - qsl[:-1])
@@ -861,49 +531,25 @@ class ModelStepExecutor:
         *,
         scope: str,
     ) -> tuple[dict[str, tp.Any], jax.Array, dict[str, tp.Any]]:
-        """Assemble the model-forward inputs shared by every compiled step builder.
-
-        Builds the external side inputs (model side inputs, vision pixel values,
-        DeepStack embeds), resolves the position ids (mrope vs. flat) and the
-        token/embedding inputs (optionally overriding embeddings with the
-        prefill-embed rows).
-
-        Args:
-            model: Bound model (used to compute embeddings for prefill overrides).
-            metadata: Device-resident packed batch metadata for the step.
-            scope: ``jax.named_scope`` prefix; the embedding preparation runs in
-                ``<scope>/prepare_inputs``.
-
-        Returns:
-            ``(model_inputs, position_ids, external_inputs)``.
-
-        Raises:
-            ValueError: If ``deepstack_visual_embeds`` is set without ``visual_pos_masks``.
-        """
+        """Assemble ``(model_inputs, position_ids, external_inputs)`` for a compiled forward pass."""
         external_inputs: dict[str, tp.Any] = self._model_side_inputs(metadata)
         if metadata.pixel_values is not None or metadata.pixel_values_videos is not None:
             external_inputs.update(
-                dict(
-                    pixel_values=metadata.pixel_values,
-                    image_grid_thw=metadata.image_grid_thw,
-                    pixel_values_videos=metadata.pixel_values_videos,
-                    video_grid_thw=metadata.video_grid_thw,
-                )
+                pixel_values=metadata.pixel_values,
+                image_grid_thw=metadata.image_grid_thw,
+                pixel_values_videos=metadata.pixel_values_videos,
+                video_grid_thw=metadata.video_grid_thw,
             )
         if metadata.deepstack_visual_embeds is not None:
             if metadata.visual_pos_masks is None:
                 raise ValueError("`visual_pos_masks` must be provided when `deepstack_visual_embeds` is set.")
             external_inputs.update(
-                dict(
-                    visual_pos_masks=self._as_model_batch(metadata.visual_pos_masks),
-                    deepstack_visual_embeds=list(metadata.deepstack_visual_embeds),
-                )
+                visual_pos_masks=self._as_model_batch(metadata.visual_pos_masks),
+                deepstack_visual_embeds=list(metadata.deepstack_visual_embeds),
             )
 
         input_ids_view = metadata.model_input_ids
-        use_prefill_embeds = metadata.prefill_embeds is not None and metadata.prefill_embeds_mask is not None
         if metadata.mrope_position_ids is not None:
-            # mRoPE keeps its coordinate axis first: [3, T] -> [3, dp, T / dp].
             positions = metadata.mrope_position_ids
             dp_size = int(getattr(self.metadata, "data_parallel_size", 1))
             position_ids = positions.reshape((positions.shape[0], dp_size, positions.shape[1] // dp_size))
@@ -911,14 +557,15 @@ class ModelStepExecutor:
             position_ids = self._as_model_batch(metadata.position_ids_buf)
 
         with jax.named_scope(f"{scope}/prepare_inputs"):
-            model_inputs: dict[str, tp.Any]
-            if use_prefill_embeds:
+            if metadata.prefill_embeds is not None and metadata.prefill_embeds_mask is not None:
                 batched_input_ids = self._as_model_batch(input_ids_view)
                 base_embeds = model.compute_embedding(batched_input_ids)
                 override = self._as_model_batch(metadata.prefill_embeds).astype(base_embeds.dtype)
                 mask = self._as_model_batch(metadata.prefill_embeds_mask)[..., None]
-                inputs_embeds = jnp.where(mask, override, base_embeds)
-                model_inputs = {"input_ids": None, "inputs_embeds": inputs_embeds}
+                model_inputs: dict[str, tp.Any] = {
+                    "input_ids": None,
+                    "inputs_embeds": jnp.where(mask, override, base_embeds),
+                }
                 token_id_kwarg = getattr(model, "_esurge_prefill_embeds_token_id_kwarg", None)
                 if token_id_kwarg and token_id_kwarg not in external_inputs:
                     external_inputs[token_id_kwarg] = batched_input_ids
@@ -926,8 +573,46 @@ class ModelStepExecutor:
                 model_inputs = {"input_ids": self._as_model_batch(input_ids_view)}
         return model_inputs, position_ids, external_inputs
 
+    def _unpack_and_bind(self, graphdef: tp.Any, graphstate: tp.Any, graphother: tp.Any) -> "EasyDeLBaseModule":
+        """Unpack/unflatten SPMD flat state args if enabled and bind ``graphdef`` to merged state."""
+        if self._flat_state_args:
+            if self._graphstate_packer is not None:
+                graphstate = self._graphstate_packer.unpack(graphstate)
+            if self._graphother_packer is not None:
+                graphother = self._graphother_packer.unpack(graphother)
+            graphstate = jax.tree_util.tree_unflatten(self._graphstate_treedef, graphstate)
+            graphother = jax.tree_util.tree_unflatten(self._graphother_treedef, graphother)
+        return spx.bind(graphdef, graphstate.merge(graphother, copy=False))
+
+    def _run_model_backbone(
+        self,
+        model: "EasyDeLBaseModule",
+        kv_pages: HybridCache | RaggedPagesCache | UnifiedAttentionCache,
+        metadata: BatchMetadata,
+        *,
+        num_reqs_max_model_len: int,
+        scope: str,
+        extra_external: dict[str, tp.Any] | None = None,
+    ) -> tp.Any:
+        """Build cache/call inputs and run the transformer backbone with ``apply_lm_head=False``."""
+        with jax.named_scope(f"{scope}/cache_metadata"):
+            cache_metadata = self._build_cache_metadata(metadata, num_reqs_max_model_len)
+        model_inputs, position_ids, external_inputs = self._prepare_model_call(model, metadata, scope=scope)
+        if extra_external:
+            external_inputs.update(extra_external)
+        with jax.named_scope(f"{scope}/model_forward"):
+            with set_inference_mode():
+                return model(
+                    **model_inputs,
+                    position_ids=position_ids,
+                    past_key_values=kv_pages,
+                    cache_metadata=cache_metadata,
+                    apply_lm_head=False,
+                    **external_inputs,
+                )
+
     def clear_runtime_graph_args(self) -> None:
-        """Drop cached graph-state call arguments, exported LM-head state, and PP prepare cache."""
+        """Drop cached graph arguments, exported LM-head state, and PP prepare cache."""
         self._runtime_graphstate_arg = None
         self._runtime_graphother_arg = None
         self._packed_source_leaves = None
@@ -939,88 +624,48 @@ class ModelStepExecutor:
             pipeline_runtime.clear_prepare_cache()
 
     def _graph_arg_sharding(self, state: tp.Any, packer: StatePacker | None = None) -> tp.Any:
-        """Resolve the in-shardings tuple for a graph-state argument.
-
-        Honors :attr:`_flat_state_args`: on SPMD the model state is passed as
-        a flat tuple of leaves so the compiled jit's ``in_shardings`` must be
-        a matching flat tuple — mapped through ``packer`` onto the packed
-        argument order when leaf packing is active. On MPMD the original
-        nested pytree shape is kept so SpectraX's stage-aware placement can
-        match the leaves.
-
-        Args:
-            state: Graph state or other pytree whose sharding structure is
-                being extracted.
-            packer: Active :class:`StatePacker` for this state, or ``None``
-                when its leaves are passed unpacked.
-
-        Returns:
-            A flat tuple of leaf shardings (SPMD path, packed order when
-            ``packer`` is given), the nested sharding tree (MPMD path), or
-            ``None`` when leaf counts cannot be aligned.
-        """
+        """Resolve ``in_shardings`` for a graph-state arg (packed flat tuple on SPMD, nested on MPMD)."""
         sharding = spx.extract_sharding_structure(state, mesh=self.mesh)
-        if self._flat_state_args:
-            state_leaves = tuple(jax.tree_util.tree_leaves(state))
-            sharding_leaves = tuple(jax.tree_util.tree_leaves(sharding))
-            if len(sharding_leaves) != len(state_leaves):
-                return None
-            if packer is not None:
-                return packer.packed_shardings(sharding_leaves)
-            return sharding_leaves
-        return sharding
+        if not self._flat_state_args:
+            return sharding
+        state_leaves = tuple(jax.tree_util.tree_leaves(state))
+        sharding_leaves = tuple(jax.tree_util.tree_leaves(sharding))
+        if len(sharding_leaves) != len(state_leaves):
+            return None
+        return packer.packed_shardings(sharding_leaves) if packer is not None else sharding_leaves
 
     @property
     def pipeline_runtime(self) -> PipelineStageRuntime | None:
-        """Resident SpectraX PP runtime used by the MPMD backbone path.
-
-        ``None`` means this executor is running either SPMD or the direct
-        ``sxjit`` MPMD dispatcher. eSurge uses the property instead of reaching
-        into ``_pipeline_runtime`` so the ownership boundary is clear: this
-        class owns compiled model functions and the optional resident runtime.
-        """
+        """Resident SpectraX PP runtime for MPMD execution, or ``None``."""
         return self._pipeline_runtime
 
     @property
     def supports_pipeline_model_step(self) -> bool:
-        """Whether this MPMD executor can fuse backbone gather + LM head.
-
-        The fused PP model step is intentionally disabled for tied LM-head
-        models because the projection weights live with the embedding stage,
-        not the final transformer stage. It is also disabled for hybrid
-        linear-attention checkpoints because those models currently need the
-        split PP backbone + stage-local LM-head path to keep TPU continuations
-        valid across linear-attention cache updates. Callers use this property
-        to avoid repeatedly asking for a fused bucket that cannot exist for
-        the model.
-        """
+        """Whether this MPMD executor supports the fused backbone + LM-head PP step."""
         return self._can_fuse_pipeline_model_step
 
     def clear_cache(self) -> None:
-        """Drop every compiled backbone / LM-head / legacy variant.
-
-        Called when the user explicitly asks for a recompile or during engine
-        teardown. Does *not* shut down PP workers — see
-        :meth:`shutdown` for that.
-        """
-        self._backbone_cache.clear()
-        self._lm_head_cache.clear()
-        self._pipeline_model_step_fn_cache.clear()
-        self._pipeline_lm_head_cache.clear()
-        self._cache.clear()
-        self._pipeline_kv_carry_map_cache.clear()
-        self._lm_head_hidden_sharding_cache.clear()
+        """Clear all compiled executable, carry-map, sharding, and PP prepare caches."""
+        for cache in (
+            self._backbone_cache,
+            self._lm_head_cache,
+            self._pipeline_model_step_fn_cache,
+            self._pipeline_lm_head_cache,
+            self._cache,
+            self._pipeline_kv_carry_map_cache,
+            self._lm_head_hidden_sharding_cache,
+        ):
+            cache.clear()
         if self._pipeline_runtime is not None:
             self._pipeline_runtime.clear_prepare_cache()
 
     @staticmethod
     def _is_sharding_structure(tree: tp.Any) -> bool:
         """Whether every non-``None`` leaf of ``tree`` is already a ``jax.sharding.Sharding``."""
-        leaves = jax.tree_util.tree_leaves(tree)
-        return all(isinstance(leaf, jax.sharding.Sharding) for leaf in leaves)
+        return all(isinstance(leaf, jax.sharding.Sharding) for leaf in jax.tree_util.tree_leaves(tree))
 
     def _resolve_sharding_structure(self, tree_or_sharding: tp.Any) -> tp.Any:
-        """Return a sharding-only pytree with zero live array references."""
+        """Extract a sharding-only pytree without retaining live array references."""
         if tree_or_sharding is None:
             return None
         if self._is_sharding_structure(tree_or_sharding):
@@ -1028,25 +673,16 @@ class ModelStepExecutor:
         return spx.extract_sharding_structure(tree_or_sharding, mesh=self.mesh)
 
     def on_graphs_updated(self, graphdef_changed: bool = False) -> None:
-        """Invalidate MPMD prepare/compiled caches after weights or ``graphdef`` change.
-
-        Increments the weight generation embedded in SpectraX ``prepare_cache_key``
-        tuples and clears ``pipeline_runtime``'s prepare cache so runtime-static
-        weight leaves are never replayed stale (or pinned in HBM) across weight
-        hot-swaps. When ``graphdef_changed`` is ``True``, also drops fused PP
-        model-step closures that closed over the previous ``graphdef``.
-        """
+        """Bump weight generation and invalidate MPMD prepare/compiled caches on weight or graph updates."""
         self._weight_generation = int(getattr(self, "_weight_generation", 0)) + 1
         pipeline_runtime = getattr(self, "_pipeline_runtime", None)
         if pipeline_runtime is not None and hasattr(pipeline_runtime, "clear_prepare_cache"):
             pipeline_runtime.clear_prepare_cache()
         if graphdef_changed:
-            fn_cache = getattr(self, "_pipeline_model_step_fn_cache", None)
-            if fn_cache is not None:
-                fn_cache.clear()
-            carry_cache = getattr(self, "_pipeline_kv_carry_map_cache", None)
-            if carry_cache is not None:
-                carry_cache.clear()
+            for attr in ("_pipeline_model_step_fn_cache", "_pipeline_kv_carry_map_cache"):
+                cache = getattr(self, attr, None)
+                if cache is not None:
+                    cache.clear()
             cache = getattr(self, "_cache", None)
             if cache is not None:
                 for key in [k for k in cache if len(k) >= 4 and k[3] == "mpmd"]:
@@ -1056,86 +692,48 @@ class ModelStepExecutor:
         self,
         kv_pages_template: HybridCache | RaggedPagesCache | UnifiedAttentionCache | None,
     ) -> None:
-        """Refresh the KV sharding template held for late-built PP model-step functions.
+        """Refresh the KV sharding template without retaining live KV arrays."""
+        _, gs_t, go_t = getattr(self, "_pipeline_model_step_templates", (None, None, None))
+        self._pipeline_model_step_templates = (self._resolve_sharding_structure(kv_pages_template), gs_t, go_t)
 
-        Stores only the extracted sharding structure (never live KV arrays) so
-        cache destruction or reallocation cannot be pinned in HBM.
-        """
-        templates = getattr(self, "_pipeline_model_step_templates", (None, None, None))
-        _, graphstate_template, graphother_template = templates
-        kv_sharding = self._resolve_sharding_structure(kv_pages_template)
-        self._pipeline_model_step_templates = (kv_sharding, graphstate_template, graphother_template)
-
-    def refresh_graph_templates(
-        self,
-        graphstate_template: tp.Any = None,
-        graphother_template: tp.Any = None,
-    ) -> None:
+    def refresh_graph_templates(self, graphstate_template: tp.Any = None, graphother_template: tp.Any = None) -> None:
         """Refresh graphstate/graphother sharding templates without retaining live arrays."""
-        templates = getattr(self, "_pipeline_model_step_templates", (None, None, None))
-        kv_template, old_gs, old_go = templates
-        new_gs = self._resolve_sharding_structure(graphstate_template) if graphstate_template is not None else old_gs
-        new_go = self._resolve_sharding_structure(graphother_template) if graphother_template is not None else old_go
-        self._pipeline_model_step_templates = (kv_template, new_gs, new_go)
+        kv_t, old_gs, old_go = getattr(self, "_pipeline_model_step_templates", (None, None, None))
+        self._pipeline_model_step_templates = (
+            kv_t,
+            old_gs if graphstate_template is None else self._resolve_sharding_structure(graphstate_template),
+            old_go if graphother_template is None else self._resolve_sharding_structure(graphother_template),
+        )
 
     def clear_pipeline_templates(self) -> None:
         """Clear stored PP sharding templates."""
         self._pipeline_model_step_templates = (None, None, None)
 
     def shutdown(self) -> None:
-        """Join the resident PP-stage worker threads, if any.
-
-        No-op when running SPMD (``_pipeline_runtime is None``). Called
-        from the engine's ``terminate`` / ``release_model_state`` paths so
-        the daemon threads do not survive the engine that owns them.
-        """
+        """Shut down resident PP-stage worker threads if active."""
         if self._pipeline_runtime is not None:
             self._pipeline_runtime.shutdown()
 
     @staticmethod
     def _cache_store(cache: OrderedDict, key, value) -> None:
-        """Store ``value`` under ``key`` and mark it most-recently-used.
-
-        Args:
-            cache (OrderedDict): LRU cache to mutate in place.
-            key: Hashable cache key.
-            value: Cached payload.
-        """
+        """Insert ``value`` at ``key`` and mark it most-recent."""
         cache[key] = value
         cache.move_to_end(key)
 
     @staticmethod
     def _cache_lookup(cache: OrderedDict, key):
-        """Look up ``key`` and mark it most-recently-used.
-
-        Args:
-            cache (OrderedDict): LRU cache to read.
-            key: Hashable cache key.
-
-        Returns:
-            The cached value associated with ``key``.
-
-        Raises:
-            KeyError: If ``key`` is not in the cache.
-        """
+        """Return ``cache[key]`` and mark it most-recent."""
         value = cache[key]
         cache.move_to_end(key)
         return value
 
     @staticmethod
     def _kv_prepare_signature(kv_pages: tp.Any, metadata: tp.Any) -> tuple[tp.Hashable, ...]:
-        """Compact static signature for SpectraX PP prepare-cache keys.
-
-        SpectraX prepare plans bake in operand tensor shapes. The resident PP
-        path can reallocate or shrink KV pages after warm-up, so token bucket
-        alone is not enough to safely reuse a prepared stage plan.
-        """
+        """Static KV shape/metadata signature for SpectraX PP prepare-cache keys."""
+        leaves = jax.tree_util.tree_leaves(kv_pages)
         leaf_sigs = {
-            (
-                tuple(int(dim) for dim in getattr(leaf, "shape", ())),
-                str(getattr(leaf, "dtype", type(leaf).__name__)),
-            )
-            for leaf in jax.tree_util.tree_leaves(kv_pages)
+            (tuple(int(d) for d in getattr(leaf, "shape", ())), str(getattr(leaf, "dtype", type(leaf).__name__)))
+            for leaf in leaves
             if hasattr(leaf, "shape")
         }
         return (
@@ -1145,62 +743,48 @@ class ModelStepExecutor:
             int(getattr(metadata, "num_pages", -1) or -1),
             int(getattr(metadata, "page_size", -1) or -1),
             int(getattr(metadata, "max_num_pages_per_req", -1) or -1),
-            len(jax.tree_util.tree_leaves(kv_pages)),
+            len(leaves),
             tuple(sorted(leaf_sigs)),
         )
 
     def _metadata_sharding_template(self) -> BatchMetadata:
-        """Build the BatchMetadata sharding tree for compiled model steps.
-
-        Materializes a :class:`BatchMetadata` whose array leaves are filled
-        with replicated shardings (``self._empty_sharding``) and whose optional
-        v2/spec/VLM fields are populated only when the executor needs them.
-        Used as the ``in_shardings`` template for the backbone / model-step
-        jits so every metadata leaf has a fixed placement. VLM leaves are left
-        ``None`` since they are not part of the compiled signature for
-        text-only buckets.
-
-        Returns:
-            BatchMetadata pytree populated with sharding placeholders.
-        """
-        use_spmd_dp = self._uses_spmd_dp()
+        """Build the :class:`BatchMetadata` ``in_shardings`` template for compiled steps."""
+        use_dp = self._uses_spmd_dp()
+        rep = self._empty_sharding
+        inp = self._input_sharding if use_dp else rep
+        rec = rep if (use_dp or self._plain_recurrent_slots) else None
+        spec = rep if self.enable_spec_recurrent_commit else None
         return BatchMetadata(
-            packed_qsl_seqlens=self._empty_sharding,
-            packed_i32_padded=self._empty_sharding,
-            packed_f32_padded=self._empty_sharding,
-            packed_misc_i32=self._empty_sharding,
-            pages_tables=self._empty_sharding,
-            input_ids_buf=self._input_sharding if use_spmd_dp else self._empty_sharding,
-            position_ids_buf=self._input_sharding if use_spmd_dp else self._empty_sharding,
-            dp_query_start_loc=self._empty_sharding if use_spmd_dp else None,
-            dp_request_distribution=self._empty_sharding if use_spmd_dp else None,
-            dp_context_lens=self._empty_sharding if use_spmd_dp else None,
-            dp_recurrent_state_indices=self._empty_sharding if (use_spmd_dp or self._plain_recurrent_slots) else None,
-            input_token_handoff_positions=self._empty_sharding,
-            input_token_handoff_ids=self._empty_sharding,
-            input_token_handoff_count=self._empty_sharding,
-            input_token_handoff_offset=self._empty_sharding,
-            slot_mapping=self._empty_sharding if self._use_slot_mapping else None,
-            num_kv_update_slices=self._empty_sharding if self._use_slot_mapping else None,
-            spec_recurrent_commit=self._empty_sharding if self.enable_spec_recurrent_commit else None,
-            pixel_values=None,
-            image_grid_thw=None,
-            pixel_values_videos=None,
-            video_grid_thw=None,
+            packed_qsl_seqlens=rep,
+            packed_i32_padded=rep,
+            packed_f32_padded=rep,
+            packed_misc_i32=rep,
+            pages_tables=rep,
+            input_ids_buf=inp,
+            position_ids_buf=inp,
+            dp_query_start_loc=rep if use_dp else None,
+            dp_request_distribution=rep if use_dp else None,
+            dp_context_lens=rep if use_dp else None,
+            dp_recurrent_state_indices=rec,
+            input_token_handoff_positions=rep,
+            input_token_handoff_ids=rep,
+            input_token_handoff_count=rep,
+            input_token_handoff_offset=rep,
+            slot_mapping=rep if self._use_slot_mapping else None,
+            num_kv_update_slices=rep if self._use_slot_mapping else None,
+            spec_recurrent_commit=spec,
             cache_groups=tuple(
                 RaggedPagesMetadata(
-                    pages_tables=self._empty_sharding,
-                    context_lens=self._empty_sharding,
-                    query_start_loc=self._empty_sharding,
-                    num_seqs=self._empty_sharding,
-                    slot_mapping=self._empty_sharding if config.version == "v2" else None,
-                    position_ids=self._input_sharding if use_spmd_dp else self._empty_sharding,
-                    request_distribution=self._empty_sharding,
-                    num_kv_update_slices=self._empty_sharding if config.version == "v2" else None,
-                    spec_recurrent_commit=self._empty_sharding if self.enable_spec_recurrent_commit else None,
-                    recurrent_state_indices=(
-                        self._empty_sharding if (use_spmd_dp or self._plain_recurrent_slots) else None
-                    ),
+                    pages_tables=rep,
+                    context_lens=rep,
+                    query_start_loc=rep,
+                    num_seqs=rep,
+                    slot_mapping=rep if config.version == "v2" else None,
+                    position_ids=inp,
+                    request_distribution=rep,
+                    num_kv_update_slices=rep if config.version == "v2" else None,
+                    spec_recurrent_commit=spec,
+                    recurrent_state_indices=rec,
                     version=config.version,
                     num_slices_per_kv_cache_update_page=config.num_slices_per_kv_cache_update_page,
                     page_size=config.page_size,
@@ -1211,196 +795,78 @@ class ModelStepExecutor:
         )
 
     def _uses_mpmd_mesh(self) -> bool:
-        """Whether this executor's mesh requires the MPMD compile path.
-
-        Drives every PP/SPMD branch in this class: when ``True``, backbone
-        and LM head are compiled with ``mesh=`` and (optionally) a
-        SpectraX schedule, hidden states are explicitly placed on the
-        final-stage submesh, and the resident pipeline runtime is used in
-        place of ``spx.jit``'s default dispatcher.
-        """
+        """Whether the active mesh requires MPMD compilation and dispatch."""
         return self.mesh.is_mpmd
 
-    def _final_stage_mesh(self):
-        """Resolve the submesh that owns the final transformer layer.
-
-        Three resolution strategies, in priority order:
-
-        1. The pipeline plan's recorded ``stage_meshes[final_stage]``,
-           when an enabled :class:`PipelineInferencePlan` is attached.
-        2. ``model._layer_physical_stage_assignment(N-1, N)`` when the
-           model exposes the per-layer assignment helper.
-        3. Heuristic fallback assuming the last layer lives on the last
-           pipeline stage (``stage = (mpmd_dim - 1, mpmd_dim)``).
-
-        Returns ``None`` on SPMD meshes (no PP topology to resolve).
-        """
+    def _stage_mesh_for_rank(self, *, is_final: bool):
+        """Resolve either the final-layer stage mesh or stage-0 embedding mesh (``None`` on SPMD)."""
         if not self._uses_mpmd_mesh():
             return None
         if self.pipeline_plan is not None and self.pipeline_plan.is_enabled and self.pipeline_plan.stage_meshes:
-            return self.pipeline_plan.stage_meshes[int(self.pipeline_plan.final_stage)]
-        text_config = self.model.config.get_text_config()
-        total_layers = int(getattr(text_config, "num_hidden_layers", 1))
-        if hasattr(self.model, "_layer_physical_stage_assignment"):
-            stage = self.model._layer_physical_stage_assignment(total_layers - 1, total_layers)
-        else:
-            mpmd_dim = int(getattr(self.mesh, "mpmd_dim", 1))
-            stage = (mpmd_dim - 1, mpmd_dim)
+            return self.pipeline_plan.stage_meshes[int(self.pipeline_plan.final_stage) if is_final else 0]
+        mpmd_dim = int(getattr(self.mesh, "mpmd_dim", 1))
+        if not is_final:
+            return resolve_stage_mesh(self.mesh, stage=(0, mpmd_dim))
+        total_layers = int(getattr(self.model.config.get_text_config(), "num_hidden_layers", 1))
+        stage = (
+            self.model._layer_physical_stage_assignment(total_layers - 1, total_layers)
+            if hasattr(self.model, "_layer_physical_stage_assignment")
+            else (mpmd_dim - 1, mpmd_dim)
+        )
         return resolve_stage_mesh(self.mesh, stage=stage)
 
-    def _embedding_stage_mesh(self):
-        """Resolve the submesh that owns the input embedding layer.
+    def _final_stage_mesh(self):
+        """Resolve the submesh owning the final transformer layer, or ``None`` on SPMD."""
+        return self._stage_mesh_for_rank(is_final=True)
 
-        Mirror of :meth:`_final_stage_mesh` but always points at stage 0
-        (the embedding always lives on the first pipeline stage). Used
-        for tied-embedding LM-head placement, where the projection
-        weights are physically the same as the input embedding's. Returns
-        ``None`` on SPMD meshes.
-        """
-        if not self._uses_mpmd_mesh():
-            return None
-        if self.pipeline_plan is not None and self.pipeline_plan.is_enabled and self.pipeline_plan.stage_meshes:
-            return self.pipeline_plan.stage_meshes[0]
-        mpmd_dim = int(getattr(self.mesh, "mpmd_dim", 1))
-        return resolve_stage_mesh(self.mesh, stage=(0, mpmd_dim))
+    def _embedding_stage_mesh(self):
+        """Resolve the submesh owning the input embedding layer (stage 0), or ``None`` on SPMD."""
+        return self._stage_mesh_for_rank(is_final=False)
 
     def _lm_head_stage_mesh(self):
-        """Pick the embedding-stage or final-stage mesh based on tied-embedding policy.
-
-        For tied-embedding models the LM head reuses the embedding
-        weights and must therefore run on the same stage as the embedding
-        (stage 0). For untied heads it lives on the same stage as the
-        final transformer layer. Centralizing the choice here keeps every
-        LM-head sharding helper consistent.
-        """
-        if self._lm_head_uses_tied_projection:
-            return self._embedding_stage_mesh()
-        return self._final_stage_mesh()
+        """Return the embedding-stage mesh for tied LM heads, else the final-stage mesh."""
+        return self._embedding_stage_mesh() if self._lm_head_uses_tied_projection else self._final_stage_mesh()
 
     def _lm_head_replicated_sharding(self) -> NamedSharding | None:
-        """``NamedSharding`` that fully replicates over the LM-head stage.
-
-        Used as the ``out_shardings`` of the LM-head jit so the resulting
-        ``[padded_num_reqs, vocab]`` logits are replicated across every
-        device in the head stage — convenient because the sampler then
-        sees a tensor that doesn't need any cross-stage gather. Returns
-        ``None`` on SPMD or when no LM-head stage exists.
-        """
+        """Fully replicated ``NamedSharding`` over the LM-head stage, or ``None``."""
         stage_mesh = self._lm_head_stage_mesh()
-        if stage_mesh is None:
-            return None
-        return NamedSharding(stage_mesh, PartitionSpec())
+        return None if stage_mesh is None else NamedSharding(stage_mesh, PartitionSpec())
 
     def _uses_tied_lm_head(self, model: "EasyDeLBaseModule | None" = None) -> bool:
-        """Resolve the same projection policy as the model's full LM-head path.
-
-        The model-owned resolver accounts for constructor-level tying and config
-        key precedence. Its answer is authoritative, including ``False``. Only
-        older models without that capability use the historical config fallback.
-
-        Args:
-            model: Optional freshly bound model during a weight/graph refresh.
-                Defaults to the executor's model.
-
-        Returns:
-            Whether split heads must export the input embedding projection.
-        """
+        """Resolve whether split LM heads must export the input embedding projection."""
         model = self.model if model is None else model
         resolver = getattr(model, "_tie_embeddings_enabled", None)
         if callable(resolver):
             return bool(resolver())
-
-        configs = [model.config]
-        get_text_config = getattr(model.config, "get_text_config", None)
-        if callable(get_text_config):
-            text_config = get_text_config()
-            if text_config is not model.config:
-                configs.append(text_config)
-
-        for config in configs:
+        for config in _iter_model_configs(model):
             for key in ("tie_word_embeddings", "share_input_output_layers"):
                 if hasattr(config, key) and bool(getattr(config, key)):
                     return True
         return False
 
     def _lm_head_input_dim(self) -> int:
-        """Resolve the projected backbone width from the selected vocabulary head.
-
-        The transformer width need not equal the final backbone output width
-        (for example, OPT projects to ``word_embed_proj_dim``). Prefer the
-        selected head's logical input metadata, which also works for quantized
-        weights, then its canonical weight shape. Older/custom head modules
-        without either retain the text-config fallback.
-        """
+        """Resolve the hidden width expected by the selected vocabulary projection."""
         tied = self._uses_tied_lm_head()
         getter = getattr(self.model, "get_embedding" if tied else "get_lm_head", None)
         projection = getter() if callable(getter) else None
-        width = getattr(projection, "features" if tied else "in_features", None)
-        if width is None:
-            weight = getattr(getattr(projection, "weight", None), "value", None)
-            shape = getattr(weight, "shape", ())
-            if len(shape) == 2:
-                width = shape[-1] if tied else shape[0]
-        if width is None:
-            width = self.model.config.get_text_config().hidden_size
-        return int(width)
+        width = _projection_dim(projection, "features" if tied else "in_features", -1 if tied else 0)
+        return int(self.model.config.get_text_config().hidden_size if width is None else width)
 
     def _model_uses_hybrid_linear_attention(self) -> bool:
-        """Detect checkpoints that mix full attention and linear attention layers.
-
-        Hybrid models such as Qwen3.5 carry a ``layer_types`` list on the text
-        config with entries like ``"full_attention"`` and
-        ``"linear_attention"``. Those models are still valid for true PP
-        inference, but the fused PP model-step executable is too aggressive:
-        it combines the SpectraX stage dispatch, linear-attention state update,
-        row gather, LM head, and sampling boundary into one TPU continuation.
-        Keeping them on the split path preserves the same PP schedule while
-        avoiding the continuator crash seen on real decode traffic.
-
-        Returns:
-            ``True`` if any known config object advertises at least one
-            ``linear_attention`` layer; otherwise ``False``.
-        """
-        configs = [getattr(self.model, "config", None)]
-        config = configs[0]
-        get_text_config = getattr(config, "get_text_config", None)
-        if callable(get_text_config):
-            text_config = get_text_config()
-            if text_config is not config:
-                configs.append(text_config)
-        elif hasattr(config, "text_config"):
-            configs.append(config.text_config)
-
-        for cfg in configs:
+        """Whether the model config advertises any recurrent/linear-attention layer types."""
+        for cfg in _iter_model_configs(self.model):
             layer_types = getattr(cfg, "effective_layer_types", None)
             if layer_types is None:
                 layer_types = getattr(cfg, "layer_types", None)
-            if layer_types is None:
-                continue
-            if any(str(layer_type).lower() in _RECURRENT_LAYER_TYPES for layer_type in layer_types):
+            if layer_types is not None and any(str(t).lower() in _RECURRENT_LAYER_TYPES for t in layer_types):
                 return True
         return False
 
     def _lm_head_hidden_sharding(self, shape: tuple[int, ...]) -> NamedSharding | None:
-        """Sharding for the LM head's input ``[padded_num_reqs, hidden_dim]`` tensor.
-
-        Asks the model's runtime sharding resolver (rebound to the
-        LM-head stage mesh) for the ``[EMPTY, EMBED]`` decode-mode
-        layout for the given shape, then wraps it in a
-        :class:`NamedSharding`. Used both as the ``in_shardings`` for
-        the head jit and as the placement target for the gathered hidden
-        states fed to it. Returns ``None`` on SPMD or when no LM-head
-        stage exists.
-
-        Args:
-            shape: Concrete shape of the hidden-state tensor at the call
-                site; passed through to ``runtime_sharding_resolver``
-                because some resolvers specialize on shape.
-        """
+        """Resolve and cache ``[EMPTY, EMBED]`` decode sharding on the LM-head stage mesh."""
         shape = tuple(int(dim) for dim in shape)
-        cached = self._lm_head_hidden_sharding_cache.get(shape)
         if shape in self._lm_head_hidden_sharding_cache:
-            return cached
+            return self._lm_head_hidden_sharding_cache[shape]
         stage_mesh = self._lm_head_stage_mesh()
         if stage_mesh is None:
             self._lm_head_hidden_sharding_cache[shape] = None
@@ -1415,77 +881,29 @@ class ModelStepExecutor:
         self._lm_head_hidden_sharding_cache[shape] = sharding
         return sharding
 
-    def _place_lm_head_hidden(self, hidden_states: jax.Array) -> jax.Array:
-        """Move ``hidden_states`` to the LM-head sharding when needed; pass through otherwise.
-
-        Skips the move when (a) the executor is on an SPMD mesh, (b) no
-        LM-head sharding can be resolved, or (c) ``hidden_states`` is
-        already on the matching mesh+spec. Otherwise issues
-        ``jax.device_put`` to satisfy the LM-head jit's
-        ``in_shardings`` invariant. The cheap fast path matters because
-        every step gathers from the backbone's ``hidden_states`` and
-        feeds the result here.
-        """
-        if not self._uses_mpmd_mesh():
-            return hidden_states
-        sharding = self._lm_head_hidden_sharding(tuple(hidden_states.shape))
-        if sharding is None:
-            return hidden_states
-        current = getattr(hidden_states, "sharding", None)
+    def _place_if_needed(self, array: jax.Array, sharding: NamedSharding | None) -> jax.Array:
+        """Place ``array`` onto ``sharding`` unless already matching on mesh and spec."""
+        if not self._uses_mpmd_mesh() or sharding is None:
+            return array
+        current = getattr(array, "sharding", None)
         if (
             isinstance(current, NamedSharding)
             and getattr(current, "mesh", None) == sharding.mesh
             and getattr(current, "spec", None) == sharding.spec
         ):
-            return hidden_states
-        return jax.device_put(hidden_states, sharding)
+            return array
+        return jax.device_put(array, sharding)
+
+    def _place_lm_head_hidden(self, hidden_states: jax.Array) -> jax.Array:
+        """Move ``hidden_states`` onto the LM-head hidden sharding when needed."""
+        return self._place_if_needed(hidden_states, self._lm_head_hidden_sharding(tuple(hidden_states.shape)))
 
     def _place_lm_head_index(self, index: jax.Array) -> jax.Array:
-        """Move a PP gather-index tensor to the LM-head stage; pass through otherwise.
-
-        Companion to :meth:`_place_lm_head_hidden` for the 1-D
-        ``logits_index`` tensors consumed by the pipeline from-parts LM
-        head. The head jit runs on the LM-head-stage submesh (stage 0 for
-        tied embeddings, the final stage otherwise), but under PP the
-        indices are produced replicated on the *final* stage. This rebinds
-        them to the LM-head-stage replicated sharding so the head jit's
-        ``in_shardings`` are satisfied on a single device set. For untied
-        heads the LM-head stage *is* the final stage, so the move is a
-        no-op. SPMD / no-stage-mesh cases pass through unchanged.
-        """
-        if not self._uses_mpmd_mesh():
-            return index
-        sharding = self._lm_head_replicated_sharding()
-        if sharding is None:
-            return index
-        current = getattr(index, "sharding", None)
-        if (
-            isinstance(current, NamedSharding)
-            and getattr(current, "mesh", None) == sharding.mesh
-            and getattr(current, "spec", None) == sharding.spec
-        ):
-            return index
-        return jax.device_put(index, sharding)
+        """Move a PP gather-index tensor onto the LM-head stage replicated sharding when needed."""
+        return self._place_if_needed(index, self._lm_head_replicated_sharding())
 
     def _stage_local_lm_head_state(self, state: tp.Any) -> tp.Any:
-        """Pin every leaf of an exported LM-head state onto the head-stage mesh.
-
-        After :func:`spx.export` produces the LM-head sub-graph state,
-        leaves still carry shardings from the full model mesh. This
-        helper rebinds them onto just the LM-head stage submesh via
-        :func:`spx.extract_sharding_structure` followed by
-        :func:`jax.device_put` per leaf. Result is a state pytree whose
-        compile-time placement matches the dedicated head jit and which
-        does not retain references to devices on other stages. SPMD and
-        no-stage-mesh cases pass through unchanged.
-
-        Args:
-            state: LM-head state pytree as returned by
-                :func:`spx.export`.
-
-        Returns:
-            New pytree with the same structure but stage-local leaves.
-        """
+        """Pin exported LM-head state leaves onto the LM-head stage submesh."""
         if not self._uses_mpmd_mesh():
             return state
         stage_mesh = self._lm_head_stage_mesh()
@@ -1498,66 +916,24 @@ class ModelStepExecutor:
             shardings,
         )
 
+    def _stage_lm_head_runtime_spec(self) -> tuple[tp.Any, tp.Any, NamedSharding | None, bool, tp.Any]:
+        """Validate exported LM-head state and return ``(stage_mesh, mesh_ctx, logits_sharding, tied, precision)``."""
+        if self._lm_head_graphdef is None or self._lm_head_state is None:
+            raise ValueError("eSurge PP lm_head state was not initialized.")
+        stage_mesh = self._lm_head_stage_mesh()
+        mesh_context = stage_mesh if stage_mesh is not None else self.model.mesh
+        logits_sharding = self._lm_head_replicated_sharding()
+        uses_tied = self._lm_head_uses_tied_projection and not getattr(self, "_lm_head_projection_is_complete", False)
+        tied_precision = getattr(self, "_lm_head_tied_precision", None)
+        return stage_mesh, mesh_context, logits_sharding, uses_tied, tied_precision
+
     def _refresh_lm_head_postprocess(self, model: "EasyDeLBaseModule") -> None:
-        """Capture the model's final logit post-processing into instance state.
-
-        Compile-time input to the dedicated split LM-head jits, which only hold
-        the exported projection and so cannot call ``model.compute_lm_logits``.
-        The post-processing is resolved by :func:`resolve_lm_logit_postprocess`:
-        the model's optional ``get_lm_logit_postprocess()`` hook is authoritative
-        (so families overriding ``compute_lm_logits`` get the same logits as on
-        the SPMD and fused PP paths). Only the model-owned contract establishes
-        the transformations and their order. Re-derived after every weight refresh.
-
-        The resulting callable is stored as ``_lm_head_postprocess`` and passed
-        as a static JIT argument by both split wrappers on every dispatch. A
-        successful refresh therefore selects a new compiled transform even when
-        tying and projection shape stay unchanged, including for retained wrappers.
-        Postprocessing stays fused into the stage-local projection executable.
-
-        Args:
-            model: Live :class:`EasyDeLBaseModule` bound from the
-                current ``(graphdef, graphstate, graphother)``.
-        """
+        """Capture the live model's final logit post-processing into an identity-hashable token."""
         postprocess = resolve_lm_logit_postprocess(model)
-        # Hooks may return unhashable callable objects. The identity-hashable
-        # adapter is a static JIT policy token, renewed on every refresh.
-        self._lm_head_postprocess = None if postprocess is None else lambda logits: postprocess(logits)
+        self._lm_head_postprocess = None if postprocess is None else (lambda logits: postprocess(logits))
 
     def refresh_lm_head_state(self, *, graphdef: tp.Any, graphstate: tp.Any, graphother: tp.Any) -> None:
-        """Re-export the LM-head sub-graph and place it on the final-stage mesh.
-
-        Pipeline inference compiles the transformer backbone via
-        ``spx.jit`` and only projects the sampled-row hidden states
-        through the LM head on the final stage. To keep that head
-        executable small and reusable across hot weight updates, the
-        head graph is re-exported separately each time backbone weights
-        change. This method:
-
-        1. Resolves whether the model uses tied embeddings (and if so,
-           targets the embedding-stage mesh; otherwise the final-stage
-           mesh).
-        2. Builds a transient bound model from ``(graphdef, graphstate,
-           graphother)``, invokes :meth:`_refresh_lm_head_postprocess`
-           to capture clip / scale / soft-cap policy from the live
-           model, and selects either ``get_embedding()`` (tied) or
-           ``get_lm_head()`` as the projection module.
-        3. Exports that projection through :func:`spx.export` and pins
-           the resulting state onto the LM-head stage mesh via
-           :meth:`_stage_local_lm_head_state` so the per-stage compile
-           in :meth:`compile_lm_head` can close over a small, correctly-
-           sharded state.
-
-        Models may expose ``get_lm_head_projection()`` returning an exportable
-        small ``spx.Module`` implementing the complete hidden-to-logits map,
-        including every parameterized vocabulary and ordered transformation.
-        In that mode both split entry points call the exported module directly;
-        the embedding-attend shortcut and scalar postprocessing are bypassed.
-        This capability preserves composite heads without retaining the backbone.
-
-        No-op on SPMD meshes — there's no "final stage" to materialize
-        the head on.
-        """
+        """Re-export the stage-local LM head projection and pin its state to the head stage."""
         if not self._uses_mpmd_mesh():
             return
         with self.model.mesh:
@@ -1568,64 +944,43 @@ class ModelStepExecutor:
         if uses_tied_projection != self._lm_head_uses_tied_projection or projection_is_complete != getattr(
             self, "_lm_head_projection_is_complete", False
         ):
-            # Cached split closures capture both the projection kind and owning
-            # stage. A graph refresh changing that policy needs new executables
-            # and placement templates, not just new projection weights.
             self.clear_cache()
             self._can_fuse_pipeline_model_step = (
                 not uses_tied_projection and not self._model_uses_hybrid_linear_attention()
             )
         self._lm_head_uses_tied_projection = uses_tied_projection
         self._lm_head_projection_is_complete = projection_is_complete
-        # The tied precision only feeds the embedding-attend shortcut; a complete
-        # model-owned projection carries its own precision.
         tied_precision = (
             self._resolve_tied_lm_head_precision(model) if uses_tied_projection and not projection_is_complete else None
         )
         if tied_precision != getattr(self, "_lm_head_tied_precision", None):
-            # Only the split LM-head closures bake the tied matmul precision in
-            # (the fused pipeline step is never used for tied heads), so drop
-            # just those compiled variants instead of every backbone executable.
             for cache_name in ("_lm_head_cache", "_pipeline_lm_head_cache"):
                 cache = getattr(self, cache_name, None)
                 if cache is not None:
                     cache.clear()
         self._lm_head_tied_precision = tied_precision
         stage_mesh = self._lm_head_stage_mesh()
-        mesh_context = stage_mesh if stage_mesh is not None else self.model.mesh
-        with mesh_context:
+        with stage_mesh if stage_mesh is not None else self.model.mesh:
             if projection_is_complete:
-                # The model owns every parameterized projection as well as its
-                # ordered transforms. Export the whole small head subgraph,
-                # not just get_lm_head() (which can omit auxiliary vocabularies).
                 projection = projection_factory()
                 self._lm_head_postprocess = None
             else:
                 self._refresh_lm_head_postprocess(model)
                 projection = model.get_embedding() if self._lm_head_uses_tied_projection else model.get_lm_head()
-                # A joint-vocabulary contract cannot be satisfied by exporting
-                # just its text head. Validate the selected module rather than
-                # assuming get_lm_head/get_embedding is the complete projection.
-                # In particular, never serve text-only logits after a refresh
-                # to a model whose complete projection has not been exposed.
                 text_config = getattr(model.config, "get_text_config", lambda: model.config)()
                 total_vocab = getattr(text_config, "total_vocab_size", None)
                 unpadded_vocab = None if uses_tied_projection else getattr(text_config, "unpadded_vocab_size", None)
                 expected_vocab = total_vocab if total_vocab is not None else unpadded_vocab
-                vocab_kind = "joint-vocabulary" if total_vocab is not None else "unpadded-vocabulary"
                 if expected_vocab is not None:
-                    width_attr = "num_embeddings" if uses_tied_projection else "out_features"
-                    projection_vocab = getattr(projection, width_attr, None)
-                    if projection_vocab is None:
-                        weight = getattr(getattr(projection, "weight", None), "value", None)
-                        shape = getattr(weight, "shape", ())
-                        if len(shape) == 2:
-                            projection_vocab = shape[0] if uses_tied_projection else shape[-1]
+                    projection_vocab = _projection_dim(
+                        projection,
+                        "num_embeddings" if uses_tied_projection else "out_features",
+                        0 if uses_tied_projection else -1,
+                    )
                     if projection_vocab != expected_vocab:
                         self.clear_cache()
-                        self._lm_head_graphdef = None
-                        self._lm_head_state = None
-                        self._lm_head_postprocess = None
+                        self._lm_head_graphdef = self._lm_head_state = self._lm_head_postprocess = None
+                        vocab_kind = "joint-vocabulary" if total_vocab is not None else "unpadded-vocabulary"
                         raise ValueError(
                             f"{type(model).__name__} declares {expected_vocab} {vocab_kind} logits, "
                             f"but its selected split projection exposes {projection_vocab}. "
@@ -1638,12 +993,7 @@ class ModelStepExecutor:
 
     @staticmethod
     def _resolve_tied_lm_head_precision(model: "EasyDeLBaseModule") -> tp.Any:
-        """Return the matmul precision the model's full tied LM-head path uses.
-
-        The full path projects through the LM-head linear with the tied
-        embedding as its kernel, so that linear's ``precision`` is the
-        authoritative one; fall back to the model-level precision.
-        """
+        """Return matmul precision of the tied LM head (falling back to model precision)."""
         head = None
         get_head = getattr(model, "get_lm_head", None)
         if callable(get_head):
@@ -1652,103 +1002,43 @@ class ModelStepExecutor:
             except (AttributeError, NotImplementedError):
                 head = None
         precision = getattr(head, "precision", None)
-        if precision is None:
-            precision = getattr(model, "precision", None)
-        return precision
+        return getattr(model, "precision", None) if precision is None else precision
 
     def _compile_mode(self) -> str:
-        """Return the cache-key suffix that identifies the active compile path.
-
-        Three values, mutually exclusive:
-
-        * ``"mpmd"`` — pipeline-parallel MPMD compile (forced when the
-          executor's mesh is MPMD, regardless of ``use_aot_forward``).
-        * ``"aot"`` — non-PP ahead-of-time compile via
-          ``spx.jit(...).lower(...).compile()``.
-        * ``"jit"`` — non-PP warmed ``spx.jit`` callables.
-
-        Embedded into every backbone / LM-head / sampler cache key so
-        a single :class:`ModelStepExecutor` instance can hold compiled
-        variants for several modes simultaneously (useful when toggling
-        AOT off for debugging without invalidating MPMD entries).
-        """
+        """Return the active compile-mode key suffix (``"mpmd"``, ``"aot"``, or ``"jit"``)."""
         if self._uses_mpmd_mesh():
             return "mpmd"
         return "aot" if self.use_aot_forward else "jit"
 
     def _cache_put(self, key: tuple[int, int, str, str], value: tp.Any) -> None:
-        """Store a compiled fused-step variant under ``key`` in ``self._cache``."""
+        """Store a compiled fused-step variant in ``self._cache``."""
         self._cache_store(self._cache, key, value)
 
     def cache_keys(self) -> list:
-        """Concatenated key list across the backbone and LM-head caches.
-
-        Useful for diagnostics and tests that want to assert which buckets
-        have been compiled. The two caches are keyed differently
-        (``(num_tokens, "backbone", mode)`` vs
-        ``(padded_num_reqs, "lm_head", mode)``) so the returned list is
-        heterogeneous.
-        """
+        """Return all keys across ``_cache``, ``_backbone_cache``, and ``_lm_head_cache``."""
         return list(self._cache.keys()) + list(self._backbone_cache.keys()) + list(self._lm_head_cache.keys())
 
     def has(self, key: tuple[int, int, str, str]) -> bool:
-        """Whether *both* halves of a ``(num_tokens, padded_num_reqs)`` are cached.
-
-        Convenience for legacy callers that still treat the two-stage
-        compile as a single (num_tokens, padded_num_reqs, "model_step",
-        mode) key. Splits the input into the backbone and LM-head sub-keys
-        and tests cache membership for each.
-
-        Args:
-            key: Four-tuple ``(num_tokens, padded_num_reqs, _, mode)``;
-                the third element is ignored (kept for backward compat),
-                and ``mode`` is auto-resolved from
-                :meth:`_compile_mode` when only three elements are
-                provided.
-
-        Returns:
-            ``True`` iff a backbone has been compiled for ``num_tokens``
-            *and* an LM head has been compiled for ``padded_num_reqs``
-            under the same compile mode.
-        """
+        """Whether the fused step (SPMD) or both backbone and LM head (MPMD) are compiled for ``key``."""
         mode = key[3] if len(key) == 4 else self._compile_mode()
         if not self._uses_mpmd_mesh():
             return (int(key[0]), int(key[1]), "model_step", mode) in self._cache
-        backbone_key_runtime = (key[0], "backbone", mode, True)
-        backbone_key_direct = (key[0], "backbone", mode, False)
-        lm_head_key = (key[1], "lm_head", mode)
-        return (backbone_key_runtime in self._backbone_cache or backbone_key_direct in self._backbone_cache) and (
-            lm_head_key in self._lm_head_cache
-        )
+        return (
+            (key[0], "backbone", mode, True) in self._backbone_cache
+            or (key[0], "backbone", mode, False) in self._backbone_cache
+        ) and (key[1], "lm_head", mode) in self._lm_head_cache
 
     def has_model_step(self, num_tokens: int, padded_num_reqs: int) -> bool:
-        """Whether the fused SPMD model-step variant is compiled."""
-        mode = self._compile_mode()
-        return (int(num_tokens), int(padded_num_reqs), "model_step", mode) in self._cache
+        """Whether the fused model-step variant is compiled."""
+        return (int(num_tokens), int(padded_num_reqs), "model_step", self._compile_mode()) in self._cache
 
     @property
     def single_token_pairs(self) -> frozenset[tuple[int, int]]:
-        """``(num_tokens, padded_num_reqs)`` pairs whose general SPMD trace asked for the single-token promise.
-
-        Read through ``getattr`` so executors assembled without ``__init__`` (tests) keep working.
-        """
+        """Bucket pairs whose general SPMD trace queried ``single_token_rows``."""
         return frozenset(getattr(self, "_single_token_pairs", ()))
 
     def has_decode_model_step(self, num_tokens: int, padded_num_reqs: int) -> bool:
-        """Whether pure-decode windows of this bucket pair have the program they need.
-
-        The pure-decode program (``"model_step_decode"``) is traced under the decode layout and the single-token
-        promise (:func:`~easydel.infra.sharding.single_token_rows`). A pair within
-        :data:`DECODE_LAYOUT_MAX_TOKENS_PER_REQ` whose general trace never asked for the promise needs none: its
-        general program already traces the decode layout (:meth:`compile_model_step`) and is the same program.
-
-        Args:
-            num_tokens: Token bucket.
-            padded_num_reqs: Request bucket.
-
-        Returns:
-            Whether pure-decode windows of the pair have their compiled program.
-        """
+        """Whether pure-decode windows for ``(num_tokens, padded_num_reqs)`` have a compiled program."""
         pair = (int(num_tokens), int(padded_num_reqs))
         if (*pair, "model_step_decode", self._compile_mode()) in self._cache:
             return True
@@ -1756,19 +1046,7 @@ class ModelStepExecutor:
         return traced_decode and pair not in self.single_token_pairs and self.has_model_step(*pair)
 
     def model_step_key(self, num_tokens: int, padded_num_reqs: int, *, decode_only: bool = False) -> tuple:
-        """Return the SPMD model-step cache key that runs a window of this bucket pair.
-
-        Args:
-            num_tokens: Token bucket of the window.
-            padded_num_reqs: Request bucket of the window.
-            decode_only: Whether every row the window packs schedules at most one token
-                (``ExecutionManager._is_decode_only_window``).
-
-        Returns:
-            ``(num_tokens, padded_num_reqs, kind, mode)`` where ``kind`` is ``"model_step_decode"`` when a
-            pure-decode window has a compiled pure-decode program, and ``"model_step"`` otherwise (the general
-            program is correct for every window).
-        """
+        """Return the SPMD ``_cache`` key for ``(num_tokens, padded_num_reqs)``."""
         mode = self._compile_mode()
         decode_key = (int(num_tokens), int(padded_num_reqs), "model_step_decode", mode)
         if decode_only and decode_key in self._cache:
@@ -1776,85 +1054,42 @@ class ModelStepExecutor:
         return (int(num_tokens), int(padded_num_reqs), "model_step", mode)
 
     def _backbone_cache_key(self, num_tokens: int, *, use_pipeline_runtime: bool) -> tuple[int, str, str, bool]:
-        """Build the cache key for a PP backbone variant.
-
-        The token bucket alone is not enough for PP inference: a ``4`` token
-        bucket can mean either one request prefill chunked to four prompt
-        tokens or four one-token decode requests. The resident stage runtime is
-        valid for the decode wavefront, while prefill chunks need the direct
-        SpectraX dispatch. Keeping the mode in the cache key lets both variants
-        coexist. When no resident ``pipeline_runtime`` is attached, runtime
-        dispatch collapses to ``False`` so lookups match the direct variant.
-        """
+        """Build the cache key for an MPMD backbone variant."""
         effective_use_runtime = bool(use_pipeline_runtime) and getattr(self, "_pipeline_runtime", None) is not None
         return (int(num_tokens), "backbone", self._compile_mode(), effective_use_runtime)
 
     def _backbone_decode_only(self, num_tokens: int, *, use_pipeline_runtime: bool) -> bool:
-        """Whether a backbone bucket traces under the decode-layout scope.
-
-        Deliberately a function of the cache key alone. ``padded_num_reqs`` is
-        not part of :meth:`_backbone_cache_key` — keeping it out is what makes
-        the compile cache linear in the bucket count instead of the cartesian
-        product — so anything selecting the traced layout must be recoverable
-        from the key. The two compile paths pass different request buckets for
-        the same key: :meth:`CompileOrchestrator._compile_backbone_variant`
-        sends ``num_tokens`` under the PP runtime and ``max_num_reqs``
-        otherwise, while :meth:`compile` forwards the live bucket. Reading the
-        caller's value would let whichever compiled first pin a layout the
-        other silently reuses, which is the invariant
-        :meth:`compile_backbone` documents.
-
-        The PP-runtime variant is therefore unconditionally decode: its real
-        request bucket IS the token bucket. That is an invariant, not an
-        assumption about this bucket —
-        :meth:`ExecutionManager._is_decode_only_window` gates every runtime
-        dispatch on ``use_pipeline_runtime`` behind a check that each active
-        scheduled row contributes exactly one token, so a prefill window can
-        never reach a variant traced here. The direct-dispatch variant serves
-        mixed windows and keeps the conservative ``max_num_reqs`` bucket.
-
-        Args:
-            num_tokens: Token-axis bucket.
-            use_pipeline_runtime: Whether the resident PP stage runtime serves
-                this variant.
-
-        Returns:
-            ``True`` for a pure-decode window.
-        """
-        if use_pipeline_runtime:
-            return True
-        return int(num_tokens) == int(self.max_num_reqs)
+        """Whether a backbone bucket traces under ``decode_mode_specs(True)``."""
+        return True if use_pipeline_runtime else int(num_tokens) == int(self.max_num_reqs)
 
     def has_backbone(self, num_tokens: int, *, use_pipeline_runtime: bool = True) -> bool:
-        """Whether a backbone variant has been compiled for the given token bucket.
-
-        Args:
-            num_tokens: Token-axis bucket size to look up.
-            use_pipeline_runtime: Whether to look for the resident PP-runtime
-                variant or the direct SpectraX-dispatch variant.
-
-        Returns:
-            ``True`` if the backbone cache already contains an entry for
-            ``num_tokens`` under the executor's current compile mode.
-        """
+        """Whether a backbone variant is compiled for ``num_tokens``."""
         if not self._uses_mpmd_mesh():
             return any(key[0] == int(num_tokens) and key[2] == "model_step" for key in self._cache)
         return self._backbone_cache_key(num_tokens, use_pipeline_runtime=use_pipeline_runtime) in self._backbone_cache
 
     def has_lm_head(self, padded_num_reqs: int) -> bool:
-        """Whether an LM-head variant has been compiled for the given request bucket.
-
-        Args:
-            padded_num_reqs: Request-axis bucket size to look up.
-
-        Returns:
-            ``True`` if the LM-head cache already contains an entry for
-            ``padded_num_reqs`` under the executor's current compile mode.
-        """
+        """Whether an LM-head variant is compiled for ``padded_num_reqs``."""
         if not self._uses_mpmd_mesh():
             return any(key[1] == int(padded_num_reqs) and key[2] == "model_step" for key in self._cache)
-        mode = self._compile_mode()
-        return (int(padded_num_reqs), "lm_head", mode) in self._lm_head_cache
+        return (int(padded_num_reqs), "lm_head", self._compile_mode()) in self._lm_head_cache
+
+    def _project_backbone_output(
+        self,
+        lm_head_fn: tp.Any,
+        graphstate_: tp.Any,
+        graphother_: tp.Any,
+        backbone_out: BackboneOutputs,
+        metadata_: BatchMetadata,
+        padded_num_reqs: int,
+    ) -> ModelStepOutputs:
+        """Gather last-token hidden rows from ``backbone_out`` and run ``lm_head_fn``."""
+        logits_indices = metadata_.logits_indices[: int(padded_num_reqs)]
+        if self._uses_mpmd_mesh():
+            logits_indices = replicate_on_array_mesh(logits_indices, backbone_out.hidden_states)
+        gathered_hs = self._place_lm_head_hidden(backbone_out.hidden_states[logits_indices])
+        logits = lm_head_fn(graphstate_, graphother_, gathered_hs)
+        return ModelStepOutputs(kv_pages=backbone_out.kv_pages, hidden_states=backbone_out.hidden_states, logits=logits)
 
     def get_compiled(
         self,
@@ -1864,34 +1099,7 @@ class ModelStepExecutor:
         use_pipeline_runtime: bool = True,
         decode_only: bool = False,
     ) -> tp.Any:
-        """Stitch backbone + LM head into a single combined callable.
-
-        Looks both compiled halves up under the executor's current compile
-        mode and returns a closure that mimics the pre-split unified
-        ``model_step`` signature: ``(graphstate, graphother, kv_pages,
-        metadata) -> ModelStepOutputs``. The closure performs the
-        ``hidden_states[logits_indices]`` gather *outside* the LM-head
-        executable so that compiled variant sees a ``[padded_num_reqs,
-        hidden_dim]`` input regardless of ``num_tokens``.
-
-        Args:
-            num_tokens: Token-axis bucket size; selects the backbone
-                variant.
-            padded_num_reqs: Request-axis bucket size; selects the LM-head
-                variant.
-            use_pipeline_runtime: Selects the PP backbone runtime mode. Decode
-                wavefronts use the resident stage runtime; prefill chunks use
-                direct SpectraX dispatch.
-            decode_only: SPMD only: the window is pure decode, so its
-                decode-layout program is preferred (see :meth:`model_step_key`).
-
-        Returns:
-            Callable producing :class:`ModelStepOutputs` from
-            ``(graphstate, graphother, kv_pages, metadata)``. The returned
-            ``ModelStepOutputs`` carries the updated KV pages, the full
-            backbone hidden states (so callers may reuse them for spec
-            decoding etc.), and the gathered logits.
-        """
+        """Return the compiled model step (fused SPMD/PP or stitched backbone + LM head)."""
         mode = self._compile_mode()
         if not self._uses_mpmd_mesh():
             return self._cache_lookup(
@@ -1901,78 +1109,32 @@ class ModelStepExecutor:
         if fused_key in self._cache:
             return self._cache_lookup(self._cache, fused_key)
         backbone_fn = self._cache_lookup(
-            self._backbone_cache,
-            self._backbone_cache_key(num_tokens, use_pipeline_runtime=use_pipeline_runtime),
+            self._backbone_cache, self._backbone_cache_key(num_tokens, use_pipeline_runtime=use_pipeline_runtime)
         )
         lm_head_fn = self._cache_lookup(self._lm_head_cache, (int(padded_num_reqs), "lm_head", mode))
-        _pnr = int(padded_num_reqs)
+        pnr = int(padded_num_reqs)
 
         def _combined(graphstate_, graphother_, kv_pages_, metadata_):
-            """Stitched ``backbone -> gather -> lm_head`` callable for a window.
-
-            Mirrors the pre-split fused ``model_step`` signature so callers do
-            not have to know whether the backbone and LM head were compiled
-            independently. Performs the ``hidden_states[logits_indices]`` gather
-            on the host trace (outside the compiled LM head) so the LM-head
-            executable always sees ``[padded_num_reqs, hidden_dim]`` regardless
-            of the active token bucket.
-            """
             backbone_out = backbone_fn(graphstate_, graphother_, kv_pages_, metadata_)
-            # Gather outside the compiled lm_head so it always sees
-            # [padded_num_reqs, hidden_dim] regardless of num_tokens.
-            logits_indices = metadata_.logits_indices[:_pnr]
-            if self._uses_mpmd_mesh():
-                logits_indices = replicate_on_array_mesh(logits_indices, backbone_out.hidden_states)
-            gathered_hs = backbone_out.hidden_states[logits_indices]
-            gathered_hs = self._place_lm_head_hidden(gathered_hs)
-            logits = lm_head_fn(graphstate_, graphother_, gathered_hs)
-            return ModelStepOutputs(
-                kv_pages=backbone_out.kv_pages,
-                hidden_states=backbone_out.hidden_states,
-                logits=logits,
-            )
+            return self._project_backbone_output(lm_head_fn, graphstate_, graphother_, backbone_out, metadata_, pnr)
 
         return _combined
 
     def get_backbone(self, *, num_tokens: int, use_pipeline_runtime: bool = True) -> tp.Any:
-        """Look up the compiled backbone for ``num_tokens``.
-
-        Args:
-            num_tokens: Token-axis bucket size identifying the variant.
-
-        Returns:
-            The compiled backbone callable. Has signature
-            ``(graphstate, graphother, kv_pages, metadata) -> BackboneOutputs``
-            (or, in the AOT-bound path, ``(kv_pages, metadata)`` with
-            graphstate / graphother captured as constants).
-
-        Raises:
-            KeyError: If no backbone has been compiled for that bucket
-                under the current compile mode.
-        """
+        """Look up the compiled backbone executable for ``num_tokens``."""
         return self._cache_lookup(
-            self._backbone_cache,
-            self._backbone_cache_key(num_tokens, use_pipeline_runtime=use_pipeline_runtime),
+            self._backbone_cache, self._backbone_cache_key(num_tokens, use_pipeline_runtime=use_pipeline_runtime)
         )
 
     def get_lm_head(self, *, padded_num_reqs: int) -> tp.Any:
-        """Look up the compiled LM head for ``padded_num_reqs``.
+        """Look up the compiled LM-head executable for ``padded_num_reqs``."""
+        return self._cache_lookup(self._lm_head_cache, (int(padded_num_reqs), "lm_head", self._compile_mode()))
 
-        Args:
-            padded_num_reqs: Request-axis bucket size identifying the
-                variant.
-
-        Returns:
-            The compiled LM-head callable producing ``logits`` of shape
-            ``[padded_num_reqs, vocab_size]`` from
-            ``(graphstate, graphother, gathered_hidden_states)``.
-
-        Raises:
-            KeyError: If no LM head has been compiled for that bucket
-                under the current compile mode.
-        """
-        mode = self._compile_mode()
-        return self._cache_lookup(self._lm_head_cache, (int(padded_num_reqs), "lm_head", mode))
+    def _call_stage_lm_head(self, stage_fn: tp.Callable[..., jax.Array], *args: tp.Any) -> jax.Array:
+        """Invoke a compiled stage-local LM head with the live exported state and post-process."""
+        if self._lm_head_state is None:
+            raise ValueError("eSurge PP lm_head state was not initialized.")
+        return stage_fn(self._lm_head_state, *args, self._lm_head_graphdef, self._lm_head_postprocess)
 
     def get_pipeline_lm_head(
         self,
@@ -1981,22 +1143,7 @@ class ModelStepExecutor:
         part_rows: tuple[int, ...],
         part_token_shapes: tuple[int, ...] | None = None,
     ) -> tp.Any:
-        """Return a PP decode LM-head that gathers/concats microbatch hidden rows.
-
-        The normal PP microbatch path used to launch a separate combine kernel
-        to gather hidden rows from each microbatch into a full
-        ``[padded_num_reqs, hidden]`` tensor, then launch the LM head.  This
-        variant folds that gather/concat directly into the final-stage LM-head
-        executable, which removes one device dispatch from every decode step.
-
-        Args:
-            padded_num_reqs: Padded request-count bucket for output logits.
-            part_rows: Number of gathered rows (index vector length) per microbatch.
-            part_token_shapes: Optional leading token dimension of each microbatch's
-                backbone ``hidden_states`` tensor (``microbatch_num_tokens``). When
-                supplied, warm-up traces the exact runtime tensor shapes instead of
-                ``part_rows``, avoiding a redundant first-call recompile.
-        """
+        """Return a stage-local PP LM-head callable that gathers and concatenates microbatch hidden parts."""
         mode = self._compile_mode()
         part_rows = tuple(int(x) for x in part_rows)
         if part_token_shapes is None:
@@ -2013,52 +1160,24 @@ class ModelStepExecutor:
             return cached
         if not self._uses_mpmd_mesh():
             return self.get_lm_head(padded_num_reqs=padded_num_reqs)
-        if self._lm_head_graphdef is None or self._lm_head_state is None:
-            raise ValueError("eSurge PP lm_head state was not initialized.")
 
+        _stage_mesh, mesh_context, logits_sharding, uses_tied, tied_precision = self._stage_lm_head_runtime_spec()
         hidden_dim = self._lm_head_input_dim()
         dtype = self.model.dtype
-        dummy_parts = []
-        dummy_indices = []
+        dummy_parts, dummy_indices = [], []
         for rows, token_rows in zip(part_rows, resolved_token_shapes, strict=True):
             rows = max(1, int(rows))
-            token_rows = max(rows, int(token_rows))
-            dummy_hs = jnp.zeros((token_rows, hidden_dim), dtype=dtype)
+            dummy_hs = jnp.zeros((max(rows, int(token_rows)), hidden_dim), dtype=dtype)
             part_sharding = self._lm_head_hidden_sharding(tuple(dummy_hs.shape))
             if part_sharding is not None:
                 dummy_hs = jax.device_put(dummy_hs, part_sharding)
             dummy_parts.append(dummy_hs)
             dummy_indices.append(self._place_lm_head_index(jnp.arange(rows, dtype=jnp.int32)))
 
-        stage_mesh = self._lm_head_stage_mesh()
-        logits_sharding = self._lm_head_replicated_sharding()
-        lm_head_state = self._lm_head_state
-        lm_head_graphdef = self._lm_head_graphdef
-        uses_tied_projection = self._lm_head_uses_tied_projection and not getattr(
-            self, "_lm_head_projection_is_complete", False
-        )
-        mesh_context = stage_mesh if stage_mesh is not None else self.model.mesh
-
-        jit_kwargs = {}
-        if logits_sharding is not None:
-            jit_kwargs["out_shardings"] = logits_sharding
-
-        tied_precision = getattr(self, "_lm_head_tied_precision", None)
+        jit_kwargs = {"out_shardings": logits_sharding} if logits_sharding is not None else {}
 
         @jax.jit(static_argnums=(3, 4), **jit_kwargs)
         def _stage_lm_head_from_parts(head_state_, hidden_parts_, index_parts_, head_graphdef, postprocess):
-            """Per-PP-stage compiled LM head consuming microbatch hidden parts.
-
-            The PP backbone produces one ``hidden_parts_[i]`` tensor per
-            microbatch on the final stage; this compiled function gathers the
-            relevant rows via ``index_parts_[i]``, concatenates and pads them
-            to ``padded_num_reqs``, applies the LM head projection (handling
-            tied weights and ``native_forward`` overrides), and applies the
-            model's final logit post-processing (see
-            :func:`resolve_lm_logit_postprocess`) before returning the
-            logits. Runs inside the
-            stage submesh so logits sharding matches the LM-head placement.
-            """
             with mesh_context:
                 with jax.named_scope("easydel/esurge/pp_lm_head_from_parts"):
                     with jax.named_scope("easydel/esurge/pp_lm_head_from_parts/gather_hidden_rows"):
@@ -2071,56 +1190,46 @@ class ModelStepExecutor:
                         if pad_rows > 0:
                             hs_ = jnp.pad(hs_, ((0, pad_rows), (0, 0)))
                         hs_ = hs_[: int(padded_num_reqs)]
-
                     return _project_stage_lm_head(
                         head_graphdef,
                         head_state_,
                         hs_,
-                        uses_tied_projection=uses_tied_projection,
+                        uses_tied_projection=uses_tied,
                         postprocess=postprocess,
                         tied_precision=tied_precision,
                         scope="easydel/esurge/pp_lm_head_from_parts",
                     )
 
-        _ = _stage_lm_head_from_parts(
-            lm_head_state,
-            tuple(dummy_parts),
-            tuple(dummy_indices),
-            lm_head_graphdef,
-            self._lm_head_postprocess,
-        )
+        _ = self._call_stage_lm_head(_stage_lm_head_from_parts, tuple(dummy_parts), tuple(dummy_indices))
 
         def wrapped_lm_head_from_parts(graphstate_, graphother_, hidden_parts_, index_parts_):
-            """Trace-friendly wrapper that re-binds the live LM-head state.
-
-            ``graphstate_`` / ``graphother_`` are captured here only for API
-            compatibility — the compiled inner closure (``_stage_lm_head_from_parts``)
-            instead reads ``self._lm_head_state`` directly so weight hot-swaps
-            via :meth:`update_graphs` take effect without recompilation.
-            """
-            _ = (graphstate_, graphother_)
-            if self._lm_head_state is None:
-                raise ValueError("eSurge PP lm_head state was not initialized.")
-            # The PP backbone emits the final-stage hidden rows and their gather
-            # indices on the *final* stage's submesh, but this LM-head jit runs on
-            # the LM-head stage (stage 0 for tied embeddings). Rebind the small
-            # per-part tensors onto the LM-head-stage sharding so the jit sees all
-            # of its inputs (tied weight + hidden + indices) on one device set,
-            # instead of replicating the large tied projection onto the final
-            # stage. For untied heads the LM-head stage is the final stage, so
-            # these are no-ops.
-            hidden_parts_ = tuple(self._place_lm_head_hidden(part) for part in hidden_parts_)
-            index_parts_ = tuple(self._place_lm_head_index(idx) for idx in index_parts_)
-            return _stage_lm_head_from_parts(
-                self._lm_head_state,
-                hidden_parts_,
-                index_parts_,
-                self._lm_head_graphdef,
-                self._lm_head_postprocess,
+            del graphstate_, graphother_
+            return self._call_stage_lm_head(
+                _stage_lm_head_from_parts,
+                tuple(self._place_lm_head_hidden(part) for part in hidden_parts_),
+                tuple(self._place_lm_head_index(idx) for idx in index_parts_),
             )
 
         self._cache_store(self._pipeline_lm_head_cache, key, wrapped_lm_head_from_parts)
         return wrapped_lm_head_from_parts
+
+    def _compile_aot_or_jit(
+        self,
+        cache: OrderedDict,
+        key: tp.Any,
+        fn: tp.Any,
+        lower_args: tuple[tp.Any, ...],
+        jit_wrapper: tp.Callable[..., tp.Any],
+        jit_call_args: tuple[tp.Any, ...],
+    ) -> tp.Any:
+        """Lower+compile ``fn`` in AOT mode or warm ``jit_wrapper`` in JIT mode, then cache under ``key``."""
+        if self.use_aot_forward:
+            compiled = fn.lower(*lower_args).compile()  # pyright: ignore[reportFunctionMemberAccess]
+            self._cache_store(cache, key, compiled)
+            return None
+        out = jit_wrapper(*jit_call_args)
+        self._cache_store(cache, key, jit_wrapper)
+        return out
 
     def compile(
         self,
@@ -2132,56 +1241,13 @@ class ModelStepExecutor:
         graphother: tp.Any,
         inputs: StepFunctionInputs,
     ) -> ModelStepOutputs | BackboneOutputs | None:
-        """Compile (or no-op-if-cached) the backbone and the LM head.
-
-        Backbone is keyed solely by ``num_tokens`` because its compute
-        cost dominates and depends only on the token-axis padding;
-        request-axis padding is absorbed by the LM-head executable, which
-        is keyed solely by ``padded_num_reqs``. This split keeps the
-        compile-cache product small (``|num_tokens|`` + ``|padded_num_reqs|``
-        instead of their cartesian product).
-
-        Args:
-            num_tokens: Token-axis bucket size to compile for.
-            padded_num_reqs: Request-axis bucket size to compile for.
-            graphdef: Static model graph definition. Stashed on ``self`` so
-                wrapper closures can see fresh weights after a hot-swap.
-            graphstate: Live mutable parameters used as the trace template.
-            graphother: Live auxiliary buffers used as the trace template.
-            inputs: Dummy ``StepFunctionInputs`` shaped for ``num_tokens``
-                used by the AOT path's ``lower(...).compile()`` call.
-
-        Returns:
-            :class:`BackboneOutputs` produced by the eager pre-touch when
-            the backbone path uses warmed ``spx.jit`` callables.
-            ``None`` if either half was already compiled or when the AOT
-            path is taken (no eager call is made).
-        """
+        """Compile the fused SPMD step, or both backbone and LM head on MPMD."""
+        shared = dict(graphdef=graphdef, graphstate=graphstate, graphother=graphother, inputs=inputs)
         if not self._uses_mpmd_mesh():
-            return self.compile_model_step(
-                num_tokens=num_tokens,
-                padded_num_reqs=padded_num_reqs,
-                graphdef=graphdef,
-                graphstate=graphstate,
-                graphother=graphother,
-                inputs=inputs,
-            )
+            return self.compile_model_step(num_tokens=num_tokens, padded_num_reqs=padded_num_reqs, **shared)
         self.graphdef = graphdef
-        backbone_out = self.compile_backbone(
-            num_tokens=num_tokens,
-            padded_num_reqs=padded_num_reqs,
-            graphdef=graphdef,
-            graphstate=graphstate,
-            graphother=graphother,
-            inputs=inputs,
-        )
-        self.compile_lm_head(
-            padded_num_reqs=padded_num_reqs,
-            graphdef=graphdef,
-            graphstate=graphstate,
-            graphother=graphother,
-            inputs=inputs,
-        )
+        backbone_out = self.compile_backbone(num_tokens=num_tokens, padded_num_reqs=padded_num_reqs, **shared)
+        self.compile_lm_head(padded_num_reqs=padded_num_reqs, **shared)
         return backbone_out
 
     def compile_model_step(
@@ -2195,48 +1261,23 @@ class ModelStepExecutor:
         inputs: StepFunctionInputs,
         decode_layout: bool = False,
     ) -> ModelStepOutputs | None:
-        """Compile the fused SPMD model step for one token/request bucket pair.
-
-        ``decode_layout=True`` compiles the separate pure-decode program (``"model_step_decode"`` key, traced under the
-        decode layout and the single-token promise :func:`~easydel.infra.sharding.single_token_rows`) that pure-decode
-        windows of the pair run: for a pair beyond :data:`DECODE_LAYOUT_MAX_TOKENS_PER_REQ`, and for a pair within it
-        whose general trace asked for the promise (:attr:`single_token_pairs`, recorded while the general program is
-        traced, so the general program must be compiled first). Other pairs within the ratio trace their general
-        program under the decode layout and need nothing more.
-
-        The MPMD path intentionally keeps the backbone and LM head separate so
-        stage-local placement can be controlled. On SPMD there is no stage
-        boundary, so splitting the decode step into backbone -> host-side gather
-        -> LM-head creates extra device dispatches on every generated token.
-        This fused executable restores the old single-step shape while keeping
-        the same ``ModelStepOutputs`` contract.
-        """
+        """Compile and cache the fused SPMD model step (or its pure-decode twin)."""
         if self._uses_mpmd_mesh():
             raise RuntimeError("compile_model_step is only used on SPMD meshes.")
         if self._model_step_fn is None:
             raise RuntimeError("SPMD model-step function was not initialized.")
 
         self.graphdef = graphdef
-        mode = self._compile_mode()
         pair = (int(num_tokens), int(padded_num_reqs))
         traced_decode = traces_decode_layout(num_tokens, padded_num_reqs) or self._prefer_replicated_residual()
         separate_decode = bool(decode_layout) and (not traced_decode or pair in self.single_token_pairs)
         decode_only = separate_decode or traced_decode
-        key = (*pair, "model_step_decode" if separate_decode else "model_step", mode)
+        key = (*pair, "model_step_decode" if separate_decode else "model_step", self._compile_mode())
         if key in self._cache:
             return None
         step_fn = self._model_step_fn_decode if separate_decode else self._model_step_fn
-
         graphstate_arg, graphother_arg = self._graph_call_args(graphstate, graphother)
-        # Buckets with few tokens per request (``traces_decode_layout``) and
-        # decode twins are traced under the decode-layout scope: the residual
-        # stream stays replicated over TP, removing the per-layer
-        # norm/qkv/router collectives self-inflicted by tp-sharded activations.
-        # The condition is derivable from the bucket key itself, so the
-        # compiled cache stays consistent (a given (num_tokens,
-        # padded_num_reqs) shape always traces in the same mode). The
-        # pure-decode twin also traces under the single-token promise; the
-        # general trace records whether the model asked for it.
+
         with (
             decode_mode_specs(decode_only),
             single_token_rows(separate_decode),
@@ -2245,8 +1286,6 @@ class ModelStepExecutor:
             if self.use_aot_forward:
                 compiled = None
                 if not self._graph_arg_formats_resolved:
-                    # Once per executor, before any program exists: only the decode layout's preferences are
-                    # adopted (the first pair compiled is the smallest token bucket).
                     self._graph_arg_formats_resolved = True
                     auto_fn = (
                         self._build_model_step_fn(
@@ -2261,53 +1300,24 @@ class ModelStepExecutor:
                     if auto_fn is not None:
                         compiled = self._adopt_decode_graph_layouts(
                             auto_fn,
-                            (
-                                graphdef,
-                                graphstate_arg,
-                                graphother_arg,
-                                inputs.kv_pages,
-                                inputs.batch_metadata,
-                                int(padded_num_reqs),
-                            ),
+                            (graphdef, graphstate_arg, graphother_arg, inputs.kv_pages, inputs.batch_metadata, pair[1]),
                         )
                         graphstate_arg, graphother_arg = self._graph_call_args(graphstate, graphother)
                 if compiled is None:
                     compiled = step_fn.lower(  # pyright: ignore[reportFunctionMemberAccess]
-                        *(
-                            graphdef,
-                            graphstate_arg,
-                            graphother_arg,
-                            inputs.kv_pages,
-                            inputs.batch_metadata,
-                            int(padded_num_reqs),
-                        )
+                        graphdef, graphstate_arg, graphother_arg, inputs.kv_pages, inputs.batch_metadata, pair[1]
                     ).compile()
-                if queries.asked and not separate_decode:
-                    self._single_token_pairs.add(pair)
-                self._cache_store(self._cache, key, compiled)
-                return None
+                cached_fn, out = compiled, None
+            else:
 
-            def wrapped_model_step(graphstate_, graphother_, kv_pages_, metadata_):
-                """JIT-mode SPMD model-step wrapper that re-injects the live ``graphdef``.
+                def wrapped_model_step(graphstate_, graphother_, kv_pages_, metadata_):
+                    return step_fn(self.graphdef, graphstate_, graphother_, kv_pages_, metadata_, padded_num_reqs)
 
-                Captures ``self`` so the AOT-bypass path always traces against the
-                most recent graphdef set by :meth:`update_graphs`, while keeping
-                the wrapper's ``(graphstate, graphother, kv_pages, metadata)``
-                signature symmetric with the AOT-compiled variant.
-                """
-                return step_fn(
-                    self.graphdef,
-                    graphstate_,
-                    graphother_,
-                    kv_pages_,
-                    metadata_,
-                    padded_num_reqs,
-                )
-
-            out = wrapped_model_step(graphstate_arg, graphother_arg, inputs.kv_pages, inputs.batch_metadata)
+                cached_fn = wrapped_model_step
+                out = wrapped_model_step(graphstate_arg, graphother_arg, inputs.kv_pages, inputs.batch_metadata)
         if queries.asked and not separate_decode:
             self._single_token_pairs.add(pair)
-        self._cache_store(self._cache, key, wrapped_model_step)
+        self._cache_store(self._cache, key, cached_fn)
         return out
 
     def compile_pipeline_model_step(
@@ -2320,33 +1330,18 @@ class ModelStepExecutor:
         graphother: tp.Any,
         inputs: StepFunctionInputs,
     ) -> ModelStepOutputs | None:
-        """Compile the fused PP model step for one token/request bucket pair.
-
-        The regular MPMD decode path historically launched the pipeline
-        backbone, then gathered sampled hidden rows and ran a separate final-
-        stage LM-head executable. That split is useful for PP microbatch
-        wavefronts, but it is expensive for the latency path where each decode
-        step contains a single logical batch: the extra LM-head launch lands on
-        every generated token.
-
-        This variant keeps the backbone split across SpectraX pipeline stages
-        while placing the sampled-row gather and LM-head projection in the same
-        final-stage ``sxjit`` plan. It is only enabled for untied LM heads; tied
-        projection models still use the split path so their embedding-stage
-        weights are not pulled across the PP boundary.
-        """
+        """Compile and cache the fused MPMD PP model step (backbone + final-stage LM head)."""
         if not self._uses_mpmd_mesh():
             raise RuntimeError("compile_pipeline_model_step is only used on MPMD meshes.")
         if not self.supports_pipeline_model_step:
             return None
 
         self.graphdef = graphdef
-        mode = self._compile_mode()
-        key = (int(num_tokens), int(padded_num_reqs), "model_step", mode)
+        pnr = int(padded_num_reqs)
+        key = (int(num_tokens), pnr, "model_step", self._compile_mode())
         if key in self._cache:
             return None
 
-        pnr = int(padded_num_reqs)
         kv_t, gs_t, go_t = getattr(self, "_pipeline_model_step_templates", (None, None, None))
         if kv_t is None and inputs is not None:
             self.refresh_kv_pages_template(inputs.kv_pages)
@@ -2355,25 +1350,10 @@ class ModelStepExecutor:
         pipeline_model_step_fn = self._get_pipeline_model_step_fn(pnr, graphdef=self.graphdef)
 
         def wrapped_pipeline_model_step(graphstate_, graphother_, kv_pages_, metadata_):
-            """Dispatch the fused PP backbone+LM-head plan for one decode step.
-
-            Forwards to :meth:`_dispatch_pipeline_model_step`, which routes the
-            call through the resident :class:`PipelineStageRuntime` when one is
-            configured. The closure binds ``padded_num_reqs`` and the prepared
-            ``pipeline_model_step_fn`` so the SpectraX prepare cache stays
-            stable across decode steps with the same window shape.
-            """
             return self._dispatch_pipeline_model_step(
-                pipeline_model_step_fn,
-                graphstate_,
-                graphother_,
-                kv_pages_,
-                metadata_,
-                padded_num_reqs=pnr,
+                pipeline_model_step_fn, graphstate_, graphother_, kv_pages_, metadata_, padded_num_reqs=pnr
             )
 
-        # See compile_model_step: pure-decode buckets trace under the
-        # decode-layout scope (condition derivable from the bucket key).
         with decode_mode_specs(int(num_tokens) == pnr):
             out = wrapped_pipeline_model_step(graphstate, graphother, inputs.kv_pages, inputs.batch_metadata)
         self._cache_store(self._cache, key, wrapped_pipeline_model_step)
@@ -2390,61 +1370,20 @@ class ModelStepExecutor:
         inputs: StepFunctionInputs,
         use_pipeline_runtime: bool = True,
     ) -> BackboneOutputs | None:
-        """Compile the transformer forward for one token bucket.
-
-        Selects between three implementations depending on the active
-        compile mode (set by :meth:`_compile_mode`):
-
-        * **MPMD** — wraps the call in a closure that defers to
-          :meth:`_dispatch_pipeline_backbone`, which routes through the
-          resident :class:`PipelineStageRuntime` when available; eagerly
-          warms once with the dummy inputs.
-        * **AOT** — lowers and compiles the backbone jit through
-          ``spx.jit(...).lower(...).compile()`` with graphstate / graphother
-          as normal dynamic inputs.
-        * **JIT** — stores a closure around the warmed ``spx.jit`` callable.
-
-        Caches the resulting callable in ``self._backbone_cache`` keyed
-        by ``(num_tokens, "backbone", mode)``.
-
-        Args:
-            num_tokens: Token-axis bucket to compile for.
-            padded_num_reqs: Request-axis bucket the caller is compiling for.
-                Accepted for signature symmetry with
-                :meth:`compile_model_step`; it does NOT select the trace mode,
-                because it is not part of the backbone cache key. See the
-                comment on the ``decode_only`` derivation below.
-            graphdef: Updated graphdef pinned on ``self`` for closure use.
-            graphstate, graphother: Trace templates / capture constants.
-            inputs: Dummy ``StepFunctionInputs`` providing concrete shapes
-                for the lower step.
-            use_pipeline_runtime: If true, route the MPMD wrapper through the
-                resident PP stage runtime. Prefill-shaped split buckets pass
-                false because the resident continuator is only valid for the
-                decode/carry wavefront path.
-
-        Returns:
-            :class:`BackboneOutputs` from the eager warm-up call when the
-            MPMD or non-bound JIT paths are taken; ``None`` for the AOT
-            paths (no eager call) and when the bucket was already cached.
-        """
+        """Compile and cache the transformer backbone for one token bucket."""
+        del padded_num_reqs
         self.graphdef = graphdef
         effective_use_runtime = bool(use_pipeline_runtime) and getattr(self, "_pipeline_runtime", None) is not None
         key = self._backbone_cache_key(num_tokens, use_pipeline_runtime=effective_use_runtime)
         if key in self._backbone_cache:
             return None
 
-        # See compile_model_step: pure-decode buckets trace under the decode-
-        # layout scope. The condition is derived from the cache key rather
-        # than from `padded_num_reqs`, so every caller compiling this bucket
-        # agrees on the layout — see _backbone_decode_only.
         decode_only = self._backbone_decode_only(num_tokens, use_pipeline_runtime=effective_use_runtime)
         backbone_fn = self._backbone_fn_decode if decode_only else self._backbone_fn
 
         if self._uses_mpmd_mesh():
 
-            def wrapped_backbone(graphstate_, graphother_, kv_pages_, metadata_):
-                """MPMD backbone wrapper using resident PP or direct sxjit dispatch."""
+            def wrapped_mpmd(graphstate_, graphother_, kv_pages_, metadata_):
                 if effective_use_runtime:
                     return self._dispatch_pipeline_backbone(
                         graphstate_, graphother_, kv_pages_, metadata_, backbone_fn=backbone_fn
@@ -2452,78 +1391,68 @@ class ModelStepExecutor:
                 return backbone_fn(self.graphdef, graphstate_, graphother_, kv_pages_, metadata_)
 
             with decode_mode_specs(decode_only):
-                out = wrapped_backbone(graphstate, graphother, inputs.kv_pages, inputs.batch_metadata)
+                out = wrapped_mpmd(graphstate, graphother, inputs.kv_pages, inputs.batch_metadata)
             jax.block_until_ready(out.hidden_states)
-            self._cache_store(self._backbone_cache, key, wrapped_backbone)
+            self._cache_store(self._backbone_cache, key, wrapped_mpmd)
             return out
 
-        if self.use_aot_forward:
-            with decode_mode_specs(decode_only):
-                compiled = backbone_fn.lower(  # pyright: ignore[reportFunctionMemberAccess]
-                    *(graphdef, graphstate, graphother, inputs.kv_pages, inputs.batch_metadata)
-                ).compile()
-            self._cache_store(self._backbone_cache, key, compiled)
-            return None
-
-        def wrapped_backbone(graphstate_, graphother_, kv_pages_, metadata_):
-            """JIT-mode backbone wrapper that re-injects the live ``graphdef``.
-
-            Lets weight hot-swaps (via :meth:`update_graphs`) take effect on
-            the next call without recompiling, by reading ``self.graphdef``
-            inside the closure each call.
-            """
+        def wrapped_jit(graphstate_, graphother_, kv_pages_, metadata_):
             return backbone_fn(self.graphdef, graphstate_, graphother_, kv_pages_, metadata_)
 
         with decode_mode_specs(decode_only):
-            out = wrapped_backbone(graphstate, graphother, inputs.kv_pages, inputs.batch_metadata)
-        self._cache_store(self._backbone_cache, key, wrapped_backbone)
-        return out
+            return self._compile_aot_or_jit(
+                self._backbone_cache,
+                key,
+                backbone_fn,
+                (graphdef, graphstate, graphother, inputs.kv_pages, inputs.batch_metadata),
+                wrapped_jit,
+                (graphstate, graphother, inputs.kv_pages, inputs.batch_metadata),
+            )
+
+    def _pp_prepare_key(
+        self,
+        kind: str,
+        num_tokens: int,
+        kv_pages: tp.Any,
+        metadata: tp.Any,
+        *,
+        padded_num_reqs: int | None = None,
+    ) -> tuple[tp.Hashable, ...]:
+        """Build the SpectraX PP ``prepare_cache_key`` tuple."""
+        kv_sig = self._kv_prepare_signature(kv_pages, metadata)
+        tail = (kv_sig, id(self.graphdef), int(getattr(self, "_weight_generation", 0)))
+        if padded_num_reqs is not None:
+            return (kind, int(num_tokens), int(padded_num_reqs), *tail)
+        return (kind, int(num_tokens), *tail)
+
+    def _dispatch_pp(
+        self,
+        fn: tp.Any,
+        *args: tp.Any,
+        prepare_cache_key: tuple[tp.Hashable, ...],
+        runtime_static_argnums: tuple[int, ...],
+    ) -> tp.Any:
+        """Dispatch ``fn(*args)`` through ``pipeline_runtime`` if active, else directly."""
+        pipeline_runtime = self.pipeline_runtime
+        if pipeline_runtime is None:
+            return fn(*args)
+        return pipeline_runtime.dispatch(
+            fn, *args, prepare_cache_key=prepare_cache_key, runtime_static_argnums=runtime_static_argnums
+        )
 
     def _dispatch_pipeline_backbone(
         self, graphstate_, graphother_, kv_pages_, metadata_, *, backbone_fn=None
     ) -> BackboneOutputs:
-        """Run the backbone through the resident PP runtime, falling back to direct call.
-
-        Called from the MPMD-mode wrapper installed by
-        :meth:`compile_backbone`. When :class:`PipelineStageRuntime` is
-        available (it is, whenever the executor was built with an
-        enabled :class:`PipelineInferencePlan`), the call is routed
-        through :meth:`PipelineStageRuntime.dispatch` so the
-        per-stage worker threads service the SpectraX compile plan and
-        last-call dispatch stats are surfaced via
-        :meth:`last_pipeline_stats`. With no runtime configured (single-
-        stage MPMD topology), the fallback path invokes ``self._backbone_fn``
-        directly, leaving SpectraX's default in-line dispatcher in
-        charge.
-
-        Args:
-            graphstate_, graphother_, kv_pages_, metadata_: Same step
-                inputs the compiled wrapper received from the runner.
-            backbone_fn: The layout-specific backbone jit to dispatch
-                (decode twin vs standard); defaults to the standard fn for
-                legacy callers.
-
-        Returns:
-            :class:`BackboneOutputs` for this step.
-        """
-        if backbone_fn is None:
-            backbone_fn = self._backbone_fn
-        pipeline_runtime = self.pipeline_runtime
-        if pipeline_runtime is None:
-            return backbone_fn(self.graphdef, graphstate_, graphother_, kv_pages_, metadata_)
-        return pipeline_runtime.dispatch(
-            backbone_fn,
+        """Run the backbone through the resident PP runtime, falling back to direct dispatch."""
+        return self._dispatch_pp(
+            self._backbone_fn if backbone_fn is None else backbone_fn,
             self.graphdef,
             graphstate_,
             graphother_,
             kv_pages_,
             metadata_,
-            prepare_cache_key=(
-                "backbone",
-                int(metadata_.input_ids_buf.shape[0]),
-                self._kv_prepare_signature(kv_pages_, metadata_),
-                id(self.graphdef),
-                int(getattr(self, "_weight_generation", 0)),
+            prepare_cache_key=self._pp_prepare_key(
+                "backbone", int(metadata_.input_ids_buf.shape[0]), kv_pages_, metadata_
             ),
             runtime_static_argnums=(0, 1, 2),
         )
@@ -2538,34 +1467,19 @@ class ModelStepExecutor:
         *,
         padded_num_reqs: int,
     ) -> ModelStepOutputs:
-        """Run the fused PP model step through the resident pipeline runtime.
-
-        This mirrors :meth:`_dispatch_pipeline_backbone`, but the prepared
-        ``sxjit`` function includes the sampled-row hidden gather and LM-head
-        projection. The prepare-cache key includes both token and request
-        buckets because the LM-head gather has a static ``padded_num_reqs``.
-        """
-        pipeline_runtime = self.pipeline_runtime
-        if pipeline_runtime is None:
-            return pipeline_model_step_fn(
-                graphstate_,
-                graphother_,
-                kv_pages_,
-                metadata_,
-            )
-        return pipeline_runtime.dispatch(
+        """Run the fused PP model step through the resident PP runtime, falling back to direct dispatch."""
+        return self._dispatch_pp(
             pipeline_model_step_fn,
             graphstate_,
             graphother_,
             kv_pages_,
             metadata_,
-            prepare_cache_key=(
+            prepare_cache_key=self._pp_prepare_key(
                 "model_step",
                 int(metadata_.input_ids_buf.shape[0]),
-                int(padded_num_reqs),
-                self._kv_prepare_signature(kv_pages_, metadata_),
-                id(self.graphdef),
-                int(getattr(self, "_weight_generation", 0)),
+                kv_pages_,
+                metadata_,
+                padded_num_reqs=int(padded_num_reqs),
             ),
             runtime_static_argnums=(0, 1),
         )
@@ -2579,31 +1493,18 @@ class ModelStepExecutor:
         *,
         num_tokens: int,
     ) -> dict[int, dict[int, int]]:
-        """Map KV input leaves to same-stage KV outputs for PP microbatches.
-
-        ``BackboneOutputs`` flattens as ``(kv_pages leaves..., hidden_states)``.
-        The sxjit plan tells us which physical stage produced each output leaf;
-        pairing those first ``len(kv_pages)`` output leaves with the
-        corresponding ``kv_pages`` input leaves gives SpectraX enough
-        information to carry each stage's local cache from microbatch N to
-        microbatch N+1 while the other stages continue their own wavefront.
-        """
+        """Map stage-local KV input leaves to KV output leaves for PP wavefront carry."""
         cache_key = (int(num_tokens), self._kv_prepare_signature(kv_pages_, metadata_))
         cached = self._pipeline_kv_carry_map_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        # The microbatched PP wavefront always runs the decode-layout twin.
         prepare = getattr(self._backbone_fn_decode, "_mpmd_prepare", None)
         if prepare is None:
             return {}
-        state = prepare(self.graphdef, graphstate_, graphother_, kv_pages_, metadata_)
-        fn_outvar_map = state.get("fn_outvar_map")
-        if not fn_outvar_map:
-            return {}
-
+        fn_outvar_map = prepare(self.graphdef, graphstate_, graphother_, kv_pages_, metadata_).get("fn_outvar_map")
         kv_flat_count = len(jax.tree.leaves(kv_pages_))
-        if kv_flat_count <= 0:
+        if not fn_outvar_map or kv_flat_count <= 0:
             return {}
         if len(fn_outvar_map) < kv_flat_count:
             raise RuntimeError("MPMD backbone output map is missing KV-cache leaves.")
@@ -2612,12 +1513,8 @@ class ModelStepExecutor:
         carry_map: dict[int, dict[int, int]] = {}
         for leaf_offset in range(kv_flat_count):
             mapping = fn_outvar_map[leaf_offset]
-            if len(mapping) < 2:
-                continue
-            stage_idx, stage_out_pos = mapping[:2]
-            if not isinstance(stage_idx, int):
-                continue
-            carry_map.setdefault(int(stage_idx), {})[kv_flat_start + leaf_offset] = int(stage_out_pos)
+            if len(mapping) >= 2 and isinstance(mapping[0], int):
+                carry_map.setdefault(int(mapping[0]), {})[kv_flat_start + leaf_offset] = int(mapping[1])
         self._pipeline_kv_carry_map_cache[cache_key] = carry_map
         return carry_map
 
@@ -2628,56 +1525,22 @@ class ModelStepExecutor:
         padded_num_reqs: int,
         input_batches: tp.Sequence[tuple[tp.Any, tp.Any, tp.Any, BatchMetadata]],
     ) -> list[ModelStepOutputs]:
-        """Execute same-shaped model-step microbatches through the PP wavefront.
-
-        This is used by decode-time pipeline parallelism. The transformer
-        backbone runs via SpectraX's stage-local carry executor; the LM head
-        remains the small final-stage projection already used by
-        :meth:`get_compiled`.
-
-        Args:
-            num_tokens: Token-axis bucket size shared by every microbatch.
-            padded_num_reqs: Request-axis bucket size shared by every microbatch.
-            input_batches: Iterable of ``(graphstate, graphother, kv_pages,
-                metadata)`` tuples, one per microbatch.
-
-        Returns:
-            List of :class:`ModelStepOutputs`, one per microbatch, in the
-            order ``input_batches`` was provided.
-        """
-        if len(input_batches) == 0:
+        """Execute same-shaped microbatches through the PP wavefront and project logits."""
+        if not input_batches:
             return []
         if not self._uses_mpmd_mesh() or self._pipeline_runtime is None or len(input_batches) == 1:
             model_fn = self.get_compiled(
-                num_tokens=num_tokens,
-                padded_num_reqs=padded_num_reqs,
-                use_pipeline_runtime=False,
+                num_tokens=num_tokens, padded_num_reqs=padded_num_reqs, use_pipeline_runtime=False
             )
             return [model_fn(*batch) for batch in input_batches]
 
         backbone_outputs = self.execute_backbones_many(num_tokens=num_tokens, input_batches=input_batches)
         lm_head_fn = self.get_lm_head(padded_num_reqs=padded_num_reqs)
-
-        outputs: list[ModelStepOutputs] = []
-        _pnr = int(padded_num_reqs)
-        for (graphstate_, graphother_, _, metadata_), backbone_out in zip(
-            input_batches,
-            backbone_outputs,
-            strict=True,
-        ):
-            logits_indices = metadata_.logits_indices[:_pnr]
-            logits_indices = replicate_on_array_mesh(logits_indices, backbone_out.hidden_states)
-            gathered_hs = backbone_out.hidden_states[logits_indices]
-            gathered_hs = self._place_lm_head_hidden(gathered_hs)
-            logits = lm_head_fn(graphstate_, graphother_, gathered_hs)
-            outputs.append(
-                ModelStepOutputs(
-                    kv_pages=backbone_out.kv_pages,
-                    hidden_states=backbone_out.hidden_states,
-                    logits=logits,
-                )
-            )
-        return outputs
+        pnr = int(padded_num_reqs)
+        return [
+            self._project_backbone_output(lm_head_fn, gs, go, backbone_out, metadata_, pnr)
+            for (gs, go, _, metadata_), backbone_out in zip(input_batches, backbone_outputs, strict=True)
+        ]
 
     def execute_backbones_many(
         self,
@@ -2685,83 +1548,34 @@ class ModelStepExecutor:
         num_tokens: int,
         input_batches: tp.Sequence[tuple[tp.Any, tp.Any, tp.Any, BatchMetadata]],
     ) -> list[BackboneOutputs]:
-        """Run same-shaped backbone microbatches through SpectraX PP wavefront.
-
-        Args:
-            num_tokens: Token-axis bucket size shared by every microbatch.
-            input_batches: Iterable of ``(graphstate, graphother, kv_pages,
-                metadata)`` tuples, one per microbatch.
-
-        Returns:
-            List of :class:`BackboneOutputs` matching the order of
-            ``input_batches``.
-        """
-        if len(input_batches) == 0:
+        """Run same-shaped backbone microbatches through SpectraX's PP wavefront executor."""
+        if not input_batches:
             return []
         if not self._uses_mpmd_mesh() or self._pipeline_runtime is None or len(input_batches) == 1:
             backbone_fn = self.get_backbone(num_tokens=num_tokens)
             return [backbone_fn(*batch) for batch in input_batches]
 
         self.get_backbone(num_tokens=num_tokens)
-        graphstate0, graphother0, kv_pages0, metadata0 = input_batches[0]
-        carry_map = self._build_pipeline_kv_carry_map(
-            graphstate0,
-            graphother0,
-            kv_pages0,
-            metadata0,
-            num_tokens=num_tokens,
-        )
-        backbone_arg_batches = [
-            (self.graphdef, graphstate_, graphother_, kv_pages_, metadata_)
-            for graphstate_, graphother_, kv_pages_, metadata_ in input_batches
-        ]
+        gs0, go0, kv0, meta0 = input_batches[0]
+        carry_map = self._build_pipeline_kv_carry_map(gs0, go0, kv0, meta0, num_tokens=num_tokens)
         return self._pipeline_runtime.dispatch_many(
             self._backbone_fn_decode,
-            backbone_arg_batches,
+            [(self.graphdef, gs, go, kv, meta) for gs, go, kv, meta in input_batches],
             carry_input_output_map=carry_map,
-            prepare_cache_key=(
-                "backbone",
-                int(num_tokens),
-                self._kv_prepare_signature(kv_pages0, metadata0),
-                id(self.graphdef),
-                int(getattr(self, "_weight_generation", 0)),
-            ),
+            prepare_cache_key=self._pp_prepare_key("backbone", num_tokens, kv0, meta0),
             runtime_static_argnums=(0, 1, 2),
         )
 
     def last_pipeline_stats(self) -> dict[str, float | int]:
-        """Per-step pipeline-dispatch counters for the runner perf log.
-
-        Surfaced through ``ExecutionManager.execute`` and merged into the
-        per-step metrics dict that :class:`eSurgeRunner` formats into the
-        ``[perf]`` log line. Two reporting paths:
-
-        * **Resident runtime present** — pulls
-          :attr:`PipelineStageRuntime.last_stats` and reports
-          ``pp_stage_launches``, ``pp_stage_dispatch_time``, and
-          ``pp_queue_wait_time`` (the only counters worth tracking from
-          the dispatcher side).
-        * **Fallback to SpectraX dispatcher** — peeks at the sxjit
-          function's private ``_mpmd_state`` and, if it has recorded a
-          forward-only stage-launch count, returns just
-          ``pp_stage_launches``; returns an empty dict when no PP work
-          ran this step (e.g. SPMD path).
-
-        Returns:
-            Mapping from metric name to value, suitable for direct
-            inclusion in the runner's per-step metrics dict.
-        """
+        """Return per-step PP dispatch counters for eSurge perf logging."""
         if self._pipeline_runtime is None:
-            state = getattr(self._backbone_fn, "_mpmd_state", {})
-            state_decode = getattr(self._backbone_fn_decode, "_mpmd_state", {})
-            launches = int(state.get("forward_stage_launches", 0) or 0) + int(
-                state_decode.get("forward_stage_launches", 0) or 0
+            launches = sum(
+                int(getattr(fn, "_mpmd_state", {}).get("forward_stage_launches", 0) or 0)
+                for fn in (self._backbone_fn, self._backbone_fn_decode)
             )
-            if launches <= 0:
-                return {}
-            return {"pp_stage_launches": launches}
+            return {"pp_stage_launches": launches} if launches > 0 else {}
         stats = self._pipeline_runtime.last_stats
-        result = {
+        result: dict[str, float | int] = {
             "pp_stage_launches": int(stats.stage_launches),
             "pp_stage_dispatch_time": float(stats.stage_dispatch_time),
             "pp_queue_wait_time": float(stats.queue_wait_time),
@@ -2769,12 +1583,13 @@ class ModelStepExecutor:
             "pp_assemble_time": float(stats.assemble_time),
             "pp_submit_time": float(stats.submit_time),
         }
-        for stage_idx, submit_ms in enumerate(stats.stage_submit_times_ms):
-            result[f"pp_stage_{stage_idx}_submit_time"] = float(submit_ms) / 1000.0
-        for stage_idx, assemble_ms in enumerate(stats.stage_assemble_times_ms):
-            result[f"pp_stage_{stage_idx}_assemble_time"] = float(assemble_ms) / 1000.0
-        for stage_idx, execute_ms in enumerate(stats.stage_execute_times_ms):
-            result[f"pp_stage_{stage_idx}_execute_time"] = float(execute_ms) / 1000.0
+        for label, values in (
+            ("submit", stats.stage_submit_times_ms),
+            ("assemble", stats.stage_assemble_times_ms),
+            ("execute", stats.stage_execute_times_ms),
+        ):
+            for stage_idx, ms in enumerate(values):
+                result[f"pp_stage_{stage_idx}_{label}_time"] = float(ms) / 1000.0
         return result
 
     def compile_lm_head(
@@ -2788,89 +1603,40 @@ class ModelStepExecutor:
         hidden_dim: int | None = None,
         dtype: tp.Any = None,
     ) -> None:
-        """Compile the LM-head projection for one request-axis bucket.
-
-        Mirrors :meth:`compile_backbone` but operates on a much smaller
-        slice of work: a gather-then-matmul over the ``padded_num_reqs``
-        sampled rows. Three branches are taken based on the compile mode:
-
-        * **MPMD** — exports only the LM-head module, projects its state to
-          the head stage, and caches a tiny stage-local ``jax.jit`` wrapper.
-          That keeps the split PP projection true-stage-local while avoiding
-          a second SpectraX schedule for a one-stage matmul.
-        * **AOT** — lowers and compiles ``self._lm_head_fn`` with graphstate /
-          graphother as normal dynamic inputs.
-        * **JIT** — caches a closure around the warmed ``spx.jit`` callable.
-
-        Stores the resulting callable in ``self._lm_head_cache`` keyed by
-        ``(padded_num_reqs, "lm_head", mode)``. Idempotent.
-
-        Args:
-            padded_num_reqs: Request-axis bucket to compile for.
-            graphdef: Updated graphdef pinned on ``self`` so wrappers see
-                fresh weights after a hot-swap.
-            graphstate, graphother: Trace templates / capture constants.
-            inputs: Reserved for symmetry with :meth:`compile_backbone`;
-                the LM head only consumes pre-gathered hidden states, so
-                ``inputs`` is unused here.
-            hidden_dim: Override for the input width of the dummy hidden
-                states. ``None`` infers the selected vocabulary projection's
-                input width, falling back to the model's text config.
-            dtype: dtype of the dummy hidden states. ``None`` reads
-                ``self.model.dtype``.
-        """
+        """Compile and cache the LM-head projection for ``padded_num_reqs``."""
+        del inputs
         self.graphdef = graphdef
-        mode = self._compile_mode()
-        key = (int(padded_num_reqs), "lm_head", mode)
+        key = (int(padded_num_reqs), "lm_head", self._compile_mode())
         if key in self._lm_head_cache:
             return
 
         graphstate_arg, graphother_arg = self._graph_call_args(graphstate, graphother)
-        if hidden_dim is None:
-            hidden_dim = self._lm_head_input_dim()
-        if dtype is None:
-            dtype = self.model.dtype
-        # Input is pre-gathered: [padded_num_reqs, hidden_dim]
+        hidden_dim = self._lm_head_input_dim() if hidden_dim is None else hidden_dim
+        dtype = self.model.dtype if dtype is None else dtype
         dummy_hs = jnp.zeros((int(padded_num_reqs), int(hidden_dim)), dtype=dtype)
 
         if self._uses_mpmd_mesh():
             self.refresh_lm_head_state(graphdef=graphdef, graphstate=graphstate, graphother=graphother)
-            if self._lm_head_graphdef is None or self._lm_head_state is None:
-                raise ValueError("eSurge PP lm_head state was not initialized.")
-            stage_mesh = self._lm_head_stage_mesh()
+            stage_mesh, mesh_context, logits_sharding, uses_tied, tied_precision = self._stage_lm_head_runtime_spec()
             hidden_sharding = self._lm_head_hidden_sharding(tuple(dummy_hs.shape))
-            logits_sharding = self._lm_head_replicated_sharding()
-            lm_head_state = self._lm_head_state
             lm_head_state_sharding = spx.extract_sharding_structure(
-                lm_head_state,
-                mesh=self.mesh,
-                stage_mesh=stage_mesh,
+                self._lm_head_state, mesh=self.mesh, stage_mesh=stage_mesh
             )
-
-            jit_kwargs = {}
+            jit_kwargs: dict[str, tp.Any] = {}
             if hidden_sharding is not None:
                 jit_kwargs["in_shardings"] = (lm_head_state_sharding, hidden_sharding)
             if logits_sharding is not None:
                 jit_kwargs["out_shardings"] = logits_sharding
 
-            mesh_context = stage_mesh if stage_mesh is not None else self.model.mesh
-            lm_head_graphdef = self._lm_head_graphdef
-            uses_tied_projection = self._lm_head_uses_tied_projection and not getattr(
-                self, "_lm_head_projection_is_complete", False
-            )
-
-            tied_precision = getattr(self, "_lm_head_tied_precision", None)
-
             @jax.jit(static_argnums=(2, 3), **jit_kwargs)
             def _stage_lm_head(head_state_, hs_, head_graphdef, postprocess):
-                """Run the exported LM-head projection on its owning PP stage."""
                 with mesh_context:
                     with jax.named_scope("easydel/esurge/pp_lm_head"):
                         return _project_stage_lm_head(
                             head_graphdef,
                             head_state_,
                             hs_,
-                            uses_tied_projection=uses_tied_projection,
+                            uses_tied_projection=uses_tied,
                             postprocess=postprocess,
                             tied_precision=tied_precision,
                             scope="easydel/esurge/pp_lm_head",
@@ -2878,36 +1644,26 @@ class ModelStepExecutor:
 
             if hidden_sharding is not None:
                 dummy_hs = jax.device_put(dummy_hs, hidden_sharding)
-            jax.block_until_ready(_stage_lm_head(lm_head_state, dummy_hs, lm_head_graphdef, self._lm_head_postprocess))
+            jax.block_until_ready(self._call_stage_lm_head(_stage_lm_head, dummy_hs))
 
-            def wrapped_lm_head(graphstate_, graphother_, hs_):
-                """Stage-local MPMD LM-head wrapper using the live projected state."""
+            def wrapped_mpmd_head(graphstate_, graphother_, hs_):
                 del graphstate_, graphother_
-                if self._lm_head_state is None:
-                    raise ValueError("eSurge PP lm_head state was not initialized.")
-                return _stage_lm_head(
-                    self._lm_head_state,
-                    self._place_lm_head_hidden(hs_),
-                    self._lm_head_graphdef,
-                    self._lm_head_postprocess,
-                )
+                return self._call_stage_lm_head(_stage_lm_head, self._place_lm_head_hidden(hs_))
 
-            self._cache_store(self._lm_head_cache, key, wrapped_lm_head)
+            self._cache_store(self._lm_head_cache, key, wrapped_mpmd_head)
             return
 
-        if self.use_aot_forward:
-            compiled = self._lm_head_fn.lower(  # pyright: ignore[reportFunctionMemberAccess]
-                *(graphdef, graphstate_arg, graphother_arg, dummy_hs)
-            ).compile()
-            self._cache_store(self._lm_head_cache, key, compiled)
-            return
-
-        def wrapped_lm_head(graphstate_, graphother_, hs_):
-            """SPMD JIT-mode LM-head wrapper that injects the live ``graphdef``."""
+        def wrapped_jit_head(graphstate_, graphother_, hs_):
             return self._lm_head_fn(self.graphdef, graphstate_, graphother_, hs_)
 
-        _ = wrapped_lm_head(graphstate_arg, graphother_arg, dummy_hs)
-        self._cache_store(self._lm_head_cache, key, wrapped_lm_head)
+        self._compile_aot_or_jit(
+            self._lm_head_cache,
+            key,
+            self._lm_head_fn,
+            (graphdef, graphstate_arg, graphother_arg, dummy_hs),
+            wrapped_jit_head,
+            (graphstate_arg, graphother_arg, dummy_hs),
+        )
 
     def _build_backbone_fn(
         self,
@@ -2916,65 +1672,27 @@ class ModelStepExecutor:
         graphstate_template: tp.Any,
         graphother_template: tp.Any,
     ) -> tp.Callable[..., BackboneOutputs]:
-        """Build the JIT-compiled backbone function (forward pass without lm_head).
-
-        The backbone is compiled once per ``num_tokens`` bucket because its
-        input shapes depend only on the token-budget and fixed ``max_num_reqs``
-        arrays — *not* on ``padded_num_reqs``.
-
-        Returns:
-            JIT-decorated backbone function with signature:
-            ``(graphdef, graphstate, graphother, kv_pages, metadata)``
-            → ``BackboneOutputs``
-        """
-        max_num_reqs = int(self.max_num_reqs)
-        num_reqs_max_model_len = min(int(self.metadata.get_max_num_seqs()), max_num_reqs)
-
-        metadata_sharding = self._metadata_sharding_template()
-
-        kv_pages_sharding = spx.extract_sharding_structure(kv_pages_template, mesh=self.mesh)
-
+        """Build the JIT-compiled transformer backbone (without ``lm_head``)."""
+        num_reqs_max_model_len = min(int(self.metadata.get_max_num_seqs()), int(self.max_num_reqs))
+        kv_pages_sharding = self._resolve_sharding_structure(kv_pages_template)
         hidden_out_sharding = self._empty_sharding
         if self._uses_mpmd_mesh():
-            hidden_size = self._lm_head_input_dim()
-            hidden_out_sharding = self._lm_head_hidden_sharding((1, hidden_size)) or hidden_out_sharding
-
-        backbone_out_shardings = BackboneOutputs(
-            kv_pages=spx.extract_sharding_structure(kv_pages_template, mesh=self.mesh),
-            hidden_states=hidden_out_sharding,
-        )
-
-        # @erfanzar NOTE:
-        #   The MPMD and SPMD JIT paths used to diverge here: SPMD declared
-        #   ``in_shardings``/``out_shardings`` while MPMD passed neither.
-        #   spectrax's ``sxjit`` *does* honor ``in_shardings`` (see the
-        #   placement priority in ``runtime/mpmd/runtime.py``: explicit >
-        #   already-on-correct-rank > auto-inferred > replicated), so
-        #   omitting them on MPMD just left layout/sharding decisions to
-        #   the auto-inference path, which is fine when leaves are already
-        #   correctly placed but doesn't pin layouts the way SPMD does. We
-        #   now share the same input/output sharding declarations across
-        #   both paths; the only real difference is the ``mesh=`` arg
-        #   (required by sxjit) and the ``donate_*`` flavor (sxjit rejects
-        #   ``donate_argnames``, so we use ``donate_argnums`` everywhere).
-        in_shardings = (
-            spx.extract_sharding_structure(graphstate_template, mesh=self.mesh),
-            spx.extract_sharding_structure(graphother_template, mesh=self.mesh),
-            kv_pages_sharding,
-            metadata_sharding,
-        )
-        common_jit_kwargs = {
+            hidden_out_sharding = self._lm_head_hidden_sharding((1, self._lm_head_input_dim())) or hidden_out_sharding
+        jit_kwargs: dict[str, tp.Any] = {
             "static_argnums": (0,),
             "donate_argnums": (3,),
-            "in_shardings": in_shardings,
-            "out_shardings": backbone_out_shardings,
+            "in_shardings": (
+                self._resolve_sharding_structure(graphstate_template),
+                self._resolve_sharding_structure(graphother_template),
+                kv_pages_sharding,
+                self._metadata_sharding_template(),
+            ),
+            "out_shardings": BackboneOutputs(kv_pages=kv_pages_sharding, hidden_states=hidden_out_sharding),
         }
         if self._uses_mpmd_mesh():
-            jit_kwargs = {**common_jit_kwargs, "mesh": self.mesh}
+            jit_kwargs["mesh"] = self.mesh
             if self.mpmd_scheduler is not None:
                 jit_kwargs["schedule"] = self.mpmd_scheduler
-        else:
-            jit_kwargs = dict(common_jit_kwargs)
 
         @spx.jit(**jit_kwargs)  # pyright: ignore[reportUntypedFunctionDecorator]
         def _backbone_step(
@@ -2984,69 +1702,34 @@ class ModelStepExecutor:
             kv_pages: HybridCache | RaggedPagesCache | UnifiedAttentionCache,
             metadata: BatchMetadata,
         ) -> BackboneOutputs:
-            """JIT/AOT backbone step (transformer forward without LM head).
-
-            Binds ``graphdef`` to the captured ``graphstate``/``graphother``,
-            constructs the per-step :class:`RaggedPagesMetadata` from the
-            packed batch metadata, dispatches optional VLM and DeepStack
-            external inputs, and runs the transformer forward with
-            ``apply_lm_head=False``. Returns the squeezed last-layer hidden
-            states paired with the updated KV pages — the LM head is compiled
-            and run separately so it can be keyed by ``padded_num_reqs``.
-            """
-            with self.model.mesh:
-                with jax.named_scope("easydel/esurge/backbone_step"):
-                    model: "EasyDeLBaseModule" = spx.bind(graphdef, graphstate.merge(graphother, copy=False))
-
-                    with jax.named_scope("easydel/esurge/backbone_step/cache_metadata"):
-                        cache_metadata = self._build_cache_metadata(metadata, num_reqs_max_model_len)
-
-                    model_inputs, position_ids, external_inputs = self._prepare_model_call(
-                        model, metadata, scope="easydel/esurge/backbone_step"
+            with self.model.mesh, jax.named_scope("easydel/esurge/backbone_step"):
+                model: "EasyDeLBaseModule" = spx.bind(graphdef, graphstate.merge(graphother, copy=False))
+                output = self._run_model_backbone(
+                    model,
+                    kv_pages,
+                    metadata,
+                    num_reqs_max_model_len=num_reqs_max_model_len,
+                    scope="easydel/esurge/backbone_step",
+                )
+                with jax.named_scope("easydel/esurge/backbone_step/output"):
+                    return BackboneOutputs(
+                        kv_pages=output.past_key_values,
+                        hidden_states=self._flatten_model_hidden(output.last_hidden_state),
                     )
-
-                    with jax.named_scope("easydel/esurge/backbone_step/model_forward"):
-                        with set_inference_mode():
-                            output = model(
-                                **model_inputs,
-                                position_ids=position_ids,
-                                past_key_values=kv_pages,
-                                cache_metadata=cache_metadata,
-                                apply_lm_head=False,
-                                **external_inputs,
-                            )
-                    with jax.named_scope("easydel/esurge/backbone_step/output"):
-                        hs = self._flatten_model_hidden(output.last_hidden_state)
-                        return BackboneOutputs(kv_pages=output.past_key_values, hidden_states=hs)
 
         return _backbone_step
 
     def _get_pipeline_model_step_fn(self, padded_num_reqs: int, *, graphdef: tp.Any) -> tp.Any:
-        """Return or build the fused PP model-step function for one request bucket.
-
-        Lazily constructs the SpectraX-compiled fused PP model-step function
-        (backbone + sampled-row gather + LM head) and caches it keyed by the
-        request bucket and the active compile mode / graphdef identity.
-
-        Args:
-            padded_num_reqs: Request-axis bucket size for which to build the
-                fused step.
-            graphdef: Current graph definition. Used as part of the cache key
-                so weight hot-swaps that produce a fresh graphdef cause a
-                rebuild rather than a stale executable hit.
-
-        Returns:
-            The fused PP model-step callable from :meth:`_build_pipeline_model_step_fn`.
-        """
+        """Lazily build and cache the fused MPMD PP model step for ``(padded_num_reqs, graphdef)``."""
         key = (int(padded_num_reqs), f"{self._compile_mode()}:{id(graphdef)}")
         cached = self._pipeline_model_step_fn_cache.get(key)
         if cached is not None:
             return cached
-        kv_pages_template, graphstate_template, graphother_template = self._pipeline_model_step_templates
+        kv_t, gs_t, go_t = self._pipeline_model_step_templates
         fn = self._build_pipeline_model_step_fn(
-            kv_pages_template=kv_pages_template,
-            graphstate_template=graphstate_template,
-            graphother_template=graphother_template,
+            kv_pages_template=kv_t,
+            graphstate_template=gs_t,
+            graphother_template=go_t,
             padded_num_reqs=int(padded_num_reqs),
             graphdef=graphdef,
         )
@@ -3062,40 +1745,27 @@ class ModelStepExecutor:
         padded_num_reqs: int,
         graphdef: tp.Any,
     ) -> tp.Callable[..., ModelStepOutputs]:
-        """Build the fused MPMD PP model step.
-
-        The function has the same model semantics as the SPMD fused step, but
-        it is compiled with ``spx.jit(mesh=self.mesh)`` so SpectraX still splits
-        transformer layers across physical PP stages. The sampled-row gather
-        and LM-head projection are intentionally after the transformer forward,
-        which places them in the final logical stage for untied LM-head models.
-        """
-        padded_num_reqs = int(padded_num_reqs)
-        max_num_reqs = int(self.max_num_reqs)
+        """Build the fused MPMD PP model step (backbone + final-stage gather + LM head)."""
+        padded_num_reqs, max_num_reqs = int(padded_num_reqs), int(self.max_num_reqs)
         num_reqs_max_model_len = min(int(self.metadata.get_max_num_seqs()), max_num_reqs)
-
-        metadata_sharding = self._metadata_sharding_template()
-
         kv_pages_sharding = self._resolve_sharding_structure(kv_pages_template)
-        hidden_size = self._lm_head_input_dim()
-        hidden_out_sharding = self._lm_head_hidden_sharding((max(1, max_num_reqs), hidden_size)) or self._empty_sharding
-        logits_out_sharding = self._lm_head_replicated_sharding() or self._empty_sharding
-        model_step_out_shardings = ModelStepOutputs(
-            kv_pages=kv_pages_sharding,
-            hidden_states=hidden_out_sharding,
-            logits=logits_out_sharding,
+        hidden_out_sharding = (
+            self._lm_head_hidden_sharding((max(1, max_num_reqs), self._lm_head_input_dim())) or self._empty_sharding
         )
-
-        jit_kwargs = {
+        jit_kwargs: dict[str, tp.Any] = {
             "donate_argnums": (2,),
             "mesh": self.mesh,
             "in_shardings": (
                 self._resolve_sharding_structure(graphstate_template),
                 self._resolve_sharding_structure(graphother_template),
                 kv_pages_sharding,
-                metadata_sharding,
+                self._metadata_sharding_template(),
             ),
-            "out_shardings": model_step_out_shardings,
+            "out_shardings": ModelStepOutputs(
+                kv_pages=kv_pages_sharding,
+                hidden_states=hidden_out_sharding,
+                logits=self._lm_head_replicated_sharding() or self._empty_sharding,
+            ),
         }
         if self.mpmd_scheduler is not None:
             jit_kwargs["schedule"] = self.mpmd_scheduler
@@ -3107,56 +1777,29 @@ class ModelStepExecutor:
             kv_pages: HybridCache | RaggedPagesCache | UnifiedAttentionCache,
             metadata: BatchMetadata,
         ) -> ModelStepOutputs:
-            """Fused PP backbone + final-stage LM-head step for one request bucket.
-
-            Compiled with ``spx.jit(mesh=self.mesh)`` so SpectraX still partitions
-            transformer layers across physical PP stages, but the sampled-row
-            gather and LM-head projection follow the transformer forward in the
-            final logical stage. Used only for untied LM-head models; tied
-            projection models keep the split path because the embedding-stage
-            weights would otherwise need to cross the PP boundary on every step.
-            """
-            with self.model.mesh:
-                with jax.named_scope("easydel/esurge/pp_model_step"):
-                    model: "EasyDeLBaseModule" = spx.bind(graphdef, graphstate.merge(graphother, copy=False))
-
-                    with jax.named_scope("easydel/esurge/pp_model_step/cache_metadata"):
-                        cache_metadata = self._build_cache_metadata(metadata, num_reqs_max_model_len)
-
-                    model_inputs, position_ids, external_inputs = self._prepare_model_call(
-                        model, metadata, scope="easydel/esurge/pp_model_step"
-                    )
-
-                    with jax.named_scope("easydel/esurge/pp_model_step/model_forward"):
-                        with set_inference_mode():
-                            output = model(
-                                **model_inputs,
-                                position_ids=position_ids,
-                                past_key_values=kv_pages,
-                                cache_metadata=cache_metadata,
-                                apply_lm_head=False,
-                                **external_inputs,
-                            )
-                    with jax.named_scope("easydel/esurge/pp_model_step/gather_hidden"):
-                        hidden_states = self._flatten_model_hidden(output.last_hidden_state)
-                        gathered_hidden_states = hidden_states[metadata.logits_indices[:padded_num_reqs]]
-                    with jax.named_scope("easydel/esurge/pp_model_step/lm_head"):
-                        # Use compute_lm_logits (not raw apply_lm_head) so model-level
-                        # final logit post-processing runs (e.g. gemma2 softcap,
-                        # cohere logit_scale). No-op for families whose
-                        # compute_lm_logits is identity over apply_lm_head.
-                        logits = model.compute_lm_logits(gathered_hidden_states)
-                    return ModelStepOutputs(
-                        kv_pages=output.past_key_values,
-                        hidden_states=gathered_hidden_states,
-                        logits=logits,
-                    )
+            with self.model.mesh, jax.named_scope("easydel/esurge/pp_model_step"):
+                model: "EasyDeLBaseModule" = spx.bind(graphdef, graphstate.merge(graphother, copy=False))
+                output = self._run_model_backbone(
+                    model,
+                    kv_pages,
+                    metadata,
+                    num_reqs_max_model_len=num_reqs_max_model_len,
+                    scope="easydel/esurge/pp_model_step",
+                )
+                with jax.named_scope("easydel/esurge/pp_model_step/gather_hidden"):
+                    hidden_states = self._flatten_model_hidden(output.last_hidden_state)
+                    gathered_hidden_states = hidden_states[metadata.logits_indices[:padded_num_reqs]]
+                with jax.named_scope("easydel/esurge/pp_model_step/lm_head"):
+                    logits = model.compute_lm_logits(gathered_hidden_states)
+                return ModelStepOutputs(
+                    kv_pages=output.past_key_values, hidden_states=gathered_hidden_states, logits=logits
+                )
 
         return _pipeline_model_step
 
     @staticmethod
     def _mesh_axis_product(jax_mesh: tp.Any, axis_spec: tp.Any) -> int:
-        """Return the product of mesh axis sizes for a PartitionAxis entry."""
+        """Return the product of mesh axis sizes for a ``PartitionAxis`` entry."""
         if axis_spec is None:
             return 1
         names = axis_spec if isinstance(axis_spec, (tuple, list)) else (axis_spec,)
@@ -3167,60 +1810,40 @@ class ModelStepExecutor:
         return prod
 
     def _prefer_replicated_residual(self) -> bool:
-        """Whether dense TP or single-replica ET-MoE SPMD models should keep the residual stream replicated.
-
-        For dense models under tensor parallelism (with sequence parallelism off), keeping
-        ``decode_mode_specs(True)`` across prefill buckets avoids per-layer AllGather/ReduceScatter
-        on the feature-sharded residual stream and lets ``fused_mlp_bf16`` engage on ``T >= 512``.
-        Expert-tensor MoE models (``use_expert_tensor_mode=True``) also benefit when neither
-        sequence nor data/FSDP parallelism shards activations across the batch/sequence axes.
-        """
+        """Whether dense TP or single-replica ET-MoE SPMD models should keep the residual stream replicated."""
         if self._uses_mpmd_mesh():
             return False
         mesh = getattr(self, "mesh", None)
         jax_mesh = getattr(mesh, "jax_mesh", mesh)
-        if jax_mesh is None or not hasattr(jax_mesh, "shape"):
-            return False
-        model = getattr(self, "model", None)
-        cfg = getattr(model, "config", None)
+        cfg = getattr(getattr(self, "model", None), "config", None)
         partition_axis = getattr(cfg, "partition_axis", None)
-        if partition_axis is None:
+        if jax_mesh is None or not hasattr(jax_mesh, "shape") or partition_axis is None:
             return False
-        tp_size = self._mesh_axis_product(jax_mesh, getattr(partition_axis, "tensor_parallel_axis", None))
-        if tp_size <= 1:
+        if self._mesh_axis_product(jax_mesh, getattr(partition_axis, "tensor_parallel_axis", None)) <= 1:
             return False
-        sp_size = self._mesh_axis_product(jax_mesh, getattr(partition_axis, "sequence_axis", None))
-        if sp_size > 1:
+        if self._mesh_axis_product(jax_mesh, getattr(partition_axis, "sequence_axis", None)) > 1:
             return False
-        text_cfg = cfg.get_text_config() if cfg is not None and hasattr(cfg, "get_text_config") else cfg
+        text_cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
         if text_cfg is None:
             return False
         if bool(getattr(text_cfg, "use_expert_tensor_mode", False)):
-            dp_size = self._mesh_axis_product(jax_mesh, getattr(partition_axis, "data_parallel_axis", None))
-            fsdp_size = self._mesh_axis_product(jax_mesh, getattr(partition_axis, "fsdp_axis", None))
-            return dp_size == 1 and fsdp_size == 1
-        for attr in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts"):
-            val = getattr(text_cfg, attr, None)
-            if isinstance(val, int) and val > 1:
-                return False
-        return True
+            return (
+                self._mesh_axis_product(jax_mesh, getattr(partition_axis, "data_parallel_axis", None)) == 1
+                and self._mesh_axis_product(jax_mesh, getattr(partition_axis, "fsdp_axis", None)) == 1
+            )
+        return not any(
+            isinstance(getattr(text_cfg, attr, None), int) and getattr(text_cfg, attr) > 1
+            for attr in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")
+        )
 
     def _resolve_spmd_logits_sharding(self) -> tuple[NamedSharding, str | None]:
-        """Return ``(logits_sharding, tp_vocab_axis)`` for SPMD model-step outputs.
-
-        Keeping LM-head logits vocab-sharded over the resolved vocabulary axis
-        eliminates the per-step ``[padded_num_reqs, vocab_size]`` AllGather
-        across TP ranks when ``PartitionAxis`` shards ``VOCAB`` over a single
-        mesh axis that divides the vocabulary cleanly.
-        """
+        """Return ``(logits_sharding, tp_vocab_axis)`` for vocab-sharded SPMD model-step outputs."""
         if self._uses_mpmd_mesh():
             return self._empty_sharding, None
         mesh = getattr(self, "mesh", None)
         jax_mesh = getattr(mesh, "jax_mesh", mesh)
-        if jax_mesh is None or not hasattr(jax_mesh, "shape"):
-            return self._empty_sharding, None
         model = getattr(self, "model", None)
-        if model is None:
+        if jax_mesh is None or not hasattr(jax_mesh, "shape") or model is None:
             return self._empty_sharding, None
         try:
             vocab_size = int(resolve_serving_vocab_size(model))
@@ -3234,9 +1857,7 @@ class ModelStepExecutor:
         if resolver is not None:
             try:
                 spec = resolver.resolve(
-                    axes=[spx.common_types.VOCAB],
-                    mode=spx.common_types.MODE_TRAIN,
-                    shape=(vocab_size,),
+                    axes=[spx.common_types.VOCAB], mode=spx.common_types.MODE_TRAIN, shape=(vocab_size,)
                 )
                 vocab_axis = spec[0] if len(spec) > 0 else None
             except Exception:
@@ -3262,56 +1883,30 @@ class ModelStepExecutor:
         graphother_template: tp.Any,
         auto_graph_layouts: bool = False,
     ) -> tp.Callable[..., ModelStepOutputs] | None:
-        """Build the fused SPMD model step.
-
-        ``auto_graph_layouts=True`` builds the variant whose graph arguments carry ``Layout.AUTO`` (used once, by
-        :meth:`_adopt_decode_graph_layouts`); it returns ``None`` when the graph shardings cannot be resolved.
-
-        This is the same transformer forward as :meth:`_build_backbone_fn`,
-        but it also gathers the sampled rows and applies the LM head inside the
-        compiled executable. Keeping those operations in one SPMD executable
-        avoids the per-token dispatch/materialization overhead that the split
-        PP path must pay for stage-local LM-head placement.
-        """
+        """Build the fused SPMD model step (backbone + LM head + greedy argmax)."""
         max_num_reqs = int(self.max_num_reqs)
         num_reqs_max_model_len = min(int(self.metadata.get_max_num_seqs()), max_num_reqs)
-
-        metadata_sharding = self._metadata_sharding_template()
-
         kv_pages_sharding = spx.extract_sharding_structure(kv_pages_template, mesh=self.mesh)
         logits_out_sharding, tp_vocab_axis = self._resolve_spmd_logits_sharding()
-        model_step_out_shardings = ModelStepOutputs(
-            kv_pages=kv_pages_sharding,
-            hidden_states=self._empty_sharding,
-            logits=logits_out_sharding,
-            greedy_tokens=self._empty_sharding,
-        )
+        gs_sharding = self._graph_arg_sharding(graphstate_template, packer=self._graphstate_packer)
+        go_sharding = self._graph_arg_sharding(graphother_template, packer=self._graphother_packer)
+        if auto_graph_layouts:
+            if not isinstance(gs_sharding, tuple) or not isinstance(go_sharding, tuple):
+                return None
+            gs_sharding = tuple(Format(Layout.AUTO, s) for s in gs_sharding)
+            go_sharding = tuple(Format(Layout.AUTO, s) for s in go_sharding)
 
         jit_kwargs = {
             "static_argnums": (0, 5),
             "donate_argnums": (3,),
-            "in_shardings": (
-                self._graph_arg_sharding(graphstate_template, packer=self._graphstate_packer),
-                self._graph_arg_sharding(graphother_template, packer=self._graphother_packer),
-                kv_pages_sharding,
-                metadata_sharding,
+            "in_shardings": (gs_sharding, go_sharding, kv_pages_sharding, self._metadata_sharding_template()),
+            "out_shardings": ModelStepOutputs(
+                kv_pages=kv_pages_sharding,
+                hidden_states=self._empty_sharding,
+                logits=logits_out_sharding,
+                greedy_tokens=self._empty_sharding,
             ),
-            "out_shardings": model_step_out_shardings,
         }
-        if auto_graph_layouts:
-            gs_sharding, go_sharding, *other_shardings = jit_kwargs["in_shardings"]
-            if not isinstance(gs_sharding, tuple) or not isinstance(go_sharding, tuple):
-                return None
-            jit_kwargs["in_shardings"] = (
-                tuple(Format(Layout.AUTO, s) for s in gs_sharding),
-                tuple(Format(Layout.AUTO, s) for s in go_sharding),
-                *other_shardings,
-            )
-        flat_state_args = bool(self._flat_state_args)
-        graphstate_treedef = self._graphstate_treedef
-        graphother_treedef = self._graphother_treedef
-        graphstate_packer = self._graphstate_packer
-        graphother_packer = self._graphother_packer
 
         @jax.jit(**jit_kwargs)
         def _model_step(
@@ -3322,46 +1917,18 @@ class ModelStepExecutor:
             metadata: BatchMetadata,
             padded_num_reqs: int,
         ) -> ModelStepOutputs:
-            """Fused SPMD backbone + LM-head step compiled per token/request bucket.
-
-            The same transformer forward as :func:`_backbone_step`, but instead
-            of returning the raw hidden states it gathers the per-request last-
-            token rows via ``metadata.logits_indices[:padded_num_reqs]`` and
-            applies the LM head inline. Keeping the gather and projection in
-            one SPMD executable removes the per-token dispatch / host
-            materialization that a split path would incur.
-            """
             with self.model.mesh:
                 with jax.named_scope("easydel/esurge/spmd_model_step"):
-                    if flat_state_args:
-                        if graphstate_packer is not None:
-                            graphstate = graphstate_packer.unpack(graphstate)
-                        if graphother_packer is not None:
-                            graphother = graphother_packer.unpack(graphother)
-                        graphstate = jax.tree_util.tree_unflatten(graphstate_treedef, graphstate)
-                        graphother = jax.tree_util.tree_unflatten(graphother_treedef, graphother)
-                    model: "EasyDeLBaseModule" = spx.bind(graphdef, graphstate.merge(graphother, copy=False))
-
-                    with jax.named_scope("easydel/esurge/spmd_model_step/cache_metadata"):
-                        cache_metadata = self._build_cache_metadata(metadata, num_reqs_max_model_len)
-
-                    model_inputs, position_ids, external_inputs = self._prepare_model_call(
-                        model, metadata, scope="easydel/esurge/spmd_model_step"
-                    )
-
+                    model = self._unpack_and_bind(graphdef, graphstate, graphother)
                     main_hidden_enabled = bool(self.main_hidden_enabled)
-                    if main_hidden_enabled:
-                        external_inputs["output_dspark_hidden"] = True
-                    with jax.named_scope("easydel/esurge/spmd_model_step/model_forward"):
-                        with set_inference_mode():
-                            output = model(
-                                **model_inputs,
-                                position_ids=position_ids,
-                                past_key_values=kv_pages,
-                                cache_metadata=cache_metadata,
-                                apply_lm_head=False,
-                                **external_inputs,
-                            )
+                    output = self._run_model_backbone(
+                        model,
+                        kv_pages,
+                        metadata,
+                        num_reqs_max_model_len=num_reqs_max_model_len,
+                        scope="easydel/esurge/spmd_model_step",
+                        extra_external={"output_dspark_hidden": True} if main_hidden_enabled else None,
+                    )
                     with jax.named_scope("easydel/esurge/spmd_model_step/gather_hidden"):
                         hidden_states = self._flatten_model_hidden(output.last_hidden_state)
                         last_hidden_size = int(hidden_states.shape[-1])
@@ -3386,22 +1953,11 @@ class ModelStepExecutor:
                             hidden_states[metadata.logits_indices[:padded_num_reqs]] if need_gathered_hidden else None
                         )
                     with jax.named_scope("easydel/esurge/spmd_model_step/lm_head"):
-                        # When the token bucket is smaller than the padded request
-                        # window (e.g. T=16..128 decode buckets with max_num_seqs=256),
-                        # projecting the unique token rows directly avoids duplicating
-                        # hidden states 2x-16x through the vocab GEMM, final softcap,
-                        # and argmax. ``greedy_tokens`` is gathered back to model-row
-                        # order immediately (256 int32s), while ``logits`` stays
-                        # token-indexed [num_tokens, V] for downstream consumers.
                         lm_head_inputs = (
                             hidden_states[..., :last_hidden_size]
                             if project_tokens_directly
                             else gathered_hidden_states[..., :last_hidden_size]
                         )
-                        # Use compute_lm_logits (not raw apply_lm_head) so model-level
-                        # final logit post-processing runs (e.g. gemma2/4 softcap,
-                        # cohere logit_scale). No-op for families whose
-                        # compute_lm_logits is identity over apply_lm_head.
                         logits = model.compute_lm_logits(lm_head_inputs)
                     with jax.named_scope("easydel/esurge/spmd_model_step/greedy_argmax"):
                         jax_mesh = getattr(self.mesh, "jax_mesh", self.mesh)
@@ -3411,53 +1967,29 @@ class ModelStepExecutor:
                             and tp_vocab_axis in jax_mesh.shape
                             and int(logits.shape[-1]) % int(jax_mesh.shape[tp_vocab_axis]) == 0
                         )
-                        if can_local_argmax:
-
-                            def _local_vocab_argmax(local_logits: jax.Array) -> jax.Array:
-                                local_v = int(local_logits.shape[-1])
-                                local_idx = jnp.argmax(local_logits, axis=-1).astype(jnp.int32)
-                                local_max = jnp.take_along_axis(local_logits, local_idx[:, None], axis=-1)[:, 0].astype(
-                                    jnp.float32
-                                )
-                                global_idx = local_idx + jax.lax.axis_index(tp_vocab_axis).astype(jnp.int32) * local_v
-                                packed = jnp.stack(
-                                    [
-                                        jax.lax.bitcast_convert_type(local_max, jnp.uint32),
-                                        global_idx.astype(jnp.uint32),
-                                    ],
-                                    axis=1,
-                                )
-                                all_packed = jax.lax.all_gather(packed, tp_vocab_axis, axis=1, tiled=True)
-                                all_max = jax.lax.bitcast_convert_type(all_packed[:, 0::2], jnp.float32)
-                                all_idx = all_packed[:, 1::2].astype(jnp.int32)
-                                best_shard = jnp.argmax(all_max, axis=1)
-                                return jnp.take_along_axis(all_idx, best_shard[:, None], axis=1)[:, 0]
-
-                            greedy_rows = jax.shard_map(
-                                _local_vocab_argmax,
-                                mesh=jax_mesh,
-                                in_specs=PartitionSpec(None, tp_vocab_axis),
-                                out_specs=PartitionSpec(),
-                                check_vma=False,
-                            )(logits)
-                        else:
-                            greedy_rows = jnp.argmax(logits, axis=-1).astype(jnp.int32)
+                        greedy_rows = (
+                            _vocab_sharded_argmax(logits, jax_mesh, tp_vocab_axis)
+                            if can_local_argmax
+                            else jnp.argmax(logits, axis=-1).astype(jnp.int32)
+                        )
                         if project_tokens_directly:
                             greedy_rows = greedy_rows[metadata.logits_indices[:padded_num_reqs]]
-                        if int(padded_num_reqs) < max_num_reqs:
-                            greedy_tokens = jnp.pad(
+                        greedy_tokens = (
+                            jnp.pad(
                                 greedy_rows,
                                 ((0, max_num_reqs - int(padded_num_reqs)),),
                                 constant_values=jnp.int32(-1),
                             )
-                        else:
-                            greedy_tokens = greedy_rows[:max_num_reqs]
-                    if return_full_hidden:
-                        returned_hidden_states = hidden_states
-                    elif need_hidden_out:
-                        returned_hidden_states = gathered_hidden_states
-                    else:
-                        returned_hidden_states = jnp.zeros((1, 1), dtype=hidden_states.dtype)
+                            if int(padded_num_reqs) < max_num_reqs
+                            else greedy_rows[:max_num_reqs]
+                        )
+                    returned_hidden_states = (
+                        hidden_states
+                        if return_full_hidden
+                        else (
+                            gathered_hidden_states if need_hidden_out else jnp.zeros((1, 1), dtype=hidden_states.dtype)
+                        )
+                    )
                     return ModelStepOutputs(
                         kv_pages=output.past_key_values,
                         hidden_states=returned_hidden_states,
@@ -3473,76 +2005,22 @@ class ModelStepExecutor:
         graphstate_template: tp.Any,
         graphother_template: tp.Any,
     ) -> tp.Callable[..., jax.Array]:
-        """Build the JIT-compiled lm_head function.
-
-        The lm_head gathers hidden states by ``logits_indices`` and projects
-        to vocab logits.  It is compiled per ``padded_num_reqs`` (cheap —
-        just a gather + matmul) while the backbone is compiled per
-        ``num_tokens`` (expensive — full transformer).
-
-        Returns:
-            JIT-decorated lm_head function with signature:
-            ``(graphdef, graphstate, graphother, gathered_hidden_states)``
-            → ``logits [padded_num_reqs, vocab_size]``
-
-        Note:
-            The gather ``hidden_states[logits_indices]`` is done *outside*
-            this function (in the ``_combined`` wrapper) so that the compiled
-            lm_head only sees ``[padded_num_reqs, hidden_dim]`` input —
-            independent of ``num_tokens``.
-        """
-
-        hidden_in_sharding = None if self._uses_mpmd_mesh() else self._empty_sharding
-        out_sharding = None if self._uses_mpmd_mesh() else self._empty_sharding
-
-        flat_state_args = bool(self._flat_state_args)
-        graphstate_treedef = self._graphstate_treedef
-        graphother_treedef = self._graphother_treedef
-        graphstate_packer = self._graphstate_packer
-        graphother_packer = self._graphother_packer
+        """Build the JIT-compiled standalone LM head over pre-gathered ``[padded_num_reqs, hidden]`` rows."""
+        sharding = None if self._uses_mpmd_mesh() else self._empty_sharding
 
         @spx.jit(  # pyright: ignore[reportUntypedFunctionDecorator]
             static_argnums=(0,),
             in_shardings=(
                 self._graph_arg_sharding(graphstate_template, packer=self._graphstate_packer),
                 self._graph_arg_sharding(graphother_template, packer=self._graphother_packer),
-                hidden_in_sharding,
+                sharding,
             ),
-            out_shardings=out_sharding,
+            out_shardings=sharding,
         )
-        def _lm_head_step(
-            graphdef,
-            graphstate,
-            graphother,
-            gathered_hidden_states: jax.Array,
-        ) -> jax.Array:
-            """JIT/AOT LM-head step over already-gathered ``[padded_num_reqs, hidden]`` rows.
-
-            Operates on the per-request last-token hidden states the runner
-            (or the upstream backbone wrapper) has already gathered, so the
-            compiled executable is keyed only by the request-axis bucket.
-            Binds ``graphdef`` / ``graphstate`` / ``graphother`` to materialize
-            the model module and delegates to :meth:`compute_lm_logits` so any
-            model-level final logit post-processing (e.g. Gemma-2 soft-capping,
-            Cohere ``logit_scale``) is applied on top of the raw projection.
-            """
-            with self.model.mesh:
-                # spx.bind only runs at trace/compile time (inside @spx.jit),
-                # not at inference runtime; XLA sees through it.
-                with jax.named_scope("easydel/esurge/lm_head_step"):
-                    if flat_state_args:
-                        if graphstate_packer is not None:
-                            graphstate = graphstate_packer.unpack(graphstate)
-                        if graphother_packer is not None:
-                            graphother = graphother_packer.unpack(graphother)
-                        graphstate = jax.tree_util.tree_unflatten(graphstate_treedef, graphstate)
-                        graphother = jax.tree_util.tree_unflatten(graphother_treedef, graphother)
-                    model: "EasyDeLBaseModule" = spx.bind(graphdef, graphstate.merge(graphother, copy=False))
-                    with jax.named_scope("easydel/esurge/lm_head_step/project"):
-                        # Use compute_lm_logits (not raw apply_lm_head) so model-level
-                        # final logit post-processing runs (e.g. gemma2 softcap,
-                        # cohere logit_scale). No-op for families whose
-                        # compute_lm_logits is identity over apply_lm_head.
-                        return model.compute_lm_logits(gathered_hidden_states)
+        def _lm_head_step(graphdef, graphstate, graphother, gathered_hidden_states: jax.Array) -> jax.Array:
+            with self.model.mesh, jax.named_scope("easydel/esurge/lm_head_step"):
+                model = self._unpack_and_bind(graphdef, graphstate, graphother)
+                with jax.named_scope("easydel/esurge/lm_head_step/project"):
+                    return model.compute_lm_logits(gathered_hidden_states)
 
         return _lm_head_step

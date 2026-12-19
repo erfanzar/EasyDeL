@@ -12,31 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""dp replicas of an eSurge engine when the same script runs on every host of a TPU slice.
-
-The classic multi-host launch runs one script on every host: ``import easydel`` joins the slice's JAX world and every
-host calls ``build_esurge()``. With ``dp > 1`` and ``pp == 1``, every host moves into its dp replica's own JAX world
-before the TPU backend starts, and the deployment runs exactly like ``serving serve`` with ``dp: N``:
-
-1. **Plan.** A short-lived subprocess per host joins a planning world (the slice coordinator's host, two ports above
-   the control port), builds the deployment's global mesh on the real devices and works out
-   (:func:`.replicas.plan_replicas`) the host's replica, its rank there and the libtpu environment that makes the
-   replica's hosts their own TPU slice. The planning world also agrees on a fresh request-plane token. The result
-   comes back over a pipe and the subprocess exits, releasing the chips.
-2. **Switch.** All hosts leave the slice world together.
-3. **Replicas.** A non-leader host joins its replica's world in this process and builds a complete ``dp = 1`` engine
-   (``build_esurge`` with the launch-wide limits split over the replicas); its replay loop runs as before. On each
-   replica leader the engine runs in a child process (rank 0 of the replica world, holding the chips), and this
-   process becomes a host-only front: ``build_esurge`` returns a router over every replica leader's request plane,
-   so ``eSurgeApiServer(surge)`` never shares an interpreter with a step loop.
-
-After the switch ``jax.process_index()`` is the rank inside the replica world (``0`` in a front), so a script's usual
-``if jax.process_index() == 0: serve`` serves on every replica leader: each is an endpoint for all replicas.
-"""
+"""In-place multi-host DP replica entry for scripts calling ``build_esurge()`` on every TPU host."""
 
 from __future__ import annotations
 
-import glob
+import contextlib
 import json
 import os
 import pickle
@@ -48,6 +28,15 @@ from collections.abc import Mapping, Sequence
 
 from eformer.loggings import get_logger
 
+from ._common import (
+    attach_managed_replicas,
+    format_host_port,
+    has_dp_only_mesh,
+    init_replica_world,
+    plan_replicas_on_mesh,
+    terminate_process,
+    tpu_device_paths,
+)
 from .ray_replicas import (
     PLAN_TIMEOUT_S,
     control_port_of,
@@ -60,25 +49,19 @@ from .ray_replicas import (
 logger = get_logger(__name__)
 
 REPLICA_PORT_OFFSET = 1
-"""Replica worlds' JAX coordination port, relative to the request-plane control port (as in ``serving serve``)."""
 PROBE_PORT_OFFSET = 2
-"""Planning world's JAX coordination port, relative to the request-plane control port."""
 ENGINE_STOP_TIMEOUT_S = 60.0
-"""How long the front waits for its replica leader's engine process to exit on ``close()``."""
 _PROBE_CODE = "from easydel.inference.esurge.serving.host_replicas import probe_main; probe_main()"
 _ENGINE_CODE = "from easydel.inference.esurge.serving.host_replicas import leader_engine_main; leader_engine_main()"
 
 
 def launch_dp_replicas(cfg: Mapping[str, tp.Any]) -> tp.Any | None:
-    """dp replicas for ``build_esurge``: from a Ray driver, or in place on every host of a slice; ``None`` otherwise."""
-    replicas = maybe_launch_replicas(cfg)
-    if replicas is None:
-        replicas = maybe_enter_host_replica(cfg)
-    return replicas
+    """Launch DP replicas from a Ray driver or in place on a multi-host TPU slice, else ``None``."""
+    return maybe_enter_host_replica(cfg) if (replicas := maybe_launch_replicas(cfg)) is None else replicas
 
 
 def slice_world() -> tuple[str, int, int] | None:
-    """``(coordinator host, process count, process id)`` of the joined multi-process JAX world, or ``None``."""
+    """Return ``(coordinator_host, num_processes, process_id)`` of the active JAX world, or ``None``."""
     from jax._src.distributed import global_state
 
     from ..distributed.coordinator import _split_host_port
@@ -90,36 +73,26 @@ def slice_world() -> tuple[str, int, int] | None:
 
 
 def on_tpu_host() -> bool:
-    """Whether this process may run on a TPU (device files present, TPU not excluded by ``jax_platforms``)."""
+    """Return ``True`` if TPU device nodes exist and ``jax_platforms`` does not exclude TPU."""
     import jax
 
     platforms = str(jax.config.jax_platforms or "")
-    if platforms and "tpu" not in platforms.split(","):
-        return False
-    return bool(glob.glob("/dev/vfio/[0-9]*") or glob.glob("/dev/accel*"))
+    return (not platforms or "tpu" in platforms.split(",")) and bool(tpu_device_paths())
 
 
 def wants_host_replicas(cfg: Mapping[str, tp.Any]) -> bool:
-    """Whether ``build_esurge`` on this host should move into its dp replica's own world."""
+    """Return ``True`` when ``build_esurge`` on this host should switch into a DP replica world."""
     dims, names = mesh_of(cfg)
-    if "dp" not in names or "pp" not in names:
-        return False
-    if dims[names.index("dp")] <= 1 or dims[names.index("pp")] != 1:
-        return False
-    return not running_as_ray_driver() and slice_world() is not None and on_tpu_host()
+    return has_dp_only_mesh(dims, names) and not running_as_ray_driver() and slice_world() is not None and on_tpu_host()
 
 
 def child_env(base: Mapping[str, str], path: Sequence[str], extra: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Environment of a planning or engine child: this process's import path, no distributed join at import."""
-    return {
-        **base,
-        **(extra or {}),
-        "ENABLE_DISTRIBUTED_INIT": "0",
-        "PYTHONPATH": os.pathsep.join(p for p in path if p),
-    }
+    """Build subprocess environment preserving ``sys.path`` and disabling import-time distributed init."""
+    return {**base, **(extra or {}), "ENABLE_DISTRIBUTED_INIT": "0", "PYTHONPATH": os.pathsep.join(p for p in path if p)}
 
 
 def encode_probe_result(planned: tuple[tp.Any, dict[str, str]] | None, token: str) -> bytes:
+    """Serialize a planning probe result for pipe transfer."""
     if planned is None:
         return json.dumps({"plan": None}).encode()
     plan, env = planned
@@ -127,7 +100,7 @@ def encode_probe_result(planned: tuple[tp.Any, dict[str, str]] | None, token: st
 
 
 def decode_probe_result(data: bytes) -> tuple[tp.Any, dict[str, str], str] | None:
-    """``(plan, libtpu environment, request-plane token)``, or ``None`` when the slices are not host boxes."""
+    """Deserialize ``(plan, libtpu_env, token)`` from pipe bytes, or ``None``."""
     from .replicas import ReplicaPlan
 
     obj = json.loads(data.decode())
@@ -136,59 +109,60 @@ def decode_probe_result(data: bytes) -> tuple[tp.Any, dict[str, str], str] | Non
     return ReplicaPlan.from_json(obj["plan"]), {str(k): str(v) for k, v in obj["env"].items()}, str(obj["token"])
 
 
-def _reap_subprocess(proc: subprocess.Popen, *, timeout: float = 5.0) -> None:
-    """Terminate (escalating to SIGKILL on timeout) and reap a child subprocess."""
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-    else:
-        proc.wait()
+def _spawn_pipe(
+    make_argv: tp.Callable[[int], list[str]],
+    *,
+    env: Mapping[str, str],
+    child_writes: bool,
+    io_fn: tp.Callable[[tp.Any, subprocess.Popen], tp.Any],
+) -> tp.Any:
+    read_fd, write_fd = os.pipe()
+    child_fd, parent_fd, mode = (write_fd, read_fd, "rb") if child_writes else (read_fd, write_fd, "wb")
+    try:
+        proc = subprocess.Popen(make_argv(child_fd), env=env, pass_fds=(child_fd,))
+    except BaseException:
+        os.close(parent_fd)
+        raise
+    finally:
+        os.close(child_fd)
+    wrapped = False
+    try:
+        stream = os.fdopen(parent_fd, mode)
+        wrapped = True
+        with stream:
+            return io_fn(stream, proc)
+    except BaseException:
+        if not wrapped:
+            with contextlib.suppress(OSError):
+                os.close(parent_fd)
+        terminate_process(proc, timeout_s=5.0, reap=True)
+        raise
 
 
 def run_probe(request: Mapping[str, tp.Any]) -> tuple[tp.Any, dict[str, str], str] | None:
-    """Run the planning subprocess; its result (which carries the token) comes back over a pipe, never argv or logs.
-
-    Raises:
-        RuntimeError: When the subprocess fails.
-    """
-    read_fd, write_fd = os.pipe()
-    try:
-        argv = [sys.executable, "-c", _PROBE_CODE, json.dumps({**request, "result_fd": write_fd})]
-        proc = subprocess.Popen(argv, env=child_env(os.environ, sys.path), pass_fds=(write_fd,))
-    except BaseException:
-        os.close(read_fd)
-        raise
-    finally:
-        os.close(write_fd)
-    fd_wrapped = False
-    try:
-        result_file = os.fdopen(read_fd, "rb")
-        fd_wrapped = True
-        with result_file as result:
-            data = result.read()
-        code = proc.wait()
-    except BaseException:
-        if not fd_wrapped:
-            try:
-                os.close(read_fd)
-            except OSError:
-                pass
-        _reap_subprocess(proc)
-        raise
+    """Run the planning subprocess and read its ``(plan, libtpu_env, token)`` over a pipe."""
+    data, code = _spawn_pipe(
+        lambda fd: [sys.executable, "-c", _PROBE_CODE, json.dumps({**request, "result_fd": fd})],
+        env=child_env(os.environ, sys.path),
+        child_writes=True,
+        io_fn=lambda stream, proc: (stream.read(), proc.wait()),
+    )
     if code != 0 or not data:
         raise RuntimeError(f"dp replica planning subprocess failed (exit code {code})")
     return decode_probe_result(data)
 
 
+def _prepare_tpu() -> None:
+    from .ray_replicas import _require_free_chips, _tolerate_foreign_libtpu_lockfile
+
+    _tolerate_foreign_libtpu_lockfile()
+    _require_free_chips()
+
+
 def probe_main() -> None:
-    """Planning subprocess: join the planning world, plan this host's replica on the real devices, report, leave."""
+    """Planning subprocess entry point: join planning world, compute replica plan, write over pipe."""
     request = json.loads(sys.argv[1])
-    out_fd = int(request["result_fd"])
-    timeout_s = float(request["timeout_s"])
+    out_fd, timeout_s = int(request["result_fd"]), float(request["timeout_s"])
     import jax
 
     from .ray_replicas import _require_free_chips, _tolerate_foreign_libtpu_lockfile
@@ -202,38 +176,23 @@ def probe_main() -> None:
         coordinator_bind_address=request["coordinator"],
     )
     try:
-        import spectrax as spx
         from jax._src.distributed import global_state
         from jax.experimental import multihost_utils
 
-        import easydel as ed
-
         from .cluster import resolve_bind_host, shared_coordination_token
-        from .replicas import plan_replicas
 
         _require_free_chips()
-        mesh = spx.to_jax_mesh(
-            ed.EasyDeLBaseConfig.create_mesh(
-                sharding_axis_dims=tuple(request["dims"]), sharding_axis_names=tuple(request["names"])
-            )
-        )
         port = int(request["replica_port"])
-        planned = plan_replicas(
-            mesh.devices,
-            mesh.axis_names,
-            process_index=jax.process_index(),
-            all_devices=jax.devices(),
-            local_devices=jax.local_devices(),
-            address=resolve_bind_host("internal"),
-            client=global_state.client,
-            port=port,
-            timeout_s=timeout_s,
+        planned = plan_replicas_on_mesh(
+            request["dims"], request["names"], address=resolve_bind_host("internal"), port=port, timeout_s=timeout_s
         )
-        token = ""
-        if planned is not None:
-            token = shared_coordination_token(
+        token = (
+            shared_coordination_token(
                 port, is_leader=jax.process_index() == 0, timeout_s=timeout_s, client=global_state.client
             )
+            if planned is not None
+            else ""
+        )
         multihost_utils.sync_global_devices("easydel-esurge-host-replica-plan")
         payload = memoryview(encode_probe_result(planned, token))
         while payload:
@@ -244,15 +203,7 @@ def probe_main() -> None:
 
 
 def maybe_enter_host_replica(cfg: Mapping[str, tp.Any]) -> tp.Any | None:
-    """Move this host into its dp replica's own JAX world, when the launch allows it.
-
-    Returns:
-        On a replica leader, a router over every replica (engine-shaped); on other hosts, the replica's engine;
-        ``None`` to build one engine as before (dp=1, a Ray driver, one process, or dp slices that are not host boxes).
-
-    Raises:
-        RuntimeError: When the JAX backend was started before ``build_esurge()``: replicas need it unstarted.
-    """
+    """Switch this host into its DP replica world when eligible; return engine/router or ``None``."""
     if not wants_host_replicas(cfg):
         return None
     from jax._src import xla_bridge
@@ -270,9 +221,8 @@ def maybe_enter_host_replica(cfg: Mapping[str, tp.Any]) -> tp.Any | None:
     assert world is not None
     host, num_processes, process_id = world
     port = control_port_of(cfg)
-    coord_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
     request = {
-        "coordinator": f"{coord_host}:{port + PROBE_PORT_OFFSET}",
+        "coordinator": format_host_port(host, port + PROBE_PORT_OFFSET),
         "num_processes": num_processes,
         "process_id": process_id,
         "dims": list(dims),
@@ -285,8 +235,7 @@ def maybe_enter_host_replica(cfg: Mapping[str, tp.Any]) -> tp.Any | None:
     if planned is None:
         logger.warning("dp slices are not separate host boxes; building one rank-major engine over the whole mesh")
         return None
-    plan, env, token = planned
-    return _enter_replica(cfg, plan, env, token, port)
+    return _enter_replica(cfg, *planned, port)
 
 
 def _enter_replica(cfg: Mapping[str, tp.Any], plan: tp.Any, env: Mapping[str, str], token: str, port: int) -> tp.Any:
@@ -295,7 +244,6 @@ def _enter_replica(cfg: Mapping[str, tp.Any], plan: tp.Any, env: Mapping[str, st
 
     from .cluster import resolve_bind_host
 
-    # Leave the slice world together: no client may outlive the coordination service on the slice's process 0.
     global_state.client.wait_at_barrier("easydel-esurge-host-replica-switch", int(PLAN_TIMEOUT_S * 1000))
     jax.distributed.shutdown()
     node_cfg = replica_config(
@@ -315,57 +263,27 @@ def _enter_replica(cfg: Mapping[str, tp.Any], plan: tp.Any, env: Mapping[str, st
 
     from easydel.infra.elarge.builders import build_esurge
 
-    from .ray_replicas import _require_free_chips, _tolerate_foreign_libtpu_lockfile
-
-    os.environ.update(env)  # read by libtpu when the backend starts, which happens only after this point
-    _tolerate_foreign_libtpu_lockfile()
-    _require_free_chips()
-    jax.distributed.initialize(
-        plan.coordinator,
-        plan.num_processes,
-        plan.rank,
-        initialization_timeout=max(1, int(PLAN_TIMEOUT_S)),
-        coordinator_bind_address=plan.coordinator,
-    )
+    os.environ.update(env)
+    init_replica_world(plan, PLAN_TIMEOUT_S, prepare_tpu_fn=_prepare_tpu)
     return build_esurge(node_cfg)
 
 
 def become_single_process() -> None:
-    """After leaving the slice world, make this process a one-process JAX program (index 0 of 1).
-
-    ``jax.distributed.shutdown()`` drops the client but keeps the old process id and count, and JAX's CPU client
-    takes its process index from them, so a front would otherwise report its slice-world rank (and a script's
-    ``if jax.process_index() == 0: serve`` would skip serving on it). Call before the backend starts.
-    """
+    """Reset JAX global distributed state to a single-process CPU front after leaving a slice world."""
     from jax._src.distributed import global_state
 
-    global_state.process_id = 0
-    global_state.num_processes = 1
-    global_state.coordinator_address = None
+    global_state.process_id, global_state.num_processes, global_state.coordinator_address = 0, 1, None
 
 
 def _leader_engine_body() -> None:
     read_fd, parent = int(sys.argv[1]), int(sys.argv[2])
     with os.fdopen(read_fd, "rb") as source:
         node_cfg, plan = pickle.load(source)
-    import jax
-
     from easydel.infra.elarge.builders import build_esurge
 
-    from .ray_replicas import _require_free_chips, _tolerate_foreign_libtpu_lockfile
-
-    _tolerate_foreign_libtpu_lockfile()
-    _require_free_chips()
-    jax.distributed.initialize(
-        plan.coordinator,
-        plan.num_processes,
-        plan.rank,
-        initialization_timeout=max(1, int(PLAN_TIMEOUT_S)),
-        coordinator_bind_address=plan.coordinator,
-    )
+    init_replica_world(plan, PLAN_TIMEOUT_S, prepare_tpu_fn=_prepare_tpu)
     engine = build_esurge(node_cfg)
     try:
-        # The coordinator's IO thread serves the request plane; this process lives as long as its front and engine.
         while os.getppid() == parent and getattr(engine, "alive", True):
             time.sleep(1.0)
         if not getattr(engine, "alive", True):
@@ -375,12 +293,7 @@ def _leader_engine_body() -> None:
 
 
 def leader_engine_main() -> None:
-    """A replica leader's engine process: rank 0 of the replica world, its ``dp = 1`` engine and request plane.
-
-    Reads ``(replica config, plan)`` from the inherited pipe (the config carries the token, so it never reaches argv)
-    and runs until the front that started it exits or SIGTERM is received (closing the engine cleanly so workers do
-    not wait out their heartbeat timeout).
-    """
+    """Replica leader child entry point: run the replica engine until parent exit or SIGTERM."""
     from .app import ShutdownRequested, sigterm_raises
 
     with sigterm_raises():
@@ -391,31 +304,18 @@ def leader_engine_main() -> None:
 
 
 def start_leader_engine(node_cfg: Mapping[str, tp.Any], plan: tp.Any, env: Mapping[str, str]) -> subprocess.Popen:
-    """Start the replica leader's engine in a child process holding the chips; config and plan go over a pipe."""
-    read_fd, write_fd = os.pipe()
-    try:
-        argv = [sys.executable, "-c", _ENGINE_CODE, str(read_fd), str(os.getpid())]
-        proc = subprocess.Popen(argv, env=child_env(os.environ, sys.path, env), pass_fds=(read_fd,))
-    except BaseException:
-        os.close(write_fd)
-        raise
-    finally:
-        os.close(read_fd)
-    fd_wrapped = False
-    try:
-        sink_file = os.fdopen(write_fd, "wb")
-        fd_wrapped = True
-        with sink_file as sink:
-            pickle.dump((dict(node_cfg), plan), sink)
-    except BaseException:
-        if not fd_wrapped:
-            try:
-                os.close(write_fd)
-            except OSError:
-                pass
-        _reap_subprocess(proc)
-        raise
-    return proc
+    """Start the replica leader's engine subprocess, passing config and plan over an inherited pipe."""
+
+    def _write(stream: tp.Any, proc: subprocess.Popen) -> subprocess.Popen:
+        pickle.dump((dict(node_cfg), plan), stream)
+        return proc
+
+    return _spawn_pipe(
+        lambda fd: [sys.executable, "-c", _ENGINE_CODE, str(fd), str(os.getpid())],
+        env=child_env(os.environ, sys.path, env),
+        child_writes=False,
+        io_fn=_write,
+    )
 
 
 def _leader_front(
@@ -426,61 +326,27 @@ def _leader_front(
     token: str,
     port: int,
 ) -> tp.Any:
-    """This process becomes a host-only front over every replica; its replica's engine runs in a child process."""
     import jax
 
-    from easydel.inference.esurge.distributed.routed_engine import RoutedEngine
+    from .app import elarge_replica_connector
 
-    from .app import ReplicaAttacher, elarge_replica_connector, replica_candidates
-
-    jax.config.update("jax_platforms", "cpu")  # the engine child owns this host's chips
+    jax.config.update("jax_platforms", "cpu")
     become_single_process()
     connect = elarge_replica_connector(cfg, control_port=port, token=token)
     proc = start_leader_engine(node_cfg, plan, env)
     logger.info("replica %d leader engine started in process %d; this process is its front", plan.index, proc.pid)
 
-    attacher: ReplicaAttacher | None = None
+    def wait_step() -> None:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"replica {plan.index}'s engine process exited with code {proc.returncode} before any replica came up"
+            )
+        time.sleep(5.0)
 
-    def stop_engine() -> None:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=ENGINE_STOP_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-
-    class ReplicaRoutedEngine(RoutedEngine):
-        """The front's router; ``close()`` also stops attaching replicas and this replica's engine process."""
-
-        def close(self) -> None:
-            try:
-                if attacher is not None:
-                    attacher.stop()
-                super().close()
-            finally:
-                stop_engine()
-
-    attacher = ReplicaAttacher(
-        replica_candidates(plan), connect=connect, log=logger.info, router_factory=ReplicaRoutedEngine
+    return attach_managed_replicas(
+        plan,
+        connect=connect,
+        on_close=lambda: terminate_process(proc, timeout_s=ENGINE_STOP_TIMEOUT_S, reap=False),
+        wait_step=wait_step,
+        log=logger.info,
     )
-    try:
-        while attacher.router is None:
-            attacher.attach_round()
-            if attacher.router is None:
-                if proc.poll() is not None:
-                    raise RuntimeError(
-                        f"replica {plan.index}'s engine process exited with code {proc.returncode} before any replica "
-                        "came up"
-                    )
-                time.sleep(5.0)
-        attacher.start()
-    except BaseException:
-        try:
-            attacher.stop()
-            if attacher.router is not None:
-                attacher.router.close()
-        finally:
-            stop_engine()
-        raise
-    return attacher.router

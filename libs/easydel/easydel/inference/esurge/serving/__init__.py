@@ -12,17 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Multi-host OpenAI-compatible serving of one eSurge engine from a single YAML config.
-
-Modules: :mod:`.config` (typed deployment config), :mod:`.cluster` (bind addresses and the per-launch coordination
-token), :mod:`.keys` (the stable API-key file), :mod:`.app` (per-host entry point). Run with
-``python -m easydel.inference.esurge.serving serve --config deployment.yaml`` on every host.
-"""
+"""Multi-host OpenAI-compatible serving of eSurge from a single YAML config."""
 
 from .config import CoordinationSpec, ModelSpec, QuantizationSpec, ServerSpec, ServingConfig, ServingConfigError
 from .keys import ApiKeyFileError, load_or_create_api_key
 
-__all__ = [
+__all__ = (
     "ApiKeyFileError",
     "CoordinationSpec",
     "ModelSpec",
@@ -31,4 +26,4 @@ __all__ = [
     "ServingConfig",
     "ServingConfigError",
     "load_or_create_api_key",
-]
+)

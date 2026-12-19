@@ -12,21 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GLM-5-Next next-token-prediction (nextn / MTP) head for speculative decoding.
-
-``zai-org/GLM-5.3-Flash`` ships one nextn layer as ``model.language_model.layers.{num_hidden_layers}.*``: the
-DeepSeek-V3 MTP layout (``enorm`` / ``hnorm`` / ``eh_proj`` / ``shared_head.norm``) around a plain pre-norm decoder
-block (DSA/MLA attention with its k-pool indexer, 288-expert MoE + shared expert, no mHC hyper-connections)::
-
-    h = eh_proj(concat([enorm(embed(next_token)), hnorm(target_hidden)]))
-    h = block(h)                        # residual stream, pre-norm
-    logits = lm_head(shared_head.norm(h))  # the backbone's (untied) lm_head
-
-``target_hidden`` is the backbone's final (normed) hidden state at the previous position. The head exposes the
-interface of :class:`easydel.inference.speculative.Qwen3_5MTPDrafter` (``pre_fc_norm_embedding``,
-``pre_fc_norm_hidden``, ``fc``, ``layers``, ``norm``), so the shared inline-MTP drafter drives it. Attach it with
-:func:`attach_glm5_next_mtp`; the block is built from a one-layer draft config so its cache index is 0.
-"""
+"""GLM-5-Next next-token-prediction (nextn / MTP) head and checkpoint loader."""
 
 from __future__ import annotations
 
@@ -56,17 +42,7 @@ DEFAULT_MTP_CACHE_LENGTH = 8192
 
 
 def glm5_next_mtp_config(config: Glm5NextTextConfig, *, paged_pool: bool = False) -> Glm5NextTextConfig:
-    """One-layer draft config: index 0 is a DSA/MLA attention + sparse-MoE block with a full indexer.
-
-    Args:
-        config: The target model's text config.
-        paged_pool: Run the block with the target's attention mechanism, writing its KV into the target's paged MLA
-            pool. Otherwise the block uses dense attention on the drafter-local cache, which every drafter program
-            (warm-up, batched draft, fused verify) can run.
-
-    Returns:
-        The draft config.
-    """
+    """Build a one-layer DSA/MLA + sparse-MoE draft config for GLM-5-Next MTP."""
     # Shallow copy (as the Qwen3.5 MTP head does): the config carries the mesh / sharding resolver, which must be
     # shared, and every schedule below is reassigned rather than mutated.
     draft = copy.copy(config)
@@ -294,20 +270,7 @@ def load_glm5_next_mtp(
     precision: jax.lax.PrecisionLike = None,
     max_cache_length: int = DEFAULT_MTP_CACHE_LENGTH,
 ) -> Glm5NextMTPHead:
-    """Load the nextn layer of a GLM-5-Next checkpoint into a :class:`Glm5NextMTPHead` and attach it to ``model``.
-
-    Args:
-        model: The loaded GLM-5-Next causal LM (its config gives the mesh, sharding and nextn layer index).
-        shard_paths: Safetensors shards holding ``layers.{num_hidden_layers}.*``; or pass ``stage_shards``.
-        quantization_config: The checkpoint's ``quantization_config`` (block fp8 for GLM-5.3-Flash).
-        stage_shards: Optional ``stage -> context manager of paths`` provider (only stage 0 is used).
-        param_dtype: Parameter storage dtype.
-        precision: Matmul precision of the head.
-        max_cache_length: Token capacity of the drafter-local MTP cache.
-
-    Returns:
-        The loaded head (also attached as ``model.mtp``).
-    """
+    """Load the nextn layer of a GLM-5-Next checkpoint into a :class:`Glm5NextMTPHead` and attach it to ``model``."""
     from easydel.modules.dspark import load_dspark_model
 
     config = model.config
@@ -336,22 +299,7 @@ def load_glm5_next_mtp(
 def glm5_next_mtp_checkpoint_files(
     checkpoint: str, nextn_layer_index: int
 ) -> tuple[list[str], dict[str, tp.Any] | None]:
-    """The shards of a Hugging Face checkpoint that hold its nextn layer, and the checkpoint's quantization config.
-
-    Reads ``model.safetensors.index.json`` (and ``config.json`` when present) through ``ePath``, so local and
-    remote (``gs://``) checkpoints both work; no shard is opened.
-
-    Args:
-        checkpoint: The checkpoint directory.
-        nextn_layer_index: Index of the nextn layer (the backbone's ``num_hidden_layers``).
-
-    Returns:
-        ``(shard_names, quantization_config)``: sorted shard file names relative to ``checkpoint``, and the top-level
-        or ``text_config`` ``quantization_config`` (``None`` when absent).
-
-    Raises:
-        ValueError: If the index maps no key of the nextn layer.
-    """
+    """Return ``(shard_names, quantization_config)`` for the checkpoint shards holding the nextn layer."""
     import json
 
     from eformer.paths import ePath
@@ -378,22 +326,7 @@ def load_glm5_next_mtp_checkpoint(
     precision: jax.lax.PrecisionLike = None,
     max_cache_length: int = DEFAULT_MTP_CACHE_LENGTH,
 ) -> Glm5NextMTPHead:
-    """Load the nextn layer of a Hugging Face GLM-5-Next checkpoint directory and attach it to ``model``.
-
-    The shards holding ``layers.{num_hidden_layers}.*`` are found through the checkpoint's index
-    (:func:`glm5_next_mtp_checkpoint_files`); block-fp8 weights are dequantized with the checkpoint's own
-    ``quantization_config``. A remote checkpoint's shards are copied to a temporary directory one at a time.
-
-    Args:
-        model: The loaded GLM-5-Next causal LM.
-        checkpoint: Checkpoint directory (any path ``ePath`` reads, ``gs://`` included).
-        param_dtype: Parameter storage dtype of the head.
-        precision: Matmul precision of the head.
-        max_cache_length: Token capacity of the drafter-local MTP cache.
-
-    Returns:
-        The loaded head (also attached as ``model.mtp``).
-    """
+    """Load the nextn layer from a local or remote GLM-5-Next checkpoint directory and attach it to ``model``."""
     import contextlib
     import os
     import tempfile

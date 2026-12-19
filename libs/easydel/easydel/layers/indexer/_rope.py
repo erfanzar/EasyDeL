@@ -12,15 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RoPE helpers for indexer heads.
-
-Indexer heads frequently use a *narrower* rotary width than the attention
-heads they serve (HF truncates the cos/sin tables to ``index_head_dim`` or a
-partial-rotary factor), and different families split the rotated channels
-differently: DeepSeek/GLM use split-half (NeoX ``rotate_half``) or adjacent
-(interleaved) pairing, sometimes on the trailing slice only. The helpers here
-cover all three conventions behind one entry point.
-"""
+"""RoPE helpers for indexer heads."""
 
 from __future__ import annotations
 
@@ -29,7 +21,7 @@ from jaxtyping import Array, Float
 
 from easydel.layers.rotary import apply_rope_interleaved, apply_rope_split_half
 
-__all__ = ("apply_indexer_rope", "truncate_cos_sin")
+__all__ = ("apply_half_freq_rope", "apply_indexer_rope", "truncate_cos_sin")
 
 
 def truncate_cos_sin(
@@ -37,22 +29,8 @@ def truncate_cos_sin(
     sin: Float[Array, "... rotary"],
     width: int | None,
 ) -> tuple[Float[Array, "... rope"], Float[Array, "... rope"]]:
-    """Truncate cos/sin tables to the indexer's rotary width.
-
-    Args:
-        cos: Cosine table (any leading axes; last axis is the rotary dim).
-        sin: Sine table, same shape as ``cos``.
-        width: Target rotary width; ``None`` keeps the tables as-is. For
-            split-half tables that are pre-doubled (``[half | half]``) pass
-            the *full* doubled width; for interleaved tables pass the width
-            before halving (rounded down to even).
-
-    Returns:
-        ``(cos, sin)`` truncated to ``width`` (or unchanged).
-    """
-    if width is None:
-        return cos, sin
-    return cos[..., :width], sin[..., :width]
+    """Truncate cos/sin tables along the last axis to ``width`` (or leave unchanged when ``None``)."""
+    return (cos, sin) if width is None else (cos[..., :width], sin[..., :width])
 
 
 def apply_indexer_rope(
@@ -62,28 +40,7 @@ def apply_indexer_rope(
     *,
     style: str = "split_half",
 ) -> Float[Array, "... dim"]:
-    """Apply indexer-head RoPE in the requested channel convention.
-
-    Args:
-        x: Tensor whose trailing axis carries the head dim (queries
-            ``[B, S, H, D]`` or keys ``[B, S, D]``; broadcastable leading
-            axes are fine).
-        cos: Cosines at the target positions, truncated to the rotary width.
-            Split-half tables may be pre-doubled (``[half | half]``).
-        sin: Sines, same shape as ``cos``.
-        style: ``"split_half"`` rotates ``[x1, x2] -> [x1 c - x2 s, x2 c + x1 s]``
-            (NeoX). ``"interleaved"`` rotates adjacent pairs
-            ``[x0, x1] -> [x0 c - x1 s, x1 c + x0 s]``. ``"none"`` returns
-            ``x`` unchanged.
-
-    Returns:
-        The rotated tensor, same shape as ``x``. Channels past the rotary
-        width pass through unchanged.
-
-    Raises:
-        ValueError: On an unknown ``style`` or an odd rotary width for the
-            interleaved style.
-    """
+    """Apply indexer-head RoPE (``"split_half"``, ``"interleaved"``, or ``"none"``) to leading channels."""
     if style == "none":
         return x
     if style not in ("split_half", "interleaved"):
@@ -96,15 +53,44 @@ def apply_indexer_rope(
                 f"split_half RoPE received a cos table (width {rotary_dim}) wider than the feature dim "
                 f"({x.shape[-1]}); truncate the table or use a narrower rope_dim."
             )
-        # Pre-doubled tables ([half | half]) carry the full rotated width; channels past it pass through.
         return apply_rope_split_half(x, cos, sin, unsqueeze_dim=None, compute_dtype=None)
 
-    # Interleaved (adjacent-channel) pairing on the leading even slice.
     width = min(rotary_dim * 2, x.shape[-1])
     width -= width % 2
     x_rot, x_pass = x[..., :width], x[..., width:]
     cos_w, sin_w = cos[..., : width // 2], sin[..., : width // 2]
     rotated = apply_rope_interleaved(x_rot, cos_w, sin_w)
-    if width == x.shape[-1]:
-        return rotated
-    return jnp.concatenate([rotated, x_pass], axis=-1)
+    return rotated if width == x.shape[-1] else jnp.concatenate([rotated, x_pass], axis=-1)
+
+
+def apply_half_freq_rope(
+    query: Array,
+    key: Array,
+    frequencies: Array,
+    position_ids: Array,
+    *,
+    rope_dim: int,
+    interleave: bool,
+) -> tuple[Array, Array]:
+    """Apply prefix RoPE from a concatenated half-width ``[cos_half | sin_half]`` table.
+
+    Supports both batched ``(q [B, S, H, D], k [B, S, D], pos [B, S])`` and packed
+    ``(q [T, H, D], k [T, D], pos [T])`` inputs.
+    """
+    cos, sin = jnp.split(frequencies[position_ids], 2, axis=-1)
+    dim = min(int(rope_dim), int(query.shape[-1]), int(cos.shape[-1]) * 2)
+    dim -= dim % 2
+    if dim <= 0:
+        return query, key
+    cos, sin = cos[..., : dim // 2], sin[..., : dim // 2]
+    q_pe, k_pe = query[..., :dim], key[..., :dim]
+    if interleave:
+        q_pe = apply_rope_interleaved(q_pe, cos[..., None, :], sin[..., None, :])
+        k_pe = apply_rope_interleaved(k_pe, cos, sin)
+    else:
+        cos_f, sin_f = jnp.concatenate((cos, cos), -1), jnp.concatenate((sin, sin), -1)
+        q_pe = apply_rope_split_half(q_pe, cos_f, sin_f, unsqueeze_dim=-2, compute_dtype=None)
+        k_pe = apply_rope_split_half(k_pe, cos_f, sin_f, unsqueeze_dim=None, compute_dtype=None)
+    if dim == query.shape[-1]:
+        return q_pe, k_pe
+    return jnp.concatenate((q_pe, query[..., dim:]), -1), jnp.concatenate((k_pe, key[..., dim:]), -1)

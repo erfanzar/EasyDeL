@@ -3,14 +3,14 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
-# https://www.apache.org/licenses/LICENSE-2.0
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 """Numerical primitives for Compaction Reinforcement Learning."""
 
 from __future__ import annotations
@@ -30,12 +30,7 @@ def cross_segment_advantage_factors(
     gamma: float,
     gae_lambdas: jax.Array | float,
 ) -> jax.Array:
-    """Compute ``(gamma * lambda) ** N_after`` for each segment row.
-
-    ``N_after`` counts optimized tokens in strictly later segments belonging
-    to the same parent trajectory. Prompt, observation, and padding tokens do
-    not contribute because their ``action_mask`` entries are zero.
-    """
+    """Compute ``(gamma * lambda) ** N_after`` for each segment row."""
     trajectory_ids = jnp.asarray(trajectory_ids).reshape(-1)
     segment_ids = jnp.asarray(segment_ids).reshape(-1)
     if trajectory_ids.shape != segment_ids.shape:
@@ -47,15 +42,10 @@ def cross_segment_advantage_factors(
         lambdas = jnp.broadcast_to(lambdas, trajectory_ids.shape)
     if lambdas.shape != trajectory_ids.shape:
         raise ValueError("`gae_lambdas` must be scalar or have one value per segment row.")
-
-    token_counts = jnp.sum(action_mask.astype(jnp.float32), axis=1)
-    same_trajectory = trajectory_ids[:, None] == trajectory_ids[None, :]
-    is_later_segment = segment_ids[None, :] > segment_ids[:, None]
-    tokens_after = jnp.sum(
-        same_trajectory.astype(jnp.float32) * is_later_segment.astype(jnp.float32) * token_counts[None, :],
-        axis=1,
-    )
-    return cross_segment_discount_factors(tokens_after, gamma=gamma, lam=lambdas)
+    counts = jnp.sum(action_mask.astype(jnp.float32), axis=1)
+    same = (trajectory_ids[:, None] == trajectory_ids[None, :]).astype(jnp.float32)
+    later = (segment_ids[None, :] > segment_ids[:, None]).astype(jnp.float32)
+    return cross_segment_discount_factors(jnp.sum(same * later * counts[None, :], axis=1), gamma=gamma, lam=lambdas)
 
 
 def apply_cross_segment_gae_correction(
@@ -67,15 +57,13 @@ def apply_cross_segment_gae_correction(
     gamma: float,
     gae_lambdas: jax.Array | float,
 ) -> jax.Array:
-    """Apply CompactionRL's published correction to local segment GAE."""
-    factors = cross_segment_advantage_factors(
-        trajectory_ids,
-        segment_ids,
-        action_mask,
-        gamma=gamma,
-        gae_lambdas=gae_lambdas,
+    """Multiply local segment GAE by cross-segment discount factors."""
+    return (
+        local_advantages
+        * cross_segment_advantage_factors(
+            trajectory_ids, segment_ids, action_mask, gamma=gamma, gae_lambdas=gae_lambdas
+        )[:, None]
     )
-    return local_advantages * factors[:, None]
 
 
 def compaction_ppo_policy_loss(
@@ -89,17 +77,8 @@ def compaction_ppo_policy_loss(
 ) -> jax.Array:
     """Compute the token-global clipped PPO actor loss used by CompactionRL."""
     return clipped_ppo_policy_loss(
-        current_logps,
-        behavior_logps,
-        advantages,
-        action_mask,
-        cliprange=cliprange,
-        normalizer=normalizer,
+        current_logps, behavior_logps, advantages, action_mask, cliprange=cliprange, normalizer=normalizer
     )
 
 
-__all__ = (
-    "apply_cross_segment_gae_correction",
-    "compaction_ppo_policy_loss",
-    "cross_segment_advantage_factors",
-)
+__all__ = ("apply_cross_segment_gae_correction", "compaction_ppo_policy_loss", "cross_segment_advantage_factors")

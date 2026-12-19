@@ -11,23 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""EasyDeL + JAX adapter over :class:`eyvan.track.EyvanTracker`.
-
-All framework-agnostic tracking primitives, sanitization, axis bookkeeping, and
-single-turn / multi-turn RL telemetry live in :mod:`eyvan.track._tracker` so any
-framework or standalone script can reuse them directly.
-
-This thin module binds :class:`eyvan.track.EyvanTracker` to EasyDeL's
-:class:`~easydel.trainers.TrainingArguments` and JAX runtime:
-
-* JAX-safe local-only host materialization (zero cross-host collectives inside
-  rank-0 blocks, ``jnp.bfloat16`` conversion, and safe sharded-array checks).
-* Multi-host GCE TPU ``jax.process_index() == 0`` rank alignment so the true
-  JAX rank-0 host is never silenced under ``ranks="zero"``.
-* EasyDeL-specific auto run-naming and trainer / model / LoRA / quantization /
-  hardware auto-tagging.
-* Full backward-compatible interop with ``TrainingArguments`` subclass hooks.
-"""
+"""EasyDeL + JAX adapter over :class:`eyvan.track.EyvanTracker`."""
 
 from __future__ import annotations
 
@@ -45,24 +29,13 @@ import weakref
 import jax
 import numpy as np
 from eformer.loggings import get_logger
-from eyvan.track import (
-    EyvanTracker as _CoreEyvanTracker,
-)
-from eyvan.track import (
-    TrackedEpisode,
-    TrackedTurn,
-    normalize_visibility,
-)
+from eyvan.track import EyvanTracker as _CoreEyvanTracker
+from eyvan.track import TrackedEpisode, TrackedTurn, normalize_visibility
 from eyvan.track import _tracker as _et
-from eyvan.track import (
-    close_run as close_eyvan_run,
-)
+from eyvan.track import close_run as close_eyvan_run
 from jax import numpy as jnp
 
-from easydel.utils.eyvan_helpers import (
-    _ensure_local_eyvan_store_writable,
-    is_eyvan_auto_track_enabled,
-)
+from easydel.utils.eyvan_helpers import _ensure_local_eyvan_store_writable, is_eyvan_auto_track_enabled
 
 logger = get_logger(__name__)
 
@@ -111,237 +84,56 @@ _EYVAN_RTX_CHIP_RE = re.compile(r"\brtx[\s_-]*(\d{4}(?:[\s_-]*ti)?)\b")
 _EYVAN_TPU_GEN_RE = re.compile(r"\bv(\d+[a-z]?)(?:[-_\s]|$)")
 _EYVAN_GCP_ZONE_RE = re.compile(r"^([a-z0-9]+-[a-z0-9]+)-[a-z]$")
 
-_EYVAN_NAME_ADJECTIVES: tuple[str, ...] = (
-    "agate",
-    "amber",
-    "arctic",
-    "astral",
-    "azure",
-    "brisk",
-    "cedar",
-    "cobalt",
-    "coral",
-    "crisp",
-    "crimson",
-    "dawn",
-    "dusk",
-    "emerald",
-    "feral",
-    "flint",
-    "frost",
-    "gilded",
-    "glacier",
-    "golden",
-    "granite",
-    "harbor",
-    "ivory",
-    "jade",
-    "keen",
-    "lively",
-    "lunar",
-    "marble",
-    "misty",
-    "noble",
-    "obsidian",
-    "ochre",
-    "opal",
-    "pine",
-    "polar",
-    "quartz",
-    "quiet",
-    "radiant",
-    "rapid",
-    "scarlet",
-    "silver",
-    "solar",
-    "steady",
-    "storm",
-    "swift",
-    "velvet",
-    "vivid",
-    "zephyr",
+_EYVAN_NAME_ADJECTIVES: tuple[str, ...] = tuple(
+    "agate amber arctic astral azure brisk cedar cobalt coral crisp crimson dawn dusk emerald feral flint frost "
+    "gilded glacier golden granite harbor ivory jade keen lively lunar marble misty noble obsidian ochre opal "
+    "pine polar quartz quiet radiant rapid scarlet silver solar steady storm swift velvet vivid zephyr".split()
 )
-_EYVAN_NAME_NOUNS: tuple[str, ...] = (
-    "badger",
-    "beacon",
-    "bison",
-    "canyon",
-    "comet",
-    "condor",
-    "coyote",
-    "crane",
-    "crest",
-    "drift",
-    "eagle",
-    "falcon",
-    "fjord",
-    "forge",
-    "fox",
-    "grove",
-    "hawk",
-    "heron",
-    "horizon",
-    "ibex",
-    "kestrel",
-    "lantern",
-    "lynx",
-    "meadow",
-    "mesa",
-    "nebula",
-    "orbit",
-    "osprey",
-    "otter",
-    "owl",
-    "peak",
-    "phoenix",
-    "pioneer",
-    "plume",
-    "puma",
-    "quasar",
-    "raven",
-    "ridge",
-    "river",
-    "spark",
-    "sparrow",
-    "summit",
-    "swift",
-    "tiger",
-    "trail",
-    "vector",
-    "wolf",
-    "wren",
+_EYVAN_NAME_NOUNS: tuple[str, ...] = tuple(
+    "badger beacon bison canyon comet condor coyote crane crest drift eagle falcon fjord forge fox grove hawk "
+    "heron horizon ibex kestrel lantern lynx meadow mesa nebula orbit osprey otter owl peak phoenix pioneer "
+    "plume puma quasar raven ridge river spark sparrow summit swift tiger trail vector wolf wren".split()
 )
 _EYVAN_GENERIC_MODEL_NAMES: frozenset[str] = frozenset(
     {
         "",
-        "auto",
-        "base",
-        "base-trainer",
-        "base_trainer",
-        "basetrainer",
-        "default",
-        "easydel",
-        "easydel-model",
-        "easydel_model",
-        "model",
-        "module",
-        "none",
-        "trainer",
-        "unknown",
-        "unnamed",
+        *"auto base base-trainer base_trainer basetrainer default easydel easydel-model easydel_model "
+        "model module none trainer unknown unnamed".split(),
     }
 )
 _EYVAN_GENERIC_TRAINER_SLUGS: frozenset[str] = frozenset(
-    {
-        "",
-        "base",
-        "base_trainer",
-        "basetrainer",
-        "default",
-        "none",
-        "trainer",
-        "training",
-        "training_arguments",
-        "trainingarguments",
-    }
+    {"", *"base base_trainer basetrainer default none trainer training training_arguments trainingarguments".split()}
+)
+
+_CANONICAL_TRAINER_SLUGS: tuple[str, ...] = tuple(
+    "agentflow agentic_moshpit async_grpo bco compaction_rl cpo distillation dpo dppo embedding esurge gdpo gfpo "
+    "gkd gmpo gold grpo grpo_replay_buffer gspo gspo_token kto minillm nash_md nemo_gym on_policy_distillation "
+    "online_dpo online_rl orpo papo ppo prm reinforce_plus_plus reward rloo rlvr sao sdft sdpo seq_kd sft "
+    "sparse_distillation speculative_decoding ssd tpo vapo xpo".split()
 )
 _EYVAN_TRAINER_ALIASES: dict[str, str] = {
+    **{slug: slug for slug in _CANONICAL_TRAINER_SLUGS},
+    **{slug.replace("_", ""): slug for slug in _CANONICAL_TRAINER_SLUGS},
     "agent_flow": "agentflow",
     "agent-flow": "agentflow",
-    "agentflow": "agentflow",
-    "agentic_moshpit": "agentic_moshpit",
     "agentic-moshpit": "agentic_moshpit",
-    "agenticmoshpit": "agentic_moshpit",
-    "async_grpo": "async_grpo",
-    "asyncgrpo": "async_grpo",
-    "bco": "bco",
-    "compaction_rl": "compaction_rl",
-    "compactionrl": "compaction_rl",
-    "cpo": "cpo",
-    "distillation": "distillation",
-    "dpo": "dpo",
-    "dppo": "dppo",
-    "embedding": "embedding",
-    "esurge": "esurge",
-    "gdpo": "gdpo",
-    "gfpo": "gfpo",
-    "gkd": "gkd",
-    "gmpo": "gmpo",
-    "gold": "gold",
-    "grpo": "grpo",
-    "grpo_replay_buffer": "grpo_replay_buffer",
     "grpo_with_replay_buffer": "grpo_replay_buffer",
     "grpowithreplaybuffer": "grpo_replay_buffer",
-    "gspo": "gspo",
-    "gspo_token": "gspo_token",
-    "gspotoken": "gspo_token",
-    "kto": "kto",
-    "minillm": "minillm",
-    "nash_md": "nash_md",
-    "nashmd": "nash_md",
-    "nemo_gym": "nemo_gym",
-    "nemogym": "nemo_gym",
-    "on_policy_distillation": "on_policy_distillation",
-    "onpolicydistillation": "on_policy_distillation",
     "online_actor_critic": "online_rl",
-    "online_dpo": "online_dpo",
-    "online_rl": "online_rl",
-    "onlinedpo": "online_dpo",
-    "onlinerl": "online_rl",
-    "orpo": "orpo",
-    "papo": "papo",
-    "ppo": "ppo",
-    "prm": "prm",
-    "reinforce_plus_plus": "reinforce_plus_plus",
-    "reinforceplusplus": "reinforce_plus_plus",
-    "reward": "reward",
-    "rloo": "rloo",
-    "rlvr": "rlvr",
-    "sao": "sao",
-    "sdft": "sdft",
-    "sdpo": "sdpo",
     "self_distillation": "sdft",
     "selfdistillation": "sdft",
-    "seq_kd": "seq_kd",
-    "seqkd": "seq_kd",
-    "sft": "sft",
-    "sparse_distillation": "sparse_distillation",
-    "speculative_decoding": "speculative_decoding",
-    "ssd": "ssd",
-    "tpo": "tpo",
-    "vapo": "vapo",
-    "xpo": "xpo",
 }
 _EYVAN_RL_TRAINER_SLUGS: frozenset[str] = frozenset(
-    {
-        "agentflow",
-        "agentic_moshpit",
-        "async_grpo",
-        "compaction_rl",
-        "dppo",
-        "gdpo",
-        "gfpo",
-        "gmpo",
-        "grpo",
-        "grpo_replay_buffer",
-        "gspo",
-        "gspo_token",
-        "minillm",
-        "nash_md",
-        "nemo_gym",
-        "online_dpo",
-        "online_rl",
-        "papo",
-        "ppo",
-        "reinforce_plus_plus",
-        "rloo",
-        "rlvr",
-        "sao",
-        "sdpo",
-        "tpo",
-        "vapo",
-        "xpo",
-    }
+    "agentflow agentic_moshpit async_grpo compaction_rl dppo gdpo gfpo gmpo grpo grpo_replay_buffer gspo gspo_token "
+    "minillm nash_md nemo_gym online_dpo online_rl papo ppo reinforce_plus_plus rloo rlvr sao sdpo tpo vapo xpo".split()
+)
+_QUANT_ATTR_KEYS: tuple[str, ...] = (
+    "quant_method",
+    "quant_type",
+    "quant_dtype",
+    "quantization_type",
+    "mode",
+    "method",
 )
 
 
@@ -350,31 +142,25 @@ _EYVAN_RL_TRAINER_SLUGS: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 
 
-def _import_eyvan():
-    """Lazily import ``eyvan`` when installed, returning ``None`` if absent."""
+def _lazy_import(module_name: str) -> tp.Any:
+    import importlib
+
     try:
-        import eyvan
+        return importlib.import_module(module_name)
     except ImportError:
         return None
-    return eyvan
+
+
+def _import_eyvan():
+    return _lazy_import("eyvan")
 
 
 def _import_eyvan_track():
-    """Lazily import ``eyvan.track`` when installed, returning ``None`` if absent."""
-    try:
-        import eyvan.track as eyvan_track
-    except ImportError:
-        return None
-    return eyvan_track
+    return _lazy_import("eyvan.track")
 
 
 def _import_eyvan_storage():
-    """Lazily import ``eyvan.storage`` when installed, returning ``None`` if absent."""
-    try:
-        import eyvan.storage as eyvan_storage
-    except ImportError:
-        return None
-    return eyvan_storage
+    return _lazy_import("eyvan.storage")
 
 
 def clear_eyvan_auto_caches() -> None:
@@ -387,18 +173,10 @@ def detect_gcp_context() -> tp.Any:
     return _et.detect_gcp_context(storage_loader=_import_eyvan_storage)
 
 
-def resolve_default_tracking_uri(
-    *,
-    explicit_uri: str | None,
-    project: str,
-    org: str = "default",
-) -> str | None:
+def resolve_default_tracking_uri(*, explicit_uri: str | None, project: str, org: str = "default") -> str | None:
     """Resolve the Eyvan tracking store URI with zero-config default bucket discovery."""
     return _et.resolve_default_tracking_uri(
-        explicit_uri=explicit_uri,
-        project=project,
-        org=org,
-        storage_loader=_import_eyvan_storage,
+        explicit_uri=explicit_uri, project=project, org=org, storage_loader=_import_eyvan_storage
     )
 
 
@@ -414,8 +192,7 @@ def is_local_jax_array(value: tp.Any) -> bool:
     if getattr(value, "is_fully_addressable", True):
         return True
     if getattr(value, "is_fully_replicated", False):
-        sharding = getattr(value, "sharding", None)
-        return bool(getattr(sharding, "has_addressable_devices", True))
+        return bool(getattr(getattr(value, "sharding", None), "has_addressable_devices", True))
     return False
 
 
@@ -443,12 +220,7 @@ def to_host_numpy(arr: tp.Any) -> np.ndarray:
 
 
 def to_host_numpy_local_only(arr: tp.Any) -> np.ndarray | None:
-    """Convert an array to host NumPy without invoking any cross-host collective.
-
-    Safe to call inside rank-0-only blocks (never calls ``process_allgather``).
-    Returns ``None`` if ``arr`` is sharded across hosts or has a non-real numeric
-    (e.g. complex) dtype.
-    """
+    """Convert an array to host NumPy without invoking any cross-host collective."""
     if arr is None:
         return None
     ok, host_raw = safe_device_get(arr)
@@ -457,9 +229,7 @@ def to_host_numpy_local_only(arr: tp.Any) -> np.ndarray | None:
     host = np.asarray(host_raw)
     if not is_real_numeric_dtype(host.dtype):
         return None
-    if host.dtype == jnp.bfloat16:
-        host = host.astype(np.float32)
-    return host
+    return host.astype(np.float32) if host.dtype == jnp.bfloat16 else host
 
 
 def extract_step(state: tp.Any, fallback: int = 0) -> int:
@@ -497,141 +267,56 @@ def trainer_logging_config(value: tp.Any) -> tp.Any:
     """Remove rollout credentials from tracker payloads, including nested trainer configs."""
     if isinstance(value, dict):
         return {
-            key: trainer_logging_config(item)
-            for key, item in value.items()
-            if key not in {"esurge_distributed_auth_token", "distributed_auth_token"}
+            k: trainer_logging_config(v)
+            for k, v in value.items()
+            if k not in {"esurge_distributed_auth_token", "distributed_auth_token"}
         }
     if isinstance(value, (list, tuple)):
         return [trainer_logging_config(item) for item in value]
     return value
 
 
-def sanitize_slug(value: tp.Any, fallback: str = "easydel") -> str:
-    """Sanitize a project or scope identifier to Eyvan's slug format (defaulting to ``"easydel"``)."""
-    return _et.sanitize_slug(value, fallback=fallback)
-
-
-def sanitize_tags(tags: tp.Iterable[tp.Any] | None) -> tuple[str, ...]:
-    """Merge default EasyDeL tags with user tags within Eyvan's tag limits."""
-    return _et.sanitize_tags(tags, default_tags=_EYVAN_DEFAULT_TAGS)
-
-
-def to_scalar(value: tp.Any) -> tuple[bool, float]:
-    """Extract a Python float from a scalar or 0-d/size-1 JAX/NumPy array without collectives."""
-    return _et.to_scalar(value, read_array=safe_device_get)
-
-
-def coerce_int(
-    value: tp.Any,
-    *,
-    minimum: int | None = None,
-    maximum: int = _et.MAX_INT64,
-    clamp_min: bool = False,
-    allow_float_round: bool = False,
-) -> int | None:
-    """Coerce a Python/NumPy/JAX scalar into a bounded int without collectives."""
-    return _et.coerce_int(
-        value,
-        minimum=minimum,
-        maximum=maximum,
-        clamp_min=clamp_min,
-        allow_float_round=allow_float_round,
-        read_array=safe_device_get,
-    )
-
-
-def coerce_sequence(value: tp.Any) -> list[tp.Any] | None:
-    """Coerce an array or sequence into a Python list without collectives."""
-    return _et.coerce_sequence(value, read_array=safe_device_get)
-
-
-def normalize_meta_value(value: tp.Any) -> tp.Any:
-    """Convert JAX/NumPy scalars and arrays into host-native JSON-friendly values."""
-    return _et.normalize_meta_value(value, read_array=safe_device_get)
-
-
-def sanitize_axes(axes: tp.Mapping[str, tp.Any] | None) -> dict[str, float] | None:
-    """Sanitize extra Eyvan x-axes using JAX-safe local reads."""
-    return _et.sanitize_axes(axes, read_array=safe_device_get)
-
-
-def sanitize_extra(extra: tp.Mapping[str, tp.Any] | None) -> dict[str, float] | None:
-    """Sanitize episode ``extra`` fields using JAX-safe local reads."""
-    return _et.sanitize_extra(extra, read_array=safe_device_get)
-
-
-def normalize_rollout_actions(
-    raw_actions: list[tp.Any],
-    raw_action_names: list[tp.Any] | None,
-) -> tuple[list[int | None], list[str] | None]:
-    """Normalize rollout actions using JAX-safe local reads."""
-    return _et.normalize_rollout_actions(raw_actions, raw_action_names, read_array=safe_device_get)
+sanitize_slug = functools.partial(_et.sanitize_slug, fallback="easydel")
+sanitize_tags = functools.partial(_et.sanitize_tags, default_tags=_EYVAN_DEFAULT_TAGS)
+to_scalar = functools.partial(_et.to_scalar, read_array=safe_device_get)
+coerce_int = functools.partial(_et.coerce_int, read_array=safe_device_get)
+coerce_sequence = functools.partial(_et.coerce_sequence, read_array=safe_device_get)
+normalize_meta_value = functools.partial(_et.normalize_meta_value, read_array=safe_device_get)
+sanitize_axes = functools.partial(_et.sanitize_axes, read_array=safe_device_get)
+sanitize_extra = functools.partial(_et.sanitize_extra, read_array=safe_device_get)
+normalize_rollout_actions = functools.partial(_et.normalize_rollout_actions, read_array=safe_device_get)
+compute_per_episode_kl = functools.partial(_et.compute_per_episode_kl, read_array=safe_device_get)
+align_weighted_reward_components = functools.partial(_et.align_weighted_reward_components, read_array=safe_device_get)
 
 
 def histogram_tuple_to_samples(
-    bin_counts: tp.Any,
-    bin_edges: tp.Any,
-    *,
-    max_samples: int = _et.HISTOGRAM_MAX_SAMPLES,
+    bin_counts: tp.Any, bin_edges: tp.Any, *, max_samples: int = _et.HISTOGRAM_MAX_SAMPLES
 ) -> np.ndarray:
     """Convert pre-binned ``(bin_counts, bin_edges)`` to a bounded host float64 NumPy array."""
-    samples = _et.histogram_tuple_to_samples(
-        bin_counts,
-        bin_edges,
-        max_samples=max_samples,
-        read_array=safe_device_get,
+    return np.asarray(
+        _et.histogram_tuple_to_samples(bin_counts, bin_edges, max_samples=max_samples, read_array=safe_device_get),
+        dtype=np.float64,
     )
-    return np.asarray(samples, dtype=np.float64)
 
 
-def compute_icepop_active_ratios(
-    is_ratio_np: tp.Any,
-    active_mask: tp.Any,
-) -> tuple[np.ndarray, float, float, float]:
+def compute_icepop_active_ratios(is_ratio_np: tp.Any, active_mask: tp.Any) -> tuple[np.ndarray, float, float, float]:
     """Compute IcePop / IS ratio statistics over active action tokens (``active_mask > 0``)."""
     active, ratio_mean, ratio_max, masked_frac = _et.compute_icepop_active_ratios(
-        is_ratio_np,
-        active_mask,
-        read_array=safe_device_get,
+        is_ratio_np, active_mask, read_array=safe_device_get
     )
     return np.asarray(active, dtype=np.float32), ratio_mean, ratio_max, masked_frac
-
-
-def compute_per_episode_kl(
-    policy_logps: tp.Any,
-    ref_logps: tp.Any,
-    active_mask: tp.Any,
-    kl_estimator: str = "k3",
-) -> list[float | None]:
-    """Compute per-episode mean KL over active action tokens in float64."""
-    return _et.compute_per_episode_kl(
-        policy_logps,
-        ref_logps,
-        active_mask,
-        kl_estimator=kl_estimator,
-        read_array=safe_device_get,
-    )
-
-
-def align_weighted_reward_components(
-    group_totals: tp.Any,
-    rewards_pf_slice: tp.Any,
-    reward_names: tp.Sequence[str],
-    weights_np: tp.Any,
-) -> tp.Any:
-    """Return weighted per-component rewards dict when components sum to ``group_totals``, else ``group_totals``."""
-    return _et.align_weighted_reward_components(
-        group_totals,
-        rewards_pf_slice,
-        reward_names,
-        weights_np,
-        read_array=safe_device_get,
-    )
 
 
 # ---------------------------------------------------------------------------
 # Multi-host GCE TPU rank alignment
 # ---------------------------------------------------------------------------
+
+
+def _safe_call(fn: tp.Callable[[], tp.Any], default: tp.Any = None) -> tp.Any:
+    try:
+        return fn()
+    except Exception:
+        return default
 
 
 def effective_rank(env: tp.Mapping[str, str] | None = None) -> int:
@@ -644,21 +329,11 @@ def effective_rank(env: tp.Mapping[str, str] | None = None) -> int:
                 return max(0, int(raw))
             except ValueError:
                 pass
-    try:
-        return max(0, int(jax.process_index()))
-    except Exception:
-        return 0
+    return max(0, int(_safe_call(jax.process_index, 0)))
 
 
 def resolve_rank_environment(*, log_all_workers: bool = False) -> dict[str, str] | None:
-    """Return an environment copy aligning Eyvan's tracking rank with ``jax.process_index()``.
-
-    Never mutates ``os.environ``. On multi-host clusters (including GCE TPU slices
-    where libtpu assigns ``jax.process_index() == 0`` by torus coordinates rather
-    than VM ordinal ``w-0``), aligns the sole ``jax.process_index() == 0`` logger
-    host to rank ``0`` when ``log_all_workers=False`` so it does not become a
-    silent no-op writer under ``eyvan.track.start(ranks="zero")``.
-    """
+    """Return an environment copy aligning Eyvan's tracking rank with ``jax.process_index()``."""
     try:
         proc_idx = int(jax.process_index())
     except Exception:
@@ -669,21 +344,13 @@ def resolve_rank_environment(*, log_all_workers: bool = False) -> dict[str, str]
     if has_explicit_rank:
         if not log_all_workers and proc_idx == 0:
             is_gcetpu = os.environ.get("EYVAN_JAX_CLUSTER_DETECTION", "").strip().lower() == "gcetpu"
-            try:
-                is_multihost = int(jax.process_count()) > 1
-            except Exception:
-                is_multihost = False
+            is_multihost = int(_safe_call(jax.process_count, 1)) > 1
             if is_gcetpu or is_multihost:
-                env = dict(os.environ)
-                env["EYVAN_DISTRIBUTED_PROCESS_ID"] = "0"
-                env["JAX_PROCESS_ID"] = "0"
-                return env
+                return {**os.environ, "EYVAN_DISTRIBUTED_PROCESS_ID": "0", "JAX_PROCESS_ID": "0"}
         return None
     if proc_idx <= 0:
         return None
-    env = dict(os.environ)
-    env["JAX_PROCESS_ID"] = str(proc_idx)
-    return env
+    return {**os.environ, "JAX_PROCESS_ID": str(proc_idx)}
 
 
 # ---------------------------------------------------------------------------
@@ -693,16 +360,16 @@ def resolve_rank_environment(*, log_all_workers: bool = False) -> dict[str, str]
 
 def _camel_to_snake(text: str) -> str:
     step1 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", text)
-    step2 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", step1)
-    return step2.lower()
+    return re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", step1).lower()
+
+
+def _clean_name_token(text: str) -> str:
+    return re.sub(r"-{2,}", "-", _EYVAN_NAME_TOKEN_UNSAFE_RE.sub("-", text.strip().lower())).strip(".-")
 
 
 def normalize_trainer_slug(raw: tp.Any) -> str | None:
     """Normalize a trainer prefix, class name, or config name to a concise lowercase slug."""
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if not text:
+    if raw is None or not (text := str(raw).strip()):
         return None
     for suffix in ("Trainer", "Config", "Arguments"):
         if text.endswith(suffix) and len(text) > len(suffix):
@@ -710,9 +377,7 @@ def normalize_trainer_slug(raw: tp.Any) -> str | None:
     compact_key = re.sub(r"[^a-z0-9]+", "", text.lower())
     if compact_key in _EYVAN_TRAINER_ALIASES:
         return _EYVAN_TRAINER_ALIASES[compact_key]
-    snake = _camel_to_snake(text)
-    snake = _EYVAN_TAG_SLUG_UNSAFE_RE.sub("_", snake)
-    snake = re.sub(r"_+", "_", snake).strip("._-")
+    snake = re.sub(r"_+", "_", _EYVAN_TAG_SLUG_UNSAFE_RE.sub("_", _camel_to_snake(text))).strip("._-")
     if snake in _EYVAN_TRAINER_ALIASES:
         return _EYVAN_TRAINER_ALIASES[snake]
     if not snake or snake in _EYVAN_GENERIC_TRAINER_SLUGS or compact_key in _EYVAN_GENERIC_TRAINER_SLUGS:
@@ -721,28 +386,21 @@ def normalize_trainer_slug(raw: tp.Any) -> str | None:
 
 
 def extract_model_slug(
-    model_name: tp.Any = None,
-    *,
-    model: tp.Any = None,
-    prefer_model_type: bool = True,
-    for_run_name: bool = False,
+    model_name: tp.Any = None, *, model: tp.Any = None, prefer_model_type: bool = True, for_run_name: bool = False
 ) -> str | None:
     """Extract a clean lowercase model slug from ``model`` or ``model_name``, skipping generic placeholders."""
     candidates: list[str] = []
     if model is not None:
-        inner_model = getattr(model, "model", model)
-        model_cfg = getattr(inner_model, "config", None)
-        model_type = getattr(model_cfg, "model_type", None) if model_cfg is not None else None
-        if isinstance(model_type, str) and model_type.strip():
-            candidates.append(model_type.strip())
-        internal_type = getattr(inner_model, "_model_type", None)
-        if isinstance(internal_type, str) and internal_type.strip():
-            candidates.append(internal_type.strip())
+        inner = getattr(model, "model", model)
+        for val in (getattr(getattr(inner, "config", None), "model_type", None), getattr(inner, "_model_type", None)):
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
 
     name_candidate: str | None = None
     if isinstance(model_name, str) and model_name.strip():
-        raw_name = model_name.strip().rstrip("/")
-        segments = [seg for seg in raw_name.replace("\\", "/").split("/") if seg and not seg.endswith(":")]
+        segments = [
+            seg for seg in model_name.strip().rstrip("/").replace("\\", "/").split("/") if seg and not seg.endswith(":")
+        ]
         if segments:
             chosen = segments[-1]
             if len(segments) >= 2 and re.fullmatch(r"(?:checkpoint|ckpt|step|run)[-_]?\d+", chosen.lower()):
@@ -757,76 +415,57 @@ def extract_model_slug(
         if lower in _EYVAN_GENERIC_MODEL_NAMES:
             continue
         if for_run_name:
-            slug = _EYVAN_NAME_TOKEN_UNSAFE_RE.sub("-", lower)
-            slug = re.sub(r"-{2,}", "-", slug).strip(".-")
+            slug = _clean_name_token(lower)
         else:
-            slug = _EYVAN_TAG_SLUG_UNSAFE_RE.sub("-", lower)
-            slug = re.sub(r"-{2,}", "-", slug).strip("._-")
-        if not slug or slug in _EYVAN_GENERIC_MODEL_NAMES:
-            continue
-        return slug[:_EYVAN_MAX_TAG_LEN]
+            slug = re.sub(r"-{2,}", "-", _EYVAN_TAG_SLUG_UNSAFE_RE.sub("-", lower)).strip("._-")
+        if slug and slug not in _EYVAN_GENERIC_MODEL_NAMES:
+            return slug[:_EYVAN_MAX_TAG_LEN]
+    return None
+
+
+def _extract_env_raw(spec: tp.Any, *, allow_private_fn: bool, fallback_type_name: bool) -> str | None:
+    explicit = getattr(spec, "environment_name", None)
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    if isinstance(spec, str):
+        return spec.strip() or None
+    if isinstance(spec, collections.abc.Mapping):
+        raw = spec.get("name") or spec.get("type")
+        return raw.strip() or None if isinstance(raw, str) else None
+    if isinstance(spec, type):
+        return spec.__name__
+    fn_target = spec.func if isinstance(spec, functools.partial) else (spec if callable(spec) else None)
+    if fn_target is not None:
+        fn_name = getattr(fn_target, "__name__", None)
+        if (
+            isinstance(fn_name, str)
+            and fn_name
+            and fn_name != "<lambda>"
+            and (allow_private_fn or not fn_name.startswith("_"))
+        ):
+            return fn_name
+        return None
+    if fallback_type_name and spec is not None:
+        cls_name = type(spec).__name__
+        if cls_name and cls_name not in {"function", "method", "builtin_function_or_method"}:
+            return cls_name
     return None
 
 
 def resolve_env_name(spec: tp.Any, fallback: str = "agent_flow") -> str:
     """Resolve a clean 1..128 character Eyvan environment name from ``spec``."""
-    candidate: str | None = None
-    explicit = getattr(spec, "environment_name", None)
-    if isinstance(explicit, str) and explicit.strip():
-        candidate = explicit.strip()
-    elif isinstance(spec, str):
-        candidate = spec.strip()
-    elif isinstance(spec, collections.abc.Mapping):
-        raw = spec.get("name") or spec.get("type")
-        if isinstance(raw, str):
-            candidate = raw.strip()
-    elif isinstance(spec, type):
-        candidate = spec.__name__
-    elif isinstance(spec, functools.partial):
-        fn_name = getattr(spec.func, "__name__", None)
-        if isinstance(fn_name, str) and fn_name and fn_name != "<lambda>" and not fn_name.startswith("_"):
-            candidate = fn_name
-    elif callable(spec):
-        fn_name = getattr(spec, "__name__", None)
-        if isinstance(fn_name, str) and fn_name and fn_name != "<lambda>" and not fn_name.startswith("_"):
-            candidate = fn_name
-    elif spec is not None:
-        cls_name = type(spec).__name__
-        if cls_name and cls_name not in {"function", "method", "builtin_function_or_method"}:
-            candidate = cls_name
-    resolved = (candidate or fallback).strip()
-    return (resolved or fallback)[:_EYVAN_MAX_ENV_LEN]
+    candidate = _extract_env_raw(spec, allow_private_fn=False, fallback_type_name=True)
+    return ((candidate or fallback).strip() or fallback)[:_EYVAN_MAX_ENV_LEN]
 
 
 def extract_env_slug(env_name: tp.Any) -> str | None:
     """Normalize an environment identifier into a compact lowercase tag slug."""
     if env_name is None:
         return None
-    raw: str | None = None
-    explicit = getattr(env_name, "environment_name", None)
-    if isinstance(explicit, str) and explicit.strip():
-        raw = explicit.strip()
-    elif isinstance(env_name, str):
-        raw = env_name.strip()
-    elif isinstance(env_name, collections.abc.Mapping):
-        val = env_name.get("name") or env_name.get("type")
-        if isinstance(val, str):
-            raw = val.strip()
-    elif isinstance(env_name, type):
-        raw = env_name.__name__
-    elif isinstance(env_name, functools.partial):
-        fn_name = getattr(env_name.func, "__name__", None)
-        if isinstance(fn_name, str) and fn_name != "<lambda>":
-            raw = fn_name
-    elif callable(env_name):
-        fn_name = getattr(env_name, "__name__", None)
-        if isinstance(fn_name, str) and fn_name != "<lambda>":
-            raw = fn_name
+    raw = _extract_env_raw(env_name, allow_private_fn=True, fallback_type_name=False)
     if not raw:
         return None
-    slug = _camel_to_snake(raw.lstrip("_"))
-    slug = _EYVAN_TAG_SLUG_UNSAFE_RE.sub("_", slug)
-    slug = re.sub(r"_+", "_", slug).strip("._-")
+    slug = re.sub(r"_+", "_", _EYVAN_TAG_SLUG_UNSAFE_RE.sub("_", _camel_to_snake(raw.lstrip("_")))).strip("._-")
     if not slug or slug in {"none", "unknown", "default"}:
         return None
     return slug[: _EYVAN_MAX_TAG_LEN - 4]
@@ -841,95 +480,53 @@ def extract_quantization_method(obj: tp.Any) -> str | None:
     if isinstance(obj, str):
         cleaned = _EYVAN_TAG_SLUG_UNSAFE_RE.sub("-", obj.strip().lower()).strip("._-")
         return cleaned[: _EYVAN_MAX_TAG_LEN - 6] if cleaned and cleaned not in {"none", "false"} else None
-    if isinstance(obj, collections.abc.Mapping):
-        for key in ("quant_method", "quant_type", "quant_dtype", "quantization_type", "mode", "method"):
-            val = obj.get(key)
-            if val is not None:
-                found = extract_quantization_method(val)
-                if found:
-                    return found
-        return None
-    for attr in ("quant_method", "quant_type", "quant_dtype", "quantization_type", "mode", "method"):
-        val = getattr(obj, attr, None)
-        if val is not None:
-            found = extract_quantization_method(val)
-            if found:
-                return found
+    getter = obj.get if isinstance(obj, collections.abc.Mapping) else functools.partial(getattr, obj)
+    for key in _QUANT_ATTR_KEYS:
+        val = getter(key, None)
+        if val is not None and (found := extract_quantization_method(val)):
+            return found
     return None
 
 
-def normalize_chip_generation(
-    device_kind: str | None,
-    accelerator_type: str | None = None,
-) -> str | None:
+def normalize_chip_generation(device_kind: str | None, accelerator_type: str | None = None) -> str | None:
     """Normalize a JAX ``device_kind`` or GCP ``accelerator_type`` into a concise chip generation tag."""
     for raw in (device_kind, accelerator_type):
-        if not isinstance(raw, str) or not raw.strip():
+        if not isinstance(raw, str) or not (text := raw.strip().lower()) or text in {"cpu", "host"}:
             continue
-        text = raw.strip().lower()
-        if text in {"cpu", "host"}:
-            continue
-        if "v6e" in text or "v6 lite" in text or "v6_lite" in text or "v6lite" in text or "trillium" in text:
+        if any(k in text for k in ("v6e", "v6 lite", "v6_lite", "v6lite", "trillium")):
             return "v6e"
-        if "v5e" in text or "v5 lite" in text or "v5_lite" in text or "v5lite" in text:
+        if any(k in text for k in ("v5e", "v5 lite", "v5_lite", "v5lite")):
             return "v5e"
-        if "v5p" in text:
+        if "v5p" in text or ("tpu" in text and re.search(r"\bv5(?:\b|[-_])", text)):
             return "v5p"
-        if "tpu" in text and re.search(r"\bv5(?:\b|[-_])", text):
-            return "v5p"
-        gpu_match = _EYVAN_GPU_CHIP_RE.search(text)
-        if gpu_match is not None:
+        if (gpu_match := _EYVAN_GPU_CHIP_RE.search(text)) is not None:
             return gpu_match.group(1)
-        rtx_match = _EYVAN_RTX_CHIP_RE.search(text)
-        if rtx_match is not None:
+        if (rtx_match := _EYVAN_RTX_CHIP_RE.search(text)) is not None:
             return "rtx" + re.sub(r"[\s_-]+", "", rtx_match.group(1))
-        if "tpu" in text or re.match(r"^v\d+[a-z]?-\d+$", text):
-            tpu_match = _EYVAN_TPU_GEN_RE.search(text)
-            if tpu_match is not None:
-                return f"v{tpu_match.group(1)}"
+        if ("tpu" in text or re.match(r"^v\d+[a-z]?-\d+$", text)) and (tpu_match := _EYVAN_TPU_GEN_RE.search(text)):
+            return f"v{tpu_match.group(1)}"
     return None
 
 
 def detect_hardware_tags() -> tuple[str, ...]:
     """Detect metadata-only hardware, topology, and GCP region tags without JAX collectives or compiles."""
     tags: list[str] = []
-    platform: str | None = None
-    total_devices = 0
-    local_devices = 0
-    process_count = 1
-    device_kind: str | None = None
-
-    try:
-        raw_backend = str(jax.default_backend()).strip().lower()
-        if raw_backend in {"cuda", "rocm", "gpu"}:
-            platform = "gpu"
-        elif raw_backend in {"tpu", "cpu"}:
-            platform = raw_backend
-        elif raw_backend:
-            platform = _EYVAN_TAG_SLUG_UNSAFE_RE.sub("-", raw_backend).strip("._-") or None
-    except Exception:
+    raw_backend = str(_safe_call(jax.default_backend, "") or "").strip().lower()
+    if raw_backend in {"cuda", "rocm", "gpu"}:
+        platform: str | None = "gpu"
+    elif raw_backend in {"tpu", "cpu"}:
+        platform = raw_backend
+    elif raw_backend:
+        platform = _EYVAN_TAG_SLUG_UNSAFE_RE.sub("-", raw_backend).strip("._-") or None
+    else:
         platform = None
 
-    try:
-        total_devices = max(0, int(jax.device_count()))
-    except Exception:
-        total_devices = 0
-    try:
-        local_devices = max(0, int(jax.local_device_count()))
-    except Exception:
-        local_devices = 0
-    try:
-        process_count = max(1, int(jax.process_count()))
-    except Exception:
-        process_count = 1
-    try:
-        local_devs = jax.local_devices()
-        if local_devs:
-            kind = getattr(local_devs[0], "device_kind", None)
-            if isinstance(kind, str) and kind.strip():
-                device_kind = kind.strip()
-    except Exception:
-        device_kind = None
+    total_devices = max(0, int(_safe_call(jax.device_count, 0) or 0))
+    local_devices = max(0, int(_safe_call(jax.local_device_count, 0) or 0))
+    process_count = max(1, int(_safe_call(jax.process_count, 1) or 1))
+    local_devs = _safe_call(jax.local_devices, None) or ()
+    kind = getattr(local_devs[0], "device_kind", None) if local_devs else None
+    device_kind = kind.strip() if isinstance(kind, str) and kind.strip() else None
 
     gcp_ctx = detect_gcp_context()
     accel_type = getattr(gcp_ctx, "accelerator_type", None) if gcp_ctx is not None else None
@@ -954,10 +551,8 @@ def detect_hardware_tags() -> tuple[str, ...]:
         raw_region = getattr(gcp_ctx, "region", None)
         if not (isinstance(raw_region, str) and raw_region.strip()):
             raw_zone = getattr(gcp_ctx, "zone", None)
-            if isinstance(raw_zone, str) and raw_zone.strip():
-                zone_match = _EYVAN_GCP_ZONE_RE.match(raw_zone.strip().lower())
-                if zone_match is not None:
-                    raw_region = zone_match.group(1)
+            if isinstance(raw_zone, str) and (zm := _EYVAN_GCP_ZONE_RE.match(raw_zone.strip().lower())):
+                raw_region = zm.group(1)
         if isinstance(raw_region, str) and raw_region.strip():
             region_slug = _EYVAN_TAG_SLUG_UNSAFE_RE.sub("-", raw_region.strip().lower()).strip("._-")
             if region_slug:
@@ -968,53 +563,87 @@ def detect_hardware_tags() -> tuple[str, ...]:
 
 def _fallback_generate_run_name(*, prefix: str | None = None, seed: int | None = None) -> str:
     rng = random.Random(seed) if seed is not None else _EYVAN_SYSTEM_RANDOM
-    adj = rng.choice(_EYVAN_NAME_ADJECTIVES)
-    noun = rng.choice(_EYVAN_NAME_NOUNS)
-    num = rng.randint(1, 99)
-    suffix = f"{adj}-{noun}-{num}"
-    if prefix:
-        clean_prefix = _EYVAN_NAME_TOKEN_UNSAFE_RE.sub("-", str(prefix).strip().lower())
-        clean_prefix = re.sub(r"-{2,}", "-", clean_prefix).strip(".-")
-        if clean_prefix:
-            max_prefix = _EYVAN_MAX_AUTO_NAME_LEN - len(suffix) - 1
-            if max_prefix > 0:
-                clipped = clean_prefix[:max_prefix].rstrip(".-")
-                if clipped:
-                    return f"{clipped}-{suffix}"
+    suffix = f"{rng.choice(_EYVAN_NAME_ADJECTIVES)}-{rng.choice(_EYVAN_NAME_NOUNS)}-{rng.randint(1, 99)}"
+    if prefix and (clean_prefix := _clean_name_token(str(prefix))):
+        max_prefix = _EYVAN_MAX_AUTO_NAME_LEN - len(suffix) - 1
+        if max_prefix > 0 and (clipped := clean_prefix[:max_prefix].rstrip(".-")):
+            return f"{clipped}-{suffix}"
     return suffix[:_EYVAN_MAX_AUTO_NAME_LEN]
 
 
 def generate_run_name(*, prefix: str | None = None, seed: int | None = None) -> str:
     """Generate a readable W&B-style run name (<=64 chars) via ``eyvan.track.generate_run_name`` or stdlib fallback."""
-    clean_prefix: str | None = None
-    if prefix:
-        norm = _EYVAN_NAME_TOKEN_UNSAFE_RE.sub("-", str(prefix).strip().lower())
-        norm = re.sub(r"-{2,}", "-", norm).strip(".-")
-        if norm:
-            clean_prefix = norm[:36].rstrip(".-") or None
-
+    clean_prefix = (_clean_name_token(str(prefix))[:36].rstrip(".-") or None) if prefix else None
     eyvan_track = _import_eyvan_track()
     gen_fn = getattr(eyvan_track, "generate_run_name", None) if eyvan_track is not None else None
     if callable(gen_fn):
         try:
             generated = gen_fn(prefix=clean_prefix, seed=seed) if seed is not None else gen_fn(prefix=clean_prefix)
-            if isinstance(generated, str):
-                candidate = generated.strip()
-                if candidate:
-                    if len(candidate) <= _EYVAN_MAX_AUTO_NAME_LEN:
-                        return candidate
-                    if clean_prefix and candidate.startswith(f"{clean_prefix}-"):
-                        tail = candidate[len(clean_prefix) + 1 :]
-                        budget = _EYVAN_MAX_AUTO_NAME_LEN - len(tail) - 1
-                        if budget > 0:
-                            clipped_prefix = clean_prefix[:budget].rstrip(".-")
-                            if clipped_prefix:
-                                return f"{clipped_prefix}-{tail}"
-                        return tail[:_EYVAN_MAX_AUTO_NAME_LEN].strip(".-") or "easydel-run"
-                    return candidate[:_EYVAN_MAX_AUTO_NAME_LEN].rstrip(".-") or "easydel-run"
+            if isinstance(generated, str) and (candidate := generated.strip()):
+                if len(candidate) <= _EYVAN_MAX_AUTO_NAME_LEN:
+                    return candidate
+                if clean_prefix and candidate.startswith(f"{clean_prefix}-"):
+                    tail = candidate[len(clean_prefix) + 1 :]
+                    budget = _EYVAN_MAX_AUTO_NAME_LEN - len(tail) - 1
+                    if budget > 0 and (clipped := clean_prefix[:budget].rstrip(".-")):
+                        return f"{clipped}-{tail}"
+                    return tail[:_EYVAN_MAX_AUTO_NAME_LEN].strip(".-") or "easydel-run"
+                return candidate[:_EYVAN_MAX_AUTO_NAME_LEN].rstrip(".-") or "easydel-run"
         except Exception:
             pass
     return _fallback_generate_run_name(prefix=clean_prefix, seed=seed)
+
+
+def _runtime_ctx(args: tp.Any) -> dict[str, tp.Any]:
+    return args.__dict__.get("_eyvan_runtime_context", {}) if args is not None and hasattr(args, "__dict__") else {}
+
+
+def _detect_peft_flags(
+    *, args: tp.Any = None, trainer: tp.Any = None, model: tp.Any = None, ctx: tp.Mapping[str, tp.Any] = ()
+) -> tuple[bool, bool]:
+    ctx_map = ctx if isinstance(ctx, collections.abc.Mapping) else {}
+    lora = bool(ctx_map.get("lora_active", False))
+    peft = bool(ctx_map.get("peft_active", False))
+    inner = getattr(model, "model", model) if model is not None else None
+    if (inner is not None and bool(getattr(inner, "lora_is_enabled", False))) or (
+        trainer is not None and bool(getattr(trainer, "lora_is_enabled", False))
+    ):
+        lora = True
+    if args is not None:
+        sel = getattr(args, "trainable_selector", None)
+        if isinstance(sel, str) and "lora" in sel.lower():
+            lora = True
+        elif isinstance(sel, collections.abc.Iterable) and not isinstance(sel, (str, bytes)):
+            if any("lora" in getattr(s, "__name__", str(s)).lower() for s in sel):
+                lora = True
+        if getattr(args, "lora_config", None) is not None or bool(getattr(args, "use_lora", False)):
+            lora = True
+    peft_cfg = (getattr(args, "peft_config", None) if args is not None else None) or (
+        getattr(trainer, "peft_config", None) if trainer is not None else None
+    )
+    if peft_cfg is not None:
+        peft = True
+        if "lora" in type(peft_cfg).__name__.lower() or "lora" in str(getattr(peft_cfg, "peft_type", "")).lower():
+            lora = True
+    return lora, peft
+
+
+def _iter_trainer_slug_candidates(
+    args: tp.Any, trainer: tp.Any, ctx: tp.Mapping[str, tp.Any], extra: tp.Iterable[tp.Any] = ()
+) -> list[str]:
+    slugs: list[str] = []
+    for candidate in (
+        *extra,
+        *(ctx.get("extra_trainer_tags") or ()),
+        ctx.get("trainer_slug"),
+        getattr(args, "trainer_prefix", None),
+        type(trainer).__name__ if trainer is not None else None,
+        type(args).__name__ if args is not None else None,
+    ):
+        slug = normalize_trainer_slug(candidate)
+        if slug and slug not in slugs:
+            slugs.append(slug)
+    return slugs
 
 
 def resolve_run_name(
@@ -1029,52 +658,33 @@ def resolve_run_name(
     seed: int | None = None,
 ) -> str:
     """Resolve an Eyvan run name: explicit name -> ``wandb_name`` -> cached W&B-style auto name."""
-    raw_explicit = explicit_name if explicit_name is not None else getattr(args, "eyvan_track_name", None)
-    if isinstance(raw_explicit, str) and raw_explicit.strip():
-        return sanitize_utf8_text(raw_explicit.strip(), _EYVAN_MAX_NAME_LEN).strip() or "easydel-run"
-
-    raw_wandb = wandb_name if wandb_name is not None else getattr(args, "wandb_name", None)
-    if isinstance(raw_wandb, str) and raw_wandb.strip():
-        return sanitize_utf8_text(raw_wandb.strip(), _EYVAN_MAX_NAME_LEN).strip() or "easydel-run"
+    for raw in (
+        explicit_name if explicit_name is not None else getattr(args, "eyvan_track_name", None),
+        wandb_name if wandb_name is not None else getattr(args, "wandb_name", None),
+    ):
+        if isinstance(raw, str) and raw.strip():
+            return sanitize_utf8_text(raw.strip(), _EYVAN_MAX_NAME_LEN).strip() or "easydel-run"
 
     if args is not None and seed is None and hasattr(args, "__dict__"):
         cached = args.__dict__.get("_eyvan_auto_run_name")
         if isinstance(cached, str) and cached.strip():
             return cached
 
-    ctx = args.__dict__.get("_eyvan_runtime_context", {}) if args is not None and hasattr(args, "__dict__") else {}
+    ctx = _runtime_ctx(args)
     resolved_model_name = model_name if model_name is not None else getattr(args, "model_name", None)
-    model_token = extract_model_slug(
-        resolved_model_name,
-        model=model,
-        prefer_model_type=False,
-        for_run_name=True,
-    )
-    if not model_token:
-        ctx_model_slug = ctx.get("model_slug")
-        if isinstance(ctx_model_slug, str) and ctx_model_slug:
-            model_token = _EYVAN_NAME_TOKEN_UNSAFE_RE.sub("-", ctx_model_slug.lower()).strip(".-") or None
+    model_token = extract_model_slug(resolved_model_name, model=model, prefer_model_type=False, for_run_name=True)
+    if not model_token and isinstance(ctx_ms := ctx.get("model_slug"), str) and ctx_ms:
+        model_token = _clean_name_token(ctx_ms) or None
 
-    resolved_trainer_token: str | None = None
-    for candidate in (
-        trainer_slug,
-        *(ctx.get("extra_trainer_tags") or ()),
-        ctx.get("trainer_slug"),
-        getattr(args, "trainer_prefix", None),
-        type(trainer).__name__ if trainer is not None else None,
-        type(args).__name__ if args is not None else None,
-    ):
-        slug = normalize_trainer_slug(candidate)
-        if slug:
-            resolved_trainer_token = slug.replace("_", "-")
-            break
+    slugs = _iter_trainer_slug_candidates(args, trainer, ctx, (trainer_slug,))
+    trainer_token = slugs[0].replace("_", "-") if slugs else None
 
     prefix_parts: list[str] = []
     if model_token:
         prefix_parts.append(model_token[:20].rstrip(".-"))
-    if resolved_trainer_token and resolved_trainer_token not in prefix_parts:
-        prefix_parts.append(resolved_trainer_token[:16].rstrip(".-"))
-    prefix = "-".join(part for part in prefix_parts if part) or None
+    if trainer_token and trainer_token not in prefix_parts:
+        prefix_parts.append(trainer_token[:16].rstrip(".-"))
+    prefix = "-".join(p for p in prefix_parts if p) or None
 
     generated = generate_run_name(prefix=prefix, seed=seed)
     if args is not None and seed is None and hasattr(args, "__dict__"):
@@ -1082,43 +692,31 @@ def resolve_run_name(
     return generated
 
 
-def merge_tags(
-    auto_tags: tp.Iterable[tp.Any] | None,
-    user_tags: tp.Iterable[tp.Any] | None,
-) -> tuple[str, ...]:
+def merge_tags(auto_tags: tp.Iterable[tp.Any] | None, user_tags: tp.Iterable[tp.Any] | None) -> tuple[str, ...]:
     """Merge auto-detected and user tags cleanly within Eyvan's 64-tag / 64-char limits."""
 
     def _clean(items: tp.Iterable[tp.Any] | None) -> list[str]:
         out: list[str] = []
         seen_local: set[str] = set()
         for raw in items or ():
-            if raw is None:
-                continue
-            tag = sanitize_utf8_text(str(raw).strip(), _EYVAN_MAX_TAG_LEN).strip()
-            if not tag or tag in seen_local:
-                continue
-            seen_local.add(tag)
-            out.append(tag)
+            if raw is not None and (tag := sanitize_utf8_text(str(raw).strip(), _EYVAN_MAX_TAG_LEN).strip()):
+                if tag not in seen_local:
+                    seen_local.add(tag)
+                    out.append(tag)
         return out
 
     clean_user = _clean(user_tags)[:_EYVAN_MAX_TAGS]
     clean_auto = _clean(auto_tags)
     user_set = set(clean_user)
-    auto_only = [tag for tag in clean_auto if tag not in user_set]
-
-    auto_budget = max(0, _EYVAN_MAX_TAGS - len(clean_user))
-    kept_auto = set(auto_only[:auto_budget])
-    seen: set[str] = set()
+    kept_auto = set([t for t in clean_auto if t not in user_set][: max(0, _EYVAN_MAX_TAGS - len(clean_user))])
     merged: list[str] = []
+    seen: set[str] = set()
     for tag in (*clean_auto, *clean_user):
-        if tag in seen:
-            continue
-        if tag not in user_set and tag not in kept_auto:
-            continue
-        seen.add(tag)
-        merged.append(tag)
-        if len(merged) >= _EYVAN_MAX_TAGS:
-            break
+        if tag not in seen and (tag in user_set or tag in kept_auto):
+            seen.add(tag)
+            merged.append(tag)
+            if len(merged) >= _EYVAN_MAX_TAGS:
+                break
     return tuple(merged)
 
 
@@ -1132,22 +730,9 @@ def auto_detect_tags(
     include_user_tags: bool = True,
 ) -> tuple[str, ...]:
     """Auto-detect rich framework, trainer, RL/feature, model, and hardware tags for Eyvan tracking."""
-    ctx = args.__dict__.get("_eyvan_runtime_context", {}) if args is not None and hasattr(args, "__dict__") else {}
-    auto: list[str] = ["easydel", "jax"]
-
-    trainer_slugs: list[str] = []
-    for candidate in (
-        *(extra_trainer_tags or ()),
-        *(ctx.get("extra_trainer_tags") or ()),
-        ctx.get("trainer_slug"),
-        getattr(args, "trainer_prefix", None),
-        type(trainer).__name__ if trainer is not None else None,
-        type(args).__name__ if args is not None else None,
-    ):
-        slug = normalize_trainer_slug(candidate)
-        if slug and slug not in trainer_slugs:
-            trainer_slugs.append(slug)
-    auto.extend(trainer_slugs)
+    ctx = _runtime_ctx(args)
+    trainer_slugs = _iter_trainer_slug_candidates(args, trainer, ctx, extra_trainer_tags or ())
+    auto: list[str] = ["easydel", "jax", *trainer_slugs]
 
     resolved_env_raw = (
         env_name
@@ -1166,7 +751,6 @@ def auto_detect_tags(
     )
     if is_rl:
         auto.append("rl")
-
     if is_icepop:
         is_mode = getattr(args, "esurge_importance_sampling_mode", None)
         mode_slug = (
@@ -1177,58 +761,30 @@ def auto_detect_tags(
         auto.append("kpop" if mode_slug.endswith("_kpop") else "icepop")
         if mode_slug:
             auto.append(mode_slug[:_EYVAN_MAX_TAG_LEN])
-
     if is_async_rl:
         auto.append("async_rl")
-
     if env_slug:
         auto.append(f"env:{env_slug}")
 
     beta = getattr(args, "beta", None)
-    if _et.is_real_number(beta):
-        beta_f = float(beta)
-        if math.isfinite(beta_f) and beta_f > 0.0:
-            auto.append("kl")
+    if _et.is_real_number(beta) and math.isfinite(float(beta)) and float(beta) > 0.0:
+        auto.append("kl")
 
-    lora_active = bool(ctx.get("lora_active", False))
-    peft_active = bool(ctx.get("peft_active", False))
-    inner_model = getattr(model, "model", model) if model is not None else None
-    if inner_model is not None and bool(getattr(inner_model, "lora_is_enabled", False)):
-        lora_active = True
-    if trainer is not None and bool(getattr(trainer, "lora_is_enabled", False)):
-        lora_active = True
-    trainable_selector = getattr(args, "trainable_selector", None)
-    if isinstance(trainable_selector, str) and "lora" in trainable_selector.lower():
-        lora_active = True
-    elif isinstance(trainable_selector, collections.abc.Iterable) and not isinstance(trainable_selector, (str, bytes)):
-        for sel in trainable_selector:
-            sel_text = getattr(sel, "__name__", str(sel)).lower()
-            if "lora" in sel_text:
-                lora_active = True
-                break
-    if getattr(args, "lora_config", None) is not None or bool(getattr(args, "use_lora", False)):
-        lora_active = True
-    peft_cfg = getattr(args, "peft_config", None) or getattr(trainer, "peft_config", None)
-    if peft_cfg is not None:
-        peft_active = True
-        if "lora" in type(peft_cfg).__name__.lower() or "lora" in str(getattr(peft_cfg, "peft_type", "")).lower():
-            lora_active = True
+    lora_active, peft_active = _detect_peft_flags(args=args, trainer=trainer, model=model, ctx=ctx)
     if lora_active:
-        auto.append("lora")
-        auto.append("peft")
+        auto.extend(("lora", "peft"))
     elif peft_active:
         auto.append("peft")
 
+    inner_model = getattr(model, "model", model) if model is not None else None
     quant_method = (
         extract_quantization_method(getattr(args, "quantization_mode", None))
         or extract_quantization_method(getattr(args, "quantization_config", None))
-        or extract_quantization_method(
-            getattr(getattr(inner_model, "config", None), "quantization_config", None)
+        or (
+            extract_quantization_method(getattr(getattr(inner_model, "config", None), "quantization_config", None))
+            or extract_quantization_method(getattr(inner_model, "quantization_config", None))
             if inner_model is not None
             else None
-        )
-        or extract_quantization_method(
-            getattr(inner_model, "quantization_config", None) if inner_model is not None else None
         )
         or (ctx.get("quant_method") if isinstance(ctx.get("quant_method"), str) else None)
     )
@@ -1244,7 +800,6 @@ def auto_detect_tags(
         auto.append(model_slug)
 
     auto.extend(detect_hardware_tags())
-
     user_tags = getattr(args, "eyvan_track_tags", None) if include_user_tags and args is not None else None
     return merge_tags(auto, user_tags)
 
@@ -1255,14 +810,7 @@ def auto_detect_tags(
 
 
 class EyvanTracker(_CoreEyvanTracker):
-    """EasyDeL ``TrainingArguments``-bound subclass of :class:`eyvan.track.EyvanTracker`.
-
-    Inherits all tracking primitives, axis accumulators, sanitization, and
-    single-turn / multi-turn RL telemetry from :class:`eyvan.track.EyvanTracker`
-    while plugging in JAX local-only array reads, GCE TPU multi-host rank-0
-    alignment, EasyDeL auto-naming/auto-tagging, and ``TrainingArguments`` hook
-    compatibility.
-    """
+    """EasyDeL ``TrainingArguments``-bound subclass of :class:`eyvan.track.EyvanTracker`."""
 
     def __init__(self, arguments: tp.Any) -> None:
         self._arguments = arguments
@@ -1282,42 +830,30 @@ class EyvanTracker(_CoreEyvanTracker):
 
     @property
     def arguments(self) -> tp.Any:
-        """Return the associated :class:`TrainingArguments` instance."""
         return self._arguments
 
     @property
     def enabled(self) -> bool:
-        """Whether Eyvan experiment tracking is active for this EasyDeL process."""
         args = self._arguments
-        if args is None:
-            return False
-        if getattr(args, "performance_mode", False):
-            return False
-        if not getattr(args, "can_log_metrics", False):
-            return False
-        if hasattr(args, "__dict__") and args.__dict__.get("_eyvan_init_failed", False):
+        if (
+            args is None
+            or getattr(args, "performance_mode", False)
+            or not getattr(args, "can_log_metrics", False)
+            or (hasattr(args, "__dict__") and args.__dict__.get("_eyvan_init_failed", False))
+        ):
             return False
         use_eyvan = getattr(args, "use_eyvan_track", None)
-        if use_eyvan is False:
-            return False
-        if use_eyvan is True:
-            return True
+        if use_eyvan is not None:
+            return bool(use_eyvan)
         uri = getattr(args, "eyvan_track_uri", None)
-        if isinstance(uri, str) and uri.strip():
+        if (isinstance(uri, str) and uri.strip()) or in_workload_env():
             return True
-        if in_workload_env():
-            return True
-        if not is_eyvan_auto_track_enabled():
-            return False
-        return _import_eyvan_track() is not None
+        return is_eyvan_auto_track_enabled() and _import_eyvan_track() is not None
 
     @property
     def run(self) -> tp.Any:
-        """Return the cached Eyvan ``Run`` handle stored on ``arguments`` without lazy startup."""
         args = self._arguments
-        if args is not None and hasattr(args, "__dict__"):
-            return args.__dict__.get("_eyvan_track_run")
-        return self._run
+        return args.__dict__.get("_eyvan_track_run") if args is not None and hasattr(args, "__dict__") else self._run
 
     @run.setter
     def run(self, value: tp.Any) -> None:
@@ -1348,10 +884,7 @@ class EyvanTracker(_CoreEyvanTracker):
             ):
                 if hasattr(args, "__dict__"):
                     args.__dict__["_eyvan_track_missing_warned"] = True
-                warnings.warn(
-                    "You have set `use_eyvan_track=True` but `eyvan` is not installed.",
-                    stacklevel=2,
-                )
+                warnings.warn("You have set `use_eyvan_track=True` but `eyvan` is not installed.", stacklevel=2)
         return eyvan_track
 
     def _get_progress_reporter(self) -> tp.Callable[..., tp.Any] | None:
@@ -1368,10 +901,7 @@ class EyvanTracker(_CoreEyvanTracker):
         )
 
     def _is_rank_zero_for_progress(self) -> bool:
-        try:
-            return bool(getattr(self._arguments, "is_process_zero", False))
-        except Exception:
-            return False
+        return bool(_safe_call(lambda: getattr(self._arguments, "is_process_zero", False), False))
 
     def _resolve_progress_total_steps(self) -> int | None:
         args = self._arguments
@@ -1386,9 +916,8 @@ class EyvanTracker(_CoreEyvanTracker):
     def _register_finalizer(self, run: tp.Any) -> None:
         args = self._arguments
         if args is not None and hasattr(args, "__dict__"):
-            old_finalizer = args.__dict__.pop("_eyvan_track_finalizer", None)
-            if old_finalizer is not None:
-                old_finalizer.detach()
+            if (old := args.__dict__.pop("_eyvan_track_finalizer", None)) is not None:
+                old.detach()
             args.__dict__["_eyvan_track_finalizer"] = weakref.finalize(args, close_eyvan_run, run)
         else:
             super()._register_finalizer(run)
@@ -1396,9 +925,8 @@ class EyvanTracker(_CoreEyvanTracker):
     def _detach_finalizer(self) -> None:
         args = self._arguments
         if args is not None and hasattr(args, "__dict__"):
-            finalizer = args.__dict__.pop("_eyvan_track_finalizer", None)
-            if finalizer is not None:
-                finalizer.detach()
+            if (fin := args.__dict__.pop("_eyvan_track_finalizer", None)) is not None:
+                fin.detach()
         super()._detach_finalizer()
 
     def _preflight_store_writable(self, uri: str | None, *, project: str, org: str = "default") -> None:
@@ -1410,31 +938,20 @@ class EyvanTracker(_CoreEyvanTracker):
         )
 
     def _prepare_start_kwargs(
-        self,
-        *,
-        trainer: tp.Any = None,
-        model: tp.Any = None,
-        env_name: str | None = None,
+        self, *, trainer: tp.Any = None, model: tp.Any = None, env_name: str | None = None
     ) -> tuple[dict[str, tp.Any], bool, int]:
         args = self._arguments
         prefix = (getattr(args, "trainer_prefix", None) or "").strip()
-        default_project = f"EasyDeL-{prefix}" if prefix else "easydel"
         project = sanitize_slug(
-            getattr(args, "eyvan_track_project", None) or default_project,
+            getattr(args, "eyvan_track_project", None) or (f"EasyDeL-{prefix}" if prefix else "easydel"),
             fallback="easydel",
         )
-        run_name = resolve_run_name(args, trainer=trainer, model=model)
         raw_group = getattr(args, "eyvan_track_group", None)
         group = str(raw_group).strip()[:_EYVAN_MAX_NAME_LEN].strip() or None if raw_group is not None else None
-        tags = auto_detect_tags(args, trainer=trainer, model=model, env_name=env_name)
-
         raw_uri = getattr(args, "eyvan_track_uri", None)
         uri = resolve_default_tracking_uri(
-            explicit_uri=raw_uri if isinstance(raw_uri, str) else None,
-            project=project,
-            org="default",
+            explicit_uri=raw_uri if isinstance(raw_uri, str) else None, project=project, org="default"
         )
-
         flush_interval_s = float(getattr(args, "eyvan_track_flush_interval_s", 5.0))
         if not math.isfinite(flush_interval_s) or flush_interval_s <= 0:
             flush_interval_s = 5.0
@@ -1443,17 +960,13 @@ class EyvanTracker(_CoreEyvanTracker):
         ranks = "all" if log_all_workers else "zero"
         environment = resolve_rank_environment(log_all_workers=log_all_workers)
         rank_num = effective_rank(environment)
-        will_write = ranks == "all" or rank_num == 0
-        try:
-            run_config = trainer_logging_config(args.to_dict())
-        except Exception:
-            run_config = None
+        run_config = _safe_call(lambda: trainer_logging_config(args.to_dict()), None)
 
         start_kwargs: dict[str, tp.Any] = {
-            "name": run_name,
+            "name": resolve_run_name(args, trainer=trainer, model=model),
             "project": project,
             "group": group,
-            "tags": tags,
+            "tags": auto_detect_tags(args, trainer=trainer, model=model, env_name=env_name),
             "config": run_config,
             "uri": uri,
             "ranks": ranks,
@@ -1461,25 +974,14 @@ class EyvanTracker(_CoreEyvanTracker):
             "flush_interval_s": flush_interval_s,
             "environment": environment,
         }
-        raw_owner = getattr(args, "eyvan_track_owner", None)
-        if isinstance(raw_owner, str) and raw_owner.strip():
-            clean_owner = sanitize_utf8_text(raw_owner.strip(), _EYVAN_MAX_NAME_LEN).strip()
-            if clean_owner:
-                start_kwargs["owner"] = clean_owner
-        raw_visibility = getattr(args, "eyvan_track_visibility", None)
-        if raw_visibility is not None:
-            clean_visibility = normalize_visibility(raw_visibility, field_name="eyvan_track_visibility")
-            if clean_visibility is not None:
-                start_kwargs["visibility"] = clean_visibility
-        raw_experiment = getattr(args, "eyvan_track_experiment", None)
-        if isinstance(raw_experiment, str) and raw_experiment.strip():
-            clean_experiment = sanitize_utf8_text(raw_experiment.strip(), _EYVAN_MAX_NAME_LEN).strip()
-            if clean_experiment:
-                start_kwargs["experiment"] = clean_experiment
-
-        return start_kwargs, will_write, rank_num
-
-    # ---- EasyDeL context binding & TrainingArguments helpers -------------
+        for attr, key in (("eyvan_track_owner", "owner"), ("eyvan_track_experiment", "experiment")):
+            raw = getattr(args, attr, None)
+            if isinstance(raw, str) and (clean := sanitize_utf8_text(raw.strip(), _EYVAN_MAX_NAME_LEN).strip()):
+                start_kwargs[key] = clean
+        if (raw_vis := getattr(args, "eyvan_track_visibility", None)) is not None:
+            if (clean_vis := normalize_visibility(raw_vis, field_name="eyvan_track_visibility")) is not None:
+                start_kwargs["visibility"] = clean_vis
+        return start_kwargs, (ranks == "all" or rank_num == 0), rank_num
 
     def bind_context(
         self,
@@ -1495,52 +997,35 @@ class EyvanTracker(_CoreEyvanTracker):
         if args is None or not hasattr(args, "__dict__"):
             return
         ctx: dict[str, tp.Any] = dict(args.__dict__.get("_eyvan_runtime_context") or {})
-
-        merged_extra: list[str] = list(ctx.get("extra_trainer_tags") or ())
+        merged_extra = list(ctx.get("extra_trainer_tags") or ())
         for raw_tag in extra_trainer_tags or ():
-            slug = normalize_trainer_slug(raw_tag)
-            if slug and slug not in merged_extra:
+            if (slug := normalize_trainer_slug(raw_tag)) and slug not in merged_extra:
                 merged_extra.append(slug)
         if merged_extra:
             ctx["extra_trainer_tags"] = tuple(merged_extra)
 
-        if trainer is not None:
-            trainer_slug = normalize_trainer_slug(type(trainer).__name__)
-            if trainer_slug:
-                ctx["trainer_slug"] = trainer_slug
-            if bool(getattr(trainer, "lora_is_enabled", False)):
-                ctx["lora_active"] = True
-            peft_cfg = getattr(trainer, "peft_config", None)
-            if peft_cfg is not None:
-                ctx["peft_active"] = True
-                if (
-                    "lora" in type(peft_cfg).__name__.lower()
-                    or "lora" in str(getattr(peft_cfg, "peft_type", "")).lower()
-                ):
-                    ctx["lora_active"] = True
+        if trainer is not None and (tslug := normalize_trainer_slug(type(trainer).__name__)):
+            ctx["trainer_slug"] = tslug
+        lora_active, peft_active = _detect_peft_flags(trainer=trainer, model=model, ctx=ctx)
+        if lora_active:
+            ctx["lora_active"] = True
+        if peft_active:
+            ctx["peft_active"] = True
 
         if model is not None:
-            inner_model = getattr(model, "model", model)
-            model_slug = extract_model_slug(None, model=inner_model, prefer_model_type=True)
-            if model_slug:
-                ctx["model_slug"] = model_slug
-            if bool(getattr(inner_model, "lora_is_enabled", False)):
-                ctx["lora_active"] = True
-            qcfg = getattr(getattr(inner_model, "config", None), "quantization_config", None) or getattr(
-                inner_model, "quantization_config", None
+            inner = getattr(model, "model", model)
+            if mslug := extract_model_slug(None, model=inner, prefer_model_type=True):
+                ctx["model_slug"] = mslug
+            qcfg = getattr(getattr(inner, "config", None), "quantization_config", None) or getattr(
+                inner, "quantization_config", None
             )
-            qmethod = extract_quantization_method(qcfg)
-            if qmethod:
+            if qmethod := extract_quantization_method(qcfg):
                 ctx["quant_method"] = qmethod
 
-        if env_name is not None:
-            env_slug = extract_env_slug(env_name)
-            if env_slug:
-                ctx["env_name"] = env_slug
-
+        if env_name is not None and (eslug := extract_env_slug(env_name)):
+            ctx["env_name"] = eslug
         if ctx:
             args.__dict__["_eyvan_runtime_context"] = ctx
-
         if isinstance(auto_run_name, str) and auto_run_name.strip():
             args.__dict__["_eyvan_auto_run_name"] = auto_run_name.strip()
 
@@ -1556,15 +1041,8 @@ class EyvanTracker(_CoreEyvanTracker):
     ) -> None:
         """Bind context onto an outer wrapper config and inner trainer config and synchronize auto run names."""
         for target in (outer_cfg, inner_cfg):
-            if target is None:
-                continue
-            bind_fn = getattr(target, "_bind_eyvan_runtime_context", None)
-            if callable(bind_fn):
-                bind_fn(
-                    model=model,
-                    env_name=env_name,
-                    extra_trainer_tags=extra_trainer_tags,
-                )
+            if target is not None and callable(bind_fn := getattr(target, "_bind_eyvan_runtime_context", None)):
+                bind_fn(model=model, env_name=env_name, extra_trainer_tags=extra_trainer_tags)
 
         inner_explicit = getattr(inner_cfg, "eyvan_track_name", None) or getattr(inner_cfg, "wandb_name", None)
         outer_explicit = getattr(outer_cfg, "eyvan_track_name", None) or getattr(outer_cfg, "wandb_name", None)
@@ -1579,37 +1057,18 @@ class EyvanTracker(_CoreEyvanTracker):
             outer_cfg.__dict__.get("_eyvan_auto_run_name") if hasattr(outer_cfg, "__dict__") else None
         )
         if not (isinstance(cached, str) and cached.strip()):
-            resolved_model_name = getattr(inner_cfg, "model_name", None) or getattr(outer_cfg, "model_name", None)
-            cached = resolve_run_name(
-                outer_cfg,
-                model_name=resolved_model_name,
-                model=model,
-                trainer_slug=trainer_slug,
-            )
-        if hasattr(outer_cfg, "__dict__"):
-            outer_cfg.__dict__["_eyvan_auto_run_name"] = cached
-        if hasattr(inner_cfg, "__dict__"):
-            inner_cfg.__dict__["_eyvan_auto_run_name"] = cached
+            resolved_model = getattr(inner_cfg, "model_name", None) or getattr(outer_cfg, "model_name", None)
+            cached = resolve_run_name(outer_cfg, model_name=resolved_model, model=model, trainer_slug=trainer_slug)
+        for cfg in (outer_cfg, inner_cfg):
+            if hasattr(cfg, "__dict__"):
+                cfg.__dict__["_eyvan_auto_run_name"] = cached
 
-    def resolve_run_name(
-        self,
-        *,
-        trainer: tp.Any = None,
-        model: tp.Any = None,
-        trainer_slug: str | None = None,
-    ) -> str:
+    def resolve_run_name(self, *, trainer: tp.Any = None, model: tp.Any = None, trainer_slug: str | None = None) -> str:
         """Resolve and cache the human-readable Eyvan run name for this tracker."""
         return resolve_run_name(self._arguments, trainer=trainer, model=model, trainer_slug=trainer_slug)
 
-    def log_checkpoint(
-        self,
-        checkpoint_path: str,
-        step: int,
-        *,
-        is_temporary: bool = False,
-    ) -> None:
-        args = self._arguments
-        if args is None or not getattr(args, "can_log_metrics", False):
+    def log_checkpoint(self, checkpoint_path: str, step: int, *, is_temporary: bool = False) -> None:
+        if self._arguments is None or not getattr(self._arguments, "can_log_metrics", False):
             return
         super().log_checkpoint(checkpoint_path, step, is_temporary=is_temporary)
 
@@ -1624,21 +1083,16 @@ class EyvanTracker(_CoreEyvanTracker):
         stop_reason: str | None = None,
     ) -> None:
         """Record terminal EasyDeL trainer output, checkpoint, throughput, and eval summary."""
-        resolved_step = final_step
-        resolved_ckpt = checkpoint_path
         if output is not None:
-            if resolved_step is None:
-                state = getattr(output, "state", None)
-                if state is not None:
-                    resolved_step = getattr(state, "step", None)
-            if resolved_ckpt is None:
-                resolved_ckpt = getattr(output, "checkpoint_path", None)
-        resolved_reason = stop_reason or (type(run_exception).__name__ if run_exception is not None else None)
+            if final_step is None and (state := getattr(output, "state", None)) is not None:
+                final_step = getattr(state, "step", None)
+            if checkpoint_path is None:
+                checkpoint_path = getattr(output, "checkpoint_path", None)
         super().log_final_summary(
-            final_step=resolved_step,
-            checkpoint_path=resolved_ckpt,
+            final_step=final_step,
+            checkpoint_path=checkpoint_path,
             final_eval_metrics=final_eval_metrics,
-            stop_reason=resolved_reason,
+            stop_reason=stop_reason or (type(run_exception).__name__ if run_exception is not None else None),
         )
 
     def log_provider_episodes(
@@ -1657,24 +1111,20 @@ class EyvanTracker(_CoreEyvanTracker):
         if not self.enabled:
             return 0
         mask_bool = np.asarray(host_action_mask, dtype=np.bool_)
-        rewards_f32 = np.asarray(host_rewards, dtype=np.float32)
-        episode_returns_np = np.where(mask_bool, rewards_f32, 0.0).sum(axis=1)
+        episode_returns = np.where(mask_bool, np.asarray(host_rewards, dtype=np.float32), 0.0).sum(axis=1)
         if host_scores is not None:
             scores_f32 = np.asarray(host_scores, dtype=np.float32).reshape(-1)
-            has_action_row = mask_bool.any(axis=1)
-            episode_returns_np = episode_returns_np + np.where(has_action_row, scores_f32, 0.0)
-        episode_lengths_np = mask_bool.sum(axis=1).astype(np.int64)
+            episode_returns = episode_returns + np.where(mask_bool.any(axis=1), scores_f32, 0.0)
+        episode_lengths = mask_bool.sum(axis=1).astype(np.int64)
         ep_kind = "train" if is_train else "eval"
         logged = 0
-        for row_idx in range(int(host_versions.shape[0])):
-            ret_val = float(episode_returns_np[row_idx])
-            ep_len = int(episode_lengths_np[row_idx])
-            pver = int(host_versions[row_idx])
-            extra_fields: dict[str, float] = {"action_tokens": float(ep_len)}
+        for idx in range(int(host_versions.shape[0])):
+            ret_val, ep_len, pver = float(episode_returns[idx]), int(episode_lengths[idx]), int(host_versions[idx])
+            extra: dict[str, float] = {"action_tokens": float(ep_len)}
             if learner_version is not None:
-                extra_fields["policy_lag"] = float(learner_version - pver)
-            if host_traj_ids is not None and row_idx < host_traj_ids.shape[0]:
-                extra_fields["trajectory_id"] = float(host_traj_ids[row_idx])
+                extra["policy_lag"] = float(learner_version - pver)
+            if host_traj_ids is not None and idx < host_traj_ids.shape[0]:
+                extra["trajectory_id"] = float(host_traj_ids[idx])
             if self._emit_episode(
                 ret_val,
                 ep_len,
@@ -1684,48 +1134,37 @@ class EyvanTracker(_CoreEyvanTracker):
                 policy_version=pver,
                 learner_version=learner_version,
                 step=learner_version,
-                extra=extra_fields,
+                extra=extra,
             ):
                 logged += 1
         return logged
 
-    # ---- backward-compat TrainingArguments subclass override hooks -------
-
     def _has_custom_args_hook(self, method_name: str) -> bool:
         args = self._arguments
-        if args is None:
-            return False
-        cls_method = getattr(type(args), method_name, None)
-        if not callable(cls_method):
-            return False
-        return not getattr(cls_method, "_eyvan_tracker_delegate", False)
+        cls_method = getattr(type(args), method_name, None) if args is not None else None
+        return callable(cls_method) and not getattr(cls_method, "_eyvan_tracker_delegate", False)
+
+    def _call_args_hook(
+        self, hook_name: str, label: str, fallback: tp.Callable[..., bool], *args: tp.Any, **kwargs: tp.Any
+    ) -> bool:
+        if self._has_custom_args_hook(hook_name):
+            try:
+                return bool(getattr(self._arguments, hook_name)(*args, **kwargs))
+            except Exception as exc:
+                logger.warning("Eyvan %s hook failed (%s): %s", label, type(exc).__name__, exc)
+                return False
+        return fallback(*args, **kwargs)
 
     def _emit_episode(self, ret: tp.Any, length: int | None = None, **kwargs: tp.Any) -> bool:
-        if self._has_custom_args_hook("log_eyvan_episode"):
-            try:
-                return bool(self._arguments.log_eyvan_episode(ret, length, **kwargs))
-            except Exception as exc:
-                logger.warning("Eyvan episode hook failed (%s): %s", type(exc).__name__, exc)
-                return False
-        return self.log_episode(ret, length, **kwargs)
+        return self._call_args_hook("log_eyvan_episode", "episode", self.log_episode, ret, length, **kwargs)
 
     def _emit_rollout(self, steps: tp.Any = None, **kwargs: tp.Any) -> bool:
-        if self._has_custom_args_hook("log_eyvan_rollout"):
-            try:
-                return bool(self._arguments.log_eyvan_rollout(steps, **kwargs))
-            except Exception as exc:
-                logger.warning("Eyvan rollout hook failed (%s): %s", type(exc).__name__, exc)
-                return False
-        return self.log_rollout(steps, **kwargs)
+        return self._call_args_hook("log_eyvan_rollout", "rollout", self.log_rollout, steps, **kwargs)
 
     def _emit_completions(self, prompt: str, responses: tp.Sequence[str], **kwargs: tp.Any) -> bool:
-        if self._has_custom_args_hook("log_eyvan_completions"):
-            try:
-                return bool(self._arguments.log_eyvan_completions(prompt, responses, **kwargs))
-            except Exception as exc:
-                logger.warning("Eyvan completions hook failed (%s): %s", type(exc).__name__, exc)
-                return False
-        return self.log_completions(prompt, responses, **kwargs)
+        return self._call_args_hook(
+            "log_eyvan_completions", "completions", self.log_completions, prompt, responses, **kwargs
+        )
 
     def _emit_histogram(self, key: str, values: tp.Any, **kwargs: tp.Any) -> bool:
         if self._has_custom_args_hook("log_eyvan_histogram"):

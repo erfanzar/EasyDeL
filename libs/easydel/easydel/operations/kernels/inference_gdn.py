@@ -34,24 +34,17 @@ from ejkernel.modules.operations.ragged_gated_delta_rule_v2 import (
     ragged_gated_delta_rule_v2_with_window_states as _ejkernel_ragged_gdn_v2_with_window_states,
 )
 
-from easydel.utils.helpers import check_bool_flag
-
 from .._operation_impl import OperationImpl, OperationRegistry
-from ..requirements import CacheType, MetadataField
+from ._recurrent_common import (
+    RECURRENT_CACHE_TYPES,
+    RECURRENT_METADATA,
+    RECURRENT_OPTIONAL_METADATA,
+    force_native_runtime,
+    normalize_ejkernel_platform,
+)
 
 _UNSET: tp.Final[object] = object()
-
-
-def _normalize_ejkernel_platform(platform: object | None, *, keep_auto: bool = False) -> str | None:
-    """Normalize an EasyDeL/eJKernel platform enum or string for eJKernel dispatch."""
-    if platform is None:
-        return None
-    raw = str(getattr(platform, "value", platform)).strip().lower()
-    if not raw:
-        return None
-    if raw == "auto":
-        return "auto" if keep_auto else None
-    return "xla" if raw == "jax" else raw
+_normalize_ejkernel_platform = normalize_ejkernel_platform
 
 
 @OperationRegistry.register
@@ -59,30 +52,50 @@ class RaggedGatedDeltaRule(OperationImpl):
     """Packed-inference GDN operation used by Qwen3 Next / eSurge paths."""
 
     impl_name = "ragged_gated_delta_rule_v2"
-    required_metadata = (
-        MetadataField.SEQ_LENS | MetadataField.POSITIONS | MetadataField.HAS_INITIAL_STATE | MetadataField.STATE_INDICES
-    )
-    optional_metadata = MetadataField.LOGITS_INDICES
-    supported_cache = CacheType.RECURRENT | CacheType.HYBRID
+    required_metadata = RECURRENT_METADATA
+    optional_metadata = RECURRENT_OPTIONAL_METADATA
+    supported_cache = RECURRENT_CACHE_TYPES
 
     def _resolve_runtime(self, tensor: jnp.ndarray, mesh: object, head_axis: object, platform: str | None = None):
         resolved_mesh = self.metadata.mesh if mesh is _UNSET else mesh
         if head_axis is _UNSET:
-            mode = self.get_mode(query=jnp.expand_dims(tensor, 0), BTHD=False)
-            shardings_bthd = self.metadata.get_shardings(mode, layout="bthd")
+            shardings_bthd = self.metadata.get_shardings(
+                self.get_mode(query=jnp.expand_dims(tensor, 0), BTHD=False), layout="bthd"
+            )
             resolved_head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
         else:
             resolved_head_axis = head_axis
         cfg = self.metadata.get_operation_config("ragged_gated_delta_rule_v2")
         if platform is not None:
-            resolved_platform = _normalize_ejkernel_platform(platform, keep_auto=True)
-        elif check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+            resolved_platform = normalize_ejkernel_platform(platform, keep_auto=True)
+        elif force_native_runtime():
             resolved_platform = "xla"
-        elif _normalize_ejkernel_platform(getattr(cfg, "platform", None)) is not None:
+        elif normalize_ejkernel_platform(getattr(cfg, "platform", None)) is not None:
             resolved_platform = None
         else:
-            resolved_platform = _normalize_ejkernel_platform(getattr(self.metadata, "platform", None))
+            resolved_platform = normalize_ejkernel_platform(getattr(self.metadata, "platform", None))
         return resolved_mesh, resolved_head_axis, cfg, resolved_platform
+
+    def _dispatch_v2(
+        self,
+        fn: tp.Callable,
+        mixed_qkv: jnp.ndarray,
+        *args,
+        mesh: object = _UNSET,
+        head_axis: object = _UNSET,
+        **kwargs,
+    ):
+        resolved_mesh, resolved_head_axis, cfg, platform = self._resolve_runtime(mixed_qkv, mesh, head_axis)
+        return fn(
+            mixed_qkv,
+            *args,
+            runtime_dtype=self.metadata.runtime_dtype,
+            mesh=resolved_mesh,
+            head_axis=resolved_head_axis,
+            platform=platform,
+            cfg=cfg,
+            **kwargs,
+        )
 
     @jax.named_scope("easydel-ragged-gated-delta-rule-native")
     def forward_native(
@@ -113,18 +126,18 @@ class RaggedGatedDeltaRule(OperationImpl):
         head_axis: object = _UNSET,
     ) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Run ragged GDN v2 through the public eJKernel operation."""
-        resolved_mesh, resolved_head_axis, cfg, platform = self._resolve_runtime(mixed_qkv, mesh, head_axis)
-        return _ejkernel_ragged_gated_delta_rule_v2(
-            mixed_qkv=mixed_qkv,
-            b=b,
-            a=a,
-            recurrent_state=recurrent_state,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            query_start_loc=query_start_loc,
-            state_indices=state_indices,
-            distribution=distribution,
-            has_initial_state=has_initial_state,
+        return self._dispatch_v2(
+            _ejkernel_ragged_gated_delta_rule_v2,
+            mixed_qkv,
+            b,
+            a,
+            recurrent_state,
+            A_log,
+            dt_bias,
+            query_start_loc,
+            state_indices,
+            distribution,
+            has_initial_state,
             n_kq=n_kq,
             n_v=n_v,
             d_k=d_k,
@@ -136,11 +149,8 @@ class RaggedGatedDeltaRule(OperationImpl):
             apply_silu_in_gdr=apply_silu_in_gdr,
             use_recurrent_scan_prefill=use_recurrent_scan_prefill,
             mask_initial_state=mask_initial_state,
-            runtime_dtype=self.metadata.runtime_dtype,
-            mesh=resolved_mesh,
-            head_axis=resolved_head_axis,
-            platform=platform,
-            cfg=cfg,
+            mesh=mesh,
+            head_axis=head_axis,
         )
 
     def forward_with_window_states(
@@ -174,8 +184,8 @@ class RaggedGatedDeltaRule(OperationImpl):
         head_axis: object = _UNSET,
     ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
         """Ragged GDN v2 plus the speculative-window state scan in one ``shard_map`` region."""
-        resolved_mesh, resolved_head_axis, cfg, platform = self._resolve_runtime(mixed_qkv, mesh, head_axis)
-        return _ejkernel_ragged_gdn_v2_with_window_states(
+        return self._dispatch_v2(
+            _ejkernel_ragged_gdn_v2_with_window_states,
             mixed_qkv,
             b,
             a,
@@ -200,11 +210,8 @@ class RaggedGatedDeltaRule(OperationImpl):
             apply_silu_in_gdr=apply_silu_in_gdr,
             use_recurrent_scan_prefill=use_recurrent_scan_prefill,
             mask_initial_state=mask_initial_state,
-            runtime_dtype=self.metadata.runtime_dtype,
-            mesh=resolved_mesh,
-            head_axis=resolved_head_axis,
-            platform=platform,
-            cfg=cfg,
+            mesh=mesh,
+            head_axis=head_axis,
         )
 
     @jax.named_scope("easydel-ragged-gdn-conv-decode")
@@ -239,11 +246,8 @@ class RaggedGatedDeltaRule(OperationImpl):
         resolved_mesh, resolved_head_axis, cfg, resolved_platform = self._resolve_runtime(
             conv_input, mesh, head_axis, platform
         )
-        if platform is None and resolved_platform is None and not check_bool_flag("FORCE_NATIVE_RUNTIME", False):
-            resolved_platform = _normalize_ejkernel_platform(getattr(cfg, "platform", None))
-        resolved_allow_axis_fallback = (
-            (head_axis is not None) if allow_axis_fallback is None else bool(allow_axis_fallback)
-        )
+        if platform is None and resolved_platform is None and not force_native_runtime():
+            resolved_platform = normalize_ejkernel_platform(getattr(cfg, "platform", None))
         return ragged_gdn_conv_decode_head_sharded(
             conv_input,
             b_raw,
@@ -266,7 +270,7 @@ class RaggedGatedDeltaRule(OperationImpl):
             pre_sharded=pre_sharded,
             mesh=resolved_mesh,
             head_axis=resolved_head_axis,
-            allow_axis_fallback=resolved_allow_axis_fallback,
+            allow_axis_fallback=(head_axis is not None) if allow_axis_fallback is None else bool(allow_axis_fallback),
             platform=tp.cast(tp.Any, resolved_platform),
         )
 

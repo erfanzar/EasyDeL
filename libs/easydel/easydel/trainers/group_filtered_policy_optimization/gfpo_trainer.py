@@ -40,14 +40,10 @@ GroupFilterFunc = tp.Callable[[jax.Array, jax.Array, jax.Array], jax.Array]
 
 @Registry.register("trainer", "gfpo")
 class GFPOTrainer(GRPOTrainer):
-    """Generate extra rollouts and keep the most efficient samples per prompt.
-
-    Filtering is the only GFPO-specific rollout stage. Generation reuse, tools,
-    environment feedback, evaluation sampling, reward aggregation, and advantage
-    estimation are inherited from GRPO and operate on the selected samples.
-    """
+    """Generate extra rollouts and keep the highest-scoring samples per prompt group."""
 
     arguments: GFPOConfig
+    _required_config = GFPOConfig
 
     def __init__(
         self,
@@ -63,24 +59,6 @@ class GFPOTrainer(GRPOTrainer):
         tools: list[dict | str | tp.Callable] | None = None,
         environment_factory: tp.Callable | None = None,
     ):
-        """Initialize GRPO with an optional custom per-completion filter score.
-
-        Args:
-            arguments: GFPO sampling, filtering, and training configuration.
-            model: Initialized policy model or state.
-            reward_funcs: Reward functions or reward models.
-            train_dataset: Prompt dataset for training.
-            eval_dataset: Optional evaluation prompts.
-            processing_class: Policy tokenizer or processor.
-            reward_processing_classes: Optional reward processors.
-            data_tokenize_fn: Optional dataset tokenizer.
-            group_filter_func: Callable taking completion ids, combined rewards,
-                and loss masks, returning scores where higher means better.
-            tools: Tool definitions used by the inherited rollout loop.
-            environment_factory: Optional environment factory for reward feedback.
-        """
-        if not isinstance(arguments, GFPOConfig):
-            raise TypeError(f"arguments must be `GFPOConfig` but got {type(arguments)}.")
         self.group_filter_func = group_filter_func
         super().__init__(
             arguments=arguments,
@@ -96,54 +74,40 @@ class GFPOTrainer(GRPOTrainer):
         )
 
     def configure_functions(self):
-        """Compile GRPO steps with the effective post-filter group sizes."""
         output = super().configure_functions()
-        if self.arguments.num_remains_in_group is not None:
-            effective_generations = self.arguments.num_remains_in_group
-            self._train_shared_fn_static_args = (
-                effective_generations,
-                *self._train_shared_fn_static_args[1:],
-            )
-            eval_generations = self._eval_shared_fn_static_args[0]
+        if (eff := self.arguments.num_remains_in_group) is not None:
+            self._train_shared_fn_static_args = (eff, *self._train_shared_fn_static_args[1:])
             self._eval_shared_fn_static_args = (
-                min(effective_generations, int(eval_generations)),
+                min(eff, int(self._eval_shared_fn_static_args[0])),
                 *self._eval_shared_fn_static_args[1:],
             )
         return output
 
     def _default_filter_func(self, completion_ids, rewards, completion_mask):
-        """Score completions by weighted reward-per-token and brevity."""
         lengths = jnp.sum(completion_mask, axis=-1)
         scores = jnp.zeros_like(rewards)
-        valid_rewards = jnp.isfinite(rewards)
+        valid_r = jnp.isfinite(rewards)
         if self.arguments.filter_by_efficiency and self.arguments.efficiency_weight != 0.0:
-            efficiency = rewards / jnp.maximum(lengths, 1.0)
-            valid = jnp.isfinite(efficiency)
-            scale = jnp.max(jnp.where(valid, jnp.abs(efficiency), 0.0))
-            efficiency_norm = jnp.where(valid, efficiency / (scale + 1e-8), 0.0)
-            scores = scores + self.arguments.efficiency_weight * efficiency_norm
-            valid_rewards = valid_rewards & valid
+            eff = rewards / jnp.maximum(lengths, 1.0)
+            valid = jnp.isfinite(eff)
+            scale = jnp.max(jnp.where(valid, jnp.abs(eff), 0.0))
+            scores = scores + self.arguments.efficiency_weight * jnp.where(valid, eff / (scale + 1e-8), 0.0)
+            valid_r = valid_r & valid
         if self.arguments.filter_by_length:
-            length_score = 1.0 - lengths / completion_mask.shape[-1]
-            scores = scores + self.arguments.length_weight * length_score
-        if self.arguments.filter_by_efficiency:
-            scores = jnp.where(valid_rewards, scores, -jnp.inf)
-        return scores
+            scores = scores + self.arguments.length_weight * (1.0 - lengths / completion_mask.shape[-1])
+        return jnp.where(valid_r, scores, -jnp.inf) if self.arguments.filter_by_efficiency else scores
 
     def _select_rollout_indices(self, completion_ids, completion_mask, rewards, generation_factor):
-        """Return top-scoring row indices, preserving prompt-group order."""
-        num_remains = self.arguments.num_remains_in_group
-        if num_remains is None or num_remains >= generation_factor:
+        rem = self.arguments.num_remains_in_group
+        if rem is None or rem >= generation_factor:
             return None
-        return self._rank_rollout_indices(completion_ids, completion_mask, rewards, generation_factor, num_remains)
+        return self._rank_rollout_indices(completion_ids, completion_mask, rewards, generation_factor, rem)
 
     def _rank_rollout_indices(self, completion_ids, completion_mask, rewards, num_generations, num_remains):
-        """Rank each prompt group for both the rollout hook and legacy filtering API."""
-        filter_func = self.group_filter_func or self._default_filter_func
-        scores = filter_func(completion_ids, rewards, completion_mask).reshape(-1, num_generations)
-        _, top_indices = jax.lax.top_k(scores, num_remains)
-        offsets = jnp.arange(scores.shape[0])[:, None] * num_generations
-        return (offsets + top_indices).reshape(-1)
+        filter_fn = self.group_filter_func or self._default_filter_func
+        scores = filter_fn(completion_ids, rewards, completion_mask).reshape(-1, num_generations)
+        _, top_idx = jax.lax.top_k(scores, num_remains)
+        return (jnp.arange(scores.shape[0])[:, None] * num_generations + top_idx).reshape(-1)
 
     def _filter_completions(
         self,
@@ -158,19 +122,16 @@ class GFPOTrainer(GRPOTrainer):
         num_generations,
         num_remains,
     ):
-        """Filter an already scored group (compatibility wrapper for callers)."""
-        gather_indices = self._rank_rollout_indices(
-            completion_ids, completion_mask, rewards, num_generations, num_remains
-        )
-        host_indices = jax.device_get(gather_indices).tolist()
+        idx = self._rank_rollout_indices(completion_ids, completion_mask, rewards, num_generations, num_remains)
+        host_idx = jax.device_get(idx).tolist()
         return (
             prompt_ids,
             prompt_mask,
-            completion_ids[gather_indices],
-            completion_mask[gather_indices],
-            ref_per_token_logps[gather_indices],
-            rewards[gather_indices],
-            rewards_per_func[gather_indices],
-            [completion_prompts[i] for i in host_indices],
+            completion_ids[idx],
+            completion_mask[idx],
+            ref_per_token_logps[idx],
+            rewards[idx],
+            rewards_per_func[idx],
+            [completion_prompts[i] for i in host_idx],
             num_remains,
         )

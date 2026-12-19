@@ -12,24 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Composable sparse-attention indexer layers.
-
-:class:`BaseIndexer` and :class:`IndexerSelection` define shared ranking and
-attention-consumer contracts. Concrete strategies keep their own projection
-layout, compression, cache protocol and gradient policy. Static
-:class:`SelectionSpec` metadata distinguishes raw-token offsets from
-compressed-entry offsets and shared selections from per-group selections.
-
-:class:`SparseIndexer` implements GLM-style token and learned-pool strategies;
-it is not a replacement for mean-key pooling, max-score pooling or two-series
-compressed-entry indexing. Model adapters retain checkpoint-native parameter
-names without nesting a second parameter-owning implementation module.
-
-Cache adapters own request/physical-page mapping; indexers return logical
-selection offsets. The presence of a shared selection contract does not imply
-that every strategy supports cached decode, packed training or shared-layer
-reuse. Each implementation preserves its explicit capability checks.
-"""
+"""Composable sparse-attention indexer layers."""
 
 from ._block_max import BlockMaxIndexer, BlockMaxIndexerConfig, block_sparse_attention
 from ._block_topk import BlockTopKIndexer, BlockTopKLazyScores, BlockTopKSelection, apply_partial_rope

@@ -3,20 +3,15 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
-# https://www.apache.org/licenses/LICENSE-2.0
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-"""Trainer-independent tool registry, schema extraction, and built-in tools.
-
-The registry and built-ins live together so callers can use ``make_tool``
-without importing any trainer algorithm. The legacy agentic MoshPit module
-re-exports these same objects and therefore shares registrations and types.
-"""
+"""Trainer-independent tool registry, schema extraction, and built-in tools."""
 
 from __future__ import annotations
 
@@ -40,7 +35,6 @@ from functools import partial
 from typing import Union, get_args, get_origin
 
 _TOOL_REGISTRY: dict[str, type[Tool]] = {}
-
 _BUILTIN_TYPE_NAMES: dict[str, type] = {
     "str": str,
     "int": int,
@@ -53,25 +47,30 @@ _BUILTIN_TYPE_NAMES: dict[str, type] = {
     "bytes": bytes,
     "None": type(None),
 }
-
+_TYPE_MAP: dict[type, str] = {
+    str: "string",
+    int: "integer",
+    float: "number",
+    bool: "boolean",
+    list: "array",
+    dict: "object",
+    type(None): "null",
+    tuple: "array",
+    set: "array",
+    bytes: "string",
+}
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _BLOCKED_FETCH_HOSTNAMES = frozenset(
-    {
-        "localhost",
-        "metadata",
-        "metadata.google.internal",
-        "metadata.goog",
-        "instance-data",
-    }
+    {"localhost", "metadata", "metadata.google.internal", "metadata.goog", "instance-data"}
 )
 _WIKIPEDIA_LANG_RE = re.compile(r"^[a-zA-Z0-9-]+$")
+_PinnedTarget = tuple[int, int, int, tuple[tp.Any, ...]]
+_PinnedAddrMap = dict[tuple[str, int], list[_PinnedTarget]]
 
 
 def _is_blocked_ip(ip_str: str) -> bool:
-    """Return True if ``ip_str`` is non-public, internal, loopback, or metadata."""
-    clean = ip_str.split("%", 1)[0]
     try:
-        ip = ipaddress.ip_address(clean)
+        ip = ipaddress.ip_address(ip_str.split("%", 1)[0])
     except ValueError:
         return True
     if isinstance(ip, ipaddress.IPv6Address):
@@ -79,10 +78,8 @@ def _is_blocked_ip(ip_str: str) -> bool:
             return _is_blocked_ip(str(ip.ipv4_mapped))
         if ip.sixtofour is not None and _is_blocked_ip(str(ip.sixtofour)):
             return True
-        if ip.teredo is not None:
-            server, client = ip.teredo
-            if _is_blocked_ip(str(server)) or _is_blocked_ip(str(client)):
-                return True
+        if ip.teredo is not None and any(_is_blocked_ip(str(addr)) for addr in ip.teredo):
+            return True
     if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
         return True
     return (
@@ -96,12 +93,7 @@ def _is_blocked_ip(ip_str: str) -> bool:
     )
 
 
-_PinnedTarget = tuple[int, int, int, tuple[tp.Any, ...]]
-_PinnedAddrMap = dict[tuple[str, int], list[_PinnedTarget]]
-
-
 def _validate_and_resolve_fetch_url(url: str) -> tuple[str, tuple[str, int], list[_PinnedTarget]]:
-    """Validate an HTTP(S) URL and return pinned public socket targets (single DNS lookup)."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError("URL must be a non-empty string.")
     parsed = urllib.parse.urlsplit(url)
@@ -114,17 +106,9 @@ def _validate_and_resolve_fetch_url(url: str) -> tuple[str, tuple[str, int], lis
     if "%" in hostname:
         raise ValueError(f"Blocked access to scoped/link-local host {hostname!r}.")
     port = int(parsed.port or (443 if scheme == "https" else 80))
-
     host_lower = hostname.rstrip(".").lower()
-    if (
-        not host_lower
-        or host_lower in _BLOCKED_FETCH_HOSTNAMES
-        or host_lower.endswith(".localhost")
-        or host_lower.endswith(".internal")
-    ):
+    if not host_lower or host_lower in _BLOCKED_FETCH_HOSTNAMES or host_lower.endswith((".localhost", ".internal")):
         raise ValueError(f"Blocked access to internal or metadata host {hostname!r}.")
-
-    # Check literal IP addresses directly before DNS resolution.
     try:
         literal_ip = ipaddress.ip_address(hostname)
     except ValueError:
@@ -132,46 +116,37 @@ def _validate_and_resolve_fetch_url(url: str) -> tuple[str, tuple[str, int], lis
     if literal_ip is not None:
         if _is_blocked_ip(str(literal_ip)):
             raise ValueError(f"Blocked access to non-public IP address {hostname!r}.")
-        if literal_ip.version == 6:
-            target: _PinnedTarget = (socket.AF_INET6, socket.SOCK_STREAM, 0, (str(literal_ip), port, 0, 0))
-        else:
-            target = (socket.AF_INET, socket.SOCK_STREAM, 0, (str(literal_ip), port))
-        return url, (hostname.lower(), port), [target]
-
+        sockaddr = (str(literal_ip), port, 0, 0) if literal_ip.version == 6 else (str(literal_ip), port)
+        return (
+            url,
+            (hostname.lower(), port),
+            [(socket.AF_INET6 if literal_ip.version == 6 else socket.AF_INET, socket.SOCK_STREAM, 0, sockaddr)],
+        )
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise ValueError(f"Could not resolve host {hostname!r}: {exc}") from exc
     if not infos:
         raise ValueError(f"Could not resolve host {hostname!r}.")
-
-    pinned_targets: list[_PinnedTarget] = []
-    for family, socktype, proto, _canonname, sockaddr in infos:
-        addr = sockaddr[0]
-        if _is_blocked_ip(addr):
-            raise ValueError(f"Blocked access to non-public address {addr!r} resolved for host {hostname!r}.")
-        pinned_targets.append((family, socktype, proto, sockaddr))
-    return url, (hostname.lower(), port), pinned_targets
+    pinned: list[_PinnedTarget] = []
+    for family, socktype, proto, _canon, sockaddr in infos:
+        if _is_blocked_ip(sockaddr[0]):
+            raise ValueError(f"Blocked access to non-public address {sockaddr[0]!r} resolved for host {hostname!r}.")
+        pinned.append((family, socktype, proto, sockaddr))
+    return url, (hostname.lower(), port), pinned
 
 
 def _validate_fetch_url(url: str) -> str:
-    """Validate an HTTP(S) URL and block SSRF targets (private/loopback/metadata IPs)."""
-    validated_url, _, _ = _validate_and_resolve_fetch_url(url)
-    return validated_url
+    return _validate_and_resolve_fetch_url(url)[0]
 
 
 def _connect_pinned_socket(
-    targets: tp.Sequence[_PinnedTarget],
-    *,
-    timeout: tp.Any,
-    source_address: tuple[str, int] | None = None,
+    targets: tp.Sequence[_PinnedTarget], *, timeout: tp.Any, source_address: tuple[str, int] | None = None
 ) -> socket.socket:
-    """Connect directly to pre-validated socket targets without re-resolving DNS."""
     last_exc: OSError | None = None
     for family, socktype, proto, sockaddr in targets:
-        addr = sockaddr[0]
-        if _is_blocked_ip(str(addr)):
-            raise ValueError(f"Blocked connection to non-public address {addr!r}.")
+        if _is_blocked_ip(str(sockaddr[0])):
+            raise ValueError(f"Blocked connection to non-public address {sockaddr[0]!r}.")
         sock = socket.socket(family, socktype, proto)
         try:
             if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
@@ -194,59 +169,42 @@ def _connect_pinned_socket(
     raise OSError("No pinned addresses available to connect.")
 
 
-class _PinnedHTTPConnection(http.client.HTTPConnection):
-    """HTTPConnection connecting only to validated pinned IPs (blocks DNS rebinding)."""
+class _PinnedConnectionMixin:
+    def _resolve_pinned_targets(self, scheme: str) -> list[_PinnedTarget]:
+        key = (self.host.lower(), int(self.port))  # type: ignore[attr-defined]
+        pinned: _PinnedAddrMap | None = self._pinned_addrs  # type: ignore[attr-defined]
+        if pinned is not None and key in pinned:
+            return pinned[key]
+        host_fmt = f"[{self.host}]" if ":" in self.host else self.host  # type: ignore[attr-defined]
+        _, _, targets = _validate_and_resolve_fetch_url(f"{scheme}://{host_fmt}:{int(self.port)}/")  # type: ignore[attr-defined]
+        if pinned is not None:
+            pinned[key] = targets
+        return targets
 
+
+class _PinnedHTTPConnection(_PinnedConnectionMixin, http.client.HTTPConnection):
     def __init__(self, host, port=None, *args, pinned_addrs: _PinnedAddrMap | None = None, **kwargs):
         self._pinned_addrs = pinned_addrs
         super().__init__(host, port, *args, **kwargs)
-
-    def _resolve_pinned_targets(self, scheme: str) -> list[_PinnedTarget]:
-        key = (self.host.lower(), int(self.port))
-        if self._pinned_addrs is not None and key in self._pinned_addrs:
-            return self._pinned_addrs[key]
-        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
-        _, _, targets = _validate_and_resolve_fetch_url(f"{scheme}://{host_fmt}:{int(self.port)}/")
-        if self._pinned_addrs is not None:
-            self._pinned_addrs[key] = targets
-        return targets
 
     def connect(self) -> None:
         if getattr(self, "_tunnel_host", None):
             raise ValueError("HTTP proxy tunneling is disabled for WebFetchTool.")
-        targets = self._resolve_pinned_targets("http")
         self.sock = _connect_pinned_socket(
-            targets,
-            timeout=self.timeout,
-            source_address=self.source_address,
+            self._resolve_pinned_targets("http"), timeout=self.timeout, source_address=self.source_address
         )
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection connecting to validated pinned IPs while preserving TLS SNI."""
-
+class _PinnedHTTPSConnection(_PinnedConnectionMixin, http.client.HTTPSConnection):
     def __init__(self, host, port=None, *args, pinned_addrs: _PinnedAddrMap | None = None, **kwargs):
         self._pinned_addrs = pinned_addrs
         super().__init__(host, port, *args, **kwargs)
 
-    def _resolve_pinned_targets(self, scheme: str) -> list[_PinnedTarget]:
-        key = (self.host.lower(), int(self.port))
-        if self._pinned_addrs is not None and key in self._pinned_addrs:
-            return self._pinned_addrs[key]
-        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
-        _, _, targets = _validate_and_resolve_fetch_url(f"{scheme}://{host_fmt}:{int(self.port)}/")
-        if self._pinned_addrs is not None:
-            self._pinned_addrs[key] = targets
-        return targets
-
     def connect(self) -> None:
         if getattr(self, "_tunnel_host", None):
             raise ValueError("HTTPS proxy tunneling is disabled for WebFetchTool.")
-        targets = self._resolve_pinned_targets("https")
         raw_sock = _connect_pinned_socket(
-            targets,
-            timeout=self.timeout,
-            source_address=self.source_address,
+            self._resolve_pinned_targets("https"), timeout=self.timeout, source_address=self.source_address
         )
         try:
             self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
@@ -256,8 +214,6 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
-    """urllib HTTP handler using :class:`_PinnedHTTPConnection`."""
-
     def __init__(self, pinned_addrs: _PinnedAddrMap, debuglevel: int = 0):
         super().__init__(debuglevel=debuglevel)
         self._pinned_addrs = pinned_addrs
@@ -267,23 +223,15 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
-    """urllib HTTPS handler using :class:`_PinnedHTTPSConnection`."""
-
     def __init__(self, pinned_addrs: _PinnedAddrMap, debuglevel: int = 0, context=None):
         super().__init__(debuglevel=debuglevel, context=context)
         self._pinned_addrs = pinned_addrs
 
     def https_open(self, req):
-        return self.do_open(
-            partial(_PinnedHTTPSConnection, pinned_addrs=self._pinned_addrs),
-            req,
-            context=self._context,
-        )
+        return self.do_open(partial(_PinnedHTTPSConnection, pinned_addrs=self._pinned_addrs), req, context=self._context)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Redirect handler that re-validates and pins every redirect target against SSRF rules."""
-
     def __init__(self, pinned_addrs: _PinnedAddrMap | None = None):
         super().__init__()
         self._pinned_addrs = pinned_addrs
@@ -295,24 +243,9 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             self._pinned_addrs[host_port] = targets
         return super().redirect_request(req, fp, code, msg, headers, target)
 
-_TYPE_MAP: dict[type, str] = {
-    str: "string",
-    int: "integer",
-    float: "number",
-    bool: "boolean",
-    list: "array",
-    dict: "object",
-    type(None): "null",
-    tuple: "array",
-    set: "array",
-    bytes: "string",
-}
-
 
 def _annotation_to_schema(annotation: tp.Any) -> dict[str, tp.Any]:
-    """Translate Python annotations into valid, recursively typed JSON Schema."""
-    origin = get_origin(annotation)
-    args = get_args(annotation)
+    origin, args = get_origin(annotation), get_args(annotation)
     if origin in (Union, types.UnionType):
         return {"anyOf": [_annotation_to_schema(arg) for arg in args]}
     if origin is tp.Annotated:
@@ -324,33 +257,18 @@ def _annotation_to_schema(annotation: tp.Any) -> dict[str, tp.Any]:
         if args:
             if origin is tuple and len(args) > 1 and args[-1] is not Ellipsis:
                 schema.update(
-                    prefixItems=[_annotation_to_schema(arg) for arg in args], minItems=len(args), maxItems=len(args)
+                    prefixItems=[_annotation_to_schema(a) for a in args], minItems=len(args), maxItems=len(args)
                 )
             else:
                 schema["items"] = _annotation_to_schema(args[0])
         return schema
     if origin is dict:
         return {"type": "object", "additionalProperties": _annotation_to_schema(args[1])} if args else {"type": "object"}
-    if annotation in _TYPE_MAP:
-        return {"type": _TYPE_MAP[annotation]}
-    # Unknown classes and Any have no inferred JSON constraint. Never emit a
-    # Python class name as a JSON Schema type.
-    return {}
+    return {"type": _TYPE_MAP[annotation]} if annotation in _TYPE_MAP else {}
 
 
 def function_to_json(func: tp.Callable) -> dict[str, tp.Any]:
-    """Extract an OpenAI function schema from annotations and the docstring.
-
-    Args:
-        func: Callable to inspect. Its ``__tool_schema__`` override, if
-            present, takes precedence over signature and docstring extraction.
-
-    Returns:
-        Function schema with name, description, properties and required keys.
-
-    Raises:
-        ValueError: If the signature cannot be extracted.
-    """
+    """Extract an OpenAI function schema from annotations and the docstring."""
     if hasattr(func, "__tool_schema__"):
         schema = func.__tool_schema__
         return {
@@ -358,32 +276,21 @@ def function_to_json(func: tp.Callable) -> dict[str, tp.Any]:
             "function": {
                 "name": schema.get("name", getattr(func, "__name__", "unknown")),
                 "description": schema.get("description", func.__doc__ or ""),
-                "parameters": schema.get(
-                    "parameters",
-                    {"type": "object", "properties": {}, "required": []},
-                ),
+                "parameters": schema.get("parameters", {"type": "object", "properties": {}, "required": []}),
             },
         }
-
     try:
         signature = inspect.signature(func)
     except (ValueError, TypeError) as e:
-        fn_name = getattr(func, "__name__", repr(func))
-        raise ValueError(f"Failed to get signature for {fn_name}: {e}") from e
-
+        raise ValueError(f"Failed to get signature for {getattr(func, '__name__', repr(func))}: {e}") from e
     try:
         type_hints = tp.get_type_hints(func)
     except (NameError, TypeError, AttributeError):
-        # Gracefully fall back when forward references (e.g. under
-        # `from __future__ import annotations` or local types) cannot be resolved.
-        type_hints = {}
-        globalns = getattr(func, "__globals__", None) or {}
+        type_hints, globalns = {}, getattr(func, "__globals__", None) or {}
         for pname, param in signature.parameters.items():
             ann = param.annotation
             if isinstance(ann, str):
-                resolved = _BUILTIN_TYPE_NAMES.get(ann.strip())
-                if resolved is None and ann.strip() in globalns:
-                    resolved = globalns[ann.strip()]
+                resolved = _BUILTIN_TYPE_NAMES.get(ann.strip()) or globalns.get(ann.strip())
                 if resolved is not None:
                     type_hints[pname] = resolved
             elif ann is not inspect.Parameter.empty:
@@ -391,28 +298,25 @@ def function_to_json(func: tp.Callable) -> dict[str, tp.Any]:
 
     docstring = func.__doc__ or ""
     first_line = docstring.strip().split("\n")[0] if docstring.strip() else ""
-    param_descriptions: dict[str, str] = {}
-    param_pattern = r"(\w+)(?:\s*\([^)]+\))?\s*:\s*(.+?)(?=\n\s*\w+(?:\s*\([^)]+\))?\s*:|$)"
-    for param_name, description in re.findall(param_pattern, docstring, re.DOTALL | re.MULTILINE):
-        param_descriptions[param_name.strip()] = description.strip()
-
+    param_descriptions = {
+        k.strip(): v.strip()
+        for k, v in re.findall(
+            r"(\w+)(?:\s*\([^)]+\))?\s*:\s*(.+?)(?=\n\s*\w+(?:\s*\([^)]+\))?\s*:|$)", docstring, re.DOTALL | re.MULTILINE
+        )
+    }
     parameters: dict[str, dict[str, tp.Any]] = {}
     required: list[str] = []
     for param in signature.parameters.values():
-        if param.name == "self" or param.kind in (
-            inspect.Parameter.VAR_POSITIONAL,
-            inspect.Parameter.VAR_KEYWORD,
-        ):
+        if param.name == "self" or param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
-        param_info: dict[str, tp.Any] = {"type": "string"}
-        annotation = type_hints.get(param.name, param.annotation)
-        if annotation != inspect.Parameter.empty:
-            param_info = _annotation_to_schema(annotation)
+        ann = type_hints.get(param.name, param.annotation)
+        pinfo: dict[str, tp.Any] = _annotation_to_schema(ann) if ann != inspect.Parameter.empty else {"type": "string"}
         if param.name in param_descriptions:
-            param_info["description"] = param_descriptions[param.name]
-        parameters[param.name] = param_info
+            pinfo["description"] = param_descriptions[param.name]
+        parameters[param.name] = pinfo
         if param.default == inspect.Parameter.empty:
             required.append(param.name)
+
     fn_name = getattr(func, "__name__", "unknown")
     if fn_name == "call":
         fn_name = getattr(getattr(func, "__self__", None), "name", fn_name)
@@ -433,7 +337,6 @@ def register_tool(name: str) -> tp.Callable[[type[Tool]], type[Tool]]:
     """Register a tool class under a dispatch name and return it unchanged."""
 
     def decorator(cls: type[Tool]) -> type[Tool]:
-        """Register the decorated class in the shared registry."""
         _TOOL_REGISTRY[name] = cls
         return cls
 
@@ -441,19 +344,14 @@ def register_tool(name: str) -> tp.Callable[[type[Tool]], type[Tool]]:
 
 
 def make_tool(name: str, **kwargs: tp.Any) -> Tool:
-    """Instantiate a registered tool, forwarding constructor kwargs.
-
-    Raises:
-        KeyError: If the name is not registered.
-    """
+    """Instantiate a registered tool, forwarding constructor kwargs."""
     if name not in _TOOL_REGISTRY:
-        available = ", ".join(sorted(_TOOL_REGISTRY.keys()))
-        raise KeyError(f"Tool '{name}' not found. Available tools: {available}")
+        raise KeyError(f"Tool '{name}' not found. Available tools: {', '.join(sorted(_TOOL_REGISTRY.keys()))}")
     return _TOOL_REGISTRY[name](**kwargs)
 
 
 def list_tools() -> list[str]:
-    """Return all registered names in sorted order."""
+    """Return all registered tool names in sorted order."""
     return sorted(_TOOL_REGISTRY.keys())
 
 
@@ -465,23 +363,15 @@ class Tool(abc.ABC):
         """Execute tool-specific arguments and return a text observation."""
 
     def clone_for_episode(self) -> Tool:
-        """Create an episode-owned tool, preserving configuration, not live state.
-
-        Override this for tools with non-copyable resources such as clients or
-        locks. Stateful tools should also override ``reset_episode`` so reusing
-        an environment starts a fresh episode without affecting other members.
-        """
         tool = copy.deepcopy(self)
         tool.reset_episode()
         return tool
 
     def reset_episode(self) -> None:
-        """Clear episode-local state; stateless tools need no reset."""
         return None
 
     @property
     def name(self) -> str:
-        """Return the registered name or derive one from the class name."""
         for reg_name, cls in _TOOL_REGISTRY.items():
             if cls is type(self):
                 return reg_name
@@ -489,48 +379,56 @@ class Tool(abc.ABC):
         return cls_name.lower().removesuffix("tool") or cls_name.lower()
 
     def normalize_arguments(self, arguments: str) -> dict[str, tp.Any]:
-        """Convert JSON objects, scalars, or legacy raw text to keyword arguments."""
         first_param = next(iter(inspect.signature(self.call).parameters), None)
         try:
             parsed = json.loads(arguments)
         except json.JSONDecodeError:
             parsed = arguments
-        if isinstance(parsed, dict):
-            return parsed
-        return {first_param: parsed} if first_param else {}
+        return parsed if isinstance(parsed, dict) else ({first_param: parsed} if first_param else {})
 
     def execute(self, arguments: str) -> str:
-        """Parse JSON arguments, with raw-string fallback, and invoke ``call``."""
         return self.call(**self.normalize_arguments(arguments))
 
     def schema(self) -> dict[str, tp.Any]:
-        """Return the full OpenAI schema using this tool's dispatch name."""
         result = function_to_json(self.call)
         result["function"]["name"] = self.name
         return result
 
     @property
     def chat_schema(self) -> dict[str, tp.Any]:
-        """Return the bare function schema accepted by HF chat templates."""
         return self.schema()["function"]
 
 
-@register_tool("python_code")
-class PythonCodeTool(Tool):
-    """Execute Python in a resource-limited, timed, out-of-process sandbox."""
+class _SandboxedTool(Tool):
+    """Base class for tools backed by an out-of-process :class:`Sandbox`."""
 
-    def __init__(self, timeout: float = 10.0, max_output_length: int = 4096, use_jail: str = "auto"):
-        """Configure the wall-clock timeout, captured output length, and jail policy."""
+    def _init_sandbox(
+        self, timeout: float, max_output_length: int, use_jail: str, *, memory_mb: int | None = None
+    ) -> None:
         from .sandbox import Sandbox
 
         self._timeout = timeout
         self._max_output_length = max(0, int(max_output_length))
         self._use_jail = use_jail
-        self._sandbox = Sandbox(
-            timeout=self._timeout,
-            max_output=self._max_output_length + 1,
-            use_jail=self._use_jail,
+        kw: dict[str, tp.Any] = {"timeout": timeout, "max_output": self._max_output_length + 1, "use_jail": use_jail}
+        if memory_mb is not None:
+            kw["memory_mb"] = memory_mb
+        self._sandbox = Sandbox(**kw)
+
+    def _truncate(self, output: str) -> str:
+        return (
+            output[: self._max_output_length] + "\n... (output truncated)"
+            if len(output) > self._max_output_length
+            else output
         )
+
+
+@register_tool("python_code")
+class PythonCodeTool(_SandboxedTool):
+    """Execute Python in a resource-limited, timed, out-of-process sandbox."""
+
+    def __init__(self, timeout: float = 10.0, max_output_length: int = 4096, use_jail: str = "auto"):
+        self._init_sandbox(timeout, max_output_length, use_jail)
 
     def call(self, code: str) -> str:
         """Execute a Python code snippet and return everything printed to stdout/stderr. Use print() to produce output. You have access to the full Python standard library including math, json, re, itertools, collections, fractions, decimal, statistics, etc. For example: 'import math; print(math.factorial(10))' or 'print(sum(range(1, 101)))'.
@@ -540,33 +438,24 @@ class PythonCodeTool(Tool):
         if not isinstance(code, str):
             return "Error: code must be a string."
         res = self._sandbox.run_python(code)
-        output = res.stdout
-        if res.stderr:
-            output += ("\n" if output else "") + res.stderr
+        output = res.stdout + (("\n" if res.stdout else "") + res.stderr if res.stderr else "")
         if res.timed_out:
             output += f"\nError: code execution timed out after {self._timeout}s"
-        if len(output) > self._max_output_length:
-            output = output[: self._max_output_length] + "\n... (output truncated)"
-        return output or "(no output)"
+        return self._truncate(output) or "(no output)"
 
 
 @register_tool("calculator")
-class CalculatorTool(Tool):
+class CalculatorTool(_SandboxedTool):
     """Evaluate arithmetic and math functions inside a bounded child process."""
 
-    def __init__(self, timeout: float = 2.0, max_output_length: int = 4096, use_jail: str = "auto"):
-        """Configure resource limits without restricting supported math functions."""
-        from .sandbox import Sandbox
+    _MATH_NAMES = tuple(
+        "sqrt sin cos tan asin acos atan atan2 log log2 log10 exp ceil floor factorial gcd lcm comb perm "
+        "degrees radians hypot isqrt pi e tau inf nan".split()
+    )
+    _BASE_NAMES = tuple("abs round min max pow sum len range int float bool True False".split())
 
-        self._timeout = timeout
-        self._max_output_length = max(0, int(max_output_length))
-        self._use_jail = use_jail
-        self._sandbox = Sandbox(
-            timeout=self._timeout,
-            memory_mb=256,
-            max_output=self._max_output_length + 1,
-            use_jail=self._use_jail,
-        )
+    def __init__(self, timeout: float = 2.0, max_output_length: int = 4096, use_jail: str = "auto"):
+        self._init_sandbox(timeout, max_output_length, use_jail, memory_mb=256)
 
     def call(self, expression: str) -> str:
         """Evaluate a mathematical expression and return the numeric result. Supports all standard arithmetic (+, -, *, /, //, %, **), comparisons, and math functions: abs, round, min, max, pow, sqrt, sin, cos, tan, asin, acos, atan, atan2, log, log2, log10, exp, ceil, floor, factorial, gcd, lcm, comb, perm, degrees, radians, hypot, isqrt. Constants: pi, e, tau, inf, nan.
@@ -575,99 +464,32 @@ class CalculatorTool(Tool):
         """
         if not isinstance(expression, str):
             return "Error: expression must be a string."
-
-        allowed_names: dict[str, tp.Any] = {
-            "abs": abs,
-            "round": round,
-            "min": min,
-            "max": max,
-            "pow": pow,
-            "sum": sum,
-            "len": len,
-            "range": range,
-            "int": int,
-            "float": float,
-            "bool": bool,
-            "True": True,
-            "False": False,
-        }
-        for name in (
-            "sqrt",
-            "sin",
-            "cos",
-            "tan",
-            "asin",
-            "acos",
-            "atan",
-            "atan2",
-            "log",
-            "log2",
-            "log10",
-            "exp",
-            "ceil",
-            "floor",
-            "factorial",
-            "gcd",
-            "lcm",
-            "comb",
-            "perm",
-            "degrees",
-            "radians",
-            "hypot",
-            "isqrt",
-            "pi",
-            "e",
-            "tau",
-            "inf",
-            "nan",
-        ):
-            if hasattr(math, name):
-                allowed_names[name] = getattr(math, name)
-
+        names = [*self._BASE_NAMES, *(n for n in self._MATH_NAMES if hasattr(math, n))]
         code = (
             "import ast, builtins, math\n"
-            f"expression = {expression!r}\n"
-            "tree = ast.parse(expression, mode='eval')\n"
+            f"tree = ast.parse({expression!r}, mode='eval')\n"
             "if any(isinstance(node, ast.Attribute) for node in ast.walk(tree)):\n"
             "    raise ValueError('Attribute access is not allowed')\n"
-            f"names = {list(allowed_names)!r}\n"
-            "allowed = {name: getattr(math, name, getattr(builtins, name, None)) for name in names}\n"
+            f"allowed = {{n: getattr(math, n, getattr(builtins, n, None)) for n in {names!r}}}\n"
             "print(eval(compile(tree, '<calculator>', 'eval'), {'__builtins__': {}}, allowed))\n"
         )
-        result = self._sandbox.run_python(code)
-        if result.timed_out:
+        res = self._sandbox.run_python(code)
+        if res.timed_out:
             return f"Error: calculation timed out after {self._timeout}s"
-        if not result.ok:
-            return f"Error: {result.stderr.strip() or f'calculator exited with code {result.returncode}'}"
-        output = result.stdout.strip()
-        if len(output) > self._max_output_length:
-            return output[: self._max_output_length] + "\n... (output truncated)"
-        return output
+        if not res.ok:
+            return f"Error: {res.stderr.strip() or f'calculator exited with code {res.returncode}'}"
+        return self._truncate(res.stdout.strip())
 
 
 @register_tool("bash")
-class BashTool(Tool):
+class BashTool(_SandboxedTool):
     """Run shell commands, including pipes and redirects, in a timed sandbox."""
 
     def __init__(
-        self,
-        timeout: float = 30.0,
-        max_output_length: int = 8192,
-        shell: str = "/bin/bash",
-        use_jail: str = "auto",
+        self, timeout: float = 30.0, max_output_length: int = 8192, shell: str = "/bin/bash", use_jail: str = "auto"
     ):
-        """Configure wall-clock timeout, captured output length, shell, and jail policy."""
-        from .sandbox import Sandbox
-
-        self._timeout = timeout
-        self._max_output_length = max(0, int(max_output_length))
         self._shell = shell
-        self._use_jail = use_jail
-        self._sandbox = Sandbox(
-            timeout=self._timeout,
-            max_output=self._max_output_length + 1,
-            use_jail=self._use_jail,
-        )
+        self._init_sandbox(timeout, max_output_length, use_jail)
 
     def call(self, command: str) -> str:
         """Run a bash shell command and return its stdout and stderr output. Supports pipes, redirects, environment variables, and all standard Unix utilities (grep, awk, sed, curl, find, etc.).
@@ -680,33 +502,18 @@ class BashTool(Tool):
         if res.timed_out:
             output = f"Error: command timed out after {self._timeout}s"
         else:
-            output = res.stdout
-            if res.stderr:
-                output += f"\n[stderr]\n{res.stderr}"
+            output = res.stdout + (f"\n[stderr]\n{res.stderr}" if res.stderr else "")
             if res.returncode not in (0, None):
                 output += f"\n[exit code: {res.returncode}]"
-        if len(output) > self._max_output_length:
-            output = output[: self._max_output_length] + "\n... (output truncated)"
-        return output or "(no output)"
+        return self._truncate(output) or "(no output)"
 
 
 @register_tool("regex")
-class RegexTool(Tool):
+class RegexTool(_SandboxedTool):
     """Extract full Python regular-expression matches in a bounded child process."""
 
     def __init__(self, timeout: float = 2.0, max_output_length: int = 4096, use_jail: str = "auto"):
-        """Configure the matching deadline, maximum returned output length, and jail policy."""
-        from .sandbox import Sandbox
-
-        self._timeout = timeout
-        self._max_output_length = max(0, int(max_output_length))
-        self._use_jail = use_jail
-        self._sandbox = Sandbox(
-            timeout=self._timeout,
-            memory_mb=256,
-            max_output=self._max_output_length + 1,
-            use_jail=self._use_jail,
-        )
+        self._init_sandbox(timeout, max_output_length, use_jail, memory_mb=256)
 
     def call(self, pattern: str, text: str) -> str:
         """Search text with a Python regular expression and return all matches as a JSON array. Uses re.findall(), so if the pattern contains capture groups, only the captured portions are returned. Supports the full Python regex syntax including lookaheads, named groups, etc.
@@ -716,25 +523,18 @@ class RegexTool(Tool):
         """
         if not isinstance(pattern, str) or not isinstance(text, str):
             return "Regex error: pattern and text must be strings."
-
         code = (
-            "import json, re, sys\n"
-            "pattern, text = json.load(sys.stdin)\n"
-            "try:\n"
-            "    matches = re.findall(pattern, text)\n"
-            "    print(json.dumps(matches, ensure_ascii=False) if matches else 'No matches found.')\n"
-            "except re.error as exc:\n"
-            "    print(f'Regex error: {exc}')\n"
+            "import json, re, sys\npattern, text = json.load(sys.stdin)\n"
+            "try:\n    m = re.findall(pattern, text)\n"
+            "    print(json.dumps(m, ensure_ascii=False) if m else 'No matches found.')\n"
+            "except re.error as exc:\n    print(f'Regex error: {exc}')\n"
         )
-        result = self._sandbox.run_python(code, stdin=json.dumps([pattern, text]))
-        if result.timed_out:
+        res = self._sandbox.run_python(code, stdin=json.dumps([pattern, text]))
+        if res.timed_out:
             return f"Regex error: matching timed out after {self._timeout}s"
-        if not result.ok:
-            return f"Regex error: {result.stderr.strip() or f'matcher exited with code {result.returncode}'}"
-        output = result.stdout.strip()
-        if len(output) > self._max_output_length:
-            return output[: self._max_output_length] + "\n... (output truncated)"
-        return output
+        if not res.ok:
+            return f"Regex error: {res.stderr.strip() or f'matcher exited with code {res.returncode}'}"
+        return self._truncate(res.stdout.strip())
 
 
 @register_tool("json_processor")
@@ -742,14 +542,11 @@ class JSONProcessorTool(Tool):
     """Parse JSON, list object keys, and query nested values by dotted paths."""
 
     def __init__(self, max_input_length: int = 1_048_576, max_output_length: int = 16384):
-        """Configure maximum input and output character sizes."""
         self._max_input_length = max(1, int(max_input_length))
         self._max_output_length = max(1, int(max_output_length))
 
     def _cap_output(self, text: str) -> str:
-        if len(text) > self._max_output_length:
-            return text[: self._max_output_length] + "\n... (truncated)"
-        return text
+        return text[: self._max_output_length] + "\n... (truncated)" if len(text) > self._max_output_length else text
 
     def call(self, operation: str, data: str, path: str = "") -> str:
         """Process JSON data. Three operations are available: 'parse' validates and pretty-prints the JSON; 'query' extracts a nested value by dot-separated key path (use numeric indices for arrays, e.g. 'results.0.name'); 'keys' lists all top-level keys of a JSON object.
@@ -779,40 +576,38 @@ class JSONProcessorTool(Tool):
             if len(serialized) > self._max_input_length:
                 return f"Error: JSON input exceeds maximum allowed size of {self._max_input_length} characters."
             parsed = data
-
         if operation == "parse":
             try:
                 return self._cap_output(json.dumps(parsed, indent=2, ensure_ascii=False))
             except (TypeError, ValueError, RecursionError) as e:
                 return f"JSON serialization error: {e}"
-        elif operation == "keys":
-            if isinstance(parsed, dict):
-                return self._cap_output(json.dumps(list(parsed.keys()), ensure_ascii=False))
-            return "Error: data is not a JSON object."
-        elif operation == "query":
+        if operation == "keys":
+            return (
+                self._cap_output(json.dumps(list(parsed.keys()), ensure_ascii=False))
+                if isinstance(parsed, dict)
+                else "Error: data is not a JSON object."
+            )
+        if operation == "query":
             return self._cap_output(self._query(parsed, path))
-        else:
-            return f"Unknown operation: {operation}. Use 'parse', 'query', or 'keys'."
+        return f"Unknown operation: {operation}. Use 'parse', 'query', or 'keys'."
 
     @staticmethod
     def _query(data: tp.Any, path: str) -> str:
-        """Walk object keys/list indices and return the selected JSON subtree."""
-        keys = path.split(".") if path else []
-        current = data
-        for key in keys:
-            if isinstance(current, dict) and key in current:
-                current = current[key]
-            elif isinstance(current, list):
+        cur = data
+        for key in path.split(".") if path else []:
+            if isinstance(cur, dict) and key in cur:
+                cur = cur[key]
+            elif isinstance(cur, list):
                 try:
-                    current = current[int(key)]
+                    cur = cur[int(key)]
                 except (ValueError, IndexError):
-                    return f"Error: invalid index '{key}' for list of length {len(current)}."
+                    return f"Error: invalid index '{key}' for list of length {len(cur)}."
             else:
                 return f"Error: key '{key}' not found."
-        if isinstance(current, str):
-            return current
+        if isinstance(cur, str):
+            return cur
         try:
-            return json.dumps(current, indent=2, ensure_ascii=False)
+            return json.dumps(cur, indent=2, ensure_ascii=False)
         except (TypeError, ValueError, RecursionError) as e:
             return f"JSON serialization error: {e}"
 
@@ -822,12 +617,9 @@ class WikipediaTool(Tool):
     """Look up Wikipedia summaries in a configurable language."""
 
     def __init__(self, language: str = "en", max_length: int = 4096, max_bytes: int = 1_048_576):
-        """Configure the API language, response character limit, and max download bytes."""
         if not isinstance(language, str) or not _WIKIPEDIA_LANG_RE.fullmatch(language):
             raise ValueError(f"Invalid Wikipedia language code: {language!r}.")
-        self._language = language
-        self._max_length = max(1, int(max_length))
-        self._max_bytes = max(1, int(max_bytes))
+        self._language, self._max_length, self._max_bytes = language, max(1, int(max_length)), max(1, int(max_bytes))
 
     def call(self, query: str) -> str:
         """Look up a topic on Wikipedia and return a summary of the article. Returns the article title and the first few paragraphs (the extract). Useful for factual questions about people, places, events, science, history, etc.
@@ -836,21 +628,17 @@ class WikipediaTool(Tool):
         """
         if not isinstance(query, str) or not query.strip():
             return "Wikipedia lookup failed: query must be a non-empty string."
-
         url = f"https://{self._language}.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(query, safe='')}"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "EasyDeL-AgenticTool/1.0"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(
+                urllib.request.Request(url, headers={"User-Agent": "EasyDeL-AgenticTool/1.0"}), timeout=10
+            ) as resp:
                 raw = resp.read(self._max_bytes + 1)
             if len(raw) > self._max_bytes:
                 return f"Wikipedia lookup failed: response exceeded maximum size limit ({self._max_bytes} bytes)."
             data = json.loads(raw.decode("utf-8", errors="replace"))
-            title = data.get("title", query)
-            extract = data.get("extract", "No summary available.")
-            result = f"# {title}\n\n{extract}"
-            if len(result) > self._max_length:
-                result = result[: self._max_length] + "\n... (truncated)"
-            return result
+            result = f"# {data.get('title', query)}\n\n{data.get('extract', 'No summary available.')}"
+            return result[: self._max_length] + "\n... (truncated)" if len(result) > self._max_length else result
         except Exception as e:
             return f"Wikipedia lookup failed: {type(e).__name__}: {e}"
 
@@ -860,10 +648,7 @@ class WebFetchTool(Tool):
     """Fetch HTTP(S) content with SSRF protection and strip scripts, styles, and HTML markup."""
 
     def __init__(self, timeout: float = 15.0, max_length: int = 8192, max_bytes: int = 1_048_576):
-        """Configure the HTTP timeout, response character limit, and max download bytes."""
-        self._timeout = timeout
-        self._max_length = max(1, int(max_length))
-        self._max_bytes = max(1, int(max_bytes))
+        self._timeout, self._max_length, self._max_bytes = timeout, max(1, int(max_length)), max(1, int(max_bytes))
 
     def call(self, url: str) -> str:
         """Fetch a URL via HTTP GET and return the page content as plain text with HTML tags stripped. Useful for reading web pages, API endpoints that return HTML, documentation pages, etc.
@@ -872,28 +657,25 @@ class WebFetchTool(Tool):
         """
         try:
             _, host_port, targets = _validate_and_resolve_fetch_url(url)
-            pinned_addrs: _PinnedAddrMap = {host_port: targets}
-            req = urllib.request.Request(url, headers={"User-Agent": "EasyDeL-AgenticTool/1.0"})
+            pinned: _PinnedAddrMap = {host_port: targets}
             opener = urllib.request.build_opener(
                 urllib.request.ProxyHandler({}),
-                _PinnedHTTPHandler(pinned_addrs),
-                _PinnedHTTPSHandler(pinned_addrs),
-                _SafeRedirectHandler(pinned_addrs),
+                _PinnedHTTPHandler(pinned),
+                _PinnedHTTPSHandler(pinned),
+                _SafeRedirectHandler(pinned),
             )
-            with opener.open(req, timeout=self._timeout) as resp:
+            with opener.open(
+                urllib.request.Request(url, headers={"User-Agent": "EasyDeL-AgenticTool/1.0"}), timeout=self._timeout
+            ) as resp:
                 raw = resp.read(self._max_bytes + 1)
-            truncated_bytes = len(raw) > self._max_bytes
-            if truncated_bytes:
-                raw = raw[: self._max_bytes]
-            content = raw.decode("utf-8", errors="replace")
-            content = re.sub(r"<script[^>]*>.*?</script>", "", content, flags=re.DOTALL)
-            content = re.sub(r"<style[^>]*>.*?</style>", "", content, flags=re.DOTALL)
-            content = re.sub(r"<[^>]+>", " ", content)
-            content = re.sub(r"\s+", " ", content).strip()
+            truncated = len(raw) > self._max_bytes
+            content = raw[: self._max_bytes].decode("utf-8", errors="replace")
+            content = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", "", content, flags=re.DOTALL)
+            content = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", content)).strip()
             if len(content) > self._max_length:
-                content = content[: self._max_length] + "\n... (truncated)"
-            elif truncated_bytes:
-                content = (content or "(empty page)") + "\n... (truncated)"
+                return content[: self._max_length] + "\n... (truncated)"
+            if truncated:
+                return (content or "(empty page)") + "\n... (truncated)"
             return content or "(empty page)"
         except ValueError as e:
             return f"Error: {e}"
@@ -906,23 +688,14 @@ class FileReadTool(Tool):
     """Read local regular text files restricted to explicit allowed directories."""
 
     def __init__(self, allowed_dirs: tp.Sequence[str] | None = None, max_length: int = 16384):
-        """Configure explicit allowed directories and read limit.
-
-        Raises:
-            ValueError: If ``allowed_dirs`` is missing, empty, or a bare string.
-        """
         if allowed_dirs is None or isinstance(allowed_dirs, (str, bytes)):
             raise ValueError(
-                "FileReadTool requires an explicit non-empty sequence of `allowed_dirs` "
-                "to prevent unrestricted host file reads."
+                "FileReadTool requires an explicit non-empty sequence of `allowed_dirs` to prevent unrestricted host file reads."
             )
         roots = [os.path.realpath(os.path.expanduser(str(d))) for d in allowed_dirs if str(d).strip()]
         if not roots:
-            raise ValueError(
-                "FileReadTool requires at least one non-empty directory path in `allowed_dirs`."
-            )
-        self._allowed_dirs = roots
-        self._max_length = max(1, int(max_length))
+            raise ValueError("FileReadTool requires at least one non-empty directory path in `allowed_dirs`.")
+        self._allowed_dirs, self._max_length = roots, max(1, int(max_length))
 
     def call(self, path: str) -> str:
         """Read and return the contents of a local file. Supports any text file format. Tilde (~) is expanded to the home directory.
@@ -932,38 +705,31 @@ class FileReadTool(Tool):
         if not isinstance(path, str) or not path.strip():
             return "Error: path must be a non-empty string."
         try:
-            expanded = os.path.expanduser(path)
-            resolved_path = os.path.realpath(expanded)
+            resolved = os.path.realpath(os.path.expanduser(path))
         except (ValueError, OSError) as e:
             return f"Error: invalid path '{path}': {e}"
-
         allowed = False
         for root in self._allowed_dirs:
             try:
-                if os.path.commonpath((resolved_path, root)) == root:
+                if os.path.commonpath((resolved, root)) == root:
                     allowed = True
                     break
             except ValueError:
                 continue
         if not allowed:
             return f"Error: path '{path}' is outside allowed directories."
-
         try:
-            open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-            fd = os.open(resolved_path, open_flags)
+            fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
             try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
                     return f"Error: path '{path}' is not a regular file."
                 with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
-                    fd = -1  # ownership transferred to file object
+                    fd = -1
                     content = f.read(self._max_length + 1)
             finally:
                 if fd >= 0:
                     os.close(fd)
-            if len(content) > self._max_length:
-                content = content[: self._max_length] + "\n... (truncated)"
-            return content
+            return content[: self._max_length] + "\n... (truncated)" if len(content) > self._max_length else content
         except Exception as e:
             return f"Error reading file: {type(e).__name__}: {e}"
 
@@ -973,36 +739,41 @@ class UnitConverterTool(Tool):
     """Convert length, weight, temperature, and volume units."""
 
     _CONVERSIONS: tp.ClassVar[dict[tuple[str, str], tp.Callable[[float], float]]] = {
-        ("km", "mi"): lambda x: x * 0.621371,
-        ("mi", "km"): lambda x: x * 1.60934,
-        ("m", "ft"): lambda x: x * 3.28084,
-        ("ft", "m"): lambda x: x * 0.3048,
-        ("m", "cm"): lambda x: x * 100,
-        ("cm", "m"): lambda x: x / 100,
-        ("m", "km"): lambda x: x / 1000,
-        ("km", "m"): lambda x: x * 1000,
-        ("ft", "in"): lambda x: x * 12,
-        ("in", "ft"): lambda x: x / 12,
-        ("mi", "ft"): lambda x: x * 5280,
-        ("ft", "mi"): lambda x: x / 5280,
-        ("kg", "lb"): lambda x: x * 2.20462,
-        ("lb", "kg"): lambda x: x * 0.453592,
-        ("kg", "g"): lambda x: x * 1000,
-        ("g", "kg"): lambda x: x / 1000,
-        ("lb", "oz"): lambda x: x * 16,
-        ("oz", "lb"): lambda x: x / 16,
+        **{
+            (a, b): (lambda x, f=factor: x * f)
+            for a, b, factor in (
+                ("km", "mi", 0.621371),
+                ("mi", "km", 1.60934),
+                ("m", "ft", 3.28084),
+                ("ft", "m", 0.3048),
+                ("m", "cm", 100.0),
+                ("cm", "m", 0.01),
+                ("m", "km", 0.001),
+                ("km", "m", 1000.0),
+                ("ft", "in", 12.0),
+                ("in", "ft", 1.0 / 12.0),
+                ("mi", "ft", 5280.0),
+                ("ft", "mi", 1.0 / 5280.0),
+                ("kg", "lb", 2.20462),
+                ("lb", "kg", 0.453592),
+                ("kg", "g", 1000.0),
+                ("g", "kg", 0.001),
+                ("lb", "oz", 16.0),
+                ("oz", "lb", 1.0 / 16.0),
+                ("l", "gal", 0.264172),
+                ("gal", "l", 3.78541),
+                ("l", "ml", 1000.0),
+                ("ml", "l", 0.001),
+                ("cm", "in", 0.393701),
+                ("in", "cm", 2.54),
+            )
+        },
         ("c", "f"): lambda x: x * 9 / 5 + 32,
         ("f", "c"): lambda x: (x - 32) * 5 / 9,
         ("c", "k"): lambda x: x + 273.15,
         ("k", "c"): lambda x: x - 273.15,
         ("f", "k"): lambda x: (x - 32) * 5 / 9 + 273.15,
         ("k", "f"): lambda x: (x - 273.15) * 9 / 5 + 32,
-        ("l", "gal"): lambda x: x * 0.264172,
-        ("gal", "l"): lambda x: x * 3.78541,
-        ("l", "ml"): lambda x: x * 1000,
-        ("ml", "l"): lambda x: x / 1000,
-        ("cm", "in"): lambda x: x * 0.393701,
-        ("in", "cm"): lambda x: x * 2.54,
     }
 
     def call(self, value: float, from_unit: str, to_unit: str) -> str:
@@ -1021,27 +792,27 @@ class UnitConverterTool(Tool):
         if isinstance(value, str) and len(value) > 128:
             return "Error: 'value' string is too long."
         try:
-            numeric_value = float(value)
+            num = float(value)
         except (TypeError, ValueError, OverflowError) as e:
             return f"Error: invalid numeric value {value!r}: {e}"
-        if not math.isfinite(numeric_value):
+        if not math.isfinite(num):
             return f"Error: 'value' must be a finite number, got {value!r}."
-
-        from_unit = from_unit.lower().strip()
-        to_unit = to_unit.lower().strip()
-        key = (from_unit, to_unit)
-        if key in self._CONVERSIONS:
+        fu, tu_ = from_unit.lower().strip(), to_unit.lower().strip()
+        if (fu, tu_) in self._CONVERSIONS:
             try:
-                result = self._CONVERSIONS[key](numeric_value)
+                res = self._CONVERSIONS[(fu, tu_)](num)
             except OverflowError as e:
                 return f"Error: numeric overflow during conversion: {e}"
-            if not math.isfinite(result):
-                return "Error: conversion resulted in a non-finite number."
-            return f"{value} {from_unit} = {result:.6g} {to_unit}"
-        if from_unit == to_unit:
-            return f"{value} {from_unit} (no conversion needed)"
-        supported = ", ".join(f"{a}->{b}" for a, b in self._CONVERSIONS)
-        return f"Unsupported conversion: {from_unit} -> {to_unit}. Supported: {supported}"
+            return (
+                f"{value} {fu} = {res:.6g} {tu_}"
+                if math.isfinite(res)
+                else "Error: conversion resulted in a non-finite number."
+            )
+        if fu == tu_:
+            return f"{value} {fu} (no conversion needed)"
+        return (
+            f"Unsupported conversion: {fu} -> {tu_}. Supported: {', '.join(f'{a}->{b}' for a, b in self._CONVERSIONS)}"
+        )
 
 
 @register_tool("notepad")
@@ -1049,12 +820,9 @@ class NotepadTool(Tool):
     """Persistent per-instance scratchpad with write/append/read/clear actions."""
 
     def __init__(self, max_length: int = 65536):
-        """Initialize an empty scratchpad with a bounded character capacity."""
-        self._content: str = ""
-        self._max_length: int = max(1, int(max_length))
+        self._content, self._max_length = "", max(1, int(max_length))
 
     def reset_episode(self) -> None:
-        """Discard this scratchpad's notes at an episode boundary."""
         self._content = ""
 
     def call(self, action: str, text: str = "") -> str:
@@ -1065,28 +833,25 @@ class NotepadTool(Tool):
         """
         if not isinstance(action, str):
             return f"Error: action must be a string, got {type(action).__name__}."
-        if action == "write":
+        if action in ("write", "append"):
             if not isinstance(text, str):
                 return f"Error: text must be a string, got {type(text).__name__}."
-            if len(text) > self._max_length:
-                return f"Error: text exceeds maximum notepad size of {self._max_length} characters."
-            self._content = text
-            return "Notes saved."
-        elif action == "append":
-            if not isinstance(text, str):
-                return f"Error: text must be a string, got {type(text).__name__}."
-            sep_len = 1 if self._content else 0
-            if len(self._content) + sep_len + len(text) > self._max_length:
+            if action == "write":
+                if len(text) > self._max_length:
+                    return f"Error: text exceeds maximum notepad size of {self._max_length} characters."
+                self._content = text
+                return "Notes saved."
+            sep = "\n" if self._content else ""
+            if len(self._content) + len(sep) + len(text) > self._max_length:
                 return f"Error: appending would exceed maximum notepad size of {self._max_length} characters."
-            self._content += ("\n" if self._content else "") + text
+            self._content += sep + text
             return "Notes appended."
-        elif action == "read":
-            return self._content if self._content else "(notepad is empty)"
-        elif action == "clear":
+        if action == "read":
+            return self._content or "(notepad is empty)"
+        if action == "clear":
             self._content = ""
             return "Notes cleared."
-        else:
-            return f"Unknown action: {action}. Use 'write', 'append', 'read', or 'clear'."
+        return f"Unknown action: {action}. Use 'write', 'append', 'read', or 'clear'."
 
 
 @dataclass
@@ -1099,15 +864,12 @@ class FunctionTool(Tool):
 
     @property
     def name(self) -> str:
-        """Return the configured dispatch name."""
         return self.tool_name
 
     def call(self, **kwargs: tp.Any) -> str:
-        """Forward keyword arguments to the wrapped function."""
         return self.func(**kwargs)
 
     def normalize_arguments(self, arguments: str) -> dict[str, tp.Any]:
-        """Normalize against the wrapped function, not ``call(**kwargs)``."""
         try:
             parsed = json.loads(arguments)
         except json.JSONDecodeError:
@@ -1118,11 +880,9 @@ class FunctionTool(Tool):
         return {first_param: parsed} if first_param else {}
 
     def execute(self, arguments: str) -> str:
-        """Parse JSON with raw-string fallback and invoke the wrapped function."""
         return self.func(**self.normalize_arguments(arguments))
 
     def schema(self) -> dict[str, tp.Any]:
-        """Return the explicit override or an automatically extracted schema."""
         if self.tool_schema is not None:
             return self.tool_schema
         result = function_to_json(self.func)

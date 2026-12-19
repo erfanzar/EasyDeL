@@ -12,24 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Family-agnostic loader for DSpark draft models from native ``mtp.*`` safetensors shards (DeepSeek-V4 / V4.1).
-
-Composes the existing conversion pieces instead of a new path:
-
-- keys: a family ``key_normalizer`` (``mtp.N.*`` -> ``stages.N.*``; unowned keys map to ``None``);
-- pre-quantized weights: the bridge's checkpoint quant decoder (block-fp8 dense, MXFP4 routed experts via the
-  ``deepseek_v4_mixed`` adapter), decoded to dense floats;
-- layout: :meth:`StateDictConverter.huggingface_to_easydel` with the draft module's own MoE paths, embedding names and
-  ``reform_param`` rules (expert stacking, 2-D transposes, shared-expert ``gate_up`` fusion interleaved for the
-  config's tensor-parallel size at conversion time);
-- placement: every leaf's ``NamedSharding`` is resolved from the variable metadata of an abstract (``eval_shape``)
-  module, so no random-initialized copy of the draft model is ever materialized on device.
-
-Shards are processed one draft stage at a time, so host memory holds one stage's dense tensors at most. With
-``stage_shards`` the shard files themselves are staged per stage too (only one stage's files on disk at a time).
-Decoding and conversion run with the host CPU as JAX's default device, so only the final per-leaf placement touches
-accelerators.
-"""
+"""Family-agnostic stage-by-stage loader for DSpark draft models from native ``mtp.*`` shards."""
 
 from __future__ import annotations
 
@@ -76,31 +59,7 @@ def load_dspark_model(
     stage_shards: StageShards | None = None,
     scan_keys: tp.Callable[[tp.Sequence[str]], dict[int, list[tuple[str, str]]]] | None = None,
 ) -> tp.Any:
-    """Build a DSpark draft model on ``config.mesh`` holding the weights of native ``mtp.*`` shards.
-
-    Args:
-        config: The backbone config (its mesh and sharding settings are used for placement).
-        shard_paths: Safetensors files containing the ``mtp.*`` tensors (other keys are ignored); ``None`` when
-            ``stage_shards`` provides them.
-        build: Zero-argument constructor of the draft model (called under ``eval_shape``); the model exposes
-            ``num_stages``.
-        key_normalizer: Native ``mtp.N.*`` key -> draft-model parameter name, or ``None`` for unowned keys.
-        quantization_config: The checkpoint's ``quantization_config`` (plus hints such as ``expert_dtype``); ``None``
-            for an unquantized checkpoint.
-        param_dtype: Parameter storage dtype (fp8 / fp4 values decode exactly into bf16).
-        stage_shards: Optional per-stage shard provider (``stage -> context manager of paths``) used instead of
-            ``shard_paths``; each stage's context is exited before the next stage is staged.
-        scan_keys: Optional shard scanner ``paths -> {stage: [(path, key), ...]}``; defaults to
-            :func:`scan_mtp_keys` (native ``mtp.N.*`` keys). Families whose draft layers live elsewhere in the
-            checkpoint (e.g. GLM's ``layers.{num_hidden_layers}.*`` nextn layer) pass their own.
-
-    Returns:
-        The draft model with every parameter loaded and placed on its sharding.
-
-    Raises:
-        ValueError: If the shards miss a draft stage or a parameter, carry an unexpected parameter, or a shape
-            disagrees with the draft model.
-    """
+    """Build a DSpark draft model on ``config.mesh`` and load native ``mtp.*`` shards stage by stage."""
     import torch
     from spectrax import nn
     from spectrax.sharding.partition import named_sharding_for_variable

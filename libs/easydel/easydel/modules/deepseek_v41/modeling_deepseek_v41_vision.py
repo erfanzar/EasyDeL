@@ -12,26 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek-V4.1 vision tower and aligner (reference ``inference/vision.py``).
-
-The ViT embeds ``14 x 14 x 3`` patches with a biased linear layer, runs pre-norm blocks of full bidirectional
-attention (2D rotate-half RoPE over the patch grid) and a SwiGLU MLP, then applies a final RMSNorm. The aligner folds
-``r x r`` neighbouring patch features (channel-major ``(c, kh, kw)`` order, right/bottom zero padding to a multiple of
-``r``) and maps them to the text width with ``w2(gelu(w1(x)))``.
-
-Module/leaf names mirror the released checkpoint exactly (``vision.patch_embed.proj``, ``vision.blocks.N.{norm1, attn.
-wqkv, attn.wo, norm2, mlp.w1, mlp.w2}``, ``vision.norm``, ``aligner.{w1, w2}``), so mapping a native key only needs the
-model prefix.
-
-Image-span token types (``ref_dl/inference/image_processor.py``): every position of a span carries ``image_token_id``
-in ``input_ids`` and is told apart by its type; the span is ``[IMAGE_START] + ([IMAGE] * n_llm_w + [IMAGE_NEW_LINE]) *
-n_llm_h + [IMAGE_END]``.
-
-Attention math is delegated to the shared ``FlexibleAttentionModule`` with the vanilla backend, float32 Q/K/V and
-softmax accumulation, explicit ``head_dim ** -0.5`` scaling, and bidirectional visibility. Long patch sequences retain
-query chunking (each chunk attends to every key). The 2D grid-specific rotate-half RoPE remains local because it assigns
-independent frequency lanes to row and column coordinates.
-"""
+"""DeepSeek-V4.1 vision tower (2D RoPE ViT) and spatial-fold aligner."""
 
 from __future__ import annotations
 
@@ -70,32 +51,13 @@ _ATTN_QUERY_CHUNK = 1024
 
 
 def llm_grid(n_vit_h: int, n_vit_w: int, downsample_ratio: int) -> tuple[int, int]:
-    """Token grid the aligner produces from a ``n_vit_h x n_vit_w`` patch grid (ceil division).
-
-    Args:
-        n_vit_h: Patch rows.
-        n_vit_w: Patch columns.
-        downsample_ratio: Aligner fold size ``r``.
-
-    Returns:
-        ``(n_llm_h, n_llm_w)``.
-    """
+    """Return aligner output token grid ``(n_llm_h, n_llm_w)`` via ceil division."""
     return -(-n_vit_h // downsample_ratio), -(-n_vit_w // downsample_ratio)
 
 
 @functools.lru_cache(maxsize=16)
 def vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float) -> tuple[np.ndarray, np.ndarray]:
-    """2D RoPE tables of the patch grid (reference ``get_vision_cos_sin``), float32 NumPy.
-
-    Args:
-        n_h: Patch rows.
-        n_w: Patch columns.
-        dim: Rotary width (``head_dim // 2``): half is driven by the row index, half by the column index.
-        theta: RoPE base.
-
-    Returns:
-        ``(cos, sin)``, each ``[n_h * n_w, 1, dim]`` in row-major patch order.
-    """
+    """Compute float32 2D RoPE ``(cos, sin)`` tables of shape ``[n_h * n_w, 1, dim]``."""
     inv_freq = 1.0 / (np.float32(theta) ** (np.arange(0, dim, 2, dtype=np.float32) / np.float32(dim)))
     hpos = np.broadcast_to(np.arange(n_h)[:, None], (n_h, n_w))
     wpos = np.broadcast_to(np.arange(n_w)[None, :], (n_h, n_w))
@@ -177,49 +139,27 @@ class DeepseekV41VisionAttention(spx.Module):
         )
 
     def forward(self, hidden_states: Array, cos: Array, sin: Array) -> Array:
-        """Attend over all patches of each image.
-
-        Args:
-            hidden_states: ``[N, P, hidden]``.
-            cos: ``[P, 1, head_dim // 2]`` rotary cosine.
-            sin: ``[P, 1, head_dim // 2]`` rotary sine.
-
-        Returns:
-            ``[N, P, hidden]``.
-        """
+        """Run bidirectional 2D-RoPE patch attention over ``[N, P, hidden]``."""
         n, p, _ = hidden_states.shape
         q, k, v = (t.reshape(n, p, self.num_heads, self.head_dim) for t in jnp.split(self.wqkv(hidden_states), 3, -1))
-        cos_full = jnp.concatenate([cos, cos], axis=-1)
-        sin_full = jnp.concatenate([sin, sin], axis=-1)
+        cos_full, sin_full = jnp.concatenate([cos, cos], axis=-1), jnp.concatenate([sin, sin], axis=-1)
         q = apply_rope_split_half(q, cos_full, sin_full, unsqueeze_dim=None).astype(jnp.float32)
         k = apply_rope_split_half(k, cos_full, sin_full, unsqueeze_dim=None).astype(jnp.float32)
         v = v.astype(jnp.float32)
+        attn_kw = dict(key_states=k, value_states=v, causal=False, precision=self.precision, compute_dtype=jnp.float32)
         if AttentionMechanisms.VANILLA.value in _impl_names(self.attention_performer.impl):
-            chunks = [
-                run_dense_encoder_attention(
-                    self.attention_performer,
-                    query_states=q[:, start : start + _ATTN_QUERY_CHUNK],
-                    key_states=k,
-                    value_states=v,
-                    causal=False,
-                    precision=self.precision,
-                    compute_dtype=jnp.float32,
-                ).attention_outputs
-                for start in range(0, p, _ATTN_QUERY_CHUNK)
-            ]
-            out = jnp.concatenate(chunks, axis=1)
+            out = jnp.concatenate(
+                [
+                    run_dense_encoder_attention(
+                        self.attention_performer, query_states=q[:, s : s + _ATTN_QUERY_CHUNK], **attn_kw
+                    ).attention_outputs
+                    for s in range(0, p, _ATTN_QUERY_CHUNK)
+                ],
+                axis=1,
+            )
         else:
-            out = run_dense_encoder_attention(
-                self.attention_performer,
-                query_states=q,
-                key_states=k,
-                value_states=v,
-                causal=False,
-                precision=self.precision,
-                compute_dtype=jnp.float32,
-            ).attention_outputs
-        out = out.reshape(n, p, -1).astype(hidden_states.dtype)
-        return checkpoint_name(self.wo(out), "attn_output")
+            out = run_dense_encoder_attention(self.attention_performer, query_states=q, **attn_kw).attention_outputs
+        return checkpoint_name(self.wo(out.reshape(n, p, -1).astype(hidden_states.dtype)), "attn_output")
 
 
 class DeepseekV41VisionMLP(spx.Module):
@@ -307,19 +247,7 @@ class DeepseekV41VisionModel(spx.Module):
         )
 
     def forward(self, patches: Array, grid: tuple[int, int]) -> Array:
-        """Encode images that share one patch grid.
-
-        Args:
-            patches: ``[N, P, 3 * patch ** 2]`` (or ``[N, P, 3, patch, patch]``, or ``[P, ...]`` for one image) in
-                row-major patch order, ``P == n_vit_h * n_vit_w``.
-            grid: Static python ints ``(n_vit_h, n_vit_w)``.
-
-        Returns:
-            Patch features ``[N, P, hidden]`` (``[1, P, hidden]`` for an unbatched input).
-
-        Raises:
-            ValueError: If the patch count does not match the grid.
-        """
+        """Encode images sharing patch ``grid = (n_vit_h, n_vit_w)`` into ``[N, P, hidden]``."""
         n_h, n_w = int(grid[0]), int(grid[1])
         if patches.ndim in (2, 4):
             patches = patches[None]
@@ -353,16 +281,7 @@ class DeepseekV41Aligner(spx.Module):
         self.w2 = RowParallelLinear(config.hidden_size, config.hidden_size, **kwargs)
 
     def forward(self, features: Array, grid: tuple[int, int]) -> Array:
-        """Downsample ViT features to LLM tokens.
-
-        Args:
-            features: ``[N, n_vit_h * n_vit_w, C]`` ViT output.
-            grid: Static python ints ``(n_vit_h, n_vit_w)``.
-
-        Returns:
-            ``[N, n_llm_h * n_llm_w, hidden_size]`` in reading order (``F.unfold`` order, channel-major ``(c, kh, kw)``
-            inside each fold, right/bottom zero padding).
-        """
+        """Downsample ViT patch features ``[N, P, C]`` into LLM tokens ``[N, n_llm_h * n_llm_w, D]``."""
         n_h, n_w = int(grid[0]), int(grid[1])
         r = self.downsample_ratio
         n, _, c = features.shape

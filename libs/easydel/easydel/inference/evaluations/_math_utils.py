@@ -22,7 +22,9 @@ import fractions
 import math
 import operator
 import re
+import tempfile
 import typing as tp
+from pathlib import Path
 
 if tp.TYPE_CHECKING:
     from .eval_tracker import EvalTracker
@@ -30,10 +32,7 @@ if tp.TYPE_CHECKING:
 ProgressCallback = tp.Callable[[str, int, int, dict[str, float]], None]
 
 _BOXED_RE = re.compile(r"\\boxed\{")
-_EXACT_ANSWER_RE = re.compile(
-    r"(?:exact\s+answer|final\s+answer|the\s+answer\s+is)\s*(?:is|:)\s*(.+)",
-    re.IGNORECASE,
-)
+_EXACT_ANSWER_RE = re.compile(r"(?:exact\s+answer|final\s+answer|the\s+answer\s+is)\s*(?:is|:)\s*(.+)", re.IGNORECASE)
 _GSM_HASH_RE = re.compile(r"####\s*([^\n]+)")
 _STRICT_MATH_ANSWER_RE = re.compile(r"####\s*(-?[0-9\.\,]+)")
 _NUMBER_TOKEN_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
@@ -53,40 +52,27 @@ _SAFE_BINOPS: dict[type[ast.operator], tp.Callable[[float, float], float]] = {
 _SAFE_UNARYOPS: dict[type[ast.unaryop], tp.Callable[[float], float]] = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 _SAFE_FUNCS: dict[str, tp.Callable[[float], float]] = {"sqrt": math.sqrt, "abs": abs}
 _SAFE_CONSTS: dict[str, float] = {"pi": math.pi, "e": math.e}
+_STRIP_LATEX = (*r"\( \) \[ \] \left \right \, \! \; \: \quad \qquad".split(), "\\ ")
 _LATEX_REPLACEMENTS: tuple[tuple[str, str], ...] = (
-    *(
-        (tok, "")
-        for tok in (
-            "\\(",
-            "\\)",
-            "\\[",
-            "\\]",
-            "\\left",
-            "\\right",
-            "\\,",
-            "\\!",
-            "\\;",
-            "\\:",
-            "\\ ",
-            "\\quad",
-            "\\qquad",
-        )
-    ),
-    ("\\cdot", "*"),
-    ("\\times", "*"),
-    ("×", "*"),
-    ("−", "-"),
-    ("\\%", "%"),
+    *((tok, "") for tok in _STRIP_LATEX),
+    *zip(("\\cdot", "\\times", "×", "−", "\\%"), ("*", "*", "*", "-", "%"), strict=True),
 )
+
+
+def _unwrap_regex(pattern: re.Pattern[str], text: str, limit: int = 4) -> str:
+    for _ in range(limit):
+        if (updated := pattern.sub(r"\1", text)) == text:
+            break
+        text = updated
+    return text
 
 
 def _extract_boxed_at(text: str, pos: int) -> str | None:
     depth, start = 1, pos
     while pos < len(text) and depth > 0:
-        ch = text[pos]
-        if ch == "{":
+        if text[pos] == "{":
             depth += 1
-        elif ch == "}":
+        elif text[pos] == "}":
             depth -= 1
             if depth == 0:
                 return text[start:pos].strip()
@@ -96,9 +82,7 @@ def _extract_boxed_at(text: str, pos: int) -> str | None:
 
 def extract_all_boxed(text: str) -> list[str]:
     """Extract all balanced ``\\boxed{...}`` contents in appearance order."""
-    if not text:
-        return []
-    return [b for m in _BOXED_RE.finditer(text) if (b := _extract_boxed_at(text, m.end())) is not None]
+    return [b for m in _BOXED_RE.finditer(text) if (b := _extract_boxed_at(text, m.end())) is not None] if text else []
 
 
 def extract_last_boxed(text: str) -> str | None:
@@ -119,21 +103,30 @@ def extract_math_int(text: str) -> int | None:
         return None
 
 
-def extract_math_answer(text: str) -> str | None:
-    """Extract a general math answer from ``\\boxed{}``, ``####``, or final lines."""
+def _extract_answer(text: str, *, include_hash: bool, prefer_number: bool) -> str | None:
     if not text:
         return None
     if (boxed := extract_last_boxed(text)) and boxed.strip():
         return boxed.strip()
-    if hashes := _GSM_HASH_RE.findall(text):
+    if include_hash and (hashes := _GSM_HASH_RE.findall(text)):
         return hashes[-1].strip()
     if explicit := _EXACT_ANSWER_RE.findall(text):
         return explicit[-1].strip().splitlines()[0].strip()
     for line in reversed(text.strip().splitlines()[-5:]):
         if stripped := line.strip():
-            nums = _NUMBER_TOKEN_RE.findall(stripped)
+            nums = _NUMBER_TOKEN_RE.findall(stripped) if prefer_number else ()
             return nums[-1] if nums else stripped
     return None
+
+
+def extract_math_answer(text: str) -> str | None:
+    """Extract a general math answer from ``\\boxed{}``, ``####``, or final lines."""
+    return _extract_answer(text, include_hash=True, prefer_number=True)
+
+
+def extract_short_answer(text: str) -> str | None:
+    """Extract a concise final answer string for short-answer benchmarks like HLE."""
+    return _extract_answer(text, include_hash=False, prefer_number=False)
 
 
 def normalize_math_expr(expr: str) -> str:
@@ -145,11 +138,7 @@ def normalize_math_expr(expr: str) -> str:
         text = text.strip("$").strip()
     for old, new in _LATEX_REPLACEMENTS:
         text = text.replace(old, new)
-    text = re.sub(r"\\(?:d|t)frac\b", r"\\frac", text)
-    for _ in range(4):
-        if (new_text := _LATEX_TEXT_WRAP_RE.sub(r"\1", text)) == text:
-            break
-        text = new_text
+    text = _unwrap_regex(_LATEX_TEXT_WRAP_RE, re.sub(r"\\(?:d|t)frac\b", r"\\frac", text))
     text = re.sub(r"\s+", "", _THOUSANDS_RE.sub("", text.strip().rstrip(".")))
     return text[1:] if text.startswith("+") and len(text) > 1 else text
 
@@ -184,8 +173,7 @@ def _safe_eval_math_float(expr: str) -> float | None:
     norm = normalize_math_expr(expr)
     if not norm:
         return None
-    is_percent = norm.endswith("%")
-    norm = norm[:-1] if is_percent else norm
+    is_percent, norm = norm.endswith("%"), norm[:-1] if norm.endswith("%") else norm
     for _ in range(6):
         if (replaced := _LATEX_SQRT_RE.sub(r"sqrt(\1)", _LATEX_FRAC_RE.sub(r"((\1)/(\2))", norm))) == norm:
             break
@@ -211,18 +199,18 @@ def grade_math_expr(pred: str | None, gold: str | int | float | collections.abc.
     for candidate in gold_candidates:
         if not (gold_norm := normalize_math_expr(str(candidate))):
             continue
-        if pred_norm.lower() == gold_norm.lower():
+        if pred_norm.lower() == gold_norm.lower() or (
+            pred_num is not None
+            and (gold_num := _safe_eval_math_float(gold_norm)) is not None
+            and abs(pred_num - gold_num) <= 1e-6 * max(1.0, abs(gold_num))
+        ):
             return True
-        if pred_num is not None and (gold_num := _safe_eval_math_float(gold_norm)) is not None:
-            if abs(pred_num - gold_num) <= 1e-6 * max(1.0, abs(gold_num)):
-                return True
     return False
 
 
 def normalize_number_candidate(candidate: str) -> str | None:
     """Normalize a raw numeric candidate string (stripping ``=``, ``$``, ``,``)."""
-    candidate = candidate.strip()
-    if not candidate:
+    if not (candidate := candidate.strip()):
         return None
     if "=" in candidate:
         candidate = candidate.rsplit("=", maxsplit=1)[-1].strip()
@@ -243,17 +231,11 @@ def _normalize_boxed_numeric_candidate(boxed: str) -> str | None:
     """Extract a numeric value from a ``\\boxed{...}`` body, handling nested LaTeX safely."""
     if "{" not in boxed and "}" not in boxed:
         return normalize_number_candidate(boxed)
-    rhs = boxed.rsplit("=", maxsplit=1)[-1].strip() if "=" in boxed else boxed.strip()
-    if not rhs:
+    if not (rhs := boxed.rsplit("=", maxsplit=1)[-1].strip() if "=" in boxed else boxed.strip()):
         return None
-    cleaned = rhs.replace("{,}", ",").replace("\\$", "$")
-    for _ in range(4):
-        if (unwrapped := _NESTED_TEXT_WRAP_RE.sub(r"\1", cleaned)) == cleaned:
-            break
-        cleaned = unwrapped
-    if "\\" not in cleaned and "{" not in cleaned and "}" not in cleaned:
-        stripped = cleaned.replace("$", "").replace(",", "").rstrip(".")
-        tokens = _NUMBER_TOKEN_RE.findall(stripped)
+    cleaned = _unwrap_regex(_NESTED_TEXT_WRAP_RE, rhs.replace("{,}", ",").replace("\\$", "$"))
+    if not any(c in cleaned for c in "\\{}"):
+        tokens = _NUMBER_TOKEN_RE.findall(cleaned.replace("$", "").replace(",", "").rstrip("."))
         if len(tokens) == 1:
             return tokens[0]
     evaluated = _safe_eval_math_float(cleaned)
@@ -273,13 +255,17 @@ def extract_numeric_math_answer(generation: str) -> str | None:
 
 def normalize_math_generation(generation: str) -> str:
     """Ensure a GSM-like math generation ends with a ``#### <answer>`` marker when extractable."""
-    if (
-        _STRICT_MATH_ANSWER_RE.search(generation) is not None
-        or (answer := extract_numeric_math_answer(generation)) is None
-    ):
+    if _STRICT_MATH_ANSWER_RE.search(generation) is not None or (ans := extract_numeric_math_answer(generation)) is None:
         return generation
     normalized = generation.rstrip()
-    return f"{normalized}\n#### {answer}" if normalized else f"#### {answer}"
+    return f"{normalized}\n#### {ans}" if normalized else f"#### {ans}"
+
+
+def resolve_eval_output_dir(output_dir: str | Path | None, default_subdir: str) -> Path:
+    """Resolve and create an evaluation output directory (falling back to tempdir)."""
+    out = Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / default_subdir
+    out.mkdir(parents=True, exist_ok=True)
+    return out
 
 
 def emit_eval_progress(

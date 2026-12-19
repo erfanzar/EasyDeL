@@ -18,65 +18,20 @@ from __future__ import annotations
 
 import typing as tp
 
-from .api_benchmarks import (
-    ApiBenchmarkConfig,
-    ProgressCallback,
-    extract_last_boxed,
-    extract_math_answer,
-    extract_math_int,
-    extract_mcqa_letter,
-    extract_python_code,
-    extract_short_answer,
-    grade_completion,
-    grade_evalplus_code,
-    grade_ifeval,
-    grade_ifeval_instruction,
-    grade_livecodebench_code,
-    grade_math_expr,
-    grade_short_answer,
-    load_benchmark_items,
-    normalize_math_expr,
-    run_api_benchmark,
-    run_api_benchmarks,
-)
-from .benchmark_registry import (
-    BENCHMARK_SPECS,
-    BENCHMARKS_BY_ID,
-    BenchmarkCategory,
-    BenchmarkGrader,
-    BenchmarkRunner,
-    BenchmarkSpec,
-    get_benchmark_spec,
-    list_benchmarks,
-    partition_eval_tasks,
-    register_benchmark,
-)
-from .eval_tracker import EvalTracker, create_eval_tracker_from_config
-from .harbor_eval import (
-    SUPPORTED_HARBOR_AGENTS,
-    DockerPruneLoop,
-    HarborAgent,
-    HarborEvalConfig,
-    HarborProgressCallback,
-    build_harbor_command,
-    collect_harbor_trials,
-    discover_harbor_tasks,
-    find_harbor_binary,
-    find_harbor_python,
-    merge_shard_results,
-    plan_harbor_shards,
-    prune_docker_artifacts,
-    redact_harbor_command,
-    resolve_harbor_dataset,
-    resolve_harbor_endpoints,
-    run_harbor_benchmark,
-    run_harbor_benchmarks,
-    select_task_shard,
-    summarize_harbor_trials,
-)
+from . import api_benchmarks, benchmark_registry, eval_tracker, harbor_eval
 
 if tp.TYPE_CHECKING:
     from .esurge_eval import eSurgeLMEvalAdapter
+
+_EAGER_MODULES = (api_benchmarks, benchmark_registry, eval_tracker, harbor_eval)
+_EXPORTED: list[str] = ["eSurgeLMEvalAdapter"]
+for _mod in _EAGER_MODULES:
+    for _sym in _mod.__all__:
+        if not _sym.startswith("_"):
+            globals()[_sym] = getattr(_mod, _sym)
+            _EXPORTED.append(_sym)
+
+__all__ = tuple(sorted(_EXPORTED))
 
 
 def __getattr__(name: str) -> tp.Any:
@@ -87,59 +42,3 @@ def __getattr__(name: str) -> tp.Any:
         globals()["eSurgeLMEvalAdapter"] = eSurgeLMEvalAdapter
         return eSurgeLMEvalAdapter
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-__all__ = (
-    "BENCHMARKS_BY_ID",
-    "BENCHMARK_SPECS",
-    "SUPPORTED_HARBOR_AGENTS",
-    "ApiBenchmarkConfig",
-    "BenchmarkCategory",
-    "BenchmarkGrader",
-    "BenchmarkRunner",
-    "BenchmarkSpec",
-    "DockerPruneLoop",
-    "EvalTracker",
-    "HarborAgent",
-    "HarborEvalConfig",
-    "HarborProgressCallback",
-    "ProgressCallback",
-    "build_harbor_command",
-    "collect_harbor_trials",
-    "create_eval_tracker_from_config",
-    "discover_harbor_tasks",
-    "eSurgeLMEvalAdapter",
-    "extract_last_boxed",
-    "extract_math_answer",
-    "extract_math_int",
-    "extract_mcqa_letter",
-    "extract_python_code",
-    "extract_short_answer",
-    "find_harbor_binary",
-    "find_harbor_python",
-    "get_benchmark_spec",
-    "grade_completion",
-    "grade_evalplus_code",
-    "grade_ifeval",
-    "grade_ifeval_instruction",
-    "grade_livecodebench_code",
-    "grade_math_expr",
-    "grade_short_answer",
-    "list_benchmarks",
-    "load_benchmark_items",
-    "merge_shard_results",
-    "normalize_math_expr",
-    "partition_eval_tasks",
-    "plan_harbor_shards",
-    "prune_docker_artifacts",
-    "redact_harbor_command",
-    "register_benchmark",
-    "resolve_harbor_dataset",
-    "resolve_harbor_endpoints",
-    "run_api_benchmark",
-    "run_api_benchmarks",
-    "run_harbor_benchmark",
-    "run_harbor_benchmarks",
-    "select_task_shard",
-    "summarize_harbor_trials",
-)

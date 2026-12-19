@@ -12,19 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Typed configuration for serving one eSurge engine over the OpenAI API on a multi-host TPU slice.
-
-One YAML file describes a deployment; every host of the slice loads the same file. Sections:
-
-* ``model``: checkpoint, tokenizer, mesh, dtypes, attention kernel and optional quantization.
-* ``esurge``: the engine's own sections (``runtime``, ``cache``, ``context``, ``workers``, ``parsing``), passed
-  verbatim to :class:`~easydel.inference.esurge.config.eSurgeConfig`, which validates them. ``distributed`` is
-  not allowed here: coordination is owned by the ``coordination`` section.
-* ``server``: HTTP bind address, port and the API-key file.
-* ``coordination``: the ZMQ step-coordination control plane.
-
-The literal ``internal`` for a bind address means this VM's primary internal (VPC) address.
-"""
+"""Typed YAML deployment configuration for multi-host eSurge OpenAI-compatible serving."""
 
 from __future__ import annotations
 
@@ -37,23 +25,19 @@ from pathlib import Path
 import yaml
 
 INTERNAL_ADDRESS = "internal"
-"""Bind-address value that resolves to the host's internal VPC address at startup."""
-
 EASYDEL_MESH_AXES = ("pp", "dp", "fsdp", "ep", "tp", "sp")
 
 
 class ServingConfigError(ValueError):
-    """The serving YAML does not describe a valid deployment."""
+    """Raised when a serving YAML does not describe a valid deployment."""
 
 
 def _section(data: Mapping[str, tp.Any], name: str, cls: type) -> tp.Any:
-    """Build dataclass ``cls`` from ``data[name]``, rejecting unknown keys."""
     raw = data.get(name) or {}
     if not isinstance(raw, Mapping):
         raise ServingConfigError(f"`{name}` must be a mapping, got {type(raw).__name__}")
-    fields = {field.name for field in dataclasses.fields(cls)}
-    unknown = sorted(set(raw) - fields)
-    if unknown:
+    fields = {f.name for f in dataclasses.fields(cls)}
+    if unknown := sorted(set(raw) - fields):
         raise ServingConfigError(f"`{name}` has unknown keys {unknown}; allowed: {sorted(fields)}")
     try:
         return cls(**raw)
@@ -78,13 +62,7 @@ def _positive_finite_float(value: tp.Any, what: str) -> float:
 
 @dataclasses.dataclass(frozen=True)
 class QuantizationSpec:
-    """Load-time quantization.
-
-    Attributes:
-        dtype: EasyDeL quantization dtype, e.g. ``"w8a8"``.
-        pattern: Regex over parameter paths. ``None`` asks the model's text config for its
-            ``default_quantization_pattern(dtype)``.
-    """
+    """Load-time quantization settings (``dtype`` and optional parameter-path ``pattern``)."""
 
     dtype: str
     pattern: str | None = None
@@ -92,22 +70,7 @@ class QuantizationSpec:
 
 @dataclasses.dataclass(frozen=True)
 class ModelSpec:
-    """What to load and how to shard it.
-
-    Attributes:
-        checkpoint: EasyDeL checkpoint id or path (``gs://`` is supported).
-        tokenizer: Hugging Face tokenizer id or local path. Defaults to ``checkpoint``; set it when the
-            checkpoint is on GCS, which Hugging Face tokenizers cannot read.
-        served_name: Model name clients send in ``model``. Defaults to the engine's own name.
-        sharding_axis_dims: Mesh sizes in EasyDeL order ``(pp, dp, fsdp, ep, tp, sp)``; ``-1`` fills.
-        dtype: Activation dtype.
-        param_dtype: Parameter storage dtype.
-        attn_mechanism: Attention kernel name, or ``None`` for the model default.
-        quantization: Optional load-time quantization.
-        config_overrides: Extra model-config attributes applied at load (for example the MoE dispatch knobs
-            ``moe_defer_tp_reduce`` or ``moe_row_gather_kernel``). Passed to the model config as-is, which owns
-            their validation. Set the attention kernel through ``attn_mechanism``, not here.
-    """
+    """Model checkpoint, tokenizer, mesh sharding, dtypes, attention kernel, and quantization."""
 
     checkpoint: str
     tokenizer: str | None = None
@@ -122,7 +85,7 @@ class ModelSpec:
     def __post_init__(self) -> None:
         if not self.checkpoint:
             raise ServingConfigError("`model.checkpoint` is required")
-        overrides = self.config_overrides if self.config_overrides is not None else {}
+        overrides = {} if self.config_overrides is None else self.config_overrides
         if not isinstance(overrides, Mapping) or not all(isinstance(k, str) for k in overrides):
             raise ServingConfigError("`model.config_overrides` must be a mapping of attribute names to values")
         if "attn_mechanism" in overrides:
@@ -146,24 +109,7 @@ class ModelSpec:
 
 @dataclasses.dataclass(frozen=True)
 class ServerSpec:
-    """The OpenAI-compatible HTTP server, run by the coordination leader only.
-
-    Attributes:
-        host: Bind address; ``internal`` (default) is this VM's internal address, ``0.0.0.0`` all interfaces.
-        port: HTTP port.
-        api_key_file: File holding the one API key. Read when present, created (mode 0600) when absent, so
-            the key is stable across relaunches.
-        key_name: Label of that key in the auth manager.
-        log_level: uvicorn log level.
-        max_concurrent_generations: In-flight generation cap; ``None`` uses the engine's request cap.
-        profiler_port: When set, the leader starts a JAX profiler server on this port (off by default). Capture
-            from the leader host with ``python -m jax.collect_profile <port> <duration_ms>``; keep the port off
-            any public firewall rule, it is unauthenticated.
-        dashboard: Start ``esurge-dashboard`` next to the endpoint (on by default; ``false`` turns it off). The
-            process serving the endpoint keeps it running and restarts it when it exits; with dp replicas it is
-            replica 0's leader, and the dashboard reads ``/metrics`` merged over every front.
-        dashboard_port: Port the dashboard listens on, on the same address as the endpoint.
-    """
+    """OpenAI-compatible HTTP server, API key file, optional profiler, and dashboard settings."""
 
     host: str = INTERNAL_ADDRESS
     port: int = 8000
@@ -189,16 +135,9 @@ class ServerSpec:
             _port(self.profiler_port, "`server.profiler_port`")
             if self.profiler_port == self.port:
                 raise ServingConfigError("`server.profiler_port` must differ from `server.port`")
-        if self.max_concurrent_generations is not None:
-            if (
-                isinstance(self.max_concurrent_generations, bool)
-                or not isinstance(self.max_concurrent_generations, int)
-                or self.max_concurrent_generations <= 0
-            ):
-                raise ServingConfigError(
-                    "`server.max_concurrent_generations` must be a positive integer, "
-                    f"got {self.max_concurrent_generations!r}"
-                )
+        cap = self.max_concurrent_generations
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0):
+            raise ServingConfigError(f"`server.max_concurrent_generations` must be a positive integer, got {cap!r}")
         if not self.api_key_file:
             raise ServingConfigError("`server.api_key_file` is required: the server never runs without a key")
 
@@ -209,17 +148,7 @@ class ServerSpec:
 
 @dataclasses.dataclass(frozen=True)
 class CoordinationSpec:
-    """ZMQ step-coordination plane between the leader and the worker processes.
-
-    The shared token is generated per launch on the leader and handed to workers through the JAX
-    coordination service; it is never written to disk and is unrelated to the API key.
-
-    Attributes:
-        control_port: Leader control-plane port.
-        bind_host: Leader control-plane bind address (``internal`` by default; never exposed publicly).
-        heartbeat_timeout_s: Worker silence tolerated before the world aborts.
-        token_timeout_s: How long workers wait for the leader to publish the token.
-    """
+    """ZMQ step-coordination control-plane settings between leader and workers."""
 
     control_port: int = 19666
     bind_host: str = INTERNAL_ADDRESS
@@ -238,17 +167,7 @@ class CoordinationSpec:
 
 @dataclasses.dataclass(frozen=True)
 class ServingConfig:
-    """A complete serving deployment. Build it with :meth:`load` or :meth:`from_mapping`.
-
-    Attributes:
-        model: What to load.
-        esurge: Engine sections (``runtime``, ``cache``, ...) for :class:`eSurgeConfig`.
-        server: HTTP server.
-        coordination: Multi-host control plane.
-        compilation_cache_dir: JAX persistent compilation cache directory. ``None`` keeps a directory JAX already
-            has and otherwise, on Google Cloud, uses an owned regional bucket automatically
-            (:mod:`easydel.utils.compilation_cache`).
-    """
+    """Complete serving deployment configuration loaded via :meth:`load` or :meth:`from_mapping`."""
 
     model: ModelSpec
     esurge: Mapping[str, tp.Any] = dataclasses.field(default_factory=dict)
@@ -261,33 +180,29 @@ class ServingConfig:
     )
 
     def __post_init__(self) -> None:
-        control = self.coordination.control_port
-        reserved = {control, control + 1}
-        if self.server.port in reserved:
-            raise ServingConfigError(
-                "`server.port` must differ from `coordination.control_port` and the port after it"
-            )
-        if self.server.profiler_port is not None and self.server.profiler_port in reserved:
-            raise ServingConfigError(
-                "`server.profiler_port` must differ from `coordination.control_port` and the port after it"
-            )
-        if self.server.dashboard and self.server.dashboard_port in reserved:
-            raise ServingConfigError(
-                "`server.dashboard_port` must differ from `coordination.control_port` and the port after it "
-                "(or set `server.dashboard: false`)"
-            )
+        reserved = {self.coordination.control_port, self.coordination.control_port + 1}
+        checks = (
+            (True, self.server.port, "`server.port`", ""),
+            (self.server.profiler_port is not None, self.server.profiler_port, "`server.profiler_port`", ""),
+            (
+                self.server.dashboard,
+                self.server.dashboard_port,
+                "`server.dashboard_port`",
+                " (or set `server.dashboard: false`)",
+            ),
+        )
+        for active, port, name, hint in checks:
+            if active and port in reserved:
+                raise ServingConfigError(
+                    f"{name} must differ from `coordination.control_port` and the port after it{hint}"
+                )
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, tp.Any]) -> ServingConfig:
-        """Validate a parsed YAML mapping.
-
-        Raises:
-            ServingConfigError: On unknown keys, missing required values or invalid values.
-        """
+        """Validate a parsed YAML mapping and return a :class:`ServingConfig`."""
         if not isinstance(data, Mapping):
             raise ServingConfigError("the serving config must be a mapping")
-        unknown = sorted(set(data) - cls._TOP_LEVEL)
-        if unknown:
+        if unknown := sorted(set(data) - cls._TOP_LEVEL):
             raise ServingConfigError(f"unknown top-level keys {unknown}; allowed: {sorted(cls._TOP_LEVEL)}")
         if "model" not in data:
             raise ServingConfigError("`model` section is required")

@@ -33,12 +33,10 @@ from jax.scipy.special import logsumexp
 from easydel.infra.utils import ProcessingClassType
 
 from ..esurge import eSurge
+from ..esurge.engine.bootstrap import normalize_attn_mechanism_value
+from ..esurge.engine.chat_templating import merge_stop_sequences, normalize_stop_sequences
 from ..esurge.utils import truncate_tokens
-from ._math_utils import (
-    extract_numeric_math_answer,
-    normalize_math_generation,
-    normalize_number_candidate,
-)
+from ._math_utils import extract_numeric_math_answer, normalize_math_generation, normalize_number_candidate
 
 _extract_math_answer = extract_numeric_math_answer
 _normalize_math_generation = normalize_math_generation
@@ -83,21 +81,20 @@ def _first_token_id(value: Any) -> int | None:
 
 
 def _extract_instance_args(instance: Any) -> Any:
-    if hasattr(instance, "args"):
-        return instance.args
-    if hasattr(instance, "arguments"):
-        return instance.arguments
-    return instance
+    return getattr(instance, "args", getattr(instance, "arguments", instance))
+
+
+def _callable_params(fn: Any) -> tuple[frozenset[str], bool] | None:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+    return frozenset(params), any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _trim_stop_sequences(text: str, stop: list[str]) -> str:
-    if not stop:
-        return text
-    earliest = None
-    for s in stop:
-        if s and (idx := text.find(s)) != -1 and (earliest is None or idx < earliest):
-            earliest = idx
-    return text if earliest is None else text[:earliest]
+    idxs = [idx for s in stop if s and (idx := text.find(s)) != -1]
+    return text[: min(idxs)] if idxs else text
 
 
 def _fallback_maybe_truncate(
@@ -109,13 +106,13 @@ def _fallback_maybe_truncate(
     verbose: bool = False,
 ) -> tuple[list[int], int]:
     del verbose
-    request_max_tokens = max(1, int(max_gen_toks))
+    req_max = max(1, int(max_gen_toks))
     if max_model_len is None:
-        return list(prompt_token_ids), request_max_tokens
+        return list(prompt_token_ids), req_max
     model_limit = max(1, int(max_model_len))
-    request_max_tokens = min(request_max_tokens, model_limit)
-    truncated_prompt, _ = truncate_tokens(list(prompt_token_ids), max(model_limit - request_max_tokens, 0), side)
-    return list(truncated_prompt), request_max_tokens
+    req_max = min(req_max, model_limit)
+    truncated, _ = truncate_tokens(list(prompt_token_ids), max(model_limit - req_max, 0), side)
+    return list(truncated), req_max
 
 
 def _postprocess_generation_text(generation: str, stop: list[str] | str | None, think_end_token: str | None) -> str:
@@ -123,13 +120,11 @@ def _postprocess_generation_text(generation: str, stop: list[str] | str | None, 
         _, sep, visible = generation.partition(think_end_token)
         if sep:
             generation = visible
-    return _trim_stop_sequences(generation, _normalize_stop_list(stop))
+    return _trim_stop_sequences(generation, normalize_stop_sequences(stop))
 
 
 def _strip_empty_reasoning_scaffold(
-    rendered_prompt: str,
-    think_start_token: str | None,
-    think_end_token: str | None,
+    rendered_prompt: str, think_start_token: str | None, think_end_token: str | None
 ) -> str:
     """Remove trailing tokenizer-injected empty ``<think></think>`` scaffold from rendered prompts."""
     if not rendered_prompt:
@@ -140,10 +135,7 @@ def _strip_empty_reasoning_scaffold(
         else r"<think>\s*</think>(?:\s*\n)?"
     )
     matches = list(re.finditer(pattern, rendered_prompt))
-    if not matches:
-        return rendered_prompt
-    last = matches[-1]
-    return rendered_prompt[: last.start()] + rendered_prompt[last.end() :]
+    return rendered_prompt[: matches[-1].start()] + rendered_prompt[matches[-1].end() :] if matches else rendered_prompt
 
 
 def _freeze_generation_value(value: Any) -> Any:
@@ -162,30 +154,11 @@ def _coerce_optional_bool(value: Any) -> bool | None:
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in {"1", "true", "yes", "y", "on"}:
+        if (lo := value.strip().lower()) in {"1", "true", "yes", "y", "on"}:
             return True
-        if lowered in {"0", "false", "no", "n", "off"}:
+        if lo in {"0", "false", "no", "n", "off"}:
             return False
     return bool(value)
-
-
-def _normalize_stop_list(stop_value: Any) -> list[str]:
-    if stop_value is None:
-        return []
-    if isinstance(stop_value, str):
-        return [stop_value]
-    if isinstance(stop_value, Iterable):
-        return [str(s) for s in stop_value if s is not None]
-    return [str(stop_value)]
-
-
-def _merge_stop_lists(existing_stops: Any, requested_stops: Any) -> list[str]:
-    merged = _normalize_stop_list(existing_stops)
-    for stop in _normalize_stop_list(requested_stops):
-        if stop not in merged:
-            merged.append(stop)
-    return merged
 
 
 def _coerce_sampling_params_template(
@@ -195,62 +168,41 @@ def _coerce_sampling_params_template(
         return None, frozenset()
     from easydel.inference.sampling_params import SamplingParams
 
+    init_fields = {f.name for f in dataclass_fields(SamplingParams) if f.init}
     if isinstance(sampling_params, SamplingParams):
-        default_max_tokens = SamplingParams().max_tokens
+        default_max = SamplingParams().max_tokens
         explicit = frozenset(
-            f.name
-            for f in dataclass_fields(SamplingParams)
-            if f.init and not (f.name == "max_tokens" and sampling_params.max_tokens == default_max_tokens)
+            n for n in init_fields if not (n == "max_tokens" and sampling_params.max_tokens == default_max)
         )
         return sampling_params.clone(), explicit
     if isinstance(sampling_params, collections.abc.Mapping):
-        valid = {f.name for f in dataclass_fields(SamplingParams) if f.init}
-        return SamplingParams(**dict(sampling_params)), frozenset(str(k) for k in sampling_params if str(k) in valid)
+        return SamplingParams(**dict(sampling_params)), frozenset(
+            str(k) for k in sampling_params if str(k) in init_fields
+        )
     raise TypeError("`sampling_params` must be a SamplingParams instance or a mapping of SamplingParams kwargs.")
 
 
-def _is_math_answer_task(task_name: str | None, task_hints: tuple[str, ...]) -> bool:
-    return bool(task_name) and any(hint in task_name.lower() for hint in task_hints)
-
-
 def _get_rolling_token_windows(
-    token_list: list[int],
-    *,
-    prefix_token: int,
-    max_seq_len: int,
-    context_len: int,
+    token_list: list[int], *, prefix_token: int, max_seq_len: int, context_len: int
 ) -> Iterable[tuple[list[int], list[int]]]:
     """Port of ``lm_eval.utils.get_rolling_token_windows``."""
     if not token_list:
         return
     if not (1 <= context_len <= max_seq_len):
         raise ValueError(f"context_len must be in [1, {max_seq_len}], got {context_len}")
-    pred_len = max_seq_len - context_len + 1
-    first_seq_len = min(max_seq_len, len(token_list))
-    yield [prefix_token, *token_list[: first_seq_len - 1]], token_list[:first_seq_len]
-    predicted = first_seq_len
+    pred_len, first_len = max_seq_len - context_len + 1, min(max_seq_len, len(token_list))
+    yield [prefix_token, *token_list[: first_len - 1]], token_list[:first_len]
+    predicted = first_len
     while predicted < len(token_list):
-        window_pred_len = min(len(token_list) - predicted, pred_len)
-        window_end = predicted + window_pred_len
-        yield (
-            token_list[window_end - max_seq_len - 1 : window_end - 1],
-            token_list[window_end - window_pred_len : window_end],
-        )
-        predicted += window_pred_len
+        win_pred = min(len(token_list) - predicted, pred_len)
+        end = predicted + win_pred
+        yield token_list[end - max_seq_len - 1 : end - 1], token_list[end - win_pred : end]
+        predicted += win_pred
 
 
 def _make_disjoint_window(context: list[int], continuation: list[int]) -> tuple[list[int], list[int]]:
     """Port of ``lm_eval.utils.make_disjoint_window``."""
-    if not continuation:
-        return context, continuation
-    return context[: len(context) - (len(continuation) - 1)], continuation
-
-
-def _mech_name(cfg: Any, attr: str) -> str:
-    val = getattr(cfg, attr, None)
-    if hasattr(val, "value"):
-        val = val.value
-    return str(val).lower() if val is not None else ""
+    return (context[: len(context) - (len(continuation) - 1)], continuation) if continuation else (context, continuation)
 
 
 class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
@@ -288,7 +240,10 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
             max_new_tokens,
             top_p,
         )
-        self.hard_max_new_tokens = bool(hard_max_new_tokens)
+        self.hard_max_new_tokens, self.ignore_benchmark_eos_flags = (
+            bool(hard_max_new_tokens),
+            bool(ignore_benchmark_eos_flags),
+        )
         self.chat_template_args = dict(chat_template_args or {})
         self.enable_thinking = bool(self.chat_template_args.pop("enable_thinking", enable_thinking))
         self.think_start_token = (
@@ -297,7 +252,6 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
         self.think_end_token = (
             think_end_token if think_end_token is not None else getattr(surge, "think_end_token", None)
         )
-        self.ignore_benchmark_eos_flags = bool(ignore_benchmark_eos_flags)
         self.sampling_params, self._sampling_params_template_fields = _coerce_sampling_params_template(sampling_params)
         self.truncation_side = str(getattr(surge, "truncate_mode", "left") or "left")
         self.normalize_math_answers = normalize_math_answers
@@ -314,18 +268,15 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
 
         self.surge, self._batch_size = surge, batch_size or surge.max_num_seqs
         self.model = getattr(getattr(surge, "runner", None), "model", None)
-        self._scoring_model = self._scoring_logits_fn = self._decode_supports_skip_special = (
-            self._decode_supports_spaces_between
-        ) = self._chat_template_signature = None
-        self._chat_template_sig_resolved = self.setup_complete = False
+        self._scoring_model = self._scoring_logits_fn = self._decode_params = self._chat_template_params = None
+        self._chat_template_sig_resolved = self._decode_sig_resolved = self.setup_complete = False
         self._setup()
 
     def _setup(self):
-        if self.setup_complete:
-            return
-        if not self.surge._scheduler_running:
-            self.surge.initiate()
-        self.setup_complete = True
+        if not self.setup_complete:
+            if not self.surge._scheduler_running:
+                self.surge.initiate()
+            self.setup_complete = True
 
     def stop(self):
         """Terminate the underlying ``eSurge`` scheduler thread."""
@@ -337,8 +288,9 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
             raise RuntimeError("Scoring model is not available on the eSurge engine (missing `surge.runner.model`).")
         getter = getattr(getattr(self.model, "config", None), "get_text_config", None)
         text_cfg = getter() if callable(getter) else getattr(self.model, "config", None)
-        if _mech_name(text_cfg, "attn_mechanism") in _PAGED_ATTN_MECHANISMS or (
-            _mech_name(text_cfg, "decode_attn_mechanism") in _PAGED_ATTN_MECHANISMS
+        if any(
+            (normalize_attn_mechanism_value(getattr(text_cfg, a, None)) or "") in _PAGED_ATTN_MECHANISMS
+            for a in ("attn_mechanism", "decode_attn_mechanism")
         ):
             try:
                 compat = self.model.new_graphdef(
@@ -386,11 +338,9 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
 
         from easydel.inference.sampling_params import SamplingParams
 
-        default_max, default_top_p, default_temp = (
-            self.max_gen_toks if max_tokens is None else max_tokens,
-            self.top_p if top_p is None else top_p,
-            self.temperature if temperature is None else temperature,
-        )
+        default_max = self.max_gen_toks if max_tokens is None else max_tokens
+        default_top_p = self.top_p if top_p is None else top_p
+        default_temp = self.temperature if temperature is None else temperature
         try:
             from lm_eval.models.utils import handle_stop_sequences, maybe_truncate, normalize_gen_kwargs  # type: ignore
         except Exception:
@@ -417,10 +367,8 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
             raw_max = kw.pop("max_gen_toks", kw.pop("max_tokens", None))
             if tpl and "max_tokens" in self._sampling_params_template_fields and forced.max_tokens is not None:
                 req_max = forced.max_tokens
-            elif self.hard_max_new_tokens or raw_max is None:
-                req_max = default_max
             else:
-                req_max = raw_max
+                req_max = default_max if (self.hard_max_new_tokens or raw_max is None) else raw_max
             if forced is not None:
                 forced.max_tokens = int(req_max)
 
@@ -461,7 +409,7 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
                 "max_tokens": int(req_max),
                 "temperature": eff_t,
                 "top_p": eff_p,
-                "stop": _normalize_stop_list(stops),
+                "stop": normalize_stop_sequences(stops),
                 "skip_special_tokens": False,
                 "spaces_between_special_tokens": False,
                 "n": 1,
@@ -470,7 +418,7 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
                 sp_kw.update(
                     {fn: getattr(forced, fn) for fn in sp_fields if fn in self._sampling_params_template_fields}
                 )
-                sp_kw.update(max_tokens=int(req_max), n=1, stop=_merge_stop_lists(sp_kw.get("stop"), stops))
+                sp_kw.update(max_tokens=int(req_max), n=1, stop=merge_stop_sequences(sp_kw.get("stop"), stops))
                 if not allow_per_request_sampling_overrides:
                     sp_kw.update(temperature=eff_t, top_p=eff_p, **({"top_k": 0, "min_p": 0.0} if eff_t <= 0.0 else {}))
 
@@ -491,9 +439,10 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
         outputs = [""] * len(prompts)
         for g in groups.values():
             sp, idxs = g["sp"], g["idx"]
-            gprompts = [prep_prompts[i] for i in idxs]
-            rids = [f"{_DEFAULT_REQUEST_ID_PREFIX}-{uuid.uuid4().hex}" for _ in gprompts]
-            results = self.surge.generate(prompts=gprompts, sampling_params=sp, request_id=rids, use_tqdm=False)
+            rids = [f"{_DEFAULT_REQUEST_ID_PREFIX}-{uuid.uuid4().hex}" for _ in idxs]
+            results = self.surge.generate(
+                prompts=[prep_prompts[i] for i in idxs], sampling_params=sp, request_id=rids, use_tqdm=False
+            )
             by_id = {r.request_id: r for r in results}
             eff_stops = [] if sp.include_stop_str_in_output else list(sp.stop)
             for idx, rid in zip(idxs, rids, strict=False):
@@ -522,7 +471,7 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
             return generations
         return [
             _normalize_math_generation(gen)
-            if _is_math_answer_task(getattr(inst, "task_name", None), self.math_answer_task_hints)
+            if (name := getattr(inst, "task_name", None)) and any(h in name.lower() for h in self.math_answer_task_hints)
             else gen
             for gen, inst in zip(generations, instances, strict=False)
         ]
@@ -559,166 +508,128 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
 
     @property
     def tokenizer_name(self):
-        for attr in ("name_or_path", "tokenizer_name"):
-            if val := getattr(self.tokenizer, attr, None):
-                return val
-        return self.tokenizer.__class__.__name__
+        return (
+            getattr(self.tokenizer, "name_or_path", None)
+            or getattr(self.tokenizer, "tokenizer_name", None)
+            or self.tokenizer.__class__.__name__
+        )
 
     def apply_chat_template(self, messages, add_generation_prompt: bool):
         """Apply tokenizer chat template (or plain role/content fallback)."""
-        if hasattr(self.tokenizer, "apply_chat_template"):
-            template_fn = self.tokenizer.apply_chat_template
-            template_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": add_generation_prompt}
-            if not self._chat_template_sig_resolved:
-                try:
-                    self._chat_template_signature = inspect.signature(template_fn)
-                except (TypeError, ValueError):
-                    self._chat_template_signature = None
-                self._chat_template_sig_resolved = True
+        if not hasattr(self.tokenizer, "apply_chat_template"):
+            lines = [f"{m.get('role', 'user')}: {m.get('content', '')}" for m in (messages or [])]
+            return "\n".join([*lines, "assistant:"] if add_generation_prompt else lines)
 
-            sig = self._chat_template_signature
-            added_via_varkw = False
-            if sig is not None:
-                has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                if "continue_final_message" in sig.parameters:
-                    template_kwargs["continue_final_message"] = not add_generation_prompt
-                if "enable_thinking" in sig.parameters:
-                    template_kwargs["enable_thinking"] = self.enable_thinking
-                elif has_varkw:
-                    template_kwargs["enable_thinking"] = self.enable_thinking
-                    added_via_varkw = True
-            template_kwargs.update(self.chat_template_args)
-            try:
+        template_fn = self.tokenizer.apply_chat_template
+        template_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": add_generation_prompt}
+        if not self._chat_template_sig_resolved:
+            self._chat_template_params, self._chat_template_sig_resolved = _callable_params(template_fn), True
+
+        added_via_varkw = False
+        if self._chat_template_params is not None:
+            names, has_varkw = self._chat_template_params
+            if "continue_final_message" in names:
+                template_kwargs["continue_final_message"] = not add_generation_prompt
+            if "enable_thinking" in names or has_varkw:
+                template_kwargs["enable_thinking"] = self.enable_thinking
+                added_via_varkw = "enable_thinking" not in names
+        template_kwargs.update(self.chat_template_args)
+        try:
+            rendered = template_fn(messages, **template_kwargs)
+        except TypeError as exc:
+            if added_via_varkw and "enable_thinking" not in self.chat_template_args and "enable_thinking" in str(exc):
+                template_kwargs.pop("enable_thinking", None)
                 rendered = template_fn(messages, **template_kwargs)
-            except TypeError as exc:
-                if (
-                    added_via_varkw
-                    and "enable_thinking" not in self.chat_template_args
-                    and "enable_thinking" in str(exc)
-                ):
-                    template_kwargs.pop("enable_thinking", None)
-                    rendered = template_fn(messages, **template_kwargs)
-                else:
-                    raise
-            except Exception as exc:
-                if any(m.get("role") == "system" for m in (messages or [])):
-                    logger.debug("Chat template failed with system message, retrying without: %s", exc)
-                    rendered = template_fn([m for m in (messages or []) if m.get("role") != "system"], **template_kwargs)
-                else:
-                    raise
-            if not self.enable_thinking:
-                rendered = _strip_empty_reasoning_scaffold(rendered, self.think_start_token, self.think_end_token)
-            return rendered
-
-        lines = [f"{m.get('role', 'user')}: {m.get('content', '')}" for m in (messages or [])]
-        if add_generation_prompt:
-            lines.append("assistant:")
-        return "\n".join(lines)
+            else:
+                raise
+        except Exception as exc:
+            if any(m.get("role") == "system" for m in (messages or [])):
+                logger.debug("Chat template failed with system message, retrying without: %s", exc)
+                rendered = template_fn([m for m in (messages or []) if m.get("role") != "system"], **template_kwargs)
+            else:
+                raise
+        return (
+            _strip_empty_reasoning_scaffold(rendered, self.think_start_token, self.think_end_token)
+            if not self.enable_thinking
+            else rendered
+        )
 
     def tok_encode(self, string: str, add_special_tokens: bool | None = None, **kwargs):
-        add_special = False if add_special_tokens is None else add_special_tokens
         try:
-            return self.tokenizer.encode(string, add_special_tokens=add_special, **kwargs)
+            return self.tokenizer.encode(string, add_special_tokens=bool(add_special_tokens), **kwargs)
         except TypeError:
             return self.tokenizer.encode(string)
 
     def tok_decode(
-        self,
-        tokens,
-        *,
-        skip_special_tokens: bool = False,
-        spaces_between_special_tokens: bool | None = None,
+        self, tokens, *, skip_special_tokens: bool = False, spaces_between_special_tokens: bool | None = None
     ):
-        if self._decode_supports_skip_special is None:
-            try:
-                sig = inspect.signature(self.tokenizer.decode)
-            except (TypeError, ValueError):
-                sig = None
-            self._decode_supports_skip_special = sig is not None and "skip_special_tokens" in sig.parameters
-            self._decode_supports_spaces_between = sig is not None and "spaces_between_special_tokens" in sig.parameters
-
-        decode_kwargs: dict[str, Any] = {}
-        if self._decode_supports_skip_special:
-            decode_kwargs["skip_special_tokens"] = skip_special_tokens
-        if spaces_between_special_tokens is not None and self._decode_supports_spaces_between:
-            decode_kwargs["spaces_between_special_tokens"] = spaces_between_special_tokens
+        if not self._decode_sig_resolved:
+            self._decode_params, self._decode_sig_resolved = _callable_params(self.tokenizer.decode), True
+        names = self._decode_params[0] if self._decode_params is not None else frozenset()
+        kw: dict[str, Any] = {}
+        if "skip_special_tokens" in names:
+            kw["skip_special_tokens"] = skip_special_tokens
+        if spaces_between_special_tokens is not None and "spaces_between_special_tokens" in names:
+            kw["spaces_between_special_tokens"] = spaces_between_special_tokens
         try:
-            return self.tokenizer.decode(tokens, **decode_kwargs)
+            return self.tokenizer.decode(tokens, **kw)
         except TypeError:
             return self.tokenizer.decode(tokens)
 
     @property
     def prefix_token_id(self) -> int:
-        bos = _first_token_id(getattr(self.tokenizer, "bos_token_id", None))
-        if bos is not None:
+        if (bos := _first_token_id(getattr(self.tokenizer, "bos_token_id", None))) is not None:
             return bos
-        eos = self.eot_token_id
-        return eos if eos is not None else 0
+        return eos if (eos := self.eot_token_id) is not None else 0
 
     def _encode_pair(self, context: str, continuation: str) -> tuple[list[int], list[int]]:
         if not context:
             raise ValueError("Context cannot be empty for _encode_pair; use prefix_token_id path instead.")
-        n_spaces = len(context) - len(context.rstrip())
-        if n_spaces > 0:
-            continuation = context[-n_spaces:] + continuation
-            context = context[:-n_spaces]
-
+        if (n_spaces := len(context) - len(context.rstrip())) > 0:
+            context, continuation = context[:-n_spaces], context[-n_spaces:] + continuation
         whole_enc = [int(t) for t in self.tok_encode(context + continuation)]
         context_enc = [int(t) for t in self.tok_encode(context)]
         continuation_enc = whole_enc[len(context_enc) :]
-        if self.add_bos_token:
-            bos_id = _first_token_id(getattr(self.tokenizer, "bos_token_id", None))
-            if bos_id is not None and (not context_enc or context_enc[0] != bos_id):
+        if self.add_bos_token and (bos_id := _first_token_id(getattr(self.tokenizer, "bos_token_id", None))) is not None:
+            if not context_enc or context_enc[0] != bos_id:
                 context_enc = [bos_id, *context_enc]
         return context_enc, continuation_enc
 
     def _loglikelihood_token_ids(
-        self,
-        context_token_ids: list[list[int]],
-        continuation_token_ids: list[list[int]],
+        self, context_token_ids: list[list[int]], continuation_token_ids: list[list[int]]
     ) -> list[tuple[float, bool]]:
         if self.model is None:
             raise RuntimeError("Scoring model is not available on the eSurge engine (missing `surge.runner.model`).")
         if len(context_token_ids) != len(continuation_token_ids):
             raise ValueError("context_token_ids and continuation_token_ids must have the same length")
 
-        pad_id = _first_token_id(getattr(self.tokenizer, "pad_token_id", None))
         eos_id = _first_token_id(getattr(self.tokenizer, "eos_token_id", None))
         bos_id = _first_token_id(getattr(self.tokenizer, "bos_token_id", None))
-        if pad_id is None:
-            pad_id = eos_id if eos_id is not None else 0
+        pad_id = _first_token_id(getattr(self.tokenizer, "pad_token_id", None))
+        pad_id = pad_id if pad_id is not None else (eos_id if eos_id is not None else 0)
         fallback_prefix = bos_id if bos_id is not None else (eos_id if eos_id is not None else pad_id)
 
-        inputs: list[list[int]] = []
-        targets: list[list[int]] = []
-        context_lens: list[int] = []
-        cont_lens: list[int] = []
-        for ctx, cont in zip(context_token_ids, continuation_token_ids, strict=False):
+        scored: list[tuple[int, list[int], list[int], int, int]] = []
+        for idx, (ctx, cont) in enumerate(zip(context_token_ids, continuation_token_ids, strict=False)):
             ctx_ids = [int(t) for t in (ctx or [])] or [fallback_prefix]
             cont_ids = [int(t) for t in (cont or [])]
             if len(cont_ids) > self.max_length:
                 raise ValueError(
                     f"Continuation is too long for scoring (len={len(cont_ids)}) with max_length={self.max_length}."
                 )
-            total_len = len(ctx_ids) + len(cont_ids)
-            if total_len > self.max_length + 1:
-                drop = total_len - (self.max_length + 1)
+            if (drop := len(ctx_ids) + len(cont_ids) - (self.max_length + 1)) > 0:
                 if drop >= len(ctx_ids):
                     raise ValueError(
                         "Context truncation would drop the entire context; "
                         f"got ctx={len(ctx_ids)}, cont={len(cont_ids)}, max_length={self.max_length}."
                     )
                 ctx_ids = ctx_ids[drop:]
-            full = ctx_ids + cont_ids
-            context_lens.append(len(ctx_ids))
-            cont_lens.append(len(cont_ids))
-            inputs.append(full[:-1] if len(full) >= 2 else [])
-            targets.append(full[1:] if len(full) >= 2 else [])
+            if cont_ids:
+                full = ctx_ids + cont_ids
+                if len(full) >= 2:
+                    scored.append((idx, full[:-1], full[1:], len(ctx_ids), len(cont_ids)))
 
-        results: list[tuple[float, bool]] = [(0.0, True) for _ in inputs]
-        scored = [
-            (i, inputs[i], targets[i], context_lens[i], cont_lens[i]) for i in range(len(inputs)) if cont_lens[i] > 0
-        ]
+        results: list[tuple[float, bool]] = [(0.0, True) for _ in context_token_ids]
         max_len = max((len(x[1]) for x in scored), default=0)
         if not scored or max_len < 1:
             return results
@@ -749,12 +660,8 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
         token_logprobs = jnp.take_along_axis(logits, target_ids_jax[..., None], axis=-1).squeeze(-1) - logsumexp(
             logits, axis=-1
         )
-        start = (jnp.asarray([x[3] for x in scored]) - 1)[:, None]
-        score_mask = (
-            (jnp.arange(padded_len)[None, :] >= start)
-            & (jnp.arange(padded_len)[None, :] < start + jnp.asarray([x[4] for x in scored])[:, None])
-            & attention_mask_jax
-        )
+        pos, start = jnp.arange(padded_len)[None, :], (jnp.asarray([x[3] for x in scored]) - 1)[:, None]
+        score_mask = (pos >= start) & (pos < start + jnp.asarray([x[4] for x in scored])[:, None]) & attention_mask_jax
 
         seq_ll = jnp.sum(jnp.where(score_mask, token_logprobs, 0.0), axis=-1)
         seq_greedy = jnp.all(jnp.where(score_mask, jnp.argmax(logits, axis=-1) == target_ids_jax, True), axis=-1)
@@ -781,10 +688,11 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
             context, continuation = str(args[0]), str(args[1])
             if context == "":
                 cont_enc = [int(t) for t in self.tok_encode(continuation, add_special_tokens=False)]
-                if cont_enc and self.prefix_token_id == cont_enc[0]:
-                    encoded.append((cont_enc[:1], cont_enc[1:]))
-                else:
-                    encoded.append(([self.prefix_token_id], cont_enc))
+                encoded.append(
+                    (cont_enc[:1], cont_enc[1:])
+                    if cont_enc and self.prefix_token_id == cont_enc[0]
+                    else ([self.prefix_token_id], cont_enc)
+                )
             else:
                 encoded.append(self._encode_pair(context, continuation))
 
@@ -801,18 +709,16 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
         prefix, max_seq_len = int(self.prefix_token_id), int(self.max_length)
         windows: list[tuple[int, list[int], list[int]]] = []
         for req_idx, instance in enumerate(instances):
-            args = _extract_instance_args(instance)
-            if not args:
+            if not (args := _extract_instance_args(instance)):
                 continue
             seq = args[0]
             token_ids = [int(t) for t in seq] if isinstance(seq, list) else self.tok_encode(str(seq))
             for ctx, cont in _get_rolling_token_windows(
                 token_ids, prefix_token=prefix, max_seq_len=max_seq_len, context_len=1
             ):
-                ctx_d, cont_d = _make_disjoint_window(ctx, cont)
-                windows.append((req_idx, ctx_d, cont_d))
+                windows.append((req_idx, *_make_disjoint_window(ctx, cont)))
 
-        totals = [0.0 for _ in range(len(instances))]
+        totals = [0.0] * len(instances)
         for chunk in _chunked(windows, self._batch_size):
             scores = self._loglikelihood_token_ids([w[1] for w in chunk], [w[2] for w in chunk])
             for (req_idx, _, _), (ll, _) in zip(chunk, scores, strict=False):
@@ -823,12 +729,14 @@ class eSurgeLMEvalAdapter(LM):  # pyright: ignore[reportUntypedBaseClass]
         """Generate completions using deterministic greedy decoding."""
         del disable_tqdm
         prompts, generation_kwargs = self._parse_instances(requests)
-        generations = self._generate(
-            prompts,
-            max_tokens=self.max_gen_toks,
-            temperature=0.0,
-            top_p=1.0,
-            generation_kwargs=generation_kwargs,
-            allow_per_request_sampling_overrides=False,
+        return self._maybe_normalize_math(
+            self._generate(
+                prompts,
+                max_tokens=self.max_gen_toks,
+                temperature=0.0,
+                top_p=1.0,
+                generation_kwargs=generation_kwargs,
+                allow_per_request_sampling_overrides=False,
+            ),
+            requests,
         )
-        return self._maybe_normalize_math(generations, requests)

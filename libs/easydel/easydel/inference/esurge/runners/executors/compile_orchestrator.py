@@ -12,25 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Startup compile orchestration for eSurge execution.
-
-Extracted verbatim from ``ExecutionManager`` (phase 11.4 of the eSurge
-modularization). :class:`CompileOrchestrator` owns the startup-only compile
-drivers: bucket-grid planning (:meth:`CompileOrchestrator.compile`), the
-per-variant compile helpers (SPMD fused model step, MPMD fused PP model step,
-backbone, LM head, sampler), and the post-warmup KV-page reset. It reaches
-compiled-executor caches, cache pages, and debug baselines through a manager
-back-reference; per-variant calls are dispatched *through* the manager's thin
-delegators so instance-level overrides (tests) keep intercepting them.
-
-The runtime-path bucket check ``_require_precompiled_variants`` intentionally
-stays on ``ExecutionManager`` — it runs on every execute() call, not at
-startup.
-
-This module also hosts the ``_tree_hash`` / ``_tree_hash_diff`` debug helpers
-used to record and diff compile-time input baselines; ``ExecutionManager``
-imports them back for its DEBUG_MODE recompilation diagnostics.
-"""
+"""Startup compile orchestration and input-tree hash diagnostics for eSurge."""
 
 from __future__ import annotations
 
@@ -57,101 +39,40 @@ logger = get_logger("eSurge-CompileOrchestrator")
 
 
 def _tree_hash(tree):
-    """Compute a hash tree for debugging structure/shape/dtype changes.
-
-    Creates a PyTree with the same structure where each leaf is replaced
-    by a hash string encoding its type, shape, dtype, and sharding.
-
-    Args:
-        tree: PyTree to hash.
-
-    Returns:
-        PyTree with same structure where leaves are hash strings encoding
-        their original type, shape, dtype, and sharding information.
-
-    Note:
-        This is used for debugging recompilation issues by comparing hash
-        trees between compilation and execution to detect structural changes.
-    """
+    """Build a matching PyTree of leaf ``(type, shape, dtype, sharding)`` hashes for recompile diffs."""
 
     def _map(p, x):
-        """Hash a single PyTree leaf into a stable string for diffing."""
         p = key_path_to_str(p)
-        maybe_info = (
-            f"-{type(x)}"
-            + "-"
-            + str(getattr(x, "shape", "None"))
-            + "-"
-            + str(getattr(x, "dtype", "None"))
-            + "-"
-            + str(getattr(x, "sharding", "None"))
+        meta = f"{type(x)}{getattr(x, 'shape', 'None')}{getattr(x, 'dtype', 'None')}{getattr(x, 'sharding', 'None')}"
+        info = (
+            f"-{x}"
+            if isinstance(x, int | float | bool)
+            else f"-{type(x)}-{getattr(x, 'shape', 'None')}-{getattr(x, 'dtype', 'None')}-{getattr(x, 'sharding', 'None')}"
         )
-        if isinstance(x, int | float | bool):
-            maybe_info = f"-{x}"
-        return (
-            hashlib.md5(
-                str(
-                    p
-                    + str(type(x))
-                    + str(getattr(x, "shape", "None"))
-                    + str(getattr(x, "dtype", "None"))
-                    + str(getattr(x, "sharding", "None"))
-                ).encode()
-            ).hexdigest()
-            + maybe_info
-        )
+        return hashlib.md5((p + meta).encode()).hexdigest() + info
 
     return jax.tree_util.tree_map_with_path(
-        _map,
-        tree,
-        is_leaf=lambda x: isinstance(
-            x,
-            jax.Array | numpy.ndarray | int | float | bool | None,
-        ),
+        _map, tree, is_leaf=lambda x: isinstance(x, jax.Array | numpy.ndarray | int | float | bool | None)
     )
 
 
 def _tree_hash_diff(orgin, new):
-    """Compare two hash trees and print differences.
-
-    Compares hash trees created by _tree_hash() and prints any paths
-    where the hashes differ, helping debug unexpected recompilations.
-
-    Args:
-        orgin: Original hash tree (typically from compilation).
-        new: New hash tree (typically from execution).
-
-    Returns:
-        PyTree of booleans indicating whether each leaf matches.
-    """
+    """Compare two ``_tree_hash`` trees, printing any differing leaf paths."""
 
     def _map(p, t1, t2):
-        """Compare two leaf hashes and report mismatches by path."""
-        p = key_path_to_str(p)
         oo = t1 == t2
         if not oo:
-            print(f"path: {p} out: {oo} orgin: {t1} new: {t2}")
+            print(f"path: {key_path_to_str(p)} out: {oo} orgin: {t1} new: {t2}")
         return oo
 
     return jax.tree_util.tree_map_with_path(_map, orgin, new, is_leaf=lambda x: isinstance(x, str))
 
 
 class CompileOrchestrator:
-    """Startup compile drivers for ``ExecutionManager``.
-
-    Stateless beyond the manager back-reference: compiled variants live in
-    the manager's model/sampler executors, warm-up cache pages on
-    ``manager.kv_pages``, and debug hash baselines in
-    ``manager._debug_baselines``.
-    """
+    """Startup compile drivers operating on an owning :class:`ExecutionManager`."""
 
     def __init__(self, manager: "ExecutionManager") -> None:
-        """Bind the owning manager.
-
-        Args:
-            manager: The :class:`ExecutionManager` whose executors and cache
-                pages the compile drivers operate on.
-        """
+        """Bind the owning execution manager."""
         self._manager = manager
 
     @staticmethod
@@ -159,25 +80,15 @@ class CompileOrchestrator:
         num_tokens_paddings: list[int],
         reqs_padds: list[int],
     ) -> list[tuple[int, int]]:
-        """Return only schedulable token/request bucket combinations.
-
-        Every scheduled request consumes at least one token in a runner step,
-        so a request bucket larger than the token bucket cannot be reached at
-        runtime. Pruning those pairs shortens startup and avoids compiling dead
-        executables such as `(32 tokens, 256 requests)`.
-        """
+        """Return schedulable ``(num_tokens, padded_num_reqs)`` pairs where ``reqs <= tokens``."""
         feasible_pairs: list[tuple[int, int]] = []
         min_req_padd = min((int(r) for r in reqs_padds), default=None)
         for num_tokens in num_tokens_paddings:
             t = int(num_tokens)
-            matched = False
-            for reqs_padd in reqs_padds:
-                r = int(reqs_padd)
-                if r > t:
-                    continue
-                feasible_pairs.append((t, r))
-                matched = True
-            if not matched and min_req_padd is not None:
+            matched = [(t, int(r)) for r in reqs_padds if int(r) <= t]
+            if matched:
+                feasible_pairs.extend(matched)
+            elif min_req_padd is not None:
                 feasible_pairs.append((t, min_req_padd))
         return feasible_pairs
 
@@ -188,14 +99,7 @@ class CompileOrchestrator:
         *,
         prune_infeasible_pairs: bool,
     ) -> int:
-        """Select the single SPMD model-step request bucket compiled for ``num_tokens``.
-
-        Because the transformer backbone depends only on ``num_tokens`` and
-        LM-head projection over vocab-sharded logits costs <0.05 ms across
-        request buckets, compiling one canonical request bucket per token bucket
-        eliminates the ``|tokens| x |reqs|`` Cartesian compile grid (cutting
-        startup compilation by ~5x) while covering every runtime request count.
-        """
+        """Select the canonical SPMD model-step request bucket compiled for ``num_tokens``."""
         sorted_reqs = sorted({int(r) for r in reqs_padds})
         if not sorted_reqs:
             return int(num_tokens)
@@ -212,24 +116,7 @@ class CompileOrchestrator:
         *,
         prefer_replicated_residual: bool = False,
     ) -> list[tuple[int, int]]:
-        """Return the pure-decode pairs: at most one per request bucket, where its general program does not serve.
-
-        A pure-decode window of ``r`` requests runs the smallest token bucket ``t >= r``. When ``(t, r)`` is within
-        ``DECODE_LAYOUT_MAX_TOKENS_PER_REQ`` (:func:`traces_decode_layout`) and its general trace never asked for the
-        single-token promise, its one program already serves those windows. Otherwise (a token-bucket floor far above
-        the request bucket, or a model whose layers take a cheaper path when every row holds at most one token,
-        ``single_token_pairs``) ``(t, r)`` gets a pure-decode twin of its general program. This adds at most one
-        program per request bucket instead of doubling the grid.
-
-        Args:
-            model_compile_pairs: The general ``(num_tokens, padded_num_reqs)`` pairs being compiled.
-            reqs_padds: Request buckets.
-            single_token_pairs: Pairs whose general trace asked for the single-token promise
-                (``ModelStepExecutor.single_token_pairs``).
-
-        Returns:
-            ``(num_tokens, padded_num_reqs)`` pairs needing a separate pure-decode program.
-        """
+        """Return pure-decode ``(num_tokens, padded_num_reqs)`` pairs needing a separate decode twin."""
         compiled_reqs_by_tokens: dict[int, list[int]] = {}
         for t, r in model_compile_pairs:
             compiled_reqs_by_tokens.setdefault(int(t), []).append(int(r))
@@ -256,6 +143,26 @@ class CompileOrchestrator:
             pairs.append(pair)
         return pairs
 
+    @staticmethod
+    def _run_compile_phase(
+        phase_name: str,
+        items: tp.Sequence[tuple[str, tp.Callable[[], None]]],
+        complete_msg: str,
+        *,
+        after_first: tuple[int, tp.Callable[[], None]] | None = None,
+    ) -> None:
+        """Execute ``(label, fn)`` compile steps with a ``ProgressLogger`` and optional midpoint hook."""
+        progress = ProgressLogger(phase_name, logger)
+        total = len(items)
+        for idx, (label, fn) in enumerate(items):
+            if after_first is not None and idx == after_first[0]:
+                after_first[1]()
+            progress.update(idx, total, f"Compiling [{idx + 1}/{total}]: {label}")
+            fn()
+        if after_first is not None and after_first[0] >= total:
+            after_first[1]()
+        progress.complete(complete_msg)
+
     def compile(
         self,
         num_tokens_paddings: list[int],
@@ -266,173 +173,119 @@ class CompileOrchestrator:
         num_reqs_paddings: list[int] | None = None,
         prune_infeasible_pairs: bool = True,
     ) -> None:
-        """Compile model execution functions for various input configurations.
+        """Pre-compile model, LM head, sampler, and warmup programs across configured bucket grids."""
+        del num_reqs_max_model_len, max_pages_per_req
+        mgr = self._manager
+        if mgr.use_aot_forward:
+            mgr.clear_cache()
 
-        Pre-compiles functions for different combinations of token counts and request
-        counts to avoid runtime compilation overhead. This enables seamless switching
-        between different batch sizes during inference.
-
-        Args:
-            num_tokens_paddings: List of token count configurations to compile.
-            num_reqs_max_model_len: Maximum number of requests at max model length.
-            max_pages_per_req: Maximum number of KV cache pages per request.
-            max_num_reqs: Maximum number of concurrent requests.
-            metadata: Pages cache metadata containing configuration details.
-            prune_infeasible_pairs: Whether to skip compile pairs where the
-                padded request bucket exceeds the token bucket. This is only
-                safe when runtime compacts interior zero-token rows before
-                bucket selection.
-
-        Note:
-            Compilation progress is logged using a progress bar. The total number
-            of compilations is len(num_tokens_paddings) * number of unique padded
-            request counts.
-
-        Example:
-            >>> executor.compile(
-            ...     num_tokens_paddings=[128, 256, 512, 1024],
-            ...     num_reqs_max_model_len=16,
-            ...     max_pages_per_req=64,
-            ...     max_num_reqs=32,
-            ...     metadata=cache_metadata
-            ... )
-        """
-
-        if self._manager.use_aot_forward:
-            self._manager.clear_cache()
         if num_reqs_paddings:
             reqs_padds = sorted({int(n) for n in num_reqs_paddings if 0 < int(n) <= max_num_reqs})
         else:
-            ufn = partial(_get_padded_num_reqs_with_upper_limit, min_input_pad=self._manager.min_input_pad)
+            ufn = partial(_get_padded_num_reqs_with_upper_limit, min_input_pad=mgr.min_input_pad)
             reqs_padds = sorted({ufn(n, max_num_reqs) for n in range(1, max_num_reqs + 1)})
         if not reqs_padds:
             reqs_padds = [max_num_reqs]
+
         sampler_ufn = partial(
             _get_padded_num_reqs_with_upper_limit,
-            min_input_pad=int(getattr(self._manager, "_sampler_min_input_pad", 1)),
+            min_input_pad=int(getattr(mgr, "_sampler_min_input_pad", 1)),
         )
-        sampler_reqs_padds = sorted(
-            {
-                *reqs_padds,
-                *(sampler_ufn(n, max_num_reqs) for n in range(1, max_num_reqs + 1)),
-            }
+        sampler_reqs_padds = sorted({*reqs_padds, *(sampler_ufn(n, max_num_reqs) for n in range(1, max_num_reqs + 1))})
+        sampler_compile_pairs = (
+            self._get_feasible_compile_pairs(num_tokens_paddings, sampler_reqs_padds)
+            if prune_infeasible_pairs
+            else [(int(t), int(r)) for t in num_tokens_paddings for r in sampler_reqs_padds]
         )
-        if prune_infeasible_pairs:
-            sampler_compile_pairs = self._get_feasible_compile_pairs(num_tokens_paddings, sampler_reqs_padds)
-        else:
-            sampler_compile_pairs = [
-                (int(num_tokens), int(reqs_padd))
-                for num_tokens in num_tokens_paddings
-                for reqs_padd in sampler_reqs_padds
-            ]
 
         model_tokens = sorted({int(t) for t in num_tokens_paddings})
-        self._manager._model_num_tokens_paddings = model_tokens
-        all_reqs_padds = sorted({int(r) for _, r in sampler_compile_pairs})
-        sampler_reqs_padds_to_compile = all_reqs_padds
-        if self._manager.model.mesh.is_mpmd:
-            model_tokens_to_compile = model_tokens
-            reqs_to_compile = reqs_padds
-            model_executor = getattr(self._manager, "_model_executor", None)
+        mgr._model_num_tokens_paddings = model_tokens
+        sampler_reqs_to_compile = sorted({int(r) for _, r in sampler_compile_pairs})
+        sampler_dummy_tokens = max(model_tokens, default=max_num_reqs)
+        common = dict(max_num_reqs=max_num_reqs, metadata=metadata)
+        sampler_steps = [
+            (
+                f"sampler {r:2d} padded requests",
+                partial(
+                    mgr._compile_sampler_variant,
+                    num_tokens=max(int(sampler_dummy_tokens), int(r)),
+                    padded_num_reqs=r,
+                    **common,
+                ),
+            )
+            for r in sampler_reqs_to_compile
+        ]
 
+        if mgr.model.mesh.is_mpmd:
+            model_executor = getattr(mgr, "_model_executor", None)
             if bool(getattr(model_executor, "supports_pipeline_model_step", False)):
-                pp_model_reqs_to_compile = reqs_to_compile
-                pp_model_pairs = [
-                    (int(num_tokens), int(reqs_padd))
-                    for num_tokens in model_tokens_to_compile
-                    for reqs_padd in pp_model_reqs_to_compile
-                    if self._manager._should_use_fused_pipeline_model_step(
-                        num_tokens=int(num_tokens),
-                        padded_num_reqs=int(reqs_padd),
-                    )
+                pp_pairs = [
+                    (int(t), int(r))
+                    for t in model_tokens
+                    for r in reqs_padds
+                    if mgr._should_use_fused_pipeline_model_step(num_tokens=int(t), padded_num_reqs=int(r))
                 ]
-                pp_model_progress = ProgressLogger("eSurge-pp-model-step", logger)
-                for idx, (num_tokens, reqs_padd) in enumerate(pp_model_pairs):
-                    pp_model_progress.update(
-                        idx,
-                        len(pp_model_pairs),
-                        f"Compiling [{idx + 1}/{len(pp_model_pairs)}]: {num_tokens:5d} tokens / {reqs_padd:2d} reqs",
+                pp_steps = [
+                    (
+                        f"{t:5d} tokens / {r:2d} reqs",
+                        partial(mgr._compile_pipeline_model_step_variant, num_tokens=t, padded_num_reqs=r, **common),
                     )
-                    self._manager._compile_pipeline_model_step_variant(
-                        num_tokens=num_tokens,
-                        padded_num_reqs=reqs_padd,
-                        max_num_reqs=max_num_reqs,
-                        metadata=metadata,
-                    )
-                pp_model_progress.complete(f"All {len(pp_model_pairs)} fused PP model-step compilations completed")
-            backbone_variants = [False]
-            if getattr(model_executor, "pipeline_runtime", None) is not None:
-                backbone_variants.append(True)
-            backbone_total = len(model_tokens_to_compile) * len(backbone_variants)
-            backbone_progress = ProgressLogger("eSurge-backbone", logger)
-            backbone_idx = 0
-            for num_tokens in model_tokens_to_compile:
-                for use_pipeline_runtime in backbone_variants:
-                    mode_name = "runtime" if use_pipeline_runtime else "direct"
-                    backbone_progress.update(
-                        backbone_idx,
-                        backbone_total,
-                        f"Compiling [{backbone_idx + 1}/{backbone_total}]: {num_tokens:5d} tokens ({mode_name})",
-                    )
-                    self._manager._compile_backbone_variant(
-                        num_tokens=num_tokens,
-                        max_num_reqs=max_num_reqs,
-                        metadata=metadata,
-                        use_pipeline_runtime=use_pipeline_runtime,
-                    )
-                    backbone_idx += 1
-            backbone_progress.complete(f"All {backbone_total} backbone compilations completed")
+                    for t, r in pp_pairs
+                ]
+                self._run_compile_phase(
+                    "eSurge-pp-model-step", pp_steps, f"All {len(pp_pairs)} fused PP model-step compilations completed"
+                )
 
-            lm_head_progress = ProgressLogger("eSurge-head-sampler", logger)
-            lm_head_reqs_to_compile = reqs_to_compile
-            total_phase2 = len(lm_head_reqs_to_compile) + len(sampler_reqs_padds_to_compile)
-            phase2_idx = 0
-            for reqs_padd in lm_head_reqs_to_compile:
-                lm_head_progress.update(
-                    phase2_idx,
-                    total_phase2,
-                    f"Compiling [{phase2_idx + 1}/{total_phase2}]: {reqs_padd:2d} padded requests",
+            backbone_variants = (
+                [False, True] if getattr(model_executor, "pipeline_runtime", None) is not None else [False]
+            )
+            backbone_steps = [
+                (
+                    f"{t:5d} tokens ({'runtime' if use_rt else 'direct'})",
+                    partial(mgr._compile_backbone_variant, num_tokens=t, use_pipeline_runtime=use_rt, **common),
                 )
-                self._manager._compile_lm_head_variant(
-                    padded_num_reqs=reqs_padd,
-                    max_num_reqs=max_num_reqs,
-                    metadata=metadata,
-                )
-                phase2_idx += 1
-            self._manager._reset_kv_pages_after_compile_warmup()
-        else:
-            reqs_to_compile = all_reqs_padds
-            spmd_req_bucket_by_tokens = {
-                int(num_tokens): self._spmd_model_req_bucket(
-                    int(num_tokens),
-                    reqs_padds,
-                    prune_infeasible_pairs=prune_infeasible_pairs,
-                )
-                for num_tokens in model_tokens
-            }
-            self._manager._spmd_model_req_bucket_by_tokens = spmd_req_bucket_by_tokens
-            model_compile_pairs = [
-                (int(num_tokens), spmd_req_bucket_by_tokens[int(num_tokens)]) for num_tokens in model_tokens
+                for t in model_tokens
+                for use_rt in backbone_variants
             ]
-            model_step_progress = ProgressLogger("eSurge-model-step", logger)
-            for idx, (num_tokens, reqs_padd) in enumerate(model_compile_pairs):
-                model_step_progress.update(
-                    idx,
-                    len(model_compile_pairs),
-                    f"Compiling [{idx + 1}/{len(model_compile_pairs)}]: {num_tokens:5d} tokens / {reqs_padd:2d} reqs",
+            self._run_compile_phase(
+                "eSurge-backbone", backbone_steps, f"All {len(backbone_steps)} backbone compilations completed"
+            )
+
+            lm_head_steps = [
+                (f"{r:2d} padded requests", partial(mgr._compile_lm_head_variant, padded_num_reqs=r, **common))
+                for r in reqs_padds
+            ]
+            phase2_steps = [*lm_head_steps, *sampler_steps]
+            self._run_compile_phase(
+                "eSurge-head-sampler",
+                phase2_steps,
+                f"All {len(phase2_steps)} lm_head/sampler compilations completed",
+                after_first=(len(lm_head_steps), mgr._reset_kv_pages_after_compile_warmup),
+            )
+            logits_buckets = sorted({*(int(r) for r in reqs_padds), *(int(r) for r in sampler_reqs_to_compile)})
+        else:
+            spmd_req_bucket_by_tokens = {
+                int(t): self._spmd_model_req_bucket(int(t), reqs_padds, prune_infeasible_pairs=prune_infeasible_pairs)
+                for t in model_tokens
+            }
+            mgr._spmd_model_req_bucket_by_tokens = spmd_req_bucket_by_tokens
+            model_compile_pairs = [(int(t), spmd_req_bucket_by_tokens[int(t)]) for t in model_tokens]
+            model_steps = [
+                (
+                    f"{t:5d} tokens / {r:2d} reqs",
+                    partial(mgr._compile_model_step_variant, num_tokens=t, padded_num_reqs=r, **common),
                 )
-                self._manager._compile_model_step_variant(
-                    num_tokens=num_tokens,
-                    padded_num_reqs=reqs_padd,
-                    max_num_reqs=max_num_reqs,
-                    metadata=metadata,
-                )
-            model_step_progress.complete(f"All {len(model_compile_pairs)} fused model-step compilations completed")
-            # The general programs are compiled above, so the executor knows which pairs asked for the promise.
-            executor = getattr(self._manager, "_model_executor", None)
+                for t, r in model_compile_pairs
+            ]
+            self._run_compile_phase(
+                "eSurge-model-step",
+                model_steps,
+                f"All {len(model_compile_pairs)} fused model-step compilations completed",
+            )
+            executor = getattr(mgr, "_model_executor", None)
             prefer_replicated = (
                 bool(executor._prefer_replicated_residual())
-                if executor is not None and hasattr(executor, "_prefer_replicated_residual")
+                if hasattr(executor, "_prefer_replicated_residual")
                 else False
             )
             decode_pairs = self._decode_layout_pairs(
@@ -442,49 +295,42 @@ class CompileOrchestrator:
                 prefer_replicated_residual=prefer_replicated,
             )
             for num_tokens, reqs_padd in decode_pairs:
-                self._manager._compile_model_step_variant(
-                    num_tokens=num_tokens,
-                    padded_num_reqs=reqs_padd,
-                    max_num_reqs=max_num_reqs,
-                    metadata=metadata,
-                    decode_layout=True,
+                mgr._compile_model_step_variant(
+                    num_tokens=num_tokens, padded_num_reqs=reqs_padd, decode_layout=True, **common
                 )
             if decode_pairs:
                 logger.info(f"Compiled {len(decode_pairs)} decode-layout model-step variants: {decode_pairs}")
-
-            lm_head_progress = ProgressLogger("eSurge-sampler", logger)
-            total_phase2 = len(sampler_reqs_padds_to_compile)
-            phase2_idx = 0
-        sampler_dummy_tokens = max(model_tokens, default=max_num_reqs)
-        for reqs_padd in sampler_reqs_padds_to_compile:
-            num_tokens = max(int(sampler_dummy_tokens), int(reqs_padd))
-            lm_head_progress.update(
-                phase2_idx,
-                total_phase2,
-                f"Compiling [{phase2_idx + 1}/{total_phase2}]: sampler {reqs_padd:2d} padded requests",
+            self._run_compile_phase(
+                "eSurge-sampler", sampler_steps, f"All {len(sampler_steps)} sampler compilations completed"
             )
-            self._manager._compile_sampler_variant(
-                num_tokens=num_tokens,
-                max_num_reqs=max_num_reqs,
-                padded_num_reqs=reqs_padd,
-                metadata=metadata,
-            )
-            phase2_idx += 1
-        if self._manager.model.mesh.is_mpmd:
-            lm_head_progress.complete(f"All {total_phase2} lm_head/sampler compilations completed")
-        else:
-            lm_head_progress.complete(f"All {total_phase2} sampler compilations completed")
-        # Logits rows follow min(num_tokens, padded_num_reqs) on SPMD (token-indexed
-        # direct projection when num_tokens < padded_num_reqs), and the model request
-        # buckets (plus sampler buckets for fused PP) on MPMD.
-        if self._manager.model.mesh.is_mpmd:
-            logits_buckets = sorted({*(int(r) for r in reqs_padds), *(int(r) for r in sampler_reqs_padds_to_compile)})
-        else:
             logits_buckets = sorted({min(int(t), int(r)) for t, r in spmd_req_bucket_by_tokens.items()})
-        self._manager._warm_step_programs(
-            logits_buckets=logits_buckets,
-            sampler_buckets=[int(r) for r in sampler_reqs_padds_to_compile],
+
+        mgr._warm_step_programs(logits_buckets=logits_buckets, sampler_buckets=[int(r) for r in sampler_reqs_to_compile])
+
+    def _compile_model_variant(
+        self,
+        *,
+        already_compiled: bool,
+        cfg_tokens: int,
+        cfg_reqs: int,
+        max_num_reqs: int,
+        metadata: RaggedPagesCacheConfig | UnifiedAttentionCacheConfig,
+        compile_fn: tp.Callable[..., tp.Any],
+        update_kv_pages: bool = True,
+        debug_key: str | None = None,
+    ) -> None:
+        """Build compile inputs, invoke ``compile_fn``, update ``kv_pages`` if returned, and record debug baseline."""
+        if already_compiled:
+            return
+        mgr = self._manager
+        graphdef, graphstate, graphother, inputs = mgr.get_compile_configurations(
+            mgr.kv_pages, mgr.rng_key, cfg_tokens, max_num_reqs, cfg_reqs, metadata
         )
+        out = compile_fn(graphdef=graphdef, graphstate=graphstate, graphother=graphother, inputs=inputs)
+        if update_kv_pages and out is not None:
+            mgr.kv_pages = out.kv_pages
+        if debug_key is not None and mgr.use_aot_forward and mgr._debug_mode:
+            mgr._debug_baselines[debug_key] = _tree_hash((graphstate, graphother, inputs))
 
     def _compile_model_step_variant(
         self,
@@ -495,40 +341,28 @@ class CompileOrchestrator:
         metadata: RaggedPagesCacheConfig | UnifiedAttentionCacheConfig,
         decode_layout: bool = False,
     ) -> None:
-        """Compile the fused SPMD model step for one token/request bucket pair.
-
-        ``decode_layout=True`` compiles the pair's decode-layout variant for pure-decode windows.
-        """
+        """Compile the fused SPMD model step (or its decode-layout twin) for one bucket pair."""
         executor = self._manager._model_executor
-        if decode_layout:
-            if executor.has_decode_model_step(num_tokens, padded_num_reqs):
-                return
-        elif executor.has_model_step(num_tokens, padded_num_reqs):
-            return
-
-        compargs = self._manager.get_compile_configurations(
-            self._manager.kv_pages,
-            self._manager.rng_key,
-            num_tokens,
-            max_num_reqs,
-            padded_num_reqs,
-            metadata,
+        has_variant = (
+            executor.has_decode_model_step(num_tokens, padded_num_reqs)
+            if decode_layout
+            else executor.has_model_step(num_tokens, padded_num_reqs)
         )
-        graphdef, graphstate, graphother, inputs = compargs
-        model_out = self._manager._model_executor.compile_model_step(
-            num_tokens=num_tokens,
-            padded_num_reqs=padded_num_reqs,
-            graphdef=graphdef,
-            graphstate=graphstate,
-            graphother=graphother,
-            inputs=inputs,
-            decode_layout=decode_layout,
+        self._compile_model_variant(
+            already_compiled=has_variant,
+            cfg_tokens=num_tokens,
+            cfg_reqs=padded_num_reqs,
+            max_num_reqs=max_num_reqs,
+            metadata=metadata,
+            compile_fn=partial(
+                executor.compile_model_step,
+                num_tokens=num_tokens,
+                padded_num_reqs=padded_num_reqs,
+                decode_layout=decode_layout,
+            ),
+            update_kv_pages=not self._manager.model.mesh.is_mpmd,
+            debug_key=f"{num_tokens}_{padded_num_reqs}_hash_in_model_step",
         )
-        if model_out is not None and not self._manager.model.mesh.is_mpmd:
-            self._manager.kv_pages = model_out.kv_pages
-        if self._manager.use_aot_forward and self._manager._debug_mode:
-            warm_args = (graphstate, graphother, inputs)
-            self._manager._debug_baselines[f"{num_tokens}_{padded_num_reqs}_hash_in_model_step"] = _tree_hash(warm_args)
 
     def _compile_pipeline_model_step_variant(
         self,
@@ -539,35 +373,23 @@ class CompileOrchestrator:
         metadata: RaggedPagesCacheConfig | UnifiedAttentionCacheConfig,
     ) -> None:
         """Compile the fused MPMD PP model step for one token/request bucket."""
-        if not self._manager._model_executor.supports_pipeline_model_step:
+        executor = self._manager._model_executor
+        if not executor.supports_pipeline_model_step:
             return
-        if self._manager._model_executor.has_model_step(num_tokens, padded_num_reqs):
-            return
-
-        compargs = self._manager.get_compile_configurations(
-            self._manager.kv_pages,
-            self._manager.rng_key,
-            num_tokens,
-            max_num_reqs,
-            padded_num_reqs,
-            metadata,
+        self._compile_model_variant(
+            already_compiled=executor.has_model_step(num_tokens, padded_num_reqs),
+            cfg_tokens=num_tokens,
+            cfg_reqs=padded_num_reqs,
+            max_num_reqs=max_num_reqs,
+            metadata=metadata,
+            compile_fn=partial(
+                executor.compile_pipeline_model_step,
+                num_tokens=num_tokens,
+                padded_num_reqs=padded_num_reqs,
+            ),
+            update_kv_pages=True,
+            debug_key=f"{num_tokens}_{padded_num_reqs}_hash_in_pp_model_step",
         )
-        graphdef, graphstate, graphother, inputs = compargs
-        model_out = self._manager._model_executor.compile_pipeline_model_step(
-            num_tokens=num_tokens,
-            padded_num_reqs=padded_num_reqs,
-            graphdef=graphdef,
-            graphstate=graphstate,
-            graphother=graphother,
-            inputs=inputs,
-        )
-        if model_out is not None:
-            self._manager.kv_pages = model_out.kv_pages
-        if self._manager.use_aot_forward and self._manager._debug_mode:
-            warm_args = (graphstate, graphother, inputs)
-            self._manager._debug_baselines[f"{num_tokens}_{padded_num_reqs}_hash_in_pp_model_step"] = _tree_hash(
-                warm_args
-            )
 
     def _compile_backbone_variant(
         self,
@@ -577,72 +399,37 @@ class CompileOrchestrator:
         metadata: RaggedPagesCacheConfig | UnifiedAttentionCacheConfig,
         use_pipeline_runtime: bool = True,
     ) -> None:
-        """Compile the backbone (transformer forward) for a token bucket.
-
-        Keyed by ``num_tokens`` only.  Uses ``max_num_reqs`` as the dummy
-        ``padded_num_reqs`` for the warm-up input shapes (metadata shapes are
-        fixed); the decode-layout request bucket passed to
-        :meth:`ModelStepExecutor.compile_backbone` depends on the variant —
-        see the call-site comment.
-        """
-        if self._manager._has_backbone_variant(num_tokens, use_pipeline_runtime=use_pipeline_runtime):
-            return
-
-        compargs = self._manager.get_compile_configurations(
-            self._manager.kv_pages,
-            self._manager.rng_key,
-            num_tokens,
-            max_num_reqs,
-            max_num_reqs,  # padded_num_reqs = max_num_reqs (shapes are fixed)
-            metadata,
+        """Compile the backbone (direct or resident PP runtime) for one token bucket."""
+        executor = self._manager._model_executor
+        self._compile_model_variant(
+            already_compiled=self._manager._has_backbone_variant(num_tokens, use_pipeline_runtime=use_pipeline_runtime),
+            cfg_tokens=num_tokens,
+            cfg_reqs=max_num_reqs,
+            max_num_reqs=max_num_reqs,
+            metadata=metadata,
+            compile_fn=partial(
+                executor.compile_backbone,
+                num_tokens=num_tokens,
+                padded_num_reqs=num_tokens if use_pipeline_runtime else max_num_reqs,
+                use_pipeline_runtime=use_pipeline_runtime,
+            ),
+            update_kv_pages=True,
+            debug_key=f"{num_tokens}_hash_in_backbone",
         )
-        graphdef, graphstate, graphother, inputs = compargs
-        # The resident PP-runtime variant only ever serves decode wavefronts,
-        # where every request contributes exactly one token — its real request
-        # bucket IS the token bucket, so it traces under the decode layout.
-        # The direct-dispatch variant serves mixed prefill windows and keeps
-        # the conservative max_num_reqs bucket (decode layout only when the
-        # token bucket equals max_num_reqs, the historical behavior).
-        backbone_out = self._manager._model_executor.compile_backbone(
-            num_tokens=num_tokens,
-            padded_num_reqs=num_tokens if use_pipeline_runtime else max_num_reqs,
-            graphdef=graphdef,
-            graphstate=graphstate,
-            graphother=graphother,
-            inputs=inputs,
-            use_pipeline_runtime=use_pipeline_runtime,
-        )
-        if backbone_out is not None:
-            self._manager.kv_pages = backbone_out.kv_pages
-        if self._manager.use_aot_forward and self._manager._debug_mode:
-            warm_args = (graphstate, graphother, inputs)
-            self._manager._debug_baselines[f"{num_tokens}_hash_in_backbone"] = _tree_hash(warm_args)
 
     def _reset_kv_pages_after_compile_warmup(self, *, force: bool = False) -> None:
-        """Replace compile warm-up cache pages with fresh runtime pages.
-
-        Upfront MPMD compilation executes the same donated backbone functions
-        used by decode. That makes compilation truthful, but the warm-up inputs
-        are dummy schedules and dummy page tables. Reinitializing here prevents
-        deleted donated buffers and dummy KV writes from leaking into the first
-        user request while preserving the compiled executables in the executor
-        caches.
-
-        Args:
-            force: Rebuild on any mesh, not only MPMD: a warm-up or timing step that raised may have consumed the
-                donated cache, so the live pages can no longer be trusted.
-        """
-        if not force and not self._manager.model.mesh.is_mpmd:
+        """Reinitialize KV pages after compile warm-up so dummy writes/donations cannot leak into serving."""
+        mgr = self._manager
+        if not force and not mgr.model.mesh.is_mpmd:
             return
-        if not hasattr(self._manager, "_cache_quantizer") or not hasattr(self._manager, "_cache_masking_details"):
+        if not hasattr(mgr, "_cache_quantizer") or not hasattr(mgr, "_cache_masking_details"):
             return
-        self._manager.kv_pages = None
+        mgr.kv_pages = None
         gc.collect()
-        self._manager.kv_pages = self._manager._init_operations_cache_with_retry(
-            quantizer=self._manager._cache_quantizer,
-            masking_details=self._manager._cache_masking_details,
+        mgr.kv_pages = mgr._init_operations_cache_with_retry(
+            quantizer=mgr._cache_quantizer, masking_details=mgr._cache_masking_details
         )
-        self._manager._model_executor.refresh_kv_pages_template(self._manager.kv_pages)
+        mgr._model_executor.refresh_kv_pages_template(mgr.kv_pages)
 
     def _compile_lm_head_variant(
         self,
@@ -651,30 +438,17 @@ class CompileOrchestrator:
         max_num_reqs: int,
         metadata: RaggedPagesCacheConfig | UnifiedAttentionCacheConfig,
     ) -> None:
-        """Compile the lm_head (gather + project) for a request bucket.
-
-        Keyed by ``padded_num_reqs`` only.
-        """
-        if self._manager._model_executor.has_lm_head(padded_num_reqs):
-            return
-
-        # We need graphdef/graphstate/graphother for the lm_head compilation.
-        # num_tokens is irrelevant for lm_head — use max_num_reqs as a safe dummy.
-        compargs = self._manager.get_compile_configurations(
-            self._manager.kv_pages,
-            self._manager.rng_key,
-            max_num_reqs,  # num_tokens (irrelevant for lm_head, just needs valid value)
-            max_num_reqs,
-            max_num_reqs,
-            metadata,
-        )
-        graphdef, graphstate, graphother, inputs = compargs
-        self._manager._model_executor.compile_lm_head(
-            padded_num_reqs=padded_num_reqs,
-            graphdef=graphdef,
-            graphstate=graphstate,
-            graphother=graphother,
-            inputs=inputs,
+        """Compile the standalone LM head for one request bucket."""
+        executor = self._manager._model_executor
+        self._compile_model_variant(
+            already_compiled=executor.has_lm_head(padded_num_reqs),
+            cfg_tokens=max_num_reqs,
+            cfg_reqs=max_num_reqs,
+            max_num_reqs=max_num_reqs,
+            metadata=metadata,
+            compile_fn=partial(executor.compile_lm_head, padded_num_reqs=padded_num_reqs),
+            update_kv_pages=False,
+            debug_key=None,
         )
 
     def _compile_sampler_variant(
@@ -686,60 +460,47 @@ class CompileOrchestrator:
         metadata: RaggedPagesCacheConfig | UnifiedAttentionCacheConfig,
         inputs: StepFunctionInputs | None = None,
     ) -> None:
-        """Compile a sampler variant without requiring a matching model variant."""
-        sampler_key = self._manager._sampler_executor.cache_key(padded_num_reqs=padded_num_reqs)
-        greedy_sampler_key = self._manager._sampler_executor.cache_key(padded_num_reqs=padded_num_reqs, greedy=True)
-        if self._manager._sampler_executor.has(sampler_key) and self._manager._sampler_executor.has(greedy_sampler_key):
+        """Compile general and greedy sampler variants for ``padded_num_reqs``."""
+        mgr = self._manager
+        sampler = mgr._sampler_executor
+        sampler_key = sampler.cache_key(padded_num_reqs=padded_num_reqs)
+        greedy_key = sampler.cache_key(padded_num_reqs=padded_num_reqs, greedy=True)
+        if sampler.has(sampler_key) and sampler.has(greedy_key):
             return
         if inputs is None:
-            _, _, _, inputs = self._manager.get_compile_configurations(
-                self._manager.kv_pages,
-                self._manager.rng_key,
-                num_tokens,
-                max_num_reqs,
-                padded_num_reqs,
-                metadata,
+            _, _, _, inputs = mgr.get_compile_configurations(
+                mgr.kv_pages, mgr.rng_key, num_tokens, max_num_reqs, padded_num_reqs, metadata
             )
-        if not self._manager._sampler_executor.has(sampler_key):
-            self._manager._sampler_executor.compile(
-                num_tokens=num_tokens,
-                padded_num_reqs=padded_num_reqs,
-                inputs=inputs,
-                metadata=inputs.batch_metadata,
-            )
-        if not self._manager._sampler_executor.has(greedy_sampler_key):
-            self._manager._sampler_executor.compile(
-                num_tokens=num_tokens,
-                padded_num_reqs=padded_num_reqs,
-                inputs=inputs,
-                metadata=inputs.batch_metadata,
-                greedy=True,
-            )
-        if self._manager.use_aot_forward and self._manager._debug_mode:
-            # ExecutionManager diagnoses the compact *host* window, not the
-            # six packed device arguments consumed by the executable. Keep this
-            # baseline on precisely that ABI (including Python scalar counts).
+        for key, greedy in ((sampler_key, False), (greedy_key, True)):
+            if not sampler.has(key):
+                sampler.compile(
+                    num_tokens=num_tokens,
+                    padded_num_reqs=padded_num_reqs,
+                    inputs=inputs,
+                    metadata=inputs.batch_metadata,
+                    greedy=greedy,
+                )
+        if mgr.use_aot_forward and mgr._debug_mode:
             i32 = numpy.zeros(padded_num_reqs, dtype=numpy.int32)
             f32 = numpy.ones(padded_num_reqs, dtype=numpy.float32)
+            b = numpy.ones(padded_num_reqs, dtype=numpy.bool_)
             sampler_inputs = (
                 int(padded_num_reqs),
                 int(padded_num_reqs),
                 int(num_tokens),
-                i32,  # gather positions
-                i32,  # sampling seeds
-                i32,  # scatter positions
-                i32,  # window rows
-                i32,  # scheduled
-                i32,  # sequence lengths
-                numpy.ones(padded_num_reqs, dtype=numpy.bool_),
-                f32,  # temperature
-                f32,  # top-p
-                i32,  # top-k
-                f32,  # min-p
-                f32,  # frequency penalty
-                f32,  # presence penalty
-                f32,  # repetition penalty
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                b,
+                f32,
+                f32,
+                i32,
+                f32,
+                f32,
+                f32,
+                f32,
             )
-            self._manager._debug_baselines[f"{num_tokens}_{padded_num_reqs}_hash_in_sampler"] = _tree_hash(
-                sampler_inputs
-            )
+            mgr._debug_baselines[f"{num_tokens}_{padded_num_reqs}_hash_in_sampler"] = _tree_hash(sampler_inputs)

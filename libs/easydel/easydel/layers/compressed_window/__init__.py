@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Building blocks for sliding-window + compressed-KV attention.
-
-:class:`GatedPoolCompressor` pools ``ratio`` tokens into one KV latent (stateless and incremental). The ring-window
-helpers write and read the sliding-window ring and gather indexer-selected compressed entries. Indexer scoring and
-candidate-block selection live in :mod:`easydel.layers.indexer`.
-"""
+"""Building blocks for sliding-window + compressed-KV attention."""
 
 from ._compressor import (
     BlockGroupLayout,

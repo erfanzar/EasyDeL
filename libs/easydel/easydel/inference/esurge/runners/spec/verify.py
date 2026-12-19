@@ -11,22 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""On-device resolution of a speculative step.
-
-Every request row of a speculative step is verified, accepted and given its emitted tokens and its next-draft seed
-inside the step's compiled programs (see :meth:`DrafterSpeculation.run_step`). This module holds the traceable pieces
-of those programs and the host helpers for their packed output.
-
-Rows are the window rows of the step (``P`` = the step's request bucket). ``rows[p]`` is an int32 vector of the
-``ROW_*`` fields below and ``params[p]`` a float32 vector of the ``PARAM_*`` sampling fields.
-
-Acceptance is standard speculative sampling with a point-mass proposal (every draft is its drafter's argmax): a
-greedy row accepts a draft equal to the target's argmax; a sampled row accepts draft ``x`` when ``u < p_target(x)``
-(``exp(min(log p_target - log q, 0))`` with ``q(x) = 1``), and on a rejection samples the residual
-``max(p_target - q, 0)``, which is ``p_target`` without ``x``, or takes the argmax when that residual is empty. The
-token after the last draft of a row that accepted every draft is the step sampler's own token, drawn from the target at
-the row's last scheduled position.
-"""
+"""On-device verification, resolution, and host-packing helpers for speculative steps."""
 
 from __future__ import annotations
 
@@ -42,25 +27,15 @@ from easydel.inference.sampling_processors import apply_sampling_constraints
 from ...core.binary_search import apply_topk_mask, apply_topk_mask_bf16, apply_topp_mask, apply_topp_mask_bf16
 
 ROW_LIVE = 0
-"""1 when the row emits tokens this step (its scheduled tokens reach the end of its known tokens)."""
 ROW_SEQ = 1
-"""The request's sequence-buffer row (the packed output's row); -1 for a padding row."""
 ROW_OFFSET = 2
-"""First hidden row (and flat input id) of the row's scheduled tokens."""
 ROW_REAL = 3
-"""Real (non-draft) tokens the row scheduled."""
 ROW_DRAFTS = 4
-"""Drafts the row scheduled after its real tokens (verified this step)."""
 ROW_START = 5
-"""Position of the row's first scheduled token."""
 ROW_DRAFTER = 6
-"""The request's row in the drafter's pooled cache; -1 when it has none."""
 ROW_FRESH = 7
-"""1 when the drafter row starts over (it was just claimed by this request)."""
 ROW_GREEDY = 8
-"""1 for a greedy request (temperature <= 0)."""
 ROW_SPEC = 9
-"""1 when the row drafts in this step."""
 NUM_ROW_FIELDS = 10
 
 PARAM_TEMPERATURE = 0
@@ -72,6 +47,21 @@ NUM_PARAM_FIELDS = 4
 _MASKED = -1e10
 
 
+def _expand_3d(arr: jax.Array | None) -> jax.Array | None:
+    """Broadcast a 2D ``[P, V]`` constraint array to ``[P, 1, V]`` for 3D logits."""
+    return None if arr is None else (arr[:, None, :] if arr.ndim == 2 else arr)
+
+
+def _align_cols(arr: jax.Array, target_cols: int) -> jax.Array:
+    """Right-pad with ``-1`` or trim a 2D int32 array to ``target_cols`` columns."""
+    cols = int(arr.shape[1])
+    if cols < target_cols:
+        return jnp.concatenate([arr, jnp.full((int(arr.shape[0]), target_cols - cols), -1, jnp.int32)], axis=1)
+    if cols > target_cols:
+        return arr[:, :target_cols]
+    return arr
+
+
 def filter_logits(
     logits: jax.Array,
     temperature: jax.Array,
@@ -79,20 +69,17 @@ def filter_logits(
     top_k: jax.Array,
     min_p: jax.Array,
 ) -> jax.Array:
-    """Apply one request's top-k, top-p, temperature and min-p filters, in the sampler's order.
-
-    Filters at their inactive value (``top_k <= 0``, ``top_p >= 1``, ``temperature <= 0``, ``min_p <= 0``) are
-    skipped. Masked entries get a large negative value.
+    """Apply top-k, top-p, temperature, and min-p filters in sampler order.
 
     Args:
-        logits: ``[rows, vocab]`` logits of one request.
-        temperature: Scalar temperature.
-        top_p: Scalar nucleus threshold.
-        top_k: Scalar top-k count.
-        min_p: Scalar min-p threshold (probability space, relative to the top probability).
+        logits: ``[rows, vocab]`` logits for one request.
+        temperature: Scalar temperature (``<= 0`` skips scaling).
+        top_p: Scalar nucleus threshold (``>= 1`` skips).
+        top_k: Scalar top-k count (``<= 0`` skips).
+        min_p: Scalar relative min-p threshold (``<= 0`` skips).
 
     Returns:
-        Filtered float32 logits of the same shape.
+        Filtered float32 logits with the same shape as ``logits``.
     """
     use_bf16 = logits.dtype == jnp.bfloat16
     x = logits if use_bf16 else logits.astype(jnp.float32)
@@ -120,21 +107,17 @@ def gather_rows(
     *,
     num_draft_tokens: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Gather each row's verify stripe, scheduled drafts and sampled token from a step's outputs.
-
-    Stripe column ``j`` of a row is the hidden row that predicts the token after the row's ``j``-th draft: column 0
-    predicts the first draft, column ``d`` (``d`` = the row's drafts) is its last scheduled token. Columns past ``d``
-    repeat column ``d``.
+    """Gather each row's verify stripe, scheduled drafts, and sampled token.
 
     Args:
-        hidden: ``[T, H]`` hidden rows of the step, one per scheduled token.
-        sampled: ``[R >= P]`` tokens the step's sampler drew, in window-row order.
-        input_ids: Flat input ids of the step (the token of hidden row ``i`` is ``input_ids[i]``).
-        rows: ``[P, NUM_ROW_FIELDS]`` int32 row fields.
-        num_draft_tokens: Static maximum drafts per row ``K``.
+        hidden: ``[T, H]`` hidden rows for the step.
+        sampled: ``[R >= P]`` sampled token ids in window-row order.
+        input_ids: Flat input token ids of the step.
+        rows: ``[P, NUM_ROW_FIELDS]`` int32 row metadata.
+        num_draft_tokens: Static maximum draft count ``K``.
 
     Returns:
-        ``(stripe [P, K + 1, H], drafts [P, K] (-1 past each row's drafts), sampled [P])``.
+        ``(stripe [P, K + 1, H], drafts [P, K], sampled [P])``.
     """
     k = int(num_draft_tokens)
     p = int(rows.shape[0])
@@ -151,17 +134,7 @@ def gather_rows(
 
 
 class Resolution(typing.NamedTuple):
-    """Per-row result of :func:`resolve_rows`.
-
-    Attributes:
-        emitted: ``[P, K + 1]`` tokens the row emits (accepted drafts, then the corrected or bonus token), -1 padded;
-            all -1 for rows that do not emit.
-        accepted: ``[P]`` accepted drafts, -1 for rows that do not emit.
-        seed_tokens: ``[P]`` the last emitted token (the next draft's input token).
-        seed_positions: ``[P]`` position of the hidden row that seeds the next draft.
-        seed_index: ``[P]`` stripe column of that hidden row (the accepted count; 0 for rows that do not emit).
-        rng_key: The advanced key.
-    """
+    """Per-row verification result produced by :func:`resolve_rows`."""
 
     emitted: jax.Array
     accepted: jax.Array
@@ -182,19 +155,21 @@ def resolve_rows(
     allowed_token_ids_mask: jax.Array | None = None,
     bad_words_token_ids: jax.Array | None = None,
 ) -> Resolution:
-    """Verify every row's drafts and choose its emitted tokens (the rule is in the module docstring).
+    """Verify every row's drafts and select emitted tokens and next-draft seeds.
 
     Args:
-        logits: ``[P, K, V]`` target logits at the draft positions (stripe columns ``0..K-1``); ``None`` when
-            ``K == 0``.
-        drafts: ``[P, K]`` scheduled drafts, -1 past each row's draft count.
-        sampled: ``[P]`` the step sampler's token per row (drawn at the row's last scheduled token).
-        rows: ``[P, NUM_ROW_FIELDS]`` int32 row fields.
-        params: ``[P, NUM_PARAM_FIELDS]`` float32 sampling fields.
-        rng_key: Key for the acceptance draws and residual samples.
+        logits: ``[P, K, V]`` target logits at draft positions, or ``None`` when ``K == 0``.
+        drafts: ``[P, K]`` scheduled draft ids (``-1`` past each row's draft count).
+        sampled: ``[P]`` sampler bonus token per row.
+        rows: ``[P, NUM_ROW_FIELDS]`` int32 row metadata.
+        params: ``[P, NUM_PARAM_FIELDS]`` float32 sampling parameters.
+        rng_key: PRNG key for acceptance and residual draws.
+        logit_bias: Optional logit bias constraint tensor.
+        allowed_token_ids_mask: Optional allowed-token mask tensor.
+        bad_words_token_ids: Optional bad-words token id tensor.
 
     Returns:
-        The :class:`Resolution`.
+        :class:`Resolution` containing emitted tokens, accepted counts, seeds, and advanced RNG key.
     """
     p, k = int(drafts.shape[0]), int(drafts.shape[1])
     count = rows[:, ROW_DRAFTS]
@@ -202,22 +177,12 @@ def resolve_rows(
     greedy = rows[:, ROW_GREEDY] > 0
     if k > 0 and logits is not None:
         if logits.ndim == 3:
-            _bias = None if logit_bias is None else (logit_bias[:, None, :] if logit_bias.ndim == 2 else logit_bias)
-            _allow = (
-                None
-                if allowed_token_ids_mask is None
-                else (
-                    allowed_token_ids_mask[:, None, :]
-                    if allowed_token_ids_mask.ndim == 2
-                    else allowed_token_ids_mask
-                )
+            logits = apply_sampling_constraints(
+                logits,
+                _expand_3d(logit_bias),
+                _expand_3d(allowed_token_ids_mask),
+                _expand_3d(bad_words_token_ids),
             )
-            _bad = (
-                None
-                if bad_words_token_ids is None
-                else (bad_words_token_ids[:, None, :] if bad_words_token_ids.ndim == 2 else bad_words_token_ids)
-            )
-            logits = apply_sampling_constraints(logits, _bias, _allow, _bad)
         else:
             logits = apply_sampling_constraints(logits, logit_bias, allowed_token_ids_mask, bad_words_token_ids)
         logits = logits.astype(jnp.float32)
@@ -237,7 +202,6 @@ def resolve_rows(
         accept = jax.random.uniform(key_u, (p, k), dtype=jnp.float32) < p_x
         residual = jnp.where(jnp.arange(vocab, dtype=jnp.int32)[None, None, :] == x[..., None], -jnp.inf, log_p)
         resampled = jax.random.categorical(key_r, residual, axis=-1).astype(jnp.int32)
-        # An empty residual (the target puts all its mass on the draft) cannot reject; keep the rule total anyway.
         resampled = jnp.where(p_x >= 1.0, jnp.argmax(filtered, axis=-1).astype(jnp.int32), resampled)
         target = jnp.where(greedy[:, None], argmax, jnp.where(accept, x, resampled))
         valid = jnp.arange(k, dtype=jnp.int32)[None, :] < count[:, None]
@@ -248,8 +212,6 @@ def resolve_rows(
         accepted = jnp.zeros((p,), jnp.int32)
         target = jnp.zeros((p, k + 1), jnp.int32)
     col = jnp.arange(k + 1, dtype=jnp.int32)[None, :]
-    # Column j < count holds the target's token at draft j (the draft itself when accepted, the correction at the
-    # first rejection); column count is the sampler's bonus token.
     tokens = jnp.where(col < count[:, None], target, sampled[:, None])
     emitted = jnp.where(jnp.logical_and(col <= accepted[:, None], live[:, None]), tokens, -1)
     seed_index = jnp.where(live, accepted, 0)
@@ -274,29 +236,11 @@ def pack_rows(
     num_rows: int,
     num_draft_tokens: int,
 ) -> jax.Array:
-    """Pack a step's results into the one int32 array the host reads, ``[num_rows, 2K + 2]``.
-
-    Row ``r`` is sequence-buffer row ``r``. Columns ``[0, K + 1)`` are the emitted tokens, column ``K + 1`` the
-    accepted count and ``[K + 2, 2K + 2)`` the next drafts; everything is -1 padded, and rows outside the window are
-    all -1.
-    """
+    """Pack step results into ``[num_rows, 2K + 2]`` int32 host-transfer layout."""
     k = int(num_draft_tokens)
     p = int(emitted.shape[0])
-    emitted_i32 = emitted.astype(jnp.int32)
-    emitted_cols = int(emitted_i32.shape[1])
-    if emitted_cols < k + 1:
-        emitted_i32 = jnp.concatenate([emitted_i32, jnp.full((p, k + 1 - emitted_cols), -1, jnp.int32)], axis=1)
-    elif emitted_cols > k + 1:
-        emitted_i32 = emitted_i32[:, : k + 1]
-    if drafts is None:
-        drafts_i32 = jnp.full((p, k), -1, jnp.int32)
-    else:
-        drafts_i32 = drafts.astype(jnp.int32)
-        draft_cols = int(drafts_i32.shape[1])
-        if draft_cols < k:
-            drafts_i32 = jnp.concatenate([drafts_i32, jnp.full((p, k - draft_cols), -1, jnp.int32)], axis=1)
-        elif draft_cols > k:
-            drafts_i32 = drafts_i32[:, :k]
+    emitted_i32 = _align_cols(emitted.astype(jnp.int32), k + 1)
+    drafts_i32 = jnp.full((p, k), -1, jnp.int32) if drafts is None else _align_cols(drafts.astype(jnp.int32), k)
     packed = jnp.concatenate([emitted_i32, accepted[:, None].astype(jnp.int32), drafts_i32], axis=1).astype(jnp.int32)
     seq = jnp.where(rows[:, ROW_SEQ] >= 0, rows[:, ROW_SEQ], int(num_rows))
     return jnp.full((int(num_rows), 2 * k + 2), -1, jnp.int32).at[seq].set(packed, mode="drop")
@@ -311,14 +255,9 @@ def pack_pooled_drafts(
     num_rows: int,
     num_draft_tokens: int | None = None,
 ) -> jax.Array:
-    """Pack a pooled first draft as ``spec_out``: the previous token in emit[0], accepted=-1, then drafts."""
-    k_in = int(drafts.shape[1])
-    k = k_in if num_draft_tokens is None else int(num_draft_tokens)
-    drafts_i32 = drafts.astype(jnp.int32)
-    if k_in < k:
-        drafts_i32 = jnp.concatenate([drafts_i32, jnp.full((int(drafts_i32.shape[0]), k - k_in), -1, jnp.int32)], axis=1)
-    elif k_in > k:
-        drafts_i32 = drafts_i32[:, :k]
+    """Pack a pooled first draft as ``spec_out``: ``seed_tokens`` in col 0, ``accepted=-1``, then drafts."""
+    k = int(drafts.shape[1]) if num_draft_tokens is None else int(num_draft_tokens)
+    drafts_i32 = _align_cols(drafts.astype(jnp.int32), k)
     safe_rows = jnp.where(output_rows >= 0, output_rows, int(num_rows))
     packed = jnp.full((int(num_rows), 2 * k + 2), -1, jnp.int32)
     packed = packed.at[safe_rows, 0].set(seed_tokens.astype(jnp.int32), mode="drop")
@@ -327,40 +266,23 @@ def pack_pooled_drafts(
 
 @functools.partial(jax.jit, static_argnames=("num_draft_tokens",))
 def widen_spec_out(spec_out: jax.Array, *, num_draft_tokens: int) -> jax.Array:
-    """Align a packed ``[num_rows, 2*k_in + 2]`` result to ``[num_rows, 2*K + 2]`` by right-padding with ``-1``."""
+    """Align a packed ``[num_rows, 2*k_in + 2]`` result to ``[num_rows, 2*K + 2]``."""
     k = int(num_draft_tokens)
     spec_i32 = spec_out.astype(jnp.int32)
     width = int(spec_i32.shape[1])
-    target_width = 2 * k + 2
-    if width == target_width:
+    if width == 2 * k + 2:
         return spec_i32
     k_in = max(0, (width - 2) // 2)
-    n_rows = int(spec_i32.shape[0])
-    emitted = spec_i32[:, : k_in + 1]
+    emitted = _align_cols(spec_i32[:, : k_in + 1], k + 1)
     accepted = spec_i32[:, k_in + 1 : k_in + 2]
-    drafts = spec_i32[:, k_in + 2 : 2 * k_in + 2]
-    if k_in < k:
-        emitted = jnp.concatenate([emitted, jnp.full((n_rows, k - k_in), -1, jnp.int32)], axis=1)
-        drafts = jnp.concatenate([drafts, jnp.full((n_rows, k - k_in), -1, jnp.int32)], axis=1)
-    elif k_in > k:
-        emitted = emitted[:, : k + 1]
-        drafts = drafts[:, :k]
+    drafts = _align_cols(spec_i32[:, k_in + 2 : 2 * k_in + 2], k)
     return jnp.concatenate([emitted, accepted, drafts], axis=1)
 
 
 def split_packed(packed: np.ndarray, num_draft_tokens: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Host views of a packed step result: ``(emitted [N, K + 1], accepted [N], drafts [N, K])``."""
+    """Return host views ``(emitted [N, K + 1], accepted [N], drafts [N, K])``."""
     k = int(num_draft_tokens)
     return packed[:, : k + 1], packed[:, k + 1], packed[:, k + 2 :]
-
-
-def merge_packed(parts: typing.Sequence[np.ndarray]) -> np.ndarray:
-    """Merge the packed results of a step's windows (each covers its own rows, -1 elsewhere)."""
-    out = np.array(parts[0], copy=True)
-    for part in parts[1:]:
-        mask = np.any(part >= 0, axis=1)
-        out[mask] = part[mask]
-    return out
 
 
 __all__ = (
@@ -369,7 +291,6 @@ __all__ = (
     "Resolution",
     "filter_logits",
     "gather_rows",
-    "merge_packed",
     "pack_pooled_drafts",
     "pack_rows",
     "resolve_rows",

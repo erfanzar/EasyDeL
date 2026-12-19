@@ -12,19 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Family-agnostic eSurge drafter for DSpark-style whole-block draft models (DeepSeek-V4 / V4.1).
-
-A DSpark draft model reads the backbone's *main* hidden states (concatenated target-layer stream means, width
-``len(dspark_target_layer_ids) * D``), keeps one sliding-window K/V ring per stage, and drafts a whole block greedily
-in one pass. The drafter here owns the ring pool, the per-row position bookkeeping and the jitted programs; the draft
-model supplies the architecture. The draft model must expose:
-
-- ``config`` with ``hidden_size``, ``sliding_window``, ``head_dim`` and ``dspark_target_layer_ids``;
-- ``block_size`` and ``num_stages``;
-- ``_main_x(main_hidden)`` (stage-0 ``main_norm(main_proj(.))``) and ``stages[i].self_attn.main_kv(main_x, positions)``;
-- ``draft(token_ids, main_hidden_step, state, embed, lm_head) -> (ids, logits, confidence, state)`` taking and
-  returning a :class:`DSparkState`.
-"""
+"""Family-agnostic eSurge drafter for DSpark-style whole-block draft models (DeepSeek-V4 / V4.1)."""
 
 from __future__ import annotations
 
@@ -39,12 +27,7 @@ from jaxtyping import Array
 
 
 class DSparkState(tp.NamedTuple):
-    """Draft-model state: one sliding-window ring per stage and the next main position.
-
-    Attributes:
-        window_kv: Per stage ``[B, sliding_window, head_dim]`` post-RoPE main K/V ring (token ``p`` at slot ``p % W``).
-        position: ``int32 [B]`` position of the main hidden state the next ``draft`` call gets.
-    """
+    """Draft-model state: per-stage sliding-window main K/V rings and next main position."""
 
     window_kv: tuple[Array, ...]
     position: Array
@@ -59,29 +42,7 @@ def pad_pow2(count: int, minimum: int = 8) -> int:
 
 
 class DSparkDrafter:
-    """eSurge drafter that runs a DSpark draft model over the backbone's main hidden states.
-
-    Contract with the eSurge runner (the flags are read through ``getattr`` by the runner / strategy):
-
-    - ``needs_main_hidden``: the model step returns ``concat([last_hidden, main_hidden], -1)`` rows (width
-      ``(1 + T) * D``); the drafter reads the ``main_hidden`` part ``[D:]`` of every row.
-    - ``whole_block_draft``: one :meth:`draft_window` call proposes the whole window (greedy), instead of the
-      per-token loop of the generic strategy.
-    - ``rolls_back_cache``: the target cache (compressed-window caches) is not paged, so the runner snapshots it before
-      a speculative verify window and, when any draft is rejected, restores it and replays the accepted prefix. The
-      DSpark rings are NOT rolled back: only committed positions are ever written into them.
-    - ``supports_compressed_window_cache``: lifts the runner's compressed-window / drafter incompatibility guard.
-    - ``supports_prefix_draft``: makes the runner return full hidden rows for prompt windows (the rings are seeded
-      from every prompt position).
-
-    Ring bookkeeping (host side, per drafter row ``r``): ``_through[r]`` is the highest main position whose K/V is in
-    the rings of row ``r``. Window hidden rows reach the drafter through :meth:`observe_window` (committed real tokens,
-    written eagerly) and :meth:`draft_window` (accepted draft positions, written lazily once the verify outcome is
-    known, followed by the seed position itself). A row whose positions are not contiguous (missing hidden rows,
-    chunked prefill) is marked broken and simply stops drafting: output stays correct, speculation just turns off.
-
-    Only greedy requests are drafted for (the draft head is greedy).
-    """
+    """eSurge whole-block greedy drafter driving a DSpark draft model over backbone main hidden states."""
 
     supports_prefix_draft: bool = True
     supports_return_full_log_probs: bool = False
@@ -99,15 +60,7 @@ class DSparkDrafter:
         num_draft_tokens: int | None = None,
         dtype: jnp.dtype | None = None,
     ):
-        """Create the drafter.
-
-        Args:
-            target_model: The causal LM whose embedding and LM head the draft model shares.
-            dspark: The DSpark draft model (built under ``config.mesh``; see the module docstring for its interface).
-            num_draft_tokens: Drafted tokens per verify window; clamped to ``dspark.block_size``. ``None`` uses the
-                full block.
-            dtype: Ring storage dtype; defaults to the target model's ``dtype``.
-        """
+        """Initialize the DSpark drafter for ``target_model`` and ``dspark``."""
         block = int(dspark.block_size)
         requested = block if num_draft_tokens is None else int(num_draft_tokens)
         self.target_model = target_model
@@ -130,21 +83,23 @@ class DSparkDrafter:
         """Accept the runner's max model length (rings are window-sized, so nothing to size)."""
         del max_length
 
+    def _clear_tracking(self) -> None:
+        self._owner.clear()
+        self._through.clear()
+        self._last_window.clear()
+        self._broken.clear()
+
     def reset_request(self, request_id: str | None = None) -> None:
         """Forget per-request ring ownership for ``request_id`` (or every row when ``None``)."""
         if request_id is None:
-            self._owner.clear()
-            self._through.clear()
-            self._last_window.clear()
-            self._broken.clear()
+            self._clear_tracking()
             return
         self.release_request(str(request_id))
 
     def release_request(self, request_id: str) -> None:
         """Release any drafter ring row owned by ``request_id`` (on finish or preemption)."""
         rid = str(request_id)
-        rows = [row for row, owner in self._owner.items() if owner == rid]
-        for row in rows:
+        for row in [r for r, owner in self._owner.items() if owner == rid]:
             self._owner.pop(row, None)
             self._through.pop(row, None)
             self._last_window.pop(row, None)
@@ -162,10 +117,7 @@ class DSparkDrafter:
         self._programs = None
         self._rings = None
         self._capacity = 0
-        self._owner.clear()
-        self._through.clear()
-        self._last_window.clear()
-        self._broken.clear()
+        self._clear_tracking()
 
     def reset(self, batch_size: int) -> None:
         """Re-allocate zeroed rings for ``batch_size`` rows and forget every row owner."""
@@ -182,10 +134,7 @@ class DSparkDrafter:
         rings = tuple(jnp.zeros((rows, self.window, head_dim), self.dtype) for _ in range(int(self.dspark.num_stages)))
         self._rings = rings if replicated is None else tuple(jax.device_put(ring, replicated) for ring in rings)
         self._capacity = rows
-        self._owner.clear()
-        self._through.clear()
-        self._last_window.clear()
-        self._broken.clear()
+        self._clear_tracking()
 
     def _reset_row(self, row: int, req_id: str) -> None:
         """Hand ``row`` to ``req_id``: zero its rings and restart its position bookkeeping."""
@@ -291,16 +240,7 @@ class DSparkDrafter:
         return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
 
     def precompile(self, *, max_num_reqs: int, max_tokens: int, hidden_dtype: jnp.dtype | None = None) -> None:
-        """Compile the ring-append and batched-draft programs for every padded row count serving can produce.
-
-        Warm-up calls target the out-of-range row ``capacity`` only, so every ring write is dropped and the drafter
-        state is unchanged. Only the per-token-bucket row gather stays lazy (it holds no draft-model work).
-
-        Args:
-            max_num_reqs: Request pool size (drafter rows).
-            max_tokens: Largest per-step token bucket.
-            hidden_dtype: Dtype of the model step's hidden rows; defaults to the ring dtype.
-        """
+        """Precompile ring-append and batched-draft programs for all power-of-two serving buckets."""
         self.ensure_batch_size(max(1, int(max_num_reqs)))
         self._ensure_programs()
         dstate, tstate, append, _step, step_batch, _gather = self._programs
@@ -347,12 +287,7 @@ class DSparkDrafter:
             self._rings = append(dstate, self._rings, main, positions_a, rows_a)
 
     def _catch_up(self, row: int, start: int) -> None:
-        """Write positions accepted after the previous window (accepted drafts) up to ``start - 1`` from its hidden.
-
-        A window whose verify accepted draft tokens committed positions beyond its real tokens; when no draft was
-        proposed afterwards (:meth:`draft_window` writes them lazily) they are filled here from the remembered hidden
-        rows of that window.
-        """
+        """Write previously accepted draft positions up to ``start - 1`` from the remembered window."""
         through = self._through.get(row, -1)
         previous = self._last_window.get(row)
         if through >= start - 1 or previous is None:
@@ -367,15 +302,7 @@ class DSparkDrafter:
                 self._through[row] = start - 1
 
     def observe_window(self, hidden: jax.Array | None, entries: list[tuple[str, int, int, int, int, int]]) -> None:
-        """Record the committed real tokens of one executed window.
-
-        Args:
-            hidden: Window hidden rows ``[N, (1 + T) * D]`` (last hidden | main hidden), or ``None``.
-            entries: ``(req_id, row, offset, start, n_commit, count)`` per scheduled request: the request's rows start
-                at ``hidden[offset]``, its first token is at position ``start``, ``n_commit`` leading tokens are
-                committed (scheduled draft tokens excluded) and ``count`` tokens were scheduled in total.
-                ``n_commit < 0`` means the hidden rows are unavailable.
-        """
+        """Record committed real tokens from one executed window into the drafter rings."""
         if not entries:
             return
         self.ensure_batch_size(max(row for _rid, row, *_rest in entries) + 1)
@@ -403,6 +330,21 @@ class DSparkDrafter:
             self._through[row] = last - 1
         self._write(hidden, gather, rows, positions)
 
+    def _prepare_draft_row(
+        self, req_id: str, row: int, seed_position: int, offset: int, start: int, n: int
+    ) -> tuple[int, int, list[int]] | None:
+        """Validate draft eligibility for ``row`` and return ``(position, local, missing_positions)`` or ``None``."""
+        position = int(seed_position)
+        local = position - start
+        if self._owner.get(row) != str(req_id) or row in self._broken or not 0 <= local < int(n):
+            return None
+        through = self._through.get(row, -1)
+        if through < start - 1:
+            self._broken.add(row)
+            return None
+        missing = list(range(max(through + 1, start), position))[-self.window :]
+        return position, local, missing
+
     def draft_window(
         self,
         *,
@@ -416,38 +358,16 @@ class DSparkDrafter:
         n: int,
         k: int,
     ) -> list[int]:
-        """Greedily draft ``k`` tokens after ``seed_token`` (at position ``seed_position + 1``).
-
-        Args:
-            req_id: Request being drafted for.
-            row: The request's stable drafter row.
-            seed_token: Last accepted token.
-            seed_position: Position of the main hidden state the draft reads (``seed_token``'s position minus one);
-                must lie inside the window ``[start, start + n)`` of the last observed step.
-            hidden: The last observed step's hidden rows ``[N, (1 + T) * D]``.
-            offset: Row of ``hidden`` holding the request's first token of that step.
-            start: Position of that first token.
-            n: Number of tokens the request had in that step.
-            k: Tokens to draft (``<= num_draft_tokens``).
-
-        Returns:
-            ``k`` drafted token ids, or ``[]`` when this row cannot draft (broken / out-of-window seed).
-        """
-        req_id = str(req_id)
-        position = int(seed_position)
-        local = position - int(start)
-        if self._owner.get(row) != req_id or row in self._broken or not 0 <= local < int(n):
+        """Greedily draft ``k`` tokens after ``seed_token`` (at ``seed_position + 1``)."""
+        row, start, offset = int(row), int(start), int(offset)
+        prepared = self._prepare_draft_row(req_id, row, seed_position, offset, start, n)
+        if prepared is None:
             return []
-        through = self._through.get(row, -1)
-        if through < start - 1:
-            self._broken.add(row)
-            return []
-        missing = list(range(max(through + 1, int(start)), position))[-self.window :]
+        position, local, missing = prepared
         if missing:
-            self._write(hidden, [int(offset) + q - int(start) for q in missing], [row] * len(missing), missing)
+            self._write(hidden, [offset + q - start for q in missing], [row] * len(missing), missing)
         self._ensure_programs()
         dstate, tstate, _append, step, _step_batch, _gather = self._programs
-        main_step = hidden[int(offset) + local][self.hidden_size :]
         with self._context():
             ids, self._rings = step(
                 dstate,
@@ -455,7 +375,7 @@ class DSparkDrafter:
                 self._rings,
                 jnp.asarray(row, dtype=jnp.int32),
                 jnp.asarray(int(seed_token), dtype=jnp.int32),
-                main_step,
+                hidden[offset + local][self.hidden_size :],
                 jnp.asarray(position, dtype=jnp.int32),
             )
         self._through[row] = position
@@ -466,25 +386,9 @@ class DSparkDrafter:
         hidden: jax.Array,
         entries: tp.Sequence[tuple[str, int, int, int, int, int, int, int]],
     ) -> list[list[int]]:
-        """Batched :meth:`draft_window` over many requests of the same observed step: one draft pass, one host sync.
-
-        Per row the bookkeeping is exactly :meth:`draft_window`'s (owner / broken / window checks, lazy write of the
-        accepted positions, ``_through`` advanced to the seed position). Rows are independent, so writing every row's
-        missing positions first and then drafting all rows together equals the sequential per-row calls.
-
-        Args:
-            hidden: The last observed step's hidden rows ``[N, (1 + T) * D]`` (shared by every entry).
-            entries: ``(req_id, row, seed_token, seed_position, offset, start, n, k)`` per request, as the keyword
-                arguments of :meth:`draft_window`; rows must be distinct.
-
-        Returns:
-            Drafted token ids per entry, in input order (``[]`` for rows that cannot draft).
-
-        Raises:
-            ValueError: If two entries share a drafter row.
-        """
+        """Batched :meth:`draft_window` over distinct requests from the same observed step."""
         results: list[list[int]] = [[] for _ in entries]
-        live: list[tuple[int, int, int, int, int, int]] = []  # (entry index, row, token, hidden row, position, k)
+        live: list[tuple[int, int, int, int, int, int]] = []
         gather: list[int] = []
         rows: list[int] = []
         positions: list[int] = []
@@ -494,14 +398,10 @@ class DSparkDrafter:
             if row in seen:
                 raise ValueError(f"draft_windows: drafter row {row} appears twice.")
             seen.add(row)
-            position = int(seed_position)
-            local = position - start
-            if self._owner.get(row) != str(req_id) or row in self._broken or not 0 <= local < int(n):
+            prepared = self._prepare_draft_row(req_id, row, seed_position, offset, start, n)
+            if prepared is None:
                 continue
-            if self._through.get(row, -1) < start - 1:
-                self._broken.add(row)
-                continue
-            missing = list(range(max(self._through.get(row, -1) + 1, start), position))[-self.window :]
+            position, local, missing = prepared
             gather.extend(offset + q - start for q in missing)
             rows.extend([row] * len(missing))
             positions.extend(missing)

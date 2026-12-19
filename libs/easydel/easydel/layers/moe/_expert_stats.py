@@ -12,40 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Expert-load recording for any fused-MoE model.
-
-Expert-parallel shards own a contiguous block of the expert axis
-(``roll_to_expert_id = experts_per_shard * expert_shard_id`` in
-``_moe_module.py``), so a shard's grouped-matmul work is the token count of its
-block. Nothing in the runtime measured that, which made it impossible to say
-whether routing skew was costing anything — or what an expert-placement change
-would be worth.
-
-This records the per-expert token histogram that the fused path *already*
-computes (``group_size`` in :func:`~._communication_utils.permute`), so
-recording adds no arithmetic to the model. It is family-agnostic: every MoE
-model routes through that one function, so the recorder sees deepseek-v2/v3/v4,
-qwen3-moe, mixtral, gpt-oss, glm4-moe and anything else registered, with no
-per-model code.
-
-Two deliberate design points:
-
-* **Activation is a ContextVar scope, not an environment variable.** Outside
-  :func:`record_expert_load` the hook is a single ``is None`` check at trace
-  time and emits nothing into the graph.
-* **Transport is a debug callback, which makes this a CALIBRATION tool, not a
-  production counter.** ``jax.debug.callback`` serializes the step. For
-  always-on accounting the right vehicle is an ``spx.Buffer`` accumulator
-  (see :class:`easydel.infra.utils.ModuleCaches` for the pattern), which rides
-  the existing graphstate and so does not disturb a compiled runner's pinned
-  ``in_shardings``/``out_shardings``.
-
-Example:
-    >>> from easydel.layers.moe import record_expert_load
-    >>> with record_expert_load() as rec:
-    ...     model(input_ids=ids)
-    >>> rec.summary()["per_layer_max_over_mean"]
-"""
+"""Expert-load recording and placement imbalance metrics for fused-MoE models."""
 
 from __future__ import annotations
 
@@ -73,19 +40,7 @@ __all__ = [
 
 @dataclass(frozen=True)
 class ExpertLoadRecord:
-    """One router histogram: tokens routed to each expert in one call.
-
-    Attributes:
-        counts: Per-expert token counts, global expert order. Shape ``[E]``.
-        layer_idx: Layer that produced it, or ``None`` when the caller did not
-            supply one (then :meth:`ExpertLoadRecorder.stack` falls back to
-            call order).
-        regime: ``"decode"`` or ``"prefill"``, from the ambient
-            :func:`~easydel.infra.sharding.decode_mode_specs` scope.
-        step: Monotonic index of the forward pass within the recording scope.
-        call_id: Optional identity shared only by replicas of one call/chunk.
-        replica_id: Optional replica identity; deduplication requires both IDs.
-    """
+    """One router histogram: tokens routed to each expert in one call."""
 
     counts: np.ndarray
     layer_idx: int | None
@@ -97,15 +52,7 @@ class ExpertLoadRecord:
 
 @dataclass
 class ExpertLoadRecorder:
-    """Collects :class:`ExpertLoadRecord`s and reduces them to placement stats.
-
-    Attributes:
-        ep_size: Expert-parallel shard count the statistics are reduced over.
-            Placement quality is only meaningful relative to a shard count.
-        max_records: Ring capacity. Long calibration runs would otherwise grow
-            without bound; the newest records win.
-        records: Collected histograms.
-    """
+    """Collects :class:`ExpertLoadRecord`s and reduces them to placement stats."""
 
     ep_size: int = 1
     max_records: int = 200_000
@@ -122,29 +69,20 @@ class ExpertLoadRecorder:
         call_id: tp.Hashable | None = None,
         replica_id: int | None = None,
     ) -> None:
-        """Append one histogram, dropping the oldest when at capacity.
-
-        Without explicit identity every addition is a genuine call/chunk. To
-        submit replicas, give them the same call_id and distinct replica_id;
-        only that identified call is deduplicated, never inferred from counts.
-        """
+        """Append one histogram, dropping the oldest when at capacity."""
         if len(self.records) >= self.max_records:
             self.records.pop(0)
             self._dropped += 1
         self.records.append(ExpertLoadRecord(np.asarray(counts), layer_idx, regime, self._step, call_id, replica_id))
 
     def mark_step(self) -> None:
-        """Advance the forward-pass counter (optional; for per-step stats)."""
+        """Advance the forward-pass counter."""
         self._step += 1
 
     def _logical_records(self, regime: str | None) -> list[tuple[int, ExpertLoadRecord]]:
-        """Use one aggregation contract for summaries and interchange exports."""
         chosen = [r for r in self.records if regime is None or r.regime == regime]
         labelled = {int(r.layer_idx) for r in chosen if r.layer_idx is not None}
-        next_anonymous = 0
-        anonymous_calls = {}
-        seen = set()
-        logical = []
+        next_anonymous, anonymous_calls, seen, logical = 0, {}, set(), []
         for rec in chosen:
             if rec.layer_idx is None:
                 call = (rec.step, rec.regime, rec.call_id)
@@ -169,18 +107,7 @@ class ExpertLoadRecorder:
         return logical
 
     def stack(self, regime: str | None = None) -> dict[int, np.ndarray]:
-        """Sum genuine calls/chunks per layer, deduplicating only identified replicas.
-
-        Runtime dispatch filters known replica shards before recording. Public
-        additions without call/replica identities are never averaged, even when
-        mark_step is omitted. Anonymous layers retain the call-order fallback.
-
-        Args:
-            regime: Keep only records from this regime, or ``None`` for all.
-
-        Returns:
-            ``{layer_idx: counts}`` with counts summed over steps.
-        """
+        """Sum genuine calls/chunks per layer, deduplicating only identified replicas."""
         per_layer: dict[int, np.ndarray] = {}
         for key, rec in self._logical_records(regime):
             acc = per_layer.get(key)
@@ -189,13 +116,7 @@ class ExpertLoadRecorder:
         return per_layer
 
     def summary(self, regime: str | None = None) -> dict[str, tp.Any]:
-        """Placement statistics for the recorded traffic.
-
-        Returns:
-            Dict with per-layer and aggregate shard imbalance
-            (``max/mean``), balancedness, the imbalance an optimal placement
-            would reach, and the implied reduction in MoE time.
-        """
+        """Placement statistics for the recorded traffic."""
         per_layer = self.stack(regime)
         if not per_layer:
             return {"n_layers": 0, "regime": regime}
@@ -205,14 +126,12 @@ class ExpertLoadRecorder:
                 continue
             loads = shard_loads(counts, self.ep_size)
             best = optimal_shard_loads(counts, self.ep_size)
-            tiles = shard_active_experts(counts, self.ep_size)
             cur.append(float(loads.max() / loads.mean()))
             opt.append(float(best.max() / best.mean()))
-            act.append(tiles)
+            act.append(shard_active_experts(counts, self.ep_size))
         if not cur:
             return {"n_layers": 0, "regime": regime}
-        cur_a, opt_a = np.asarray(cur), np.asarray(opt)
-        act_a = np.asarray(act)  # [layers, ep]
+        cur_a, opt_a, act_a = np.asarray(cur), np.asarray(opt), np.asarray(act)
         total = np.sum(np.stack(list(per_layer.values())), axis=0)
         agg = shard_loads(total, self.ep_size)
         return {
@@ -234,13 +153,7 @@ class ExpertLoadRecorder:
         }
 
     def to_arrays(self, regime: str | None = None) -> dict[str, np.ndarray]:
-        """Export in EPLB interchange format.
-
-        ``logical_count`` is ``[steps, layers, experts]`` and
-        ``physical_to_logical_map`` is ``[layers, physical_experts]``. Keeping
-        the step axis matters: aggregate counts understate per-step decode
-        skew, and any placement solver worth running consumes the steps.
-        """
+        """Export in EPLB interchange format (``logical_count`` and ``physical_to_logical_map``)."""
         logical = self._logical_records(regime)
         if not logical:
             return {}
@@ -252,8 +165,10 @@ class ExpertLoadRecorder:
         l_ix = {v: i for i, v in enumerate(layers)}
         for key, rec in logical:
             out[s_ix[rec.step], l_ix[key]] += rec.counts.astype(np.int64)
-        phys = np.tile(np.arange(n_e, dtype=np.int64), (len(layers), 1))
-        return {"logical_count": out, "physical_to_logical_map": phys}
+        return {
+            "logical_count": out,
+            "physical_to_logical_map": np.tile(np.arange(n_e, dtype=np.int64), (len(layers), 1)),
+        }
 
     def save(self, path: str, regime: str | None = None) -> str:
         """Write :meth:`to_arrays` to ``path`` as ``.npz`` (GCS-aware)."""
@@ -273,33 +188,15 @@ class ExpertLoadRecorder:
 
 
 def shard_loads(counts: np.ndarray, ep_size: int) -> np.ndarray:
-    """Token load per EP shard under the runtime's contiguous-block placement.
-
-    Shard ``d`` owns experts ``[d*E/ep, (d+1)*E/ep)`` — see
-    ``build_ep_traffic_matrix`` and ``local_permute``, both of which derive
-    ownership by integer division on the expert index.
-    """
+    """Token load per EP shard under contiguous-block placement."""
     counts = np.asarray(counts, dtype=np.float64)
     ep_size = max(1, int(ep_size))
     per = counts.shape[0] // ep_size
-    if per == 0:
-        return counts.sum(keepdims=True)
-    return counts[: per * ep_size].reshape(ep_size, per).sum(axis=1)
+    return counts.sum(keepdims=True) if per == 0 else counts[: per * ep_size].reshape(ep_size, per).sum(axis=1)
 
 
 def shard_active_experts(counts: np.ndarray, ep_size: int) -> np.ndarray:
-    """Non-empty experts per EP shard — the quantity that sets grouped-matmul cost.
-
-    Measured on v5p (int4 expert path, DeepSeek-V4 shapes): grouped-matmul time
-    is flat in a shard's TOKEN count (0.85x-2.0x load at fixed buffer height all
-    within 0.1%) and near-linear in the number of non-empty experts (4/8/16/32/48
-    experts -> 0.039/0.041/0.062/0.116/0.170 ms). Each expert's group is far
-    smaller than one m-tile, so every touched expert costs a full tile whether it
-    holds 1 row or 100.
-
-    Consequence: balancing *tokens* across shards changes nothing. Report this
-    alongside :func:`shard_loads` so the distinction stays visible.
-    """
+    """Non-empty experts per EP shard."""
     counts = np.asarray(counts)
     ep_size = max(1, int(ep_size))
     per = counts.shape[0] // ep_size
@@ -309,23 +206,13 @@ def shard_active_experts(counts: np.ndarray, ep_size: int) -> np.ndarray:
 
 
 def balancedness(counts: np.ndarray, ep_size: int) -> float:
-    """``mean/max`` over shard loads: 1.0 is perfect, lower is worse.
-
-    Same definition reports, so numbers are comparable against theirs.
-    """
+    """``mean/max`` over shard loads (1.0 is perfect)."""
     loads = shard_loads(counts, ep_size)
     return float((loads.mean() + 1e-5) / (loads.max() + 1e-5))
 
 
 def optimal_shard_loads(counts: np.ndarray, ep_size: int) -> np.ndarray:
-    """Shard loads under the best equal-cardinality placement (greedy LPT).
-
-    Every shard must keep exactly ``E/ep`` experts or the shard shapes stop
-    matching, so this is number partitioning with a cardinality constraint,
-    not free bin packing. Greedy longest-processing-time lands within a
-    fraction of a percent of optimal at these sizes and is the same heuristic
-    ``balanced_packing`` uses.
-    """
+    """Shard loads under greedy LPT equal-cardinality expert placement."""
     counts = np.asarray(counts, dtype=np.float64)
     ep_size = max(1, int(ep_size))
     per = counts.shape[0] // ep_size
@@ -346,27 +233,13 @@ _recorder_var: contextvars.ContextVar[ExpertLoadRecorder | None] = contextvars.C
 
 
 def active_expert_load_recorder() -> ExpertLoadRecorder | None:
-    """The recorder for the enclosing :func:`record_expert_load` scope, if any."""
+    """Return the recorder for the enclosing :func:`record_expert_load` scope, if any."""
     return _recorder_var.get()
 
 
 @contextmanager
 def record_expert_load(ep_size: int = 1, max_records: int = 200_000) -> tp.Iterator[ExpertLoadRecorder]:
-    """Scope that captures every fused-MoE router histogram.
-
-    Calibration only — the histograms leave the device through
-    ``jax.debug.callback``, which serializes the step. Do not wrap a
-    throughput measurement in this.
-
-    Args:
-        ep_size: Expert-parallel shard count to reduce statistics over. Read
-            the model's mesh (``config.mesh.shape["ep"]``) to pass the value
-            the runtime actually uses.
-        max_records: Ring capacity before the oldest records are dropped.
-
-    Yields:
-        The :class:`ExpertLoadRecorder` collecting for this scope.
-    """
+    """Calibration scope that captures every fused-MoE router histogram via ``jax.debug.callback``."""
     recorder = ExpertLoadRecorder(ep_size=int(ep_size), max_records=int(max_records))
     token = _recorder_var.set(recorder)
     try:
@@ -382,22 +255,7 @@ def maybe_record_group_sizes(
     layer_idx: int | None = None,
     replica_id=None,
 ) -> None:
-    """Record ``group_size`` when a recording scope is active; else do nothing.
-
-    Called from :func:`~._communication_utils.permute`. When no scope is open
-    this returns before touching the traced value, so nothing is added to the
-    graph.
-
-    Args:
-        group_size: Traced per-expert token counts, shape ``[num_experts]``.
-        num_experts: Expert count, used to validate the histogram width.
-        roll_to_expert_id: Rotation applied to expert ids before counting
-            (ring-of-experts). Undone here so records are always in GLOBAL
-            expert order regardless of dispatch path.
-        layer_idx: Owning layer, when the caller knows it.
-        replica_id: Index among identical dispatch histograms; only zero is kept.
-            Omit when the caller has not explicitly identified replication.
-    """
+    """Record ``group_size`` when a recording scope is active; no-op otherwise."""
     recorder = _recorder_var.get()
     if recorder is None:
         return
@@ -407,16 +265,10 @@ def maybe_record_group_sizes(
     from easydel.infra.sharding import inference_mode_forces_decode
 
     regime = "decode" if inference_mode_forces_decode() else "prefill"
-    # The ring-of-experts roll is ``experts_per_shard * lax.axis_index(...)`` -- a tracer -- so it has to travel
-    # through the callback as an operand and be applied host-side; a Python-int-only path would silently skip it.
     roll = jnp.zeros((), jnp.int32) if roll_to_expert_id is None else jnp.asarray(roll_to_expert_id, jnp.int32)
-
     replica = jnp.zeros((), jnp.int32) if replica_id is None else jnp.asarray(replica_id, jnp.int32)
 
     def _sink(counts, shift, replica):
-        # Explicit dispatch topology identifies identical EP/TP replicas.
-        # Keep every genuine DP shard, chunk and repeated forward from replica
-        # zero instead of guessing a multiplicity from the record count.
         if int(np.asarray(replica)) != 0:
             return
         counts = np.asarray(counts)

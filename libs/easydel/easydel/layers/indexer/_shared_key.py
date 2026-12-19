@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared-key lightning indexer with a candidate-block prefilter.
-
-Index keys are ``k_norm(wk(latent))`` of a compressed-KV source's pre-RoPE latent rather than the output of an
-indexer-private compressor, so several layers can score against one key set. Rotary application is supplied by the
-caller as callables, keeping this layer independent of any rope convention.
-"""
+"""Shared-key lightning indexer with a candidate-block prefilter."""
 
 from __future__ import annotations
 
@@ -37,7 +32,8 @@ from easydel.layers.linears import ColumnParallelLinear
 from easydel.layers.norms import RMSNorm
 
 from ._paged import bounded_block_max_topk, slot_entry_topk
-from ._selection import IndexerSelection, _score_row_layout
+from ._primitives import pad_axis, score_head_dots, slice_dim
+from ._selection import IndexerSelection, _dispatch_tpu_row_mesh
 
 __all__ = (
     "SCORING_KERNELS",
@@ -53,60 +49,25 @@ __all__ = (
 )
 
 logger = get_logger(__name__)
-
-# Valid ``scoring_kernel`` values: the set behind ``EasyDeLBaseConfig.index_scoring_kernel``.
 SCORING_KERNELS = INDEX_SCORING_KERNELS
 
 
 def check_scoring_kernel(scoring_kernel: str) -> str:
-    """Validate a ``scoring_kernel`` setting.
-
-    Args:
-        scoring_kernel: Requested scoring path.
-
-    Returns:
-        The validated value.
-
-    Raises:
-        ValueError: When it is not one of :data:`SCORING_KERNELS`.
-    """
+    """Validate a ``scoring_kernel`` setting against :data:`SCORING_KERNELS`."""
     if scoring_kernel not in SCORING_KERNELS:
         raise ValueError(f"scoring_kernel must be one of {SCORING_KERNELS}, got {scoring_kernel!r}.")
     return scoring_kernel
 
 
 def resolve_index_scoring_kernel(setting: str | None) -> str:
-    """The indexer scoring path for ``EasyDeLBaseConfig.index_scoring_kernel``.
-
-    ``None`` (the default) picks ``"pallas"`` (the fused ``indexer_scores`` operation) on TPU and ``"xla"`` elsewhere.
-    On TPU v5p a 12-layer GLM-5.3-Flash forward and backward on 16 sequences of 131072 tokens with 4-way tensor
-    parallelism took 10.00 s with ``"pallas"`` and 10.24 s with ``"xla"``; the gradient norms differed by 0.004%.
-
-    Args:
-        setting: ``"xla"``, ``"pallas"`` or ``None``.
-
-    Returns:
-        ``"xla"`` or ``"pallas"``.
-
-    Raises:
-        ValueError: When ``setting`` is neither ``None`` nor one of :data:`SCORING_KERNELS`.
-    """
+    """Resolve ``EasyDeLBaseConfig.index_scoring_kernel`` (``None`` -> ``"pallas"`` on TPU, else ``"xla"``)."""
     if setting is not None:
         return check_scoring_kernel(setting)
     return "pallas" if jax.default_backend() == "tpu" else "xla"
 
 
 def warn_unsupported_scoring_kernel(config: tp.Any, indexer: str) -> None:
-    """Warn once when ``config.index_scoring_kernel`` asks for a fused scoring path an indexer does not have.
-
-    ``index_scoring_kernel`` is a base-config setting; indexers with a fused path (pooled, compressed, shared-key)
-    take it through their config. Indexers without one call this from their constructor to report an explicit
-    ``"pallas"`` request; they keep scoring with the ``"xla"`` path. ``None`` (the default) does not warn.
-
-    Args:
-        config: Model config carrying ``index_scoring_kernel``.
-        indexer: Indexer description used in the message (for example ``"GLM-MoE-DSA token"``).
-    """
+    """Warn once when ``config.index_scoring_kernel`` requests a fused scoring path this indexer lacks."""
     requested = getattr(config, "index_scoring_kernel", None)
     if requested not in (None, "xla"):
         logger.warning_once(
@@ -123,61 +84,39 @@ def fused_head_scores(
     precision: jax.lax.PrecisionLike = None,
     mesh_source: object | None = None,
 ) -> Float[Array, "batch seq entries"]:
-    """``sum_h weights[b, s, h] * relu(q[b, s, h] . keys[b, t])`` (fp32) through the ``indexer_scores`` operation.
-
-    Operands are contracted in fp32 at ``precision``, the same contract as the dense XLA expression. On TPU the
-    ejkernel Pallas kernel keeps the per-head logits in VMEM. A Mosaic call cannot be GSPMD-partitioned, so on a
-    multi-device mesh the kernel runs under ``shard_map`` with the score-row layout resolved from ``mesh_source`` (an
-    object exposing ``mesh`` and ``runtime_sharding_resolver``, e.g. a model config): batch / query rows follow the
-    activation partition, heads and keys stay whole on every device (the output is head-summed). Inside a fully
-    manual region the kernel runs per device directly. Without a resolvable layout on a multi-device mesh, and off
-    TPU, the operation's XLA reference runs and GSPMD partitions it.
-
-    Args:
-        q: Index queries ``[B, S, H, D]``.
-        keys: Index keys ``[B, T, D]``.
-        weights: Per-head weights ``[B, S, H]`` with every positive scale folded in.
-        precision: Contraction precision.
-        mesh_source: Optional mesh / resolver provider.
-
-    Returns:
-        fp32 scores ``[B, S, T]``, differentiable in all three operands.
-    """
-    # Imported lazily: ``easydel.operations`` imports ``easydel.layers``.
+    """Compute ``sum_h weights[b, s, h] * relu(q[b, s, h] . keys[b, t])`` via ``indexer_scores``."""
     from easydel.operations import resolve_operation
 
     config = mesh_source if hasattr(mesh_source, "operation_configs") else None
     op = resolve_operation("indexer_scores", config, runtime_dtype=jnp.float32, runtime_softmax_dtype=jnp.float32)
-    query = jnp.swapaxes(q.astype(jnp.float32), 1, 2)  # [B, H, S, D]
-    head_w = jnp.swapaxes(weights.astype(jnp.float32), 1, 2)[..., None]  # [B, H, S, 1]
-    keys = keys.astype(jnp.float32)
+    query = jnp.swapaxes(q.astype(jnp.float32), 1, 2)
+    head_w = jnp.swapaxes(weights.astype(jnp.float32), 1, 2)[..., None]
+    keys_f32 = keys.astype(jnp.float32)
 
-    def native() -> Array:
-        return op.forward_native(query, keys, head_w, precision=precision).scores
+    def on_mesh(mesh: jax.sharding.Mesh, spec: PartitionSpec) -> Array:
+        rows_b, rows_s = spec[0], spec[1]
+        in_specs = (
+            PartitionSpec(rows_b, None, rows_s, None),
+            PartitionSpec(rows_b, None, None),
+            PartitionSpec(rows_b, None, rows_s, None),
+        )
+        return op(
+            query,
+            keys_f32,
+            head_w,
+            precision=precision,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=PartitionSpec(rows_b, rows_s, None),
+        ).scores
 
-    def per_device() -> Array:
-        return op(query, keys, head_w, precision=precision).scores
-
-    if jax.default_backend() != "tpu":
-        return native()
-    ambient = jax.sharding.get_abstract_mesh()
-    if not ambient.empty and ambient.manual_axes:
-        auto = [name for name in ambient.axis_names if name not in ambient.manual_axes and ambient.shape[name] > 1]
-        return native() if auto else per_device()
-    batch, seq = q.shape[:2]
-    mesh, spec = _score_row_layout(mesh_source, (batch, seq, keys.shape[1]))
-    if mesh is None:
-        return per_device() if jax.device_count() == 1 else native()
-    if mesh.size == 1:
-        return per_device()
-    rows_b, rows_s = spec[0], spec[1]
-    in_specs = (
-        PartitionSpec(rows_b, None, rows_s, None),
-        PartitionSpec(rows_b, None, None),
-        PartitionSpec(rows_b, None, rows_s, None),
+    return _dispatch_tpu_row_mesh(
+        mesh_source,
+        (q.shape[0], q.shape[1], keys_f32.shape[1]),
+        on_local=lambda: op(query, keys_f32, head_w, precision=precision).scores,
+        on_mesh=on_mesh,
+        fallback=lambda: op.forward_native(query, keys_f32, head_w, precision=precision).scores,
     )
-    out_specs = PartitionSpec(rows_b, rows_s, None)
-    return op(query, keys, head_w, precision=precision, mesh=mesh, in_specs=in_specs, out_specs=out_specs).scores
 
 
 def select_candidate_blocks(
@@ -186,20 +125,7 @@ def select_candidate_blocks(
     topk_blocks: int,
     block_size: int,
 ) -> Bool[Array, "batch seq entries"]:
-    """Level one of a two-level top-k: keep each query's ``topk_blocks`` best blocks of entries.
-
-    A block scores the max of its entries (unreachable entries are already ``-inf``); the block holding the query's
-    newest reachable entry is always kept; picks that come back ``-inf`` are dropped.
-
-    Args:
-        scores: Masked indexer scores ``[B, S, T]`` (``-inf`` where unreachable).
-        compress_lens: Reachable entry count per query ``[B, S]``.
-        topk_blocks: Number of blocks to keep.
-        block_size: Entries per block.
-
-    Returns:
-        Boolean entry mask ``[B, S, T]``.
-    """
+    """Level-one two-level top-k: keep each query's ``topk_blocks`` best blocks (always keeping the newest block)."""
     batch, seq, width = scores.shape
     pad = (-width) % block_size
     padded = jnp.pad(scores, ((0, 0), (0, 0), (0, pad)), constant_values=-jnp.inf)
@@ -224,40 +150,18 @@ def shared_key_scores(
     scoring_kernel: str = "xla",
     mesh_source: object | None = None,
 ) -> Float[Array, "batch seq entries"]:
-    """Differentiable shared-key indexer scores ``sum_h relu(q_h . k_t) * w_h`` (``-inf`` beyond each query's reach).
-
-    Rows are independent, so callers may pass any query slice (``q`` / ``weights`` / ``positions`` cut along ``seq``)
-    to bound memory; a position of ``-1`` reaches nothing.
-
-    Args:
-        q: Rotated indexer queries ``[B, S, H, D]``.
-        weights: Per-head weights ``[B, S, H]`` (scaling folded in).
-        index_k: Index keys ``[B, T, D]``.
-        positions: Query positions ``[B, S]``.
-        ratio: Source tokens per entry (query ``s`` reaches entries ``< (s + 1) // ratio``).
-        precision: Matmul precision.
-        scoring_kernel: ``"xla"`` (dense einsum) or ``"pallas"`` (:func:`fused_head_scores` for more than one query).
-        mesh_source: Mesh / resolver provider for the fused path on a multi-device mesh.
-
-    Returns:
-        fp32 scores ``[B, S, T]``.
-    """
+    """Differentiable shared-key indexer scores ``sum_h relu(q_h . k_t) * w_h`` (``-inf`` beyond reach)."""
     if check_scoring_kernel(scoring_kernel) == "pallas" and q.shape[1] > 1:
         scores = fused_head_scores(q, index_k, weights, precision=precision, mesh_source=mesh_source)
     else:
-        logits = jnp.einsum("bshd,btd->bsht", q.astype(jnp.float32), index_k.astype(jnp.float32), precision=precision)
-        scores = jnp.sum(jax.nn.relu(logits) * weights[..., None], axis=2)
+        scores = score_head_dots(q, index_k, weights=weights, precision=precision)
     compress_lens = entry_reach(positions, ratio)
     reachable = jnp.arange(index_k.shape[1], dtype=jnp.int32)[None, None, :] < compress_lens[..., None]
     return jnp.where(reachable, scores, -jnp.inf)
 
 
 class IndexerScoreInputs(tp.NamedTuple):
-    """Lazy shared-key indexer scores: everything :func:`shared_key_scores` needs, without the ``[B, S, T]`` tensor.
-
-    Consumers that need scores (an auxiliary indexer loss) compute them per query tile; :meth:`dense` materializes
-    the full tensor for small inputs and tests.
-    """
+    """Lazy shared-key indexer scores evaluated per query tile without materializing ``[B, S, T]``."""
 
     q: Array
     weights: Array
@@ -269,7 +173,7 @@ class IndexerScoreInputs(tp.NamedTuple):
     mesh_source: tp.Any = None
 
     def rows(self, q: Array, weights: Array, positions: Array) -> Array:
-        """Scores of a query slice (the slice of :attr:`q` / :attr:`weights` / :attr:`positions` given)."""
+        """Scores of a query slice."""
         return shared_key_scores(
             q,
             weights,
@@ -282,25 +186,23 @@ class IndexerScoreInputs(tp.NamedTuple):
         )
 
     def dense(self) -> Array:
-        """Full ``[B, S, T]`` scores."""
+        """Materialize full ``[B, S, T]`` scores."""
         return self.rows(self.q, self.weights, self.positions)
 
     def pad_rows(self, pad: int) -> IndexerScoreInputs:
-        """Append ``pad`` query rows that reach nothing (position ``-1``), for tiling along ``seq``."""
+        """Append ``pad`` unreachable query rows (position ``-1``) for tiled scans."""
         if pad <= 0:
             return self
         return self._replace(
-            q=jnp.pad(self.q, ((0, 0), (0, pad), (0, 0), (0, 0))),
-            weights=jnp.pad(self.weights, ((0, 0), (0, pad), (0, 0))),
-            positions=jnp.pad(self.positions.astype(jnp.int32), ((0, 0), (0, pad)), constant_values=-1),
+            q=pad_axis(self.q, pad, axis=1),
+            weights=pad_axis(self.weights, pad, axis=1),
+            positions=pad_axis(self.positions.astype(jnp.int32), pad, axis=1, constant_values=-1),
         )
 
     def score_rows(self, start: Array, size: int) -> Array:
-        """Scores ``[B, size, T]`` of query rows ``start .. start + size`` (``start`` may be traced)."""
+        """Scores ``[B, size, T]`` of query rows ``start .. start + size``."""
         return self.rows(
-            jax.lax.dynamic_slice_in_dim(self.q, start, size, axis=1),
-            jax.lax.dynamic_slice_in_dim(self.weights, start, size, axis=1),
-            jax.lax.dynamic_slice_in_dim(self.positions, start, size, axis=1),
+            slice_dim(self.q, start, size), slice_dim(self.weights, start, size), slice_dim(self.positions, start, size)
         )
 
 
@@ -311,45 +213,15 @@ def selection_bias(
     score_proxy: Float[Array, "batch seq entries"] | None = None,
     mask: Bool[Array, "batch seq entries"] | None = None,
 ) -> Float[Array, "batch 1 seq entries"]:
-    """Additive fp32 bias opening the selected compressed entries (``-1`` / out-of-range = no entry).
-
-    Args:
-        topk: Selected entry offsets ``[B, S, k]``.
-        num_entries: Width of the entry axis.
-        score_proxy: Optional full-domain indexer scores ``[B, S, T]``; adds a straight-through term that is zero in
-            the primal and routes gradients into the scores at selected entries.
-        mask: Optional dense form of ``topk`` (saves the scatter when its width is ``num_entries``).
-
-    Returns:
-        ``[B, 1, S, T]`` bias: ``0`` at selected entries, the fp32 minimum elsewhere.
-    """
-    selection = IndexerSelection(topk, score_proxy, mask)
-    return selection.to_bias(num_entries, dtype=jnp.float32, mask_value=MASK_MIN)[:, None]
+    """Additive fp32 bias ``[B, 1, S, T]`` opening selected entries (``0`` selected, ``MASK_MIN`` elsewhere)."""
+    return IndexerSelection(topk, score_proxy, mask).to_bias(num_entries, dtype=jnp.float32, mask_value=MASK_MIN)[
+        :, None
+    ]
 
 
 @dataclass(frozen=True)
 class SharedKeyIndexerConfig:
-    """Scalar settings of :class:`SharedKeyIndexer`, independent of model configs.
-
-    Args:
-        hidden_size: Hidden width feeding the per-head weights.
-        q_lora_rank: Width of the shared query residual.
-        index_n_heads: Number of scoring heads.
-        index_head_dim: Per-head query / key width.
-        index_topk: Maximum entries selected per query.
-        ratio: Source tokens per compressed entry (sets each query's reachable entry count).
-        key_input_dim: Width of the KV source latent the index keys are projected from.
-        owns_keys: Whether this indexer carries ``wk`` / ``k_norm`` (it is the key owner).
-        is_candidate_source: Publish candidate blocks (level-one selection) for later indexers.
-        uses_candidates: Restrict scores to previously published candidate blocks.
-        candidate_topk_blocks: Blocks kept by the level-one selection.
-        candidate_block_size: Entries per candidate block.
-        rms_norm_eps: Epsilon of the index-key RMSNorm.
-        initializer_range: Standard deviation of the projection initializers.
-        scoring_kernel: Dense multi-query scoring of the differentiable scores (``return_scores``): ``"xla"``
-            (default, dense einsum) or ``"pallas"`` (the registered ``indexer_scores`` operation; fused Pallas
-            kernel on TPU). Selection keeps the context-bounded selectors either way.
-    """
+    """Scalar settings of :class:`SharedKeyIndexer`, independent of model configs."""
 
     hidden_size: int
     q_lora_rank: int
@@ -378,16 +250,7 @@ class SharedKeyIndexerConfig:
 
 
 class SharedKeyIndexer(spx.Module):
-    """Chooses up to ``index_topk`` compressed entries per query against externally supplied index keys.
-
-    ``score[t] = sum_h relu(q_h . k_t) * w_h`` with ``w = weights_proj(x) * index_head_dim^-0.5 * n_heads^-0.5``;
-    entries beyond the query's reach ``(position + 1) // ratio`` are excluded. Selection is a hard top-k (no gradient
-    flows through it); ``forward(..., return_scores=True)`` additionally returns the differentiable scores so a caller
-    can train the indexer with an auxiliary objective. A candidate source also returns a block mask; a candidate user only scores inside it.
-
-    Parameter leaves: ``q_b_proj.weight``, ``weights_proj.weight`` and, when ``owns_keys``, ``wk.weight`` and
-    ``k_norm.weight``.
-    """
+    """Chooses up to ``index_topk`` compressed entries per query against externally supplied index keys."""
 
     def __init__(
         self,
@@ -398,15 +261,6 @@ class SharedKeyIndexer(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the indexer.
-
-        Args:
-            config: Scalar indexer settings.
-            dtype: Activation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number generators (consumed in q / weights / key / norm order).
-        """
         self.precision = precision
         self.ratio = config.ratio
         self.n_heads = config.index_n_heads
@@ -442,15 +296,7 @@ class SharedKeyIndexer(spx.Module):
         latent: Float[Array, "batch entries dim"],
         rotate_keys: tp.Callable[[Array], Array],
     ) -> Float[Array, "batch entries index_dim"]:
-        """Index keys ``[B, T, index_head_dim]`` from the KV source's pre-RoPE latent.
-
-        Args:
-            latent: Pre-RoPE compressed latent ``[B, T, key_input_dim]``.
-            rotate_keys: Rotary callable mapping keys ``[B, T, index_head_dim]`` to rotated keys of the same shape.
-
-        Returns:
-            Rotated index keys.
-        """
+        """Project, normalize, and rotate index keys from pre-RoPE compressed latent."""
         return rotate_keys(self.k_norm(self.wk(latent)))
 
     def forward(
@@ -465,37 +311,7 @@ class SharedKeyIndexer(spx.Module):
         kernel_mesh: object | None = None,
         slot_axes: tp.Sequence[str] = (),
     ) -> tuple[Array, Array | None] | tuple[Array, Array | None, Array]:
-        """Return ``(topk [B, S, k] int32 with -1 padding, published candidate block ids or None)``.
-
-        ``index_k`` may be longer than the reachable range (a decode cache buffer). Selection runs through the shared
-        context-bounded selectors (:func:`~easydel.layers.indexer.slot_entry_topk`,
-        :func:`~easydel.layers.indexer.bounded_block_max_topk`): only entries below each query's
-        ``(position + 1) // ratio`` are scored, so the cost follows the live context, not the buffer length, and no
-        ``[B, S, T]`` score tensor is built. A candidate user whose candidates hold fewer reachable entries than
-        ``index_topk`` returns ``-1`` for the rest (the reference keeps arbitrary ``-inf`` ties there; the released
-        configuration never reaches that case).
-
-        Args:
-            hidden_states: Attention-input hidden states ``[B, S, hidden]``.
-            q_residual: Normed query residual ``[B, S, q_lora]``.
-            index_k: Rotated index keys ``[B, T, index_head_dim]`` (``None`` or empty selects nothing).
-            rotate_queries: Rotary callable mapping queries ``[B, S, H, index_head_dim]`` to the same layout.
-            candidates: Candidate block ids ``[B, S, KB]`` (ascending, ``-1``-padded) published by the candidate
-                source (used when ``uses_candidates``).
-            positions: Query positions ``[B, S]``.
-            return_scores: Also return :class:`IndexerScoreInputs` for the differentiable reachability-masked scores
-                (``-inf`` beyond each query's reach, before candidate masking), for an auxiliary training objective.
-                The ``[B, S, T]`` tensor is never built here; consumers evaluate it per query tile (``None`` when
-                there are no entries).
-            kernel_mesh: Mesh for the replicated-key Pallas selector dispatch (``None`` keeps XLA on multi-device).
-            slot_axes: Mesh axes ``index_k`` is slot-sharded over (a slot-sharded decode cache). When given, selection
-                runs under one ``shard_map`` over those axes: every device scores only its own slots against its
-                local key shard (fused Pallas on TPU), so no key buffer is gathered and the work is split ``N`` ways.
-
-        Returns:
-            The selection and, on a candidate source, its published candidate block ids ``[B, S, KB]``; with
-            ``return_scores`` a third element, the scores.
-        """
+        """Select per-query top-k entries and optional candidate block ids (plus lazy scores when requested)."""
         batch, seq, _ = hidden_states.shape
         entries = 0 if index_k is None else index_k.shape[1]
         if entries == 0:
@@ -504,10 +320,7 @@ class SharedKeyIndexer(spx.Module):
             return (*empty, None) if return_scores else empty
         q, weights = self.query_and_weights(hidden_states, q_residual, rotate_queries)
         compress_lens = entry_reach(positions, self.ratio)
-        # Selection carries no gradient; it reads only each query's reachable prefix (shared bounded selectors).
-        sel_q = jax.lax.stop_gradient(q.astype(jnp.float32))
-        sel_w = jax.lax.stop_gradient(weights)
-        keys = jax.lax.stop_gradient(index_k)
+        sel_q, sel_w, keys = jax.lax.stop_gradient((q.astype(jnp.float32), weights, index_k))
         cand = candidates if self.uses_candidates else None
         mesh = getattr(kernel_mesh, "jax_mesh", kernel_mesh)
         if slot_axes and mesh is not None and getattr(mesh, "size", 1) > 1:
@@ -537,10 +350,8 @@ class SharedKeyIndexer(spx.Module):
         candidates: Array | None,
         kernel_mesh: object | None,
     ) -> tuple[Array, Array | None]:
-        """Published candidate blocks (candidate source only) and the entry top-k over each query's reach."""
-        published = None
-        if self.is_candidate_source:
-            published = bounded_block_max_topk(
+        published = (
+            bounded_block_max_topk(
                 q,
                 weights,
                 keys,
@@ -549,6 +360,9 @@ class SharedKeyIndexer(spx.Module):
                 self.candidate_block_size,
                 precision=self.precision,
             )
+            if self.is_candidate_source
+            else None
+        )
         topk = slot_entry_topk(
             q,
             weights,
@@ -572,11 +386,6 @@ class SharedKeyIndexer(spx.Module):
         mesh: tp.Any,
         slot_axes: tuple[str, ...],
     ) -> tuple[Array, Array | None]:
-        """:meth:`_select` under a ``shard_map`` that splits every slot-major operand over ``slot_axes``.
-
-        Slots are independent, so each device selects for its own slots from its own key shard; inside the fully
-        manual ``shard_map`` the paged selector runs its fused Pallas kernel per device.
-        """
         row = PartitionSpec(slot_axes)
         operands = (q, weights, keys, compress_lens) + (() if candidates is None else (candidates,))
         with_published = self.is_candidate_source
@@ -600,7 +409,7 @@ class SharedKeyIndexer(spx.Module):
         q_residual: Float[Array, "batch seq q_lora"],
         rotate_queries: tp.Callable[[Array], Array],
     ) -> tuple[Array, Array]:
-        """Rotated indexer queries ``[B, S, H, D]`` and fp32 per-head weights ``[B, S, H]`` (scaling folded in)."""
+        """Rotated indexer queries ``[B, S, H, D]`` and scaled fp32 per-head weights ``[B, S, H]``."""
         batch, seq, _ = hidden_states.shape
         q = rotate_queries(self.q_b_proj(q_residual).reshape(batch, seq, self.n_heads, self.head_dim))
         weights = self.weights_proj(hidden_states).astype(jnp.float32) * (self.head_dim**-0.5 * self.n_heads**-0.5)
@@ -613,7 +422,7 @@ class SharedKeyIndexer(spx.Module):
     def reachable_scores(
         self, q: Array, weights: Array, index_k: Array, positions: Int[Array, "batch seq"]
     ) -> Float[Array, "batch seq entries"]:
-        """Differentiable dense scores ``[B, S, T]`` (``-inf`` beyond reach); see :func:`shared_key_scores`."""
+        """Differentiable dense scores ``[B, S, T]`` (``-inf`` beyond reach)."""
         return shared_key_scores(
             q,
             weights,

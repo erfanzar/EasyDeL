@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sampled-distribution scores shared by synchronous and deferred runner output.
-
-Only compact top-token summaries cross to the host. Scoring does not draw RNGs
-or alter the sampler's penalty counters.
-"""
+"""Sampled-distribution logprob scoring shared by synchronous and deferred runner output."""
 
 from functools import lru_cache, partial
 
@@ -31,11 +27,7 @@ from ...core.sampler import apply_history_penalties
 
 @partial(jax.jit, static_argnames=("num_logprobs",))
 def summarize_logprobs(log_probs, sampled_tokens, *, num_logprobs: int):
-    """Return sampled-first candidate IDs, scores and vocabulary ranks per position.
-
-    ``log_probs`` is the actual behavior distribution, not raw model logits.
-    The sampled token is always included, including when ``num_logprobs=0``.
-    """
+    """Return sampled-first candidate IDs, scores, and vocabulary ranks per position."""
     sampled_tokens = jnp.maximum(sampled_tokens.reshape(-1).astype(jnp.int32), 0)
     sampled_scores = jnp.take_along_axis(log_probs, sampled_tokens[:, None], axis=-1)
     ranks = jnp.sum(log_probs > sampled_scores, axis=-1).astype(jnp.int32)
@@ -70,16 +62,15 @@ def _score_sampled_tokens_core(
     apply_minp: bool = True,
     sparse_constraints=None,
 ):
-    """Unjitted core of :func:`score_sampled_tokens`, shared by the replicated and row-sharded entrypoints."""
+    """Unjitted core shared by replicated and row-sharded sampled-token scoring."""
     if sparse_constraints is not None:
         logits = apply_sparse_sampling_constraints(logits, *sparse_constraints)
     if apply_penalties:
-        active = jnp.ones((logits.shape[0],), dtype=jnp.bool_)
         logits = apply_history_penalties(
             logits,
             token_history=token_history,
             seq_lens=seq_lens,
-            active_mask=active,
+            active_mask=jnp.ones((logits.shape[0],), dtype=jnp.bool_),
             presence_penalties=presence_penalty,
             frequency_penalties=frequency_penalty,
             repetition_penalties=repetition_penalty,
@@ -87,9 +78,10 @@ def _score_sampled_tokens_core(
     temperature = temperature.astype(logits.dtype).reshape(-1, 1)
     top_p = top_p.astype(logits.dtype)
     min_p = min_p.astype(logits.dtype).reshape(-1, 1)
-    topk_mask = apply_topk_mask_bf16 if logits.dtype == jnp.bfloat16 else apply_topk_mask
-    topp_mask = apply_topp_mask_bf16 if logits.dtype == jnp.bfloat16 else apply_topp_mask
-    if logits.dtype != jnp.bfloat16:
+    use_bf16 = logits.dtype == jnp.bfloat16
+    topk_mask = apply_topk_mask_bf16 if use_bf16 else apply_topk_mask
+    topp_mask = apply_topp_mask_bf16 if use_bf16 else apply_topp_mask
+    if not use_bf16:
         logits = logits.astype(jnp.float32)
     min_val = -1e10
     if apply_topk:
@@ -108,14 +100,11 @@ def _score_sampled_tokens_core(
     greedy = temperature <= 0
     k = min(max(0, int(num_logprobs)), int(logits.shape[-1]))
     if k == 0:
-        # Avoid materializing full [batch, vocab] log_probs and point_mass buffers when only the sampled token is needed.
         sampled_logit = jnp.take_along_axis(logits, safe_tokens[:, None], axis=-1)
-        lse = jax.scipy.special.logsumexp(logits, axis=-1, keepdims=True)
-        raw_scores = sampled_logit - lse
+        raw_scores = sampled_logit - jax.scipy.special.logsumexp(logits, axis=-1, keepdims=True)
         sampled_scores = jnp.where(greedy, jnp.zeros_like(raw_scores), raw_scores)
         raw_ranks = jnp.sum(logits > sampled_logit, axis=-1).astype(jnp.int32)
-        ranks = jnp.where(greedy[:, 0], jnp.zeros_like(raw_ranks), raw_ranks)
-        return safe_tokens[:, None], sampled_scores, ranks
+        return safe_tokens[:, None], sampled_scores, jnp.where(greedy[:, 0], jnp.zeros_like(raw_ranks), raw_ranks)
     log_probs = jax.nn.log_softmax(logits, axis=-1)
 
     def _apply_greedy_point_mass(lp):
@@ -150,19 +139,7 @@ def score_sampled_tokens(
     apply_minp: bool = True,
     sparse_constraints=None,
 ):
-    """Score normal sampler output with its exact dtype, constraints, penalties and filters.
-
-    Parameter casts and filter order mirror SamplerExecutor and core.sampler:
-    sparse sampling constraints, history penalties, top-k, top-p, temperature,
-    min-p. Greedy rows are a point mass, so their emitted token has behavior
-    log probability zero. All probability reductions accumulate in float32.
-
-    The static boolean fastpath flags (``apply_penalties``, ``apply_topk``,
-    ``apply_topp``, ``apply_minp``) default to ``True`` for full generality and
-    may be set to ``False`` by callers that have verified on host that no row
-    in the batch activates the corresponding transform, avoiding unnecessary
-    full-vocabulary passes and large ``token_history`` transfers.
-    """
+    """Score sampler outputs with exact sampler dtype, constraints, penalties, and filters."""
     return _score_sampled_tokens_core(
         logits,
         sampled_tokens,
@@ -194,31 +171,13 @@ def build_sharded_score_sampled_tokens(
     apply_topp: bool,
     apply_minp: bool,
 ):
-    """Build a row-sharded ``score_sampled_tokens`` program over ``row_sharding.mesh``.
-
-    Splits ``[batch, vocab]`` logits and per-row parameters across all mesh devices via
-    ``jax.shard_map`` so each device scores only ``batch // mesh.size`` rows, then
-    all-gathers the compact ``(ids, scores, ranks)`` outputs into a replicated result.
-    """
+    """Build a row-sharded ``score_sampled_tokens`` program over ``row_sharding.mesh``."""
     mesh = row_sharding.mesh
     axes = tuple(mesh.axis_names)
     row_spec = jax.sharding.PartitionSpec(axes)
     row_2d_spec = jax.sharding.PartitionSpec(axes, None)
     replicated = jax.sharding.PartitionSpec()
-    in_specs = (
-        row_2d_spec,  # logits [B, V]
-        row_spec,  # sampled_tokens [B]
-        row_2d_spec,  # token_history [B, H]
-        row_spec,  # seq_lens [B]
-        row_spec,  # temperature [B]
-        row_spec,  # top_p [B]
-        row_spec,  # top_k [B]
-        row_spec,  # min_p [B]
-        row_spec,  # frequency_penalty [B]
-        row_spec,  # presence_penalty [B]
-        row_spec,  # repetition_penalty [B]
-    )
-    out_specs = (replicated, replicated, replicated)
+    in_specs = (row_2d_spec, row_spec, row_2d_spec, *((row_spec,) * 8))
     out_sharding = jax.sharding.NamedSharding(mesh, replicated)
 
     def _local_score(
@@ -234,7 +193,7 @@ def build_sharded_score_sampled_tokens(
         presence_penalty,
         repetition_penalty,
     ):
-        ids, scores, ranks = _score_sampled_tokens_core(
+        outs = _score_sampled_tokens_core(
             logits,
             sampled_tokens,
             token_history,
@@ -253,17 +212,9 @@ def build_sharded_score_sampled_tokens(
             apply_minp=apply_minp,
             sparse_constraints=None,
         )
-        return (
-            jax.lax.all_gather(ids, axes, tiled=True),
-            jax.lax.all_gather(scores, axes, tiled=True),
-            jax.lax.all_gather(ranks, axes, tiled=True),
-        )
+        return tuple(jax.lax.all_gather(x, axes, tiled=True) for x in outs)
 
     sharded_fn = jax.shard_map(
-        _local_score,
-        mesh=mesh,
-        in_specs=in_specs,
-        out_specs=out_specs,
-        check_vma=False,
+        _local_score, mesh=mesh, in_specs=in_specs, out_specs=(replicated, replicated, replicated), check_vma=False
     )
     return jax.jit(sharded_fn, out_shardings=(out_sharding, out_sharding, out_sharding))

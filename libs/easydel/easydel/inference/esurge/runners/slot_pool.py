@@ -12,13 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Physical recurrent-state slot bookkeeping for the eSurge runner.
-
-Pure host-side bookkeeping: requests whose decode state lives in pooled physical slots (rank-major SPMD DP recurrent
-caches, compressed-window caches, recurrent layers that declare the eSurge slot contract) keep a stable group of slots
-for their lifetime even when their :class:`SequenceBuffer` row moves. :class:`RecurrentSlotPool` owns the free-lists
-and the request-to-slot/rank maps.
-"""
+"""Host-side physical recurrent-state slot group bookkeeping for the eSurge runner."""
 
 from __future__ import annotations
 
@@ -26,24 +20,7 @@ import typing
 
 
 class RecurrentSlotPool:
-    """Stable physical recurrent-state slot groups partitioned by DP rank.
-
-    Every request owns a contiguous group of ``group_size`` (W) slots ``g .. g + W - 1`` for its lifetime, where ``g``
-    is the group's base slot: ``W = 1 + K_max`` when speculative verify steps capture per-token states (the eSurge
-    recurrent step contract, ``runners/slot_contract.py``), 1 otherwise. Under rank-major SPMD DP, rank ``r`` owns the
-    contiguous slot block ``[r * rows_per_rank * W, (r + 1) * rows_per_rank * W)`` and every group of its requests lies
-    inside it.
-
-    Attributes:
-        metadata: Paged-attention cache metadata; only ``data_parallel_size`` is read (live, at every call).
-        max_num_reqs: Request rows managed; each owns one group.
-        slot_indexed_state: Whether requests are pinned to pooled slots without SPMD DP (compressed-window caches and
-            recurrent layers that declare the slot contract).
-        group_size: Slots per request, ``W``.
-        slot_by_req: Mapping from request id to the base slot of its group.
-        dp_rank_by_req: Mapping from request id to its recorded DP rank.
-        free_slots_by_rank: Per-rank free-lists of group base slots, lowest first.
-    """
+    """Stable physical recurrent-state slot groups (width ``group_size``), partitioned by DP rank."""
 
     def __init__(
         self,
@@ -53,14 +30,7 @@ class RecurrentSlotPool:
         slot_indexed_state: bool,
         group_size: int = 1,
     ) -> None:
-        """Initialize the pool and build the per-rank free-lists.
-
-        Args:
-            metadata: Cache metadata carrying ``data_parallel_size``.
-            max_num_reqs: Request rows to manage (one slot group each).
-            slot_indexed_state: Whether slot pooling is required independent of SPMD DP.
-            group_size: Slots per request, ``W`` (at least 1).
-        """
+        """Initialize the pool and per-rank free-lists of group base slots."""
         self.metadata = metadata
         self.max_num_reqs = int(max_num_reqs)
         self.slot_indexed_state = bool(slot_indexed_state)
@@ -68,15 +38,11 @@ class RecurrentSlotPool:
         self.reset()
 
     def uses_spmd_dp(self) -> bool:
-        """Return whether rank-major data-parallel execution is active."""
+        """Whether rank-major data-parallel execution is active."""
         return int(getattr(self.metadata, "data_parallel_size", 1) or 1) > 1
 
     def is_enabled(self) -> bool:
-        """Whether requests are pinned to pooled physical state slots.
-
-        True under rank-major SPMD DP (per-rank slot blocks) and for pooled state (compressed-window caches, recurrent
-        layers that declare the slot contract), where the request's slots must survive SequenceBuffer row moves.
-        """
+        """Whether requests are pinned to pooled physical state slots."""
         return self.uses_spmd_dp() or self.slot_indexed_state
 
     def _dp_size(self) -> int:
@@ -84,14 +50,7 @@ class RecurrentSlotPool:
         return max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
 
     def rows_per_dp_rank(self) -> int:
-        """Return the number of request rows owned by each DP rank.
-
-        Returns:
-            ``max_num_reqs // data_parallel_size`` as an int.
-
-        Raises:
-            ValueError: If ``max_num_reqs`` is not divisible by the DP size.
-        """
+        """Return ``max_num_reqs // dp_size``, raising ``ValueError`` if not divisible."""
         dp_size = self._dp_size()
         if int(self.max_num_reqs) % dp_size != 0:
             raise ValueError(
@@ -101,52 +60,36 @@ class RecurrentSlotPool:
         return int(self.max_num_reqs) // dp_size
 
     def slots_per_dp_rank(self) -> int:
-        """Return the number of physical slots in each DP rank's block, ``rows_per_dp_rank() * group_size``."""
+        """Physical slots in each DP rank's block (``rows_per_dp_rank() * group_size``)."""
         return self.rows_per_dp_rank() * self.group_size
 
     def num_slots(self) -> int:
-        """Return the number of physical slots the recurrent pools hold, ``max_num_reqs * group_size``."""
+        """Total physical slots in the pool (``max_num_reqs * group_size``)."""
         return int(self.max_num_reqs) * self.group_size
 
     def group_slots(self, base_slot: int) -> list[int]:
-        """Return every physical slot of the group whose base slot is ``base_slot``."""
+        """Return all physical slots in the group starting at ``base_slot``."""
         return [int(base_slot) + j for j in range(self.group_size)]
 
     def reset(self) -> None:
-        """Forget every assignment and rebuild the per-rank free-lists of group base slots."""
+        """Clear all assignments and rebuild sorted per-rank free-lists."""
         self.slot_by_req: dict[str, int] = {}
         self.dp_rank_by_req: dict[str, int] = {}
         width = self.group_size
         if not self.uses_spmd_dp():
             self.free_slots_by_rank = [list(range(0, self.num_slots(), width))]
             return
-        rows_per_rank = self.rows_per_dp_rank()
-        slots_per_rank = rows_per_rank * width
+        slots_per_rank = self.rows_per_dp_rank() * width
         self.free_slots_by_rank = [
             list(range(rank * slots_per_rank, (rank + 1) * slots_per_rank, width)) for rank in range(self._dp_size())
         ]
 
     def _rank_of_slot(self, slot: int) -> int:
-        """DP rank whose slot block contains ``slot``."""
+        """Return the DP rank owning ``slot``."""
         return min(max(int(slot), 0) // self.slots_per_dp_rank(), self._dp_size() - 1)
 
     def assign_slot(self, req_id: str, dp_rank: int | None) -> int | None:
-        """Assign or return the base slot of a request's stable slot group.
-
-        A request that already owns a group gets the same base slot back; otherwise the lowest free group of the
-        target rank is allocated and recorded.
-
-        Args:
-            req_id: Request identifier to assign a group for.
-            dp_rank: Target DP rank for the request, or ``None`` for rank ``0``.
-
-        Returns:
-            The group's base slot, or ``None`` when the pool is disabled (neither SPMD DP nor pooled state).
-
-        Raises:
-            RuntimeError: If an existing group's rank disagrees with ``dp_rank``, if ``dp_rank`` is out of range, or
-                if no free group remains in the target rank.
-        """
+        """Return ``req_id``'s existing base slot or allocate the lowest free group on ``dp_rank``."""
         if not self.is_enabled():
             return None
         existing = self.slot_by_req.get(req_id)
@@ -171,18 +114,7 @@ class RecurrentSlotPool:
         return slot
 
     def release_slot(self, req_id: str, *, forget_rank: bool) -> int | None:
-        """Release a request's slot group and return its base slot for clearing.
-
-        Pops the request's mapping and, when the pool is enabled, returns the group to its owning rank's free-list
-        (kept sorted). The caller clears every slot of the group (:meth:`group_slots`).
-
-        Args:
-            req_id: Request identifier whose group should be released.
-            forget_rank: When True, also drop the request's recorded DP rank (finished requests; preemptions keep it).
-
-        Returns:
-            The released base slot, or ``None`` when the request held no group.
-        """
+        """Release ``req_id``'s slot group back to its rank's free-list and return its base slot."""
         slot = self.slot_by_req.pop(req_id, None)
         if forget_rank:
             self.dp_rank_by_req.pop(req_id, None)

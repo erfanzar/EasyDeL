@@ -12,42 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Muse-Glimmer multimodal model implementation for EasyDeL.
-
-Port of HuggingFace's ``muse_glimmer`` family: a packed windowed ViT tower
-feeding a decoder-only language model through a two-layer adapter.
-
-Language model specifics (all mirrored from the reference implementation):
-
-- **Gated attention** — a ``gate_proj`` the width of the query projection whose
-  sigmoid multiplies the attention output before ``o_proj``. It is fused into
-  the same column-parallel matmul as Q/K/V (segments ``[q | gate | k | v]``), so
-  a layer still issues a single projection matmul while HF's four separate
-  checkpoint tensors load through the fused layout's reform rules.
-- **Scale-less QK-norm** — Q and K are RMS-normalized with no learnable scale,
-  and Q is then multiplied by ``qk_scale_factor`` on top of ``1/sqrt(head_dim)``.
-- **Per-layer RoPE base** — ``config.layer_rope_theta[i]`` gives the layer's RoPE
-  base; ``0`` marks a NoPE layer, which is handed an identity rotation table.
-- **Sandwich norms** — every sub-layer output is normalized (with the tighter
-  ``post_norm_eps``) before being added back to the residual.
-- **Soft-capped logits** — logits are scaled by ``output_multiplier`` and then
-  passed through ``T * tanh(x / T)`` with ``T = final_logit_softcapping``.
-
-Vision tower specifics:
-
-- Patches arrive pre-flattened; a single linear embeds them and a learned
-  ``pos_emb_height x pos_emb_width`` grid is bilinearly resampled onto each
-  image's patch grid.
-- Blocks alternate window attention and full attention; both are expressed as a
-  block-diagonal additive bias built from the relevant cumulative sequence
-  lengths, with tokens permuted into window order for the whole stack.
-- The tower head pixel-shuffles ``merge_size x merge_size`` blocks into the
-  channel axis, so the adapter sees ``hidden_size * merge_size**2`` features.
-
-Grid-dependent index math (window order, cumulative lengths, position ids,
-interpolation taps) is derived from concrete ``grid_thw`` values on the host,
-matching the other packed-ViT ports in the zoo.
-"""
+"""Muse-Glimmer multimodal model (packed windowed ViT + gated-attention decoder)."""
 
 import typing as tp
 from functools import cached_property
@@ -81,13 +46,8 @@ from easydel.infra.modeling_outputs import (
     ModelOutput,
     VLMCausalLMOutput,
 )
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RMSNorm,
-    RowParallelLinear,
-)
+from easydel.infra.utils import ACT2FN, blockwise_ffn
+from easydel.layers import ColumnParallelLinear, Embed, RMSNorm, RowParallelLinear
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
 from easydel.layers.attention._unified import (
     cu_seqlens_to_segment_ids,
@@ -104,31 +64,18 @@ from easydel.layers.rotary import (
     vision_grid_position_ids,
 )
 from easydel.modules._base import (
+    BaseDecoderModel,
     BaseVisionLanguageModule,
     apply_logit_softcapping,
     resolve_final_logit_softcapping,
 )
 
-from .muse_glimmer_configuration import (
-    MuseGlimmerConfig,
-    MuseGlimmerTextConfig,
-    MuseGlimmerVisionConfig,
-)
+from .muse_glimmer_configuration import MuseGlimmerConfig, MuseGlimmerTextConfig, MuseGlimmerVisionConfig
 
 
 @auto_pytree
 class MuseGlimmerModelOutputWithPast(ModelOutput):
-    """Output of :class:`MuseGlimmerModel`.
-
-    Attributes:
-        last_hidden_state: Final decoder hidden states,
-            shape ``(batch, seq_len, text_hidden_size)``.
-        past_key_values: Updated KV cache, when caching is active.
-        hidden_states: Per-layer hidden states, when requested.
-        attentions: Per-layer attention weights, when requested.
-        image_hidden_states: Projected vision features merged into the sequence,
-            shape ``(num_visual_tokens, text_hidden_size)``.
-    """
+    """Output of :class:`MuseGlimmerModel` carrying optional merged vision features."""
 
     last_hidden_state: Array = None
     past_key_values: TransformerCache | RaggedPagesCache | HybridCache | None = None
@@ -138,52 +85,22 @@ class MuseGlimmerModelOutputWithPast(ModelOutput):
 
 
 class MuseGlimmerCenteredRMSNorm(RMSNorm):
-    """Zero-centred ``(1 + w)`` RMSNorm, statistics and scale in float32, cast back to the input dtype.
-
-    Zero-initialised ``weight`` of size ``dim`` stored in ``param_dtype`` (low-precision float inputs return
-    bfloat16). :class:`easydel.layers.norms.RMSNorm` with ``fp32_scale=True``.
-    """
+    """Zero-centered ``(1 + w)`` RMSNorm computed in fp32."""
 
     kernel_init = staticmethod(jax.nn.initializers.zeros)
 
     def __init__(self, dim: int, epsilon: float = 1e-6, param_dtype: jnp.dtype = jnp.float32) -> None:
-        super().__init__(
-            dim,
-            eps=epsilon,
-            dtype=param_dtype,
-            param_dtype=param_dtype,
-            scale_offset=1.0,
-            fp32_scale=True,
-        )
+        super().__init__(dim, eps=epsilon, dtype=param_dtype, param_dtype=param_dtype, scale_offset=1.0, fp32_scale=True)
 
 
 def get_vision_cu_seqlens(grid_thw: np.ndarray) -> np.ndarray:
-    """Cumulative per-frame patch counts for a packed vision batch.
-
-    Args:
-        grid_thw: Integer array of shape ``(num_images_or_videos, 3)`` holding
-            ``(temporal, height, width)`` patch counts per entry.
-
-    Returns:
-        np.ndarray: ``(total_frames + 1,)`` int32 cumulative boundaries starting at 0.
-    """
+    """Cumulative per-frame patch counts for a packed vision batch."""
     per_frame = np.repeat(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
     return np.concatenate([[0], np.cumsum(per_frame)]).astype(np.int32)
 
 
 def get_vision_position_ids(grid_thw: np.ndarray, spatial_merge_size: int) -> np.ndarray:
-    """Per-patch ``(height, width)`` indices in spatial-merge-block order.
-
-    Port of HF ``transformers.vision_utils.get_vision_position_ids`` with
-    ``include_temporal=False``.
-
-    Args:
-        grid_thw: ``(num_images_or_videos, 3)`` patch-grid dimensions.
-        spatial_merge_size: Merge block size; ``1`` keeps raster order.
-
-    Returns:
-        np.ndarray: ``(total_patches, 2)`` int32 ``(h_index, w_index)`` pairs.
-    """
+    """Per-patch ``(height, width)`` indices in spatial-merge-block order."""
     return vision_grid_position_ids(grid_thw, spatial_merge_size).astype(np.int32)
 
 
@@ -193,22 +110,7 @@ def get_vision_window_index(
     window_size: int,
     patch_size: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Window-attention permutation and its cumulative window boundaries.
-
-    Port of HF ``transformers.vision_utils.get_vision_window_index``: patches
-    are regrouped so that every attention window occupies a contiguous span.
-
-    Args:
-        grid_thw: ``(num_images_or_videos, 3)`` patch-grid dimensions.
-        spatial_merge_size: Merge block size used to size the window in tokens.
-        window_size: Window edge in pixels.
-        patch_size: Patch edge in pixels.
-
-    Returns:
-        tuple[np.ndarray, np.ndarray]: ``(window_index, cu_window_seqlens)`` — a
-        permutation of ``range(total_patches)`` and the cumulative window
-        boundaries within the permuted order.
-    """
+    """Window-attention permutation and its cumulative window boundaries."""
     window_index: list[np.ndarray] = []
     cu_window_seqlens: list[int] = [0]
     offset = 0
@@ -217,18 +119,14 @@ def get_vision_window_index(
 
     for grid_t, grid_h, grid_w in grid_thw.tolist():
         grid_t, grid_h, grid_w = int(grid_t), int(grid_h), int(grid_w)
-        llm_h = grid_h // spatial_merge_size
-        llm_w = grid_w // spatial_merge_size
+        llm_h, llm_w = grid_h // spatial_merge_size, grid_w // spatial_merge_size
         index = np.arange(grid_t * llm_h * llm_w).reshape(grid_t, llm_h, llm_w)
         pad_h = merger_window - llm_h % merger_window
         pad_w = merger_window - llm_w % merger_window
-        num_windows_h = (llm_h + pad_h) // merger_window
-        num_windows_w = (llm_w + pad_w) // merger_window
+        num_wh, num_ww = (llm_h + pad_h) // merger_window, (llm_w + pad_w) // merger_window
         padded = np.pad(index, ((0, 0), (0, pad_h), (0, pad_w)), constant_values=-100)
-        padded = padded.reshape(grid_t, num_windows_h, merger_window, num_windows_w, merger_window)
-        padded = padded.transpose(0, 1, 3, 2, 4).reshape(
-            grid_t, num_windows_h * num_windows_w, merger_window, merger_window
-        )
+        padded = padded.reshape(grid_t, num_wh, merger_window, num_ww, merger_window)
+        padded = padded.transpose(0, 1, 3, 2, 4).reshape(grid_t, num_wh * num_ww, merger_window, merger_window)
         seqlens = (padded != -100).sum(axis=(2, 3)).reshape(-1)
         flat = padded.reshape(-1)
         window_index.append(flat[flat != -100] + offset)
@@ -237,7 +135,6 @@ def get_vision_window_index(
 
     merged = np.concatenate(window_index, axis=0).astype(np.int32)
     cumulative = np.asarray(cu_window_seqlens, dtype=np.int32)
-    # Windows fully consumed by padding produce repeated boundaries; drop them.
     keep = np.concatenate([[True], cumulative[1:] != cumulative[:-1]])
     return merged, cumulative[keep]
 
@@ -247,72 +144,33 @@ def get_vision_interpolation_indices_and_weights(
     num_grid_per_side: int,
     spatial_merge_size: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Gather indices/weights resampling the learned position grid per patch.
-
-    Port of HF ``transformers.vision_utils.get_vision_interpolation_indices_and_weights``
-    specialized to Muse-Glimmer's settings (bilinear, ``align_corners=False``,
-    ``padding="zeros"``).
-
-    Args:
-        grid_thw: ``(num_images_or_videos, 3)`` patch-grid dimensions.
-        num_grid_per_side: Side length of the square learned position grid.
-        spatial_merge_size: Merge block size; ``1`` keeps raster patch order.
-
-    Returns:
-        tuple[np.ndarray, np.ndarray]: ``(indices, weights)`` of shape
-        ``(total_patches, 4)`` — flat indices into the position table and their
-        bilinear weights.
-    """
+    """Gather bilinear interpolation indices and weights for the learned position grid."""
     indices, weights = vision_grid_pos_embed_interpolation_indices_and_weights(
-        grid_thw,
-        num_grid_per_side,
-        spatial_merge_size=spatial_merge_size,
-        align_corners=False,
-        padding_mode="zeros",
+        grid_thw, num_grid_per_side, spatial_merge_size=spatial_merge_size, align_corners=False, padding_mode="zeros"
     )
     return indices.astype(np.int32), weights.astype(np.float32)
 
 
 def get_vision_pixel_shuffle_index(grid_thw: np.ndarray, merge_size: int) -> np.ndarray:
-    """Permutation grouping each ``merge_size**2`` spatial block contiguously.
-
-    Args:
-        grid_thw: ``(num_images_or_videos, 3)`` patch-grid dimensions.
-        merge_size: Pixel-shuffle merge factor per spatial axis.
-
-    Returns:
-        np.ndarray: ``(total_patches,)`` gather index laying out every
-        ``merge_size x merge_size`` block as consecutive rows.
-    """
+    """Permutation grouping each ``merge_size**2`` spatial block contiguously."""
     indices = []
     offset = 0
     for frames, height, width in grid_thw.tolist():
         frames, height, width = int(frames), int(height), int(width)
-        permutation = np.arange(height * width)
-        permutation = permutation.reshape(height // merge_size, merge_size, width // merge_size, merge_size)
-        permutation = permutation.transpose(0, 2, 1, 3).reshape(-1)
+        permutation = (
+            np.arange(height * width)
+            .reshape(height // merge_size, merge_size, width // merge_size, merge_size)
+            .transpose(0, 2, 1, 3)
+            .reshape(-1)
+        )
         if frames > 1:
-            frame_offsets = (np.arange(frames) * height * width).reshape(frames, 1)
-            permutation = (permutation[None, :] + frame_offsets).reshape(-1)
+            permutation = (permutation[None, :] + (np.arange(frames) * height * width).reshape(frames, 1)).reshape(-1)
         indices.append(permutation + offset)
         offset += frames * height * width
     return np.concatenate(indices, axis=0).astype(np.int32)
 
 
 def _muse_glimmer_attention_layout(*, q_size: int, gate_size: int, kv_size: int) -> FusedColumnLayout:
-    """Build the fused ``[Q | gate | K | V]`` column-parallel layout.
-
-    Args:
-        q_size: Output channels of the query segment.
-        gate_size: Output channels of the output-gate segment.
-        kv_size: Output channels of each of the key and value segments.
-
-    Returns:
-        FusedColumnLayout: Layout describing the four labelled segments, used
-        both for the runtime activation split and to derive the checkpoint
-        reform rules that fuse HF's separate ``q_proj`` / ``gate_proj`` /
-        ``k_proj`` / ``v_proj`` tensors.
-    """
     return FusedColumnLayout(
         segments=(
             FusedSegment("q", q_size, "q_proj"),
@@ -337,16 +195,6 @@ class MuseGlimmerTextMLP(GatedMLP):
         rngs: spx.Rngs,
         layer_idx: int,
     ) -> None:
-        """Initialize the feed-forward block.
-
-        Args:
-            config: Text decoder configuration.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the projection initializers.
-            layer_idx: Index of the owning decoder layer.
-        """
         self.layer_idx = layer_idx
         super().__init__(
             config=config,
@@ -360,18 +208,7 @@ class MuseGlimmerTextMLP(GatedMLP):
 
 
 class MuseGlimmerTextAttention(UnifiedAttention):
-    """Gated causal attention with scale-less QK-norm and per-layer NoPE.
-
-    Structural differences from stock :class:`UnifiedAttention`:
-
-    - The fused projection carries four segments, ``[Q | gate | K | V]``, so
-      HF's separate ``gate_proj`` tensor loads without a second matmul.
-    - Q and K are RMS-normalized without a learnable scale (so the block owns no
-      norm parameters), and Q is scaled by ``config.qk_scale_factor``.
-    - Layers whose ``config.layer_rope_theta`` entry is ``0`` are handed an
-      identity RoPE table, making them NoPE; the rest use their own base.
-    - ``sigmoid(gate)`` multiplies the per-head attention output before ``o_proj``.
-    """
+    """Gated causal attention with scale-less QK-norm and per-layer RoPE/NoPE."""
 
     def __init__(
         self,
@@ -383,19 +220,7 @@ class MuseGlimmerTextAttention(UnifiedAttention):
         rngs: spx.Rngs,
         layer_idx: int,
     ) -> None:
-        """Initialize the attention block.
-
-        Args:
-            config: Text decoder configuration.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the sub-module initializers.
-            layer_idx: Zero-based index of this layer in the decoder stack.
-        """
         self.is_sliding = config.layer_types is not None and config.layer_types[layer_idx] == "sliding_attention"
-        # Read before `super().__init__` because `define_network` -> `_create_rotary`
-        # runs inside it and needs the per-layer base.
         self.layer_rope_theta = float(config.layer_rope_theta[layer_idx])
         super().__init__(
             config=config,
@@ -414,18 +239,6 @@ class MuseGlimmerTextAttention(UnifiedAttention):
         self.qk_norm_eps = float(config.rms_norm_eps)
 
     def _create_fused_qkv_proj(self, config, dtype, param_dtype, precision, rngs):
-        """Create the packed ``[Q | gate | K | V]`` column-parallel projection.
-
-        Args:
-            config: Owning :class:`MuseGlimmerTextConfig`.
-            dtype: Compute dtype for the projection.
-            param_dtype: Parameter dtype for the kernel.
-            precision: JAX matmul precision.
-            rngs: SpecTrax RNGs for initialization.
-
-        Returns:
-            ColumnParallelLinear: Projection carrying the four-segment layout.
-        """
         q_out = self.num_heads * self.head_dim
         kv_out = self.num_key_value_heads * self.head_dim
         layout = _muse_glimmer_attention_layout(q_size=q_out, gate_size=q_out, kv_size=kv_out)
@@ -442,23 +255,6 @@ class MuseGlimmerTextAttention(UnifiedAttention):
         )
 
     def _create_rotary(self, config: MuseGlimmerTextConfig, dtype: jnp.dtype):
-        """Build this layer's rotary embedding.
-
-        Every layer gets a rotary module, including the NoPE ones
-        (``config.layer_rope_theta[layer_idx] == 0``): that keeps the decoder
-        stack structurally invariant so it can be scanned. NoPE is realized in
-        the frequency table instead — the model hands those layers an identity
-        (``cos = 1``, ``sin = 0``) table, which leaves Q/K untouched. The base
-        recorded here is the layer's own theta, falling back to the global one
-        for NoPE layers, where it is never consulted.
-
-        Args:
-            config: Owning configuration.
-            dtype: Compute dtype for the rotary module.
-
-        Returns:
-            Rotary embedding module for this layer.
-        """
         return config.get_basic_rope(
             dtype=dtype,
             head_size=self.head_dim,
@@ -467,17 +263,6 @@ class MuseGlimmerTextAttention(UnifiedAttention):
         )
 
     def _postprocess_qkv(self, query_states, key_states, value_states):
-        """Apply the scale-less QK-norm and the extra query scale.
-
-        Args:
-            query_states: Queries of shape ``(batch, seq, heads, head_dim)``.
-            key_states: Keys of shape ``(batch, seq, kv_heads, head_dim)``.
-            value_states: Values, passed through unchanged.
-
-        Returns:
-            tuple: ``(query, key, value)`` with Q/K normalized and Q scaled.
-        """
-        # HF ``MuseGlimmerRMSNorm(with_scale=False)``: fp32 statistic and multiply, cast back.
         query_states = rms_norm(query_states, eps=self.qk_norm_eps, upcast=True) * self.qk_scale_factor
         key_states = rms_norm(key_states, eps=self.qk_norm_eps, upcast=True)
         return query_states, key_states, value_states
@@ -496,31 +281,9 @@ class MuseGlimmerTextAttention(UnifiedAttention):
         shared_global_kv: tuple | None = None,
         return_shared_kv: bool = False,
     ) -> AttentionLayerOutput | tuple[AttentionLayerOutput, tuple | None]:
-        """Run gated attention for one decoder layer.
-
-        Identical to the stock standard path except that the fused projection
-        yields a fourth ``gate`` segment whose sigmoid multiplies the per-head
-        attention output before the output projection.
-
-        Args:
-            hidden_states: Residual stream of shape ``(batch, seq_len, hidden_size)``.
-            mask_info: Mask container (mask, segment ids, positions).
-            position_ids: Absolute token positions of shape ``(batch, seq_len)``.
-            mode: Runtime mode (train / prefill / decode).
-            cache_view: Optional KV-cache view, mutated by the cache concat step.
-            cache_metadata: Optional companion cache metadata.
-            output_attentions: When True, materialize softmax weights.
-            frequencies: Precomputed RoPE table; the identity table on NoPE layers.
-            alibi: Unused, accepted for signature parity.
-            shared_global_kv: Pass-1 global KV stream for dual-stream looping.
-            return_shared_kv: When True, return ``(AttentionLayerOutput, captured_kv)``.
-
-        Returns:
-            AttentionLayerOutput (or ``(AttentionLayerOutput, captured_kv)`` when ``return_shared_kv=True``).
-        """
-        batch_size = hidden_states.shape[0]
-        sequence_length = hidden_states.shape[1]
-
+        """Run gated causal attention with fused ``[Q | gate | K | V]`` projection."""
+        del alibi
+        batch_size, sequence_length = hidden_states.shape[:2]
         qkv = checkpoint_name(self.query_key_value_projection(hidden_states), "attn_qkv")
         query_states, gate, key_states, value_states = self.query_key_value_projection.split(qkv, config=self.config)
 
@@ -546,39 +309,29 @@ class MuseGlimmerTextAttention(UnifiedAttention):
             shared_global_kv=shared_global_kv,
             return_shared_kv=return_shared_kv,
         )
-        # Re-assert the query sharding so the gate (which still carries the
-        # hidden-state sequence partitioning) and the attention output agree.
         attn_output = apply_logical_sharding(
             attn_output,
             dynamic_axes=common_types.AttnQSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-
         if attn_output.dtype in lowfloats or gate.dtype in lowfloats:
-            output_dtype = attn_output.dtype
             attn_output = (attn_output.astype(jnp.float32) * jax.nn.sigmoid(gate.astype(jnp.float32))).astype(
-                output_dtype
+                attn_output.dtype
             )
         else:
             attn_output = attn_output * jax.nn.sigmoid(gate)
 
-        attn_output = self._merge_heads(attn_output)
-        attn_output = self.shard_attention_prod(attn_output, pre_projection=True)
-        attn_output = checkpoint_name(self.output_projection(attn_output), "attn_output")
-        attn_output = self.shard_attention_prod(attn_output)
+        attn_output = self.shard_attention_prod(self._merge_heads(attn_output), pre_projection=True)
+        attn_output = self.shard_attention_prod(checkpoint_name(self.output_projection(attn_output), "attn_output"))
 
         layer_out = AttentionLayerOutput(
-            attention_output=attn_output,
-            attention_weight=attn_weights_out,
-            cache_view=cache_view,
+            attention_output=attn_output, attention_weight=attn_weights_out, cache_view=cache_view
         )
-        if return_shared_kv:
-            return layer_out, captured_kv
-        return layer_out
+        return (layer_out, captured_kv) if return_shared_kv else layer_out
 
 
 class MuseGlimmerTextDecoderLayer(spx.Module):
-    """Decoder layer with sandwich norms around gated attention and the FFN."""
+    """Decoder layer with zero-centered sandwich norms around gated attention and SwiGLU FFN."""
 
     def __init__(
         self,
@@ -590,58 +343,29 @@ class MuseGlimmerTextDecoderLayer(spx.Module):
         rngs: spx.Rngs,
         layer_idx: int,
     ) -> None:
-        """Initialize the decoder layer.
-
-        Args:
-            config: Text decoder configuration.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the sub-module initializers.
-            layer_idx: Zero-based index of this layer.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         self.layer_idx = layer_idx
 
-        self.self_attn = MuseGlimmerTextAttention(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            layer_idx=layer_idx,
+        common = dict(
+            config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs, layer_idx=layer_idx
         )
+        self.self_attn = MuseGlimmerTextAttention(**common)
         self.is_full_attention = not self.self_attn.is_sliding
-        self.mlp = MuseGlimmerTextMLP(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            layer_idx=layer_idx,
-        )
+        self.mlp = MuseGlimmerTextMLP(**common)
         self.input_layernorm = MuseGlimmerCenteredRMSNorm(
-            config.hidden_size,
-            epsilon=config.rms_norm_eps,
-            param_dtype=param_dtype,
+            config.hidden_size, epsilon=config.rms_norm_eps, param_dtype=param_dtype
         )
         self.post_attention_layernorm = MuseGlimmerCenteredRMSNorm(
-            config.hidden_size,
-            epsilon=config.post_norm_eps,
-            param_dtype=param_dtype,
+            config.hidden_size, epsilon=config.post_norm_eps, param_dtype=param_dtype
         )
         self.pre_feedforward_layernorm = MuseGlimmerCenteredRMSNorm(
-            config.hidden_size,
-            epsilon=config.rms_norm_eps,
-            param_dtype=param_dtype,
+            config.hidden_size, epsilon=config.rms_norm_eps, param_dtype=param_dtype
         )
         self.post_feedforward_layernorm = MuseGlimmerCenteredRMSNorm(
-            config.hidden_size,
-            epsilon=config.post_norm_eps,
-            param_dtype=param_dtype,
+            config.hidden_size, epsilon=config.post_norm_eps, param_dtype=param_dtype
         )
 
     def forward(
@@ -657,26 +381,7 @@ class MuseGlimmerTextDecoderLayer(spx.Module):
         shared_global_kv: tuple | None = None,
         return_shared_kv: bool = False,
     ) -> DecoderLayerOutput | tuple[DecoderLayerOutput, tuple | None]:
-        """Run one decoder layer.
-
-        Applies ``residual + post_norm(sublayer(pre_norm(x)))`` twice — once for
-        gated attention and once for the SwiGLU FFN.
-
-        Args:
-            hidden_states: Input of shape ``(batch, seq_len, hidden_size)``.
-            mask_info: Attention mask information.
-            position_ids: Absolute token positions.
-            mode: Runtime mode (train / prefill / decode).
-            cache_view: Optional KV-cache view.
-            cache_metadata: Optional cache metadata.
-            output_attentions: Whether to return attention weights.
-            frequencies: Precomputed RoPE table for RoPE layers.
-            shared_global_kv: Pass-1 global KV stream for dual-stream looping.
-            return_shared_kv: When True, return ``(DecoderLayerOutput, captured_kv)``.
-
-        Returns:
-            DecoderLayerOutput (or ``(DecoderLayerOutput, captured_kv)`` when ``return_shared_kv=True``).
-        """
+        """Run one decoder layer with sandwich norms."""
         residual = hidden_states
         attn_res = self.self_attn(
             self.input_layernorm(hidden_states),
@@ -690,28 +395,20 @@ class MuseGlimmerTextDecoderLayer(spx.Module):
             shared_global_kv=shared_global_kv,
             return_shared_kv=return_shared_kv,
         )
-        if return_shared_kv:
-            attn_outputs, captured_kv = attn_res
-        else:
-            attn_outputs, captured_kv = attn_res, None
-        hidden_states = self.post_attention_layernorm(attn_outputs.attention_output)
-        hidden_states = checkpoint_name(residual + hidden_states, "residual")
+        attn_outputs, captured_kv = attn_res if return_shared_kv else (attn_res, None)
+        hidden_states = checkpoint_name(
+            residual + self.post_attention_layernorm(attn_outputs.attention_output), "residual"
+        )
 
         residual = hidden_states
-        feed_forward_input = self.pre_feedforward_layernorm(hidden_states)
-        if self.config.use_scan_mlp:
-            feed_forward_hidden_states = blockwise_ffn(
-                self.mlp,
-                feed_forward_input,
-                self.config.scan_mlp_chunk_size,
-            )
-        else:
-            feed_forward_hidden_states = self.mlp(feed_forward_input)
-        hidden_states = self.post_feedforward_layernorm(feed_forward_hidden_states)
-        hidden_states = checkpoint_name(residual + hidden_states, "residual")
-
+        ffn_in = self.pre_feedforward_layernorm(hidden_states)
+        ffn_out = (
+            blockwise_ffn(self.mlp, ffn_in, self.config.scan_mlp_chunk_size)
+            if self.config.use_scan_mlp
+            else self.mlp(ffn_in)
+        )
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            checkpoint_name(residual + self.post_feedforward_layernorm(ffn_out), "residual"),
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
@@ -720,114 +417,25 @@ class MuseGlimmerTextDecoderLayer(spx.Module):
             attention_weight=attn_outputs.attention_weight,
             cache_view=attn_outputs.cache_view,
         )
-        if return_shared_kv:
-            return decoder_out, captured_kv
-        return decoder_out
+        return (decoder_out, captured_kv) if return_shared_kv else decoder_out
 
 
 @register_module(TaskType.BASE_MODULE, config=MuseGlimmerTextConfig, model_type="muse_glimmer_text")
-class MuseGlimmerTextModel(EasyDeLBaseModule):
-    """Muse-Glimmer language-model trunk (embeddings, decoder stack, final norm).
+class MuseGlimmerTextModel(BaseDecoderModel):
+    """Muse-Glimmer language-model trunk with per-layer RoPE/NoPE tables."""
 
-    The token embedding is followed by a scale-less RMS norm (HF's
-    ``MuseGlimmerTextNormedEmbedding``); this is exposed through
-    :meth:`embed_input_ids` so the multimodal wrapper can normalize text
-    embeddings before splicing vision features into placeholder positions,
-    exactly as the reference implementation does.
-    """
-
-    def __init__(
-        self,
-        config: MuseGlimmerTextConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ) -> None:
-        """Initialize the language-model trunk.
-
-        Args:
-            config: Text decoder configuration.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the sub-module initializers.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
-            self.embed_tokens = Embed(
-                num_embeddings=config.vocab_size,
-                features=config.hidden_size,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                embedding_init=jax.nn.initializers.normal(stddev=config.initializer_range),
-                rngs=rngs,
-            )
-
-        remat_layer_block = auto_remat(
-            MuseGlimmerTextDecoderLayer,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
-        self.layers = nn.ModuleList([])
-        for layer_idx in range(config.num_hidden_layers):
-            with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(
-                    remat_layer_block(
-                        config=config,
-                        layer_idx=layer_idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-        self._init_loop_modules(rngs=rngs)
-
-        final_layer_idx = max(0, config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
-            self.norm = RMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
+    _layer_class = MuseGlimmerTextDecoderLayer
 
     @cached_property
     def frequencies(self):
         """Precomputed RoPE table for the global ``rope_theta``."""
         return self.config.get_basic_frequencies(
-            head_size=self.config.head_dim,
-            rotary_dim=self.config.head_dim,
-            base=self.config.rope_theta,
+            head_size=self.config.head_dim, rotary_dim=self.config.head_dim, base=self.config.rope_theta
         )
 
     @cached_property
     def rope_frequency_bank(self) -> tuple[Array, Array]:
-        """Stacked per-layer RoPE tables plus the layer -> table selector.
-
-        One table is built per distinct value in ``config.layer_rope_theta``,
-        with ``0`` (NoPE) mapping to an identity rotation (``cos = 1``,
-        ``sin = 0``) so those layers pass Q/K through untouched. Selecting the
-        table by index — rather than branching on the layer in Python — keeps
-        every decoder layer identical, which is what allows the stack to be
-        scanned.
-
-        Returns:
-            tuple[Array, Array]: ``(tables, selector)`` where ``tables`` has
-            shape ``(num_distinct, max_position_embeddings, head_dim)`` and
-            ``selector`` has one entry per decoder layer.
-        """
+        """Stacked per-layer RoPE tables plus layer-index selector (0 -> identity NoPE)."""
         head_dim = self.config.head_dim
         distinct: list[float] = []
         selector: list[int] = []
@@ -842,34 +450,24 @@ class MuseGlimmerTextModel(EasyDeLBaseModule):
         for theta in distinct:
             if theta == 0.0:
                 half = reference.shape[-1] // 2
-                identity = jnp.concatenate(
-                    [
-                        jnp.ones((reference.shape[0], half), dtype=reference.dtype),
-                        jnp.zeros((reference.shape[0], reference.shape[-1] - half), dtype=reference.dtype),
-                    ],
-                    axis=-1,
+                tables.append(
+                    jnp.concatenate(
+                        [
+                            jnp.ones((reference.shape[0], half), dtype=reference.dtype),
+                            jnp.zeros((reference.shape[0], reference.shape[-1] - half), dtype=reference.dtype),
+                        ],
+                        axis=-1,
+                    )
                 )
-                tables.append(identity)
             elif theta == float(self.config.rope_theta):
                 tables.append(reference)
             else:
-                table = self.config.get_basic_frequencies(
-                    head_size=head_dim,
-                    rotary_dim=head_dim,
-                    base=theta,
-                )
+                table = self.config.get_basic_frequencies(head_size=head_dim, rotary_dim=head_dim, base=theta)
                 tables.append(jnp.asarray(getattr(table, "value", table)))
         return jnp.stack(tables), jnp.asarray(selector, dtype=jnp.int32)
 
     def embed_input_ids(self, input_ids: Int[Array, "batch seq_len"]) -> Array:
-        """Look up token embeddings and apply the scale-less embedding norm.
-
-        Args:
-            input_ids: Token ids of shape ``(batch, seq_len)``.
-
-        Returns:
-            Array: Normalized embeddings of shape ``(batch, seq_len, hidden_size)``.
-        """
+        """Look up token embeddings and apply scale-less RMSNorm."""
         embeddings = self.embed_tokens(input_ids.astype("i4"))
         return checkpoint_name(rms_norm(embeddings, eps=self.config.rms_norm_eps, upcast=True), "embeddings")
 
@@ -887,75 +485,43 @@ class MuseGlimmerTextModel(EasyDeLBaseModule):
         output_hidden_states: bool | None = None,
         trace: bool = False,
     ) -> BaseModelOutput:
-        """Run the decoder stack.
-
-        Args:
-            input_ids: Token ids of shape ``(batch, seq_len)``. Mutually
-                exclusive with ``inputs_embeds``.
-            inputs_embeds: Pre-computed (already normalized) embeddings.
-            attention_mask: Padding mask of shape ``(batch, seq_len)``.
-            mask_info: Structured mask information.
-            position_ids: Absolute token positions.
-            mode: Runtime mode; inferred when None.
-            past_key_values: KV cache for generation.
-            cache_metadata: Cache metadata.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return per-layer hidden states.
-            trace: Force the traced (unrolled) layer-scan path.
-
-        Returns:
-            BaseModelOutput: Last hidden state, optional hidden states and
-            attentions, and the updated cache.
-
-        Raises:
-            ValueError: If neither or both of ``input_ids`` / ``inputs_embeds`` are given.
-        """
+        """Forward pass through the Muse-Glimmer text decoder stack."""
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
 
         sequence_length = inputs_embeds.shape[1]
-        all_attentions = () if output_attentions else None
-        all_hidden_states = () if output_hidden_states else None
-
         if sequence_length > self.config.max_position_embeddings:
             raise ValueError(
                 "Maximum Position Embedding Reached! "
                 f"(Expected <= {self.config.max_position_embeddings} got {sequence_length})"
             )
 
+        all_attentions = () if output_attentions else None
+        all_hidden_states = () if output_hidden_states else None
         mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
+            mask_info=mask_info, input_ids=input_ids, inputs_embeds=inputs_embeds, attention_mask=attention_mask
         )
-
         if position_ids is None:
             position_ids = mask_info.q_position_ids
-
         hidden_states = apply_logical_sharding(
             inputs_embeds,
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-
         if mode is None:
             mode = (
                 common_types.MODE_DECODE
                 if sequence_length == 1 and past_key_values is not None
                 else common_types.MODE_TRAIN
             )
-
         if past_key_values is None:
             past_key_values = TransformerCache.init_empty(self.config.num_cache_layers)
 
         views = past_key_values.views if past_key_values is not None else None
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-
         trace_layers = self._layer_scan_trace(
             trace,
             output_hidden_states=output_hidden_states,
@@ -970,7 +536,7 @@ class MuseGlimmerTextModel(EasyDeLBaseModule):
             uniform_frequencies = frequency_tables.shape[0] == 1
 
             def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
-                layer_frequencies = (
+                layer_freqs = (
                     frequency_tables[0] if uniform_frequencies else frequency_tables[frequency_selector[block.layer_idx]]
                 )
                 return block(
@@ -981,7 +547,7 @@ class MuseGlimmerTextModel(EasyDeLBaseModule):
                     cache_view=cache_view,
                     cache_metadata=cache_metadata,
                     output_attentions=output_attentions,
-                    frequencies=layer_frequencies,
+                    frequencies=layer_freqs,
                     shared_global_kv=shared_global_kv,
                     return_shared_kv=return_shared_kv,
                 )
@@ -1002,13 +568,9 @@ class MuseGlimmerTextModel(EasyDeLBaseModule):
         else:
 
             def _run_layer(block, carry):
-                """Apply one decoder layer inside the layer-stack scan."""
                 hs, cv, ah, aa, idx = carry
                 if output_hidden_states:
                     ah = (*ah, hs)
-                # Each layer's RoPE table is gathered by index, so the layer bodies
-                # stay identical and NoPE layers simply pick the identity table.
-                layer_frequencies = frequency_tables[frequency_selector[idx]]
                 with self._layer_stage_context(idx, layers=self.layers):
                     layer_outputs = block(
                         hidden_states=hs,
@@ -1018,64 +580,32 @@ class MuseGlimmerTextModel(EasyDeLBaseModule):
                         cache_view=self._layer_cache_view_at(cv, idx, enabled=trace_layers, cache=past_key_values),
                         cache_metadata=cache_metadata,
                         output_attentions=output_attentions,
-                        frequencies=layer_frequencies,
+                        frequencies=frequency_tables[frequency_selector[idx]],
                     )
-                hs = layer_outputs.hidden_states
-                hs = self._mark_layer_stage_boundary(hs, idx, layers=self.layers)
+                hs = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
                 cv = self._layer_cache_view_update(
-                    cv,
-                    idx,
-                    layer_outputs.cache_view,
-                    enabled=trace_layers,
-                    cache=past_key_values,
+                    cv, idx, layer_outputs.cache_view, enabled=trace_layers, cache=past_key_values
                 )
                 if output_attentions:
                     aa = (*aa, layer_outputs.attention_weight)
                 return hs, cv, ah, aa, idx + 1
 
-            init_carry = (hidden_states, cache_views, all_hidden_states, all_attentions, 0)
             hidden_states, _, all_hidden_states, all_attentions, _ = self.layers.scan(
                 _run_layer,
-                init_carry,
+                (hidden_states, cache_views, all_hidden_states, all_attentions, 0),
                 trace=trace_layers,
                 **self._layer_scan_kwargs("text"),
             )
 
-        hidden_states = self.norm(hidden_states)
-        hidden_states = checkpoint_name(hidden_states, "model_output")
+        hidden_states = checkpoint_name(self.norm(hidden_states), "model_output")
         if output_hidden_states:
             all_hidden_states += (hidden_states,)
-
         return BaseModelOutput(
             last_hidden_state=hidden_states,
             hidden_states=all_hidden_states,
             attentions=all_attentions,
             past_key_values=past_key_values,
         )
-
-    def get_encoder(self):
-        """Raise — the text trunk has no encoder.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("Text model does not have an encoder.")
-
-    def get_decoder(self):
-        """Return the decoder (this module)."""
-        return self
-
-    def get_lm_head(self):
-        """Raise — the trunk owns no LM head.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("Base model does not have a language model head.")
-
-    def get_embedding(self):
-        """Return the token embedding table."""
-        return self.embed_tokens
 
 
 class MuseGlimmerVisionMLP(spx.Module):
@@ -1090,56 +620,20 @@ class MuseGlimmerVisionMLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ) -> None:
-        """Initialize the vision FFN.
-
-        Args:
-            config: Vision tower configuration.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the projection initializers.
-        """
-        self.fc1 = ColumnParallelLinear(
-            config.hidden_size,
-            config.intermediate_size,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            rngs=rngs,
+        init = jax.nn.initializers.normal(config.initializer_range)
+        common = dict(
+            use_bias=True, dtype=dtype, param_dtype=param_dtype, precision=precision, kernel_init=init, rngs=rngs
         )
-        self.fc2 = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            rngs=rngs,
-        )
+        self.fc1 = ColumnParallelLinear(config.hidden_size, config.intermediate_size, **common)
+        self.fc2 = RowParallelLinear(config.intermediate_size, config.hidden_size, **common)
         self.act = ACT2FN[config.hidden_act]
 
     def forward(self, hidden_states: Array) -> Array:
-        """Apply ``fc2(act(fc1(x)))``.
-
-        Args:
-            hidden_states: Input of shape ``(seq_len, hidden_size)``.
-
-        Returns:
-            Array: Output of shape ``(seq_len, hidden_size)``.
-        """
         return self.fc2(self.act(self.fc1(hidden_states)))
 
 
 class MuseGlimmerVisionAttention(UnifiedAttention):
-    """Bidirectional attention over packed vision patches.
-
-    Attention is confined to the segments described by ``cu_seqlens``, which the
-    tower supplies per layer: whole-frame boundaries for full-attention layers,
-    per-window boundaries for window-attention layers.
-    """
+    """Bidirectional attention over packed vision patches."""
 
     def __init__(
         self,
@@ -1151,16 +645,6 @@ class MuseGlimmerVisionAttention(UnifiedAttention):
         *,
         rngs: spx.Rngs,
     ) -> None:
-        """Initialize a vision attention block.
-
-        Args:
-            config: Vision tower configuration.
-            layer_idx: Index of the owning encoder layer.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the sub-module initializers.
-        """
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.head_dim = config.hidden_size // config.num_attention_heads
@@ -1177,23 +661,7 @@ class MuseGlimmerVisionAttention(UnifiedAttention):
             use_gqa=False,
         )
 
-    def define_network(
-        self,
-        config: MuseGlimmerVisionConfig,
-        dtype: jnp.dtype,
-        param_dtype: jnp.dtype,
-        precision: jax.lax.PrecisionLike,
-        rngs: spx.Rngs,
-    ) -> None:
-        """Build the fused QKV projection, the output projection and the performer.
-
-        Args:
-            config: Vision tower configuration.
-            dtype: Compute dtype.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul precision.
-            rngs: SpecTrax RNGs consumed by the sub-module initializers.
-        """
+    def define_network(self, config, dtype, param_dtype, precision, rngs) -> None:
         layout = FusedColumnLayout(
             segments=(
                 FusedSegment("q", self.hidden_size, "q_proj"),
@@ -1202,6 +670,7 @@ class MuseGlimmerVisionAttention(UnifiedAttention):
             ),
             log_label="Muse-Glimmer vision Q/K/V groups",
         )
+        init = jax.nn.initializers.normal(config.initializer_range)
         self.qkv_proj = ColumnParallelLinear(
             self.hidden_size,
             layout.out_features,
@@ -1209,7 +678,7 @@ class MuseGlimmerVisionAttention(UnifiedAttention):
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            kernel_init=init,
             rngs=rngs,
             layout=layout,
         )
@@ -1221,7 +690,7 @@ class MuseGlimmerVisionAttention(UnifiedAttention):
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            kernel_init=init,
             rngs=rngs,
         )
         self.rotary = None
@@ -1229,19 +698,9 @@ class MuseGlimmerVisionAttention(UnifiedAttention):
 
     @property
     def reform_param(self):
-        """Checkpoint reform rules fusing HF's separate vision Q/K/V tensors."""
         return self.qkv_proj.build_reform_param("qkv_proj", config=self.config, include_bias=True)
 
     def _create_attention_performer(self, config, rngs: spx.Rngs) -> FlexibleAttentionModule:
-        """Build the cache-free bidirectional attention performer.
-
-        Args:
-            config: Vision tower configuration.
-            rngs: SpecTrax RNGs.
-
-        Returns:
-            FlexibleAttentionModule: Performer configured for the vision tower.
-        """
         return FlexibleAttentionModule(
             rngs=rngs,
             base_config=config,
@@ -1259,39 +718,22 @@ class MuseGlimmerVisionAttention(UnifiedAttention):
         *,
         mask_info: MaskInfo | None = None,
     ) -> Array:
-        """Run bidirectional attention over packed patches.
-
-        Args:
-            hidden_states: Packed patches of shape ``(seq_len, hidden_size)``.
-            attention_bias: Optional legacy additive block-diagonal bias of shape
-                ``(1, 1, seq_len, seq_len)``. Ignored when ``mask_info`` is given.
-            position_embeddings: ``(cos, sin)`` tables of shape ``(seq_len, head_dim)``.
-            mask_info: Optional lazy segment-isolated :class:`MaskInfo` (O(L)).
-
-        Returns:
-            Array: Attention output of shape ``(seq_len, hidden_size)``.
-        """
+        """Run bidirectional attention over packed vision patches."""
         seq_length = hidden_states.shape[0]
         qkv = self.qkv_proj(hidden_states)
         query_states, key_states, value_states = self.qkv_proj.split(qkv, config=self.config)
 
         head_shape = (1, seq_length, self.num_heads, self.head_dim)
-        query_states = query_states.reshape(head_shape)
-        key_states = key_states.reshape(head_shape)
+        cos, sin = position_embeddings
+        query_states = apply_rope_split_half(query_states.reshape(head_shape), cos, sin)
+        key_states = apply_rope_split_half(key_states.reshape(head_shape), cos, sin)
         value_states = value_states.reshape(head_shape)
 
-        cos, sin = position_embeddings
-        query_states = apply_rope_split_half(query_states, cos, sin)
-        key_states = apply_rope_split_half(key_states, cos, sin)
-
-        if mask_info is not None:
-            bias = None
-        elif attention_bias is not None:
-            # Legacy callers may pass a head-invariant (1, 1, L, L) additive bias.
-            bias = jnp.broadcast_to(attention_bias, (1, self.num_heads, seq_length, seq_length))
-        else:
-            bias = None
-
+        bias = (
+            None
+            if mask_info is not None or attention_bias is None
+            else jnp.broadcast_to(attention_bias, (1, self.num_heads, seq_length, seq_length))
+        )
         attn_output = run_dense_encoder_attention(
             self.attention_performer,
             query_states=query_states,
@@ -1303,10 +745,8 @@ class MuseGlimmerVisionAttention(UnifiedAttention):
             precision=self.precision,
         ).attention_outputs
 
-        attn_output = attn_output.reshape(seq_length, -1)
-        attn_output = self.shard_attention_prod(attn_output, pre_projection=True)
-        attn_output = checkpoint_name(self.proj(attn_output), "vision_attn_output")
-        return self.shard_attention_prod(attn_output)
+        attn_output = self.shard_attention_prod(attn_output.reshape(seq_length, -1), pre_projection=True)
+        return self.shard_attention_prod(checkpoint_name(self.proj(attn_output), "vision_attn_output"))
 
 
 class MuseGlimmerVisionEncoderLayer(spx.Module):
@@ -1322,36 +762,12 @@ class MuseGlimmerVisionEncoderLayer(spx.Module):
         *,
         rngs: spx.Rngs,
     ) -> None:
-        """Initialize a vision encoder block.
-
-        Args:
-            config: Vision tower configuration.
-            layer_idx: Index of this block.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the sub-module initializers.
-        """
         self.layer_idx = layer_idx
-        # The reference block norms use a literal 1e-5, independent of the
-        # `layer_norm_eps` that governs `ln_pre` / `ln_post`.
         self.norm1 = LayerNorm(config.hidden_size, epsilon=1e-5, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
         self.norm2 = LayerNorm(config.hidden_size, epsilon=1e-5, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
-        self.attn = MuseGlimmerVisionAttention(
-            config=config,
-            layer_idx=layer_idx,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.mlp = MuseGlimmerVisionMLP(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        common = dict(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.attn = MuseGlimmerVisionAttention(layer_idx=layer_idx, **common)
+        self.mlp = MuseGlimmerVisionMLP(**common)
 
     def forward(
         self,
@@ -1361,17 +777,6 @@ class MuseGlimmerVisionEncoderLayer(spx.Module):
         *,
         mask_info: MaskInfo | None = None,
     ) -> Array:
-        """Run attention and FFN with residual connections.
-
-        Args:
-            hidden_states: Packed patches of shape ``(seq_len, hidden_size)``.
-            attention_bias: Optional legacy additive block-diagonal attention bias.
-            position_embeddings: ``(cos, sin)`` rotary tables.
-            mask_info: Optional lazy segment-isolated :class:`MaskInfo` (O(L)).
-
-        Returns:
-            Array: Updated patches of shape ``(seq_len, hidden_size)``.
-        """
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
             attention_bias=attention_bias,
@@ -1382,7 +787,7 @@ class MuseGlimmerVisionEncoderLayer(spx.Module):
 
 
 class MuseGlimmerVisionPatchEmbedder(spx.Module):
-    """Linear patch embedding plus a resampled learned position grid."""
+    """Linear patch embedding plus bilinearly resampled learned position grid."""
 
     def __init__(
         self,
@@ -1393,19 +798,11 @@ class MuseGlimmerVisionPatchEmbedder(spx.Module):
         *,
         rngs: spx.Rngs,
     ) -> None:
-        """Initialize the patch embedder.
-
-        Args:
-            config: Vision tower configuration.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the sub-module initializers.
-        """
         self.config = config
         self.dtype = dtype
         self.num_grid_per_side = config.pos_emb_height
         patch_features = config.patch_temporal * config.in_channels * config.patch_size**2
+        init = jax.nn.initializers.normal(config.initializer_range)
         self.patch_embedding = ColumnParallelLinear(
             patch_features,
             config.hidden_size,
@@ -1413,7 +810,7 @@ class MuseGlimmerVisionPatchEmbedder(spx.Module):
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            kernel_init=init,
             rngs=rngs,
         )
         self.position_embedding_table = Embed(
@@ -1421,26 +818,14 @@ class MuseGlimmerVisionPatchEmbedder(spx.Module):
             features=config.hidden_size,
             dtype=dtype,
             param_dtype=param_dtype,
-            embedding_init=jax.nn.initializers.normal(stddev=config.initializer_range),
+            embedding_init=init,
             rngs=rngs,
         )
 
     def forward(self, pixel_values: Array, grid_thw: np.ndarray) -> Array:
-        """Embed packed patches and add the resampled position embedding.
-
-        Args:
-            pixel_values: Flattened patches of shape
-                ``(total_patches, patch_temporal * in_channels * patch_size**2)``.
-            grid_thw: Host-side ``(num_images_or_videos, 3)`` patch-grid dims.
-
-        Returns:
-            Array: Patch embeddings of shape ``(total_patches, hidden_size)``.
-        """
         embeddings = self.patch_embedding(pixel_values.astype(self.dtype))
         interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
-            grid_thw,
-            num_grid_per_side=self.num_grid_per_side,
-            spatial_merge_size=1,
+            grid_thw, num_grid_per_side=self.num_grid_per_side, spatial_merge_size=1
         )
         taps = self.position_embedding_table(jnp.asarray(interp_indices))
         pos_embeds = jnp.sum(taps * jnp.asarray(interp_weights)[:, :, None], axis=1)
@@ -1449,12 +834,7 @@ class MuseGlimmerVisionPatchEmbedder(spx.Module):
 
 @register_module(TaskType.BASE_VISION, config=MuseGlimmerVisionConfig, model_type="muse_glimmer_vision")
 class MuseGlimmerVisionModel(EasyDeLBaseModule):
-    """Packed windowed ViT tower for Muse-Glimmer.
-
-    Patches are permuted into window order once, run through the whole stack
-    (each block seeing either window or whole-frame segment boundaries), then
-    permuted back, layer-normalized, and pixel-shuffled by ``merge_size``.
-    """
+    """Packed windowed ViT tower for Muse-Glimmer."""
 
     config_class = MuseGlimmerVisionConfig
 
@@ -1467,76 +847,23 @@ class MuseGlimmerVisionModel(EasyDeLBaseModule):
         *,
         rngs: spx.Rngs,
     ) -> None:
-        """Initialize the vision tower.
-
-        Args:
-            config: Vision tower configuration.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the sub-module initializers.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.patch_embedder = MuseGlimmerVisionPatchEmbedder(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.ln_pre = LayerNorm(
-            config.hidden_size,
-            epsilon=config.layer_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
+        super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        common = dict(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.patch_embedder = MuseGlimmerVisionPatchEmbedder(**common)
+        ln_kwargs = dict(epsilon=config.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
+        self.ln_pre = LayerNorm(config.hidden_size, **ln_kwargs)
         self.layers = nn.ModuleList([])
         for layer_idx in range(config.num_hidden_layers):
             with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(
-                    MuseGlimmerVisionEncoderLayer(
-                        config=config,
-                        layer_idx=layer_idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-        self.ln_post = LayerNorm(
-            config.hidden_size,
-            epsilon=config.layer_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        # Window/position/interpolation math runs on unmerged patches; the merge
-        # is deferred to `pixel_shuffle`, hence a spatial merge size of 1 here.
+                self.layers.append(MuseGlimmerVisionEncoderLayer(layer_idx=layer_idx, **common))
+        self.ln_post = LayerNorm(config.hidden_size, **ln_kwargs)
         self.spatial_merge_size = 1
         self.patch_size = config.patch_size
         self.window_size = config.window_size
         self.merge_size = config.merge_size
 
     def rotary_tables(self, position_ids: np.ndarray) -> tuple[Array, Array]:
-        """Build the interleaved 2-D rotary tables for packed patches.
-
-        Frequencies are computed independently for each spatial axis over
-        ``head_dim // 2`` channels and interleaved as ``[w, h, w, h]``, matching
-        the reference implementation.
-
-        Args:
-            position_ids: ``(total_patches, 2)`` host array of ``(w, h)`` indices.
-
-        Returns:
-            tuple[Array, Array]: ``(cos, sin)`` of shape ``(total_patches, head_dim)``.
-        """
+        """Build interleaved 2-D rotary tables for packed patches."""
         head_dim = self.config.hidden_size // self.config.num_attention_heads
         rope = AxialVisionRotaryEmbedding(
             dim=head_dim,
@@ -1550,85 +877,42 @@ class MuseGlimmerVisionModel(EasyDeLBaseModule):
         return jnp.cos(angles).astype(self.dtype), jnp.sin(angles).astype(self.dtype)
 
     def pixel_shuffle(self, hidden_states: Array, grid_thw: np.ndarray) -> Array:
-        """Fold ``merge_size x merge_size`` spatial blocks into the channel axis.
-
-        Args:
-            hidden_states: Patches of shape ``(total_patches, hidden_size)``.
-            grid_thw: Host-side ``(num_images_or_videos, 3)`` patch-grid dims.
-
-        Returns:
-            Array: Merged tokens of shape
-            ``(total_patches / merge_size**2, hidden_size * merge_size**2)``.
-        """
+        """Fold ``merge_size x merge_size`` spatial blocks into the channel axis."""
         factor = self.merge_size
         dim = hidden_states.shape[-1]
-        shuffle_index = jnp.asarray(get_vision_pixel_shuffle_index(grid_thw, factor))
-        hidden_states = hidden_states[shuffle_index]
-        hidden_states = hidden_states.reshape(-1, factor * factor, dim)
-        return jnp.transpose(hidden_states, (0, 2, 1)).reshape(-1, dim * factor * factor)
-
-    def forward(self, pixel_values: Array, grid_thw: Array | np.ndarray) -> Array:
-        """Encode packed image/video patches into merged vision tokens.
-
-        Args:
-            pixel_values: Flattened patches of shape
-                ``(total_patches, patch_temporal * in_channels * patch_size**2)``.
-            grid_thw: ``(num_images_or_videos, 3)`` patch-grid dimensions. Values
-                must be concrete (host-side), since window order and segment
-                boundaries are derived from them.
-
-        Returns:
-            Array: Merged vision tokens of shape
-            ``(total_patches / merge_size**2, hidden_size * merge_size**2)``.
-        """
-        grid = np.asarray(jax.device_get(grid_thw), dtype=np.int64).reshape(-1, 3)
-
-        cu_seqlens = get_vision_cu_seqlens(grid)
-        window_index, cu_window_seqlens = get_vision_window_index(
-            grid,
-            spatial_merge_size=self.spatial_merge_size,
-            window_size=self.window_size,
-            patch_size=self.patch_size,
+        hidden_states = hidden_states[jnp.asarray(get_vision_pixel_shuffle_index(grid_thw, factor))]
+        return jnp.transpose(hidden_states.reshape(-1, factor * factor, dim), (0, 2, 1)).reshape(
+            -1, dim * factor * factor
         )
 
-        hidden_states = self.patch_embedder(pixel_values, grid)
-        hidden_states = self.ln_pre(hidden_states)
-        window_index_device = jnp.asarray(window_index)
-        hidden_states = hidden_states[window_index_device]
+    def forward(self, pixel_values: Array, grid_thw: Array | np.ndarray) -> Array:
+        """Encode packed image/video patches into merged vision tokens."""
+        grid = np.asarray(jax.device_get(grid_thw), dtype=np.int64).reshape(-1, 3)
+        cu_seqlens = get_vision_cu_seqlens(grid)
+        window_index, cu_window_seqlens = get_vision_window_index(
+            grid, spatial_merge_size=self.spatial_merge_size, window_size=self.window_size, patch_size=self.patch_size
+        )
 
-        # The reference implementation orders rotary positions as (w, h) and
-        # offsets them by 1.
-        position_ids = get_vision_position_ids(grid, spatial_merge_size=self.spatial_merge_size)
-        position_ids = position_ids[:, ::-1] + 1
+        hidden_states = self.ln_pre(self.patch_embedder(pixel_values, grid))[jnp.asarray(window_index)]
+        position_ids = get_vision_position_ids(grid, spatial_merge_size=self.spatial_merge_size)[:, ::-1] + 1
         position_embeddings = self.rotary_tables(position_ids[window_index])
 
         seq_length = hidden_states.shape[0]
-        # Stack O(L) segment-ID vectors for full vs windowed layers so per-layer
-        # selection stays a traced gather inside lax.scan without O(L^2) biases.
         segment_ids_stack = jnp.stack(
-            [
-                cu_seqlens_to_segment_ids(cu_seqlens, seq_length),
-                cu_seqlens_to_segment_ids(cu_window_seqlens, seq_length),
-            ]
+            [cu_seqlens_to_segment_ids(cu_seqlens, seq_length), cu_seqlens_to_segment_ids(cu_window_seqlens, seq_length)]
         )
         bias_selector = jnp.asarray(
-            [0 if layer_type == "full_attention" else 1 for layer_type in self.config.layer_types],
-            dtype=jnp.int32,
+            [0 if lt == "full_attention" else 1 for lt in self.config.layer_types], dtype=jnp.int32
         )
 
         def _layer_loop(block, carry):
-            """Apply one vision-encoder block inside the layer-stack scan."""
             hidden, layer_num = carry
             layer_mask_info = MaskInfo.from_segments(q_segment_ids=segment_ids_stack[bias_selector[layer_num]])
             with self._layer_stage_context(layer_num, layers=self.layers):
                 hidden = block(
-                    hidden,
-                    attention_bias=None,
-                    position_embeddings=position_embeddings,
-                    mask_info=layer_mask_info,
+                    hidden, attention_bias=None, position_embeddings=position_embeddings, mask_info=layer_mask_info
                 )
-            hidden = self._mark_layer_stage_boundary(hidden, layer_num, layers=self.layers)
-            return hidden, layer_num + 1
+            return self._mark_layer_stage_boundary(hidden, layer_num, layers=self.layers), layer_num + 1
 
         hidden_states, _ = self.layers.scan(
             _layer_loop,
@@ -1636,34 +920,19 @@ class MuseGlimmerVisionModel(EasyDeLBaseModule):
             trace=not self.config.scan_layers or self._pipeline_stage_count() > 1,
             **self._layer_scan_kwargs("vision"),
         )
-
-        reverse_indices = jnp.asarray(np.argsort(window_index))
-        hidden_states = hidden_states[reverse_indices]
-        hidden_states = self.ln_post(hidden_states)
+        hidden_states = self.ln_post(hidden_states[jnp.asarray(np.argsort(window_index))])
         return self.pixel_shuffle(hidden_states, grid)
 
     def get_encoder(self):
-        """Return the encoder (this module)."""
         return self
 
     def get_decoder(self):
-        """Raise — the vision tower has no decoder.
-
-        Raises:
-            NotImplementedError: Always.
-        """
         raise NotImplementedError("Vision model does not have a decoder.")
 
     def get_lm_head(self):
-        """Raise — the vision tower has no LM head.
-
-        Raises:
-            NotImplementedError: Always.
-        """
         raise NotImplementedError("Vision model does not have a language model head.")
 
     def get_embedding(self):
-        """Return the patch embedder."""
         return self.patch_embedder
 
 
@@ -1679,57 +948,19 @@ class MuseGlimmerVisionAdapter(spx.Module):
         *,
         rngs: spx.Rngs,
     ) -> None:
-        """Initialize the vision adapter.
-
-        Args:
-            config: Composite Muse-Glimmer configuration.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the projection initializers.
-        """
-        self.fc1 = ColumnParallelLinear(
-            config.out_hidden_size,
-            config.projector_hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.fc2 = RowParallelLinear(
-            config.projector_hidden_size,
-            config.projector_hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        common = dict(use_bias=False, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.fc1 = ColumnParallelLinear(config.out_hidden_size, config.projector_hidden_size, **common)
+        self.fc2 = RowParallelLinear(config.projector_hidden_size, config.projector_hidden_size, **common)
         self.act = ACT2FN[config.projector_hidden_act]
 
     def forward(self, hidden_states: Array) -> Array:
-        """Apply ``act(fc2(act(fc1(x))))``.
-
-        Args:
-            hidden_states: Vision tokens of shape ``(num_tokens, out_hidden_size)``.
-
-        Returns:
-            Array: Adapted tokens of shape ``(num_tokens, projector_hidden_size)``.
-        """
         return self.act(self.fc2(self.act(self.fc1(hidden_states))))
 
 
 @register_module(TaskType.BASE_MODULE, config=MuseGlimmerConfig, model_type="muse_glimmer")
 @register_module(TaskType.VISION_LM, config=MuseGlimmerConfig, model_type="muse_glimmer")
 class MuseGlimmerModel(EasyDeLBaseModule):
-    """Muse-Glimmer trunk: vision tower + adapter/projection + language model.
-
-    Vision features are adapted, projected into the text hidden size,
-    RMS-normalized (scale-less ``perception_emb_norm``) and scattered into the
-    normalized text embedding sequence at ``image_token_id`` / ``video_token_id``
-    positions before the decoder runs.
-    """
+    """Muse-Glimmer multimodal trunk: vision tower + adapter/projection + language model."""
 
     def __init__(
         self,
@@ -1740,93 +971,30 @@ class MuseGlimmerModel(EasyDeLBaseModule):
         *,
         rngs: spx.Rngs,
     ) -> None:
-        """Initialize the multimodal trunk.
-
-        Args:
-            config: Composite Muse-Glimmer configuration.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the sub-module initializers.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.vision_tower = MuseGlimmerVisionModel(
-            config.vision_config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.language_model = MuseGlimmerTextModel(
-            config.text_config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.vision_adapter = MuseGlimmerVisionAdapter(
-            config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        common = dict(dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.vision_tower = MuseGlimmerVisionModel(config.vision_config, **common)
+        self.language_model = MuseGlimmerTextModel(config.text_config, **common)
+        self.vision_adapter = MuseGlimmerVisionAdapter(config, **common)
         self.vision_projection = ColumnParallelLinear(
-            config.projector_hidden_size,
-            config.text_config.hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config.projector_hidden_size, config.text_config.hidden_size, use_bias=False, **common
         )
 
     def get_input_embeddings(self):
-        """Return the language model's token embedding table."""
         return self.language_model.get_embedding()
 
     def set_input_embeddings(self, value):
-        """Replace the language model's token embedding table.
-
-        Args:
-            value: New embedding module.
-        """
         self.language_model.embed_tokens = value
 
     def get_image_features(self, pixel_values: Array, image_grid_thw: Array | np.ndarray) -> Array:
-        """Encode packed image patches into text-space embeddings.
-
-        Args:
-            pixel_values: Flattened patches of shape ``(total_patches, patch_features)``.
-            image_grid_thw: ``(num_images, 3)`` patch-grid dimensions.
-
-        Returns:
-            Array: Vision embeddings of shape ``(num_visual_tokens, text_hidden_size)``.
-        """
-        vision_features = self.vision_tower(pixel_values=pixel_values, grid_thw=image_grid_thw)
-        vision_features = self.vision_adapter(vision_features)
-        vision_features = self.vision_projection(vision_features)
-        return rms_norm(vision_features, eps=self.config.text_config.rms_norm_eps, upcast=True)
+        """Encode packed image patches into normalized text-space embeddings."""
+        features = self.vision_projection(
+            self.vision_adapter(self.vision_tower(pixel_values=pixel_values, grid_thw=image_grid_thw))
+        )
+        return rms_norm(features, eps=self.config.text_config.rms_norm_eps, upcast=True)
 
     def get_video_features(self, pixel_values_videos: Array, video_grid_thw: Array | np.ndarray) -> Array:
-        """Encode packed video patches into text-space embeddings.
-
-        Videos share the image path entirely; the temporal axis is already
-        folded into ``grid_thw``.
-
-        Args:
-            pixel_values_videos: Flattened patches of shape ``(total_patches, patch_features)``.
-            video_grid_thw: ``(num_videos, 3)`` patch-grid dimensions.
-
-        Returns:
-            Array: Vision embeddings of shape ``(num_visual_tokens, text_hidden_size)``.
-        """
+        """Encode packed video patches into normalized text-space embeddings."""
         return self.get_image_features(pixel_values_videos, video_grid_thw)
 
     def compute_embedding(
@@ -1837,44 +1005,21 @@ class MuseGlimmerModel(EasyDeLBaseModule):
         video_features: Array | None = None,
         **kwargs,
     ) -> Array:
-        """Embed tokens and splice vision features into placeholder positions.
-
-        Placeholder ids are replaced by ``0`` before the lookup (they may sit
-        outside the embedding table's trained range), matching the reference
-        implementation, and the normalized vision features are then scattered
-        back into those positions.
-
-        Args:
-            input_ids: Token ids of shape ``(batch, seq_len)``.
-            image_features: Projected image embeddings, when images are present.
-            video_features: Projected video embeddings, when videos are present.
-            **kwargs: Ignored extra keyword arguments.
-
-        Returns:
-            Array: Embeddings of shape ``(batch, seq_len, text_hidden_size)``.
-
-        Raises:
-            ValueError: If ``input_ids`` is None.
-        """
+        """Embed tokens and splice vision features into placeholder positions."""
+        del kwargs
         if input_ids is None:
             raise ValueError("`input_ids` must be provided when calling `compute_embedding`.")
-
-        image_token_id = self.config.image_token_id
-        video_token_id = self.config.video_token_id
+        image_token_id, video_token_id = self.config.image_token_id, self.config.video_token_id
         multimodal_mask = (input_ids == image_token_id) | (input_ids == video_token_id)
-        llm_input_ids = jnp.where(multimodal_mask, 0, input_ids)
-        inputs_embeds = self.language_model.embed_input_ids(llm_input_ids)
-
+        inputs_embeds = self.language_model.embed_input_ids(jnp.where(multimodal_mask, 0, input_ids))
         for features, token_id in ((image_features, image_token_id), (video_features, video_token_id)):
-            if features is None:
-                continue
-            merged = features.reshape(-1, features.shape[-1]).astype(inputs_embeds.dtype)
-            inputs_embeds = BaseVisionLanguageModule.merge_multimodal_embeddings(
-                input_ids=input_ids,
-                inputs_embeds=inputs_embeds,
-                multimodal_embeddings=merged,
-                placeholder_token_id=token_id,
-            )
+            if features is not None:
+                inputs_embeds = BaseVisionLanguageModule.merge_multimodal_embeddings(
+                    input_ids=input_ids,
+                    inputs_embeds=inputs_embeds,
+                    multimodal_embeddings=features.reshape(-1, features.shape[-1]).astype(inputs_embeds.dtype),
+                    placeholder_token_id=token_id,
+                )
         return inputs_embeds
 
     def forward(
@@ -1895,56 +1040,23 @@ class MuseGlimmerModel(EasyDeLBaseModule):
         output_hidden_states: bool | None = None,
         **lm_kwargs,
     ) -> MuseGlimmerModelOutputWithPast:
-        """Run the multimodal trunk.
-
-        Args:
-            input_ids: Token ids of shape ``(batch, seq_len)``.
-            pixel_values: Packed image patches.
-            image_grid_thw: ``(num_images, 3)`` image patch-grid dimensions.
-            pixel_values_videos: Packed video patches.
-            video_grid_thw: ``(num_videos, 3)`` video patch-grid dimensions.
-            attention_mask: Padding mask of shape ``(batch, seq_len)``.
-            mask_info: Structured mask information.
-            position_ids: Absolute token positions.
-            mode: Runtime mode hint.
-            past_key_values: KV cache for generation.
-            cache_metadata: Cache metadata.
-            inputs_embeds: Pre-computed embeddings (skips the vision path).
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return per-layer hidden states.
-            **lm_kwargs: Extra arguments forwarded to the language model.
-
-        Returns:
-            MuseGlimmerModelOutputWithPast: Hidden states, cache and the merged
-            vision embeddings.
-
-        Raises:
-            ValueError: If neither or both of ``input_ids`` / ``inputs_embeds``
-                are given, or if pixels are supplied without ``input_ids``.
-        """
+        """Run the Muse-Glimmer multimodal trunk."""
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
-        has_pixels = pixel_values is not None or pixel_values_videos is not None
-        if has_pixels and input_ids is None:
+        if (pixel_values is not None or pixel_values_videos is not None) and input_ids is None:
             raise ValueError("`input_ids` must be provided when pixel inputs are not None.")
 
-        image_features = None
-        if pixel_values is not None:
-            image_features = self.get_image_features(pixel_values, image_grid_thw)
-        video_features = None
-        if pixel_values_videos is not None:
-            video_features = self.get_video_features(pixel_values_videos, video_grid_thw)
-
+        image_features = self.get_image_features(pixel_values, image_grid_thw) if pixel_values is not None else None
+        video_features = (
+            self.get_video_features(pixel_values_videos, video_grid_thw) if pixel_values_videos is not None else None
+        )
         if inputs_embeds is None:
             inputs_embeds = self.compute_embedding(
-                input_ids,
-                image_features=image_features,
-                video_features=video_features,
+                input_ids, image_features=image_features, video_features=video_features
             )
 
         outputs = self.language_model(
@@ -1959,29 +1071,15 @@ class MuseGlimmerModel(EasyDeLBaseModule):
             output_hidden_states=output_hidden_states,
             **lm_kwargs,
         )
-
-        visual_features = image_features if image_features is not None else video_features
         return MuseGlimmerModelOutputWithPast(
             last_hidden_state=outputs.last_hidden_state,
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            image_hidden_states=visual_features,
+            image_hidden_states=image_features if image_features is not None else video_features,
         )
 
     def init_cache(self, batch_size, max_length, starts=None, shardings=None, pad_token_id=None):
-        """Initialize the language model's KV cache.
-
-        Args:
-            batch_size: Batch size for the cache.
-            max_length: Maximum cached sequence length.
-            starts: Optional starting positions.
-            shardings: Optional sharding specifications.
-            pad_token_id: Optional padding token id.
-
-        Returns:
-            The initialized cache.
-        """
         return self.language_model.init_cache(batch_size, max_length, starts, shardings, pad_token_id)
 
     def prepare_inputs_for_generation(
@@ -1993,23 +1091,7 @@ class MuseGlimmerModel(EasyDeLBaseModule):
         attention_mask: Bool[Array, "batch seq_len"] | None = None,
         **kwargs,
     ):
-        """Prepare inputs for autoregressive generation.
-
-        Delegates to the language model; the multimodal wrapper re-attaches the
-        vision inputs (pixels and ``grid_thw`` tables) for the first step and
-        drops them afterwards, so they are intentionally ignored here.
-
-        Args:
-            input_ids: Prompt token ids of shape ``(batch, seq_len)``.
-            max_length: Maximum generation length.
-            pad_token_id: Padding token id.
-            starts: Optional starting positions.
-            attention_mask: Optional padding mask.
-            **kwargs: Vision inputs and other extras, ignored at this level.
-
-        Returns:
-            dict: Model inputs ready for generation.
-        """
+        del kwargs
         return self.language_model.prepare_inputs_for_generation(
             input_ids=input_ids,
             max_length=max_length,
@@ -2019,51 +1101,29 @@ class MuseGlimmerModel(EasyDeLBaseModule):
         )
 
     def update_inputs_for_generation(self, model_outputs, model_kwargs):
-        """Update model inputs for the next generation step.
-
-        Args:
-            model_outputs: Outputs from the previous generation step.
-            model_kwargs: Current model kwargs.
-
-        Returns:
-            dict: Updated model kwargs.
-        """
         return self.language_model.update_inputs_for_generation(model_outputs, model_kwargs)
 
     def get_encoder(self):
-        """Return the vision tower."""
         return self.vision_tower
 
     def get_decoder(self):
-        """Return the language model trunk."""
         return self.language_model
 
     def get_lm_head(self):
-        """Raise — the trunk owns no LM head.
-
-        Raises:
-            NotImplementedError: Always.
-        """
         raise NotImplementedError("The base model does not have a language model head.")
 
     def get_embedding(self):
-        """Return the language model's token embedding table."""
         return self.language_model.get_embedding()
 
 
 @register_module(TaskType.IMAGE_TEXT_TO_TEXT, config=MuseGlimmerConfig, model_type="muse_glimmer")
 class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerModel, MuseGlimmerConfig]):  # type: ignore
-    """Muse-Glimmer with the LM head, for image/video-conditioned generation.
-
-    Logits are scaled by ``output_multiplier`` and then tanh soft-capped at
-    ``final_logit_softcapping``, so the head emits
-    ``T * tanh(logits * multiplier / T)``.
-    """
+    """Muse-Glimmer multimodal model with scaled, soft-capped LM head."""
 
     _task_type = TaskType.IMAGE_TEXT_TO_TEXT
     _model_type = "muse_glimmer"
     _config_class = MuseGlimmerConfig
-    _auto_register = False  # Already registered via decorator
+    _auto_register = False
     _supports_video = True
     supports_flat_patch_inputs: tp.ClassVar[bool] = True
     _uses_mrope = False
@@ -2071,7 +1131,6 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
     _vision_tower_name = "vision_tower"
     _projector_name = "vision_adapter"
     _language_model_name = "language_model"
-
     loss_type = "ForCausalLM"
 
     def __init__(
@@ -2083,15 +1142,6 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
         *,
         rngs: spx.Rngs,
     ) -> None:
-        """Initialize the conditional-generation wrapper.
-
-        Args:
-            config: Composite Muse-Glimmer configuration.
-            dtype: Compute dtype. Defaults to bfloat16.
-            param_dtype: Parameter storage dtype. Defaults to bfloat16.
-            precision: JAX matmul precision. Defaults to None.
-            rngs: SpecTrax RNGs consumed by the sub-module initializers.
-        """
         super().__init__(
             config=config,
             base_model_class=MuseGlimmerModel,
@@ -2109,74 +1159,23 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
         )
 
     def get_image_features(self, pixel_values: Array, image_grid_thw: Array | None = None, **kwargs) -> Array:
-        """Encode packed image patches into text-space embeddings.
-
-        Args:
-            pixel_values: Flattened patches of shape ``(total_patches, patch_features)``.
-            image_grid_thw: ``(num_images, 3)`` patch-grid dimensions.
-            **kwargs: Ignored extra keyword arguments.
-
-        Returns:
-            Array: Vision embeddings of shape ``(num_visual_tokens, text_hidden_size)``.
-        """
+        del kwargs
         return self.base_model.get_image_features(pixel_values, image_grid_thw)
 
-    def get_video_features(
-        self,
-        pixel_values_videos: Array,
-        video_grid_thw: Array | None = None,
-        **kwargs,
-    ) -> Array:
-        """Encode packed video patches into text-space embeddings.
-
-        Args:
-            pixel_values_videos: Flattened patches of shape ``(total_patches, patch_features)``.
-            video_grid_thw: ``(num_videos, 3)`` patch-grid dimensions.
-            **kwargs: Ignored extra keyword arguments.
-
-        Returns:
-            Array: Vision embeddings of shape ``(num_visual_tokens, text_hidden_size)``.
-        """
+    def get_video_features(self, pixel_values_videos: Array, video_grid_thw: Array | None = None, **kwargs) -> Array:
+        del kwargs
         return self.base_model.get_video_features(pixel_values_videos, video_grid_thw)
 
     def compute_embedding(self, input_ids, *args, **kwargs):
-        """Embed tokens and splice vision features into placeholder positions.
-
-        Args:
-            input_ids: Token ids of shape ``(batch, seq_len)``.
-            *args: Forwarded to the base model.
-            **kwargs: Forwarded to the base model.
-
-        Returns:
-            Array: Merged embeddings.
-        """
         return self.base_model.compute_embedding(input_ids, *args, **kwargs)
 
     def _softcap(self, logits: Array) -> Array:
-        """Scale logits by ``output_multiplier`` and tanh soft-cap them.
-
-        Args:
-            logits: Raw LM-head outputs.
-
-        Returns:
-            Array: ``T * tanh(logits * multiplier / T)``, or just the scaled
-            logits when soft-capping is disabled.
-        """
         text_config = self.config.get_text_config()
         logits = logits * jnp.asarray(text_config.output_multiplier, dtype=logits.dtype)
         return apply_logit_softcapping(logits, resolve_final_logit_softcapping(text_config))
 
     def get_lm_logit_postprocess(self) -> tp.Callable[[Array], Array] | None:
-        """Return the complete post-projection transform for split pipeline heads.
-
-        The ordering matches :meth:`compute_lm_logits`: base clipping, text
-        output scaling, then optional tanh soft-capping. Standard clipping
-        captures only scalar settings; custom ``apply_logit_cap`` overrides
-        are preserved by the base clipping factory.
-
-        Returns:
-            Pure logits-to-logits callable, or None for an identity transform.
-        """
+        """Return base clipping -> ``output_multiplier`` scaling -> tanh soft-capping."""
         text_config = self.config.get_text_config()
         output_multiplier = text_config.output_multiplier
         softcap = resolve_final_logit_softcapping(text_config)
@@ -2185,7 +1184,6 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
             return clip_fn
 
         def postprocess(logits: Array) -> Array:
-            """Apply base clipping, scaling and soft-capping in model order."""
             if clip_fn is not None:
                 logits = clip_fn(logits)
             logits = logits * jnp.asarray(output_multiplier, dtype=logits.dtype)
@@ -2194,14 +1192,6 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
         return postprocess
 
     def compute_lm_logits(self, hidden_states: Array) -> Array:
-        """Project hidden states to vocabulary logits with Muse-Glimmer capping.
-
-        Args:
-            hidden_states: Hidden states of shape ``(batch, seq_len, hidden_size)``.
-
-        Returns:
-            Array: Scaled, soft-capped logits of shape ``(batch, seq_len, vocab_size)``.
-        """
         return self._softcap(super().compute_lm_logits(hidden_states))
 
     def forward(
@@ -2223,41 +1213,13 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
         output_hidden_states: bool | None = None,
         **lm_kwargs,
     ) -> VLMCausalLMOutput:
-        """Run the multimodal model and (optionally) the LM head.
-
-        Args:
-            input_ids: Token ids of shape ``(batch, seq_len)``.
-            pixel_values: Packed image patches.
-            image_grid_thw: ``(num_images, 3)`` image patch-grid dimensions.
-            pixel_values_videos: Packed video patches.
-            video_grid_thw: ``(num_videos, 3)`` video patch-grid dimensions.
-            attention_mask: Padding mask of shape ``(batch, seq_len)``.
-            mask_info: Structured mask information.
-            position_ids: Absolute token positions.
-            mode: Runtime mode hint.
-            past_key_values: KV cache for generation.
-            cache_metadata: Cache metadata.
-            apply_lm_head: Whether to compute vocabulary logits. Defaults to True.
-            inputs_embeds: Pre-computed embeddings.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return per-layer hidden states.
-            **lm_kwargs: Extra arguments forwarded to the language model.
-
-        Returns:
-            VLMCausalLMOutput: Logits (when requested), cache, hidden states,
-            attentions and the merged vision embeddings.
-
-        Raises:
-            ValueError: If neither or both of ``input_ids`` / ``inputs_embeds`` are given.
-        """
+        """Run the multimodal model and optional LM head."""
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
-
         outputs = self.base_model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -2275,19 +1237,13 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
             output_hidden_states=output_hidden_states,
             **lm_kwargs,
         )
-
         hidden_states = apply_logical_sharding(
             outputs.last_hidden_state,
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-
-        lm_logits = None
-        if apply_lm_head:
-            lm_logits = self.compute_lm_logits(hidden_states)
-
         return VLMCausalLMOutput(
-            logits=lm_logits,
+            logits=self.compute_lm_logits(hidden_states) if apply_lm_head else None,
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             last_hidden_state=hidden_states,
@@ -2296,30 +1252,15 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
         )
 
     def init_cache(self, batch_size, max_length, starts=None, shardings=None, pad_token_id=None):
-        """Initialize the KV cache for autoregressive generation.
-
-        Args:
-            batch_size: Batch size for the cache.
-            max_length: Maximum cached sequence length.
-            starts: Optional starting positions.
-            shardings: Optional sharding specifications.
-            pad_token_id: Optional padding token id.
-
-        Returns:
-            The initialized cache.
-        """
         return self.base_model.init_cache(batch_size, max_length, starts, shardings, pad_token_id)
 
     def get_vision_tower(self) -> spx.Module:
-        """Return the vision tower."""
         return self.base_model.vision_tower
 
     def get_projector(self) -> spx.Module:
-        """Return the vision adapter."""
         return self.base_model.vision_adapter
 
     def get_language_model(self) -> spx.Module:
-        """Return the language model trunk."""
         return self.base_model.language_model
 
 

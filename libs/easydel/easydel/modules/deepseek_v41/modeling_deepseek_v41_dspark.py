@@ -12,36 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek-V4.1 DSpark multi-token-prediction draft model (reference ``DSparkBlock`` / ``Transformer.forward_spec``).
-
-The draft model is ``num_nextn_predict_layers`` stages (checkpoint prefix ``mtp.N``) on the shared
-:class:`~easydel.modules.dspark.DSparkStageStack` orchestration. Every stage is a backbone-style block
-(delayed-``pre`` hyper-connections, window-only attention, learned top-k MoE with the ``dspark_*`` expert counts)
-whose attention differs from the backbone in what it reads:
-
-- the *main* hidden states of the backbone's ``dspark_target_layer_ids`` (hook below) are projected by stage 0
-  (``main_proj`` then ``main_norm``) into ``main_x``; every stage turns ``main_x`` into window K/V with its own
-  ``kv_proj`` / ``kv_norm`` and writes them into its sliding-window ring (token ``p`` at slot ``p % window``);
-- a draft block of ``dspark_block_size`` tokens (the last accepted token followed by noise tokens) is the query side:
-  its queries attend to the whole valid ring plus the block's own K/V, bidirectionally, at positions
-  ``p + 1 .. p + block`` where ``p`` is the position of the main hidden state;
-- after the last stage, ``norm`` and the (tied, caller supplied) LM head produce block logits, a rank-``r`` Markov head
-  adds a bias that depends on the previously drafted token, tokens are drafted sequentially (greedy) and a fp32
-  confidence head scores each position.
-
-What is V4.1-specific is the delayed ``pre`` mix: each stage's FFN read mix is carried into the next stage's attention
-and the final collapse uses the last stage's.
-
-Backbone hook required (see ``modeling_deepseek_v41.py``): while looping over the decoder layers, immediately before
-layer ``i`` runs and AFTER that layer's engram has been applied to ``hidden_streams``, for every ``i`` in
-``config.dspark_target_layer_ids`` append ``hidden_streams.mean(axis=2)`` (the attention input of the target layer, not
-its output); after the loop concatenate the captured tensors on the last axis in ascending layer order.
-
-Deviations from the reference: no fp8/fp4 activation fake-quantization of the window K/V; only greedy drafting
-(temperature 0); markov / confidence head parameters are always fp32; ``mtp.N.ffn.gate.bias_vl`` is not owned
-(drafts are text, the reference never selects it for them); all rows of a batch advance by one position per step
-(per-row positions are supported, left padding is not).
-"""
+"""DeepSeek-V4.1 DSpark draft model on the shared :class:`~easydel.modules.dspark.DSparkStageStack`."""
 
 from __future__ import annotations
 

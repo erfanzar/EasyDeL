@@ -12,21 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The eSurge scheduler-thread state machine.
-
-:class:`EngineLoop` owns the background thread that drives inference
-iterations: drain parser-stop signals, ``schedule()``, execute the model via
-the step coordinator, and ``commit()`` the runner output to the engine core. Two loop shapes are
-implemented — :meth:`_run_sync` and :meth:`_run_overlap` (async dispatch with
-deferred drain) — selected by ``overlap_execution`` and the runner's async
-capability. All engine coupling is constructor-injected callables; the
-scheduler lock is the engine's own RLock, shared so the lock order contract
-(``scheduler_lock -> request_lock -> output_lock``) is unchanged.
-"""
+"""Background scheduler-thread state machine for the eSurge engine."""
 
 from __future__ import annotations
 
 import collections
+import contextlib
 import logging
 import threading
 import time
@@ -45,18 +36,15 @@ if typing.TYPE_CHECKING:
 
 
 class _BetweenStepsCall:
-    """One :meth:`EngineLoop.run_between_steps` request: the callable, its outcome and a completion event."""
+    """One :meth:`EngineLoop.run_between_steps` request, its result, and completion event."""
 
     __slots__ = ("_error", "_fn", "_value", "done")
 
     def __init__(self, fn: typing.Callable[[], typing.Any]) -> None:
-        self._fn = fn
-        self._value: typing.Any = None
-        self._error: BaseException | None = None
-        self.done = threading.Event()
+        self._fn, self._value, self._error, self.done = fn, None, None, threading.Event()
 
     def run(self) -> None:
-        """Run the callable once, recording its value or exception, then signal completion."""
+        """Invoke the callable once, capturing return value or exception, and signal ``done``."""
         try:
             self._value = self._fn()
         except BaseException as exc:
@@ -65,51 +53,30 @@ class _BetweenStepsCall:
             self.done.set()
 
     def result(self) -> typing.Any:
-        """The callable's return value; re-raises the exception it raised."""
+        """Return the callable's value or re-raise its captured exception."""
         if self._error is not None:
             raise self._error
         return self._value
 
 
+class _FatalOverlapError(Exception):
+    """Sentinel wrapping an overlap failure after scheduler state has already advanced."""
+
+    def __init__(self, cause: Exception) -> None:
+        self.cause = cause
+
+
 # Default to fail-fast so benchmark runs don't spin for hours on fatal errors.
-# Set `EASYDEL_MAX_SCHEDULER_ERRORS=10` (or higher) to restore retry behavior.
 MAX_CONSECUTIVE_SCHEDULER_ERRORS = flags.get_int(flags.EASYDEL_MAX_SCHEDULER_ERRORS)
 
 
 class EngineLoop:
-    """Background scheduler loop with explicit, constructor-injected coupling.
+    """Background scheduler loop driving sync or async-overlap inference steps."""
 
-    Owns the daemon thread previously defined as the ``_scheduler_loop``
-    closure inside ``eSurge.initiate()``. The engine constructs one
-    per :meth:`eSurge.initiate` call and stops it via
-    :meth:`request_stop` / :meth:`join`.
-
-    Args:
-        core: The engine's :class:`EngineCoreDriver` (surgecore ``EngineCore`` plus its plan adapter).
-        runner: The engine's :class:`eSurgeRunner`.
-        coordinator: Step coordinator; ``None`` falls back to a
-            :class:`LocalCoordinator` over ``runner`` at loop start.
-        scheduler_lock: The engine's scheduler RLock — SHARED with the
-            engine, never a new lock.
-        emit_outputs: Engine callback queuing engine outputs for the
-            output pipeline (``eSurge._enqueue_engine_outputs``).
-        drain_parser_stops: Engine callback draining queued parser stop
-            signals; invoked while ``scheduler_lock`` is held.
-        on_fatal: Engine callback recording a fatal scheduler error and
-            waking waiters (``eSurge._abort_scheduler_due_to_error``).
-        heartbeat: Engine callback stamping the scheduler heartbeat.
-        handle_profiling_step: Engine callback ticking the profiler
-            step budget.
-        is_nonrecoverable: Classifier for errors that must bypass the
-            retry budget.
-        overlap_execution: ``runtime_config.overlap_execution``.
-        async_scheduling: ``runtime_config.async_scheduling`` (used for
-            the verbose lifecycle log line).
-        runner_verbose: ``runtime_config.runner_verbose``.
-        info: Engine-level info logger callable.
-        on_stopped: Optional notification invoked after every thread exit,
-            once the running flag is cleared, to wake request consumers.
-    """
+    _CALLBACK_ATTRS = tuple(
+        "core runner _coordinator _emit_outputs _drain_parser_stops _on_fatal _heartbeat "
+        "_handle_profiling_step _is_nonrecoverable _info _on_stopped".split()
+    )
 
     def __init__(
         self,
@@ -130,29 +97,22 @@ class EngineLoop:
         info: typing.Callable[..., None],
         on_stopped: typing.Callable[[], None] | None = None,
     ) -> None:
-        self.core = core
-        self.runner = runner
-        self._coordinator = coordinator
-        self._scheduler_lock = scheduler_lock
-        self._emit_outputs = emit_outputs
-        self._drain_parser_stops = drain_parser_stops
-        self._on_fatal = on_fatal
-        self._heartbeat = heartbeat
-        self._handle_profiling_step = handle_profiling_step
-        self._is_nonrecoverable = is_nonrecoverable
+        self.core, self.runner, self._coordinator = core, runner, coordinator
+        self._scheduler_lock, self._emit_outputs, self._drain_parser_stops = (
+            scheduler_lock,
+            emit_outputs,
+            drain_parser_stops,
+        )
+        self._on_fatal, self._heartbeat, self._handle_profiling_step = on_fatal, heartbeat, handle_profiling_step
+        self._is_nonrecoverable, self._info, self._on_stopped = is_nonrecoverable, info, on_stopped
         self._overlap_execution = bool(overlap_execution)
         self._async_scheduling = bool(async_scheduling)
         self._runner_verbose = bool(runner_verbose)
-        self._info = info
-        self._on_stopped = on_stopped
-
         self._closed_error = getattr(core, "closed_error", ())
-        self._running = False
-        self._thread: threading.Thread | None = None
+        self._running, self._thread, self._is_idle = False, None, True
         self._between_steps: collections.deque[_BetweenStepsCall] = collections.deque()
         self._between_steps_lock = threading.Lock()
         self._idle_cond = threading.Condition()
-        self._is_idle = True
 
     def _mark_busy(self) -> None:
         with self._idle_cond:
@@ -164,44 +124,29 @@ class EngineLoop:
             self._idle_cond.notify_all()
 
     def wait_until_idle(self, timeout: float | None = 30.0) -> bool:
-        """Block until the loop finishes any in-flight step and trailing zero-token cleanup (e.g. recurrent slot clears)."""
+        """Block until in-flight steps and trailing zero-token cleanups finish."""
         deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
         with self._idle_cond:
             while self._running:
                 if self._is_idle and self.core.num_running == 0 and self.core.num_waiting == 0:
                     return True
+                wait_for = 0.05
                 if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
+                    if (remaining := deadline - time.monotonic()) <= 0.0:
                         return False
-                    self._idle_cond.wait(timeout=min(0.05, remaining))
-                else:
-                    self._idle_cond.wait(timeout=0.05)
+                    wait_for = min(wait_for, remaining)
+                self._idle_cond.wait(timeout=wait_for)
             return True
 
     def run_between_steps(self, fn: typing.Callable[[], typing.Any]) -> typing.Any:
-        """Run ``fn`` on the loop thread at a point where no model step is in flight.
-
-        The loop services the call at the top of an iteration: the synchronous loop has committed every step it
-        executed, and the overlap loop first drains (commits and emits) its pending async step. Requests stay
-        scheduled, so steps after ``fn`` returns run with whatever state ``fn`` installed. When the loop is not
-        running, or exits before reaching the call, ``fn`` runs on the caller's thread instead.
-
-        Args:
-            fn: Zero-argument callable.
-
-        Returns:
-            Whatever ``fn`` returns; an exception it raises is re-raised here.
-        """
-        thread = self._thread
-        if thread is not None and threading.current_thread() is thread:
+        """Execute ``fn`` on the loop thread with no model step in flight (or inline if stopped)."""
+        if self._thread is not None and threading.current_thread() is self._thread:
             return fn()
         call = _BetweenStepsCall(fn)
         with self._between_steps_lock:
             self._between_steps.append(call)
         while not call.done.wait(timeout=0.05):
-            thread = self._thread
-            if thread is None or not thread.is_alive():
+            if self._thread is None or not self._thread.is_alive():
                 with self._between_steps_lock:
                     claimed = call in self._between_steps
                     if claimed:
@@ -212,7 +157,7 @@ class EngineLoop:
         return call.result()
 
     def _service_between_steps(self) -> None:
-        """Run every queued :meth:`run_between_steps` call (loop thread, no step in flight)."""
+        """Run every queued :meth:`run_between_steps` call on the loop thread."""
         while True:
             with self._between_steps_lock:
                 if not self._between_steps:
@@ -220,19 +165,8 @@ class EngineLoop:
                 call = self._between_steps.popleft()
             call.run()
 
-    @property
-    def running(self) -> bool:
-        """Whether the loop has been started and not yet asked to stop."""
-        return self._running
-
-    @running.setter
-    def running(self, value: bool) -> None:
-        self._running = bool(value)
-
-    @property
-    def thread(self) -> threading.Thread | None:
-        """The loop's daemon thread, or ``None`` before start / after join."""
-        return self._thread
+    running = property(lambda self: self._running, lambda self, v: setattr(self, "_running", bool(v)))
+    thread = property(lambda self: self._thread)
 
     def start(self) -> None:
         """Flip the running flag and spawn the daemon scheduler thread."""
@@ -245,19 +179,10 @@ class EngineLoop:
         self._running = False
 
     def close(self) -> None:
-        """Break engine callback references after the loop has stopped."""
+        """Break engine callback references after the loop has stopped and fail pending calls."""
         self._running = False
-        self.core = None
-        self.runner = None
-        self._coordinator = None
-        self._emit_outputs = None
-        self._drain_parser_stops = None
-        self._on_fatal = None
-        self._heartbeat = None
-        self._handle_profiling_step = None
-        self._is_nonrecoverable = None
-        self._info = None
-        self._on_stopped = None
+        for attr in self._CALLBACK_ATTRS:
+            setattr(self, attr, None)
         with self._between_steps_lock:
             pending = list(self._between_steps)
             self._between_steps.clear()
@@ -267,9 +192,8 @@ class EngineLoop:
             call.done.set()
 
     def join(self, timeout: float | None = None) -> None:
-        """Join the loop thread; clears the thread reference once it exits."""
-        thread = self._thread
-        if thread is None:
+        """Join the loop thread and clear ``_thread`` once it exits."""
+        if (thread := self._thread) is None:
             return
         thread.join(timeout=timeout)
         if not thread.is_alive() and self._thread is thread:
@@ -277,82 +201,65 @@ class EngineLoop:
 
     @staticmethod
     def _can_prefetch_scheduler_output(core: EngineCoreDriver, current: SchedulerOutput) -> bool:
-        """Decide whether ``schedule()`` can run while ``current`` is still in flight.
-
-        The overlap path may compute the next batch ahead of time only when no decision in that batch depends on the
-        sampled token of the current one: no scheduled request holds an output placeholder, and none has reached the
-        point (``computed >= tokens``) where its next decision, for example an EOS stop, depends on the sampled
-        token. Returns ``False`` defensively when the check itself fails.
-
-        Args:
-            core: The engine's :class:`EngineCoreDriver`.
-            current: The :class:`SchedulerOutput` representing the in-flight step.
-
-        Returns:
-            ``True`` iff every request in ``current`` is in the safe "pure prefill, no termination decision yet"
-            state, so the next batch can be assembled now.
-        """
+        """Return whether ``schedule()`` may run safely while ``current`` is still in flight."""
         try:
             return bool(core.can_prefetch(current))
         except Exception:
             return False
 
-    @staticmethod
-    def _zero_schedule_needs_update(scheduler_output: SchedulerOutput) -> bool:
-        """Return whether a zero-token schedule still has bookkeeping to flush."""
-        return zero_schedule_needs_update(scheduler_output)
+    _zero_schedule_needs_update = staticmethod(zero_schedule_needs_update)
 
     @staticmethod
     def _idle_scheduler_tick() -> None:
-        """Back off the background scheduler when there is no executable work."""
         time.sleep(0.001)
 
     def _overlap_loop_enabled(self) -> bool:
-        """Return whether the lifecycle loop should use async handles.
+        return self._overlap_execution and hasattr(self.runner, "execute_model_async")
 
-        ``async_scheduling=True`` is not itself enough to remove
-        sampled-token materialization from the launch path: the
-        synchronous loop calls ``execute_model()``, which must
-        resolve the token before returning. The overlap loop calls
-        ``execute_model_async()`` instead, then lets the runner's
-        capability check decide whether the next launch may be
-        issued before draining the previous sampled token. This is
-        required for both TP/SPMD and PP decode; otherwise each
-        token step is serialized by the host lifecycle even when the
-        device kernels themselves are short.
-        """
-        if not self._overlap_execution:
-            return False
-        return hasattr(self.runner, "execute_model_async")
+    def _schedule_step(self) -> SchedulerOutput:
+        """Drain parser stops and invoke ``core.schedule()`` under ``_scheduler_lock``."""
+        with self._scheduler_lock:
+            self._drain_parser_stops()
+            return self.core.schedule()
+
+    def _execute_sync_and_commit(self, scheduler_output: SchedulerOutput) -> tuple[float, float, float, float]:
+        """Run one step synchronously, commit to core, emit outputs, and return phase timings."""
+        t0 = time.perf_counter()
+        model_output = self._coordinator.execute_sync(scheduler_output)
+        t1 = time.perf_counter()
+        with self._scheduler_lock:
+            engine_outputs = self.core.commit(scheduler_output, model_output)
+        t2 = time.perf_counter()
+        self._emit_outputs(engine_outputs)
+        t3 = time.perf_counter()
+        self._handle_profiling_step()
+        return t1 - t0, t2 - t1, t3 - t2, t3
+
+    def _handle_loop_error(self, exc: Exception, consecutive_errors: int, max_consecutive_errors: int) -> bool:
+        """Log a loop exception and return ``True`` when the loop must abort."""
+        traceback.print_exc()
+        logger.error("Scheduler loop error (attempt %d/%d): %s", consecutive_errors, max_consecutive_errors, exc)
+        if self._is_nonrecoverable(exc) or consecutive_errors >= max_consecutive_errors:
+            msg = (
+                "Fatal scheduler error (non-recoverable invariant violation): %s"
+                if self._is_nonrecoverable(exc)
+                else f"Scheduler loop encountered {consecutive_errors} consecutive errors. Stopping scheduler to prevent resource exhaustion."
+            )
+            logger.critical(msg, exc) if self._is_nonrecoverable(exc) else logger.critical(msg)
+            self._on_fatal(exc)
+            return True
+        time.sleep(0.01)
+        return False
 
     def _drain(self, future, scheduler_output: SchedulerOutput) -> None:
-        """Block on an in-flight async step and commit its outputs to the engine core.
-
-        Used by the overlap loop after dispatching a step via
-        :meth:`eSurgeRunner.execute_model_async`. Waits for the host
-        copies of sampled tokens to land, ``commit()``s the resulting :class:`ModelRunnerOutput`,
-        forwards engine-side outputs (sampled tokens, finished requests)
-        to the output pipeline for client delivery, and decrements the
-        profiler step counter when an active trace is running.
-
-        Args:
-            future: Async handle returned by
-                :meth:`eSurgeRunner.execute_model_async` (an
-                ``_AsyncExecutionHandle`` or ``concurrent.futures.Future``),
-                possibly wrapped in a :class:`StepHandle`.
-            scheduler_output: The :class:`SchedulerOutput` that produced
-                ``future``; needed by ``commit()`` to map
-                sampled tokens back to the right requests.
-        """
+        """Block on an in-flight async step, commit outputs to core, and emit to the pipeline."""
         wait_start = time.perf_counter()
-        if isinstance(future, StepHandle):
-            coordinator = self._coordinator
-            if coordinator is not None:
-                model_output = coordinator.drain(future)
-            else:
-                model_output = self.runner.wait_for_execution(future.runner_handle)
+        if isinstance(future, StepHandle) and self._coordinator is not None:
+            model_output = self._coordinator.drain(future)
         else:
-            model_output = self.runner.wait_for_execution(future)
+            model_output = self.runner.wait_for_execution(
+                future.runner_handle if isinstance(future, StepHandle) else future
+            )
         wait_time = time.perf_counter() - wait_start
         total_tokens = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0)
         update_start = time.perf_counter()
@@ -363,47 +270,24 @@ class EngineLoop:
         self._emit_outputs(engine_outputs)
         process_time = time.perf_counter() - process_start
         if total_tokens:
-            total_time = wait_time + update_time + process_time
             self.runner.log_it(
                 "[perf] overlap_drain tok=%d wait=%.2fms update=%.2fms process=%.2fms total=%.2fms wait_tps=%.1f",
                 total_tokens,
                 wait_time * 1e3,
                 update_time * 1e3,
                 process_time * 1e3,
-                total_time * 1e3,
+                (wait_time + update_time + process_time) * 1e3,
                 total_tokens / wait_time if wait_time > 0 else 0.0,
             )
         self._handle_profiling_step()
 
     def _run(self) -> None:
-        """Background scheduler thread driving inference iterations.
-
-        Two implementations, selected by :meth:`_overlap_loop_enabled`:
-
-        * **Synchronous loop** (:meth:`_run_sync`) — calls ``schedule()``,
-          executes the model, ``commit()``s the output, and
-          forwards engine outputs to the parser worker. Errors are
-          absorbed up to ``MAX_CONSECUTIVE_SCHEDULER_ERRORS`` retries;
-          some invariant violations (per the injected
-          ``is_nonrecoverable`` classifier) abort immediately.
-        * **Async-overlap loop** (:meth:`_run_overlap`) — uses async
-          runner handles to prefetch the next ``schedule()`` while the
-          previous step's device tokens are still in flight, with the
-          runner's async-drain capability gate and
-          :meth:`_can_prefetch_scheduler_output` gating when this is
-          safe. CPU bookkeeping still runs in scheduler order when the
-          older handle is drained.
-
-        Both branches publish heartbeats via the injected ``heartbeat``
-        callback and forward outputs through ``emit_outputs`` so the
-        per-token detokenize/parse path stays off the scheduler thread.
-        """
+        """Background scheduler thread entry point."""
         try:
             self._run_body()
         except BaseException as exc:
             self._on_fatal(exc)
         finally:
-            # The loop no longer runs steps: serve calls queued for a between-steps slot now.
             self._service_between_steps()
             self._running = False
             self._mark_idle()
@@ -411,11 +295,10 @@ class EngineLoop:
                 self._on_stopped()
 
     def _run_body(self) -> None:
-        """Initialize the coordinator and enter the selected lifecycle."""
+        """Initialize the coordinator and enter the sync or async-overlap loop."""
         self._info("Starting background scheduler loop")
         if self._coordinator is None:
             self._coordinator = LocalCoordinator(self.runner)
-
         use_overlap_loop = self._overlap_loop_enabled()
         if self._runner_verbose:
             logger.info(
@@ -424,47 +307,34 @@ class EngineLoop:
                 self._async_scheduling,
                 self._overlap_execution,
             )
-
-        if not use_overlap_loop:
-            self._run_sync()
-            return
-        self._run_overlap()
+        self._run_overlap() if use_overlap_loop else self._run_sync()
 
     def _run_sync(self) -> None:
-        """Synchronous loop body: schedule → execute_sync → update, in order."""
+        """Synchronous loop body: schedule -> execute_sync -> commit -> emit."""
         coordinator = self._coordinator
-        consecutive_errors = 0
-        max_consecutive_errors = MAX_CONSECUTIVE_SCHEDULER_ERRORS
-
-        _diag_iter = 0
-        _diag_last_log = time.time()
-        _diag_debug = int(getattr(logger, "level", logging.INFO)) <= logging.DEBUG
+        consecutive_errors, max_errors = 0, MAX_CONSECUTIVE_SCHEDULER_ERRORS
+        diag_iter, diag_last_log = 0, time.time()
+        diag_debug = int(getattr(logger, "level", logging.INFO)) <= logging.DEBUG
 
         while self._running:
             try:
                 if self._between_steps:
                     self._service_between_steps()
-                _diag_iter += 1
+                diag_iter += 1
                 prof_loop_t0 = time.perf_counter()
-                prof_phase = prof_loop_t0
-                with self._scheduler_lock:
-                    self._drain_parser_stops()
-                    scheduler_output = self.core.schedule()
-                prof_sched = time.perf_counter() - prof_phase
-                _n = len(scheduler_output.num_scheduled_tokens) if scheduler_output else 0
-                _now = time.time()
-                # Python evaluates logger arguments eagerly, so this diagnostic
-                # stays behind an explicit level check: every decode step would
-                # otherwise pay for two core counts in a discarded log line.
-                if _diag_debug and (_n > 0 or (_now - _diag_last_log) > 30):
+                scheduler_output = self._schedule_step()
+                prof_sched = time.perf_counter() - prof_loop_t0
+                num_sched = len(scheduler_output.num_scheduled_tokens) if scheduler_output else 0
+                now = time.time()
+                if diag_debug and (num_sched > 0 or (now - diag_last_log) > 30):
                     logger.debug(
                         "loop iter=%d sched=%d run=%d wait=%d",
-                        _diag_iter,
-                        _n,
+                        diag_iter,
+                        num_sched,
                         self.core.num_running,
                         self.core.num_waiting,
                     )
-                    _diag_last_log = _now
+                    diag_last_log = now
                 self._heartbeat()
                 coordinator.check_health()
                 if scheduler_output.total_num_scheduled_tokens == 0 and not self._zero_schedule_needs_update(
@@ -475,75 +345,39 @@ class EngineLoop:
                     consecutive_errors = 0
                     continue
                 self._mark_busy()
-                prof_dispatch = 0.0
-                prof_phase = time.perf_counter()
-                model_output = coordinator.execute_sync(scheduler_output)
-                prof_execute = time.perf_counter() - prof_phase
-                prof_phase = time.perf_counter()
-                with self._scheduler_lock:
-                    engine_outputs = self.core.commit(scheduler_output, model_output)
-                prof_update = time.perf_counter() - prof_phase
-                prof_phase = time.perf_counter()
-                self._emit_outputs(engine_outputs)
-                prof_process = time.perf_counter() - prof_phase
+                prof_execute, prof_update, prof_process, prof_end = self._execute_sync_and_commit(scheduler_output)
                 if self._runner_verbose and scheduler_output.total_num_scheduled_tokens > 0:
                     logger.info(
                         "[esurge-prof-core] it=%06d tok=%d reqs=%d sched=%.3fms "
                         "dispatch=%.3fms execute=%.3fms update=%.3fms process=%.3fms total=%.3fms",
-                        _diag_iter,
+                        diag_iter,
                         int(scheduler_output.total_num_scheduled_tokens),
                         len(scheduler_output.num_scheduled_tokens),
                         prof_sched * 1e3,
-                        prof_dispatch * 1e3,
+                        0.0,
                         prof_execute * 1e3,
                         prof_update * 1e3,
                         prof_process * 1e3,
-                        (time.perf_counter() - prof_loop_t0) * 1e3,
+                        (prof_end - prof_loop_t0) * 1e3,
                     )
-                self._handle_profiling_step()
                 consecutive_errors = 0
                 self._heartbeat()
             except KeyboardInterrupt:
                 self._info("Scheduler loop interrupted by user")
                 break
             except self._closed_error:
-                # Not a fault: teardown began and the DP rank workers are gone.
-                # Retrying cannot succeed and delays shutdown (see _run_overlap).
                 self._info("Scheduler loop stopping: the engine core is shut down")
                 break
             except Exception as e:
                 consecutive_errors += 1
-                traceback.print_exc()
-                logger.error(
-                    "Scheduler loop error (attempt %d/%d): %s",
-                    consecutive_errors,
-                    max_consecutive_errors,
-                    e,
-                )
-                if self._is_nonrecoverable(e):
-                    logger.critical(
-                        "Fatal scheduler error (non-recoverable invariant violation): %s",
-                        e,
-                    )
-                    self._on_fatal(e)
+                if self._handle_loop_error(e, consecutive_errors, max_errors):
                     break
-
-                if consecutive_errors >= max_consecutive_errors:
-                    logger.critical(
-                        f"Scheduler loop encountered {consecutive_errors} consecutive errors. "
-                        "Stopping scheduler to prevent resource exhaustion."
-                    )
-                    self._on_fatal(e)
-                    break
-                time.sleep(0.01)
         self._info("Background scheduler loop stopped")
 
     def _run_overlap(self) -> None:
         """Async-overlap loop body: dispatch next step before draining the previous."""
         coordinator = self._coordinator
-        consecutive_errors = 0
-        max_consecutive_errors = MAX_CONSECUTIVE_SCHEDULER_ERRORS
-
+        consecutive_errors, max_errors = 0, MAX_CONSECUTIVE_SCHEDULER_ERRORS
         pending_execution: tuple[typing.Any, SchedulerOutput] | None = None
         prefetched_schedule: SchedulerOutput | None = None
 
@@ -554,68 +388,20 @@ class EngineLoop:
             )
 
         def _can_dispatch_next_before_drain(current: SchedulerOutput) -> bool:
-            """Whether async decode may launch before draining tokens.
-
-            The engine core tracks one-step-ahead decode with optimistic
-            output placeholders. When the runner says the current step
-            is eligible, the next step can be queued before
-            host-materializing the previous sampled token; the runner
-            patches that placeholder from the previous device token via
-            ``DeviceInputTokenHandoff``. CPU update/streaming still
-            happens in scheduler order when the older handle is drained.
-            """
             try:
                 return bool(self.runner.can_dispatch_next_before_async_drain(current))
             except Exception:
                 return False
 
         def _can_prefetch_next(current: SchedulerOutput) -> bool:
-            """Whether the *plain* overlap path may run ``schedule()`` early.
-
-            Async scheduling uses optimistic output placeholders and
-            runner-side deferred sampled-token state. Advancing the
-            scheduler before the previous async result is drained can
-            make those two state machines observe different request
-            lengths. Plain overlap remains enabled for non-async
-            scheduler outputs by delegating to
-            :meth:`_can_prefetch_scheduler_output`.
-            """
-            if current.async_scheduling:
-                return False
-            return self._can_prefetch_scheduler_output(self.core, current)
+            return not current.async_scheduling and self._can_prefetch_scheduler_output(self.core, current)
 
         def _execute_zero_token_schedule(scheduler_output: SchedulerOutput) -> None:
-            """Run a zero-token schedule synchronously through the runner.
-
-            Some scheduler outputs do not actually generate tokens
-            (e.g. parser-driven termination housekeeping). The
-            overlap path falls back to a synchronous
-            ``execute_model`` for those so the bookkeeping still
-            passes through ``commit()`` and the parser
-            pipeline without disturbing the async pipeline carry.
-            """
             if self._runner_verbose and self._zero_schedule_needs_update(scheduler_output):
                 logger.info("[esurge-loop] executing zero-token scheduler output")
-            model_output = coordinator.execute_sync(scheduler_output)
-            with self._scheduler_lock:
-                engine_outputs = self.core.commit(scheduler_output, model_output)
-            self._emit_outputs(engine_outputs)
-            self._handle_profiling_step()
+            self._execute_sync_and_commit(scheduler_output)
 
-        def _execute_positive_schedule(
-            scheduler_output: SchedulerOutput,
-        ) -> tuple[typing.Any, SchedulerOutput] | None:
-            """Dispatch a step the runner can defer asynchronously, any other synchronously.
-
-            The async-overlap path defers sampled-token materialization
-            so step ``N+1`` can consume step ``N``'s sampled tokens
-            through device-side handoff. The runner decides which steps
-            qualify (``can_dispatch_next_before_async_drain``): decode
-            rows, and prefill chunks riding with them, whose inputs are
-            on the host or patched from the device. A step it refuses
-            runs synchronously and returns ``None``; a deferred step
-            returns its pending async handle.
-            """
+        def _execute_positive_schedule(scheduler_output: SchedulerOutput) -> tuple[typing.Any, SchedulerOutput] | None:
             defer_safe = self.runner.can_dispatch_next_before_async_drain(scheduler_output)
             if self._runner_verbose:
                 logger.info(
@@ -627,143 +413,71 @@ class EngineLoop:
                 )
             if defer_safe:
                 return coordinator.execute_async(scheduler_output), scheduler_output
-
-            model_output = coordinator.execute_sync(scheduler_output)
-            with self._scheduler_lock:
-                engine_outputs = self.core.commit(scheduler_output, model_output)
-            self._emit_outputs(engine_outputs)
-            self._handle_profiling_step()
+            self._execute_sync_and_commit(scheduler_output)
             return None
+
+        @contextlib.contextmanager
+        def _guard_overlap(phase: str, *, drain_on_error: tuple[typing.Any, SchedulerOutput] | None = None):
+            try:
+                yield
+            except self._closed_error:
+                raise
+            except Exception as e:
+                logger.critical("%s failed after scheduler state advanced; aborting scheduler.", phase)
+                if drain_on_error is not None:
+                    try:
+                        self._drain(*drain_on_error)
+                    except Exception:
+                        logger.debug("Best-effort drain of in-flight step failed during abort", exc_info=True)
+                raise _FatalOverlapError(e) from e
 
         while self._running:
             try:
                 if self._between_steps:
-                    # A between-steps call must see no step in flight: commit and emit the pending one first.
                     if pending_execution is not None:
-                        pending = pending_execution
-                        pending_execution = None
-                        try:
+                        pending, pending_execution = pending_execution, None
+                        with _guard_overlap("Overlap drain before between-steps call"):
                             self._drain(*pending)
-                        except self._closed_error:
-                            raise
-                        except Exception as e:
-                            prefetched_schedule = None
-                            logger.critical(
-                                "Overlap drain before between-steps call failed after scheduler state advanced. "
-                                "Aborting scheduler instead of retrying with uncommitted schedule(s)."
-                            )
-                            self._on_fatal(e)
-                            break
                     self._service_between_steps()
                 coordinator.check_health()
+
                 if pending_execution is not None:
                     future, prev_sched_out = pending_execution
-
                     if _can_dispatch_next_before_drain(prev_sched_out):
-                        with self._scheduler_lock:
-                            self._drain_parser_stops()
-                            next_sched_out = self.core.schedule()
+                        next_sched_out = self._schedule_step()
                         self._heartbeat()
-
                         if next_sched_out.total_num_scheduled_tokens > 0:
                             next_pending: tuple[typing.Any, SchedulerOutput] | None = None
-                            try:
+                            with _guard_overlap("Async dispatch", drain_on_error=(future, prev_sched_out)):
                                 if self.runner.can_dispatch_next_before_async_drain(next_sched_out):
                                     next_pending = (coordinator.execute_async(next_sched_out), next_sched_out)
-                            except self._closed_error:
-                                raise
-                            except Exception as e:
-                                pending_execution = None
-                                prefetched_schedule = None
-                                logger.critical(
-                                    "Async dispatch failed after scheduler state advanced with an in-flight step. "
-                                    "Attempting best-effort drain of the in-flight step before aborting scheduler."
-                                )
-                                try:
-                                    self._drain(future, prev_sched_out)
-                                except Exception:
-                                    logger.debug("Best-effort drain of in-flight step failed during abort", exc_info=True)
-                                self._on_fatal(e)
-                                break
-                            try:
+                            with _guard_overlap("Async deferred drain"):
                                 self._drain(future, prev_sched_out)
-                            except self._closed_error:
-                                raise
-                            except Exception as e:
-                                pending_execution = None
-                                prefetched_schedule = None
-                                logger.critical(
-                                    "Async deferred drain failed after launching the next step. "
-                                    "Aborting scheduler because scheduler state has advanced."
-                                )
-                                self._on_fatal(e)
-                                break
                             if next_pending is None:
-                                try:
+                                with _guard_overlap("Follow-up schedule execution"):
                                     next_pending = _execute_positive_schedule(next_sched_out)
-                                except self._closed_error:
-                                    raise
-                                except Exception as e:
-                                    pending_execution = None
-                                    prefetched_schedule = None
-                                    logger.critical(
-                                        "Follow-up schedule execution failed after scheduler state advanced. "
-                                        "Aborting scheduler instead of retrying with an uncommitted schedule."
-                                    )
-                                    self._on_fatal(e)
-                                    break
-                            pending_execution = next_pending
-                            consecutive_errors = 0
+                            pending_execution, consecutive_errors = next_pending, 0
                             self._heartbeat()
                             continue
-
-                        try:
+                        with _guard_overlap("Async drain after empty follow-up schedule"):
                             self._drain(future, prev_sched_out)
                             if self._zero_schedule_needs_update(next_sched_out):
                                 _execute_zero_token_schedule(next_sched_out)
-                        except self._closed_error:
-                            raise
-                        except Exception as e:
-                            pending_execution = None
-                            prefetched_schedule = None
-                            logger.critical(
-                                "Async drain failed after preparing an empty follow-up schedule. "
-                                "Aborting scheduler because scheduler state has advanced."
-                            )
-                            self._on_fatal(e)
-                            break
-                        pending_execution = None
-                        consecutive_errors = 0
+                        pending_execution, consecutive_errors = None, 0
                         self._heartbeat()
                         continue
 
                     if prefetched_schedule is None and _can_prefetch_next(prev_sched_out):
-                        with self._scheduler_lock:
-                            self._drain_parser_stops()
-                            prefetched_schedule = self.core.schedule()
-
-                    try:
+                        prefetched_schedule = self._schedule_step()
+                    with _guard_overlap("Overlap drain"):
                         self._drain(future, prev_sched_out)
-                    except self._closed_error:
-                        raise
-                    except Exception as e:
-                        pending_execution = None
-                        prefetched_schedule = None
-                        logger.critical(
-                            "Overlap drain failed after scheduler state advanced. "
-                            "Aborting scheduler instead of retrying with uncommitted schedule(s)."
-                        )
-                        self._on_fatal(e)
-                        break
                     pending_execution = None
 
                 if prefetched_schedule is not None:
-                    scheduler_output = prefetched_schedule
-                    prefetched_schedule = None
+                    scheduler_output, prefetched_schedule = prefetched_schedule, None
                 else:
-                    with self._scheduler_lock:
-                        self._drain_parser_stops()
-                        scheduler_output = self.core.schedule()
+                    scheduler_output = self._schedule_step()
+
                 if self._runner_verbose and (
                     scheduler_output.total_num_scheduled_tokens > 0 or self._zero_schedule_needs_update(scheduler_output)
                 ):
@@ -780,38 +494,16 @@ class EngineLoop:
                 if scheduler_output.total_num_scheduled_tokens == 0:
                     if self._zero_schedule_needs_update(scheduler_output):
                         self._mark_busy()
-                        try:
+                        with _guard_overlap("Zero-token schedule execution"):
                             _execute_zero_token_schedule(scheduler_output)
-                        except self._closed_error:
-                            raise
-                        except Exception as e:
-                            pending_execution = None
-                            prefetched_schedule = None
-                            logger.critical(
-                                "Zero-token schedule execution failed after scheduler state advanced. "
-                                "Aborting scheduler instead of retrying with an uncommitted schedule."
-                            )
-                            self._on_fatal(e)
-                            break
                     else:
                         self._mark_idle()
                         self._idle_scheduler_tick()
                         pending_execution = None
                 else:
                     self._mark_busy()
-                    try:
+                    with _guard_overlap("Schedule dispatch/execution"):
                         pending_execution = _execute_positive_schedule(scheduler_output)
-                    except self._closed_error:
-                        raise
-                    except Exception as e:
-                        pending_execution = None
-                        prefetched_schedule = None
-                        logger.critical(
-                            "Schedule dispatch/execution failed after scheduler state advanced. "
-                            "Aborting scheduler instead of retrying with an uncommitted schedule."
-                        )
-                        self._on_fatal(e)
-                        break
 
                 consecutive_errors = 0
                 self._heartbeat()
@@ -819,40 +511,18 @@ class EngineLoop:
                 self._info("Scheduler loop interrupted by user")
                 break
             except self._closed_error:
-                # Not a fault: the scheduler's rank workers are gone because
-                # teardown began. Retrying cannot succeed, and the retries are
-                # not free -- five of them delayed a rank past jax.distributed's
-                # shutdown barrier and its peer aborted the job.
                 pending_execution = None
                 self._info("Scheduler loop stopping: the engine core is shut down")
                 break
+            except _FatalOverlapError as fatal:
+                pending_execution = prefetched_schedule = None
+                self._on_fatal(fatal.cause)
+                break
             except Exception as e:
-                pending_execution = None
-                prefetched_schedule = None
+                pending_execution = prefetched_schedule = None
                 consecutive_errors += 1
-                traceback.print_exc()
-                logger.error(
-                    "Scheduler loop error (attempt %d/%d): %s",
-                    consecutive_errors,
-                    max_consecutive_errors,
-                    e,
-                )
-                if self._is_nonrecoverable(e):
-                    logger.critical(
-                        "Fatal scheduler error (non-recoverable invariant violation): %s",
-                        e,
-                    )
-                    self._on_fatal(e)
+                if self._handle_loop_error(e, consecutive_errors, max_errors):
                     break
-
-                if consecutive_errors >= max_consecutive_errors:
-                    logger.critical(
-                        f"Scheduler loop encountered {consecutive_errors} consecutive errors. "
-                        "Stopping scheduler to prevent resource exhaustion."
-                    )
-                    self._on_fatal(e)
-                    break
-                time.sleep(0.01)
 
         if pending_execution is not None:
             try:

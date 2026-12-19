@@ -70,7 +70,7 @@ def _panel(
 ) -> dict:
     """Build one Grafana 9+ panel JSON object for a single Prometheus query."""
     ds_ref = {"type": "prometheus", "uid": ds_uid}
-    options: dict[str, Any] = (
+    opts: dict[str, Any] = (
         {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"}
         if panel_type == "stat"
         else {"legend": {"displayMode": legend_mode}, "tooltip": {"mode": "multi"}}
@@ -83,12 +83,16 @@ def _panel(
         "targets": [{"datasource": dict(ds_ref), "expr": expr, "legendFormat": "{{__name__}}", "refId": "A"}],
         "fieldConfig": {"defaults": {"unit": unit}, "overrides": []},
         "gridPos": {"h": grid_h, "w": grid_w, "x": grid_x, "y": grid_y},
-        "options": options,
+        "options": opts,
     }
 
 
 def _build_esurge_dashboard_model(datasource_uid: str) -> dict:
     """Build the canonical eSurge engine-overview Grafana dashboard JSON model."""
+    panels = [
+        _panel(t, e, datasource_uid, x, y, w, h, i, pt, u)
+        for i, (t, e, x, y, w, h, pt, u) in enumerate(_DASHBOARD_PANEL_SPECS, 1)
+    ]
     return {
         "id": None,
         "uid": "esurge-overview",
@@ -99,10 +103,7 @@ def _build_esurge_dashboard_model(datasource_uid: str) -> dict:
         "version": 1,
         "refresh": "5s",
         "time": {"from": "now-15m", "to": "now"},
-        "panels": [
-            _panel(t, e, datasource_uid, gx, gy, gw, gh, i, pt, u)
-            for i, (t, e, gx, gy, gw, gh, pt, u) in enumerate(_DASHBOARD_PANEL_SPECS, start=1)
-        ],
+        "panels": panels,
     }
 
 
@@ -113,7 +114,7 @@ def _noop_info(*_args: Any, **_kwargs: Any) -> None:
 def _grafana_auth_env(user: str, password: str, allow_anonymous: bool) -> dict[str, str]:
     env = {"GF_SECURITY_ADMIN_USER": user, "GF_SECURITY_ADMIN_PASSWORD": password}
     if allow_anonymous:
-        env.update({"GF_AUTH_ANONYMOUS_ENABLED": "true", "GF_AUTH_ANONYMOUS_ORG_ROLE": "Admin"})
+        env.update(GF_AUTH_ANONYMOUS_ENABLED="true", GF_AUTH_ANONYMOUS_ORG_ROLE="Admin")
     return env
 
 
@@ -137,45 +138,34 @@ def _terminate_process(
                 info(" Failed to kill %s after terminate timeout", name)
 
 
-def _eyvan_urls_from_exporter(exporter: Any) -> dict[str, str]:
-    pairs = (("eyvan_track", getattr(exporter, "store_root", None)), ("eyvan_run_id", getattr(exporter, "run_id", None)))
-    return {k: str(v) for k, v in pairs if v}
+def _eyvan_urls_from_exporter(exp: Any) -> dict[str, str]:
+    out = {}
+    if v := getattr(exp, "store_root", None):
+        out["eyvan_track"] = str(v)
+    if v := getattr(exp, "run_id", None):
+        out["eyvan_run_id"] = str(v)
+    return out
 
 
 class MonitoringStack:
     """Owns Prometheus, Eyvan tracking, Grafana, and Rich console lifecycle for eSurge."""
 
     _RESOURCE_ATTRS = (
-        "_monitoring_initialized",
-        "_console_monitor_active",
-        "_monitoring_server",
-        "_eyvan_exporter",
-        "_grafana_container_name",
-        "_grafana_container_id",
-        "_grafana_process",
-        "_grafana_temp_dir",
-        "_prometheus_process",
-        "_prometheus_temp_dir",
-    )
+        "_monitoring_initialized _console_monitor_active _monitoring_server _eyvan_exporter "
+        "_grafana_container_name _grafana_container_id _grafana_process _grafana_temp_dir "
+        "_prometheus_process _prometheus_temp_dir"
+    ).split()
 
     def __init__(self, *, info: typing.Callable[..., None], model_name: str | None = None) -> None:
         self._info, self._model_name = info, model_name
-        self._monitoring_server = self._eyvan_exporter = self._eyvan_auto_run_name = self._monitoring_urls = None
         self._grafana_container_name = self._grafana_container_id = self._grafana_process = self._grafana_temp_dir = None
         self._grafana_url = self._prometheus_process = self._prometheus_temp_dir = None
+        self._monitoring_server = self._eyvan_exporter = self._eyvan_auto_run_name = self._monitoring_urls = None
         self._eyvan_init_failed = self._console_monitor_active = self._monitoring_initialized = False
 
-    @property
-    def monitoring_active(self) -> bool:
-        return self._monitoring_initialized
-
-    @property
-    def has_active_resources(self) -> bool:
-        return any(getattr(self, attr) for attr in self._RESOURCE_ATTRS)
-
-    @property
-    def monitoring_urls(self) -> dict[str, str] | None:
-        return self._monitoring_urls
+    monitoring_active = property(lambda self: self._monitoring_initialized)
+    has_active_resources = property(lambda self: any(getattr(self, a) for a in self._RESOURCE_ATTRS))
+    monitoring_urls = property(lambda self: self._monitoring_urls)
 
     def close(self) -> None:
         """Stop all active/partial monitoring resources and release engine logger references."""
@@ -188,9 +178,9 @@ class MonitoringStack:
         self, datasource_name: str, datasource_uid: str, datasource_url: str, for_docker: bool = False
     ) -> str:
         root = tempfile.mkdtemp(prefix="esurge_grafana_")
-        ds_dir, dash_dir, json_dir = (os.path.join(root, sub) for sub in ("datasources", "dashboards", "dashboard_json"))
-        for path in (ds_dir, dash_dir, json_dir):
-            os.makedirs(path, exist_ok=True)
+        ds_dir, dash_dir, json_dir = (os.path.join(root, s) for s in ("datasources", "dashboards", "dashboard_json"))
+        for p in (ds_dir, dash_dir, json_dir):
+            os.makedirs(p, exist_ok=True)
         files = {
             os.path.join(ds_dir, "esurge-prometheus.yaml"): (
                 f'apiVersion: 1\ndatasources:\n  - name: "{datasource_name}"\n    uid: "{datasource_uid}"\n'
@@ -223,7 +213,7 @@ class MonitoringStack:
     ) -> str | None:
         if self._grafana_process:
             return self._grafana_url
-        if not (grafana_exe := shutil.which("grafana-server")):
+        if not (exe := shutil.which("grafana-server")):
             return None
         data_dir, plugins_dir = (os.path.join(provisioning_root, d) for d in ("data", "plugins"))
         for d in (data_dir, plugins_dir):
@@ -236,11 +226,14 @@ class MonitoringStack:
             "GF_SERVER_HTTP_PORT": str(grafana_port),
             **_grafana_auth_env(grafana_admin_user, grafana_admin_password, allow_anonymous),
         }
-        cmd = [grafana_exe, "server"]
-        if homepath := next((p for p in ("/usr/share/grafana", "/usr/local/share/grafana") if os.path.isdir(p)), None):
-            cmd.extend(["--homepath", homepath])
+        hp = next((p for p in ("/usr/share/grafana", "/usr/local/share/grafana") if os.path.isdir(p)), None)
         try:
-            self._grafana_process = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._grafana_process = subprocess.Popen(
+                [exe, "server", *(["--homepath", hp] if hp else [])],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         except Exception as exc:
             self._info(" Failed to start local Grafana server: %s", exc)
             return None
@@ -251,27 +244,14 @@ class MonitoringStack:
         self._info(" Grafana started (local binary) at %s", self._grafana_url)
         return self._grafana_url
 
-    def _start_docker_grafana_service(
-        self,
-        provisioning_root: str,
-        grafana_host: str | None,
-        grafana_port: int,
-        grafana_image: str,
-        grafana_admin_user: str,
-        grafana_admin_password: str,
-        allow_anonymous: bool,
-        datasource_url: str,
-    ) -> str | None:
+    def _start_docker_grafana_service(self, provisioning_root: str, *, allow_anonymous: bool, **kw: Any) -> str | None:
         if self._grafana_container_name:
             return self._grafana_url
         if not (docker_exe := shutil.which("docker")):
             return None
         cname = f"esurge-grafana-{uuid.uuid4().hex[:8]}"
-        env_flags = [
-            tok
-            for k, v in _grafana_auth_env(grafana_admin_user, grafana_admin_password, allow_anonymous).items()
-            for tok in ("-e", f"{k}={v}")
-        ]
+        auth_env = _grafana_auth_env(kw["grafana_admin_user"], kw["grafana_admin_password"], allow_anonymous)
+        env_flags = [tok for k, v in auth_env.items() for tok in ("-e", f"{k}={v}")]
         cmd = [
             docker_exe,
             "run",
@@ -280,13 +260,13 @@ class MonitoringStack:
             "--name",
             cname,
             "-p",
-            f"{grafana_port}:3000",
+            f"{kw['grafana_port']}:3000",
             "-v",
             f"{provisioning_root}:/etc/grafana/provisioning",
             "--add-host",
             "host.docker.internal:host-gateway",
             *env_flags,
-            grafana_image,
+            kw["grafana_image"],
         ]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -297,28 +277,27 @@ class MonitoringStack:
         self._grafana_container_name, self._grafana_container_id = cname, result.stdout.strip() or cname
         self._grafana_temp_dir, self._grafana_url = (
             provisioning_root,
-            f"http://{grafana_host or 'localhost'}:{grafana_port}",
+            f"http://{kw['grafana_host'] or 'localhost'}:{kw['grafana_port']}",
         )
-        self._info(" Grafana started (Docker) at %s (datasource -> %s)", self._grafana_url, datasource_url)
+        self._info(" Grafana started (Docker) at %s (datasource -> %s)", self._grafana_url, kw["datasource_url"])
         return self._grafana_url
 
     def _start_prometheus_server(self, scrape_target: str, prometheus_server_port: int = 9090) -> str | None:
         if self._prometheus_process:
             return f"http://localhost:{prometheus_server_port}"
-        if not (prometheus_exe := shutil.which("prometheus")):
+        if not (prom_exe := shutil.which("prometheus")):
             return None
         prom_dir = tempfile.mkdtemp(prefix="esurge_prometheus_")
-        data_dir, config_path = os.path.join(prom_dir, "data"), os.path.join(prom_dir, "prometheus.yml")
+        data_dir, cfg_path = os.path.join(prom_dir, "data"), os.path.join(prom_dir, "prometheus.yml")
         os.makedirs(data_dir, exist_ok=True)
-        with open(config_path, "w", encoding="utf-8") as f:
+        with open(cfg_path, "w", encoding="utf-8") as f:
             f.write(
-                "global:\n  scrape_interval: 2s\n  evaluation_interval: 2s\n"
-                "scrape_configs:\n  - job_name: esurge\n    metrics_path: /metrics\n"
-                f"    static_configs:\n      - targets: ['{scrape_target}']\n"
+                "global:\n  scrape_interval: 2s\n  evaluation_interval: 2s\nscrape_configs:\n  - job_name: esurge\n"
+                f"    metrics_path: /metrics\n    static_configs:\n      - targets: ['{scrape_target}']\n"
             )
         cmd = [
-            prometheus_exe,
-            f"--config.file={config_path}",
+            prom_exe,
+            f"--config.file={cfg_path}",
             f"--storage.tsdb.path={data_dir}",
             f"--web.listen-address=0.0.0.0:{prometheus_server_port}",
             "--storage.tsdb.retention.time=1h",
@@ -358,9 +337,8 @@ class MonitoringStack:
 
         def _req(path: str, payload: dict[str, Any] | None = None, *, method: str = "GET", timeout: float = 5) -> bytes:
             data = json.dumps(payload).encode() if payload is not None else None
-            with urllib.request.urlopen(
-                urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method), timeout=timeout
-            ) as r:
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read()
 
         try:
@@ -391,12 +369,12 @@ class MonitoringStack:
                 self._info("  Failed to update datasource '%s': %s", datasource_name, exc)
                 return None
         try:
-            dash_body = {
+            dash = {
                 "dashboard": _build_esurge_dashboard_model(datasource_uid),
                 "overwrite": True,
                 "message": "Auto-provisioned by eSurge",
             }
-            resp_data = json.loads(_req("/api/dashboards/db", dash_body, method="POST").decode())
+            resp_data = json.loads(_req("/api/dashboards/db", dash, method="POST").decode())
             self._info("  Dashboard provisioned: %s", f"{base}{resp_data.get('url', '/d/esurge-overview')}")
         except Exception as e:
             self._info("  Failed to provision dashboard: %s", e)
@@ -423,16 +401,14 @@ class MonitoringStack:
         if not prometheus_url:
             self._info(" Grafana autostart skipped: Prometheus URL unavailable")
             return None
-
-        datasource_uid = datasource_uid or "esurge-prometheus"
-        parsed = urlparse(prometheus_url)
+        datasource_uid, parsed = datasource_uid or "esurge-prometheus", urlparse(prometheus_url)
         host = parsed.hostname or "localhost"
-        scrape_target = f"{'localhost' if host == '0.0.0.0' else host}:{parsed.port or 11184}"
+        scrape = f"{'localhost' if host == '0.0.0.0' else host}:{parsed.port or 11184}"
 
         prom_url, started_prom = datasource_url, False
         if not prom_url:
             had_prom = self._prometheus_process is not None
-            prom_url = self._start_prometheus_server(scrape_target=scrape_target, prometheus_server_port=9090)
+            prom_url = self._start_prometheus_server(scrape_target=scrape, prometheus_server_port=9090)
             started_prom = bool(not had_prom and prom_url and self._prometheus_process is not None)
         if not prom_url:
             self._info(
@@ -440,10 +416,10 @@ class MonitoringStack:
             )
             return None
 
-        docker_prom_url = prom_url
+        docker_prom = prom_url
         for h in ("0.0.0.0", "localhost", "127.0.0.1"):
-            docker_prom_url = docker_prom_url.replace(h, "host.docker.internal")
-        common_kw = {
+            docker_prom = docker_prom.replace(h, "host.docker.internal")
+        common = {
             "grafana_host": grafana_host,
             "grafana_port": grafana_port,
             "grafana_admin_user": grafana_admin_user,
@@ -459,7 +435,7 @@ class MonitoringStack:
                 datasource_url=ds_url,
                 for_docker=for_docker,
             )
-            if url := launcher(provisioning_root=root, allow_anonymous=allow_anonymous, **common_kw, **extra):
+            if url := launcher(provisioning_root=root, allow_anonymous=allow_anonymous, **common, **extra):
                 return url
             shutil.rmtree(root, ignore_errors=True)
             return None
@@ -467,7 +443,7 @@ class MonitoringStack:
         launched_url: str | None = None
         try:
             launched_url = self._provision_running_grafana(
-                **common_kw, datasource_name=datasource_name, datasource_uid=datasource_uid, datasource_url=prom_url
+                **common, datasource_name=datasource_name, datasource_uid=datasource_uid, datasource_url=prom_url
             ) or _try_launch(False, prom_url, self._start_local_grafana_service)
             if not launched_url:
                 if not use_docker:
@@ -475,10 +451,10 @@ class MonitoringStack:
                 else:
                     launched_url = _try_launch(
                         True,
-                        docker_prom_url,
+                        docker_prom,
                         self._start_docker_grafana_service,
                         grafana_image=grafana_image,
-                        datasource_url=docker_prom_url,
+                        datasource_url=docker_prom,
                     )
             return launched_url
         finally:
@@ -486,8 +462,9 @@ class MonitoringStack:
                 self._stop_prometheus_server()
 
     def _stop_grafana_service(self) -> None:
-        container = self._grafana_container_id or self._grafana_container_name
-        if container and (docker_exe := shutil.which("docker")):
+        if (container := self._grafana_container_id or self._grafana_container_name) and (
+            docker_exe := shutil.which("docker")
+        ):
             try:
                 subprocess.run(
                     [docker_exe, "stop", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
@@ -500,14 +477,14 @@ class MonitoringStack:
         self._stop_prometheus_server()
         if self._grafana_temp_dir:
             shutil.rmtree(self._grafana_temp_dir, ignore_errors=True)
-        self._grafana_container_name = self._grafana_container_id = self._grafana_temp_dir = self._grafana_url = None
+        self._grafana_temp_dir = self._grafana_container_name = self._grafana_container_id = self._grafana_url = None
 
     @staticmethod
     def _should_enable_eyvan_track(enable_eyvan_track: bool | None, eyvan_track_uri: str | None) -> bool:
         if enable_eyvan_track is not None:
             return bool(enable_eyvan_track)
-        if (eyvan_track_uri and str(eyvan_track_uri).strip()) or (
-            (os.environ.get("EYVAN_TRACKING_URI") or "").strip() or (os.environ.get("EYVAN_WORKLOAD_ID") or "").strip()
+        if (eyvan_track_uri and str(eyvan_track_uri).strip()) or any(
+            (os.environ.get(v) or "").strip() for v in ("EYVAN_TRACKING_URI", "EYVAN_WORKLOAD_ID")
         ):
             return True
         from easydel.utils.eyvan_helpers import is_eyvan_auto_track_enabled
@@ -526,14 +503,13 @@ class MonitoringStack:
             return {}
         if self._eyvan_exporter is not None:
             return _eyvan_urls_from_exporter(self._eyvan_exporter)
-
         iv, log_iv = kw["eyvan_track_interval"], kw["log_interval"]
-        eff_interval = float(iv) if iv is not None else (float(log_iv) if log_iv and log_iv > 0 else 5.0)
-        engine_config: dict[str, Any] = {
+        eff_iv = float(iv) if iv is not None else (float(log_iv) if log_iv and log_iv > 0 else 5.0)
+        cfg = {
             "engine": "eSurge",
             "enable_prometheus": bool(kw["enable_prometheus"]),
             "prometheus_port": int(kw["prometheus_port"]),
-            "eyvan_track_interval_s": eff_interval,
+            "eyvan_track_interval_s": eff_iv,
             "eyvan_track_flush_interval_s": float(kw["eyvan_track_flush_interval_s"]),
             **({"model_name": str(self._model_name)} if self._model_name else {}),
         }
@@ -550,8 +526,8 @@ class MonitoringStack:
                 resolved_name = self._eyvan_auto_run_name
             exporter = start_eyvan_tracking(
                 name=resolved_name,
-                update_interval=eff_interval,
-                config=engine_config,
+                update_interval=eff_iv,
+                config=cfg,
                 owner=self,
                 run_owner=kw.get("eyvan_track_owner"),
                 **{
@@ -566,8 +542,7 @@ class MonitoringStack:
         except Exception as e:
             self._eyvan_init_failed = True
             warnings.warn(
-                f"Failed to initialize eSurge Eyvan tracking ({type(e).__name__}: {e}); "
-                "disabling Eyvan tracking for this monitoring stack.",
+                f"Failed to initialize eSurge Eyvan tracking ({type(e).__name__}: {e}); disabling Eyvan tracking for this monitoring stack.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -577,12 +552,12 @@ class MonitoringStack:
         self._eyvan_exporter = exporter
         out = _eyvan_urls_from_exporter(exporter)
         if "eyvan_track" in out and "eyvan_run_id" in out:
-            run_name = getattr(getattr(exporter, "run", None), "name", None)
+            rname = getattr(getattr(exporter, "run", None), "name", None)
             self._info(
                 " Eyvan tracking active: %s (run_id=%s%s) — view with `eyvan dashboard`",
                 out["eyvan_track"],
                 out["eyvan_run_id"],
-                f", name={run_name}" if run_name else "",
+                f", name={rname}" if rname else "",
             )
         return out
 
@@ -623,8 +598,8 @@ class MonitoringStack:
     ) -> dict[str, str]:
         """Start Prometheus, Eyvan tracking, Grafana, and/or Rich console monitoring."""
         loc = locals()
-        eyvan_enabled = self._should_enable_eyvan_track(enable_eyvan_track, eyvan_track_uri)
-        grafana_kw = {
+        eyvan_on = self._should_enable_eyvan_track(enable_eyvan_track, eyvan_track_uri)
+        g_kw = {
             "grafana_host": grafana_host or dashboard_host,
             "allow_anonymous": grafana_allow_anonymous,
             "datasource_name": grafana_datasource_name,
@@ -633,20 +608,25 @@ class MonitoringStack:
             "use_docker": grafana_use_docker,
             **{k: loc[k] for k in ("grafana_port", "grafana_image", "grafana_admin_user", "grafana_admin_password")},
         }
-        eyvan_kw = {
+        e_kw = {
             "enable_prometheus": enable_prometheus,
             "prometheus_port": prometheus_port,
             "log_interval": log_interval,
             **{k: v for k, v in loc.items() if k.startswith("eyvan_track_")},
         }
 
+        def _attach_optional(target: dict[str, str], allow_grafana: bool, log_grafana: bool = False) -> None:
+            if allow_grafana and not self._grafana_container_name and not self._grafana_url:
+                if gurl := self._start_grafana_service(prometheus_url=target.get("prometheus"), **g_kw):
+                    target["grafana"] = gurl
+                    if log_grafana:
+                        self._info(f" Grafana UI: {gurl}")
+            if eyvan_on and self._eyvan_exporter is None:
+                target.update(self._start_eyvan_tracking_service(**e_kw))
+
         if self._monitoring_initialized:
             existing = dict(self._monitoring_urls or {})
-            if start_grafana and not self._grafana_container_name and not self._grafana_url:
-                if gurl := self._start_grafana_service(prometheus_url=existing.get("prometheus"), **grafana_kw):
-                    existing["grafana"] = gurl
-            if eyvan_enabled and self._eyvan_exporter is None:
-                existing.update(self._start_eyvan_tracking_service(**eyvan_kw))
+            _attach_optional(existing, start_grafana)
             if existing != (self._monitoring_urls or {}):
                 self._monitoring_urls = existing
             self._info("Monitoring already initialized for this eSurge instance")
@@ -672,8 +652,9 @@ class MonitoringStack:
                         prometheus_port=prometheus_port, update_interval=1.0, owner=self
                     )
                     actual = getattr(self._monitoring_server, "prometheus_port", None)
-                    port = int(prometheus_port if actual is None else actual)
-                    urls["prometheus"] = f"http://{dashboard_host or '0.0.0.0'}:{port}/metrics"
+                    urls["prometheus"] = (
+                        f"http://{dashboard_host or '0.0.0.0'}:{int(prometheus_port if actual is None else actual)}/metrics"
+                    )
                     self._info(f" Prometheus metrics: {urls['prometheus']}")
                     self._info(" Point Grafana at the Prometheus endpoint to visualize eSurge metrics.")
                 except ImportError:
@@ -685,15 +666,7 @@ class MonitoringStack:
 
             if enable_dashboard or dashboard_port or dashboard_host:
                 self._info(" The built-in web dashboard has been removed. Use Prometheus + Grafana for charts.")
-            if (
-                start_grafana
-                and enable_prometheus
-                and (gurl := self._start_grafana_service(prometheus_url=urls.get("prometheus"), **grafana_kw))
-            ):
-                urls["grafana"] = gurl
-                self._info(f" Grafana UI: {gurl}")
-            if eyvan_enabled:
-                urls.update(self._start_eyvan_tracking_service(**eyvan_kw))
+            _attach_optional(urls, start_grafana and enable_prometheus, log_grafana=True)
             if enable_console:
                 try:
                     from ..monitoring import start_console_monitor

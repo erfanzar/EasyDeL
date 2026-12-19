@@ -12,29 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Modular inference-mesh sharding and weight-transfer bridge for eSurge.
+"""Non-mutating inference-mesh sharding and weight-transfer bridge for eSurge.
 
-Decouples rollout/evaluation sharding (for example ``(1, -1, 1, 1, 4, 1)`` or
-``(1, -1, 1, 1, 8, 1)`` for pure DP + TP inference) from the training mesh
-(typically FSDP + TP such as ``(1, 1, -1, 1, 4, 1)``) without mutating the
-training model, its ``config.mesh``, or its live parameter buffers.
-
-Key guarantees:
-
-* **Non-mutating config clone**: deep-copies ``model.config``, recursively
-  updates ``sharding_axis_dims`` / ``sharding_dcn_axis_dims`` across nested
-  sub-configs (including VLM text/vision configs), and clears cached
-  ``_hidden_*mesh`` handles so ``infer_config.mesh`` resolves on the requested
-  inference topology.
-* **TP-portable fused-layout safety**: whenever ``tp_train != tp_infer``,
-  de-interleaves fused TP-interleaved projections (QKV, gate-up, linear
-  attention merged projections/conv1d, MoE expert gate-up, including quantized
-  leaves) from ``tp_train`` and re-interleaves them to ``tp_infer`` inside the
-  compiled transfer pass. When ``tp_train == tp_infer``, no layout permutation
-  runs.
-* **Non-donating compiled transfer**: training buffers are never donated or
-  modified, and the compiled cross-mesh transfer function is cached per engine
-  so subsequent RL weight refreshes reuse the compiled executable.
+Decouples rollout/evaluation sharding from the training mesh while preserving
+TP-portable fused-layout interleaving when ``tp_train != tp_infer`` and caching
+the compiled cross-mesh transfer executable.
 """
 
 from __future__ import annotations
@@ -70,34 +52,19 @@ DEFAULT_INFERENCE_SHARDING_AXIS_NAMES: tp.Final[tuple[str, ...]] = ("pp", "dp", 
 _HIDDEN_MESH_ATTRS: tp.Final[tuple[str, ...]] = ("_hidden_mesh", "_hidden_explicit_mesh", "_hidden_manual_mesh")
 
 
+def _coerce_int_dim(raw: tp.Any, label: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+        raise TypeError(f"`{label}` must be an integer, got {type(raw).__name__}.")
+    return int(raw)
+
+
 def normalize_sharding_axis_dims(
     value: tp.Any,
     *,
     axis_names: collections.abc.Sequence[str] = DEFAULT_INFERENCE_SHARDING_AXIS_NAMES,
     field_name: str = "sharding_axis_dims",
 ) -> tuple[int, ...] | None:
-    """Normalize a sharding axis specification into a validated ``tuple[int, ...]``.
-
-    Accepts ``None``, a comma- or whitespace-separated string (with optional
-    surrounding parentheses or brackets, e.g. ``"1,-1,1,1,8,1"`` or
-    ``"(1, -1, 1, 1, 8, 1)"``), a sequence of integers, or an axis-name mapping
-    such as ``{"dp": -1, "tp": 8}``.
-
-    Args:
-        value: Raw sharding axis specification or ``None``.
-        axis_names: Expected ordered mesh axis names. Defaults to EasyDeL's
-            6-axis convention ``("pp", "dp", "fsdp", "ep", "tp", "sp")``.
-        field_name: Field name used in error messages.
-
-    Returns:
-        Normalized ``tuple[int, ...]`` matching ``len(axis_names)``, or ``None``
-        when ``value is None``.
-
-    Raises:
-        TypeError: If ``value`` has an unsupported type or non-integer entries.
-        ValueError: If length, sign, zero entries, or multiple ``-1`` entries
-            are invalid.
-    """
+    """Normalize a string, sequence, or axis-name mapping into a validated ``tuple[int, ...]``."""
     if value is None:
         return None
 
@@ -112,9 +79,8 @@ def normalize_sharding_axis_dims(
             stripped = stripped[1:-1].strip()
         if not stripped:
             raise ValueError(f"`{field_name}` must be non-empty when provided as a string.")
-        raw_parts = [part for part in re.split(r"[,\s]+", stripped) if part]
         parsed: list[int] = []
-        for part in raw_parts:
+        for part in (p for p in re.split(r"[,\s]+", stripped) if p):
             try:
                 parsed.append(int(part))
             except ValueError as exc:
@@ -126,20 +92,9 @@ def normalize_sharding_axis_dims(
             raise ValueError(
                 f"`{field_name}` contains unknown mesh axis name(s) {unknown}; expected subset of {expected_names}."
             )
-        parsed = []
-        for name in expected_names:
-            raw_dim = value.get(name, 1)
-            if isinstance(raw_dim, bool) or not isinstance(raw_dim, (int, np.integer)):
-                raise TypeError(f"`{field_name}[{name!r}]` must be an integer, got {type(raw_dim).__name__}.")
-            parsed.append(int(raw_dim))
-        dims = tuple(parsed)
+        dims = tuple(_coerce_int_dim(value.get(name, 1), f"{field_name}[{name!r}]") for name in expected_names)
     elif isinstance(value, collections.abc.Sequence) and not isinstance(value, (bytes, bytearray)):
-        parsed = []
-        for idx, item in enumerate(value):
-            if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
-                raise TypeError(f"`{field_name}[{idx}]` must be an integer, got {type(item).__name__}.")
-            parsed.append(int(item))
-        dims = tuple(parsed)
+        dims = tuple(_coerce_int_dim(item, f"{field_name}[{idx}]") for idx, item in enumerate(value))
     else:
         raise TypeError(
             f"`{field_name}` must be a sequence of ints, comma-separated string, mapping, or None; "
@@ -159,7 +114,6 @@ def normalize_sharding_axis_dims(
             raise ValueError(f"`{field_name}[{idx}]` ({expected_names[idx]!r}) must be >= 1 or -1, got {dim}.")
     if neg_one_count > 1:
         raise ValueError(f"`{field_name}` may contain at most one -1 auto-fill entry, got {dims}.")
-
     return dims
 
 
@@ -169,24 +123,7 @@ def resolve_concrete_axis_dims(
     *,
     field_name: str = "sharding_axis_dims",
 ) -> tuple[int, ...]:
-    """Resolve any ``-1`` entry in ``axis_dims`` against ``total_devices``.
-
-    Mirrors :meth:`EasyDeLBaseConfig.create_mesh`: on single-device runtimes,
-    multi-device specs collapse to all ``1``s; otherwise exact divisibility is
-    enforced.
-
-    Args:
-        axis_dims: Normalized sequence of mesh axis sizes.
-        total_devices: Total number of addressable+global devices in the runtime.
-        field_name: Field name used in error messages.
-
-    Returns:
-        Concrete positive integer dimensions whose product equals ``total_devices``.
-
-    Raises:
-        ValueError: If ``total_devices`` is not positive or cannot be partitioned
-            by ``axis_dims``.
-    """
+    """Resolve any ``-1`` entry in ``axis_dims`` against ``total_devices``."""
     dims = tuple(int(v) for v in axis_dims)
     total = int(total_devices)
     if total <= 0:
@@ -210,7 +147,6 @@ def resolve_concrete_axis_dims(
 
 
 def _iter_config_tree(root_config: tp.Any) -> list[tp.Any]:
-    """Return ``root_config`` and every nested ``EasyDeLBaseConfig`` child."""
     from easydel.infra.base_module import EasyDeLBaseModule
 
     configs: list[tp.Any] = []
@@ -227,15 +163,7 @@ def _iter_config_tree(root_config: tp.Any) -> list[tp.Any]:
 
 
 def clear_cached_meshes(config: tp.Any) -> None:
-    """Clear cached ``_hidden_*mesh`` handles recursively across ``config`` and sub-configs.
-
-    :meth:`EasyDeLBaseConfig.__deepcopy__` preserves cached JAX mesh references by
-    design, so callers that clone a config with new ``sharding_axis_dims`` must
-    invalidate those cached handles before touching ``config.mesh``.
-
-    Args:
-        config: Root :class:`EasyDeLBaseConfig` (may contain nested text/vision sub-configs).
-    """
+    """Clear cached ``_hidden_*mesh`` handles recursively across ``config`` and sub-configs."""
     for cfg in _iter_config_tree(config):
         for attr in _HIDDEN_MESH_ATTRS:
             if attr in getattr(cfg, "__dict__", {}) or hasattr(cfg, attr):
@@ -246,17 +174,13 @@ def clear_cached_meshes(config: tp.Any) -> None:
 
 
 def _config_axis_names(config: tp.Any) -> tuple[str, ...]:
-    """Return normalized mesh axis names from ``config``."""
     raw = getattr(config, "sharding_axis_names", None)
     if raw is None:
         return DEFAULT_INFERENCE_SHARDING_AXIS_NAMES
-    if isinstance(raw, collections.abc.Mapping):
-        return tuple(str(v) for v in raw.values())
-    return tuple(str(v) for v in raw)
+    return tuple(str(v) for v in (raw.values() if isinstance(raw, collections.abc.Mapping) else raw))
 
 
 def _jax_mesh_of(mesh: tp.Any) -> Mesh | None:
-    """Unwrap an :class:`spx.SpxMesh` or :class:`jax.sharding.Mesh` to a JAX ``Mesh``."""
     if mesh is None:
         return None
     inner = getattr(mesh, "jax_mesh", None)
@@ -264,19 +188,14 @@ def _jax_mesh_of(mesh: tp.Any) -> Mesh | None:
 
 
 def _mesh_device_ids(mesh: tp.Any) -> tuple[int, ...] | None:
-    """Return the flattened device-id sequence of ``mesh``, or ``None`` if unavailable."""
-    jmesh = _jax_mesh_of(mesh)
-    devices = getattr(jmesh, "devices", None)
+    devices = getattr(_jax_mesh_of(mesh), "devices", None)
     if devices is None:
         return None
-    flat = np.asarray(devices).ravel()
-    return tuple(int(getattr(dev, "id", idx)) for idx, dev in enumerate(flat))
+    return tuple(int(getattr(dev, "id", idx)) for idx, dev in enumerate(np.asarray(devices).ravel()))
 
 
 def _mesh_total_devices(mesh: tp.Any) -> int:
-    """Return the device count of ``mesh``, falling back to ``jax.device_count()``."""
-    jmesh = _jax_mesh_of(mesh)
-    devices = getattr(jmesh, "devices", None)
+    devices = getattr(_jax_mesh_of(mesh), "devices", None)
     if devices is not None:
         return int(np.asarray(devices).size)
     shape = getattr(mesh, "shape", None)
@@ -290,25 +209,9 @@ def sharding_dims_match(
     sharding_axis_dims: collections.abc.Sequence[int] | None,
     sharding_dcn_axis_dims: collections.abc.Sequence[int] | None = None,
 ) -> bool:
-    """Return ``True`` if ``model`` already runs on the requested sharding dims.
-
-    Resolves ``-1`` entries against the live mesh device count so equivalent
-    specs such as ``(1, 1, -1, 1, 4, 1)`` and ``(1, 1, 16, 1, 4, 1)`` on 64
-    devices are recognized as identical and take the zero-overhead fast path.
-
-    Args:
-        model: Source EasyDeL model.
-        sharding_axis_dims: Normalized requested inference axis dims, or ``None``.
-        sharding_dcn_axis_dims: Optional normalized requested inference DCN axis dims.
-
-    Returns:
-        ``True`` when no inference resharding is required.
-    """
-    if sharding_axis_dims is None and sharding_dcn_axis_dims is None:
-        return True
-
+    """Return ``True`` if ``model`` already runs on the requested concrete sharding dims."""
     config = getattr(model, "config", None)
-    if config is None:
+    if (sharding_axis_dims is None and sharding_dcn_axis_dims is None) or config is None:
         return True
 
     axis_names = _config_axis_names(config)
@@ -336,16 +239,13 @@ def sharding_dims_match(
         raw_source_dcn = getattr(config, "sharding_dcn_axis_dims", None)
         source_dcn = (
             normalize_sharding_axis_dims(
-                raw_source_dcn,
-                axis_names=axis_names,
-                field_name="config.sharding_dcn_axis_dims",
+                raw_source_dcn, axis_names=axis_names, field_name="config.sharding_dcn_axis_dims"
             )
             if raw_source_dcn is not None
             else None
         )
         if source_dcn != tuple(sharding_dcn_axis_dims):
             return False
-
     return True
 
 
@@ -356,19 +256,7 @@ def build_inference_config(
     sharding_dcn_axis_dims: tuple[int, ...] | None = None,
     forced_mesh: spx.SpxMesh | None = None,
 ) -> EasyDeLBaseConfig:
-    """Clone ``source_config`` onto a new inference mesh without mutating the source.
-
-    Args:
-        source_config: Training model configuration.
-        sharding_axis_dims: Normalized target inference axis dims.
-        sharding_dcn_axis_dims: Optional normalized target inference DCN axis dims.
-        forced_mesh: Optional pre-built :class:`spx.SpxMesh` to bind instead of
-            building a fresh mesh from ``create_mesh``.
-
-    Returns:
-        Deep-copied configuration with cleared cached meshes, updated recursive
-        sharding attributes, and its fresh inference ``mesh`` bound.
-    """
+    """Deep-copy ``source_config`` onto a new inference mesh without mutating the source."""
     from easydel.infra.base_module import EasyDeLBaseModule
 
     infer_config = copy.deepcopy(source_config)
@@ -385,8 +273,6 @@ def build_inference_config(
     if updates:
         EasyDeLBaseModule._apply_recursive_config_updates(infer_config, updates)
 
-    # Clearing cached meshes again ensures any child created or touched above
-    # starts clean before binding or creating the inference mesh.
     clear_cached_meshes(infer_config)
     if forced_mesh is not None:
         infer_config.set_model_mesh(forced_mesh)
@@ -396,7 +282,6 @@ def build_inference_config(
 
 
 def _normalize_leaf_key_str(path: tuple[tp.Any, ...]) -> str:
-    """Convert a JAX pytree path (including ``spx.State`` slash-joined keys) to dotted form."""
     parts: list[str] = []
     for entry in path:
         if hasattr(entry, "key"):
@@ -407,9 +292,8 @@ def _normalize_leaf_key_str(path: tuple[tp.Any, ...]) -> str:
             raw = str(entry.idx)
         else:
             raw = str(entry)
-        raw = raw.strip("/")
-        if raw:
-            parts.extend(seg for seg in raw.split("/") if seg)
+        if stripped := raw.strip("/"):
+            parts.extend(seg for seg in stripped.split("/") if seg)
     return ".".join(parts)
 
 
@@ -420,14 +304,7 @@ def _build_retp_plan(
     source_tp: int,
     target_tp: int,
 ) -> dict[int, tuple[tuple[int, ...], bool, str]]:
-    """Map array-leaf indices in ``graphstate`` to fused TP re-interleave specs.
-
-    Returns a dictionary ``array_index -> (segment_sizes, is_quantized, key_str)``
-    covering every fused projection leaf that needs de-interleaving from
-    ``source_tp`` and re-interleaving to ``target_tp``.
-    """
-    source_tp, target_tp = int(source_tp), int(target_tp)
-    if source_tp == target_tp:
+    if int(source_tp) == int(target_tp):
         return {}
     specs = _module_fused_specs(infer_template_model)
     if not specs:
@@ -448,7 +325,6 @@ def _build_retp_plan(
 
 
 def _split_arrays_and_non_arrays(tree: tp.Any) -> tuple[tp.Any, tuple[jax.Array, ...], list[tuple[int, tp.Any]]]:
-    """Split a pytree into its treedef, flat ``jax.Array`` leaves, and non-array slots."""
     leaves, treedef = jax.tree_util.tree_flatten(tree)
     arrays: list[jax.Array] = []
     non_arrays: list[tuple[int, tp.Any]] = []
@@ -465,17 +341,12 @@ def _rebuild_tree(
     arrays: tp.Sequence[jax.Array],
     non_arrays: tp.Sequence[tuple[int, tp.Any]],
 ) -> tp.Any:
-    """Reassemble a pytree from transformed ``jax.Array`` leaves and preserved non-arrays."""
     total = len(arrays) + len(non_arrays)
-    merged: list[tp.Any] = [None] * total
     non_array_map = dict(non_arrays)
     arr_iter = iter(arrays)
-    for idx in range(total):
-        if idx in non_array_map:
-            merged[idx] = non_array_map[idx]
-        else:
-            merged[idx] = next(arr_iter)
-    return jax.tree_util.tree_unflatten(treedef, merged)
+    return jax.tree_util.tree_unflatten(
+        treedef, [non_array_map[i] if i in non_array_map else next(arr_iter) for i in range(total)]
+    )
 
 
 def _resolve_sanitized_array_shardings(
@@ -483,15 +354,14 @@ def _resolve_sanitized_array_shardings(
     tree: tp.Any,
     infer_mesh: spx.SpxMesh,
 ) -> tuple[NamedSharding, ...]:
-    """Resolve and shape-sanitize target ``NamedSharding``s for every ``jax.Array`` leaf in ``tree``."""
     infer_jax_mesh = _jax_mesh_of(infer_mesh)
     replicated = replicated_named_sharding(infer_mesh)
     raw_sharding_tree = template_model.resolve_sharding_for_tree(tree, mesh=infer_mesh)
-    value_leaves = jax.tree_util.tree_leaves(tree)
-    sharding_leaves = jax.tree_util.tree_leaves(raw_sharding_tree)
 
     out: list[NamedSharding] = []
-    for leaf, raw_sharding in zip(value_leaves, sharding_leaves, strict=True):
+    for leaf, raw_sharding in zip(
+        jax.tree_util.tree_leaves(tree), jax.tree_util.tree_leaves(raw_sharding_tree), strict=True
+    ):
         if not isinstance(leaf, jax.Array):
             continue
         if isinstance(raw_sharding, NamedSharding):
@@ -505,23 +375,7 @@ def _resolve_sanitized_array_shardings(
 
 
 class InferenceShardingBridge:
-    """Cached, non-mutating bridge from a training model's mesh to an inference mesh.
-
-    Owned by a cached :class:`eSurge` engine created via
-    ``model.get_esurge(sharding_axis_dims=...)``. Builds an abstract inference
-    template module once, resolves and sanitizes target shardings on the
-    inference mesh, and compiles/caches a non-donating weight transfer function
-    that handles both cross-mesh resharding and fused-projection TP conversion.
-
-    Attributes:
-        sharding_axis_dims: Normalized target inference axis dims.
-        sharding_dcn_axis_dims: Optional normalized target inference DCN axis dims.
-        source_tp_size: Tensor-parallel size of the source (training) mesh.
-        target_tp_size: Tensor-parallel size of the inference mesh.
-        infer_config: Deep-copied inference config bound to ``infer_mesh``.
-        infer_mesh: Target :class:`spx.SpxMesh` for inference.
-        infer_graphdef: eSurge-compatible :class:`spx.GraphDef` on ``infer_mesh``.
-    """
+    """Cached, non-mutating bridge transferring a training model's weights onto an inference mesh."""
 
     def __init__(
         self,
@@ -531,18 +385,7 @@ class InferenceShardingBridge:
         sharding_dcn_axis_dims: tuple[int, ...] | None = None,
         decoding_engine: str | None = None,
     ) -> None:
-        """Initialize the bridge from ``source_model`` without touching its weights or config.
-
-        Args:
-            source_model: Live source EasyDeL model (typically on the training mesh).
-            sharding_axis_dims: Normalized inference axis dims.
-            sharding_dcn_axis_dims: Optional normalized inference DCN axis dims.
-            decoding_engine: Optional explicit eSurge decoding engine selection.
-
-        Raises:
-            ValueError: If target dims are incompatible with available devices or
-                alter parameter pytree structure relative to ``source_model``.
-        """
+        """Initialize the bridge from ``source_model`` without mutating its weights or config."""
         source_config = source_model.config
         axis_names = _config_axis_names(source_config)
         self.sharding_axis_dims = (
@@ -552,9 +395,7 @@ class InferenceShardingBridge:
         )
         self.sharding_dcn_axis_dims = (
             normalize_sharding_axis_dims(
-                sharding_dcn_axis_dims,
-                axis_names=axis_names,
-                field_name="sharding_dcn_axis_dims",
+                sharding_dcn_axis_dims, axis_names=axis_names, field_name="sharding_dcn_axis_dims"
             )
             if sharding_dcn_axis_dims is not None
             else None
@@ -565,9 +406,7 @@ class InferenceShardingBridge:
         total_devices = _mesh_total_devices(source_mesh)
         if self.sharding_axis_dims is not None:
             self._concrete_target_dims = resolve_concrete_axis_dims(
-                self.sharding_axis_dims,
-                total_devices,
-                field_name="sharding_axis_dims",
+                self.sharding_axis_dims, total_devices, field_name="sharding_axis_dims"
             )
         else:
             raw_src = normalize_sharding_axis_dims(
@@ -576,9 +415,7 @@ class InferenceShardingBridge:
                 field_name="config.sharding_axis_dims",
             )
             self._concrete_target_dims = resolve_concrete_axis_dims(
-                raw_src or (1, 1, -1, 1, 1, 1),
-                total_devices,
-                field_name="config.sharding_axis_dims",
+                raw_src or (1, 1, -1, 1, 1, 1), total_devices, field_name="config.sharding_axis_dims"
             )
 
         self.source_mesh = source_mesh
@@ -600,24 +437,22 @@ class InferenceShardingBridge:
 
         self._rebuild_template(source_model)
         self._same_device_order = self._check_same_device_order(source_mesh, self.infer_mesh)
+        self._retp_plan: dict[int, tuple[tuple[int, ...], bool, str]] = {}
+        self._reset_transfer_cache()
 
-        # Cached compiled transfer state (populated lazily on first weight transfer).
+    def _reset_transfer_cache(self) -> None:
         self._transfer_cache_key: tuple[tp.Any, ...] | None = None
         self._compiled_fused_transfer: tp.Callable | None = None
         self._compiled_retp_only: tp.Callable | None = None
         self._cached_gs_shardings: tuple[NamedSharding, ...] | None = None
         self._cached_go_shardings: tuple[NamedSharding, ...] | None = None
-        self._retp_plan: dict[int, tuple[tuple[int, ...], bool, str]] = {}
 
     @staticmethod
     def _check_same_device_order(left_mesh: tp.Any, right_mesh: tp.Any) -> bool:
-        """Return ``True`` when two meshes cover the exact same ordered device list."""
-        left_ids = _mesh_device_ids(left_mesh)
-        right_ids = _mesh_device_ids(right_mesh)
+        left_ids, right_ids = _mesh_device_ids(left_mesh), _mesh_device_ids(right_mesh)
         return left_ids is not None and right_ids is not None and left_ids == right_ids
 
     def _rebuild_template(self, source_model: EasyDeLBaseModule) -> None:
-        """Construct the abstract inference template model and eSurge-compatible graphdef."""
         rebuilt = source_model._lazy_init_rebuilt_module(self.infer_config)
         compatible, update_kwargs = rebuilt._esurge_target_attention(self.decoding_engine)
         if not compatible:
@@ -630,38 +465,27 @@ class InferenceShardingBridge:
         self.infer_graphdef = rebuilt.graphdef
 
     def _rebuild_with_source_device_order(self, source_model: EasyDeLBaseModule) -> None:
-        """Rebuild ``infer_mesh`` preserving ``source_mesh``'s physical device ordering.
-
-        Used as an automatic fallback when multi-controller JAX rejects cross-order
-        ``jax.device_put`` between two permuted meshes over the same device set.
-        """
+        """Rebuild ``infer_mesh`` preserving ``source_mesh``'s device order when cross-order device_put fails."""
         src_jmesh = _jax_mesh_of(self.source_mesh)
         if src_jmesh is None or getattr(src_jmesh, "devices", None) is None:
             raise RuntimeError(
                 "Cannot rebuild inference mesh preserving source device order: source mesh has no devices."
             )
         axis_names = _config_axis_names(self.infer_config)
-        reshaped_devices = np.asarray(src_jmesh.devices).reshape(self._concrete_target_dims)
-        aligned_jmesh = Mesh(reshaped_devices, axis_names)
-        aligned_spx_mesh = spx.SpxMesh(jax_mesh=aligned_jmesh, mpmd_axis=None)
+        aligned_jmesh = Mesh(np.asarray(src_jmesh.devices).reshape(self._concrete_target_dims), axis_names)
         self.infer_config = build_inference_config(
             source_model.config,
             sharding_axis_dims=self.sharding_axis_dims,
             sharding_dcn_axis_dims=self.sharding_dcn_axis_dims,
-            forced_mesh=aligned_spx_mesh,
+            forced_mesh=spx.SpxMesh(jax_mesh=aligned_jmesh, mpmd_axis=None),
         )
         self.infer_mesh = self.infer_config.mesh
         self.target_tp_size = int(tensor_parallel_size(self.infer_config))
         self._rebuild_template(source_model)
         self._same_device_order = True
-        self._transfer_cache_key = None
-        self._compiled_fused_transfer = None
-        self._compiled_retp_only = None
-        self._cached_gs_shardings = None
-        self._cached_go_shardings = None
+        self._reset_transfer_cache()
 
     def _validate_structure(self, source_graphstate: tp.Any) -> None:
-        """Verify source and inference template parameter structures match."""
         tmpl_gs = getattr(self.infer_template_model, "graphstate", None)
         if tmpl_gs is None:
             return
@@ -678,7 +502,6 @@ class InferenceShardingBridge:
             )
 
     def _apply_retp_arrays(self, gs_arrays: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
-        """Pure-JAX fused-layout ``source_tp -> target_tp`` conversion over flat ``gs_arrays``."""
         if not self._retp_plan or self.source_tp_size == self.target_tp_size:
             return gs_arrays
         out = list(gs_arrays)
@@ -714,7 +537,6 @@ class InferenceShardingBridge:
         gs_arrays: tuple[jax.Array, ...],
         go_arrays: tuple[jax.Array, ...],
     ) -> None:
-        """Build or reuse cached target shardings, retp plan, and compiled transfer callables."""
         sig = (
             gs_treedef,
             go_treedef,
@@ -727,59 +549,38 @@ class InferenceShardingBridge:
 
         self._validate_structure(graphstate)
         self._retp_plan = _build_retp_plan(
-            self.infer_template_model,
-            graphstate,
-            source_tp=self.source_tp_size,
-            target_tp=self.target_tp_size,
+            self.infer_template_model, graphstate, source_tp=self.source_tp_size, target_tp=self.target_tp_size
         )
-        gs_out_shardings = _resolve_sanitized_array_shardings(self.infer_template_model, graphstate, self.infer_mesh)
-        go_out_shardings = _resolve_sanitized_array_shardings(self.infer_template_model, graphother, self.infer_mesh)
-        self._cached_gs_shardings = gs_out_shardings
-        self._cached_go_shardings = go_out_shardings
+        gs_out = _resolve_sanitized_array_shardings(self.infer_template_model, graphstate, self.infer_mesh)
+        go_out = _resolve_sanitized_array_shardings(self.infer_template_model, graphother, self.infer_mesh)
+        self._cached_gs_shardings, self._cached_go_shardings = gs_out, go_out
 
         if self._same_device_order:
 
             def _fused_fn(gs_in: tuple[jax.Array, ...], go_in: tuple[jax.Array, ...]):
                 return self._apply_retp_arrays(gs_in), go_in
 
-            self._compiled_fused_transfer = jax.jit(
-                _fused_fn,
-                out_shardings=(gs_out_shardings, go_out_shardings),
-            )
+            self._compiled_fused_transfer = jax.jit(_fused_fn, out_shardings=(gs_out, go_out))
             self._compiled_retp_only = None
         else:
             self._compiled_fused_transfer = None
             if self._retp_plan and self.source_tp_size != self.target_tp_size:
-                src_gs_shardings = tuple(getattr(a, "sharding", None) for a in gs_arrays)
-                if all(s is not None for s in src_gs_shardings):
-                    self._compiled_retp_only = jax.jit(
-                        self._apply_retp_arrays,
-                        out_shardings=src_gs_shardings,
-                    )
-                else:
-                    self._compiled_retp_only = jax.jit(self._apply_retp_arrays)
+                src_shardings = tuple(getattr(a, "sharding", None) for a in gs_arrays)
+                self._compiled_retp_only = (
+                    jax.jit(self._apply_retp_arrays, out_shardings=src_shardings)
+                    if all(s is not None for s in src_shardings)
+                    else jax.jit(self._apply_retp_arrays)
+                )
             else:
                 self._compiled_retp_only = None
 
         self._transfer_cache_key = sig
 
-    def transfer_components(
-        self,
-        source_model: EasyDeLBaseModule,
-    ) -> tuple[tp.Any, tp.Any, tp.Any]:
-        """Transfer ``source_model`` weights onto ``self.infer_mesh`` without mutating ``source_model``.
-
-        Args:
-            source_model: Live EasyDeL model carrying up-to-date weights.
-
-        Returns:
-            ``(infer_graphdef, infer_graphstate, infer_graphother)`` sharded on
-            ``self.infer_mesh`` and TP-interleaved for ``self.target_tp_size``.
-        """
+    def transfer_components(self, source_model: EasyDeLBaseModule) -> tuple[tp.Any, tp.Any, tp.Any]:
+        """Transfer ``source_model`` weights onto ``self.infer_mesh`` without mutating ``source_model``."""
         _, graphstate, graphother = source_model.split_module()
         gs_treedef, gs_arrays, gs_non_arrays = _split_arrays_and_non_arrays(graphstate)
         go_treedef, go_arrays, go_non_arrays = _split_arrays_and_non_arrays(graphother)
-
         self._ensure_transfer_plan(graphstate, graphother, gs_treedef, go_treedef, gs_arrays, go_arrays)
 
         if self._same_device_order and self._compiled_fused_transfer is not None:
@@ -789,12 +590,10 @@ class InferenceShardingBridge:
             assert self._cached_gs_shardings is not None and self._cached_go_shardings is not None
             try:
                 new_gs_arrays = tuple(
-                    jax.device_put(arr, sharding)
-                    for arr, sharding in zip(prepared_gs, self._cached_gs_shardings, strict=True)
+                    jax.device_put(a, s) for a, s in zip(prepared_gs, self._cached_gs_shardings, strict=True)
                 )
                 new_go_arrays = tuple(
-                    jax.device_put(arr, sharding)
-                    for arr, sharding in zip(go_arrays, self._cached_go_shardings, strict=True)
+                    jax.device_put(a, s) for a, s in zip(go_arrays, self._cached_go_shardings, strict=True)
                 )
             except ValueError as exc:
                 if "incompatible devices" not in str(exc).lower() and "device" not in str(exc).lower():
@@ -809,25 +608,16 @@ class InferenceShardingBridge:
                 assert self._compiled_fused_transfer is not None
                 new_gs_arrays, new_go_arrays = self._compiled_fused_transfer(gs_arrays, go_arrays)
 
-        new_graphstate = _rebuild_tree(gs_treedef, new_gs_arrays, gs_non_arrays)
-        new_graphother = _rebuild_tree(go_treedef, new_go_arrays, go_non_arrays)
-        return self.infer_graphdef, new_graphstate, new_graphother
+        return (
+            self.infer_graphdef,
+            _rebuild_tree(gs_treedef, new_gs_arrays, gs_non_arrays),
+            _rebuild_tree(go_treedef, new_go_arrays, go_non_arrays),
+        )
 
     def build_inference_model(self, source_model: EasyDeLBaseModule) -> EasyDeLBaseModule:
-        """Build a bound eSurge-compatible model on ``self.infer_mesh`` from ``source_model``.
-
-        Args:
-            source_model: Live EasyDeL model (left completely untouched).
-
-        Returns:
-            New :class:`EasyDeLBaseModule` bound to ``self.infer_graphdef`` with
-            weights transferred onto ``self.infer_mesh``.
-        """
-        infer_graphdef, infer_graphstate, infer_graphother = self.transfer_components(source_model)
-        infer_model = source_model.merge_module(infer_graphdef, infer_graphstate, infer_graphother)
-        # Keep the model's cache scope aligned so any helper querying it sees the same lineage.
-        scope = getattr(source_model, "_esurge_cache_scope_key", None)
-        if scope is not None:
+        """Build a bound eSurge-compatible model on ``self.infer_mesh`` from ``source_model``."""
+        infer_model = source_model.merge_module(*self.transfer_components(source_model))
+        if (scope := getattr(source_model, "_esurge_cache_scope_key", None)) is not None:
             try:
                 object.__setattr__(infer_model, "_esurge_cache_scope_key", scope)
             except Exception:

@@ -24,24 +24,12 @@ from easydel.axis import resolve_attention_data_parallel_axis
 from easydel.caching import KDACacheView
 from easydel.infra.sharding import mesh_axis_size
 
-from .._operation_impl import OperationRegistry
 from .._operation_meta import OperationMetadata
+from ._recurrent_common import meshless_metadata, resolve_registered_op
 from .ragged_kda import RaggedKDAOp, kda_ragged_rows_forward
 from .ragged_kda_decode import kda_rows_forward
 
-
-def _meshless_metadata(metadata: OperationMetadata) -> OperationMetadata:
-    """Copy ``metadata`` without a mesh so operations run unsharded inside ``shard_map``."""
-    return OperationMetadata(
-        runtime_dtype=metadata.runtime_dtype,
-        runtime_softmax_dtype=metadata.runtime_softmax_dtype,
-        sequence_axis_name=metadata.sequence_axis_name,
-        platform=metadata.platform,
-        backend=metadata.backend,
-        axis_policy=metadata.axis_policy,
-        operation_configs=metadata.operation_configs,
-        _stored_mesh=None,
-    )
+_meshless_metadata = meshless_metadata
 
 
 def kda_ragged_rows_rank_major_forward(
@@ -70,8 +58,7 @@ def kda_ragged_rows_rank_major_forward(
             "kda_ragged_rows_rank_major_forward requires rank-major query_start_loc [dp, rows + 1], got shape "
             f"{tuple(query_start_loc.shape)}"
         )
-    dp_size = int(query_start_loc.shape[0])
-    rows = int(query_start_loc.shape[1]) - 1
+    dp_size, rows = int(query_start_loc.shape[0]), int(query_start_loc.shape[1]) - 1
     if rows < 1:
         raise ValueError(
             f"kda_ragged_rows_rank_major_forward needs at least one row per rank, got {query_start_loc.shape}"
@@ -102,14 +89,12 @@ def kda_ragged_rows_rank_major_forward(
             f"kda_ragged_rows_rank_major_forward: {dp_size} ranks need a mesh whose attention data-parallel axis "
             f"{dp_axis!r} has {dp_size} devices (mesh {getattr(mesh, 'shape', None)})"
         )
-    op = OperationRegistry.create("ragged_kda", metadata)
-    if not isinstance(op, RaggedKDAOp):
-        raise TypeError(f"'ragged_kda' resolved to {type(op).__name__}, expected a RaggedKDAOp")
+    op = resolve_registered_op("ragged_kda", metadata, RaggedKDAOp)
     if head_axis is None:
         head_axis = op.resolve_head_axis(int(beta.shape[-1]), int(query.shape[1]))
     if head_axis == dp_axis or (isinstance(head_axis, tuple) and dp_axis in head_axis):
         head_axis = None
-    local_metadata = _meshless_metadata(metadata)
+    local_metadata = meshless_metadata(metadata)
     view_metadata, layer_index = cache_view.metadata, cache_view.layer_index
 
     def rank_body(q, k, v, b, g, kernels, rank_pools, qsl, *rank_rows):
@@ -158,7 +143,7 @@ def kda_ragged_rows_rank_major_forward(
         stream_spec,
         stream_spec,
         head_dim_spec,
-        (kernel_spec, kernel_spec, kernel_spec),
+        (kernel_spec,) * 3,
         pool_specs,
         row_spec,
         *((row_spec,) * len(row_arrays)),

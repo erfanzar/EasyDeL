@@ -12,24 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Kimi Linear model implementation for EasyDeL.
-
-This module implements the Kimi Linear hybrid attention architecture, which combines:
-- MLA (Multi-Latent Attention) for full attention layers (like DeepSeek V3)
-- KDA (Kernel Delta Attention) for linear attention layers
-- MoE (Mixture of Experts) with sigmoid routing and shared experts
-
-The hybrid attention approach allows for efficient long-context processing
-with O(N) complexity in linear attention layers while maintaining
-expressive power through MLA at regular intervals.
-
-References:
-    - Kimi Linear: https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct
-"""
+"""Kimi Linear hybrid attention (MLA + KDA) + Sparse/Latent MoE model implementation."""
 
 import functools
 import typing
-from functools import cached_property, partial
+from functools import cached_property
 from typing import ClassVar
 
 import jax
@@ -39,7 +26,7 @@ from eformer.loggings import get_logger
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Bool, Float, Int
-from spectrax import apply_logical_sharding, common_types, nn
+from spectrax import apply_logical_sharding, common_types
 
 from easydel.caching import (
     HybridCache,
@@ -52,43 +39,36 @@ from easydel.caching import (
     TransformerCacheView,
     TransformerMetadata,
 )
-from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.mixins.looping import materialize_missing_loop_state
-from easydel.infra.modeling_outputs import (
-    AttentionLayerOutput,
-    DecoderLayerOutput,
-    MoeCausalLMOutput,
-    MoeModelOutput,
-)
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
+from easydel.infra.modeling_outputs import AttentionLayerOutput, DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
+from easydel.infra.utils import ACT2FN, blockwise_ffn
 from easydel.layers import (
-    BaseMoeModule,
     ColumnParallelLinear,
-    Embed,
-    MoeLoadBalancingStrategy,
-    MoeRoutingStrategy,
     RMSNorm,
     RowParallelLinear,
     dense_gate_up_layout,
     gated_mlp_forward,
     split_fused_gate_up_projection,
 )
-from easydel.layers.attention import UnifiedAttention
 from easydel.layers.linear_attention import KernelDeltaAttention
 from easydel.layers.mlp import softcapped_swiglu
-from easydel.layers.moe import GatedMoEExperts, TopKRouter, moe_group_topk_select
+from easydel.layers.moe import GatedMoEExperts, TopKRouter
+from easydel.layers.moe._sparse_block import SharedExpertMoeBlock
 from easydel.layers.residual import BlockAttentionResidual
-from easydel.modules._base import BaseCausalLMModule
+from easydel.modules._base import BaseCausalLMModule, BaseDecoderModel
+from easydel.modules.deepseek_v2.modeling_deepseek import _MLAAttentionBase
 from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Rewrite
 
 from .kimi_linear_configuration import KimiLinearConfig
 
 logger = get_logger(__name__)
 
+SITU_ACTIVATION = "situ"
+
 
 class KimiRMSNorm(RMSNorm):
-    """Backward-compatible Kimi norm API using the shared fp32-scale implementation."""
+    """Backward-compatible Kimi norm API using the shared fp32-scale RMSNorm."""
 
     def __init__(
         self,
@@ -99,54 +79,18 @@ class KimiRMSNorm(RMSNorm):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the shared norm while preserving the original constructor.
-
-        Args:
-            hidden_size: Trailing feature dimension.
-            eps: Variance epsilon.
-            dtype: Compute dtype.
-            param_dtype: Weight storage dtype.
-            rngs: Random number generator state.
-        """
         super().__init__(hidden_size, eps, dtype, param_dtype, fp32_scale=True, rngs=rngs)
         self.hidden_size = hidden_size
 
 
 def _kimi_rms_norm(
-    dim: int,
-    config: KimiLinearConfig,
-    dtype: jnp.dtype,
-    param_dtype: jnp.dtype,
-    rngs: spx.Rngs,
+    dim: int, config: KimiLinearConfig, dtype: jnp.dtype, param_dtype: jnp.dtype, rngs: spx.Rngs
 ) -> RMSNorm:
-    """Build the shared :class:`RMSNorm` in Kimi's fp32 order.
-
-    Kimi computes the statistics and the ``weight *`` multiply in float32 and casts once at the end, which is
-    ``RMSNorm(fp32_scale=True)``. The parameter keeps the ``weight`` leaf name, so checkpoints are unchanged.
-
-    Args:
-        dim: Feature width to normalize.
-        config: Model configuration (supplies ``rms_norm_eps``).
-        dtype: Compute dtype.
-        param_dtype: Parameter storage dtype.
-        rngs: Random number generator state.
-
-    Returns:
-        The configured norm layer.
-    """
     return RMSNorm(dim, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, fp32_scale=True, rngs=rngs)
 
 
 def _attn_res_stream(block_residuals: tuple[Array, ...], partial_block: Array | None) -> Array:
-    """Return the full residual stream implied by Attention-Residuals state.
-
-    Args:
-        block_residuals: Frozen block residuals (block 0 is the embedding output).
-        partial_block: The open partial block, or ``None`` directly after a block boundary.
-
-    Returns:
-        The sum of every block and the partial block, shape ``(batch, seq_len, hidden_dim)``.
-    """
+    """Return the full residual stream implied by Attention-Residuals state."""
     total = block_residuals[0]
     for residual in block_residuals[1:]:
         total = total + residual
@@ -154,13 +98,7 @@ def _attn_res_stream(block_residuals: tuple[Array, ...], partial_block: Array | 
 
 
 class KimiAttentionResidual(BlockAttentionResidual):
-    """Attention-Residuals mixer: a softmax over RMS-normed residual candidates.
-
-    Thin subclass of :class:`~easydel.layers.residual.BlockAttentionResidual`
-    preserving Kimi's checkpoint layout (``weight`` query + weighted fp32-scale
-    ``norm``), unscaled scoring, raw value mixing, quantization hook, and
-    single-candidate short-circuiting.
-    """
+    """Attention-Residuals depth-wise softmax mixer over RMS-normed residual candidates."""
 
     def __init__(
         self,
@@ -170,7 +108,6 @@ class KimiAttentionResidual(BlockAttentionResidual):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the Kimi attention-residual mixer."""
         super().__init__(
             hidden_size=config.hidden_size,
             num_queries=1,
@@ -203,34 +140,8 @@ class KimiAttentionResidual(BlockAttentionResidual):
         return super().forward(candidates)
 
 
-SITU_ACTIVATION = "situ"
-
-
 def resolve_situ_params(config: KimiLinearConfig) -> tuple[float, float]:
-    """Return the ``(beta, linear_beta)`` pair every SITU consumer must use.
-
-    Single source of truth for the two SITU scales, because they are read
-    from three places that MUST agree: the dense :class:`KimiMLP` fused
-    declaration, the fallback composition, and the routed experts'
-    ``ffn_activation``. The defaulting is ``is None``, not truthiness — an
-    explicitly configured ``0.0`` is a real value, and coercing it to ``1.0``
-    in one consumer while another honors it made the dense MLP and the
-    experts compute different functions.
-
-    ``linear_beta`` uses ``0.0`` as its "no linear-branch squash" sentinel,
-    matching ejkernel's ``resolve_mlp_combine("situ", ...)`` contract.
-
-    Args:
-        config: Model configuration.
-
-    Returns:
-        ``(beta, linear_beta)`` as plain floats.
-
-    Raises:
-        ValueError: If ``activation_situ_beta`` is non-positive; the gate
-            branch divides by it, so ``0.0`` would yield NaN activations
-            rather than a usable model.
-    """
+    """Return the ``(beta, linear_beta)`` pair used by SITU activations."""
     beta = getattr(config, "activation_situ_beta", None)
     linear_beta = getattr(config, "activation_situ_linear_beta", None)
     beta = 1.0 if beta is None else float(beta)
@@ -239,54 +150,13 @@ def resolve_situ_params(config: KimiLinearConfig) -> tuple[float, float]:
     return beta, 0.0 if linear_beta is None else float(linear_beta)
 
 
-def situ_and_mul(
-    gate: jnp.ndarray,
-    up: jnp.ndarray,
-    *,
-    beta: float,
-    linear_beta: float | None,
-) -> jnp.ndarray:
-    """Apply the SITU gated activation used by Kimi K3.
-
-    ``beta * tanh(gate / beta) * sigmoid(gate)`` bounds the gate branch at
-    ``+/-beta`` while keeping the sigmoid's soft gating, and when
-    ``linear_beta`` is set the *linear* branch is squashed the same way. That
-    second transform is why SITU cannot be expressed as a unary ``ACT2FN``
-    entry composed with a plain multiply -- it touches ``up`` as well as
-    ``gate``.
-
-    Both branches are evaluated in float32 (upstream does the same) and cast
-    back, so bf16 activations do not lose the tanh/sigmoid tails.
-
-    Args:
-        gate: Gate branch of the fused projection.
-        up: Linear branch of the fused projection.
-        beta: Saturation scale for the gate branch.
-        linear_beta: Saturation scale for the linear branch; ``None`` or
-            ``0.0`` leaves ``up`` untouched. The falsy-means-disabled
-            convention matches ejkernel's ``resolve_mlp_combine("situ", ...)``
-            so the fused and fallback paths compute the same function.
-
-    Returns:
-        The activated product, in ``gate``'s dtype.
-    """
+def situ_and_mul(gate: jnp.ndarray, up: jnp.ndarray, *, beta: float, linear_beta: float | None) -> jnp.ndarray:
+    """Apply the SITU gated activation used by Kimi K3."""
     return softcapped_swiglu(gate, up, gate_cap=beta, linear_beta=linear_beta)
 
 
 def resolve_gated_activation(config: KimiLinearConfig) -> typing.Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
-    """Return the ``(gate, up) -> output`` activation for ``config``.
-
-    SITU needs both branches, so it is returned as a fused callable; every
-    other activation keeps the usual ``act_fn(gate) * up`` shape. The result
-    is also what gets handed to :meth:`BaseMoeModule.moe_call` as
-    ``ffn_activation``.
-
-    Args:
-        config: Model configuration whose ``hidden_act`` selects the activation.
-
-    Returns:
-        A callable combining the gate and linear branches.
-    """
+    """Return the ``(gate, up) -> output`` activation callable for ``config``."""
     if config.hidden_act == SITU_ACTIVATION:
         beta, linear_beta = resolve_situ_params(config)
         return functools.partial(situ_and_mul, beta=beta, linear_beta=linear_beta)
@@ -295,12 +165,7 @@ def resolve_gated_activation(config: KimiLinearConfig) -> typing.Callable[[jnp.n
 
 
 class KimiMLP(spx.Module):
-    """Kimi Linear dense MLP module.
-
-    Implements the feedforward network with SwiGLU activation function
-    for enhanced representation learning. Used in both dense layers
-    and as shared experts in MoE configurations.
-    """
+    """Kimi Linear dense MLP module (supports standard SwiGLU and SITU)."""
 
     def __init__(
         self,
@@ -312,31 +177,19 @@ class KimiMLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Kimi MLP block.
-
-        Args:
-            config (KimiLinearConfig): Model configuration with MLP parameters.
-            intermediate_size (int | None, optional): Override intermediate size.
-                Defaults to None (uses config.intermediate_size).
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         intermediate_size = intermediate_size if intermediate_size is not None else config.intermediate_size
-
+        init = jax.nn.initializers.normal(config.initializer_range)
         self.gate_up_proj = ColumnParallelLinear(
             config.hidden_size,
             (intermediate_size, intermediate_size),
             dtype=dtype,
             param_dtype=param_dtype,
             use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            kernel_init=init,
             precision=precision,
             rngs=rngs,
             layout=dense_gate_up_layout(intermediate_size),
@@ -347,40 +200,22 @@ class KimiMLP(spx.Module):
             use_bias=False,
             dtype=dtype,
             param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            kernel_init=init,
             precision=precision,
             rngs=rngs,
         )
         self.act_fn = resolve_gated_activation(config)
         if config.hidden_act == SITU_ACTIVATION:
-            # Same resolver `self.act_fn` and the routed experts use, so the
-            # declared combine and the composed one cannot drift apart.
             self.fused_act_name = "situ"
             self.fused_act_params = resolve_situ_params(config)
 
     @property
     def reform_param(self):
-        """Checkpoint-reform rules splitting the fused ``gate_up_proj`` kernel.
-
-        Returns:
-            dict: Per-checkpoint-key spec consumed by EasyDeL's state-dict
-            conversion to split the fused gate/up matrix back into the two
-            HuggingFace ``gate_proj`` / ``up_proj`` parameters (or to fuse
-            them on load), driven by :meth:`ParallelLinear.build_reform_param`.
-        """
         return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
 
     def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> jnp.ndarray:
-        """Apply SwiGLU feedforward transformation.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-
-        Returns:
-            Array: Transformed hidden states of shape (batch, seq_len, hidden_dim).
-        """
+        """Apply SwiGLU / SITU feedforward transformation."""
         if getattr(self, "fused_act_name", None) is not None:
-            # SITU declared: the same combine runs on fused and fallback paths.
             return gated_mlp_forward(self, hidden_states)
         hidden_states = apply_logical_sharding(
             hidden_states,
@@ -390,9 +225,8 @@ class KimiMLP(spx.Module):
         gate_up = checkpoint_name(self.gate_up_proj(hidden_states), "mlp_gate_up")
         gate_raw, up = split_fused_gate_up_projection(gate_up, config=self.config)
         gate = checkpoint_name(self.act_fn(gate_raw, up), "mlp_gate")
-        hidden_states = checkpoint_name(self.down_proj(gate), "mlp_down")
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            checkpoint_name(self.down_proj(gate), "mlp_down"),
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
@@ -411,7 +245,6 @@ class KimiMoEGate(TopKRouter):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Kimi MoE routing gate."""
         assert config.num_experts_per_token is not None, "num_experts_per_token must not be None"
         assert config.num_experts is not None, "num_experts must not be None"
         assert config.num_expert_group is not None, "num_expert_group must not be None"
@@ -449,7 +282,6 @@ class KimiMLPMoE(GatedMoEExperts):
         hidden_size: int | None = None,
         rngs: spx.Rngs,
     ):
-        """Initialize Kimi MoE MLP experts."""
         super().__init__(
             config=config,
             num_experts=config.num_experts,
@@ -464,90 +296,37 @@ class KimiMLPMoE(GatedMoEExperts):
         )
 
 
-class KimiSparseMoeBlock(BaseMoeModule):
-    """Sparse-MoE feed-forward block used by Kimi-Linear.
+class KimiSparseMoeBlock(SharedExpertMoeBlock):
+    """Sparse MoE / LatentMoE block with sigmoid grouped routing and shared experts."""
 
-    Replaces the dense :class:`KimiMLP` on layers ``>= first_k_dense_replace``
-    (and gated by ``moe_layer_freq``). Each token is routed by
-    :class:`KimiMoEGate` to ``num_experts_per_token`` experts among
-    ``num_experts`` routed experts, executed via a single batched
-    ``ColumnParallelMoELinear`` / ``RowParallelMoELinear`` pair (no
-    explicit Python loop over experts, so EP / TP layouts stay efficient).
-    A small block of ``num_shared_experts`` experts is also evaluated on
-    every token and added on top — the shared experts capture
-    "always-useful" features while the routed experts specialize. Routing
-    weights are produced *outside* the softmax (sigmoid-with-bias) and
-    multiplied directly with expert outputs.
+    _num_experts_attr = "num_experts"
+    _top_k_attr = "num_experts_per_token"
+    _lbl_coef_attr = None
+    _rzl_coef_attr = None
+    _gate_class = KimiMoEGate
+    _experts_class = KimiMLPMoE
+    _identity_normalize_gate_logits = True
+    _shared_expert_attr = "shared_experts"
+    _shared_expert_class = KimiMLP
+    _shared_expert_count_attr = "num_shared_experts"
+    _shared_expert_optional = True
 
-    Attributes:
-        config (KimiLinearConfig): Model configuration.
-        gate (KimiMoEGate): Sigmoid grouped top-k router.
-        experts (KimiMLPMoE): Batched SwiGLU experts running ``num_experts``
-            in parallel via grouped GEMM.
-        shared_experts (KimiMLP | None): Always-on dense expert path; ``None``
-            when ``num_shared_experts == 0``.
-    """
-
-    def __init__(
-        self,
-        config: KimiLinearConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize Kimi Sparse MoE block.
-
-        Args:
-            config (KimiLinearConfig): Model configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        # Upstream KimiLinearConfig defaults both to None (MoE disabled); fail
-        # here with a clear message instead of an AttributeError deeper in the
-        # shared MoE module (mirrors the KimiMoEGate asserts).
+    def _resolve_num_experts(self, config: KimiLinearConfig) -> int:
         assert config.num_experts is not None, "num_experts must not be None"
+        return int(config.num_experts)
+
+    def _resolve_top_k(self, config: KimiLinearConfig) -> int:
         assert config.num_experts_per_token is not None, "num_experts_per_token must not be None"
-        # LatentMoE (Kimi K3): routed experts run in their own, narrower latent
-        # space. Tokens are projected down before dispatch and back up after
-        # combine, so expert parameters scale with `routed_expert_hidden_size`
-        # rather than `hidden_size`. Resolved before `super().__init__` because
-        # the MoE engine dispatches at the expert width. The router still scores
-        # the FULL-width hidden state (see `gate_hidden_state` in `forward`),
-        # and the shared experts stay on the full width too.
-        use_latent_moe = getattr(config, "routed_expert_hidden_size", None) is not None
-        moe_hidden_size = config.routed_expert_hidden_size if use_latent_moe else config.hidden_size
-        super().__init__(
-            config=config,
-            n_routed_experts=config.num_experts,
-            num_experts_per_tok=config.num_experts_per_token,
-            hidden_size=moe_hidden_size,
-            lbl_coef=None,
-            rzl_coef=None,
-            routing_strategy=MoeRoutingStrategy.TOP_K,
-            load_balancing_strategy=MoeLoadBalancingStrategy.STANDARD,
-        )
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
+        return int(config.num_experts_per_token)
 
-        self.gate = KimiMoEGate(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        # The gate emits raw logits; `_select_hook` scores and selects.
-        self.moe_hooks = self.moe_hooks.replace(normalize_gate_logits=lambda x: x)
-        self.use_latent_moe = use_latent_moe
-        self.moe_hidden_size = moe_hidden_size
+    def _resolve_hidden_size(self, config: KimiLinearConfig) -> int:
+        latent = getattr(config, "routed_expert_hidden_size", None)
+        return int(latent) if latent is not None else int(config.hidden_size)
 
-        self.experts = KimiMLPMoE(
+    def _build_experts(self, config, dtype, param_dtype, precision, rngs):
+        self.use_latent_moe = getattr(config, "routed_expert_hidden_size", None) is not None
+        self.moe_hidden_size = self._resolve_hidden_size(config)
+        return KimiMLPMoE(
             config=config,
             dtype=dtype,
             param_dtype=param_dtype,
@@ -556,148 +335,57 @@ class KimiSparseMoeBlock(BaseMoeModule):
             rngs=rngs,
         )
 
+    def _post_init(self, config, dtype, param_dtype, precision, rngs) -> None:
         if self.use_latent_moe:
-            self.routed_expert_down_proj = ColumnParallelLinear(
-                config.hidden_size,
-                self.moe_hidden_size,
-                use_bias=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-                rngs=rngs,
+            init = jax.nn.initializers.normal(config.initializer_range)
+            proj_kwargs = dict(
+                use_bias=False, dtype=dtype, param_dtype=param_dtype, precision=precision, kernel_init=init, rngs=rngs
             )
-            self.routed_expert_up_proj = RowParallelLinear(
-                self.moe_hidden_size,
-                config.hidden_size,
-                use_bias=False,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                kernel_init=jax.nn.initializers.normal(config.initializer_range),
-                rngs=rngs,
-            )
+            self.routed_expert_down_proj = ColumnParallelLinear(config.hidden_size, self.moe_hidden_size, **proj_kwargs)
+            self.routed_expert_up_proj = RowParallelLinear(self.moe_hidden_size, config.hidden_size, **proj_kwargs)
             self.routed_expert_norm = (
                 _kimi_rms_norm(self.moe_hidden_size, config, dtype, param_dtype, rngs)
                 if getattr(config, "latent_moe_use_norm", False)
                 else None
             )
-
-        if config.num_shared_experts is not None and config.num_shared_experts > 0:
-            assert config.moe_intermediate_size is not None
-            shared_intermediate_size = config.moe_intermediate_size * config.num_shared_experts
-            self.shared_experts = KimiMLP(
-                config=config,
-                intermediate_size=shared_intermediate_size,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
+        super()._post_init(config, dtype, param_dtype, precision, rngs)
 
     def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> tuple[Array, Array]:
-        """Apply Sparse MoE feedforward transformation.
-
-        Routes tokens to top-k experts based on router scores, combines
-        expert outputs with routing weights, and optionally adds shared
-        expert contributions.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-
-        Returns:
-            tuple[Array, Array]: Tuple of (output tensor, router logits).
-                Output has shape (batch, seq_len, hidden_dim).
-        """
+        """Route tokens through top-k (optionally latent) experts plus shared experts."""
         expert_input = self.routed_expert_down_proj(hidden_states) if self.use_latent_moe else hidden_states
         n_group = self.gate.n_group if getattr(self.config, "use_grouped_topk", True) else 1
-        # Bound per call so a trained correction bias reaches routing.
-        select_hook = partial(
-            moe_group_topk_select,
-            n_routed_experts=self.gate.n_routed_experts,
+        hooks = self._make_group_topk_hooks(
             score_fn=self.config.moe_router_activation_func,
-            e_score_correction_bias=self.gate.e_score_correction_bias.value,
             n_group=n_group,
             topk_group=self.gate.topk_group if n_group > 1 else 1,
             group_topk_k=min(2, self.gate.n_routed_experts // max(n_group, 1)),
-            group_score="topk_sum",
-            # HF renormalizes only when more than one expert is kept.
             norm_topk_prob=bool(self.gate.norm_topk_prob) and self.gate.top_k > 1,
             routed_scaling_factor=self.gate.routed_scaling_factor,
         )
         has_shared = self.config.num_shared_experts is not None and self.config.num_shared_experts > 0
         out, router_logits = self.moe_call(
             hidden_state=expert_input,
-            # Routing is scored on the full-width hidden state even when the
-            # experts consume the latent projection, matching upstream.
             gate_hidden_state=hidden_states if self.use_latent_moe else None,
             gate_layer=self.gate,
             expert_layer=self.experts,
             gate_up_kernel=self.experts.gate_up_proj.kernel_view(),
             wd_kernel=self.experts.down_proj.kernel_view(),
-            # SITU transforms both branches, so the engine gets the fused
-            # (gate, up) callable rather than a unary activation.
             ffn_activation=self.experts.act_fn,
             act_fn=jax.nn.silu,
-            hooks=self.moe_hooks.replace(select_hook=select_hook),
+            hooks=hooks,
             shared_expert=self.shared_experts if (has_shared and not self.use_latent_moe) else None,
         )
-
         if self.use_latent_moe:
             if self.routed_expert_norm is not None:
                 out = self.routed_expert_norm(out)
             out = self.routed_expert_up_proj(out)
             if has_shared:
                 out = out + self.shared_experts(hidden_states)
-
         return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_logits, "moe_router_logits")
 
 
-class KimiMLAAttention(UnifiedAttention):
-    """Kimi-Linear's Multi-Latent Attention block (DeepSeek-V3 MLA layout).
-
-    The "linear" in Kimi-Linear refers to the KDA layers; MLA is used in the
-    *full-attention* layers (those listed in
-    ``config.linear_attn_config["full_attn_layers"]``). MLA reduces KV-cache
-    pressure by storing a single low-rank latent ``c_kv`` of dimension
-    ``kv_lora_rank`` per token instead of full-rank ``num_heads * head_dim``
-    K and V tensors. Per head, K/V are reconstructed on-the-fly from the
-    latent via a fixed projection ``kv_b_proj`` whose two halves give the
-    "nope" (no-RoPE) Q/K dot product and the V tensor. A small per-token
-    ``qk_rope_head_dim``-wide RoPE-carrying tensor is concatenated to the
-    queries and to the *shared* KV latent, separating the rotary subspace
-    from the latent-compressed subspace. Optional LoRA on Q
-    (``q_a_proj -> q_a_layernorm -> q_b_proj``) further compresses query
-    activations during training.
-
-    Per-head dimensions:
-        * Total query/key head dim ``= qk_nope_head_dim + qk_rope_head_dim``.
-        * ``v_head_dim`` is the per-head value dimension.
-
-    Attributes:
-        q_head_dim (int): ``qk_nope_head_dim + qk_rope_head_dim``.
-        qk_nope_head_dim (int): Per-head Q/K dim that does NOT receive RoPE.
-        qk_rope_head_dim (int): Per-head Q/K dim that DOES receive RoPE.
-        v_head_dim (int): Per-head value dim.
-        kv_lora_rank (int): Latent rank stored in the KV cache (replaces the
-            full-rank K and V tensors).
-        head_dim (int): Aliased to ``v_head_dim`` so :class:`UnifiedAttention`
-            shape checks line up with the value path.
-        projection_mapping (ClassVar[dict]): Internal MLA-attribute name to
-            HuggingFace checkpoint name mapping consumed by
-            :meth:`define_network`.
-    """
-
-    projection_mapping: ClassVar[dict[str, str]] = {
-        "mla_q_proj": "q_proj",
-        "mla_q_a_proj": "q_a_proj",
-        "mla_q_a_layernorm": "q_a_layernorm",
-        "mla_q_b_proj": "q_b_proj",
-        "mla_kv_a_proj_with_mqa": "kv_a_proj_with_mqa",
-        "mla_kv_a_layernorm": "kv_a_layernorm",
-        "mla_kv_b_proj": "kv_b_proj",
-        "output_projection": "o_proj",
-    }
+class KimiMLAAttention(_MLAAttentionBase):
+    """Kimi-Linear Multi-Latent Attention block (DeepSeek-V3 MLA layout with fp32-scale norms)."""
 
     def __init__(
         self,
@@ -709,65 +397,10 @@ class KimiMLAAttention(UnifiedAttention):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Kimi MLA attention layer.
+        super().__init__(config, dtype, param_dtype, precision, rngs=rngs, layer_idx=layer_idx)
 
-        Args:
-            config (KimiLinearConfig): Model configuration with MLA parameters.
-            layer_idx (int): Index of this layer in the model.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.q_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
-        self.qk_nope_head_dim = config.qk_nope_head_dim
-        self.qk_rope_head_dim = config.qk_rope_head_dim
-        self.v_head_dim = config.v_head_dim
-        self.kv_lora_rank = config.kv_lora_rank
-
-        use_mla_lora = config.q_lora_rank is not None and config.q_lora_rank > 0
-
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            layer_idx=layer_idx,
-            attention_type="mla",
-            causal=True,
-            sliding_window=None,
-            use_qk_norm=False,
-            use_mla_lora=use_mla_lora,
-        )
-
-        self.head_dim = self.v_head_dim
-
-    def define_network(
-        self,
-        config: KimiLinearConfig,
-        dtype: jnp.dtype,
-        param_dtype: jnp.dtype,
-        precision: jax.lax.PrecisionLike,
-        rngs: spx.Rngs,
-    ):
-        """Define MLA-specific network structure.
-
-        Creates the query, key-value projections with latent compression,
-        layer norms, and output projection. Uses LoRA-style compression
-        for KV and optionally for queries.
-
-        Args:
-            config (KimiLinearConfig): Model configuration.
-            dtype (jnp.dtype): Data type for computation.
-            param_dtype (jnp.dtype): Data type for parameters.
-            precision (jax.lax.PrecisionLike): Numerical precision.
-            rngs (spx.Rngs): Random number generator state.
-        """
+    def define_network(self, config, dtype, param_dtype, precision, rngs):
         self._build_mla_projections(config, dtype, param_dtype, precision, rngs)
-        # Keep the shared projections and checkpoint leaves, but use Kimi's fp32 multiply-then-cast norm order.
-        # Configure the existing norms rather than allocating replacements and advancing the initialization RNG.
         if self.use_mla_lora:
             getattr(self, self.projection_mapping["mla_q_a_layernorm"]).fp32_scale = True
         getattr(self, self.projection_mapping["mla_kv_a_layernorm"]).fp32_scale = True
@@ -784,30 +417,6 @@ class KimiMLAAttention(UnifiedAttention):
         frequencies: Float[Array, "seq_len head_dim"] | None = None,
         alibi: Float[Array, "batch_or_1 heads qseq_len_or_1 kvseq_len_or_1"] | None = None,
     ) -> AttentionLayerOutput:
-        """Forward pass using MLA attention mechanism.
-
-        Applies Multi-Latent Attention with LoRA-style KV compression and
-        rotary position embeddings for efficient long-context processing.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-            mask_info (MaskInfo | None): Attention mask information including causal masks.
-            position_ids (Array): Position indices for tokens, shape (batch, seq_len).
-            mode (RUNTIME_MODE_TYPES): Runtime mode (train, decode) for optimization.
-            cache_view (TransformerCacheView | RaggedPagesCacheView | None, optional):
-                Cache view for KV caching. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Cache metadata. Defaults to None.
-            output_attentions (bool, optional): Whether to return attention weights.
-                Defaults to False.
-            frequencies (Array | None, optional): Precomputed RoPE frequencies.
-                Defaults to None.
-            alibi (Array | None, optional): ALiBi position bias (not used in MLA).
-                Defaults to None.
-
-        Returns:
-            AttentionLayerOutput: Contains attention output, optional weights, and cache view.
-        """
         return self.forward_mla(
             hidden_states=hidden_states,
             mask_info=mask_info,
@@ -822,20 +431,7 @@ class KimiMLAAttention(UnifiedAttention):
 
 
 class KimiDeltaAttention(KernelDeltaAttention):
-    """Kimi-Linear KDA linear-attention layer: the shared :class:`KernelDeltaAttention` with the softplus gate.
-
-    The per-channel log-decay is ``-exp(A_log) * softplus(f_b(f_a(x)) + dt_bias)`` (no lower bound, so the fused
-    ``kda_chunk`` kernel keeps the dense pairwise decay). Moonshot's checkpoints store ``A_log`` as
-    ``[1, 1, num_heads, 1]`` and the three depthwise convolutions separately; :attr:`reform_param` maps both.
-
-    Args:
-        config: Model configuration (``linear_attn_config`` gives the KDA shapes).
-        layer_idx: Index of this layer in the decoder stack.
-        dtype: Computation dtype.
-        param_dtype: Parameter storage dtype.
-        precision: JAX matmul precision.
-        rngs: PRNG key container.
-    """
+    """Kimi-Linear KDA linear-attention layer with softplus forget gate."""
 
     def __init__(
         self,
@@ -847,57 +443,29 @@ class KimiDeltaAttention(KernelDeltaAttention):
         *,
         rngs: spx.Rngs,
     ):
-        """Build the shared KDA layer with the unbounded softplus gate (``gate_lower_bound=None``)."""
         super().__init__(config, layer_idx, dtype, param_dtype, precision, gate_lower_bound=None, rngs=rngs)
 
     @property
     def reform_param(self):
-        """Moonshot checkpoint layout: ``A_log`` ``[1, 1, num_heads, 1]`` and per-stream ``[C, 1, d_conv]`` convs.
-
-        Returns:
-            dict: Reform rules, module-relative.
-        """
+        """Moonshot checkpoint layout for ``A_log`` and per-stream ``q/k/v_conv1d``."""
+        conv_rules = {
+            f"{name}_conv1d.weight$": {
+                "splits": [{"name": f"{name}_conv1d.weight", "spliter": lambda x: x.permute(2, 1, 0)}],
+                "inverse_spliter": lambda torch, kernel: kernel.permute(2, 1, 0),
+            }
+            for name in ("q", "k", "v")
+        }
         return {
             "A_log$": {
                 "splits": [{"name": "A_log", "spliter": lambda x: x.reshape(-1)}],
                 "inverse_spliter": lambda torch, a_log: a_log.reshape(1, 1, -1, 1),
             },
-            "q_conv1d.weight$": {
-                "splits": [{"name": "q_conv1d.weight", "spliter": lambda x: x.permute(2, 1, 0)}],
-                "inverse_spliter": lambda torch, kernel: kernel.permute(2, 1, 0),
-            },
-            "k_conv1d.weight$": {
-                "splits": [{"name": "k_conv1d.weight", "spliter": lambda x: x.permute(2, 1, 0)}],
-                "inverse_spliter": lambda torch, kernel: kernel.permute(2, 1, 0),
-            },
-            "v_conv1d.weight$": {
-                "splits": [{"name": "v_conv1d.weight", "spliter": lambda x: x.permute(2, 1, 0)}],
-                "inverse_spliter": lambda torch, kernel: kernel.permute(2, 1, 0),
-            },
+            **conv_rules,
         }
 
 
 class KimiDecoderLayer(spx.Module):
-    """Kimi Linear transformer decoder layer.
-
-    Combines attention (MLA or KDA) with feedforward (MLP or MoE) based on
-    layer configuration. Uses pre-normalization architecture with RMSNorm
-    and residual connections.
-
-    The hybrid attention pattern alternates between:
-        - MLA (Multi-Latent Attention): Full attention with latent KV compression
-        - KDA (Kernel Delta Attention): Linear attention with O(N) complexity
-
-    The feedforward pattern supports:
-        - Dense MLP: Standard SwiGLU feedforward network
-        - Sparse MoE: Mixture of Experts with shared experts
-
-    Attributes:
-        config: Model configuration.
-        layer_idx: Index of this layer in the model.
-        is_kda_layer: Whether this layer uses KDA linear attention.
-        is_moe_layer: Whether this layer uses MoE feedforward.
-    """
+    """Kimi Linear decoder layer combining MLA/KDA attention, MLP/MoE, and optional Attention Residuals."""
 
     def __init__(
         self,
@@ -909,67 +477,26 @@ class KimiDecoderLayer(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Kimi decoder layer.
-
-        Args:
-            config (KimiLinearConfig): Model configuration.
-            layer_idx (int): Index of this layer in the model.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
         self.layer_idx = layer_idx
-
         self.is_kda_layer = config.is_kda_layer(layer_idx)
         self.is_moe_layer = config.is_moe_layer(layer_idx)
 
+        common = dict(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
         if self.is_kda_layer:
-            self.self_attn = KimiDeltaAttention(
-                config=config,
-                layer_idx=layer_idx,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
+            self.self_attn = KimiDeltaAttention(layer_idx=layer_idx, **common)
         elif config.is_mla:
-            self.self_attn = KimiMLAAttention(
-                config=config,
-                layer_idx=layer_idx,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
+            self.self_attn = KimiMLAAttention(layer_idx=layer_idx, **common)
         else:
             raise NotImplementedError
 
-        if self.is_moe_layer:
-            self.mlp = KimiSparseMoeBlock(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-        else:
-            self.mlp = KimiMLP(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-
+        self.mlp = KimiSparseMoeBlock(**common) if self.is_moe_layer else KimiMLP(**common)
         self.input_layernorm = _kimi_rms_norm(config.hidden_size, config, dtype, param_dtype, rngs)
         self.post_attention_layernorm = _kimi_rms_norm(config.hidden_size, config, dtype, param_dtype, rngs)
 
-        # Attention Residuals: one depth-wise mixer per sublayer input (attention, then feed-forward).
         if config.attn_res_block_size is not None:
             self.attn_res = KimiAttentionResidual(config, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
             self.mlp_res = KimiAttentionResidual(config, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
@@ -990,53 +517,15 @@ class KimiDecoderLayer(spx.Module):
         frequencies: Float[Array, "seq_len head_dim"] | None = None,
         block_residuals: tuple[Array, ...] | None = None,
     ) -> DecoderLayerOutput:
-        """Forward pass through the decoder layer.
-
-        Applies pre-normalization architecture: x + attn(norm(x)) followed by x + ffn(norm(x)).
-        Uses either MLA or KDA attention based on layer configuration, and either
-        dense MLP or sparse MoE for the feedforward network.
-
-        With Attention Residuals (``config.attn_res_block_size`` set and ``block_residuals`` given) the layer is
-        pre-normalization over a depth-wise softmax mix instead of the plain stream: each sublayer reads
-        ``softmax-mix(block_residuals + [partial_block])`` and its output is added to ``partial_block``.
-
-        Args:
-            hidden_states (Array | None): Input tensor of shape (batch, seq_len, hidden_dim). With attention
-                residuals this is the current partial block, or ``None`` right after a block boundary.
-            block_residuals (tuple[Array, ...] | None, optional): Completed block residuals, each of shape
-                (batch, seq_len, hidden_dim). ``None`` selects the plain residual stream. Defaults to None.
-            mask_info (MaskInfo | None): Attention mask information including causal masks.
-            position_ids (Array): Position indices for tokens, shape (batch, seq_len).
-            mode (RUNTIME_MODE_TYPES): Runtime mode (train, decode) for optimization.
-            cache_view (TransformerCacheView | RaggedPagesCacheView | KDACacheView | None, optional):
-                Cache view for attention caching. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesCacheView | OperationsMetadata | None, optional):
-                Cache metadata. Defaults to None.
-            output_attentions (bool, optional): Whether to return attention weights.
-                Defaults to False.
-            output_router_logits (bool, optional): Whether to return MoE router logits.
-                Defaults to False.
-            frequencies (Array | None, optional): Precomputed RoPE frequencies.
-                Defaults to None.
-
-        Returns:
-            DecoderLayerOutput: Contains hidden states, attention weights, router logits,
-                and updated cache view.
-        """
+        """Apply pre-norm MLA/KDA attention and MLP/MoE (plain or Attention-Residual stream)."""
         use_attn_res = block_residuals is not None and self.attn_res is not None
         partial_block = hidden_states
-        if use_attn_res:
-            normed_hidden = self.input_layernorm(self._mix_residuals(self.attn_res, block_residuals, partial_block))
-        else:
-            normed_hidden = self.input_layernorm(hidden_states)
+        normed_hidden = self.input_layernorm(
+            self._mix_residuals(self.attn_res, block_residuals, partial_block) if use_attn_res else hidden_states
+        )
 
         if self.is_kda_layer:
-            attn_outputs = self.self_attn(
-                normed_hidden,
-                mask_info,
-                cache_view,
-                cache_metadata,
-            )
+            attn_outputs = self.self_attn(normed_hidden, mask_info, cache_view, cache_metadata)
         else:
             attn_outputs = self.self_attn.forward(
                 normed_hidden,
@@ -1050,12 +539,10 @@ class KimiDecoderLayer(spx.Module):
             )
 
         attn_output = attn_outputs.attention_output
-        attn_weight = attn_outputs.attention_weight
-        cache_view = attn_outputs.cache_view
-
         if use_attn_res:
-            partial_block = attn_output if partial_block is None else partial_block + attn_output
-            partial_block = checkpoint_name(partial_block, "residual")
+            partial_block = checkpoint_name(
+                attn_output if partial_block is None else partial_block + attn_output, "residual"
+            )
             feed_forward_input = self.post_attention_layernorm(
                 self._mix_residuals(self.mlp_res, block_residuals, partial_block)
             )
@@ -1067,49 +554,26 @@ class KimiDecoderLayer(spx.Module):
         if self.is_moe_layer:
             feed_forward_output, router_logits = self.mlp(feed_forward_input)
         elif self.config.use_scan_mlp:
-            feed_forward_output = blockwise_ffn(
-                self.mlp,
-                feed_forward_input,
-                self.config.scan_mlp_chunk_size,
-            )
+            feed_forward_output = blockwise_ffn(self.mlp, feed_forward_input, self.config.scan_mlp_chunk_size)
         else:
             feed_forward_output = self.mlp(feed_forward_input)
 
-        if use_attn_res:
-            hidden_states = checkpoint_name(partial_block + feed_forward_output, "residual")
-        else:
-            hidden_states = checkpoint_name(hidden_states + feed_forward_output, "residual")
-
+        base = partial_block if use_attn_res else hidden_states
+        hidden_states = checkpoint_name(base + feed_forward_output, "residual")
         return DecoderLayerOutput(
             hidden_states=checkpoint_name(hidden_states, "layer_output"),
-            attention_weight=attn_weight if output_attentions else None,
+            attention_weight=attn_outputs.attention_weight if output_attentions else None,
             router_logits=router_logits if output_router_logits else None,
-            cache_view=cache_view,
+            cache_view=attn_outputs.cache_view,
         )
 
     @staticmethod
     def _mix_residuals(
-        mixer: "KimiAttentionResidual",
-        block_residuals: tuple[Array, ...],
-        partial_block: Array | None,
+        mixer: "KimiAttentionResidual", block_residuals: tuple[Array, ...], partial_block: Array | None
     ) -> Array:
-        """Softmax-mix the stored block residuals with the current partial block.
-
-        Args:
-            mixer: The sublayer's :class:`KimiAttentionResidual`.
-            block_residuals: Completed block residuals.
-            partial_block: Current partial block, or ``None`` directly after a block boundary.
-
-        Returns:
-            Mixed activation of shape (batch, seq_len, hidden_dim).
-        """
-        candidates = block_residuals if partial_block is None else (*block_residuals, partial_block)
-        return mixer(candidates)
+        return mixer(block_residuals if partial_block is None else (*block_residuals, partial_block))
 
 
-#: Moonshot's published Kimi-Linear keys keep MoE layers under ``block_sparse_moe`` with per-expert ``w1``/``w3``/``w2``
-#: (gate/up/down); the runtime (like transformers' port) names the block ``mlp``. Renamed per-expert tensors are then
-#: stacked and fused by the loader. Idempotent on converted keys.
 KIMI_LINEAR_KEY_RULES = KeyRuleSet(
     [
         Rewrite(r"\.block_sparse_moe\.", ".mlp."),
@@ -1125,22 +589,7 @@ KIMI_LINEAR_KEY_RULES = KeyRuleSet(
 
 
 def _upgrade_legacy_kda_gate_state(self, state: dict, expected_leaves: dict) -> dict:
-    """Widen per-head KDA gate leaves from native checkpoints saved before the per-channel fix.
-
-    Older saves of this port kept one decay rate per head: ``f_b_proj`` produced
-    ``num_heads`` outputs and ``dt_bias`` had ``num_heads`` entries. Repeating each
-    head across its ``head_k_dim`` channels gives the per-channel leaves the same
-    ``f_b(f_a(x)) + dt_bias`` term. The rest of that old KDA layer also changed (no
-    SiLU on the low-rank gates, sigmoid output gate), so outputs are not identical
-    to what the checkpoint produced before.
-
-    Args:
-        state: Flat native state ``{(collection, *path): array}``; updated in place.
-        expected_leaves: The model's leaves under the same keys.
-
-    Returns:
-        dict: ``state``.
-    """
+    """Widen per-head KDA gate leaves from older native checkpoints and materialize loop state."""
     upgraded = []
     for key, value in list(state.items()):
         expected = expected_leaves.get(key)
@@ -1158,113 +607,34 @@ def _upgrade_legacy_kda_gate_state(self, state: dict, expected_leaves: dict) -> 
     if upgraded:
         logger.warning(
             f"Widened {len(upgraded)} per-head KDA gate leaves (f_b_proj/dt_bias) from a checkpoint saved before "
-            "Kimi-Linear used per-channel decay. The old layer also applied SiLU to its low-rank gates and a SiLU "
-            "output gate; those now match Moonshot's model, so this checkpoint's outputs change -- fine-tune or "
-            "re-convert it from the Hugging Face weights."
+            "Kimi-Linear used per-channel decay. Re-convert or fine-tune from the Hugging Face weights for exact parity."
         )
     return materialize_missing_loop_state(self.config, state, expected_leaves)
 
 
 @register_module(TaskType.BASE_MODULE, config=KimiLinearConfig, model_type="kimi_linear")
-class KimiLinearModel(EasyDeLBaseModule):
-    """Kimi Linear base transformer model.
+class KimiLinearModel(BaseDecoderModel):
+    """Kimi Linear hybrid attention (MLA + KDA) base transformer model."""
 
-    Implements the hybrid attention architecture combining MLA (Multi-Latent Attention)
-    and KDA (Kernel Delta Attention) for efficient long-context processing. The model
-    alternates between full attention (MLA) and linear attention (KDA) layers,
-    with optional Mixture of Experts (MoE) feedforward layers.
-
-    Key features:
-        - Hybrid attention with O(N) linear attention layers
-        - MLA with latent KV compression (DeepSeek V3 style)
-        - MoE with sigmoid routing and shared experts
-        - Support for very long contexts (100K+ tokens)
-
-    Attributes:
-        config (KimiLinearConfig): Configuration for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: Precision setting for JAX operations.
-    """
+    _layer_class = KimiDecoderLayer
+    _output_router_logits_supported = True
+    _supports_hybrid_loop_kv = False
 
     _upgrade_legacy_native_state = _upgrade_legacy_kda_gate_state
     checkpoint_key_rules: ClassVar[KeyRuleSet] = KIMI_LINEAR_KEY_RULES
-
     fp32_param_patterns: ClassVar[tuple[str, ...]] = ("e_score_correction_bias",)
 
-    def __init__(
-        self,
-        config: KimiLinearConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize Kimi Linear base model.
+    def _build_norm(self, config, dtype, param_dtype, rngs):
+        return _kimi_rms_norm(config.hidden_size, config, dtype, param_dtype, rngs)
 
-        Args:
-            config (KimiLinearConfig): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
-            self.embed_tokens = Embed(
-                config.vocab_size,
-                config.hidden_size,
-                embedding_init=jax.nn.initializers.normal(stddev=config.initializer_range),
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-
-        remat_layer_block = auto_remat(
-            KimiDecoderLayer,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
-        self.layers = nn.ModuleList([])
-        for layer_idx in range(config.num_hidden_layers):
-            with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(
-                    remat_layer_block(
-                        config=config,
-                        layer_idx=layer_idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-        if self.config.is_looped and self.config.attn_res_block_size is not None:
+    def _post_init(self, config, dtype, param_dtype, precision, rngs) -> None:
+        del dtype, param_dtype, precision, rngs
+        if config.is_looped and config.attn_res_block_size is not None:
             raise ValueError("Looped execution cannot be combined with attn_res_block_size (Attention Residuals).")
-        self._init_loop_modules(rngs=rngs)
-
-        final_layer_idx = max(0, config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
-            self.norm = _kimi_rms_norm(config.hidden_size, config, dtype, param_dtype, rngs)
 
     @cached_property
     def frequencies(self):
-        """RoPE frequencies for the MLA attention layers.
-
-        Upstream Kimi MLA is strictly NoPE when ``mla_use_nope`` is set: no
-        rotary is applied, so no frequencies are built. Otherwise the
-        RoPE-carrying Q/K slice is ``qk_rope_head_dim`` wide (deepseek_v2
-        pattern) — the base module's ``head_dim``-wide frequencies mismatch
-        the packed MLA head layout.
-        """
+        """RoPE frequencies for MLA layers (``None`` when ``mla_use_nope`` is set)."""
         if getattr(self.config, "mla_use_nope", False):
             return None
         return self.config.get_basic_frequencies(
@@ -1274,14 +644,7 @@ class KimiLinearModel(EasyDeLBaseModule):
         )
 
     def _place_candidates_on_layer_stage(self, candidates: tuple[Array, ...], layer_idx: int) -> tuple[Array, ...]:
-        """Place concrete Attention-Residual candidates on ``layer_idx``'s stage mesh in eager MPMD.
-
-        ``ModuleList.scan`` moves only a bare leading ``jax.Array`` carry onto each layer's
-        stage submesh during eager execution. Carrying a ``tuple[Array, ...]`` eliminates
-        per-layer 4-D stacking while still needing explicit eager cross-stage placement when
-        pipeline parallelism is active; under compilation (traced values), ``sxstage_iter``
-        handles every element of the tuple directly.
-        """
+        """Place concrete Attention-Residual candidates on ``layer_idx``'s stage mesh in eager MPMD."""
         if self._pipeline_stage_count() <= 1 or not candidates:
             return candidates
         if any(isinstance(candidate, jax.core.Tracer) for candidate in candidates):
@@ -1293,14 +656,12 @@ class KimiLinearModel(EasyDeLBaseModule):
         stage_mesh = mesh.mpmd_mesh.submesh(owner)
         target_devices = set(stage_mesh.devices.flat)
         replicated = jax.sharding.NamedSharding(stage_mesh, jax.sharding.PartitionSpec())
-        placed = []
-        for candidate in candidates:
-            sharding = getattr(candidate, "sharding", None)
-            if sharding is not None and getattr(sharding, "device_set", None) == target_devices:
-                placed.append(candidate)
-            else:
-                placed.append(jax.device_put(candidate, replicated))
-        return tuple(placed)
+        return tuple(
+            c
+            if (getattr(getattr(c, "sharding", None), "device_set", None) == target_devices)
+            else jax.device_put(c, replicated)
+            for c in candidates
+        )
 
     def forward(
         self,
@@ -1316,52 +677,39 @@ class KimiLinearModel(EasyDeLBaseModule):
         past_key_values: TransformerCache | RaggedPagesCache | HybridCache | None = None,
         cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
     ) -> MoeModelOutput:
-        """Forward pass through the Kimi Linear base model.
+        """Forward pass through the Kimi Linear decoder trunk."""
+        attn_res_block_size = self.config.attn_res_block_size
+        if attn_res_block_size is None:
+            if past_key_values is None:
+                past_key_values = HybridCache.init_empty(self.config.num_cache_layers)
+            return self._run_decoder(  # pyright: ignore[reportReturnType]
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                mask_info=mask_info,
+                position_ids=position_ids,
+                mode=mode,
+                past_key_values=past_key_values,
+                cache_metadata=cache_metadata,
+                output_attentions=output_attentions,
+                output_hidden_states=output_hidden_states,
+                output_router_logits=output_router_logits,
+            )
 
-        Processes input tokens through embedding, hybrid attention layers
-        (MLA and KDA), optional MoE feedforward, and final normalization.
-
-        Args:
-            input_ids (Array | None, optional): Input token IDs of shape (batch, seq_len).
-                Must be provided if inputs_embeds is None.
-            inputs_embeds (Array | None, optional): Pre-computed input embeddings of shape
-                (batch, seq_len, hidden_size). Defaults to None.
-            attention_mask (Array | None, optional): Boolean mask to avoid attention on
-                padding tokens, shape (batch, seq_len). Defaults to None.
-            mask_info (MaskInfo | None, optional): Advanced mask information for attention.
-                Defaults to None.
-            position_ids (Array | None, optional): Position indices for each token, shape
-                (batch, seq_len). Defaults to None.
-            output_attentions (bool | None, optional): Whether to return attention weights.
-                Defaults to None.
-            output_hidden_states (bool | None, optional): Whether to return hidden states
-                from all layers. Defaults to None.
-            output_router_logits (bool | None, optional): Whether to return MoE router logits.
-                Defaults to None.
-            mode (RUNTIME_MODE_TYPES | None, optional): Runtime mode (train/decode).
-                Auto-detected if None. Defaults to None.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache | None, optional):
-                Cache with precomputed states for generation. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Metadata for cache management. Defaults to None.
-
-        Returns:
-            MoeModelOutput: Contains last_hidden_state, optional hidden_states, attentions,
-                past_key_values, and router_logits.
-
-        Raises:
-            ValueError: If both input_ids and inputs_embeds are provided or both are None.
-            AssertionError: If sequence_length exceeds max_position_embeddings.
-        """
+        if self.config.is_looped:
+            raise ValueError("Looped execution cannot be combined with attn_res_block_size (Attention Residuals).")
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError(
                 "You cannot specify both input_ids and inputs_embeds at the same time, and must specify either one"
             )
-
         if inputs_embeds is None:
             inputs_embeds = checkpoint_name(self.embed_tokens(input_ids.astype("i4")), "embeddings")
 
         sequence_length = inputs_embeds.shape[1]
+        assert sequence_length <= self.config.max_position_embeddings, (
+            f"Maximum Position Embedding Reached! "
+            f"(Expected <= {self.config.max_position_embeddings} got {sequence_length})"
+        )
         output_router_logits = (
             output_router_logits if output_router_logits is not None else self.config.output_router_logits
         )
@@ -1372,180 +720,77 @@ class KimiLinearModel(EasyDeLBaseModule):
         all_attentions = () if output_attentions else None
         all_hidden_states = () if output_hidden_states else None
 
-        assert sequence_length <= self.config.max_position_embeddings, (
-            f"Maximum Position Embedding Reached! "
-            f"(Expected <= {self.config.max_position_embeddings} got {sequence_length})"
-        )
-
         mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
+            mask_info=mask_info, input_ids=input_ids, inputs_embeds=inputs_embeds, attention_mask=attention_mask
         )
         if position_ids is None:
             position_ids = mask_info.q_position_ids
-
-        hidden_states = inputs_embeds
         if mode is None:
             mode = (
                 common_types.MODE_DECODE
                 if sequence_length == 1 and past_key_values is not None
                 else common_types.MODE_TRAIN
             )
-
         if past_key_values is None:
             past_key_values = HybridCache.init_empty(self.config.num_cache_layers)
 
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            inputs_embeds,
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-
         views = past_key_values.views if past_key_values is not None else None
-        has_cache_views = views is not None and any(v is not None for v in views)
-        needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-        # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
-        # Attention Residuals grow a per-block residual list as layers run, which lax.scan cannot carry either.
-        attn_res_block_size = self.config.attn_res_block_size
-        use_attn_res = attn_res_block_size is not None
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,
             output_attentions=output_attentions,
             cache_views=views,
-            extra=needs_trace_cache or bool(output_router_logits) or use_attn_res or self.config.is_looped,
+            extra=True,
         )
         cache_views = views if trace_layers else None
-        # Hoisted out of the loop body: the caching property must not be
-        # first materialized inside the lax.scan trace (tracer leak).
         frequencies = self.frequencies
 
-        if self.config.is_looped:
-            if use_attn_res:
-                raise ValueError("Looped execution cannot be combined with attn_res_block_size (Attention Residuals).")
-
-            def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
-                if shared_global_kv is not None or return_shared_kv:
-                    raise NotImplementedError(
-                        "KimiLinearModel does not support loop_kv_cache_mode='hybrid_sliding_window'; "
-                        "use loop_kv_cache_mode='separate'."
-                    )
-                return block(
-                    hidden_states=h,
-                    block_residuals=None,
+        def _layer_loop(block, carry):
+            hs, cv, all_hs, all_attn, all_rl, idx = carry
+            candidates = self._place_candidates_on_layer_stage(hs, int(idx))
+            if int(idx) % attn_res_block_size == 0:
+                block_residuals, hs = candidates, None
+            else:
+                block_residuals, hs = candidates[:-1], candidates[-1]
+            if output_hidden_states:
+                all_hs += (_attn_res_stream(block_residuals, hs),)
+            with self._layer_stage_context(idx, layers=self.layers):
+                layer_outputs = block(
+                    hidden_states=hs,
+                    block_residuals=block_residuals,
                     mask_info=mask_info,
                     position_ids=position_ids,
                     mode=mode,
-                    cache_view=cache_view,
+                    cache_view=self._layer_cache_view_at(cv, idx, enabled=trace_layers, cache=past_key_values),
                     cache_metadata=cache_metadata,
-                    output_attentions=bool(output_attentions),
-                    output_router_logits=bool(output_router_logits),
+                    output_attentions=output_attentions,
+                    output_router_logits=output_router_logits,
                     frequencies=frequencies,
                 )
-
-            hidden_states, all_hidden_states, all_attentions, all_router_logits = self._run_looped_layers(
-                layers=self.layers,
-                hidden_states=hidden_states,
-                step_fn=_loop_step,
-                mask_info=mask_info,
-                cache_views=cache_views,
-                past_key_values=past_key_values,
-                trace_layers=trace_layers,
-                can_scan=not needs_trace_cache,
-                scan_scope="text",
-                output_hidden_states=bool(output_hidden_states),
-                output_attentions=bool(output_attentions),
-                output_router_logits=bool(output_router_logits),
+            hs = self._mark_layer_stage_boundary(
+                (*block_residuals, layer_outputs.hidden_states), idx, layers=self.layers
             )
-        else:
-            if use_attn_res:
-                # Carry live residual candidates as a tuple of [B, S, H] tensors rather than
-                # re-stacking a 4-D [N, B, S, H] buffer on every layer. Block 0 is the embedding
-                # output; the layer index identifies whether the last entry is an open partial
-                # block, so no placeholder array is needed at block boundaries.
-                hidden_states = (hidden_states,)
-
-            def _layer_loop(block, carry):
-                """Body of the hybrid attention scan over Kimi-Linear layers.
-
-                Each ``block`` may be either an MLA full-attention or a KDA
-                linear-attention decoder layer; the per-layer cache view returned
-                by :meth:`_layer_cache_view_at` adapts to the layer kind via
-                :class:`HybridCache`. The leading carry item is either the hidden-state
-                tensor or a tuple of live residual-block tensors when Attention Residuals
-                are enabled (avoiding per-layer 4-D stacking while preserving eager and
-                compiled MPMD stage transfers). The other carry items are the cache
-                view ``cv``, optional ``all_hidden_states`` / ``all_attentions``
-                tuples, MoE router logits (when ``output_router_logits`` is
-                set), and the layer index. Returns the updated carry for the
-                next iteration.
-                """
-                hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx = carry
-                block_residuals = None
-                if use_attn_res:
-                    candidates = self._place_candidates_on_layer_stage(hidden_states, int(idx))
-                    if int(idx) % attn_res_block_size == 0:
-                        block_residuals, hidden_states = candidates, None
-                    else:
-                        block_residuals, hidden_states = candidates[:-1], candidates[-1]
-                if output_hidden_states:
-                    all_hidden_states += (
-                        _attn_res_stream(block_residuals, hidden_states) if use_attn_res else hidden_states,
-                    )
-
-                with self._layer_stage_context(idx, layers=self.layers):
-                    layer_outputs = block(
-                        hidden_states=hidden_states,
-                        block_residuals=block_residuals,
-                        mask_info=mask_info,
-                        position_ids=position_ids,
-                        mode=mode,
-                        cache_view=self._layer_cache_view_at(cv, idx, enabled=trace_layers, cache=past_key_values),
-                        cache_metadata=cache_metadata,
-                        output_attentions=output_attentions,
-                        output_router_logits=output_router_logits,
-                        frequencies=frequencies,
-                    )
-
-                if use_attn_res:
-                    # Freeze the partial block implicitly at a block boundary: the next layer then treats every
-                    # entry as completed. Otherwise it splits off the last entry as the still-open partial block.
-                    # Passing the tuple directly to ``_mark_layer_stage_boundary`` transfers every candidate
-                    # across compiled MPMD boundaries via ``sxstage_iter`` without 4-D stacking.
-                    hidden_states = (*block_residuals, layer_outputs.hidden_states)
-                    hidden_states = self._mark_layer_stage_boundary(hidden_states, idx, layers=self.layers)
-                else:
-                    hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
-
-                if output_attentions:
-                    all_attentions += (layer_outputs.attention_weight,)
-
-                cv = self._layer_cache_view_update(
-                    cv,
-                    idx,
-                    layer_outputs.cache_view,
-                    enabled=trace_layers,
-                    cache=past_key_values,
-                )
-
-                if output_router_logits and layer_outputs.router_logits is not None:
-                    all_router_logits += (layer_outputs.router_logits,)
-
-                return hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx + 1
-
-            hidden_states, _, all_hidden_states, all_attentions, all_router_logits, _ = self.layers.scan(
-                _layer_loop,
-                (hidden_states, cache_views, all_hidden_states, all_attentions, all_router_logits, 0),
-                trace=trace_layers,
-                **self._layer_scan_kwargs("text"),
+            if output_attentions:
+                all_attn += (layer_outputs.attention_weight,)
+            cv = self._layer_cache_view_update(
+                cv, idx, layer_outputs.cache_view, enabled=trace_layers, cache=past_key_values
             )
-        if use_attn_res:
-            # The model output is the full residual stream: every frozen block plus the open partial block.
-            hidden_states = _attn_res_stream(hidden_states, None)
-        hidden_states = checkpoint_name(self.norm(hidden_states), "model_output")
+            if output_router_logits and layer_outputs.router_logits is not None:
+                all_rl += (layer_outputs.router_logits,)
+            return hs, cv, all_hs, all_attn, all_rl, idx + 1
+
+        hidden_states, _, all_hidden_states, all_attentions, all_router_logits, _ = self.layers.scan(
+            _layer_loop,
+            ((hidden_states,), cache_views, all_hidden_states, all_attentions, all_router_logits, 0),
+            trace=trace_layers,
+            **self._layer_scan_kwargs("text"),
+        )
+        hidden_states = checkpoint_name(self.norm(_attn_res_stream(hidden_states, None)), "model_output")
         if output_hidden_states:
             all_hidden_states += (hidden_states,)
 
@@ -1557,65 +802,17 @@ class KimiLinearModel(EasyDeLBaseModule):
             router_logits=all_router_logits,
         )
 
-    def get_encoder(self):
-        """Return the encoder part of the model.
-
-        Raises:
-            NotImplementedError: This is a decoder-only model and does not have an encoder.
-        """
-        raise NotImplementedError("This is a decoder-only model and does not have an encoder.")
-
-    def get_decoder(self):
-        """Return the decoder part of the model.
-
-        Returns:
-            KimiLinearModel: The decoder (this model itself).
-        """
-        return self
-
-    def get_lm_head(self):
-        """Return the language model head.
-
-        Raises:
-            NotImplementedError: The base model does not have a language model head.
-        """
-        raise NotImplementedError("The base model does not have a language model head.")
-
-    def get_embedding(self):
-        """Return the token embedding layer.
-
-        Returns:
-            Embed: The token embedding layer.
-        """
-        return self.embed_tokens
-
 
 @register_module(TaskType.CAUSAL_LM, config=KimiLinearConfig, model_type="kimi_linear")
 class KimiLinearForCausalLM(BaseCausalLMModule[KimiLinearModel, KimiLinearConfig]):  # type: ignore
-    """Kimi Linear model with a causal language modeling head.
-
-    Extends the base KimiLinearModel with a linear output layer for
-    next-token prediction. Supports MoE auxiliary loss for load balancing.
-
-    This model is a hybrid transformer with causal attention masks
-    applied to perform autoregressive language generation, combining
-    efficient linear attention (KDA) with full attention (MLA).
-
-    Attributes:
-        config (KimiLinearConfig): Configuration for the model.
-        dtype (jnp.dtype): Data type for computations (default is jnp.bfloat16).
-        param_dtype (jnp.dtype): Data type for parameters (default is jnp.bfloat16).
-        precision: Precision setting for JAX operations.
-    """
+    """Kimi Linear model with a causal language modeling head."""
 
     _upgrade_legacy_native_state = _upgrade_legacy_kda_gate_state
-
     _task_type = TaskType.CAUSAL_LM
     _model_type = "kimi_linear"
     _config_class = KimiLinearConfig
 
     checkpoint_key_rules: ClassVar[KeyRuleSet] = KIMI_LINEAR_KEY_RULES
-
     fp32_param_patterns: ClassVar[tuple[str, ...]] = ("e_score_correction_bias",)
 
     def __init__(
@@ -1627,15 +824,6 @@ class KimiLinearForCausalLM(BaseCausalLMModule[KimiLinearModel, KimiLinearConfig
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Kimi Linear model for causal language modeling.
-
-        Args:
-            config (KimiLinearConfig): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
         super().__init__(
             config=config,
             base_model_class=KimiLinearModel,
@@ -1645,7 +833,6 @@ class KimiLinearForCausalLM(BaseCausalLMModule[KimiLinearModel, KimiLinearConfig
             precision=precision,
             rngs=rngs,
             lm_head_bias=False,
-            # Kimi configs usually carry no coefficient; default to 0.001.
             router_aux_loss_coef=getattr(config, "router_aux_loss_coef", 0.001),
         )
 
@@ -1664,41 +851,7 @@ class KimiLinearForCausalLM(BaseCausalLMModule[KimiLinearModel, KimiLinearConfig
         cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
         apply_lm_head: bool = True,
     ) -> MoeCausalLMOutput:
-        """Forward pass with language modeling head.
-
-        Processes inputs through the base model and applies the language modeling
-        head to produce next-token logits. Computes MoE auxiliary loss if enabled.
-
-        Args:
-            input_ids (Array | None, optional): Input token IDs of shape (batch, seq_len).
-                Must be provided if inputs_embeds is None.
-            inputs_embeds (Array | None, optional): Pre-computed input embeddings.
-                Defaults to None.
-            attention_mask (Array | None, optional): Boolean mask for padding tokens.
-                Defaults to None.
-            mask_info (MaskInfo | None, optional): Advanced mask information.
-                Defaults to None.
-            position_ids (Array | None, optional): Position indices for tokens.
-                Defaults to None.
-            output_attentions (bool | None, optional): Whether to return attention weights.
-                Defaults to None.
-            output_hidden_states (bool | None, optional): Whether to return hidden states.
-                Defaults to None.
-            output_router_logits (bool | None, optional): Whether to return router logits.
-                Defaults to None.
-            mode (RUNTIME_MODE_TYPES | None, optional): Runtime mode (train/decode).
-                Defaults to None.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache | None, optional):
-                Cache for generation. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Cache metadata. Defaults to None.
-            apply_lm_head (bool, optional): Whether to apply the LM head projection.
-                Defaults to True.
-
-        Returns:
-            MoeCausalLMOutput: Contains logits, optional hidden_states, attentions,
-                past_key_values, router_logits, and aux_loss.
-        """
+        """Forward pass with causal LM head and MoE auxiliary loss."""
         return self.forward_moe(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
@@ -1715,7 +868,6 @@ class KimiLinearForCausalLM(BaseCausalLMModule[KimiLinearModel, KimiLinearConfig
         )
 
     def _router_top_k(self) -> int:
-        """Kimi's config names the routing width ``num_experts_per_token``."""
         return self.config.num_experts_per_token
 
 

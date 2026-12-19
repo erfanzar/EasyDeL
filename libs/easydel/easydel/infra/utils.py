@@ -55,6 +55,15 @@ _ATTN_CHECKPOINT_NAME_PATTERN = re.compile(r"^attn_")
 _LMHEAD_CHECKPOINT_NAME_PATTERN = re.compile(r"^lm_head_")
 _MLP_CHECKPOINT_NAME_PATTERN = re.compile(r"^mlp_")
 
+_REGEX_EXCLUDE_POLICIES: dict[str, tuple[re.Pattern[str], ...]] = {
+    "mlp_notsaveable": (_MLP_CHECKPOINT_NAME_PATTERN,),
+    "attn_notsaveable": (_ATTN_CHECKPOINT_NAME_PATTERN,),
+    "mlp_attn_notsaveable": (_MLP_CHECKPOINT_NAME_PATTERN, _ATTN_CHECKPOINT_NAME_PATTERN),
+    "lmhead_notsaveable": (_LMHEAD_CHECKPOINT_NAME_PATTERN,),
+    "attn_lmhead_notsaveable": (_ATTN_CHECKPOINT_NAME_PATTERN, _LMHEAD_CHECKPOINT_NAME_PATTERN),
+    "mlp_lmhead_notsaveable": (_MLP_CHECKPOINT_NAME_PATTERN, _LMHEAD_CHECKPOINT_NAME_PATTERN),
+}
+
 
 def _select_checkpoint_names_by_regex(
     *,
@@ -64,9 +73,9 @@ def _select_checkpoint_names_by_regex(
     """Filter the registry of checkpoint target names by include/exclude regex."""
     names = [str(name) for name in GRADIENT_CHECKPOINT_TARGETS]
     if include_patterns:
-        names = [name for name in names if any(pattern.search(name) for pattern in include_patterns)]
+        names = [name for name in names if any(p.search(name) for p in include_patterns)]
     if exclude_patterns:
-        names = [name for name in names if not any(pattern.search(name) for pattern in exclude_patterns)]
+        names = [name for name in names if not any(p.search(name) for p in exclude_patterns)]
     if not names:
         raise ValueError("Regex-based checkpoint target selection resolved to an empty set.")
     return names
@@ -82,10 +91,6 @@ def relu2(x):
     return jnp.square(jax.nn.relu(x))
 
 
-# Registry of activation functions by name.
-#
-# Maps activation function names to their implementations.
-# Supports common activations used in neural networks.
 ACT2FN = {
     "gelu": partial(jax.nn.gelu, approximate=False),
     "relu": jax.nn.relu,
@@ -104,8 +109,6 @@ ACT2FN = {
 }
 
 ROPE_TYPES = tp.Literal["none", "linear", "dynamic", "yarn", "su", "llama3", "longrope"] | None
-
-
 with_sharding_constraint = with_sharding_constraint
 
 
@@ -116,8 +119,7 @@ def canonicalize_dtype(
 ) -> jax.numpy.dtype:
     """Canonicalize an optional dtype to a definitive JAX dtype."""
     if dtype is None:
-        args_filtered = [jax.numpy.asarray(x) for x in args if x is not None]
-        dtype = jax.numpy.result_type(*args_filtered)
+        dtype = jax.numpy.result_type(*(jax.numpy.asarray(x) for x in args if x is not None))
         if inexact and not jax.numpy.issubdtype(dtype, jax.numpy.inexact):
             dtype = jax.numpy.promote_types(jax.numpy.float32, dtype)
     if inexact and not jax.numpy.issubdtype(dtype, jax.numpy.inexact):
@@ -130,7 +132,7 @@ def get_gradient_checkpoint_policy(
     save_names: list[str] | None = None,
     exclude_names: list[str] | None = None,
 ) -> tp.Callable:
-    """Get a gradient checkpointing policy by name or create a custom one."""
+    """Resolve a gradient checkpointing policy by name or build a name-filtered policy."""
     if isinstance(name, EasyDeLGradientCheckPointers):
         name = name.value
 
@@ -138,55 +140,26 @@ def get_gradient_checkpoint_policy(
         if save_names is None:
             raise ValueError("save_names must be provided when using 'save_only_these_names' policy")
         return jax.checkpoint_policies.save_only_these_names(*save_names)
-
-    elif name == "mlp_notsaveable":
-        save_names = _select_checkpoint_names_by_regex(exclude_patterns=[_MLP_CHECKPOINT_NAME_PATTERN])
-        return jax.checkpoint_policies.save_only_these_names(*save_names)
-
-    elif name == "attn_notsaveable":
-        save_names = _select_checkpoint_names_by_regex(exclude_patterns=[_ATTN_CHECKPOINT_NAME_PATTERN])
-        return jax.checkpoint_policies.save_only_these_names(*save_names)
-
-    elif name == "mlp_attn_notsaveable":
-        save_names = _select_checkpoint_names_by_regex(
-            exclude_patterns=[_MLP_CHECKPOINT_NAME_PATTERN, _ATTN_CHECKPOINT_NAME_PATTERN]
+    if name in _REGEX_EXCLUDE_POLICIES:
+        return jax.checkpoint_policies.save_only_these_names(
+            *_select_checkpoint_names_by_regex(exclude_patterns=_REGEX_EXCLUDE_POLICIES[name])
         )
-        return jax.checkpoint_policies.save_only_these_names(*save_names)
-
-    elif name == "lmhead_notsaveable":
-        save_names = _select_checkpoint_names_by_regex(exclude_patterns=[_LMHEAD_CHECKPOINT_NAME_PATTERN])
-        return jax.checkpoint_policies.save_only_these_names(*save_names)
-
-    elif name == "attn_lmhead_notsaveable":
-        save_names = _select_checkpoint_names_by_regex(
-            exclude_patterns=[_ATTN_CHECKPOINT_NAME_PATTERN, _LMHEAD_CHECKPOINT_NAME_PATTERN]
-        )
-        return jax.checkpoint_policies.save_only_these_names(*save_names)
-
-    elif name == "mlp_lmhead_notsaveable":
-        save_names = _select_checkpoint_names_by_regex(
-            exclude_patterns=[_MLP_CHECKPOINT_NAME_PATTERN, _LMHEAD_CHECKPOINT_NAME_PATTERN]
-        )
-        return jax.checkpoint_policies.save_only_these_names(*save_names)
-
-    elif name in ["save_anything_except_these_names", "save_any_names_but_these"]:
+    if name in ("save_anything_except_these_names", "save_any_names_but_these"):
         if exclude_names is None:
             raise ValueError("exclude_names must be provided when using exclude-based policies")
         return jax.checkpoint_policies.save_any_names_but_these(*exclude_names)
 
-    gradients = dict(
-        everything_saveable=jax.checkpoint_policies.everything_saveable,
-        nothing_saveable=jax.checkpoint_policies.nothing_saveable,
-        dots_saveable=jax.checkpoint_policies.dots_saveable,
-        checkpoint_dots=jax.checkpoint_policies.checkpoint_dots,
-        dots_with_no_batch_dims_saveable=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
-        checkpoint_dots_with_no_batch_dims=jax.checkpoint_policies.checkpoint_dots_with_no_batch_dims,
-        save_from_both_policies=jax.checkpoint_policies.save_from_both_policies,
-    )
-
+    gradients = {
+        "everything_saveable": jax.checkpoint_policies.everything_saveable,
+        "nothing_saveable": jax.checkpoint_policies.nothing_saveable,
+        "dots_saveable": jax.checkpoint_policies.dots_saveable,
+        "checkpoint_dots": jax.checkpoint_policies.checkpoint_dots,
+        "dots_with_no_batch_dims_saveable": jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
+        "checkpoint_dots_with_no_batch_dims": jax.checkpoint_policies.checkpoint_dots_with_no_batch_dims,
+        "save_from_both_policies": jax.checkpoint_policies.save_from_both_policies,
+    }
     if name not in gradients:
         raise KeyError(f"Unknown checkpoint policy: {name}")
-
     return gradients[name]
 
 
@@ -198,46 +171,38 @@ def create_transformer_checkpoint_policy(
     save_embeddings: bool = False,
     custom_names: list[str] | None = None,
 ) -> tp.Callable:
-    """Create a checkpoint policy optimized for transformer models."""
-    names_to_save = []
-
-    if save_attention:
-        names_to_save.extend(["attn_query", "attn_key", "attn_value", "attn_output"])
-
-    if save_mlp:
-        names_to_save.extend(["mlp_gate", "mlp_up", "mlp_down", "mlp_output"])
-
-    if save_residuals:
-        names_to_save.extend(["residual"])
-
-    if save_layer_outputs:
-        names_to_save.extend(["layer_output"])
-
-    if save_embeddings:
-        names_to_save.extend(["embeddings", "model_output", "lm_head_output"])
-
+    """Create a checkpoint policy saving the selected transformer activation groups."""
+    names_to_save: list[str] = []
+    for enabled, group in (
+        (save_attention, ("attn_query", "attn_key", "attn_value", "attn_output")),
+        (save_mlp, ("mlp_gate", "mlp_up", "mlp_down", "mlp_output")),
+        (save_residuals, ("residual",)),
+        (save_layer_outputs, ("layer_output",)),
+        (save_embeddings, ("embeddings", "model_output", "lm_head_output")),
+    ):
+        if enabled:
+            names_to_save.extend(group)
     if custom_names:
         names_to_save.extend(custom_names)
-
-    if not names_to_save:
-        return jax.checkpoint_policies.nothing_saveable
-
-    return jax.checkpoint_policies.save_only_these_names(*names_to_save)
+    return (
+        jax.checkpoint_policies.save_only_these_names(*names_to_save)
+        if names_to_save
+        else jax.checkpoint_policies.nothing_saveable
+    )
 
 
 def add_start_docstrings(*docstr):
-    """Decorator factory that prepends docstring fragments to a function's ``__doc__``."""
+    """Decorator factory prepending docstring fragments to a function's ``__doc__``."""
 
     def docstring_decorator(fn):
-        """Concatenate the captured docstring snippets onto ``fn.__doc__``."""
-        fn.__doc__ = "".join(docstr) + (fn.__doc__ if fn.__doc__ is not None else "")
+        fn.__doc__ = "".join(docstr) + (fn.__doc__ or "")
         return fn
 
     return docstring_decorator
 
 
 def blockwise_ffn(remat_ffn: tp.Callable, inputs: jax.Array, chunk_size: int) -> jax.Array:
-    """Apply a feed-forward network block-wise to reduce memory usage."""
+    """Apply a feed-forward network in sequence chunks to bound peak activation memory."""
     try:
         seq_len = inputs.shape[1]
         if chunk_size <= 0:
@@ -267,9 +232,8 @@ def blockwise_ffn(remat_ffn: tp.Callable, inputs: jax.Array, chunk_size: int) ->
 
 
 def is_flatten(pytree: dict):
-    """Return whether *pytree* uses flat tuple-path keys instead of nested dicts."""
-    mpl = next(iter(pytree.keys()))
-    return isinstance(mpl, tuple)
+    """Return whether ``pytree`` uses flat tuple-path keys instead of nested dicts."""
+    return isinstance(next(iter(pytree.keys())), tuple)
 
 
 def apply_lora_to_layers(
@@ -281,24 +245,18 @@ def apply_lora_to_layers(
     verbose: bool = True,
     rngs: spx.Rngs | None = None,
 ) -> spx.Module:
-    """Wrap matching ``ParallelLinear`` modules with EasyDeL's LoRA adapter."""
+    """Wrap matching ``ParallelLinear`` modules with EasyDeL's :class:`eLoRA` adapter."""
     from easydel.utils.traversals import get_module_from_path, iter_module_search, set_module_from_path
 
     if not (lora_rank > 0):
         raise ValueError("lora_rank should be a positive value and higher than `0`.")
-    if lora_pattern is None:
-        lora_pattern = ".*"
-    if rngs is None:
-        rngs = spx.Rngs(0)
-    pattern = re.compile(lora_pattern)
+    pattern = re.compile(lora_pattern or ".*")
+    rngs = spx.Rngs(0) if rngs is None else rngs
+    matches = list(iter_module_search(model, ParallelLinear))
 
-    with tqdm(
-        total=len([p[0] for p in iter_module_search(model, ParallelLinear)]),
-        desc="Applying LoRA",
-        disable=not verbose,
-    ) as pbar:
-        for path, _ in iter_module_search(model, ParallelLinear):
-            if pattern.search(".".join([str(p) for p in path])):
+    with tqdm(total=len(matches), desc="Applying LoRA", disable=not verbose) as pbar:
+        for path, _ in matches:
+            if pattern.search(".".join(str(p) for p in path)):
                 base_module: ParallelLinear = get_module_from_path(model=model, path=path)
                 set_module_from_path(
                     model=model,
@@ -313,7 +271,6 @@ def apply_lora_to_layers(
                     ),
                 )
             pbar.update(1)
-
     return model
 
 
@@ -321,29 +278,25 @@ def split_lora_parameters(model: spx.Module) -> tp.Any:
     """Extract the ``lora_a`` / ``lora_b`` adapter weights from every LoRA layer."""
     from easydel.utils.traversals import get_module_from_path, iter_module_search
 
+    matches = list(iter_module_search(model, nn.LoRA))
     od = {}
-    with tqdm(
-        total=len([p[0] for p in iter_module_search(model, nn.LoRA)]),
-        desc="Split LoRA Params",
-    ) as pbar:
-        for path, _ in iter_module_search(model, nn.LoRA):
+    with tqdm(total=len(matches), desc="Split LoRA Params") as pbar:
+        for path, _ in matches:
             base_module: nn.LoRA = get_module_from_path(model=model, path=path)
-            od.update({path: {"lora_a": base_module.lora_a, "lora_b": base_module.lora_b}})
+            od[path] = {"lora_a": base_module.lora_a, "lora_b": base_module.lora_b}
             pbar.update(1)
     return unflatten_dict(od)
 
 
 def merge_lora_parameters(model: spx.Module, lora_tree: dict) -> spx.Module:
-    """Restore LoRA adapter weights from *lora_tree* back onto *model*."""
+    """Restore LoRA adapter weights from ``lora_tree`` back onto ``model``."""
     from easydel.utils.traversals import get_module_from_path, iter_module_search
 
     if not is_flatten(lora_tree):
         lora_tree = flatten_dict(lora_tree)
-    with tqdm(
-        total=len([p[0] for p in iter_module_search(model, nn.LoRA)]),
-        desc="Merge LoRA Params",
-    ) as pbar:
-        for path, _ in iter_module_search(model, nn.LoRA):
+    matches = list(iter_module_search(model, nn.LoRA))
+    with tqdm(total=len(matches), desc="Merge LoRA Params") as pbar:
+        for path, _ in matches:
             base_module: nn.LoRA = get_module_from_path(model=model, path=path)
             base_module.lora_b = lora_tree[(*path, "lora_b")]
             base_module.lora_a = lora_tree[(*path, "lora_a")]
@@ -351,73 +304,51 @@ def merge_lora_parameters(model: spx.Module, lora_tree: dict) -> spx.Module:
     return model
 
 
-def unwrap_lora_to_layers(
-    model: spx.Module,
-    /,
-    *,
-    verbose: bool = True,
-) -> spx.Module:
+def unwrap_lora_to_layers(model: spx.Module, /, *, verbose: bool = True) -> spx.Module:
     """Merge LoRA adapters into their base linear layers and drop the wrappers."""
     from easydel.utils.traversals import get_module_from_path, iter_module_search, set_module_from_path
 
-    lora_paths = [p[0] for p in iter_module_search(model, nn.LoRA)]
-    with tqdm(
-        total=len(lora_paths),
-        desc="Unwrapping LoRA Layers",
-        disable=not verbose,
-    ) as pbar:
-        for path, _ in iter_module_search(model, nn.LoRA):
+    matches = list(iter_module_search(model, nn.LoRA))
+    with tqdm(total=len(matches), desc="Unwrapping LoRA Layers", disable=not verbose) as pbar:
+        for path, _ in matches:
             base_module: nn.LoRA = get_module_from_path(model=model, path=path)
             with jax.default_matmul_precision("float32"):
                 delta = base_module.lora_a.value @ base_module.lora_b.value
                 if base_module.has_alpha:
-                    # Mirror the forward pass: ``nn.LoRA``/``eLoRA`` scale the
-                    # delta by ``alpha / rank``, so the merged weight must carry
-                    # the same factor to remain equivalent to the wrapped module.
                     delta = delta * base_module._scale(delta.dtype)
                 base_module.base_module.weight.value = base_module.base_module.weight.value + delta
             del base_module.lora_a, base_module.lora_b
-            set_module_from_path(
-                model=model,
-                path=path,
-                new_value=base_module.base_module,
-            )
+            set_module_from_path(model=model, path=path, new_value=base_module.base_module)
             pbar.update(1)
-
     return model
 
 
 def extract_static_parameters(module):
     """Resolve ``static_argnums`` for a module's ``forward`` / ``__call__``."""
-
-    # Predefined list of parameters to check for static status
-    target_params = [
+    target_params = {
         "causal_mask",
         "frequencies",
         "output_attentions",
         "output_hidden_states",
         "output_router_logits",
         "mode",
-    ]
-    obj = None
-    for candidate_name in ("forward", "__call__"):
-        candidate = getattr(module, candidate_name, None)
-        if isinstance(candidate, (types.FunctionType, types.MethodType)):
-            obj = candidate
-            break
-    if obj is not None:
-        static_args = ()
-        try:
-            # Avoid inspect.unwrap() here; decorated callables can have cyclic
-            # __wrapped__ chains in some runtimes (seen with remat wrappers).
-            signature = inspect.signature(obj, follow_wrapped=False)
-        except (TypeError, ValueError):
-            return static_args
-        for idx, (param_name, _param) in enumerate(signature.parameters.items()):
-            if param_name in target_params:
-                static_args += (idx,)
-        return static_args
-    return None
+    }
+    obj = next(
+        (
+            cand
+            for name in ("forward", "__call__")
+            if isinstance(cand := getattr(module, name, None), (types.FunctionType, types.MethodType))
+        ),
+        None,
+    )
+    if obj is None:
+        return None
+    try:
+        # Avoid inspect.unwrap() because remat wrappers can have cyclic __wrapped__ chains.
+        signature = inspect.signature(obj, follow_wrapped=False)
+    except (TypeError, ValueError):
+        return ()
+    return tuple(idx for idx, param_name in enumerate(signature.parameters) if param_name in target_params)
 
 
 M = tp.TypeVar("M", bound=spx.Module)
@@ -432,9 +363,7 @@ def auto_remat(  # pyright: ignore[reportOverlappingOverload]
     prevent_cse: bool = True,
     save_names: list[str] | None = None,
     exclude_names: list[str] | None = None,
-) -> type[M]:
-    """Single-module overload: see :func:`auto_remat` for full documentation."""
-    ...
+) -> type[M]: ...
 
 
 @tp.overload
@@ -447,9 +376,7 @@ def auto_remat(
     prevent_cse: bool = True,
     save_names: list[str] | None = None,
     exclude_names: list[str] | None = None,
-) -> tuple[type[M], type[M]]:
-    """Two-module overload: see :func:`auto_remat` for full documentation."""
-    ...
+) -> tuple[type[M], type[M]]: ...
 
 
 @tp.overload
@@ -459,9 +386,7 @@ def auto_remat(
     prevent_cse: bool = True,
     save_names: list[str] | None = None,
     exclude_names: list[str] | None = None,
-) -> tuple[type[M], ...]:
-    """Variadic overload: see :func:`auto_remat` for full documentation."""
-    ...
+) -> tuple[type[M], ...]: ...
 
 
 def auto_remat(
@@ -471,364 +396,205 @@ def auto_remat(
     save_names: list[str] | None = None,
     exclude_names: list[str] | None = None,
 ) -> type[M] | tuple[type[M], ...]:
-    """Apply gradient checkpointing (rematerialization) to module(s)."""
-    if policy == EasyDeLGradientCheckPointers.NONE or policy in ["", "none"]:
-        if len(modules) == 1:
-            return modules[0]
-        return modules
+    """Apply gradient checkpointing (rematerialization) to one or more ``spx.Module`` subclasses."""
+    if policy == EasyDeLGradientCheckPointers.NONE or policy in ("", "none"):
+        return modules[0] if len(modules) == 1 else modules
     if isinstance(policy, (str, EasyDeLGradientCheckPointers)):
         policy = get_gradient_checkpoint_policy(policy, save_names, exclude_names)
     elif not callable(policy):
         raise ValueError(f"Invalid policy type: {type(policy)}")
 
-    outs = ()
+    outs: list[type[M]] = []
     for module in modules:
         assert issubclass(module, spx.Module)
-        if getattr(module.forward, "_easydel_auto_remat_wrapped", False):
-            outs += (module,)
-            continue
-
-        static_argnums = extract_static_parameters(module=module)
-        if static_argnums is None:
-            static_argnums = ()
-
-        rematted_forward = spx.remat(
-            fn=module.forward,
-            prevent_cse=prevent_cse,
-            policy=policy,
-            mutable=["rng"],
-        )
-        setattr(rematted_forward, "_easydel_auto_remat_wrapped", True)  # noqa
-        module.forward = rematted_forward
-
-        outs += (module,)
-
-    if len(outs) == 1:
-        return outs[0]
-    return outs
+        if not getattr(module.forward, "_easydel_auto_remat_wrapped", False):
+            extract_static_parameters(module=module)
+            rematted_forward = spx.remat(fn=module.forward, prevent_cse=prevent_cse, policy=policy, mutable=["rng"])
+            setattr(rematted_forward, "_easydel_auto_remat_wrapped", True)  # noqa: B010
+            module.forward = rematted_forward
+        outs.append(module)
+    return outs[0] if len(outs) == 1 else tuple(outs)
 
 
-# Main FLOP counting function
+_ZERO_FLOP_PRIMITIVES = frozenset(
+    {
+        "broadcast_in_dim",
+        "reshape",
+        "transpose",
+        "slice",
+        "gather",
+        "concatenate",
+        "convert_element_type",
+        "dynamic_slice",
+        "pad",
+        "pjit",
+        "shard_map",
+        "sharding_constraint",
+        "iota",
+        "random_fold_in",
+        "custom_vjp_call_jaxpr",
+        "custom_vjp_call",
+        "stop_gradient",
+        "squeeze",
+        "copy",
+        "split",
+        "remat2",
+        "random_seed",
+        "random_unwrap",
+        "random_wrap",
+        "random_split",
+        "random_bits",
+        "bitcast_convert_type",
+    }
+)
+_BINARY_FLOP_MULT: dict[str, int] = {
+    **dict.fromkeys(
+        ("mul", "add", "sub", "div", "gt", "lt", "ge", "le", "ne", "eq", "and", "or", "shift_right_logical", "add_any"),
+        1,
+    ),
+    "rem": 2,
+}
+_UNARY_FLOP_MULT: dict[str, int] = {
+    "neg": 1,
+    "abs": 1,
+    "square": 1,
+    "exp": 4,
+    "logistic": 4,
+    "sqrt": 4,
+    "sin": 5,
+    "cos": 5,
+    "log": 6,
+    "log1p": 6,
+    "rsqrt": 6,
+    "tanh": 7,
+    "erf_inv": 15,
+}
+_UNARY_OR_BINARY_FLOP_MULT: dict[str, int] = {"max": 1, "min": 1, "pow": 8}
+_SELF_RECURSING_PRIMITIVES = frozenset({"scan", "cond"})
+
+
 def count_flop_jaxpr(jaxpr) -> int:
     """Estimate the FLOP count of a JAX ``Jaxpr`` by traversing its equations."""
 
-    def get_shape_size(shape) -> int:
-        """Calculate total size of an array shape."""
+    def _shape_size(shape) -> int:
         return int(np.prod(shape)) if shape else 1
 
-    def compute_binary_op_flops(eqn) -> int:
-        """Generic FLOP counter for binary operations with broadcasting."""
-        shape0 = eqn.invars[0].aval.shape
-        shape1 = eqn.invars[1].aval.shape
-        output_shape = np.broadcast_shapes(shape0, shape1)
-        return get_shape_size(output_shape)
+    def _binary_flops(eqn) -> int:
+        return _shape_size(np.broadcast_shapes(eqn.invars[0].aval.shape, eqn.invars[1].aval.shape))
 
-    def compute_unary_op_flops(eqn) -> int:
-        """FLOP counter for unary operations."""
-        shape = eqn.invars[0].aval.shape
-        return get_shape_size(shape)
+    def _unary_flops(eqn) -> int:
+        return _shape_size(eqn.invars[0].aval.shape)
 
-    def compute_dot_general_flops(eqn) -> int:
-        """Compute FLOPs for dot_general operation."""
+    def _dot_general_flops(eqn) -> int:
         shapes = [var.aval.shape for var in eqn.invars]
-        if len(shapes) != 2:
+        dimension_numbers = eqn.params.get("dimension_numbers")
+        if len(shapes) != 2 or not dimension_numbers:
             return 0
-
-        dimension_numbers = eqn.params.get("dimension_numbers", None)
-        if not dimension_numbers:
-            return 0
-
         (lhs_contract, rhs_contract), (lhs_batch, rhs_batch) = dimension_numbers
-
         contracting_size = np.prod([shapes[0][d] for d in lhs_contract])
-
         batch_size = np.prod([shapes[0][d] for d in lhs_batch])
-        lhs_remaining = [d for i, d in enumerate(shapes[0]) if i not in lhs_contract and i not in lhs_batch]
-        rhs_remaining = [d for i, d in enumerate(shapes[1]) if i not in rhs_contract and i not in rhs_batch]
-        out_size = batch_size * np.prod(lhs_remaining) * np.prod(rhs_remaining)
+        lhs_rem = [d for i, d in enumerate(shapes[0]) if i not in lhs_contract and i not in lhs_batch]
+        rhs_rem = [d for i, d in enumerate(shapes[1]) if i not in rhs_contract and i not in rhs_batch]
+        return int(batch_size * np.prod(lhs_rem) * np.prod(rhs_rem) * (2 * contracting_size - 1))
 
-        # Each output element requires 2*contracting_size - 1 operations
-        return int(out_size * (2 * contracting_size - 1))
-
-    def compute_conv_flops(eqn) -> int:
-        """Compute FLOPs for convolution operation."""
-        rhs_shape = eqn.invars[1].aval.shape
-
-        dimension_numbers = eqn.params.get("dimension_numbers", None)
+    def _conv_flops(eqn) -> int:
+        dimension_numbers = eqn.params.get("dimension_numbers")
         if not dimension_numbers:
             return 0
-
-        # ``ConvDimensionNumbers`` stores integer dimension positions:
-        # lhs_spec = (batch, feature, *spatial), rhs_spec = (out_feature, in_feature, *spatial),
-        # out_spec = (batch, feature, *spatial).
+        rhs_shape = eqn.invars[1].aval.shape
         _lhs_spec, rhs_spec, out_spec = dimension_numbers
         out_shape = eqn.outvars[0].aval.shape
+        out_spatial = int(np.prod([out_shape[d] for d in out_spec[2:]])) if out_spec[2:] else 1
+        kernel_size = int(np.prod([rhs_shape[d] for d in rhs_spec[2:]])) if rhs_spec[2:] else 1
+        return int(
+            (2 * kernel_size * rhs_shape[rhs_spec[1]] - 1)
+            * out_shape[out_spec[0]]
+            * out_spatial
+            * out_shape[out_spec[1]]
+        )
 
-        batch_size = out_shape[out_spec[0]]
-        out_channels = out_shape[out_spec[1]]
-        # The kernel's input-feature dim is already divided by ``feature_group_count``.
-        in_channels_per_group = rhs_shape[rhs_spec[1]]
-
-        out_spatial_size = 1
-        for d in out_spec[2:]:
-            out_spatial_size *= out_shape[d]
-        kernel_size = 1
-        for d in rhs_spec[2:]:
-            kernel_size *= rhs_shape[d]
-
-        ops_per_point = 2 * kernel_size * in_channels_per_group - 1
-        total_points = batch_size * out_spatial_size * out_channels
-
-        return int(ops_per_point * total_points)
-
-    def compute_reduce_flops(eqn) -> int:
-        """Compute FLOPs for reduction operations."""
+    def _reduce_flops(eqn) -> int:
         shape = eqn.invars[0].aval.shape
         reduced_axes = eqn.params.get("axes", ())
-
         if not reduced_axes:
             return 0
-
         reduced_size = np.prod([shape[ax] for ax in reduced_axes])
-        remaining_shape = [s for i, s in enumerate(shape) if i not in reduced_axes]
-        remaining_size = np.prod(remaining_shape) if remaining_shape else 1
+        rem_shape = [s for i, s in enumerate(shape) if i not in reduced_axes]
+        return int((np.prod(rem_shape) if rem_shape else 1) * (reduced_size - 1))
 
-        return int(remaining_size * (reduced_size - 1))
+    def _attention_flops(eqn) -> int:
+        batch, q_len, num_heads, head_dim = eqn.invars[0].aval.shape
+        kv_len = eqn.invars[1].aval.shape[1]
+        return (
+            batch * num_heads * q_len * kv_len * (2 * head_dim - 1)
+            + batch * num_heads * q_len * (2 * kv_len)
+            + batch * num_heads * q_len * head_dim * (2 * kv_len - 1)
+        )
 
-    def compute_attention_flops(eqn) -> int:
-        """Compute FLOPs for attention operation."""
-        q_shape = eqn.invars[0].aval.shape
-        k_shape = eqn.invars[1].aval.shape
+    def _scan_flops(eqn) -> int:
+        scan_jaxpr = eqn.params.get("jaxpr")
+        return count_flop_jaxpr(scan_jaxpr) * int(eqn.params.get("length", 1)) if scan_jaxpr is not None else 0
 
-        batch, q_len, num_heads, head_dim = q_shape
-        _, kv_len, _, _ = k_shape
+    def _cond_flops(eqn) -> int:
+        branches = eqn.params.get("branches") or tuple(
+            b for b in (eqn.params.get("true_jaxpr"), eqn.params.get("false_jaxpr")) if b is not None
+        )
+        return sum(count_flop_jaxpr(branch) for branch in branches) // len(branches) if branches else 0
 
-        qk_flops = batch * num_heads * q_len * kv_len * (2 * head_dim - 1)
-        softmax_flops = batch * num_heads * q_len * (kv_len + (kv_len - 1) + 1)
-        av_flops = batch * num_heads * q_len * head_dim * (2 * kv_len - 1)
-
-        return qk_flops + softmax_flops + av_flops
-
-    def count_scan_flops(eqn) -> int:
-        """Count FLOPs in a scan operation (body FLOPs times the static trip count)."""
-        scan_jaxpr = eqn.params.get("jaxpr", None)
-        if scan_jaxpr is not None:
-            body_flops = count_flop_jaxpr(scan_jaxpr)
-            length = int(eqn.params.get("length", 1))
-            return body_flops * length
-        return 0
-
-    def count_cond_flops(eqn) -> int:
-        """Count FLOPs in a conditional operation (mean over the branches)."""
-        branches = eqn.params.get("branches", None)
-        if branches is None:
-            branches = tuple(
-                branch for branch in (eqn.params.get("true_jaxpr"), eqn.params.get("false_jaxpr")) if branch is not None
-            )
-        if not branches:
-            return 0
-        return sum(count_flop_jaxpr(branch) for branch in branches) // len(branches)
-
-    def get_scatter_flops(eqn) -> int:
-        """Count FLOPs in a scatter operation."""
-        updates_shape = eqn.invars[2].aval.shape
-        return get_shape_size(updates_shape)
-
-    def compute_select_n_flops(eqn) -> int:
-        """Compute FLOPs for select_n operation."""
-        pred_shape = eqn.invars[0].aval.shape
-        return get_shape_size(pred_shape)
-
-    def compute_cumsum_flops(eqn) -> int:
-        """Compute FLOPs for cumulative sum."""
-        shape = eqn.invars[0].aval.shape
-        axis = eqn.params.get("axis", 0)
-        # Each element adds to the previous sum
-        return get_shape_size(shape) - shape[axis]
-
-    def compute_max_flops(eqn) -> int:
-        """Compute FLOPs for max operation."""
-        if len(eqn.invars) == 2:
-            return compute_binary_op_flops(eqn)
-        return compute_unary_op_flops(eqn)
-
-    def compute_pow_flops(eqn) -> int:
-        """Compute FLOPs for power operation."""
-        if len(eqn.invars) == 2:
-            shape0 = eqn.invars[0].aval.shape
-            shape1 = eqn.invars[1].aval.shape
-            output_shape = np.broadcast_shapes(shape0, shape1)
-            return 8 * get_shape_size(output_shape)  # Power is expensive
-        return 8 * get_shape_size(eqn.invars[0].aval.shape)
-
-    def compute_integer_pow_flops(eqn) -> int:
-        """Compute FLOPs for integer power."""
-        shape = eqn.invars[0].aval.shape
-        power = eqn.params.get("y", 2)
-        return (power - 1) * get_shape_size(shape)
-
-    def compute_and_flops(eqn) -> int:
-        """Compute FLOPs for logical and operation."""
-        return compute_binary_op_flops(eqn)
-
-    def count_custom_vjp_flops(eqn) -> int:
-        """Custom-VJP calls contribute nothing themselves; the generic sub-jaxpr recursion counts the body once."""
-        return 0
-
-    def compute_sqrt_flops(eqn) -> int:
-        """Compute FLOPs for square root operation."""
-        # Square root is typically more expensive than basic operations
-        return 4 * compute_unary_op_flops(eqn)
-
-    def compute_argmax_flops(eqn) -> int:
-        """Compute FLOPs for argmax operation."""
+    def _argmax_flops(eqn) -> int:
         shape = eqn.invars[0].aval.shape
         axis = eqn.params.get("axes", (0,))[0]
-        # For each output element, we need to compare n-1 elements where n is the size of the reduction axis
-        remaining_size = get_shape_size(shape) // shape[axis]
-        return remaining_size * (shape[axis] - 1)
+        return (_shape_size(shape) // shape[axis]) * (shape[axis] - 1)
 
-    def compute_min_flops(eqn) -> int:
-        """Compute FLOPs for min operation."""
-        if len(eqn.invars) == 2:
-            return compute_binary_op_flops(eqn)
-        return compute_unary_op_flops(eqn)
-
-    def compute_rem_flops(eqn) -> int:
-        """Compute FLOPs for remainder operation."""
-        # Remainder typically involves division and multiplication
-        return 2 * compute_binary_op_flops(eqn)
-
-    def compute_square_flops(eqn) -> int:
-        """Compute FLOPs for square operation (x * x)."""
-        # Square is a single multiplication of a number by itself
-        shape = eqn.invars[0].aval.shape
-        return get_shape_size(shape)
-
-    def compute_triangular_solve_flops(eqn) -> int:
-        """Compute FLOPs for triangular solve operation."""
-        # For a triangular solve with a matrix of size n x n,
-        # each row/column requires n^2/2 multiply-adds
+    def _triangular_solve_flops(eqn) -> int:
         matrix_shape = eqn.invars[0].aval.shape
-        n = matrix_shape[-1]  # Size of the last dimension
-        batch_dims = matrix_shape[:-2]
-        batch_size = np.prod(batch_dims) if batch_dims else 1
+        n = matrix_shape[-1]
+        batch_size = np.prod(matrix_shape[:-2]) if matrix_shape[:-2] else 1
         return batch_size * n * (n + 1) * (2 * n + 1) // 6
 
-    def compute_erf_inv_flops(eqn) -> int:
-        """Compute FLOPs for inverse error function."""
-        # erf_inv is computationally expensive, typically implemented
-        # as a series expansion or numerical approximation
-        return 15 * compute_unary_op_flops(eqn)
-
-    def compute_or_flops(eqn) -> int:
-        """Compute FLOPs for logical or operation."""
-        return compute_binary_op_flops(eqn)
-
-    def compute_shift_right_logical_flops(eqn) -> int:
-        """Compute FLOPs for logical right shift."""
-        return compute_binary_op_flops(eqn)
-
-    # Dictionary mapping primitives to their FLOP counting functions
-    primitive_flops: dict[str, tp.Callable] = {
-        "mul": compute_binary_op_flops,
-        "add": compute_binary_op_flops,
-        "sub": compute_binary_op_flops,
-        "div": compute_binary_op_flops,
-        "gt": compute_binary_op_flops,
-        "lt": compute_binary_op_flops,
-        "ge": compute_binary_op_flops,
-        "le": compute_binary_op_flops,
-        "ne": compute_binary_op_flops,
-        "eq": compute_binary_op_flops,
-        "neg": compute_unary_op_flops,
-        "sin": lambda eqn: 5 * compute_unary_op_flops(eqn),
-        "cos": lambda eqn: 5 * compute_unary_op_flops(eqn),
-        "exp": lambda eqn: 4 * compute_unary_op_flops(eqn),
-        "log": lambda eqn: 6 * compute_unary_op_flops(eqn),
-        "log1p": lambda eqn: 6 * compute_unary_op_flops(eqn),
-        "tanh": lambda eqn: 7 * compute_unary_op_flops(eqn),
-        "rsqrt": lambda eqn: 6 * compute_unary_op_flops(eqn),
-        "dot_general": compute_dot_general_flops,
-        "conv_general_dilated": compute_conv_flops,
-        "reduce_sum": compute_reduce_flops,
-        "reduce_max": compute_reduce_flops,
-        "reduce_min": compute_reduce_flops,
-        "scatter-add": get_scatter_flops,
-        "scan": count_scan_flops,
-        "cond": count_cond_flops,
-        # Memory operations (0 FLOPs)
-        "broadcast_in_dim": lambda eqn: 0,
-        "reshape": lambda eqn: 0,
-        "transpose": lambda eqn: 0,
-        "slice": lambda eqn: 0,
-        "gather": lambda eqn: 0,
-        "concatenate": lambda eqn: 0,
-        "convert_element_type": lambda eqn: 0,
-        "dynamic_slice": lambda eqn: 0,
-        "pad": lambda eqn: 0,
-        # Parallel/Sharding operations (0 FLOPs)
-        "pjit": lambda eqn: 0,
-        "shard_map": lambda eqn: 0,
-        "sharding_constraint": lambda eqn: 0,
-        "dot_product_attention_fwd_wrapper": compute_attention_flops,
-        "select_n": compute_select_n_flops,
-        "cumsum": compute_cumsum_flops,
-        "max": compute_max_flops,
-        "iota": lambda eqn: 0,  # Memory operation, no FLOPs
-        "pow": compute_pow_flops,
-        "integer_pow": compute_integer_pow_flops,
-        "and": compute_and_flops,
-        "random_fold_in": lambda eqn: 0,  # Random number generation, no FLOPs
-        "custom_vjp_call_jaxpr": count_custom_vjp_flops,
-        "custom_vjp_call": count_custom_vjp_flops,
-        "logistic": lambda eqn: 4 * compute_unary_op_flops(eqn),  # sigmoid function
-        # No-op operations (0 FLOPs)
-        "stop_gradient": lambda eqn: 0,  # Just passes through the value
-        "squeeze": lambda eqn: 0,  # Reshapes data, no computation
-        "copy": lambda eqn: 0,  # Memory operation only
-        "split": lambda eqn: 0,
-        "remat2": lambda eqn: 0,
-        "random_seed": lambda eqn: 0,
-        "random_unwrap": lambda eqn: 0,
-        "random_wrap": lambda eqn: 0,
-        "random_split": lambda eqn: 0,
-        "random_bits": lambda eqn: 0,
-        # Bitwise and type conversion operations
-        "shift_right_logical": compute_shift_right_logical_flops,
-        "or": compute_or_flops,
-        "bitcast_convert_type": lambda eqn: 0,  # Type conversion, no computation
-        "abs": compute_unary_op_flops,  # Single comparison/selection per element
-        "erf_inv": compute_erf_inv_flops,  # Inverse error function
-        "triangular_solve": compute_triangular_solve_flops,
-        "square": compute_square_flops,
-        "sqrt": compute_sqrt_flops,
-        "argmax": compute_argmax_flops,
-        "add_any": compute_binary_op_flops,  # Similar to regular add
-        "min": compute_min_flops,
-        "rem": compute_rem_flops,
+    special_flops: dict[str, tp.Callable] = {
+        "dot_general": _dot_general_flops,
+        "conv_general_dilated": _conv_flops,
+        "reduce_sum": _reduce_flops,
+        "reduce_max": _reduce_flops,
+        "reduce_min": _reduce_flops,
+        "scatter-add": lambda eqn: _shape_size(eqn.invars[2].aval.shape),
+        "scan": _scan_flops,
+        "cond": _cond_flops,
+        "dot_product_attention_fwd_wrapper": _attention_flops,
+        "select_n": _unary_flops,
+        "cumsum": lambda eqn: (
+            _shape_size(eqn.invars[0].aval.shape) - eqn.invars[0].aval.shape[eqn.params.get("axis", 0)]
+        ),
+        "integer_pow": lambda eqn: (eqn.params.get("y", 2) - 1) * _unary_flops(eqn),
+        "argmax": _argmax_flops,
+        "triangular_solve": _triangular_solve_flops,
     }
-
-    # Primitives whose handler already accounts for their sub-jaxprs; the generic recursion below must
-    # not visit those bodies again (it would double count them, and miss the scan trip count).
-    self_recursing_primitives = frozenset({"scan", "cond"})
 
     flops = 0
 
-    def visit_jaxpr(jaxpr):
-        """Walk a jaxpr and accumulate FLOP estimates into the outer scope."""
+    def visit_jaxpr(sub):
         nonlocal flops
-        for eqn in jaxpr.eqns:
-            primitive_name = eqn.primitive.name
-            if primitive_name in primitive_flops:
-                flops += primitive_flops[primitive_name](eqn)
+        for eqn in sub.eqns:
+            name = eqn.primitive.name
+            if name in _ZERO_FLOP_PRIMITIVES:
+                pass
+            elif name in _BINARY_FLOP_MULT:
+                flops += _BINARY_FLOP_MULT[name] * _binary_flops(eqn)
+            elif name in _UNARY_FLOP_MULT:
+                flops += _UNARY_FLOP_MULT[name] * _unary_flops(eqn)
+            elif name in _UNARY_OR_BINARY_FLOP_MULT:
+                flops += _UNARY_OR_BINARY_FLOP_MULT[name] * (
+                    _binary_flops(eqn) if len(eqn.invars) == 2 else _unary_flops(eqn)
+                )
+            elif name in special_flops:
+                flops += special_flops[name](eqn)
             else:
-                warnings.warn(f"Unhandled primitive {primitive_name}", stacklevel=1)
+                warnings.warn(f"Unhandled primitive {name}", stacklevel=1)
 
-            if primitive_name in self_recursing_primitives:
-                continue
-            for subjaxpr in jaxprs_in_params(eqn.params):
-                visit_jaxpr(subjaxpr)
+            if name not in _SELF_RECURSING_PRIMITIVES:
+                for subjaxpr in jaxprs_in_params(eqn.params):
+                    visit_jaxpr(subjaxpr)
 
     visit_jaxpr(jaxpr)
     return flops
@@ -838,47 +604,42 @@ class CompilationTracker:
     """Tracks XLA compilation and FLOP counts across function calls."""
 
     def __init__(self):
-        """Initialize the tracker in a not-yet-traced state."""
         self.first_time = True
         self.cached_flops = 0
         self.functions = None
 
+    @staticmethod
+    def _sum_executable_flops(executables) -> int:
+        total = 0
+        for cm in executables:
+            try:
+                total += cm.cost_analysis()["flops"]
+            except Exception:
+                pass
+        return total
+
     @property
     def online_flops(self):
         """Sum FLOPs across the currently tracked executables."""
-        if self.functions is None:
-            return 0
-        cached_flops = 0
-        for cm in self.functions:
-            try:
-                cached_flops += cm.cost_analysis()["flops"]
-            except Exception:
-                ...
-        return cached_flops
+        return 0 if self.functions is None else self._sum_executable_flops(self.functions)
 
     @contextmanager
     def trace_compilation(self):
         """Capture executables compiled inside the ``with`` block."""
-        if self.first_time:
-            before = set(jax.extend.backend.get_backend().live_executables())
+        if not self.first_time:
             yield
-            after = set(jax.extend.backend.get_backend().live_executables())
-            new = after - before
-            if new:
-                cmpf = list(new)
-                self.functions = cmpf
-                for cm in cmpf:
-                    try:
-                        self.cached_flops += cm.cost_analysis()["flops"]
-                    except Exception:
-                        ...
-            self.first_time = False
-        else:
-            yield
+            return
+        before = set(jax.extend.backend.get_backend().live_executables())
+        yield
+        new = set(jax.extend.backend.get_backend().live_executables()) - before
+        if new:
+            self.functions = list(new)
+            self.cached_flops += self._sum_executable_flops(self.functions)
+        self.first_time = False
 
 
 class ActivationType(StrEnum):
-    """Enumeration of activation functions recognized by FLOP estimators."""
+    """Activation functions recognized by analytical FLOP estimators."""
 
     GELU = "gelu"
     RELU = "relu"
@@ -895,26 +656,26 @@ class ActivationType(StrEnum):
     QUICK_GELU = "quick_gelu"
 
 
+_ACTIVATION_FLOPS_PER_ELEM: dict[ActivationType, int] = {
+    ActivationType.GELU: 8,
+    ActivationType.GELU_NEW: 8,
+    ActivationType.GELU_PYTORCH_TANH: 8,
+    ActivationType.RELU: 1,
+    ActivationType.SILU: 4,
+    ActivationType.SWISH: 4,
+    ActivationType.TANH: 5,
+    ActivationType.SIGMOID: 4,
+    ActivationType.LEAKY_RELU: 2,
+    ActivationType.GLU: 5,
+    ActivationType.ELU: 2,
+    ActivationType.SOFTMAX: 5,
+    ActivationType.QUICK_GELU: 2,
+}
+
+
 def flop_activation(activation_type: ActivationType, dim: int) -> float:
     """Estimate FLOPs for applying an activation across ``dim`` elements."""
-
-    # FLOPs per element for different activation functions
-    flops_per_element = {
-        ActivationType.GELU: 8,  # Approximation with several operations
-        ActivationType.GELU_NEW: 8,  # Approximation with tanh
-        ActivationType.GELU_PYTORCH_TANH: 8,  # Similar to GELU_NEW
-        ActivationType.RELU: 1,  # Just a max operation
-        ActivationType.SILU: 4,  # x * sigmoid(x) - sigmoid + multiplication
-        ActivationType.SWISH: 4,  # Same as SILU
-        ActivationType.TANH: 5,  # Approximation of tanh
-        ActivationType.SIGMOID: 4,  # Approximation of sigmoid
-        ActivationType.LEAKY_RELU: 2,  # Comparison + multiplication for negative slope
-        ActivationType.GLU: 5,  # Gated operation - sigmoid + multiplication
-        ActivationType.ELU: 2,  # Comparison + exp for negative values
-        ActivationType.SOFTMAX: 5,  # Similar cost as sigmoid + normalization
-        ActivationType.QUICK_GELU: 2,  # Simple approximation x * sigmoid(1.702 * x)
-    }
-    return flops_per_element.get(activation_type, 1) * dim
+    return _ACTIVATION_FLOPS_PER_ELEM.get(activation_type, 1) * dim
 
 
 class AttnMaskType(StrEnum):
@@ -957,25 +718,21 @@ class AttnMaskType(StrEnum):
             "heavily_compressed_attention",
         ):
             return AttnMaskType.SLIDING
-        elif hf_type in (
+        if hf_type in (
             "full_attention",
             "linear_attention",
             "kda_linear_attention",
             "hybrid",
             "parallel_hybrid",
             "qwen_sparse_attention",
-            "indexed_attention",  # transformers>=5.18 name for indexer (DSA/QSA) layers
+            "indexed_attention",
             "conv",
             "moe",
         ):
-            # eSurge cache grouping is page-table based; linear attention, conv,
-            # pure MoE, and parallel hybrid layers (attention+SSM) are treated as
-            # full-attention groups for scheduler compatibility.
             return AttnMaskType.FULL
-        elif hf_type in ("chunk_attention", "chunked_attention", "window_attention"):
+        if hf_type in ("chunk_attention", "chunked_attention", "window_attention"):
             return AttnMaskType.CHUNK
-        else:
-            raise ValueError(f"`hf_type` {hf_type} is not available")
+        raise ValueError(f"`hf_type` {hf_type} is not available")
 
 
 @auto_pytree
@@ -994,16 +751,15 @@ from easydel.infra.factory import TaskType  # noqa: E402
 
 @dataclass
 class FlopCalcConfig:
-    """Configuration for calculating FLOPs in transformer models."""
+    """Configuration for analytical FLOP estimation in transformer models."""
 
-    # Core transformer body: for decoder-only and encoder-only models
     hidden_dim: int
     intermediate_dim: int
-    num_layers: int  # number of decoder (or encoder-only) layers
+    num_layers: int
     num_heads: int
     kv_heads: int
     head_dim: int
-    seq_len: int  # decoder (or encoder-only) sequence length
+    seq_len: int
 
     enc_num_layers: int = 0
     enc_seq_len: int = 0
@@ -1023,7 +779,6 @@ class FlopCalcConfig:
     vocab_size: int = 0
     num_labels: int = 0
 
-    # Vision tower (patch transformer)
     vision_hidden_dim: int = 0
     vision_intermediate_dim: int = 0
     vision_num_layers: int = 0
@@ -1048,16 +803,11 @@ def flop_attention(
     seq_len: int,
 ) -> float:
     """Estimate per-token FLOPs for a multi-head self-attention block."""
-    if head_dim is None:
-        head_dim = hidden_dim // num_heads
+    head_dim = hidden_dim // num_heads if head_dim is None else head_dim
     qkv_proj = 2 * hidden_dim * (num_heads * head_dim + 2 * num_kv_heads * head_dim)
     dense_proj = 2 * hidden_dim * hidden_dim
-    key_query_logits = 2 * seq_len**2 * num_heads * head_dim
-    mask = 3 * seq_len * seq_len * num_heads
-    mask_value = 2 * seq_len * seq_len * head_dim * num_heads
-    seq_flops = key_query_logits + mask + mask_value
-    attn = seq_flops / seq_len
-    return qkv_proj + dense_proj + attn
+    seq_flops = (4 * head_dim + 3) * seq_len * seq_len * num_heads
+    return qkv_proj + dense_proj + seq_flops / seq_len
 
 
 def flop_linear_attention(
@@ -1068,91 +818,57 @@ def flop_linear_attention(
     seq_len: int,
 ) -> float:
     """Estimate per-token FLOPs for linear-recurrent attention / state-space blocks."""
-    if head_dim is None:
-        head_dim = hidden_dim // num_heads
+    head_dim = hidden_dim // num_heads if head_dim is None else head_dim
     qkv_proj = 2 * hidden_dim * (num_heads * head_dim + 2 * num_kv_heads * head_dim)
-    dense_proj = 2 * hidden_dim * hidden_dim
-    recurrent_state = 4 * seq_len * num_heads * head_dim
-    return qkv_proj + dense_proj + recurrent_state
+    return qkv_proj + 2 * hidden_dim * hidden_dim + 4 * seq_len * num_heads * head_dim
 
 
-def flop_cross_attention(
-    hidden_dim: int,
-    num_heads: int,
-    enc_seq_len: int,
-    dec_seq_len: int,
-) -> float:
+def flop_cross_attention(hidden_dim: int, num_heads: int, enc_seq_len: int, dec_seq_len: int) -> float:
     """Estimate FLOPs for an encoder-decoder cross-attention block."""
     head_dim = hidden_dim // num_heads
-    proj = 2 * hidden_dim * hidden_dim
-    scores = 2 * head_dim * enc_seq_len * dec_seq_len * num_heads
-    softmax = 5 * enc_seq_len * dec_seq_len * num_heads
-    wsum = 2 * head_dim * enc_seq_len * dec_seq_len * num_heads
-    out_proj = 2 * hidden_dim * hidden_dim
-    return proj + scores + softmax + wsum + out_proj
+    return 4 * hidden_dim * hidden_dim + (4 * head_dim + 5) * enc_seq_len * dec_seq_len * num_heads
 
 
-def flop_dense_mlp(
-    cfg: FlopCalcConfig,
-    hidden_dim: int,
-    intermediate_dim: int,
-) -> float:
+def flop_dense_mlp(cfg: FlopCalcConfig, hidden_dim: int, intermediate_dim: int) -> float:
     """Estimate FLOPs for a dense FFN block (up + activation + down, optional gate)."""
     factor = 3 if cfg.glu else 2
-    matmuls = 2 * factor * hidden_dim * intermediate_dim
-    activation_flops = flop_activation(cfg.activation_type, intermediate_dim)
-    return matmuls + activation_flops
+    return 2 * factor * hidden_dim * intermediate_dim + flop_activation(cfg.activation_type, intermediate_dim)
 
 
-def flop_moe_mlp(
-    cfg: FlopCalcConfig,
-    hidden_dim: int,
-    intermediate_dim: int,
-) -> float:
+def flop_moe_mlp(cfg: FlopCalcConfig, hidden_dim: int, intermediate_dim: int) -> float:
     """Estimate FLOPs for a Mixture-of-Experts FFN block."""
-    expert_dim = cfg.moe_intermediate_dim or intermediate_dim
-    active_expert_cost = flop_dense_mlp(cfg, hidden_dim, expert_dim) * max(cfg.num_experts_per_tok, 1)
-
-    shared_dim = cfg.shared_expert_intermediate_dim or intermediate_dim
-    shared_expert_cost = flop_dense_mlp(cfg, hidden_dim, shared_dim) * max(cfg.num_shared_experts, 0)
-
+    active_cost = flop_dense_mlp(cfg, hidden_dim, cfg.moe_intermediate_dim or intermediate_dim) * max(
+        cfg.num_experts_per_tok, 1
+    )
+    shared_cost = flop_dense_mlp(cfg, hidden_dim, cfg.shared_expert_intermediate_dim or intermediate_dim) * max(
+        cfg.num_shared_experts, 0
+    )
     router = 2 * hidden_dim * cfg.num_experts if cfg.num_experts > 1 else 0
-    return active_expert_cost + shared_expert_cost + router
+    return active_cost + shared_cost + router
 
 
 def _num_moe_layers(cfg: FlopCalcConfig, layers: int) -> int:
-    """Return the number of MoE FFN layers contained in a trunk of ``layers`` blocks."""
     if cfg.num_experts <= 1:
         return 0
-    if cfg.num_moe_layers is not None:
-        return max(0, min(cfg.num_moe_layers, layers))
-    return layers
+    return max(0, min(cfg.num_moe_layers, layers)) if cfg.num_moe_layers is not None else layers
 
 
-def _attention_flops_for_layer(
-    cfg: FlopCalcConfig,
-    hidden_dim: int,
-    seq_len: int,
-    layer_type: str | None,
-) -> float:
-    """Estimate attention FLOPs for one layer, honoring its layer-type marker."""
-    layer_type = (layer_type or "").lower()
-    if "sliding" in layer_type and cfg.sliding_window:
+def _attention_flops_for_layer(cfg: FlopCalcConfig, hidden_dim: int, seq_len: int, layer_type: str | None) -> float:
+    lt = (layer_type or "").lower()
+    if "sliding" in lt and cfg.sliding_window:
         seq_len = min(seq_len, cfg.sliding_window)
-    if "linear" in layer_type or "mamba" in layer_type or "gated_delta" in layer_type:
+    if "linear" in lt or "mamba" in lt or "gated_delta" in lt:
         return flop_linear_attention(hidden_dim, cfg.num_heads, cfg.kv_heads, cfg.head_dim, seq_len)
     return flop_attention(hidden_dim, cfg.num_heads, cfg.kv_heads, cfg.head_dim, seq_len)
 
 
-def flop_mlp(
-    cfg: FlopCalcConfig,
-    hidden_dim: int,
-    intermediate_dim: int,
-) -> float:
+def flop_mlp(cfg: FlopCalcConfig, hidden_dim: int, intermediate_dim: int) -> float:
     """Estimate FLOPs for an MLP / MoE FFN block."""
-    if cfg.num_experts > 1:
-        return flop_moe_mlp(cfg, hidden_dim, intermediate_dim)
-    return flop_dense_mlp(cfg, hidden_dim, intermediate_dim)
+    return (
+        flop_moe_mlp(cfg, hidden_dim, intermediate_dim)
+        if cfg.num_experts > 1
+        else flop_dense_mlp(cfg, hidden_dim, intermediate_dim)
+    )
 
 
 def flop_lm_head(hidden_dim: int, vocab_size: int) -> float:
@@ -1180,47 +896,25 @@ def flop_transformer_body(
     """Estimate FLOPs for the transformer trunk (attention + MLP + norms)."""
     if layers <= 0 or seq_len <= 0 or hidden_dim <= 0 or intermediate_dim <= 0 or cfg.num_heads <= 0:
         return 0.0
-
-    ln = 2 * flop_layernorm(hidden_dim)
     layer_types = list(cfg.layer_types or ())
     if len(layer_types) < layers:
         layer_types.extend([None] * (layers - len(layer_types)))
-
-    att = sum(
-        _attention_flops_for_layer(cfg, hidden_dim, seq_len, layer_types[layer_idx]) for layer_idx in range(layers)
-    )
+    att = sum(_attention_flops_for_layer(cfg, hidden_dim, seq_len, layer_types[i]) for i in range(layers))
     moe_layers = _num_moe_layers(cfg, layers)
-    dense_layers = layers - moe_layers
     dense_mlp = flop_dense_mlp(cfg, hidden_dim, intermediate_dim)
     moe_mlp = flop_moe_mlp(cfg, hidden_dim, intermediate_dim) if moe_layers else 0.0
-    return layers * ln + att + dense_layers * dense_mlp + moe_layers * moe_mlp
+    return layers * 2 * flop_layernorm(hidden_dim) + att + (layers - moe_layers) * dense_mlp + moe_layers * moe_mlp
 
 
 def flop_seq2seq(cfg: FlopCalcConfig) -> float:
     """Estimate FLOPs for an encoder-decoder seq2seq pass."""
-    enc = flop_transformer_body(
-        cfg.enc_num_layers,
-        cfg.enc_seq_len,
-        cfg.hidden_dim,
-        cfg.intermediate_dim,
-        cfg,
+    enc = flop_transformer_body(cfg.enc_num_layers, cfg.enc_seq_len, cfg.hidden_dim, cfg.intermediate_dim, cfg)
+    dec = cfg.num_layers * (
+        3 * flop_layernorm(cfg.hidden_dim)
+        + flop_attention(cfg.hidden_dim, cfg.num_heads, cfg.kv_heads, cfg.head_dim, cfg.seq_len)
+        + flop_cross_attention(cfg.hidden_dim, cfg.num_heads, cfg.enc_seq_len, cfg.seq_len)
+        + flop_mlp(cfg, cfg.hidden_dim, cfg.intermediate_dim)
     )
-    ln = 3 * flop_layernorm(cfg.hidden_dim)
-    self_att = flop_attention(
-        cfg.hidden_dim,
-        cfg.num_heads,
-        cfg.kv_heads,
-        cfg.head_dim,
-        cfg.seq_len,
-    )
-    cross_att = flop_cross_attention(
-        cfg.hidden_dim,
-        cfg.num_heads,
-        cfg.enc_seq_len,
-        cfg.seq_len,
-    )
-    mlp = flop_mlp(cfg, cfg.hidden_dim, cfg.intermediate_dim)
-    dec = cfg.num_layers * (ln + self_att + cross_att + mlp)
     return enc + dec
 
 
@@ -1235,16 +929,11 @@ def flop_vision_tower(cfg: FlopCalcConfig) -> float:
         or cfg.vision_seq_len <= 0
     ):
         return 0.0
-
-    vision_head_dim = cfg.vision_head_dim
-    if vision_head_dim is None:
-        vision_head_dim = cfg.vision_hidden_dim // cfg.vision_num_heads
-
     vision_cfg = replace(
         cfg,
         num_heads=cfg.vision_num_heads,
         kv_heads=cfg.vision_num_heads,
-        head_dim=vision_head_dim,
+        head_dim=cfg.vision_head_dim or (cfg.vision_hidden_dim // cfg.vision_num_heads),
         activation_type=cfg.vision_activation_type,
         glu=False,
         num_experts=1,
@@ -1256,92 +945,42 @@ def flop_vision_tower(cfg: FlopCalcConfig) -> float:
         layer_types=None,
         sliding_window=None,
     )
-
     return flop_transformer_body(
-        cfg.vision_num_layers,
-        cfg.vision_seq_len,
-        cfg.vision_hidden_dim,
-        cfg.vision_intermediate_dim,
-        vision_cfg,
+        cfg.vision_num_layers, cfg.vision_seq_len, cfg.vision_hidden_dim, cfg.vision_intermediate_dim, vision_cfg
     )
 
 
 def flops_per_token(cfg: FlopCalcConfig) -> float:
     """Estimate task-specific FLOPs per token for the configured model."""
-    body_cost = 0
-    head_cost = 0
-    loss_cost = 0
-
-    if cfg.task in {
-        TaskType.CAUSAL_LM,
-        TaskType.DIFFUSION_LM,
-    }:
-        body_cost = flop_transformer_body(
-            cfg.num_layers,
-            cfg.seq_len,
-            cfg.hidden_dim,
-            cfg.intermediate_dim,
-            cfg,
-        )
+    text_body = lambda: flop_transformer_body(  # noqa: E731
+        cfg.num_layers, cfg.seq_len, cfg.hidden_dim, cfg.intermediate_dim, cfg
+    )
+    head_cost = loss_cost = 0
+    if cfg.task in {TaskType.CAUSAL_LM, TaskType.DIFFUSION_LM}:
+        body_cost = text_body()
         head_cost = flop_lm_head(cfg.hidden_dim, cfg.vocab_size)
         loss_cost = flop_loss(cfg.vocab_size) if cfg.include_loss else 0
-
-    elif cfg.task in {
-        TaskType.SEQUENCE_CLASSIFICATION,
-        TaskType.IMAGE_CLASSIFICATION,
-        TaskType.AUDIO_CLASSIFICATION,
-    }:
-        body_cost = flop_transformer_body(
-            cfg.num_layers,
-            cfg.seq_len,
-            cfg.hidden_dim,
-            cfg.intermediate_dim,
-            cfg,
-        )
+    elif cfg.task in {TaskType.SEQUENCE_CLASSIFICATION, TaskType.IMAGE_CLASSIFICATION, TaskType.AUDIO_CLASSIFICATION}:
+        body_cost = text_body()
         head_cost = flop_cls_head(cfg.hidden_dim, cfg.num_labels)
         loss_cost = flop_loss(cfg.num_labels) if cfg.include_loss else 0
-
-    elif cfg.task in {
-        TaskType.SEQUENCE_TO_SEQUENCE,
-        TaskType.SPEECH_SEQUENCE_TO_SEQUENCE,
-    }:
+    elif cfg.task in {TaskType.SEQUENCE_TO_SEQUENCE, TaskType.SPEECH_SEQUENCE_TO_SEQUENCE}:
         body_cost = flop_seq2seq(cfg)
         head_cost = flop_lm_head(cfg.hidden_dim, cfg.vocab_size)
         loss_cost = flop_loss(cfg.vocab_size) if cfg.include_loss else 0
-
     elif cfg.task == TaskType.VISION_LM:
         body_cost = flop_vision_tower(cfg)
-
     elif cfg.task == TaskType.IMAGE_TEXT_TO_TEXT:
-        vision = flop_vision_tower(cfg)
-        text = flop_transformer_body(
-            cfg.num_layers,
-            cfg.seq_len,
-            cfg.hidden_dim,
-            cfg.intermediate_dim,
-            cfg,
-        )
-
-        body_cost = vision + text
+        body_cost = flop_vision_tower(cfg) + text_body()
         head_cost = flop_lm_head(cfg.hidden_dim, cfg.vocab_size)
         loss_cost = flop_loss(cfg.vocab_size) if cfg.include_loss else 0
-
     elif cfg.task == TaskType.ZERO_SHOT_IMAGE_CLASSIFICATION:
         body_cost = flop_vision_tower(cfg)
         head_cost = flop_cls_head(cfg.hidden_dim, cfg.num_labels)
-
     elif cfg.task in {TaskType.BASE_MODULE, TaskType.BASE_VISION, TaskType.AUTO_BIND}:
-        body_cost = flop_transformer_body(
-            cfg.num_layers,
-            cfg.seq_len,
-            cfg.hidden_dim,
-            cfg.intermediate_dim,
-            cfg,
-        )
-
+        body_cost = text_body()
     else:
         raise NotImplementedError(f"Unsupported task: {cfg.task}")
-
     return body_cost + head_cost + loss_cost
 
 
@@ -1349,7 +988,6 @@ class ModuleCaches(spx.Buffer):
     """Cache container for module-level cached values."""
 
     def __init__(self, value, **kwargs):
-        """Initialize a cache buffer holding *value*."""
         super().__init__(value, kind="cache", **kwargs)
 
 
@@ -1359,8 +997,14 @@ class hashable_dict(dict):
     __hash__ = hash_fn
 
 
+def _resolve_jax_initializer(init_method: str, init_kwargs: dict[str, tp.Any] | None):
+    if init_method in {"zeros", "ones"}:
+        return getattr(jax.nn.initializers, init_method)
+    return getattr(jax.nn.initializers, init_method, jax.nn.initializers.normal)(**(init_kwargs or {}))
+
+
 class ArrayParam(spx.Parameter):
-    """Parameterized array with serializable initialization."""
+    """Parameterized array with serializable initialization metadata."""
 
     shape: Sequence[int]
     dtype: DTypeLike
@@ -1395,11 +1039,11 @@ class ArrayParam(spx.Parameter):
         axis_names: tuple[object | None, ...] | None = None,
         **kwargs,
     ):
-        """Construct a serializable, lazily-initializable parameter."""
-        if init_kwargs is None:
-            init_kwargs = hashable_dict()
-        elif not isinstance(init_kwargs, hashable_dict):
-            init_kwargs = hashable_dict(init_kwargs)
+        init_kwargs = (
+            hashable_dict()
+            if init_kwargs is None
+            else (init_kwargs if isinstance(init_kwargs, hashable_dict) else hashable_dict(init_kwargs))
+        )
         kwargs.pop("use_ref", None)
         meta = kwargs.pop("metadata", {}) or {}
         meta.update(
@@ -1427,20 +1071,10 @@ class ArrayParam(spx.Parameter):
         axis_names: tuple[object | None, ...] | None = None,
         **metadata,
     ):
-        """Create an ArrayParam with initialized value."""
-        if init_kwargs is None:
-            init_kwargs = {}
-        init_kwargs = hashable_dict(init_kwargs)
-        # Some JAX initializers (zeros, ones) are direct functions that take (key, shape, dtype),
-        # while others (normal, uniform, etc.) are factory functions that return an initializer.
-        # We need to handle both cases.
-        direct_initializers = {"zeros", "ones"}
-        if init_method in direct_initializers:
-            init_fn = getattr(jax.nn.initializers, init_method)
-        else:
-            init_fn = getattr(jax.nn.initializers, init_method, jax.nn.initializers.normal)(**init_kwargs)
+        """Create an :class:`ArrayParam` with an initialized value."""
+        init_kwargs = hashable_dict(init_kwargs or {})
         if value is None:
-            value = init_fn(key, shape, dtype)
+            value = _resolve_jax_initializer(init_method, init_kwargs)(key, shape, dtype)
         return cls(
             value=value,
             shape=shape,
@@ -1455,21 +1089,9 @@ class ArrayParam(spx.Parameter):
 
     def resure(self, key: PRNGKeyArray, shard_fn: tp.Callable[[Array], Array] | None = None) -> None:
         """Reinitialize the parameter value with a new random key."""
-        init_kwargs = self.init_kwargs
-        if init_kwargs is None:
-            init_kwargs = {}
-        # Some JAX initializers (zeros, ones) are direct functions that take (key, shape, dtype),
-        # while others (normal, uniform, etc.) are factory functions that return an initializer.
-        direct_initializers = {"zeros", "ones"}
-        if self.init_method in direct_initializers:
-            init_fn = getattr(jax.nn.initializers, self.init_method)
-        else:
-            init_fn = getattr(jax.nn.initializers, self.init_method, jax.nn.initializers.normal)(**init_kwargs)
-        val = init_fn(key, self.shape, self.dtype)
-
+        val = _resolve_jax_initializer(self.init_method, self.init_kwargs)(key, self.shape, self.dtype)
         if shard_fn is not None:
             val = shard_fn(val)
-
         self.value = val
         self.raw_value = val
 
@@ -1482,32 +1104,25 @@ else:
     ProcessingClassType = tp.Any
 
 
-# Canonical implementations live in `easydel.infra.sharding`. These re-exports
-# preserve the historical `easydel.infra.utils` import paths.
+# Re-exports preserving historical `easydel.infra.utils` import paths.
 from .sharding import sanitize_partition_spec_for_shape, sanitize_partition_specs_for_shape_tree  # noqa: E402,F401
 
 
 def device_put_or_shard_abstract(leaf: tp.Any, sharding: tp.Any) -> tp.Any:
-    """Place concrete leaves, or attach sharding to abstract shape leaves."""
+    """Place concrete leaves, or attach sharding to abstract ``ShapeDtypeStruct`` leaves."""
     if isinstance(leaf, jax.ShapeDtypeStruct):
-        kwargs = {
-            "sharding": sharding,
-            "weak_type": getattr(leaf, "weak_type", False),
-        }
-        if hasattr(leaf, "manual_axis_type"):
-            kwargs["manual_axis_type"] = leaf.manual_axis_type
-        if hasattr(leaf, "is_ref"):
-            kwargs["is_ref"] = leaf.is_ref
+        kwargs = {"sharding": sharding, "weak_type": getattr(leaf, "weak_type", False)}
+        for attr in ("manual_axis_type", "is_ref"):
+            if hasattr(leaf, attr):
+                kwargs[attr] = getattr(leaf, attr)
         return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, **kwargs)
     return jax.device_put(leaf, sharding)
 
 
 def materialize_meta_leaves(tree: tp.Any, *, seed: int = 0) -> tp.Any:
-    """Replace ShapeDtypeStruct placeholder leaves with concrete values."""
-    import spectrax as spx
+    """Replace ``ShapeDtypeStruct`` placeholder leaves with concrete arrays."""
 
-    def _materialize_rng_leaf(shape: tuple[int, ...], dtype: jnp.dtype) -> tuple[jax.Array, jax.Array]:
-        nonlocal rng
+    def _materialize_rng_leaf(shape: tuple[int, ...], dtype: jnp.dtype, rng: jax.Array) -> tuple[jax.Array, jax.Array]:
         if not shape:
             return jnp.array(0, dtype=dtype), rng
         key_words = int(shape[-1])
@@ -1516,67 +1131,48 @@ def materialize_meta_leaves(tree: tp.Any, *, seed: int = 0) -> tp.Any:
         prefix = shape[:-1]
         count = int(np.prod(prefix, dtype=np.int64)) if prefix else 1
         keys = jax.random.split(rng, count + 1)
-        rng = keys[0]
         raw_keys = jax.random.key_data(keys[1:]).reshape(count, -1)
         if key_words <= raw_keys.shape[-1]:
             packed = raw_keys[:, :key_words]
         else:
-            padding = jnp.zeros((count, key_words - raw_keys.shape[-1]), dtype=raw_keys.dtype)
-            packed = jnp.concatenate([raw_keys, padding], axis=-1)
-        return packed.reshape(shape).astype(dtype), rng
+            packed = jnp.concatenate([raw_keys, jnp.zeros((count, key_words - raw_keys.shape[-1]), raw_keys.dtype)], -1)
+        return packed.reshape(shape).astype(dtype), keys[0]
 
     if isinstance(tree, spx.State):
-        changed = False
-        rng = jax.random.PRNGKey(seed)
-
+        changed, rng = False, jax.random.PRNGKey(seed)
         new_data: dict[str, dict[str, tp.Any]] = {}
         for collection, path, value in tree.items():
             if isinstance(value, jax.ShapeDtypeStruct):
                 if collection == "rng":
-                    value, rng = _materialize_rng_leaf(tuple(value.shape), value.dtype)
+                    value, rng = _materialize_rng_leaf(tuple(value.shape), value.dtype, rng)
                 else:
                     value = jnp.zeros(value.shape, dtype=value.dtype)
                 changed = True
             new_data.setdefault(collection, {})[path] = value
+        return spx.State(new_data) if changed else tree
 
-        if not changed:
-            return tree
-        return spx.State(new_data)
-
-    # Fallback for regular dict trees (legacy path).
     flat_tree = flatten_dict(tree)
     changed = False
-    rng = jax.random.PRNGKey(seed)
-
     for leaf in flat_tree.values():
         value = getattr(leaf, "value", None)
-        if not isinstance(value, jax.ShapeDtypeStruct):
-            continue
-        # Spectrax does not use RngCount / RngKey objects; rng leaves are
-        # plain uint32 arrays in the ``rng`` collection.  If we encounter
-        # a ShapeDtypeStruct in a generic dict tree, zero-fill it.
-        leaf.value = jnp.zeros(value.shape, dtype=value.dtype)
-        changed = True
-
-    if not changed:
-        return tree
-    return unflatten_dict(flat_tree)
+        if isinstance(value, jax.ShapeDtypeStruct):
+            leaf.value = jnp.zeros(value.shape, dtype=value.dtype)
+            changed = True
+    return unflatten_dict(flat_tree) if changed else tree
 
 
 def jax_path_to_string(path: tuple[tp.Any, ...], sep: str = "/") -> str:
-    """Render a JAX tree-key path as a forward-slash-separated string."""
+    """Render a JAX tree-key path as a ``sep``-joined string."""
     parts: list[str] = []
     for key in path:
         if isinstance(key, tuple | list):
             parts.append(jax_path_to_string(key, sep=sep))
         elif isinstance(key, jax.tree_util.SequenceKey):
             parts.append(str(key.idx))
-        elif isinstance(key, jax.tree_util.DictKey):
+        elif isinstance(key, (jax.tree_util.DictKey, jax.tree_util.FlattenedIndexKey)):
             parts.append(str(key.key))
         elif isinstance(key, jax.tree_util.GetAttrKey):
             parts.append(str(key.name))
-        elif isinstance(key, jax.tree_util.FlattenedIndexKey):
-            parts.append(str(key.key))
         else:
             parts.append(str(key))
     return sep.join(parts)

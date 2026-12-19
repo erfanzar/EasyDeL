@@ -12,24 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Distributed control-plane helpers for multi-host eSurge serving.
-
-This package implements the leader/worker coordination layer that allows the
-eSurge inference engine to run in lockstep across multiple hosts.  The
-control-plane is built on top of ZeroMQ and uses DNS-based discovery to
-resolve the cluster topology.
-
-Modules:
-    discovery: DNS-based cluster discovery utilities.
-    protocol: Wire-protocol constants and config / sampling fingerprint helpers.
-
-Exports:
-    DiscoveryResult: Immutable container holding the resolved host list.
-    compute_sampled_digest: Hash sampled tokens for cross-host verification.
-    make_config_fingerprint: Build a stable SHA-256 fingerprint of an engine
-        config so the leader can verify every worker runs the same configuration.
-    resolve_service_hosts: Resolve a DNS service name into a sorted host list.
-"""
+"""ZeroMQ step-coordination, request-plane, remote-handle, and DP routing for eSurge."""
 
 from .coordinator import (
     LocalCoordinator,

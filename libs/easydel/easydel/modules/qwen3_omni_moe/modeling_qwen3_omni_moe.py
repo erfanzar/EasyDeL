@@ -12,16 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen3OmniMoe multimodal model implementation for EasyDeL.
-
-This module implements the Qwen3OmniMoe architecture, a multimodal
-model that processes text, vision (images/videos), and audio inputs.
-
-Components:
-- Audio encoder: Processes mel-spectrogram audio features
-- Vision encoder: Processes images and videos (from Qwen3VL)
-- Text decoder: MoE language model for text generation
-"""
+"""Qwen3OmniMoe multimodal MoE model (audio, vision, text, talker, and Code2Wav)."""
 
 import typing
 
@@ -38,10 +29,8 @@ from easydel.caching import (
     HybridCache,
     OperationsMetadata,
     RaggedPagesCache,
-    RaggedPagesCacheView,
     RaggedPagesMetadata,
     TransformerCache,
-    TransformerCacheView,
     TransformerMetadata,
 )
 from easydel.infra.base_module import EasyDeLBaseModule, EasyDeLLayerStackMixin
@@ -66,26 +55,25 @@ from easydel.layers import (
     ParallelLinear,
     RMSNorm,
     RowParallelLinear,
-    VisionPatchEmbed,
     dense_qkv_layout,
 )
-from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention, block_diagonal_bias
-from easydel.layers.attention._unified import (
-    cu_seqlens_to_mask_info,
-    resolve_dense_encoder_attn_mechanism,
-    run_dense_encoder_attention,
-)
+from easydel.layers.attention import FlexibleAttentionModule, block_diagonal_bias
+from easydel.layers.attention._decoder_base import TransformerDecoderLayer
+from easydel.layers.attention._unified import resolve_dense_encoder_attn_mechanism, run_dense_encoder_attention
 from easydel.layers.embeddings import create_sinusoidal_positions as create_sinusoidal_positions
-from easydel.layers.mlp import GatedMLP
+from easydel.layers.mlp import GatedMLP, UngatedMLP
 from easydel.layers.norms import LayerNorm
-from easydel.layers.rotary import (
-    apply_rope_split_half,
-    compute_basic_inv_frequencies,
-    cos_sin_from_inv_frequencies,
-    vision_grid_pos_embed_interpolate,
-    vision_grid_rotary_embeddings,
-)
+from easydel.layers.rotary import apply_rope_split_half, compute_basic_inv_frequencies, cos_sin_from_inv_frequencies
 from easydel.modules._base import BaseConditionalGenerationModule, BaseVisionLanguageModule
+from easydel.modules._base.decoder_model import BaseDecoderModel
+from easydel.modules._base.vision_module import (
+    BaseDeepStackDecoderModel,
+    BaseQwen3VisionTransformer,
+    PackedVisionAttention,
+    PackedVisionBlock,
+    QKNormCausalAttention,
+    VisionPatchMerger,
+)
 
 from .qwen3_omni_moe_configuration import (
     Qwen3OmniMoeAudioConfig,
@@ -105,19 +93,7 @@ from .rope_utils import build_omni_rope_positions, build_omni_rope_positions_tra
 
 @auto_pytree
 class Qwen3OmniMoeCausalLMOutputWithPast(ModelOutput):
-    """Multimodal causal-LM outputs with optional audio, vision, and router features.
-
-    Attributes:
-        loss: Language-model loss when labels are supplied.
-        logits: Vocabulary prediction scores.
-        past_key_values: Cached key/value states for generation.
-        hidden_states: Optional hidden states from the decoder layers.
-        attentions: Optional per-layer attention weights.
-        rope_deltas: Multimodal RoPE position offsets.
-        image_hidden_states: Encoded image features.
-        audio_hidden_states: Encoded audio features.
-        router_logits: Optional per-layer expert-routing logits.
-    """
+    """Multimodal causal-LM outputs with optional audio, vision, and router features."""
 
     loss: Array | None = None
     logits: Array = None
@@ -130,8 +106,18 @@ class Qwen3OmniMoeCausalLMOutputWithPast(ModelOutput):
     router_logits: tuple[Array] | None = None
 
 
-class Qwen3OmniMoeAudioMLP(spx.Module):
-    """Two-layer audio feed-forward network, also shared by the encoder layers."""
+class Qwen3OmniMoeAudioMLP(UngatedMLP):
+    """Two-layer audio feed-forward network, also shared by audio encoder layers."""
+
+    _up_proj_name = "fc1"
+    _down_proj_name = "fc2"
+    _use_bias = True
+    _hidden_size_attr = "d_model"
+    _intermediate_size_attr = "encoder_ffn_dim"
+    _hidden_act_attr = "activation_function"
+    _act_attr_name = "act"
+    _apply_logical_sharding_in_forward = False
+    _checkpoint_names = (None, None, None, None)
 
     def __init__(
         self,
@@ -142,54 +128,19 @@ class Qwen3OmniMoeAudioMLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the audio feed-forward projections.
-
-        Args:
-            config: Audio dimensions and activation configuration.
-            dtype: Computation dtype.
-            param_dtype: Parameter dtype.
-            precision: Matmul precision.
-            rngs: Parameter initialization streams.
-        """
-        self.fc1 = ColumnParallelLinear(
-            config.d_model,
-            config.encoder_ffn_dim,
-            use_bias=True,
+        """Initialize the audio feed-forward projections."""
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
+            kernel_init=jax.nn.initializers.lecun_normal(),
         )
-        self.fc2 = RowParallelLinear(
-            config.encoder_ffn_dim,
-            config.d_model,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.act = ACT2FN[config.activation_function]
-
-    def forward(self, hidden_states: Array) -> Array:
-        """Apply the feed-forward transform, preserving the input hidden dimension.
-
-        Args:
-            hidden_states: Input audio states of shape [batch, seq_len, d_model].
-
-        Returns:
-            Transformed states with the same shape.
-        """
-        return self.fc2(self.act(self.fc1(hidden_states)))
 
 
 class Qwen3OmniMoeAudioAttention(spx.Module):
-    """Self-attention module for audio encoder.
-
-    Implements multi-head self-attention for processing audio features
-    without causal masking. Uses FlexibleAttentionModule for efficient
-    attention computation.
-    """
+    """Bidirectional multi-head self-attention for the Qwen3OmniMoe audio encoder."""
 
     def __init__(
         self,
@@ -201,104 +152,45 @@ class Qwen3OmniMoeAudioAttention(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize audio encoder attention layer.
-
-        Args:
-            config (Qwen3OmniMoeAudioConfig): Audio encoder configuration.
-            layer_idx (int): Index of this layer in the encoder stack.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize audio encoder Q/K/V/O projections and dense attention performer."""
         self.config = config
         self.layer_idx = layer_idx
         self.d_model = config.d_model
         self.num_heads = config.encoder_attention_heads
         self.head_dim = self.d_model // self.num_heads
 
-        self.q_proj = ColumnParallelLinear(
-            self.d_model,
-            self.d_model,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.k_proj = ColumnParallelLinear(
-            self.d_model,
-            self.d_model,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.v_proj = ColumnParallelLinear(
-            self.d_model,
-            self.d_model,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.out_proj = RowParallelLinear(
-            self.d_model,
-            self.d_model,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        proj_kw = dict(use_bias=True, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.q_proj = ColumnParallelLinear(self.d_model, self.d_model, **proj_kw)
+        self.k_proj = ColumnParallelLinear(self.d_model, self.d_model, **proj_kw)
+        self.v_proj = ColumnParallelLinear(self.d_model, self.d_model, **proj_kw)
+        self.out_proj = RowParallelLinear(self.d_model, self.d_model, **proj_kw)
         self.attention = FlexibleAttentionModule(
             rngs=rngs,
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=config.attention_dropout,
             attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
-            requires_cache=False,  # Audio encoder doesn't need KV cache
+            requires_cache=False,
         )
 
-    def forward(
-        self,
-        hidden_states: Array,
-        attention_mask: Array | MaskInfo | None = None,
-    ) -> Array:
-        """Apply self-attention to audio features.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, d_model].
-            attention_mask: Optional attention mask [batch, seq_len] or MaskInfo.
-
-        Returns:
-            Attention output tensor [batch, seq_len, d_model].
-        """
+    def forward(self, hidden_states: Array, attention_mask: Array | MaskInfo | None = None) -> Array:
+        """Apply bidirectional self-attention to audio features."""
         batch_size, seq_len, _ = hidden_states.shape
-
-        q = self.q_proj(hidden_states)
-        k = self.k_proj(hidden_states)
-        v = self.v_proj(hidden_states)
-
-        q = q.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
-        k = k.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
-        v = v.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+        pm = self.config.runtime_sharding_resolver
         q = apply_logical_sharding(
-            q,
+            self.q_proj(hidden_states).reshape(batch_size, seq_len, self.num_heads, self.head_dim),
             dynamic_axes=common_types.AttnQSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
+            partition_manager=pm,
         )
         k = apply_logical_sharding(
-            k,
+            self.k_proj(hidden_states).reshape(batch_size, seq_len, self.num_heads, self.head_dim),
             dynamic_axes=common_types.AttnKVSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
+            partition_manager=pm,
         )
         v = apply_logical_sharding(
-            v,
+            self.v_proj(hidden_states).reshape(batch_size, seq_len, self.num_heads, self.head_dim),
             dynamic_axes=common_types.AttnKVSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
+            partition_manager=pm,
         )
 
         if attention_mask is None:
@@ -312,36 +204,23 @@ class Qwen3OmniMoeAudioAttention(spx.Module):
             mask_info = MaskInfo.from_attention_mask(attention_mask)
 
         attn_output = run_dense_encoder_attention(
-            self.attention,
-            query_states=q,
-            key_states=k,
-            value_states=v,
-            mask_info=mask_info,
-            causal=False,
+            self.attention, query_states=q, key_states=k, value_states=v, mask_info=mask_info, causal=False
         ).attention_outputs
-
-        attn_output = attn_output.reshape(batch_size, seq_len, -1)
         attn_output = apply_logical_sharding(
-            attn_output,
+            attn_output.reshape(batch_size, seq_len, -1),
             dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
+            partition_manager=pm,
         )
-        attn_output = self.out_proj(attn_output)
         attn_output = apply_logical_sharding(
-            attn_output,
+            self.out_proj(attn_output),
             dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
+            partition_manager=pm,
         )
         return typing.cast(Array, attn_output)
 
 
 class Qwen3OmniMoeAudioEncoderLayer(Qwen3OmniMoeAudioMLP):
-    """Transformer layer for audio encoder.
-
-    Implements a single transformer layer with pre-normalization architecture,
-    self-attention, and feedforward network for processing audio features.
-    Matches HuggingFace structure with fc1/fc2 directly on the layer.
-    """
+    """Pre-norm audio transformer layer with ``fc1``/``fc2`` directly on the layer."""
 
     def __init__(
         self,
@@ -353,97 +232,25 @@ class Qwen3OmniMoeAudioEncoderLayer(Qwen3OmniMoeAudioMLP):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize audio encoder layer.
-
-        Args:
-            config (Qwen3OmniMoeAudioConfig): Audio encoder configuration.
-            layer_idx (int): Index of this layer in the encoder stack.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize attention, layer norms, and direct FFN projections."""
         self.self_attn = Qwen3OmniMoeAudioAttention(
-            config=config,
-            layer_idx=layer_idx,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, layer_idx=layer_idx, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         self.self_attn_layer_norm = LayerNorm(
-            config.d_model,
-            epsilon=1e-5,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
+            config.d_model, epsilon=1e-5, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
-        self.fc1 = ColumnParallelLinear(
-            config.d_model,
-            config.encoder_ffn_dim,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.fc2 = RowParallelLinear(
-            config.encoder_ffn_dim,
-            config.d_model,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.act = ACT2FN[config.activation_function]
-        self.final_layer_norm = LayerNorm(
-            config.d_model,
-            epsilon=1e-5,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
+        super().__init__(config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.final_layer_norm = LayerNorm(config.d_model, epsilon=1e-5, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
 
-    def forward(
-        self,
-        hidden_states: Array,
-        attention_mask: Array | None = None,
-    ) -> Array:
-        """Forward pass through audio encoder layer.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, d_model].
-            attention_mask: Optional attention mask.
-
-        Returns:
-            Output tensor [batch, seq_len, d_model] after attention and FFN.
-        """
-        residual = hidden_states
-        hidden_states = self.self_attn_layer_norm(hidden_states)
-        hidden_states = self.self_attn(hidden_states, attention_mask)
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.final_layer_norm(hidden_states)
-        hidden_states = super().forward(hidden_states)
-        hidden_states = residual + hidden_states
-
+    def forward(self, hidden_states: Array, attention_mask: Array | None = None) -> Array:
+        """Apply pre-norm audio self-attention and FFN residuals."""
+        hidden_states = hidden_states + self.self_attn(self.self_attn_layer_norm(hidden_states), attention_mask)
+        hidden_states = hidden_states + super().forward(self.final_layer_norm(hidden_states))
         return hidden_states
 
 
 class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
-    """Audio encoder for Qwen3OmniMoe.
-
-    Processes mel-spectrogram audio inputs through:
-    1. 2D convolutional feature extraction (conv2d1, conv2d2, conv2d3)
-    2. Linear projection (conv_out)
-    3. Sinusoidal positional encoding
-    4. Transformer encoder layers
-    5. Output projection (proj1 + act + proj2)
-
-    Matches HuggingFace transformers structure.
-    """
+    """Mel-spectrogram audio encoder with 3x stride-2 Conv2d front-end and transformer stack."""
 
     def __init__(
         self,
@@ -454,57 +261,22 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize audio encoder.
-
-        Args:
-            config (Qwen3OmniMoeAudioConfig): Audio encoder configuration with
-                conv and transformer parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        """Initialize conv front-end, transformer stack, and output projections."""
+        super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
         self.config = config
         self.n_window = config.n_window
         self.n_window_infer = config.n_window_infer
         self.conv_chunksize = config.conv_chunksize
+        self.max_source_positions = config.max_source_positions
+        self.d_model = config.d_model
 
-        self.conv2d1 = nn.Conv2d(
-            in_channels=1,
-            out_channels=config.downsample_hidden_size,
-            kernel_size=3,
-            stride=2,
-            padding=((1, 1), (1, 1)),
-            dtype=dtype,
-            rngs=rngs,
-            precision=precision,
-        )
+        conv_kw = dict(kernel_size=3, stride=2, padding=((1, 1), (1, 1)), dtype=dtype, rngs=rngs, precision=precision)
+        self.conv2d1 = nn.Conv2d(in_channels=1, out_channels=config.downsample_hidden_size, **conv_kw)
         self.conv2d2 = nn.Conv2d(
-            in_channels=config.downsample_hidden_size,
-            out_channels=config.downsample_hidden_size,
-            kernel_size=3,
-            stride=2,
-            padding=((1, 1), (1, 1)),
-            dtype=dtype,
-            rngs=rngs,
-            precision=precision,
+            in_channels=config.downsample_hidden_size, out_channels=config.downsample_hidden_size, **conv_kw
         )
         self.conv2d3 = nn.Conv2d(
-            in_channels=config.downsample_hidden_size,
-            out_channels=config.downsample_hidden_size,
-            kernel_size=3,
-            stride=2,
-            padding=((1, 1), (1, 1)),
-            dtype=dtype,
-            rngs=rngs,
-            precision=precision,
+            in_channels=config.downsample_hidden_size, out_channels=config.downsample_hidden_size, **conv_kw
         )
 
         mel_after_conv = (((config.num_mel_bins + 1) // 2 + 1) // 2 + 1) // 2
@@ -519,33 +291,17 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
                 rngs=rngs,
             )
 
-        self.max_source_positions = config.max_source_positions
-        self.d_model = config.d_model
-
         self.layers = nn.ModuleList([])
         for i in range(config.encoder_layers):
             with self.assign_layer_stage(i, total_layers=config.encoder_layers):
                 self.layers.append(
                     Qwen3OmniMoeAudioEncoderLayer(
-                        config=config,
-                        layer_idx=i,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
+                        config=config, layer_idx=i, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
                     )
                 )
 
         with self.assign_layer_stage(config.encoder_layers - 1, total_layers=config.encoder_layers):
-            self.ln_post = LayerNorm(
-                config.d_model,
-                epsilon=1e-5,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-
-        with self.assign_layer_stage(config.encoder_layers - 1, total_layers=config.encoder_layers):
+            self.ln_post = LayerNorm(config.d_model, epsilon=1e-5, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
             self.proj1 = ColumnParallelLinear(
                 config.d_model,
                 config.d_model,
@@ -555,8 +311,6 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
                 precision=precision,
                 rngs=rngs,
             )
-        self.act = ACT2FN[config.activation_function]
-        with self.assign_layer_stage(config.encoder_layers - 1, total_layers=config.encoder_layers):
             self.proj2 = RowParallelLinear(
                 config.d_model,
                 config.output_dim,
@@ -566,6 +320,7 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
                 precision=precision,
                 rngs=rngs,
             )
+        self.act = ACT2FN[config.activation_function]
 
     def forward(
         self,
@@ -573,17 +328,7 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
         feature_lens: Int[Array, "batch"] | None = None,
         attention_mask: Bool[Array, "batch time"] | None = None,
     ) -> BaseModelOutput:
-        """Forward pass of audio encoder.
-
-        Args:
-            input_features: Mel-spectrogram features [batch, mel_bins, time].
-            feature_lens: Length of each audio in the batch.
-            attention_mask: Optional attention mask.
-
-        Returns:
-            BaseModelOutput with encoded audio features.
-        """
-
+        """Encode mel-spectrogram features into windowed audio representations."""
         batch_size, mel_bins, time = input_features.shape
         chunk_size = 2 * self.n_window
         if chunk_size <= 0 or self.conv_chunksize <= 0 or self.n_window_infer < chunk_size:
@@ -600,26 +345,20 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
             valid_frames = valid_frames & attention_mask.astype(jnp.bool_)
         input_features = jnp.where(valid_frames[:, None, :], input_features, 0)
 
-        # Static padded chunks keep the encoder JIT-compatible even when lengths are traced.
         num_chunks = (time + chunk_size - 1) // chunk_size
         conv_chunk_size = min(time, chunk_size)
         padded = jnp.pad(input_features, ((0, 0), (0, 0), (0, num_chunks * conv_chunk_size - time)))
-        chunks = padded.reshape(batch_size, mel_bins, num_chunks, conv_chunk_size)
-        chunks = chunks.transpose(0, 2, 3, 1).reshape(batch_size * num_chunks, conv_chunk_size, mel_bins, 1)
-        # HF pads every chunk to the longest *actual* chunk in the batch, not
-        # the padded input width. Keep static shapes, but reproduce that common
-        # convolution boundary after every stage so out-of-bound activations
-        # (including bias and the last valid frame's receptive field) cannot feed
-        # back into retained positions at the next stage. Do not mask to each
-        # chunk's own length: HF retains padding activations up to the batch max.
+        chunks = (
+            padded.reshape(batch_size, mel_bins, num_chunks, conv_chunk_size)
+            .transpose(0, 2, 3, 1)
+            .reshape(batch_size * num_chunks, conv_chunk_size, mel_bins, 1)
+        )
         conv_extent = jnp.minimum(jnp.max(feature_lens), conv_chunk_size)
         conv_outputs = []
         for start in range(0, chunks.shape[0], self.conv_chunksize):
             chunk = chunks[start : start + self.conv_chunksize].astype(self.dtype)
             extent = conv_extent
             for conv in (self.conv2d1, self.conv2d2, self.conv2d3):
-                # The checkpoint's CNN uses exact GELU, independently of the
-                # configurable transformer/projection activation.
                 chunk = jax.nn.gelu(conv(chunk), approximate=False)
                 extent = (extent + 1) // 2
                 inside_extent = jnp.arange(chunk.shape[1]) < extent
@@ -627,12 +366,9 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
             conv_outputs.append(chunk)
         hidden_states = jnp.concatenate(conv_outputs, axis=0)
         b, t, f, c = hidden_states.shape
-        # HF flattens [channels, frequency], not [frequency, channels].
-        hidden_states = hidden_states.transpose(0, 1, 3, 2).reshape(b, t, c * f)
-        hidden_states = self.conv_out(hidden_states)
+        hidden_states = self.conv_out(hidden_states.transpose(0, 1, 3, 2).reshape(b, t, c * f))
         pos_emb = create_sinusoidal_positions(t, self.d_model).astype(hidden_states.dtype)
-        hidden_states = hidden_states + pos_emb[None, :, :]
-        hidden_states = hidden_states.reshape(batch_size, num_chunks * t, self.d_model)
+        hidden_states = (hidden_states + pos_emb[None, :, :]).reshape(batch_size, num_chunks * t, self.d_model)
 
         chunk_lengths = jnp.clip(feature_lens[:, None] - jnp.arange(num_chunks)[None, :] * chunk_size, 0, chunk_size)
         encoded_lengths = (chunk_lengths + 7) // 8
@@ -642,18 +378,10 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
         attention_mask = (window_ids[:, None] == window_ids[None, :])[None, None, :, :] & valid_tokens[:, None, None, :]
 
         def _layer_loop(layer, carry):
-            """Apply a single audio-encoder layer inside the layer-stack scan.
-
-            Body of ``self.layers.scan``; runs ``layer`` on the current
-            audio hidden states under the appropriate stage context and
-            returns the updated carry tuple.
-            """
-            hidden_states, idx = carry
+            hs, idx = carry
             with self._layer_stage_context(idx, layers=self.layers):
-                hidden_states = layer(hidden_states, attention_mask)
-            hidden_states = self._mark_layer_stage_boundary(hidden_states, idx, layers=self.layers)
-
-            return hidden_states, idx + 1
+                hs = layer(hs, attention_mask)
+            return self._mark_layer_stage_boundary(hs, idx, layers=self.layers), idx + 1
 
         hidden_states, _ = self.layers.scan(
             _layer_loop,
@@ -661,67 +389,28 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
             trace=not self.config.scan_layers or self._pipeline_stage_count() > 1,
             **self._layer_scan_kwargs("audio"),
         )
-        hidden_states = self.ln_post(hidden_states)
-
-        hidden_states = self.proj1(hidden_states)
-        hidden_states = self.act(hidden_states)
-        hidden_states = self.proj2(hidden_states)
-        hidden_states = jnp.where(valid_tokens[..., None], hidden_states, 0)
-
-        return BaseModelOutput(last_hidden_state=hidden_states)
+        hidden_states = self.proj2(self.act(self.proj1(self.ln_post(hidden_states))))
+        return BaseModelOutput(last_hidden_state=jnp.where(valid_tokens[..., None], hidden_states, 0))
 
     def get_encoder(self):
-        """Return the audio encoder itself.
-
-        The Qwen3-Omni audio tower is encoder-only; calling code that
-        expects an encoder/decoder split (e.g. via the
-        ``EncoderDecoderProtocol`` contract) gets the same module back.
-
-        Returns:
-            spx.Module: ``self``.
-        """
+        """Return the audio encoder itself."""
         return self
 
     def get_decoder(self):
-        """Encoder-only audio model has no decoder.
-
-        Raises:
-            NotImplementedError: Always — the audio encoder produces
-                continuous features that are merged into the text
-                trunk; there is no separate decoder stage.
-        """
+        """Raise NotImplementedError — audio encoder has no decoder."""
         raise NotImplementedError("Audio encoder does not have a decoder.")
 
     def get_lm_head(self):
-        """Audio encoder does not project to a vocabulary.
-
-        Raises:
-            NotImplementedError: Always — audio features are consumed by
-                the text decoder via projection layers, not by an LM head
-                on the encoder itself.
-        """
+        """Raise NotImplementedError — audio encoder has no LM head."""
         raise NotImplementedError("Audio encoder does not have a language model head.")
 
     def get_embedding(self):
-        """Return the front-end convolution that embeds mel-spectrograms.
-
-        The audio encoder's "embedding" is the first 2-D convolution
-        (``conv2d1``) which strides over the mel-spectrogram input and
-        produces the initial sequence of audio tokens consumed by the
-        transformer blocks.
-
-        Returns:
-            spx.Module: The initial ``Conv2D`` patchifier.
-        """
+        """Return the front-end mel-spectrogram convolution."""
         return self.conv2d1
 
 
 def _encode_audio_for_merging(audio_tower, input_features, feature_lens=None, feature_attention_mask=None):
-    """Encode audio and compact valid tokens before text-placeholder merging.
-
-    The static-sized tail is unused by placeholder merging; valid tokens from every
-    sample must precede it rather than leaving padding between different samples.
-    """
+    """Encode audio and compact valid tokens before text-placeholder merging."""
     if feature_lens is None:
         feature_lens = (
             jnp.sum(feature_attention_mask, axis=-1, dtype=jnp.int32)
@@ -741,114 +430,27 @@ def _encode_audio_for_merging(audio_tower, input_features, feature_lens=None, fe
 
 
 def create_attention_mask(cu_seqlens: Array, seq_length: int, dtype: jnp.dtype) -> Array:
-    """Build a block-diagonal additive attention mask from a cu_seqlens vector.
-
-    Vision/audio encoders pack multiple variable-length samples into a
-    single sequence of length ``seq_length`` and use ``cu_seqlens``
-    (cumulative token offsets, length ``num_samples + 1``) to delimit
-    them. This helper produces the additive mask that allows attention
-    only within a single sample's span: positions in different blocks
-    receive ``-inf`` and positions in the same block receive ``0``.
-
-    Args:
-        cu_seqlens: Cumulative token offsets, shape
-            ``(num_samples + 1,)``. Block ``i`` covers indices
-            ``[cu_seqlens[i], cu_seqlens[i + 1])``.
-        seq_length: Total packed sequence length.
-        dtype: Dtype of the resulting mask. ``finfo(dtype).min`` is used
-            for the masked-out positions so the mask can be added
-            directly to attention logits in the same dtype.
-
-    Returns:
-        Additive mask of shape ``(1, seq_length, seq_length)`` ready to
-        be broadcast across attention heads.
-    """
-    # Shared segment-membership mask (no slicing by traced ``cu_seqlens`` values, so it runs under ``lax.scan``).
+    """Build a block-diagonal additive attention mask from a ``cu_seqlens`` vector."""
     return block_diagonal_bias(jnp.asarray(cu_seqlens, dtype=jnp.int32), seq_length, dtype)
 
 
-class Qwen3OmniMoeVisionPatchMerger(spx.Module):
-    """Spatial patch merger for vision encoder.
+class Qwen3OmniMoeVisionPatchMerger(VisionPatchMerger):
+    """Spatial patch merger for Qwen3OmniMoe vision encoder (``ln_q``, ``mlp_linear_1/2``)."""
 
-    Merges spatially adjacent patches to reduce sequence length while
-    preserving information. Uses layer normalization and MLP for processing.
-    Matches HuggingFace structure with ln_q and mlp list.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeVisionConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        use_postshuffle_norm: bool = False,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize vision patch merger.
-
-        Args:
-            config (Qwen3OmniMoeVisionConfig): Vision encoder configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            use_postshuffle_norm (bool, optional): Whether to apply norm after shuffling.
-                Defaults to False.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.dtype = dtype
-        self.spatial_merge_size = config.spatial_merge_size
-        self.hidden_size = config.hidden_size * (config.spatial_merge_size**2)
-        self.use_postshuffle_norm = use_postshuffle_norm
-
-        self.ln_q = LayerNorm(
-            self.hidden_size if use_postshuffle_norm else config.hidden_size,
-            epsilon=1e-6,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        self.mlp_linear_1 = ColumnParallelLinear(
-            self.hidden_size,
-            self.hidden_size,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.mlp_linear_2 = RowParallelLinear(
-            self.hidden_size,
-            config.out_hidden_size,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-    def forward(self, x: Array) -> Array:
-        """Merge adjacent patches and project to output dimension.
-
-        Args:
-            x: Input patch embeddings.
-
-        Returns:
-            Merged and projected embeddings.
-        """
-        x = self.ln_q(x.reshape(-1, self.hidden_size) if self.use_postshuffle_norm else x).reshape(-1, self.hidden_size)
-        x = self.mlp_linear_1(x)
-        x = jax.nn.gelu(x, approximate=False)
-        x = self.mlp_linear_2(x)
-        return x
+    _norm_attr = "ln_q"
+    _fc1_attr = "mlp_linear_1"
+    _fc2_attr = "mlp_linear_2"
 
 
-class Qwen3OmniMoeVisionMLP(spx.Module):
-    """Feed-forward network for vision encoder.
+class Qwen3OmniMoeVisionMLP(UngatedMLP):
+    """Two-layer vision feed-forward network (``linear_fc1`` / ``linear_fc2``)."""
 
-    Implements a two-layer feedforward network with GELU activation
-    for processing vision features in the vision encoder.
-    """
+    _up_proj_name = "linear_fc1"
+    _down_proj_name = "linear_fc2"
+    _use_bias = True
+    _act_attr_name = "act"
+    _apply_logical_sharding_in_forward = False
+    _checkpoint_names = (None, None, None, None)
 
     def __init__(
         self,
@@ -859,466 +461,42 @@ class Qwen3OmniMoeVisionMLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize vision encoder MLP.
-
-        Args:
-            config (Qwen3OmniMoeVisionConfig): Vision encoder configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.linear_fc1 = ColumnParallelLinear(
-            config.hidden_size,
-            config.intermediate_size,
-            use_bias=True,
+        """Initialize vision encoder MLP."""
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
-        )
-        self.act = ACT2FN[config.hidden_act]
-        self.linear_fc2 = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            kernel_init=jax.nn.initializers.lecun_normal(),
         )
 
-    def forward(self, x: Array) -> Array:
-        """Apply feedforward transformation to vision features.
 
-        Args:
-            x: Input tensor [seq_len, hidden_size].
+class Qwen3OmniMoeVisionAttention(PackedVisionAttention):
+    """Packed 2D-RoPE self-attention for Qwen3OmniMoe vision encoder."""
 
-        Returns:
-            Transformed hidden states [seq_len, hidden_size].
-        """
-        return self.linear_fc2(self.act(self.linear_fc1(x)))
+    _attention_attr = "attention"
 
 
-class Qwen3OmniMoeVisionAttention(spx.Module):
-    """Self-attention module for vision encoder.
+class Qwen3OmniMoeVisionBlock(PackedVisionBlock):
+    """Pre-norm vision transformer block for Qwen3OmniMoe."""
 
-    Implements multi-head self-attention with rotary position embeddings
-    for processing vision features. Uses FlexibleAttentionModule for
-    efficient attention computation.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeVisionConfig,
-        layer_idx: int,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize vision encoder attention layer.
-
-        Args:
-            config (Qwen3OmniMoeVisionConfig): Vision encoder configuration.
-            layer_idx (int): Index of this layer in the encoder stack.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.hidden_size = config.hidden_size
-        self.num_heads = config.num_heads
-        self.head_dim = config.hidden_size // config.num_heads
-        self.layer_idx = layer_idx
-        self.qkv = ColumnParallelLinear(
-            self.hidden_size,
-            self.hidden_size * 3,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.proj = RowParallelLinear(
-            self.hidden_size,
-            self.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.attention = FlexibleAttentionModule(
-            rngs=rngs,
-            base_config=config,
-            softmax_scale=self.head_dim**-0.5,
-            dropout_prob=0.0,
-            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
-            requires_cache=False,  # Vision encoder doesn't need KV cache
-        )
-
-    def forward(
-        self,
-        hidden_states: Array,
-        cu_seqlens: Array,
-        rotary_pos_emb: Array,
-    ) -> Array:
-        """Apply self-attention with RoPE to vision features.
-
-        Args:
-            hidden_states: Input tensor [seq_len, hidden_size].
-            cu_seqlens: Cumulative sequence lengths for attention masking.
-            rotary_pos_emb: Rotary position embeddings.
-
-        Returns:
-            Attention output tensor [seq_len, hidden_size].
-        """
-        seq_length = hidden_states.shape[0]
-        qkv = self.qkv(hidden_states)
-        q, k, v = map(
-            lambda x: x.squeeze(0),
-            jnp.split(qkv.reshape(seq_length, 3, self.num_heads, -1).transpose(1, 0, 2, 3), 3, 0),
-        )
-
-        cos = jnp.cos(rotary_pos_emb)
-        sin = jnp.sin(rotary_pos_emb)
-        q = apply_rope_split_half(q, cos, sin)
-        k = apply_rope_split_half(k, cos, sin)
-
-        # Attention ops take [batch, seq, heads, dim]; packed vision tokens form one
-        # batch row isolated via lazy O(L) segment IDs derived from cu_seqlens.
-        q = jnp.expand_dims(q, 0)
-        k = jnp.expand_dims(k, 0)
-        v = jnp.expand_dims(v, 0)
-        mask_info = cu_seqlens_to_mask_info(cu_seqlens, seq_length)
-
-        attn_output = run_dense_encoder_attention(
-            self.attention,
-            query_states=q,
-            key_states=k,
-            value_states=v,
-            mask_info=mask_info,
-            causal=False,
-        ).attention_outputs
-
-        attn_output = attn_output.squeeze(0).reshape(seq_length, -1)
-        attn_output = apply_logical_sharding(
-            attn_output,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        attn_output = checkpoint_name(self.proj(attn_output), "vision_attn_output")
-        attn_output = apply_logical_sharding(
-            attn_output,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return typing.cast(Array, attn_output)
+    _attn_class = Qwen3OmniMoeVisionAttention
+    _mlp_class = Qwen3OmniMoeVisionMLP
 
 
-class Qwen3OmniMoeVisionBlock(spx.Module):
-    """Transformer block for vision encoder.
-
-    Implements a single transformer layer with pre-normalization architecture,
-    self-attention with RoPE, and feedforward network for processing vision features.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeVisionConfig,
-        layer_idx: int,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize vision encoder block.
-
-        Args:
-            config (Qwen3OmniMoeVisionConfig): Vision encoder configuration.
-            layer_idx (int): Index of this layer in the encoder stack.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.norm1 = LayerNorm(config.hidden_size, epsilon=1e-6, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
-        self.norm2 = LayerNorm(config.hidden_size, epsilon=1e-6, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
-        self.attn = Qwen3OmniMoeVisionAttention(
-            config=config,
-            layer_idx=layer_idx,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.mlp = Qwen3OmniMoeVisionMLP(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-    def forward(
-        self,
-        hidden_states: Array,
-        cu_seqlens: Array,
-        rotary_pos_emb: Array,
-    ) -> Array:
-        """Forward pass through vision encoder block.
-
-        Args:
-            hidden_states: Input tensor [seq_len, hidden_size].
-            cu_seqlens: Cumulative sequence lengths for attention masking.
-            rotary_pos_emb: Rotary position embeddings.
-
-        Returns:
-            Output tensor [seq_len, hidden_size] after attention and FFN.
-        """
-        hidden_states = hidden_states + self.attn(self.norm1(hidden_states), cu_seqlens, rotary_pos_emb)
-        hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
-        return hidden_states
-
-
-class Qwen3OmniMoeVisionEncoder(EasyDeLBaseModule):
-    """Vision encoder for Qwen3OmniMoe.
-
-    Processes images and videos through:
-    1. 3D patch embedding for temporal and spatial patches
-    2. Position embeddings for spatial locations
-    3. Transformer encoder layers with RoPE
-    4. Patch merging to reduce sequence length
-
-    Matches HuggingFace structure with merger_list, rotary_pos_emb.
-    """
+class Qwen3OmniMoeVisionEncoder(BaseQwen3VisionTransformer):
+    """Vision encoder for Qwen3OmniMoe with DeepStack patch mergers (``merger_list``)."""
 
     config_class = Qwen3OmniMoeVisionConfig
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeVisionConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize vision encoder.
-
-        Args:
-            config (Qwen3OmniMoeVisionConfig): Vision encoder configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        self.merger_list = nn.ModuleList(
-            [
-                Qwen3OmniMoeVisionPatchMerger(
-                    config=config,
-                    dtype=dtype,
-                    param_dtype=param_dtype,
-                    precision=precision,
-                    use_postshuffle_norm=True,
-                    rngs=rngs,
-                )
-                for _ in range(len(config.deepstack_visual_indexes))
-            ]
-        )
-
-        self.spatial_merge_size = config.spatial_merge_size
-        self.patch_size = config.patch_size
-        self.spatial_merge_unit = self.spatial_merge_size * self.spatial_merge_size
-
-        self.patch_embed = VisionPatchEmbed(
-            patch_size=config.patch_size,
-            temporal_patch_size=config.temporal_patch_size,
-            in_channels=config.in_channels,
-            embed_dim=config.hidden_size,
-            precision=precision,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            partition_manager=config.runtime_sharding_resolver,
-            rngs=rngs,
-            use_bias=True,
-        )
-
-        with self.assign_layer_stage(0, total_layers=config.depth):
-            self.pos_embed = Embed(
-                num_embeddings=config.num_position_embeddings,
-                features=config.hidden_size,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-
-        self.num_grid_per_side = int(config.num_position_embeddings**0.5)
-        head_dim = config.hidden_size // config.num_heads
-        self._head_dim_ro = head_dim // 2
-
-        self.blocks = nn.ModuleList([])
-        for idx in range(config.depth):
-            with self.assign_layer_stage(idx, total_layers=config.depth):
-                self.blocks.append(
-                    Qwen3OmniMoeVisionBlock(
-                        config=config,
-                        layer_idx=idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-
-        self.merger = Qwen3OmniMoeVisionPatchMerger(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            use_postshuffle_norm=False,
-            rngs=rngs,
-        )
-
-        self.deepstack_visual_indexes = config.deepstack_visual_indexes
-
-    def fast_pos_embed_interpolate(self, grid_thw: Array) -> Array:
-        """Interpolate learned positions and reorder patches into spatial-merge blocks."""
-        return vision_grid_pos_embed_interpolate(
-            self.pos_embed, grid_thw, self.num_grid_per_side, self.spatial_merge_size
-        )
-
-    def rot_pos_emb(self, grid_thw: Array, max_grid_size: int) -> Array:
-        """Compute 2-D RoPE frequencies for the packed vision tokens.
-
-        For every visual sample described in ``grid_thw`` (one row per
-        image/video, columns ``T, H, W``), generates per-token height
-        and width position indices, expands them with
-        ``spatial_merge_size`` so the patch-merge layout matches the
-        rest of the encoder, repeats them along the temporal axis, and
-        finally indexes a precomputed inverse-frequency table to obtain
-        the rotary embedding for each spatial token.
-
-        Args:
-            grid_thw: Per-sample grid sizes of shape ``(num_samples, 3)``
-                with columns ``(T, H, W)``.
-            max_grid_size: Upper bound on grid extent used to size the
-                shared inverse-frequency table.
-
-        Returns:
-            Rotary position embedding of shape
-            ``(total_tokens, head_dim_ro)`` where ``total_tokens`` is
-            the sum of ``T * H * W`` over the batch.
-        """
-        return vision_grid_rotary_embeddings(grid_thw, max_grid_size, self._head_dim_ro, self.spatial_merge_size)
-
-    def forward(
-        self,
-        hidden_states: Array,
-        grid_thw: Array,
-        max_grid_size: int,
-    ) -> tuple[Array, list[Array]]:
-        """Encode visual patches and return merged and intermediate DeepStack features.
-
-        Args:
-            hidden_states: Input pixel values [num_patches, channels * t * h * w].
-            grid_thw: Grid dimensions (temporal, height, width) for each image/video.
-            max_grid_size: Maximum grid size for rotary embedding computation.
-
-        Returns:
-            Merged features and one intermediate feature per configured DeepStack layer.
-        """
-        hidden_states = self.patch_embed(hidden_states)
-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
-        hidden_states = hidden_states + pos_embeds.astype(hidden_states.dtype)
-        rotary_pos_emb = self.rot_pos_emb(grid_thw, max_grid_size)
-        # HF: ``emb = cat((rotary_pos_emb, rotary_pos_emb), -1)`` before cos/sin (full head_dim width).
-        rotary_pos_emb = jnp.concatenate([rotary_pos_emb, rotary_pos_emb], axis=-1)
-
-        grid_lens = grid_thw[:, 1] * grid_thw[:, 2]
-        repeated = jnp.repeat(grid_lens, grid_thw[:, 0])
-        cu_seqlens = jnp.cumsum(repeated, dtype="i4")
-        cu_seqlens = jnp.pad(cu_seqlens, (1, 0), constant_values=0)
-
-        deepstack_features = []
-
-        def _layer_loop(block, carry):
-            """Run a visual block, collecting configured intermediate features."""
-            hidden_states, idx = carry
-            with self._layer_stage_context(idx, layers=self.blocks):
-                hidden_states = block(hidden_states, cu_seqlens, rotary_pos_emb)
-            hidden_states = self._mark_layer_stage_boundary(hidden_states, idx, layers=self.blocks)
-            if idx in self.deepstack_visual_indexes:
-                merger_idx = self.deepstack_visual_indexes.index(idx)
-                deepstack_features.append(self.merger_list[merger_idx](hidden_states))
-            return hidden_states, idx + 1
-
-        # A compiled scan cannot append intermediate arrays to a Python list.
-        hidden_states, _ = self.blocks.scan(
-            _layer_loop,
-            (hidden_states, 0),
-            trace=not self.config.scan_layers or self._pipeline_stage_count() > 1 or bool(self.deepstack_visual_indexes),
-            **self._layer_scan_kwargs("vision"),
-        )
-        return typing.cast(Array, self.merger(hidden_states)), deepstack_features
-
-    def get_encoder(self):
-        """Return the vision encoder itself.
-
-        Returns:
-            spx.Module: ``self`` — Qwen3-Omni's vision tower is
-            encoder-only.
-        """
-        return self
-
-    def get_decoder(self):
-        """Encoder-only vision model has no decoder.
-
-        Raises:
-            NotImplementedError: Always — visual features are merged into
-                the text decoder via the patch merger and projector;
-                there is no separate vision decoder.
-        """
-        raise NotImplementedError("Vision model does not have a decoder.")
-
-    def get_lm_head(self):
-        """Vision encoder does not project to a vocabulary.
-
-        Raises:
-            NotImplementedError: Always — the LM head lives on the text
-                generation wrapper, not the vision tower.
-        """
-        raise NotImplementedError("Vision model does not have a language model head.")
-
-    def get_embedding(self):
-        """Return the patch embedding that turns pixels into vision tokens.
-
-        Returns:
-            spx.Module: The ``patch_embed`` module, which projects
-            flattened ``(channels, T, H, W)`` patches to
-            ``hidden_size``-dimensional tokens consumed by the
-            transformer blocks.
-        """
-        return self.patch_embed
+    _block_class = Qwen3OmniMoeVisionBlock
+    _merger_class = Qwen3OmniMoeVisionPatchMerger
+    _deepstack_merger_list_attr = "merger_list"
+    _cast_pos_embed_to_hidden_dtype = True
 
 
 class Qwen3OmniMoeTextMLP(GatedMLP):
-    """Dense MLP for non-MoE layers in Qwen3OmniMoe text decoder.
-
-    Implements the feedforward network with SwiGLU activation function
-    for enhanced representation learning. Used for non-MoE layers.
-    """
+    """Dense SwiGLU MLP for non-MoE layers in Qwen3OmniMoe decoders."""
 
     def __init__(
         self,
@@ -1331,17 +509,7 @@ class Qwen3OmniMoeTextMLP(GatedMLP):
         intermediate_size: int | None = None,
         kernel_init=None,
     ):
-        """Initialize the shared gated MLP with the submodel's width and initializer.
-
-        Args:
-            config (Qwen3OmniMoeTextConfig): Submodel dimensions and activation.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            intermediate_size: Optional shared-expert width override.
-            kernel_init: Projection initializer. Defaults to normal(config.initializer_range).
-        """
+        """Initialize gated MLP with optional shared-expert width and initializer overrides."""
         super().__init__(
             config,
             dtype=dtype,
@@ -1354,12 +522,7 @@ class Qwen3OmniMoeTextMLP(GatedMLP):
 
 
 class Qwen3OmniMoeMLPStack(GatedMoEExperts):
-    """Stacked MoE MLP module using ParallelMoELinear layers.
-
-    Thin :class:`GatedMoEExperts` subclass implementing the expert MLP stack
-    with SwiGLU activation function using fused column/row parallel MoE linear
-    layers.
-    """
+    """Stacked MoE SwiGLU expert MLP module using ParallelMoELinear layers."""
 
     def __init__(
         self,
@@ -1370,15 +533,7 @@ class Qwen3OmniMoeMLPStack(GatedMoEExperts):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize MoE MLP stack.
-
-        Args:
-            config (Qwen3OmniMoeTextConfig): Text decoder configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize stacked expert MLP weights."""
         super().__init__(
             config=config,
             num_experts=config.num_experts,
@@ -1392,11 +547,7 @@ class Qwen3OmniMoeMLPStack(GatedMoEExperts):
 
 
 class Qwen3OmniMoeTextSparseBlock(BaseMoeModule):
-    """Sparse Mixture of Experts (MoE) block for Qwen3OmniMoe text decoder.
-
-    Implements token-level expert routing with top-k selection, combining
-    outputs from multiple experts based on learned routing weights.
-    """
+    """Sparse MoE block for the Qwen3OmniMoe Thinker text decoder."""
 
     def __init__(
         self,
@@ -1407,15 +558,7 @@ class Qwen3OmniMoeTextSparseBlock(BaseMoeModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize text decoder MoE sparse block.
-
-        Args:
-            config (Qwen3OmniMoeTextConfig): Text decoder configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize top-k router gate and stacked expert bank."""
         super().__init__(
             config=config,
             n_routed_experts=config.num_experts,
@@ -1441,24 +584,11 @@ class Qwen3OmniMoeTextSparseBlock(BaseMoeModule):
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
         )
         self.experts = Qwen3OmniMoeMLPStack(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
 
     def forward(self, hidden_states: Array) -> tuple[Array, Array]:
-        """Route tokens through experts and combine outputs.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim].
-
-        Returns:
-            Tuple containing:
-                - Output hidden states [batch, seq_len, hidden_dim] after expert processing
-                - Router logits [batch * seq_len, num_experts] for auxiliary loss computation
-        """
+        """Route tokens through experts and return ``(output, router_logits)``."""
         out, router_logits = self.moe_call(
             hidden_state=hidden_states,
             gate_layer=self.gate,
@@ -1470,12 +600,10 @@ class Qwen3OmniMoeTextSparseBlock(BaseMoeModule):
         return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_logits, "moe_router_logits")
 
 
-class Qwen3OmniMoeTextAttention(UnifiedAttention):
-    """Causal self-attention for Qwen3OmniMoe text decoder.
+class Qwen3OmniMoeTextAttention(QKNormCausalAttention):
+    """Causal self-attention with Q/K normalization, max-window sliding, and fractional video mRoPE."""
 
-    Multi-head attention layer with RoPE embeddings and Q/K normalization.
-    Features layer-specific sliding window attention support.
-    """
+    _sliding_window_mode = "none"
 
     def __init__(
         self,
@@ -1487,85 +615,13 @@ class Qwen3OmniMoeTextAttention(UnifiedAttention):
         rngs: spx.Rngs,
         layer_idx: int,
     ):
-        """Initialize text decoder attention layer.
-
-        Args:
-            config (Qwen3OmniMoeTextConfig): Text decoder configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer for sliding window configuration.
-        """
-        sliding_window = None
-        if config.use_sliding_window and config.sliding_window is not None and layer_idx >= config.max_window_layers:
-            sliding_window = config.sliding_window
-
-        super().__init__(
-            config,
-            dtype,
-            param_dtype,
-            precision,
-            rngs=rngs,
-            layer_idx=layer_idx,
-            attention_type="standard",
-            causal=True,
-            sliding_window=sliding_window,
-            use_qk_norm=True,
+        """Initialize Thinker text attention with layer-index sliding window."""
+        sliding_window = (
+            config.sliding_window
+            if config.use_sliding_window and config.sliding_window is not None and layer_idx >= config.max_window_layers
+            else None
         )
-
-    def _apply_rotary(self, query_states, key_states, position_ids, frequencies=None):
-        """Keep fractional video timestamps on the direct mRoPE frequency path."""
-        if jnp.issubdtype(position_ids.dtype, jnp.floating):
-            # Integer lookup tables cannot represent timed video coordinates.
-            frequencies = None
-        return super()._apply_rotary(query_states, key_states, position_ids, frequencies)
-
-    def _postprocess_qkv(self, query_states, key_states, value_states):
-        """Apply Q/K normalization after computing query, key, and value projections.
-
-        Args:
-            query_states: Query tensor from projection layer.
-            key_states: Key tensor from projection layer.
-            value_states: Value tensor from projection layer.
-
-        Returns:
-            Tuple of normalized query, normalized key, and value tensors.
-        """
-        return self.query_normalization(query_states), self.key_normalization(key_states), value_states
-
-
-class Qwen3OmniMoeTextDecoderLayer(spx.Module):
-    """Single decoder layer for Qwen3OmniMoe text model.
-
-    Combines multi-head attention with Q/K normalization and feedforward networks
-    (either standard MLP or MoE) with RMS normalization and residual connections.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeTextConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-        layer_idx: int,
-    ):
-        """Initialize text decoder layer.
-
-        Args:
-            config (Qwen3OmniMoeTextConfig): Text decoder configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer, used to determine MoE vs MLP.
-        """
-        self.config = config
-        self.layer_idx = layer_idx
-
-        self.self_attn = Qwen3OmniMoeTextAttention(
+        super().__init__(
             config=config,
             dtype=dtype,
             param_dtype=param_dtype,
@@ -1573,126 +629,38 @@ class Qwen3OmniMoeTextDecoderLayer(spx.Module):
             rngs=rngs,
             layer_idx=layer_idx,
         )
+        self.sliding_window = sliding_window
 
+    def _apply_rotary(self, query_states, key_states, position_ids, frequencies=None):
+        """Keep fractional video timestamps on the direct mRoPE frequency path."""
+        if jnp.issubdtype(position_ids.dtype, jnp.floating):
+            frequencies = None
+        return super()._apply_rotary(query_states, key_states, position_ids, frequencies)
+
+
+class Qwen3OmniMoeTextDecoderLayer(TransformerDecoderLayer):
+    """Single MoE-or-dense decoder layer for the Qwen3OmniMoe Thinker text model."""
+
+    _attn_class = Qwen3OmniMoeTextAttention
+    _apply_output_sharding = False
+    _checkpoint_layer_output = True
+
+    def _build_mlp(self, config, layer_idx, dtype, param_dtype, precision, rngs):
         self.is_moe = (layer_idx not in config.mlp_only_layers) and (
             config.num_experts > 0 and (layer_idx + 1) % config.decoder_sparse_step == 0
         )
+        mlp_cls = Qwen3OmniMoeTextSparseBlock if self.is_moe else Qwen3OmniMoeTextMLP
+        return mlp_cls(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
 
-        if self.is_moe:
-            self.mlp = Qwen3OmniMoeTextSparseBlock(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-        else:
-            self.mlp = Qwen3OmniMoeTextMLP(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
+    def _should_scan_mlp(self) -> bool:
+        return bool(self.config.use_scan_mlp and not self.is_moe)
 
-        self.input_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-
-    def forward(
-        self,
-        hidden_states: Array,
-        mask_info: MaskInfo,
-        position_ids: Array,
-        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
-        cache_view: TransformerCacheView | RaggedPagesCacheView | None = None,
-        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
-        output_attentions: bool = False,
-        output_router_logits: bool = False,
-        frequencies: Array | None = None,
-        shared_global_kv: tuple | None = None,
-        return_shared_kv: bool = False,
-    ) -> DecoderLayerOutput | tuple[DecoderLayerOutput, tuple | None]:
-        """Forward pass through the decoder layer.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, sequence_length, hidden_dim).
-            mask_info (MaskInfo): Attention mask information including causal masks.
-            position_ids (Array): Position indices for tokens.
-            mode (RUNTIME_MODE_TYPES): Runtime mode (train, decode, etc.).
-            cache_view: Cache view for key-value states. Defaults to None.
-            cache_metadata: Cache metadata. Defaults to None.
-            output_attentions (bool, optional): Whether to return attention weights. Defaults to False.
-            output_router_logits (bool, optional): Whether to return router logits. Defaults to False.
-            frequencies (Array | None, optional): Precomputed RoPE frequencies. Defaults to None.
-            shared_global_kv (tuple | None, optional): Pass-1 global KV stream for dual-stream looping.
-            return_shared_kv (bool, optional): When True, return ``(DecoderLayerOutput, captured_kv)``.
-
-        Returns:
-            DecoderLayerOutput (or ``(DecoderLayerOutput, captured_kv)`` when ``return_shared_kv=True``).
-        """
-        attn_res = self.self_attn(
-            self.input_layernorm(hidden_states),
-            mask_info,
-            position_ids,
-            mode,
-            cache_view,
-            cache_metadata,
-            output_attentions,
-            frequencies,
-            shared_global_kv=shared_global_kv,
-            return_shared_kv=return_shared_kv,
-        )
-        if return_shared_kv:
-            attn_outputs, captured_kv = attn_res
-        else:
-            attn_outputs, captured_kv = attn_res, None
-        hidden_states = checkpoint_name(hidden_states + attn_outputs.attention_output, "residual")
-
-        feed_forward_input = self.post_attention_layernorm(hidden_states)
-
-        if self.config.use_scan_mlp and not self.is_moe:
-            feed_forward_output = blockwise_ffn(
-                self.mlp,
-                feed_forward_input,
-                self.config.scan_mlp_chunk_size,
-            )
-        else:
-            feed_forward_output = self.mlp(feed_forward_input)
-
-        router_logits = None
-        if self.is_moe:
-            feed_forward_output, router_logits = feed_forward_output
-
-        hidden_states = checkpoint_name(hidden_states + feed_forward_output, "residual")
-
-        decoder_out = DecoderLayerOutput(
-            hidden_states=checkpoint_name(hidden_states, "layer_output"),
-            attention_weight=attn_outputs.attention_weight,
-            router_logits=router_logits if output_router_logits else None,
-            cache_view=attn_outputs.cache_view,
-        )
-        if return_shared_kv:
-            return decoder_out, captured_kv
-        return decoder_out
+    def _filter_router_logits_by_flag(self) -> bool:
+        return True
 
 
 class Qwen3OmniMoeTalkerResizeMLP(spx.Module):
-    """Resize MLP for projecting thinker hidden states to talker dimensions.
-
-    Uses two linear layers (linear_fc1, linear_fc2) with activation in between.
-    """
+    """Two-layer MLP projecting Thinker hidden states into Talker hidden dimension."""
 
     def __init__(
         self,
@@ -1703,56 +671,21 @@ class Qwen3OmniMoeTalkerResizeMLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize talker resize MLP.
-
-        Args:
-            config (Qwen3OmniMoeTalkerConfig): Talker configuration with input/output dimensions.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize Thinker-to-Talker resize projection."""
         self.config = config
         text_config = config.text_config
-
-        self.linear_fc1 = ColumnParallelLinear(
-            config.thinker_hidden_size,
-            text_config.intermediate_size,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.linear_fc2 = ColumnParallelLinear(
-            text_config.intermediate_size,
-            text_config.hidden_size,
-            use_bias=True,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+        proj_kw = dict(use_bias=True, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+        self.linear_fc1 = ColumnParallelLinear(config.thinker_hidden_size, text_config.intermediate_size, **proj_kw)
+        self.linear_fc2 = ColumnParallelLinear(text_config.intermediate_size, text_config.hidden_size, **proj_kw)
         self.act_fn = ACT2FN[text_config.hidden_act]
 
     def forward(self, hidden_states: Array) -> Array:
-        """Project hidden states from thinker to talker dimension.
-
-        Args:
-            hidden_states: Input tensor from thinker [batch, seq_len, thinker_hidden_dim].
-
-        Returns:
-            Resized hidden states [batch, seq_len, talker_hidden_dim].
-        """
+        """Project Thinker hidden states to Talker hidden dimension."""
         return self.linear_fc2(self.act_fn(self.linear_fc1(hidden_states)))
 
 
 class Qwen3OmniMoeTalkerTextMLP(Qwen3OmniMoeTextMLP):
-    """Dense MLP for Talker text model.
-
-    Implements the feedforward network with SwiGLU activation function
-    for enhanced representation learning. Used as shared expert in MoE layers.
-    """
+    """Dense SwiGLU MLP for the Talker text model and its shared expert."""
 
     def __init__(
         self,
@@ -1764,17 +697,7 @@ class Qwen3OmniMoeTalkerTextMLP(Qwen3OmniMoeTextMLP):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize talker text MLP.
-
-        Args:
-            config (Qwen3OmniMoeTalkerTextConfig): Talker text configuration.
-            intermediate_size (int | None, optional): Override for intermediate layer size.
-                Defaults to config.intermediate_size if None.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize Talker text MLP with optional intermediate size override."""
         super().__init__(
             config,
             dtype=dtype,
@@ -1790,16 +713,7 @@ class Qwen3OmniMoeTalkerMLPStack(Qwen3OmniMoeMLPStack):
 
 
 class Qwen3OmniMoeTalkerTextSparseMoeBlock(BaseMoeModule):
-    """Sparse MoE block with SHARED EXPERT for Talker.
-
-    This is the key new component that differs from Thinker's MoE:
-    - Has a shared_expert (dense MLP) that processes ALL tokens
-    - Has a shared_expert_gate (sigmoid gate) to weight the shared expert output
-    - Output = routed_expert_output + sigmoid(gate(x)) * shared_expert(x)
-
-    This architecture allows for better knowledge sharing across all tokens
-    while still maintaining the benefits of sparse expert routing.
-    """
+    """Sparse MoE block with a sigmoid-gated shared expert for Talker."""
 
     def __init__(
         self,
@@ -1810,15 +724,7 @@ class Qwen3OmniMoeTalkerTextSparseMoeBlock(BaseMoeModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Talker MoE sparse block with shared expert.
-
-        Args:
-            config (Qwen3OmniMoeTalkerTextConfig): Talker text configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize Talker MoE router, routed experts, shared expert, and shared gate."""
         super().__init__(
             config=config,
             n_routed_experts=config.num_experts,
@@ -1833,7 +739,7 @@ class Qwen3OmniMoeTalkerTextSparseMoeBlock(BaseMoeModule):
         self.param_dtype = param_dtype
         self.precision = precision
         self.config = config
-
+        init = jax.nn.initializers.normal(config.initializer_range)
         self.gate = ColumnParallelLinear(
             config.hidden_size,
             config.num_experts,
@@ -1842,17 +748,11 @@ class Qwen3OmniMoeTalkerTextSparseMoeBlock(BaseMoeModule):
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            kernel_init=init,
         )
-
         self.experts = Qwen3OmniMoeTalkerMLPStack(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
-
         self.shared_expert = Qwen3OmniMoeTalkerTextMLP(
             config=config,
             intermediate_size=config.shared_expert_intermediate_size,
@@ -1861,7 +761,6 @@ class Qwen3OmniMoeTalkerTextSparseMoeBlock(BaseMoeModule):
             precision=precision,
             rngs=rngs,
         )
-
         self.shared_expert_gate = ColumnParallelLinear(
             config.hidden_size,
             1,
@@ -1870,20 +769,11 @@ class Qwen3OmniMoeTalkerTextSparseMoeBlock(BaseMoeModule):
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            kernel_init=init,
         )
 
     def forward(self, hidden_states: Array) -> tuple[Array, Array]:
-        """Route tokens through experts and shared expert, then combine outputs.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim].
-
-        Returns:
-            Tuple containing:
-                - Output hidden states after MoE and shared expert processing
-                - Router logits for auxiliary loss computation
-        """
+        """Route tokens through routed experts plus the gated shared expert."""
         output, router_logits = self.moe_call(
             hidden_state=hidden_states,
             gate_layer=self.gate,
@@ -1893,455 +783,66 @@ class Qwen3OmniMoeTalkerTextSparseMoeBlock(BaseMoeModule):
             act_fn=self.experts.act_fn,
             shared_expert=self.gated_shared_expert_call(self.shared_expert, self.shared_expert_gate),
         )
-
         return checkpoint_name(output, "moe_expert_output"), checkpoint_name(router_logits, "moe_router_logits")
 
 
-class Qwen3OmniMoeTalkerTextAttention(UnifiedAttention):
-    """Causal self-attention for Talker text model.
+class Qwen3OmniMoeTalkerTextAttention(QKNormCausalAttention):
+    """Causal self-attention with Q/K norm and sliding window for Talker text model."""
 
-    Multi-head attention layer with RoPE embeddings and Q/K normalization.
-    Features sliding window attention support.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeTalkerTextConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-        layer_idx: int,
-    ):
-        """Initialize Talker text attention layer.
-
-        Args:
-            config (Qwen3OmniMoeTalkerTextConfig): Talker text configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer in the decoder stack.
-        """
-        super().__init__(
-            config,
-            dtype,
-            param_dtype,
-            precision,
-            rngs=rngs,
-            layer_idx=layer_idx,
-            attention_type="standard",
-            causal=True,
-            sliding_window=config.sliding_window,
-            use_qk_norm=True,
-        )
-
-    def _postprocess_qkv(self, query_states, key_states, value_states):
-        """Apply Q/K normalization after computing query, key, and value projections.
-
-        Args:
-            query_states: Query tensor from projection layer.
-            key_states: Key tensor from projection layer.
-            value_states: Value tensor from projection layer.
-
-        Returns:
-            Tuple of normalized query, normalized key, and value tensors.
-        """
-        return self.query_normalization(query_states), self.key_normalization(key_states), value_states
+    _sliding_window_mode = "config"
 
 
-class Qwen3OmniMoeTalkerTextDecoderLayer(spx.Module):
-    """Decoder layer for Talker text model with shared expert MoE.
+class Qwen3OmniMoeTalkerTextDecoderLayer(TransformerDecoderLayer):
+    """Decoder layer for Talker text model with shared-expert MoE."""
 
-    Combines multi-head attention with Q/K normalization and MoE feedforward
-    network with shared expert using RMS normalization and residual connections.
-    """
+    _attn_class = Qwen3OmniMoeTalkerTextAttention
+    _apply_output_sharding = False
+    _checkpoint_layer_output = True
 
-    def __init__(
-        self,
-        config: Qwen3OmniMoeTalkerTextConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-        layer_idx: int,
-    ):
-        """Initialize Talker text decoder layer.
-
-        Args:
-            config (Qwen3OmniMoeTalkerTextConfig): Talker text configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer, used to determine MoE vs MLP.
-        """
-        self.config = config
-        self.layer_idx = layer_idx
-
-        self.self_attn = Qwen3OmniMoeTalkerTextAttention(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            layer_idx=layer_idx,
-        )
-
+    def _build_mlp(self, config, layer_idx, dtype, param_dtype, precision, rngs):
         self.is_moe = (layer_idx not in config.mlp_only_layers) and (
             config.num_experts > 0 and (layer_idx + 1) % config.decoder_sparse_step == 0
         )
+        mlp_cls = Qwen3OmniMoeTalkerTextSparseMoeBlock if self.is_moe else Qwen3OmniMoeTalkerTextMLP
+        return mlp_cls(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
 
-        if self.is_moe:
-            self.mlp = Qwen3OmniMoeTalkerTextSparseMoeBlock(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-        else:
-            self.mlp = Qwen3OmniMoeTalkerTextMLP(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
+    def _should_scan_mlp(self) -> bool:
+        return bool(self.config.use_scan_mlp and not self.is_moe)
 
-        self.input_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-
-    def forward(
-        self,
-        hidden_states: Array,
-        mask_info: MaskInfo,
-        position_ids: Array,
-        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
-        cache_view: TransformerCacheView | RaggedPagesCacheView | None = None,
-        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
-        output_attentions: bool = False,
-        output_router_logits: bool = False,
-        frequencies: Array | None = None,
-        shared_global_kv: tuple | None = None,
-        return_shared_kv: bool = False,
-    ) -> DecoderLayerOutput | tuple[DecoderLayerOutput, tuple | None]:
-        """Forward pass through the Talker decoder layer.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, sequence_length, hidden_dim).
-            mask_info (MaskInfo): Attention mask information including causal masks.
-            position_ids (Array): Position indices for tokens.
-            mode (RUNTIME_MODE_TYPES): Runtime mode (train, decode, etc.).
-            cache_view: Cache view for key-value states. Defaults to None.
-            cache_metadata: Cache metadata. Defaults to None.
-            output_attentions (bool, optional): Whether to return attention weights. Defaults to False.
-            output_router_logits (bool, optional): Whether to return router logits. Defaults to False.
-            frequencies (Array | None, optional): Precomputed RoPE frequencies. Defaults to None.
-            shared_global_kv (tuple | None, optional): Pass-1 global KV stream for dual-stream looping.
-            return_shared_kv (bool, optional): When True, return ``(DecoderLayerOutput, captured_kv)``.
-
-        Returns:
-            DecoderLayerOutput (or ``(DecoderLayerOutput, captured_kv)`` when ``return_shared_kv=True``).
-        """
-        attn_res = self.self_attn(
-            self.input_layernorm(hidden_states),
-            mask_info,
-            position_ids,
-            mode,
-            cache_view,
-            cache_metadata,
-            output_attentions,
-            frequencies,
-            shared_global_kv=shared_global_kv,
-            return_shared_kv=return_shared_kv,
-        )
-        if return_shared_kv:
-            attn_outputs, captured_kv = attn_res
-        else:
-            attn_outputs, captured_kv = attn_res, None
-        hidden_states = checkpoint_name(hidden_states + attn_outputs.attention_output, "residual")
-
-        feed_forward_input = self.post_attention_layernorm(hidden_states)
-
-        if self.config.use_scan_mlp and not self.is_moe:
-            feed_forward_output = blockwise_ffn(
-                self.mlp,
-                feed_forward_input,
-                self.config.scan_mlp_chunk_size,
-            )
-        else:
-            feed_forward_output = self.mlp(feed_forward_input)
-
-        router_logits = None
-        if self.is_moe:
-            feed_forward_output, router_logits = feed_forward_output
-
-        hidden_states = checkpoint_name(hidden_states + feed_forward_output, "residual")
-
-        decoder_out = DecoderLayerOutput(
-            hidden_states=checkpoint_name(hidden_states, "layer_output"),
-            attention_weight=attn_outputs.attention_weight,
-            router_logits=router_logits if output_router_logits else None,
-            cache_view=attn_outputs.cache_view,
-        )
-        if return_shared_kv:
-            return decoder_out, captured_kv
-        return decoder_out
+    def _filter_router_logits_by_flag(self) -> bool:
+        return True
 
 
 class Qwen3OmniMoeTalkerCodePredictorMLP(Qwen3OmniMoeTextMLP):
     """Code-predictor SwiGLU block sharing the text MLP implementation and checkpoint layout."""
 
 
-class Qwen3OmniMoeTalkerCodePredictorAttention(UnifiedAttention):
-    """Causal self-attention for Talker code predictor.
+class Qwen3OmniMoeTalkerCodePredictorAttention(QKNormCausalAttention):
+    """Causal self-attention with Q/K norm and sliding window for Talker code predictor."""
 
-    Multi-head attention layer with RoPE embeddings and Q/K normalization
-    for processing codec token sequences.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeTalkerCodePredictorConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-        layer_idx: int,
-    ):
-        """Initialize code predictor attention with Q/K normalization and sliding window.
-
-        Args:
-            config: Code predictor configuration.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-            layer_idx: Index of this layer in the stack.
-        """
-        super().__init__(
-            config,
-            dtype,
-            param_dtype,
-            precision,
-            rngs=rngs,
-            layer_idx=layer_idx,
-            attention_type="standard",
-            causal=True,
-            sliding_window=config.sliding_window,
-            use_qk_norm=True,
-        )
-
-    def _postprocess_qkv(self, query_states, key_states, value_states):
-        """Apply per-head RMSNorm to query and key projections.
-
-        Overrides :class:`UnifiedAttention._postprocess_qkv` to perform
-        the Qwen3-style QK normalization before attention. The value
-        projection is passed through unchanged.
-
-        Args:
-            query_states: Projected query of shape
-                ``(batch, seq_len, num_heads, head_dim)``.
-            key_states: Projected key of shape
-                ``(batch, seq_len, num_kv_heads, head_dim)``.
-            value_states: Projected value of shape
-                ``(batch, seq_len, num_kv_heads, head_dim)``.
-
-        Returns:
-            ``(query_states, key_states, value_states)`` triple with
-            QK normalization applied.
-        """
-        return self.query_normalization(query_states), self.key_normalization(key_states), value_states
+    _sliding_window_mode = "config"
 
 
-class Qwen3OmniMoeTalkerCodePredictorDecoderLayer(spx.Module):
-    """Single transformer block of the Talker code-predictor stack.
+class Qwen3OmniMoeTalkerCodePredictorDecoderLayer(TransformerDecoderLayer):
+    """Dense pre-norm decoder layer for the Talker code-predictor stack."""
 
-    Combines :class:`Qwen3OmniMoeTalkerCodePredictorAttention` (causal
-    self-attention with sliding window and Q/K RMSNorm) with a dense
-    SwiGLU MLP, both wrapped in pre-norm RMSNorm + residual connections.
-
-    Unlike the upstream Qwen3-Omni text decoder, the code-predictor uses
-    a *non-MoE* feed-forward block: every token sees the same dense MLP
-    weights, which keeps acoustic-token prediction deterministic and
-    avoids router stochasticity in the speech path.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeTalkerCodePredictorConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-        layer_idx: int,
-    ):
-        """Initialize code predictor decoder layer with attention and MLP.
-
-        Args:
-            config: Code predictor configuration.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-            layer_idx: Index of this layer in the stack.
-        """
-        self.config = config
-        self.layer_idx = layer_idx
-
-        self.self_attn = Qwen3OmniMoeTalkerCodePredictorAttention(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            layer_idx=layer_idx,
-        )
-        self.mlp = Qwen3OmniMoeTalkerCodePredictorMLP(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        self.input_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-
-    def forward(
-        self,
-        hidden_states: Array,
-        mask_info: MaskInfo,
-        position_ids: Array,
-        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
-        cache_view: TransformerCacheView | RaggedPagesCacheView | None = None,
-        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
-        output_attentions: bool = False,
-        frequencies: Array | None = None,
-        shared_global_kv: tuple | None = None,
-        return_shared_kv: bool = False,
-    ) -> DecoderLayerOutput | tuple[DecoderLayerOutput, tuple | None]:
-        """Run the decoder layer: self-attention followed by MLP with residual connections.
-
-        Args:
-            hidden_states: Input hidden states.
-            mask_info: Attention mask information.
-            position_ids: Position IDs for RoPE.
-            mode: Runtime mode (train, decode, etc.).
-            cache_view: KV cache view for this layer.
-            cache_metadata: Cache metadata for efficient caching.
-            output_attentions: Whether to return attention weights.
-            frequencies: Precomputed RoPE frequencies.
-            shared_global_kv: Pass-1 global KV stream for dual-stream looping.
-            return_shared_kv: When True, return ``(DecoderLayerOutput, captured_kv)``.
-
-        Returns:
-            DecoderLayerOutput (or ``(DecoderLayerOutput, captured_kv)`` when ``return_shared_kv=True``).
-        """
-        attn_res = self.self_attn(
-            self.input_layernorm(hidden_states),
-            mask_info,
-            position_ids,
-            mode,
-            cache_view,
-            cache_metadata,
-            output_attentions,
-            frequencies,
-            shared_global_kv=shared_global_kv,
-            return_shared_kv=return_shared_kv,
-        )
-        if return_shared_kv:
-            attn_outputs, captured_kv = attn_res
-        else:
-            attn_outputs, captured_kv = attn_res, None
-        hidden_states = checkpoint_name(hidden_states + attn_outputs.attention_output, "residual")
-
-        feed_forward_input = self.post_attention_layernorm(hidden_states)
-
-        if self.config.use_scan_mlp:
-            feed_forward_output = blockwise_ffn(
-                self.mlp,
-                feed_forward_input,
-                self.config.scan_mlp_chunk_size,
-            )
-        else:
-            feed_forward_output = self.mlp(feed_forward_input)
-
-        hidden_states = checkpoint_name(hidden_states + feed_forward_output, "residual")
-
-        decoder_out = DecoderLayerOutput(
-            hidden_states=checkpoint_name(hidden_states, "layer_output"),
-            attention_weight=attn_outputs.attention_weight,
-            router_logits=None,
-            cache_view=attn_outputs.cache_view,
-        )
-        if return_shared_kv:
-            return decoder_out, captured_kv
-        return decoder_out
+    _attn_class = Qwen3OmniMoeTalkerCodePredictorAttention
+    _mlp_class = Qwen3OmniMoeTalkerCodePredictorMLP
+    _apply_output_sharding = False
+    _checkpoint_layer_output = True
 
 
-class Qwen3OmniMoeTalkerCodePredictorModel(EasyDeLBaseModule):
-    """Talker code predictor model for acoustic token prediction.
+class Qwen3OmniMoeTalkerCodePredictorModel(BaseDecoderModel):
+    """Talker code-predictor transformer backbone for acoustic residual quantizer tokens."""
 
-    This is a lightweight transformer that predicts codec tokens
-    from the talker text model's hidden states.
-    """
+    _layer_class = Qwen3OmniMoeTalkerCodePredictorDecoderLayer
+    _embed_attr = "codec_embedding"
+    _apply_input_sharding = False
+    _checkpoint_model_output = False
+    _validate_sequence_length = False
 
-    def __init__(
-        self,
-        config: Qwen3OmniMoeTalkerCodePredictorConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize code predictor model with codec embeddings and decoder layers.
-
-        Args:
-            config: Code predictor configuration.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        self.codec_embedding = nn.ModuleList(
+    def _build_embedding(self, config, dtype, param_dtype, rngs):
+        return nn.ModuleList(
             [
                 Embed(
                     config.vocab_size,
@@ -2355,37 +856,6 @@ class Qwen3OmniMoeTalkerCodePredictorModel(EasyDeLBaseModule):
             ]
         )
 
-        remat_layer_block = auto_remat(
-            Qwen3OmniMoeTalkerCodePredictorDecoderLayer,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
-        self.layers = nn.ModuleList([])
-        for layer_idx in range(config.num_hidden_layers):
-            with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(
-                    remat_layer_block(
-                        config=config,
-                        layer_idx=layer_idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-        self._init_loop_modules(rngs=rngs)
-
-        final_layer_idx = max(0, config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
-            self.norm = RMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-
     def forward(
         self,
         inputs_embeds: Float[Array, "batch seq_len hidden_dim"],
@@ -2398,203 +868,35 @@ class Qwen3OmniMoeTalkerCodePredictorModel(EasyDeLBaseModule):
         output_attentions: bool = False,
         output_hidden_states: bool = False,
     ) -> BaseModelOutput:
-        """Forward pass through the code predictor transformer.
-
-        Args:
-            inputs_embeds: Input embeddings [batch, seq_len, hidden_dim].
-            attention_mask: Optional attention mask for padding.
-            mask_info: Mask information for efficient attention.
-            position_ids: Position IDs for RoPE.
-            mode: Runtime mode (train, decode, etc.).
-            past_key_values: Cached key-value states for generation.
-            cache_metadata: Cache metadata for efficient caching.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return all hidden states.
-
-        Returns:
-            BaseModelOutput with last hidden state and optional intermediate outputs.
-        """
-        sequence_length = inputs_embeds.shape[1]
-        mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=None,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-        )
-        if position_ids is None:
-            position_ids = mask_info.q_position_ids
-
-        hidden_states = inputs_embeds
-        if mode is None:
-            mode = (
-                common_types.MODE_DECODE
-                if sequence_length == 1 and past_key_values is not None
-                else common_types.MODE_TRAIN
-            )
-        if past_key_values is None:
-            past_key_values = TransformerCache.init_empty(self.config.num_cache_layers)
-
-        all_hidden_states = () if output_hidden_states else None
-        all_attentions = () if output_attentions else None
-
-        views = past_key_values.views if past_key_values is not None else None
-        has_cache_views = views is not None and any(v is not None for v in views)
-        needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-        trace_layers = self._layer_scan_trace(
-            False,
-            output_hidden_states=output_hidden_states,
-            output_attentions=output_attentions,
-            cache_views=views,
-            extra=needs_trace_cache or self.config.is_looped,
-        )
-        cache_views = views if trace_layers else None
-        # Hoisted out of the loop body: the caching property must not be
-        # first materialized inside the lax.scan trace (tracer leak).
-        frequencies = self.frequencies
-
-        if self.config.is_looped:
-
-            def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
-                return block(
-                    hidden_states=h,
-                    mask_info=mask_info,
-                    position_ids=position_ids,
-                    mode=mode,
-                    cache_view=cache_view,
-                    cache_metadata=cache_metadata,
-                    output_attentions=output_attentions,
-                    frequencies=frequencies,
-                    shared_global_kv=shared_global_kv,
-                    return_shared_kv=return_shared_kv,
-                )
-
-            hidden_states, all_hidden_states, all_attentions, _ = self._run_looped_layers(
-                layers=self.layers,
-                hidden_states=hidden_states,
-                step_fn=_loop_step,
+        """Forward pass through the code predictor transformer."""
+        return typing.cast(
+            BaseModelOutput,
+            self._run_decoder(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
                 mask_info=mask_info,
-                cache_views=cache_views,
+                position_ids=position_ids,
+                mode=mode,
                 past_key_values=past_key_values,
-                trace_layers=trace_layers,
-                can_scan=not needs_trace_cache,
-                scan_scope="text",
-                output_hidden_states=bool(output_hidden_states),
-                output_attentions=bool(output_attentions),
-            )
-        else:
-
-            def _layer_loop(block, carry):
-                """Apply a single decoder layer inside the layer-stack scan.
-
-                Body of ``self.layers.scan`` for a non-MoE decoder stack;
-                carries ``(hidden_states, cache_views, all_hidden_states,
-                all_attentions, layer_index)``, optionally accumulating
-                per-layer hidden states / attention weights.
-                """
-                hidden_states, cv, all_hidden_states, all_attentions, idx = carry
-                if output_hidden_states:
-                    all_hidden_states += (hidden_states,)
-
-                with self._layer_stage_context(idx, layers=self.layers):
-                    layer_outputs = block(
-                        hidden_states=hidden_states,
-                        mask_info=mask_info,
-                        position_ids=position_ids,
-                        mode=mode,
-                        cache_view=self._layer_cache_view_at(cv, idx, enabled=trace_layers, cache=past_key_values),
-                        cache_metadata=cache_metadata,
-                        output_attentions=output_attentions,
-                        frequencies=frequencies,
-                    )
-                hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
-
-                if output_attentions:
-                    all_attentions += (layer_outputs.attention_weight,)
-
-                cv = self._layer_cache_view_update(
-                    cv,
-                    idx,
-                    layer_outputs.cache_view,
-                    enabled=trace_layers,
-                    cache=past_key_values,
-                )
-
-                return hidden_states, cv, all_hidden_states, all_attentions, idx + 1
-
-            hidden_states, _, all_hidden_states, all_attentions, _ = self.layers.scan(
-                _layer_loop,
-                (hidden_states, cache_views, all_hidden_states, all_attentions, 0),
-                trace=trace_layers,
-                **self._layer_scan_kwargs("text"),
-            )
-        hidden_states = self.norm(hidden_states)
-
-        return BaseModelOutput(
-            last_hidden_state=hidden_states,
-            hidden_states=all_hidden_states,
-            attentions=all_attentions,
-            past_key_values=past_key_values,
+                cache_metadata=cache_metadata,
+                output_attentions=output_attentions,
+                output_hidden_states=output_hidden_states,
+            ),
         )
-
-    def get_encoder(self):
-        """Code predictor is decoder-only — no separate encoder.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("This is a decoder-only model.")
-
-    def get_decoder(self):
-        """Return the code-predictor decoder stack (``self``).
-
-        Returns:
-            spx.Module: ``self``. The base model *is* the decoder; the
-            per-group LM heads live on
-            :class:`Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration`.
-        """
-        return self
 
     def get_lm_head(self):
-        """Base code predictor has no LM head.
-
-        Per-group acoustic LM heads are attached by the
-        ``ForConditionalGeneration`` wrapper because there are
-        ``num_code_groups - 1`` independent heads (one per residual
-        codec quantizer level), which does not fit the single-head
-        contract of the base module.
-
-        Raises:
-            NotImplementedError: Always.
-        """
+        """Raise NotImplementedError — per-group heads live on the conditional generation wrapper."""
         raise NotImplementedError("Use Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration for LM head.")
 
     def get_embedding(self):
-        """Return the first codec quantizer's embedding table.
-
-        The code predictor maintains one ``Embed`` per quantizer level;
-        the first table is treated as the canonical embedding for
-        weight-tying / introspection purposes.
-
-        Returns:
-            spx.Module | None: The first ``Embed`` in
-            ``self.codec_embedding``, or ``None`` if no codec embeddings
-            are configured.
-        """
+        """Return the first codec quantizer's embedding table, or ``None`` if empty."""
         return self.codec_embedding[0] if self.codec_embedding else None
 
 
 class Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration(
     BaseConditionalGenerationModule[Qwen3OmniMoeTalkerCodePredictorModel, Qwen3OmniMoeTalkerCodePredictorConfig]  # type: ignore
 ):
-    """Talker code-predictor wrapper with per-quantizer LM heads.
-
-    Wraps :class:`Qwen3OmniMoeTalkerCodePredictorModel` and attaches
-    ``num_code_groups - 1`` independent linear heads — one per residual
-    quantizer level — so the model emits a separate logits tensor per
-    codec group at every position. This enables Talker to predict the
-    full residual codec token stack autoregressively while sharing a
-    single transformer backbone.
-    """
+    """Talker code-predictor wrapper attaching ``num_code_groups - 1`` per-quantizer LM heads."""
 
     def __init__(
         self,
@@ -2605,18 +907,7 @@ class Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration(
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize code predictor with per-group LM heads for codec token prediction.
-
-        Creates one linear head per code group (num_code_groups - 1) to predict
-        codec tokens independently for each quantizer group.
-
-        Args:
-            config: Code predictor configuration.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-        """
+        """Initialize code-predictor backbone and per-quantizer LM heads."""
         super().__init__(
             config=config,
             base_model_class=Qwen3OmniMoeTalkerCodePredictorModel,
@@ -2628,7 +919,6 @@ class Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration(
             create_lm_head=False,
             lm_head_name="lm_head",
         )
-
         self.lm_head = nn.ModuleList(
             [
                 ColumnParallelLinear(
@@ -2657,25 +947,7 @@ class Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration(
         output_attentions: bool = False,
         output_hidden_states: bool = False,
     ) -> MoeCausalLMOutput:
-        """Forward pass through code predictor with per-group logit computation.
-
-        Runs the transformer backbone and applies each per-group LM head to produce
-        stacked logits of shape [batch, seq_len, num_groups, vocab_size].
-
-        Args:
-            inputs_embeds: Input embeddings [batch, seq_len, hidden_dim].
-            attention_mask: Optional attention mask for padding.
-            mask_info: Mask information for efficient attention.
-            position_ids: Position IDs for RoPE.
-            mode: Runtime mode (train, decode, etc.).
-            past_key_values: Cached key-value states for generation.
-            cache_metadata: Cache metadata for efficient caching.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return all hidden states.
-
-        Returns:
-            MoeCausalLMOutput with stacked per-group logits.
-        """
+        """Run the code predictor and stack per-group logits ``[batch, seq_len, num_groups, vocab]``."""
         outputs = self.model(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
@@ -2687,9 +959,7 @@ class Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration(
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
         )
-
         logits = jnp.stack([head(outputs.last_hidden_state) for head in self.lm_head], axis=2)
-
         return MoeCausalLMOutput(
             logits=logits,
             hidden_states=outputs.hidden_states,
@@ -2699,124 +969,31 @@ class Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration(
         )
 
     def get_encoder(self):
-        """Code-predictor wrapper is decoder-only — no encoder.
-
-        Raises:
-            NotImplementedError: Always.
-        """
+        """Raise NotImplementedError — decoder-only model."""
         raise NotImplementedError("This is a decoder-only model.")
 
     def get_decoder(self):
-        """Return the wrapped code-predictor decoder.
-
-        Returns:
-            spx.Module: ``self.model`` — the decoder owns the
-            transformer stack and codec embeddings.
-        """
+        """Return the wrapped code-predictor decoder."""
         return self.model.get_decoder()
 
     def get_lm_head(self):
-        """Return the per-quantizer LM head list.
-
-        Returns:
-            spx.nn.ModuleList: One :class:`ColumnParallelLinear` head per
-            residual quantizer level (length ``num_code_groups - 1``).
-            Index ``g`` produces logits for the ``g+1``-th codec group
-            (group 0 is consumed by the upstream Talker text model).
-        """
+        """Return the per-quantizer LM head list."""
         return self.lm_head
 
     def get_embedding(self):
-        """Return the canonical codec embedding from the wrapped model.
-
-        Returns:
-            spx.Module | None: The first codec quantizer's embedding
-            table, as exposed by
-            :meth:`Qwen3OmniMoeTalkerCodePredictorModel.get_embedding`.
-        """
+        """Return the canonical codec embedding from the wrapped model."""
         return self.model.get_embedding()
 
 
-class Qwen3OmniMoeTalkerModel(EasyDeLBaseModule):
-    """Talker text-side model that conditions on codec embeddings.
+class Qwen3OmniMoeTalkerModel(BaseDecoderModel):
+    """Talker decoder backbone consuming codec token embeddings through shared-expert MoE layers."""
 
-    The Talker stack consumes a sequence of codec tokens (acoustic
-    quantizer indices) plus optional textual context, embeds the codec
-    tokens through :attr:`codec_embedding`, and passes the result
-    through a stack of MoE-aware decoder layers to produce hidden states
-    consumed by the downstream code predictor and Code2Wav vocoder.
-
-    This module is the speech-side analogue of a text decoder: it owns
-    the codec embedding table and transformer body but no LM head; the
-    head is supplied by the surrounding ``ForCausalLM`` wrapper.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeTalkerTextConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize the Talker text model with codec embedding and decoder layers.
-
-        Args:
-            config: Talker text configuration.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
-            self.codec_embedding = Embed(
-                config.vocab_size,
-                config.hidden_size,
-                embedding_init=jax.nn.initializers.normal(stddev=config.initializer_range),
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-
-        remat_layer_block = auto_remat(
-            Qwen3OmniMoeTalkerTextDecoderLayer,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
-        self.layers = nn.ModuleList([])
-        for layer_idx in range(config.num_hidden_layers):
-            with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(
-                    remat_layer_block(
-                        config=config,
-                        layer_idx=layer_idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-        self._init_loop_modules(rngs=rngs)
-
-        final_layer_idx = max(0, config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
-            self.norm = RMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
+    _layer_class = Qwen3OmniMoeTalkerTextDecoderLayer
+    _embed_attr = "codec_embedding"
+    _output_router_logits_supported = True
+    _checkpoint_embeddings = False
+    _checkpoint_model_output = False
+    _validate_sequence_length = False
 
     def forward(
         self,
@@ -2832,213 +1009,33 @@ class Qwen3OmniMoeTalkerModel(EasyDeLBaseModule):
         output_hidden_states: bool = False,
         output_router_logits: bool = False,
     ) -> VLMCausalLMOutput:
-        """Forward pass through the Talker text model.
-
-        Embeds codec tokens (or uses provided embeddings) and processes them
-        through the decoder layers with optional MoE routing.
-
-        Args:
-            input_ids: Codec token IDs [batch, seq_len].
-            inputs_embeds: Pre-computed embeddings (overrides input_ids).
-            attention_mask: Attention mask for padding.
-            mask_info: Mask information for efficient attention.
-            position_ids: Position IDs for RoPE.
-            mode: Runtime mode (train, decode, etc.).
-            past_key_values: Cached key-value states for generation.
-            cache_metadata: Cache metadata for efficient caching.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return all hidden states.
-            output_router_logits: Whether to return MoE router logits.
-
-        Returns:
-            VLMCausalLMOutput with hidden states and optional router logits.
-        """
-        if inputs_embeds is None:
-            inputs_embeds = self.codec_embedding(input_ids.astype("i4"))
-
-        sequence_length = inputs_embeds.shape[1]
-        mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=input_ids,
+        """Embed codec tokens (if needed) and run the Talker MoE decoder stack."""
+        out = self._run_decoder(
+            input_ids=None if inputs_embeds is not None else input_ids,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-        )
-        if position_ids is None:
-            position_ids = mask_info.q_position_ids
-
-        hidden_states = inputs_embeds
-        if mode is None:
-            mode = (
-                common_types.MODE_DECODE
-                if sequence_length == 1 and past_key_values is not None
-                else common_types.MODE_TRAIN
-            )
-        if past_key_values is None:
-            past_key_values = TransformerCache.init_empty(self.config.num_cache_layers)
-
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-
-        all_hidden_states = () if output_hidden_states else None
-        all_attentions = () if output_attentions else None
-        all_router_logits = () if output_router_logits else None
-
-        views = past_key_values.views if past_key_values is not None else None
-        has_cache_views = views is not None and any(v is not None for v in views)
-        needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-        # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
-        trace_layers = self._layer_scan_trace(
-            False,
-            output_hidden_states=output_hidden_states,
-            output_attentions=output_attentions,
-            cache_views=views,
-            extra=needs_trace_cache or bool(output_router_logits) or self.config.is_looped,
-        )
-        cache_views = views if trace_layers else None
-        # Hoisted out of the loop body: the caching property must not be
-        # first materialized inside the lax.scan trace (tracer leak).
-        frequencies = self.frequencies
-
-        if self.config.is_looped:
-
-            def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
-                return block(
-                    hidden_states=h,
-                    mask_info=mask_info,
-                    position_ids=position_ids,
-                    mode=mode,
-                    cache_view=cache_view,
-                    cache_metadata=cache_metadata,
-                    output_attentions=output_attentions,
-                    output_router_logits=output_router_logits,
-                    frequencies=frequencies,
-                    shared_global_kv=shared_global_kv,
-                    return_shared_kv=return_shared_kv,
-                )
-
-            hidden_states, all_hidden_states, all_attentions, all_router_logits = self._run_looped_layers(
-                layers=self.layers,
-                hidden_states=hidden_states,
-                step_fn=_loop_step,
-                mask_info=mask_info,
-                cache_views=cache_views,
-                past_key_values=past_key_values,
-                trace_layers=trace_layers,
-                can_scan=not needs_trace_cache,
-                scan_scope="text",
-                output_hidden_states=bool(output_hidden_states),
-                output_attentions=bool(output_attentions),
-                output_router_logits=bool(output_router_logits),
-            )
-        else:
-
-            def _layer_loop(block, carry):
-                """Apply a single Thinker MoE decoder layer inside the layer-stack scan.
-
-                Body of ``self.layers.scan`` for the Thinker text decoder;
-                carries ``(hidden_states, cache_views, all_hidden_states,
-                all_attentions, all_router_logits, layer_index)``, optionally
-                accumulating per-layer hidden states, attention weights, and
-                MoE router logits.
-                """
-                hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx = carry
-                if output_hidden_states:
-                    all_hidden_states += (hidden_states,)
-
-                with self._layer_stage_context(idx, layers=self.layers):
-                    layer_outputs = block(
-                        hidden_states=hidden_states,
-                        mask_info=mask_info,
-                        position_ids=position_ids,
-                        mode=mode,
-                        cache_view=self._layer_cache_view_at(cv, idx, enabled=trace_layers, cache=past_key_values),
-                        cache_metadata=cache_metadata,
-                        output_attentions=output_attentions,
-                        output_router_logits=output_router_logits,
-                        frequencies=frequencies,
-                    )
-                hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
-
-                if output_attentions:
-                    all_attentions += (layer_outputs.attention_weight,)
-
-                cv = self._layer_cache_view_update(
-                    cv,
-                    idx,
-                    layer_outputs.cache_view,
-                    enabled=trace_layers,
-                    cache=past_key_values,
-                )
-                if output_router_logits and layer_outputs.router_logits is not None:
-                    all_router_logits += (layer_outputs.router_logits,)
-
-                return hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx + 1
-
-            hidden_states, _, all_hidden_states, all_attentions, all_router_logits, _ = self.layers.scan(
-                _layer_loop,
-                (hidden_states, cache_views, all_hidden_states, all_attentions, all_router_logits, 0),
-                trace=trace_layers,
-                **self._layer_scan_kwargs("text"),
-            )
-        hidden_states = self.norm(hidden_states)
-
-        return VLMCausalLMOutput(
-            last_hidden_state=hidden_states,
-            hidden_states=all_hidden_states,
-            attentions=all_attentions,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
             past_key_values=past_key_values,
-            router_logits=all_router_logits,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            output_router_logits=output_router_logits,
         )
-
-    def get_encoder(self):
-        """Talker is decoder-only — no separate encoder.
-
-        Raises:
-            NotImplementedError: Always.
-        """
-        raise NotImplementedError("This is a decoder-only model.")
-
-    def get_decoder(self):
-        """Return the Talker text decoder stack (``self``).
-
-        Returns:
-            spx.Module: ``self``. The first-group codec head is attached
-            by the surrounding ``ForConditionalGeneration`` wrapper.
-        """
-        return self
-
-    def get_lm_head(self):
-        """Base Talker text model has no LM head.
-
-        Raises:
-            NotImplementedError: Always — use
-                :class:`Qwen3OmniMoeTalkerForConditionalGeneration` to
-                attach the codec head.
-        """
-        raise NotImplementedError("Base model does not have a language model head.")
-
-    def get_embedding(self):
-        """Return the codec token embedding table.
-
-        Returns:
-            spx.Module: The :class:`Embed` mapping codec quantizer
-            indices to ``hidden_size``-dimensional vectors.
-        """
-        return self.codec_embedding
+        return VLMCausalLMOutput(
+            last_hidden_state=out.last_hidden_state,
+            hidden_states=out.hidden_states,
+            attentions=out.attentions,
+            past_key_values=out.past_key_values,
+            router_logits=getattr(out, "router_logits", None),
+        )
 
 
 class Qwen3OmniMoeTalkerForConditionalGeneration(
     BaseConditionalGenerationModule[Qwen3OmniMoeTalkerModel, Qwen3OmniMoeTalkerConfig]  # type: ignore
 ):
-    """Full Talker model combining text model and code predictor.
-
-    This model takes hidden states from the Thinker and generates
-    acoustic tokens for speech synthesis.
-    """
+    """Full Talker generator combining Talker text model, code predictor, and codec head."""
 
     def __init__(
         self,
@@ -3049,25 +1046,9 @@ class Qwen3OmniMoeTalkerForConditionalGeneration(
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize full Talker model with text model, code predictor, and projections.
-
-        Combines the talker text model, a code predictor for multi-group codec
-        token generation, text/hidden projections, and a codec head for
-        first-group token prediction.
-
-        Args:
-            config: Talker configuration with text and code predictor configs.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-        """
+        """Initialize Talker backbone, code predictor, resize projections, and codec head."""
         talker_model = Qwen3OmniMoeTalkerModel(
-            config=config.text_config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config.text_config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         super().__init__(
             config=config,
@@ -3080,30 +1061,15 @@ class Qwen3OmniMoeTalkerForConditionalGeneration(
             create_lm_head=False,
             lm_head_name="codec_head",
         )
-
         self.code_predictor = Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration(
-            config=config.code_predictor_config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config.code_predictor_config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
-
         self.text_projection = Qwen3OmniMoeTalkerResizeMLP(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         self.hidden_projection = Qwen3OmniMoeTalkerResizeMLP(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
-
         self.codec_head = ColumnParallelLinear(
             config.text_config.hidden_size,
             config.text_config.vocab_size,
@@ -3132,32 +1098,7 @@ class Qwen3OmniMoeTalkerForConditionalGeneration(
         thinker_inputs_embeds: Float[Array, "batch seq_len thinker_hidden_dim"] | None = None,
         thinker_multimodal_mask: Bool[Array, "batch seq_len"] | None = None,
     ) -> MoeCausalLMOutput:
-        """Forward pass through the full Talker model.
-
-        Projects thinker hidden states (if provided), runs the talker text model,
-        and optionally applies the codec head for first-group token logits.
-
-        Args:
-            input_ids: Codec token IDs [batch, seq_len].
-            inputs_embeds: Pre-computed embeddings (overrides input_ids and thinker_hidden_states).
-            thinker_hidden_states: Hidden states from the Thinker model to project.
-            attention_mask: Attention mask for padding.
-            mask_info: Mask information for efficient attention.
-            position_ids: Position IDs for RoPE.
-            mode: Runtime mode (train, decode, etc.).
-            past_key_values: Cached key-value states for generation.
-            cache_metadata: Cache metadata for efficient caching.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return all hidden states.
-            output_router_logits: Whether to return MoE router logits.
-            apply_codec_head: Whether to apply the codec head for logits.
-            thinker_inputs_embeds: Thinker token embeddings, projected with text_projection.
-            thinker_multimodal_mask: Select hidden_projection for multimodal tokens and
-                text_projection for text tokens when both thinker inputs are provided.
-
-        Returns:
-            MoeCausalLMOutput with codec logits and optional intermediate outputs.
-        """
+        """Project Thinker states (if supplied), run Talker backbone, and optionally apply ``codec_head``."""
         if inputs_embeds is None:
             if thinker_hidden_states is not None:
                 inputs_embeds = self.hidden_projection(thinker_hidden_states)
@@ -3183,11 +1124,7 @@ class Qwen3OmniMoeTalkerForConditionalGeneration(
             output_hidden_states=output_hidden_states,
             output_router_logits=output_router_logits,
         )
-
-        logits = None
-        if apply_codec_head:
-            logits = self.codec_head(outputs.last_hidden_state)
-
+        logits = self.codec_head(outputs.last_hidden_state) if apply_codec_head else None
         return MoeCausalLMOutput(
             logits=logits,
             hidden_states=outputs.hidden_states,
@@ -3198,56 +1135,24 @@ class Qwen3OmniMoeTalkerForConditionalGeneration(
         )
 
     def get_encoder(self):
-        """Talker generator is decoder-only — no encoder.
-
-        Raises:
-            NotImplementedError: Always.
-        """
+        """Raise NotImplementedError — decoder-only model."""
         raise NotImplementedError("This is a decoder-only model.")
 
     def get_decoder(self):
-        """Return the wrapped Talker text decoder.
-
-        Returns:
-            spx.Module: ``self.model.get_decoder()`` — the underlying
-            :class:`Qwen3OmniMoeTalkerModel`.
-        """
+        """Return the wrapped Talker text decoder."""
         return self.model.get_decoder()
 
     def get_lm_head(self):
-        """Return the first-group codec acoustic head.
-
-        The full Talker generator predicts the codec stack jointly:
-        group 0 is produced by ``self.codec_head`` from the Talker's
-        own hidden states, while groups ``1 .. num_code_groups - 1``
-        are produced by ``self.code_predictor``.
-
-        Returns:
-            ColumnParallelLinear: The codec head projecting
-            ``hidden_size`` to the codec vocabulary.
-        """
+        """Return the first-group acoustic codec head."""
         return self.codec_head
 
     def get_embedding(self):
-        """Return the codec token embedding from the wrapped Talker.
-
-        Returns:
-            spx.Module: The codec :class:`Embed` table owned by
-            :class:`Qwen3OmniMoeTalkerModel`.
-        """
+        """Return the codec token embedding from the wrapped Talker."""
         return self.model.get_embedding()
 
 
 class Qwen3OmniMoeCode2WavLayerScale(spx.Module):
-    """Learnable per-channel scaling factor applied to residual branches.
-
-    Implements the LayerScale trick (CaiT, He et al. 2021): after each
-    sublayer the residual contribution is multiplied element-wise by a
-    learned ``hidden_size``-shaped vector ``gamma``. ``gamma`` is
-    initialised to a small constant so that early in training each
-    residual branch is essentially identity, which stabilises training
-    of deep vocoder stacks.
-    """
+    """Learnable per-channel LayerScale factor applied to Code2Wav residual branches."""
 
     def __init__(
         self,
@@ -3258,42 +1163,17 @@ class Qwen3OmniMoeCode2WavLayerScale(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize learnable per-channel scale parameter.
-
-        Args:
-            dim: Number of channels to scale.
-            init_value: Initial scale value for each channel.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            rngs: Random number generator state.
-        """
-        self.weight = spx.Parameter(
-            jnp.full((dim,), init_value, dtype=param_dtype),
-        )
+        """Initialize learnable per-channel scale vector."""
+        self.weight = spx.Parameter(jnp.full((dim,), init_value, dtype=param_dtype))
         self.dtype = dtype
 
     def forward(self, x: Array) -> Array:
-        """Apply per-channel scaling to the input tensor.
-
-        Args:
-            x: Input tensor to scale.
-
-        Returns:
-            Scaled tensor with same shape as input.
-        """
+        """Scale ``x`` element-wise by ``self.weight``."""
         return x * self.weight.value.astype(self.dtype)
 
 
 class Qwen3OmniMoeCode2WavMLP(Qwen3OmniMoeTextMLP):
-    """SwiGLU feed-forward block used inside the Code2Wav transformer.
-
-    Implements the standard ``down_proj(act(gate_proj(x)) * up_proj(x))``
-    gated activation: a ``ColumnParallelLinear`` produces the gate and a
-    parallel ``ColumnParallelLinear`` produces the up-projection; the
-    elementwise product is then projected back to ``hidden_size`` via a
-    ``RowParallelLinear``. The activation function is selected by
-    ``config.hidden_act`` and ranges over ``ACT2FN``.
-    """
+    """SwiGLU feed-forward block for Code2Wav (retaining default ``lecun_normal`` init)."""
 
     def __init__(
         self,
@@ -3304,22 +1184,13 @@ class Qwen3OmniMoeCode2WavMLP(Qwen3OmniMoeTextMLP):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize gated MLP with gate, up, and down projections.
-
-        Args:
-            config: Code2Wav configuration.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-        """
+        """Initialize Code2Wav SwiGLU MLP."""
         super().__init__(
             config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
-            # Preserve Code2Wav's default ParallelLinear initializer, not the text normal initializer.
             kernel_init=jax.nn.initializers.lecun_normal(),
         )
 
@@ -3334,16 +1205,7 @@ def _code2wav_position_embeddings(config, hidden_states, position_ids=None):
 
 
 class Qwen3OmniMoeCode2WavAttention(spx.Module):
-    """Causal multi-head attention with sliding-window mask for Code2Wav.
-
-    Specialised attention block used by the Code2Wav vocoder: the same
-    QKVO projection pattern as the text decoder but with a fixed
-    ``config.sliding_window`` causal mask, which limits each query to a
-    bounded local context. This bounded attention preserves the
-    locality required for high-fidelity waveform synthesis while
-    keeping the per-step cost independent of the total decoded
-    duration.
-    """
+    """Causal sliding-window self-attention for the Code2Wav pre-transformer."""
 
     def __init__(
         self,
@@ -3355,19 +1217,7 @@ class Qwen3OmniMoeCode2WavAttention(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize sliding window attention with Q/K/V/O projections.
-
-        Uses causal attention with optional sliding window masking for
-        localized context in audio waveform generation.
-
-        Args:
-            config: Code2Wav configuration.
-            layer_idx: Index of this layer in the stack.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-        """
+        """Initialize fused QKV/O projections and sliding-window attention."""
         self.config = config
         self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
@@ -3376,9 +1226,9 @@ class Qwen3OmniMoeCode2WavAttention(spx.Module):
         self.num_key_value_heads = config.num_key_value_heads
         self.sliding_window = config.sliding_window
 
-        q_size = config.num_attention_heads * config.head_dim
-        kv_size = config.num_key_value_heads * config.head_dim
-        qkv_layout = dense_qkv_layout(q_size, kv_size)
+        qkv_layout = dense_qkv_layout(
+            config.num_attention_heads * config.head_dim, config.num_key_value_heads * config.head_dim
+        )
         self.qkv_proj = ColumnParallelLinear(
             config.hidden_size,
             qkv_layout.segment_sizes,
@@ -3398,14 +1248,13 @@ class Qwen3OmniMoeCode2WavAttention(spx.Module):
             precision=precision,
             rngs=rngs,
         )
-
         self.attention = FlexibleAttentionModule(
             rngs=rngs,
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=config.attention_dropout,
             attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
-            requires_cache=False,  # Code2Wav encoder doesn't need KV cache
+            requires_cache=False,
         )
 
     @property
@@ -3420,39 +1269,24 @@ class Qwen3OmniMoeCode2WavAttention(spx.Module):
         position_ids: Array | None = None,
         position_embeddings: tuple[Array, Array] | None = None,
     ) -> Array:
-        """Apply sliding window causal attention.
-
-        Args:
-            hidden_states: Input hidden states [batch, seq_len, hidden_dim].
-            attention_mask: Optional attention mask or MaskInfo.
-            position_ids: Optional per-token rotary position IDs.
-            position_embeddings: Optional shared cosine/sine tables from the transformer trunk.
-
-        Returns:
-            Attention output with same shape as input hidden states.
-        """
+        """Apply sliding-window causal attention with split-half RoPE."""
         batch_size, seq_len, _ = hidden_states.shape
-
-        qkv = self.qkv_proj(hidden_states)
-        q, k, v = self.qkv_proj.split(qkv, config=self.config)
-
-        q = q.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
-        k = k.reshape(batch_size, seq_len, self.num_key_value_heads, self.head_dim)
-        v = v.reshape(batch_size, seq_len, self.num_key_value_heads, self.head_dim)
+        pm = self.config.runtime_sharding_resolver
+        q, k, v = self.qkv_proj.split(self.qkv_proj(hidden_states), config=self.config)
         q = apply_logical_sharding(
-            q,
+            q.reshape(batch_size, seq_len, self.num_heads, self.head_dim),
             dynamic_axes=common_types.AttnQSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
+            partition_manager=pm,
         )
         k = apply_logical_sharding(
-            k,
+            k.reshape(batch_size, seq_len, self.num_key_value_heads, self.head_dim),
             dynamic_axes=common_types.AttnKVSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
+            partition_manager=pm,
         )
         v = apply_logical_sharding(
-            v,
+            v.reshape(batch_size, seq_len, self.num_key_value_heads, self.head_dim),
             dynamic_axes=common_types.AttnKVSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
+            partition_manager=pm,
         )
 
         cos, sin = (
@@ -3468,8 +1302,6 @@ class Qwen3OmniMoeCode2WavAttention(spx.Module):
         elif isinstance(attention_mask, MaskInfo):
             mask_info = attention_mask
         elif attention_mask.ndim == 2:
-            # Encode 2-D key validity lazily via O(B * L) segment IDs instead of
-            # materializing an O(L^2) causal/window mask tensor.
             mask_2d = jnp.asarray(attention_mask, dtype=jnp.bool_)
             mask_info = MaskInfo.from_segments(
                 q_segment_ids=jnp.zeros((batch_size, seq_len), dtype=jnp.int32),
@@ -3487,32 +1319,21 @@ class Qwen3OmniMoeCode2WavAttention(spx.Module):
             causal=True,
             sliding_window=self.sliding_window,
         ).attention_outputs
-
-        attn_output = attn_output.reshape(batch_size, seq_len, -1)
         attn_output = apply_logical_sharding(
-            attn_output,
+            attn_output.reshape(batch_size, seq_len, -1),
             dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
+            partition_manager=pm,
         )
-        attn_output = self.o_proj(attn_output)
-        attn_output = apply_logical_sharding(
-            attn_output,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
+        return typing.cast(
+            Array,
+            apply_logical_sharding(
+                self.o_proj(attn_output), dynamic_axes=common_types.HiddenStateSharding, partition_manager=pm
+            ),
         )
-        return typing.cast(Array, attn_output)
 
 
 class Qwen3OmniMoeCode2WavTransformerLayer(spx.Module):
-    """Pre-norm transformer block for the Code2Wav vocoder.
-
-    Stacks RMSNorm + sliding-window self-attention + LayerScale, then a
-    second RMSNorm + SwiGLU MLP + LayerScale. Each residual branch is
-    multiplied by its own learnable per-channel ``gamma`` so the early
-    block is near-identity, which is critical for stable training of
-    the deep stack used to predict raw waveform samples from codec
-    tokens.
-    """
+    """Pre-norm Code2Wav transformer block with LayerScale on both residual branches."""
 
     def __init__(
         self,
@@ -3524,33 +1345,14 @@ class Qwen3OmniMoeCode2WavTransformerLayer(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize transformer layer with attention, MLP, and LayerScale branches.
-
-        Args:
-            config: Code2Wav configuration.
-            layer_idx: Index of this layer in the stack.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-        """
+        """Initialize norms, sliding-window attention, MLP, and LayerScale weights."""
         self.config = config
         self.layer_idx = layer_idx
-
         self.input_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
+            config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.self_attn = Qwen3OmniMoeCode2WavAttention(
-            config=config,
-            layer_idx=layer_idx,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, layer_idx=layer_idx, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         self.self_attn_layer_scale = Qwen3OmniMoeCode2WavLayerScale(
             config.hidden_size,
@@ -3559,20 +1361,11 @@ class Qwen3OmniMoeCode2WavTransformerLayer(spx.Module):
             param_dtype=param_dtype,
             rngs=rngs,
         )
-
         self.post_attention_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
+            config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.mlp = Qwen3OmniMoeCode2WavMLP(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         self.mlp_layer_scale = Qwen3OmniMoeCode2WavLayerScale(
             config.hidden_size,
@@ -3589,46 +1382,20 @@ class Qwen3OmniMoeCode2WavTransformerLayer(spx.Module):
         position_ids: Array | None = None,
         position_embeddings: tuple[Array, Array] | None = None,
     ) -> Array:
-        """Run pre-norm transformer layer with LayerScale on both residual branches.
-
-        Args:
-            hidden_states: Input hidden states [batch, seq_len, hidden_dim].
-            attention_mask: Optional attention mask.
-            position_ids: Optional position IDs.
-
-        Returns:
-            Updated hidden states with same shape as input.
-        """
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        attn_output = self.self_attn(hidden_states, attention_mask, position_ids, position_embeddings)
-        hidden_states = residual + self.self_attn_layer_scale(attn_output)
-
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        if self.config.use_scan_mlp:
-            mlp_output = blockwise_ffn(
-                self.mlp,
-                hidden_states,
-                self.config.scan_mlp_chunk_size,
-            )
-        else:
-            mlp_output = self.mlp(hidden_states)
-        hidden_states = residual + self.mlp_layer_scale(mlp_output)
-
-        return hidden_states
+        """Apply LayerScale-weighted pre-norm attention and MLP residuals."""
+        attn_out = self.self_attn(self.input_layernorm(hidden_states), attention_mask, position_ids, position_embeddings)
+        hidden_states = hidden_states + self.self_attn_layer_scale(attn_out)
+        mlp_in = self.post_attention_layernorm(hidden_states)
+        mlp_out = (
+            blockwise_ffn(self.mlp, mlp_in, self.config.scan_mlp_chunk_size)
+            if self.config.use_scan_mlp
+            else self.mlp(mlp_in)
+        )
+        return hidden_states + self.mlp_layer_scale(mlp_out)
 
 
 class Qwen3OmniMoeCode2WavTransformerModel(EasyDeLLayerStackMixin, spx.Module):
-    """Stacked Code2Wav transformer trunk consumed by the upsampler.
-
-    Owns the list of :class:`Qwen3OmniMoeCode2WavTransformerLayer`
-    blocks and the final RMSNorm. The output is a sequence of
-    ``hidden_size``-dimensional vectors that downstream upsampling
-    convolutions transform into raw audio samples; no LM head is
-    attached because Code2Wav synthesises waveforms directly rather
-    than predicting discrete tokens.
-    """
+    """Stacked Code2Wav pre-transformer trunk with final RMSNorm."""
 
     def __init__(
         self,
@@ -3639,17 +1406,8 @@ class Qwen3OmniMoeCode2WavTransformerModel(EasyDeLLayerStackMixin, spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize transformer model with stacked layers and final norm.
-
-        Args:
-            config: Code2Wav configuration.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-        """
+        """Initialize Code2Wav layers and final RMSNorm."""
         self.config = config
-
         self.layers = nn.ModuleList([])
         for layer_idx in range(config.num_hidden_layers):
             with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
@@ -3663,68 +1421,34 @@ class Qwen3OmniMoeCode2WavTransformerModel(EasyDeLLayerStackMixin, spx.Module):
                         rngs=rngs,
                     )
                 )
-
-        final_layer_idx = max(0, config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
+        with self.assign_layer_stage(max(0, config.num_hidden_layers - 1), total_layers=config.num_hidden_layers):
             self.norm = RMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
+                config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
             )
 
     def forward(
-        self,
-        inputs_embeds: Array,
-        attention_mask: Array | None = None,
-        position_ids: Array | None = None,
+        self, inputs_embeds: Array, attention_mask: Array | None = None, position_ids: Array | None = None
     ) -> BaseModelOutput:
-        """Forward pass through all transformer layers followed by final norm.
-
-        Args:
-            inputs_embeds: Input embeddings [batch, seq_len, hidden_dim].
-            attention_mask: Optional attention mask.
-            position_ids: Optional position IDs.
-
-        Returns:
-            BaseModelOutput with normalized last hidden state.
-        """
-        hidden_states = inputs_embeds
-        position_embeddings = _code2wav_position_embeddings(self.config, hidden_states, position_ids)
+        """Scan through Code2Wav transformer layers and apply final norm."""
+        position_embeddings = _code2wav_position_embeddings(self.config, inputs_embeds, position_ids)
 
         def _layer_loop(layer, carry):
-            """Apply a single code-predictor decoder layer inside the layer-stack scan.
-
-            Body of ``self.layers.scan`` for the Talker code-predictor
-            decoder; runs ``layer`` on the current hidden states with
-            ``attention_mask`` and ``position_ids``, and returns the
-            updated carry tuple.
-            """
-            hidden_states, idx = carry
+            hs, idx = carry
             with self._layer_stage_context(idx, layers=self.layers):
-                hidden_states = layer(hidden_states, attention_mask, position_ids, position_embeddings)
-            hidden_states = self._mark_layer_stage_boundary(hidden_states, idx, layers=self.layers)
-
-            return hidden_states, idx + 1
+                hs = layer(hs, attention_mask, position_ids, position_embeddings)
+            return self._mark_layer_stage_boundary(hs, idx, layers=self.layers), idx + 1
 
         hidden_states, _ = self.layers.scan(
             _layer_loop,
-            (hidden_states, 0),
+            (inputs_embeds, 0),
             trace=not self.config.scan_layers or self._pipeline_stage_count() > 1,
             **self._layer_scan_kwargs("text"),
         )
-        hidden_states = self.norm(hidden_states)
-
-        return BaseModelOutput(last_hidden_state=hidden_states)
+        return BaseModelOutput(last_hidden_state=self.norm(hidden_states))
 
 
 class Qwen3OmniMoeCode2Wav(EasyDeLBaseModule):
-    """Code2Wav vocoder: converts codec tokens to waveform.
-
-    Uses transformer with sliding window attention and ConvNeXt
-    upsampling blocks.
-    """
+    """Code2Wav vocoder pre-transformer converting multi-quantizer codec tokens into audio features."""
 
     def __init__(
         self,
@@ -3735,27 +1459,8 @@ class Qwen3OmniMoeCode2Wav(EasyDeLBaseModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Code2Wav vocoder with codec embeddings and transformer.
-
-        Uses offset-based indexing for a single shared embedding across all
-        quantizers, followed by a pre-transformer for feature processing.
-
-        Args:
-            config: Code2Wav vocoder configuration.
-            dtype: Computation data type.
-            param_dtype: Parameter storage data type.
-            precision: JAX numerical precision.
-            rngs: Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        # Single embedding for all quantizers with offset-based indexing
+        """Initialize shared offset codec embedding and pre-transformer."""
+        super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
         self.code_embedding = Embed(
             config.codebook_size * config.num_quantizers,
             config.hidden_size,
@@ -3764,80 +1469,36 @@ class Qwen3OmniMoeCode2Wav(EasyDeLBaseModule):
             rngs=rngs,
         )
         self.code_offset = jnp.arange(config.num_quantizers).reshape(1, -1, 1) * config.codebook_size
-
         self.pre_transformer = Qwen3OmniMoeCode2WavTransformerModel(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
-        # Note: upsample and decoder blocks are not implemented here as they require
-        # ConvNeXt blocks. The HuggingFace implementation uses these for audio synthesis.
 
     def forward(
         self,
         codec_tokens: Int[Array, "batch num_quantizers seq_len"],
         attention_mask: Bool[Array, "batch seq_len"] | None = None,
     ) -> BaseModelOutput:
-        """Forward pass of Code2Wav vocoder.
-
-        Args:
-            codec_tokens: Codec tokens from talker [batch, num_quantizers, seq_len].
-            attention_mask: Optional attention mask.
-
-        Returns:
-            BaseModelOutput with audio features (not full waveform - upsampling done externally).
-        """
-        # codes shape: [batch, num_quantizers, seq_len]
-        codes_with_offset = codec_tokens + self.code_offset
-        hidden_states = self.code_embedding(codes_with_offset.astype("i4")).mean(axis=1)
-
-        outputs = typing.cast(BaseModelOutput, self.pre_transformer(hidden_states, attention_mask))
-
-        return outputs
+        """Embed offset codec tokens, average over quantizers, and run ``pre_transformer``."""
+        hidden_states = self.code_embedding((codec_tokens + self.code_offset).astype("i4")).mean(axis=1)
+        return typing.cast(BaseModelOutput, self.pre_transformer(hidden_states, attention_mask))
 
     def get_encoder(self):
-        """Code2Wav is decoder-only — no encoder.
-
-        Raises:
-            NotImplementedError: Always.
-        """
+        """Raise NotImplementedError — decoder-only vocoder."""
         raise NotImplementedError("Code2Wav is a decoder-only model.")
 
     def get_decoder(self):
-        """Return ``self`` — Code2Wav owns its own pre-transformer body.
-
-        Returns:
-            spx.Module: ``self``.
-        """
+        """Return ``self``."""
         return self
 
     def get_lm_head(self):
-        """Code2Wav synthesises waveforms via upsampling, not via an LM head.
-
-        Raises:
-            NotImplementedError: Always — there is no token vocabulary at
-                the output; the post-transformer upsampling blocks emit
-                continuous audio samples directly.
-        """
+        """Raise NotImplementedError — Code2Wav uses upsampling, not an LM head."""
         raise NotImplementedError("Code2Wav uses upsampling blocks, not an LM head.")
 
     def get_embedding(self):
-        """Return the codec token embedding consumed by the pre-transformer.
-
-        Returns:
-            spx.Module: The :class:`Embed` table indexed by quantizer
-            tokens (after applying the per-quantizer offset stored in
-            ``self.code_offset``).
-        """
+        """Return the shared codec embedding table."""
         return self.code_embedding
 
 
-# The cumsum-gather merge is shared infrastructure; these families each had
-# their own copy of it. `BaseVisionLanguageModule.merge_multimodal_embeddings`
-# is the same algorithm, so bind the module-level name to it rather than
-# restating it. Keeping the name means call sites (and importers) are unchanged.
 merge_multimodal_embeddings = BaseVisionLanguageModule.merge_multimodal_embeddings
 
 
@@ -3857,7 +1518,7 @@ def _visual_deepstack_embeddings(
     image_deepstack: list[Array] | None = None,
     video_deepstack: list[Array] | None = None,
 ) -> tuple[Array | None, Array | None, Array | None, list[Array] | None]:
-    """Collect raw/cached visual features and align every intermediate residual."""
+    """Collect raw/cached visual features and align every intermediate DeepStack residual."""
     image_mask = input_ids == image_token_id if image_embeds is not None else None
     video_mask = input_ids == video_token_id if video_embeds is not None else None
     if pixel_values is not None:
@@ -3882,8 +1543,6 @@ def _visual_deepstack_embeddings(
             raise ValueError("Cached DeepStack residuals require matching visual embedding shapes.")
     if image_mask is not None and video_mask is not None:
         visual_mask = image_mask | video_mask
-        # Use a fixed output width (from the vision towers) so this also
-        # works when the thinker forward is traced under jax.jit.
         num_visual = image_embeds.shape[0] + video_embeds.shape[0]
         visual_indices = jnp.nonzero(visual_mask.reshape(-1), size=num_visual, fill_value=0)[0]
         image_slots = image_mask.reshape(-1)[visual_indices]
@@ -3893,8 +1552,7 @@ def _visual_deepstack_embeddings(
             image_idx = jnp.where(image_slots, jnp.cumsum(image_slots) - 1, 0)
             video_idx = jnp.where(video_slots, jnp.cumsum(video_slots) - 1, 0)
             merged = jnp.where(image_slots[:, None], image_layer[image_idx], 0)
-            merged = jnp.where(video_slots[:, None], video_layer[video_idx], merged)
-            deepstack.append(merged)
+            deepstack.append(jnp.where(video_slots[:, None], video_layer[video_idx], merged))
         return image_embeds, video_embeds, visual_mask, deepstack
     if image_mask is not None:
         return image_embeds, None, image_mask, image_deepstack
@@ -3911,87 +1569,92 @@ def _inject_visual_deepstack(hidden_states: Array, visual_mask: Array, visual_em
     if residuals.shape[0] == flattened.shape[0]:
         aligned = residuals
     else:
-        index = jnp.where(mask, jnp.cumsum(mask) - 1, 0)
-        aligned = residuals[index]
-    updated = jnp.where(mask[:, None], flattened + aligned.astype(flattened.dtype), flattened)
-    return updated.reshape(hidden_states.shape)
+        aligned = residuals[jnp.where(mask, jnp.cumsum(mask) - 1, 0)]
+    return jnp.where(mask[:, None], flattened + aligned.astype(flattened.dtype), flattened).reshape(hidden_states.shape)
 
 
-class Qwen3OmniMoeThinkerTextModel(EasyDeLBaseModule):
-    """Text decoder model for Qwen3OmniMoe Thinker.
-
-    A transformer decoder with MoE layers for text generation. Contains
-    only the text processing components (embed_tokens, layers, norm).
-    This matches HuggingFace's Qwen3OmniMoeThinkerTextModel structure where
-    audio_tower and visual are at the top level of ForConditionalGeneration.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeTextConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
+def _merge_omni_embeddings(
+    *,
+    text_embed_fn,
+    audio_tower,
+    visual,
+    hidden_size: int,
+    audio_token_id: int,
+    image_token_id: int,
+    video_token_id: int,
+    input_ids,
+    inputs_embeds=None,
+    input_features=None,
+    feature_lens=None,
+    feature_attention_mask=None,
+    audio_embeds=None,
+    pixel_values=None,
+    image_grid_thw=None,
+    image_max_grid_size=None,
+    image_embeds=None,
+    pixel_values_videos=None,
+    video_grid_thw=None,
+    video_max_grid_size=None,
+    video_embeds=None,
+) -> Array:
+    """Compute text embeddings and scatter audio, image, and video embeddings into placeholders."""
+    if inputs_embeds is None:
+        inputs_embeds = checkpoint_name(text_embed_fn(input_ids), "embeddings")
+    if input_ids is None and any(
+        x is not None
+        for x in (input_features, audio_embeds, pixel_values, image_embeds, pixel_values_videos, video_embeds)
     ):
-        """Initialize Thinker text model.
+        raise ValueError("`input_ids` must be provided to merge multimodal embeddings.")
 
-        Args:
-            config (Qwen3OmniMoeTextConfig): Text decoder configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+    audio_valid_length = None
+    if audio_embeds is None and input_features is not None:
+        audio_embeds, audio_valid_length = _encode_audio_for_merging(
+            audio_tower, input_features, feature_lens, feature_attention_mask
+        )
+    if audio_embeds is not None:
+        if audio_embeds.ndim == 3:
+            audio_embeds = audio_embeds.reshape(-1, hidden_size)
+        inputs_embeds = merge_multimodal_embeddings(
+            input_ids,
+            inputs_embeds,
+            audio_embeds.astype(inputs_embeds.dtype),
+            audio_token_id,
+            multimodal_embeddings_valid_length=audio_valid_length,
         )
 
-        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
-            self.embed_tokens = Embed(
-                config.vocab_size,
-                config.hidden_size,
-                embedding_init=jax.nn.initializers.normal(stddev=config.initializer_range),
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
+    for raw_pixels, grid_thw, max_grid, embeds, token_id, grid_name in (
+        (pixel_values, image_grid_thw, image_max_grid_size, image_embeds, image_token_id, "image_grid_thw"),
+        (pixel_values_videos, video_grid_thw, video_max_grid_size, video_embeds, video_token_id, "video_grid_thw"),
+    ):
+        if embeds is None and raw_pixels is not None:
+            if grid_thw is None:
+                raise ValueError(f"`{grid_name}` must be provided when pixel values are not None.")
+            if max_grid is None:
+                max_grid = int(jnp.max(grid_thw[:, 1:]).item())
+            embeds, _ = visual(raw_pixels, grid_thw, max_grid)
+        if embeds is not None:
+            if embeds.ndim > 2:
+                embeds = embeds.reshape(-1, embeds.shape[-1])
+            inputs_embeds = merge_multimodal_embeddings(
+                input_ids, inputs_embeds, embeds.astype(inputs_embeds.dtype), token_id
             )
+    return inputs_embeds  # pyright: ignore[reportReturnType]
 
-        remat_layer_block = auto_remat(
-            Qwen3OmniMoeTextDecoderLayer,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
-        self.layers = nn.ModuleList([])
-        for layer_idx in range(config.num_hidden_layers):
-            with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(
-                    remat_layer_block(
-                        config=config,
-                        layer_idx=layer_idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-        self._init_loop_modules(rngs=rngs)
 
-        final_layer_idx = max(0, config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
-            self.norm = RMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
+class Qwen3OmniMoeThinkerTextModel(BaseDeepStackDecoderModel):
+    """Text MoE decoder backbone for Qwen3OmniMoe Thinker with DeepStack injection."""
+
+    _layer_class = Qwen3OmniMoeTextDecoderLayer
+    _output_router_logits_supported = True
+    _broadcast_3d_position_ids = False
+    _use_qk_rope_head_dim = False
+    _apply_input_sharding = False
+    _checkpoint_embeddings = False
+    _checkpoint_model_output = False
+    _validate_sequence_length = False
+
+    def _deepstack_process(self, hidden_states: Array, visual_pos_masks: Array, visual_embeds: Array) -> Array:
+        return _inject_visual_deepstack(hidden_states, visual_pos_masks, visual_embeds)
 
     def forward(
         self,
@@ -4009,219 +1672,39 @@ class Qwen3OmniMoeThinkerTextModel(EasyDeLBaseModule):
         visual_pos_masks: Array | None = None,
         deepstack_visual_embeds: list[Array] | None = None,
     ) -> VLMCausalLMOutput:
-        """Forward pass through text decoder.
-
-        Args:
-            input_ids: Input token IDs [batch, seq_len].
-            inputs_embeds: Input embeddings if provided instead of input_ids.
-            attention_mask: Attention mask for padding.
-            mask_info: Mask information for efficient attention.
-            position_ids: Position IDs for tokens.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return all hidden states.
-            output_router_logits: Whether to return MoE router logits.
-            mode: Runtime mode (train, decode, etc.).
-            past_key_values: Cached key-value states for generation.
-            cache_metadata: Cache metadata for efficient caching.
-            visual_pos_masks: Positions occupied by image or video tokens.
-            deepstack_visual_embeds: Intermediate visual features to inject after early layers.
-
-        Returns:
-            VLMCausalLMOutput: Model outputs including hidden states, attentions,
-                and router logits if requested.
-        """
-        config = self.config
-        output_router_logits = output_router_logits if output_router_logits is not None else config.output_router_logits
-        output_hidden_states = output_hidden_states if output_hidden_states is not None else config.output_hidden_states
-        output_attentions = output_attentions if output_attentions is not None else config.output_attentions
-
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
-
-        mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-        )
-        if position_ids is None:
-            position_ids = mask_info.q_position_ids
-
-        all_hidden_states = () if output_hidden_states else None
-        all_self_attentions = () if output_attentions else None
-        all_router_logits = () if output_router_logits else None
-
-        hidden_states = inputs_embeds
+        """Run the Thinker MoE text decoder with optional DeepStack visual injection."""
         if deepstack_visual_embeds is not None and visual_pos_masks is None:
             raise ValueError("`visual_pos_masks` must be provided when `deepstack_visual_embeds` is not None.")
-
-        views = past_key_values.views if past_key_values is not None else None
-        has_cache_views = views is not None and any(v is not None for v in views)
-        needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-        has_deepstack = bool(deepstack_visual_embeds)
-        # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
-        trace_layers = self._layer_scan_trace(
-            False,
-            output_hidden_states=output_hidden_states,
-            output_attentions=output_attentions,
-            cache_views=views,
-            extra=needs_trace_cache or bool(output_router_logits) or has_deepstack or self.config.is_looped,
-        )
-        cache_views = views if trace_layers else None
-        # Hoisted out of the loop body: the caching property must not be
-        # first materialized inside the lax.scan trace (tracer leak).
-        frequencies = self.frequencies
-
-        if self.config.is_looped:
-            applied_deepstack: set[int] = set()
-
-            def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
-                layer_res = block(
-                    hidden_states=h,
-                    mask_info=mask_info,
-                    position_ids=position_ids,
-                    output_attentions=output_attentions,
-                    output_router_logits=output_router_logits,
-                    mode=mode,
-                    cache_view=cache_view,
-                    cache_metadata=cache_metadata,
-                    frequencies=frequencies,
-                    shared_global_kv=shared_global_kv,
-                    return_shared_kv=return_shared_kv,
-                )
-                if has_deepstack:
-                    phys_idx = block.layer_idx
-                    if phys_idx < len(deepstack_visual_embeds) and phys_idx not in applied_deepstack:
-                        applied_deepstack.add(phys_idx)
-                        if return_shared_kv:
-                            layer_out, captured_kv = layer_res
-                        else:
-                            layer_out, captured_kv = layer_res, None
-                        layer_out = DecoderLayerOutput(
-                            hidden_states=_inject_visual_deepstack(
-                                layer_out.hidden_states,
-                                visual_pos_masks,
-                                deepstack_visual_embeds[phys_idx],
-                            ),
-                            attention_weight=layer_out.attention_weight,
-                            router_logits=layer_out.router_logits,
-                            cache_view=layer_out.cache_view,
-                        )
-                        return (layer_out, captured_kv) if return_shared_kv else layer_out
-                return layer_res
-
-            hidden_states, all_hidden_states, all_self_attentions, all_router_logits = self._run_looped_layers(
-                layers=self.layers,
-                hidden_states=hidden_states,
-                step_fn=_loop_step,
-                mask_info=mask_info,
-                cache_views=cache_views,
-                past_key_values=past_key_values,
-                trace_layers=trace_layers,
-                can_scan=not needs_trace_cache and not has_deepstack,
-                scan_scope="text",
-                output_hidden_states=bool(output_hidden_states),
-                output_attentions=bool(output_attentions),
-                output_router_logits=bool(output_router_logits),
-            )
-        else:
-
-            def _layer_loop(layer, carry):
-                """Apply a single Thinker text MoE decoder layer inside the layer-stack scan.
-
-                Body of ``self.layers.scan`` for the Thinker text decoder;
-                runs ``layer`` on the current hidden states, writes the
-                returned KV cache view back, optionally accumulates per-layer
-                hidden states, self-attention weights, and MoE router logits,
-                and returns the updated carry tuple.
-                """
-                hidden_states, cv, all_hidden_states, all_self_attentions, all_router_logits, layer_idx = carry
-                if output_hidden_states:
-                    all_hidden_states += (hidden_states,)
-
-                with self._layer_stage_context(layer_idx, layers=self.layers):
-                    layer_outputs = layer(
-                        hidden_states=hidden_states,
-                        mask_info=mask_info,
-                        position_ids=position_ids,
-                        output_attentions=output_attentions,
-                        output_router_logits=output_router_logits,
-                        mode=mode,
-                        cache_view=self._layer_cache_view_at(cv, layer_idx, enabled=trace_layers, cache=past_key_values),
-                        cache_metadata=cache_metadata,
-                        frequencies=frequencies,
-                    )
-                hidden_states = layer_outputs.hidden_states
-                # Truthiness (not ``is not None``) so an empty list never reaches the traced index
-                # comparison: an empty list lets the layer stack take the lax.scan path.
-                if deepstack_visual_embeds and layer_idx < len(deepstack_visual_embeds):
-                    hidden_states = _inject_visual_deepstack(
-                        hidden_states, visual_pos_masks, deepstack_visual_embeds[layer_idx]
-                    )
-                hidden_states = self._mark_layer_stage_boundary(hidden_states, layer_idx, layers=self.layers)
-
-                if output_attentions:
-                    all_self_attentions += (layer_outputs.attention_weight,)
-                cv = self._layer_cache_view_update(
-                    cv,
-                    layer_idx,
-                    layer_outputs.cache_view,
-                    enabled=trace_layers,
-                    cache=past_key_values,
-                )
-                if output_router_logits and layer_outputs.router_logits is not None:
-                    all_router_logits += (layer_outputs.router_logits,)
-
-                return hidden_states, cv, all_hidden_states, all_self_attentions, all_router_logits, layer_idx + 1
-
-            hidden_states, _, all_hidden_states, all_self_attentions, all_router_logits, _ = self.layers.scan(
-                _layer_loop,
-                (hidden_states, cache_views, all_hidden_states, all_self_attentions, all_router_logits, 0),
-                trace=trace_layers,
-                **self._layer_scan_kwargs("text"),
-            )
-        hidden_states = self.norm(hidden_states)
-
-        if output_hidden_states:
-            all_hidden_states += (hidden_states,)
-
-        return VLMCausalLMOutput(
-            last_hidden_state=hidden_states,
-            hidden_states=all_hidden_states,
-            attentions=all_self_attentions,
-            router_logits=all_router_logits,
+        out = self._run_deepstack_decoder(
+            input_ids=None if inputs_embeds is not None else input_ids,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
             past_key_values=past_key_values,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            output_router_logits=output_router_logits,
+            visual_pos_masks=visual_pos_masks,
+            deepstack_visual_embeds=deepstack_visual_embeds,
+        )
+        return VLMCausalLMOutput(
+            last_hidden_state=out.last_hidden_state,
+            hidden_states=out.hidden_states,
+            attentions=out.attentions,
+            router_logits=getattr(out, "router_logits", None),
+            past_key_values=out.past_key_values,
         )
 
     def get_input_embeddings(self):
-        """Return the text token embedding (HuggingFace-compatible alias).
-
-        Returns:
-            spx.Module: The :attr:`embed_tokens` table.
-        """
+        """Return the text token embedding table."""
         return self.embed_tokens
 
     def set_input_embeddings(self, value):
-        """Replace the text token embedding in-place.
-
-        Args:
-            value: Replacement embedding module — must accept
-                integer ``input_ids`` of shape ``(batch, seq_len)`` and
-                produce hidden states of shape
-                ``(batch, seq_len, hidden_size)``.
-        """
+        """Replace the text token embedding table."""
         self.embed_tokens = value
-
-    def get_embedding(self):
-        """Return the text token embedding (EasyDeL-style alias).
-
-        Returns:
-            spx.Module: Same module as :meth:`get_input_embeddings`;
-            duplicated to satisfy both the EasyDeL and HF naming
-            conventions used elsewhere in the codebase.
-        """
-        return self.embed_tokens
 
 
 class _TextConfigLoopProxy:
@@ -4237,17 +1720,7 @@ class _TextConfigLoopProxy:
 
 @register_module(TaskType.BASE_MODULE, config=Qwen3OmniMoeThinkerConfig, model_type="qwen3_omni_moe")
 class Qwen3OmniMoeModel(EasyDeLBaseModule):
-    """Base Qwen3OmniMoe Thinker model combining audio, vision, and text.
-
-    A multimodal encoder-decoder model that processes:
-    - Audio inputs via mel-spectrogram encoding
-    - Visual inputs (images/videos) via patch embedding and transformer
-    - Text inputs via token embedding
-
-    Note: This class is kept for backward compatibility. The audio and visual
-    components are nested under this model, while in HuggingFace they're at
-    the ForConditionalGeneration level.
-    """
+    """Backward-compatible base Qwen3OmniMoe Thinker combining audio, vision, and text decoder."""
 
     def __init__(
         self,
@@ -4258,42 +1731,15 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize base Qwen3OmniMoe model.
-
-        Args:
-            config (Qwen3OmniMoeThinkerConfig): Thinker configuration with audio,
-                vision, and text configurations.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
+        """Initialize audio encoder, vision encoder, text embeddings, layers, and final norm."""
+        super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
         self.audio = Qwen3OmniMoeAudioEncoder(
-            config=config.audio_config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config.audio_config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
-
         self.visual = Qwen3OmniMoeVisionEncoder(
-            config=config.vision_config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config.vision_config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
-
         text_config = config.text_config
-
         with self.assign_layer_stage(0, total_layers=text_config.num_hidden_layers):
             self.embed_tokens = Embed(
                 text_config.vocab_size,
@@ -4303,7 +1749,6 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
                 param_dtype=param_dtype,
                 rngs=rngs,
             )
-
         remat_layer_block = auto_remat(
             Qwen3OmniMoeTextDecoderLayer,
             policy=config.gradient_checkpointing,
@@ -4327,15 +1772,11 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         LoopTransformerMixin._init_loop_modules(loop_proxy, rngs=rngs)
         self.loop_gates = loop_proxy.loop_gates
         self.loop_iter_embeddings = loop_proxy.loop_iter_embeddings
-
-        final_layer_idx = max(0, text_config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=text_config.num_hidden_layers):
+        with self.assign_layer_stage(
+            max(0, text_config.num_hidden_layers - 1), total_layers=text_config.num_hidden_layers
+        ):
             self.norm = RMSNorm(
-                text_config.hidden_size,
-                eps=text_config.rms_norm_eps,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
+                text_config.hidden_size, eps=text_config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
             )
 
     def compute_embedding(
@@ -4357,99 +1798,31 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         video_embeds: Array | None = None,
         **kwargs,
     ) -> Array:
-        """Compute embeddings by merging text, audio, image, and video inputs.
-
-        Processes token IDs into text embeddings, then merges in any multimodal
-        embeddings (audio, image, video) at their respective placeholder positions.
-
-        Args:
-            input_ids: Input token IDs of shape (batch_size, sequence_length).
-            inputs_embeds: Pre-computed text embeddings. If None, computed from input_ids.
-            input_features: Raw audio features (mel-spectrogram) to encode.
-            feature_lens: Valid mel-frame count for each audio sample.
-            feature_attention_mask: Padding mask over mel frames.
-            audio_embeds: Pre-computed audio embeddings to merge.
-            pixel_values: Raw image pixel values to encode via vision encoder.
-            image_grid_thw: Grid dimensions (temporal, height, width) for each image.
-            image_max_grid_size: Maximum grid size for image position embeddings.
-            image_embeds: Pre-computed image embeddings to merge.
-            pixel_values_videos: Raw video pixel values to encode via vision encoder.
-            video_grid_thw: Grid dimensions (temporal, height, width) for each video.
-            video_max_grid_size: Maximum grid size for video position embeddings.
-            video_embeds: Pre-computed video embeddings to merge.
-            **kwargs: Additional keyword arguments.
-
-        Returns:
-            Array: Merged embeddings of shape (batch_size, sequence_length, hidden_size).
-
-        Raises:
-            ValueError: If input_ids is None when multimodal inputs are provided.
-        """
-        if inputs_embeds is None:
-            inputs_embeds = checkpoint_name(super().compute_embedding(input_ids), "embeddings")
-
-        if input_ids is None and (
-            input_features is not None
-            or audio_embeds is not None
-            or pixel_values is not None
-            or image_embeds is not None
-            or pixel_values_videos is not None
-            or video_embeds is not None
-        ):
-            raise ValueError("`input_ids` must be provided to merge multimodal embeddings.")
-
-        audio_valid_length = None
-        if audio_embeds is None and input_features is not None:
-            audio_embeds, audio_valid_length = _encode_audio_for_merging(
-                self.audio, input_features, feature_lens, feature_attention_mask
-            )
-
-        if audio_embeds is not None:
-            if audio_embeds.ndim == 3:
-                audio_embeds = audio_embeds.reshape(-1, self.config.text_config.hidden_size)
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids,
-                inputs_embeds,
-                audio_embeds.astype(inputs_embeds.dtype),
-                self.config.audio_token_id,
-                multimodal_embeddings_valid_length=audio_valid_length,
-            )
-
-        if image_embeds is None and pixel_values is not None:
-            if image_grid_thw is None:
-                raise ValueError("`image_grid_thw` must be provided when `pixel_values` is not None.")
-            if image_max_grid_size is None:
-                image_max_grid_size = int(jnp.max(image_grid_thw[:, 1:]).item())
-            image_embeds, _ = self.visual(pixel_values, image_grid_thw, image_max_grid_size)
-
-        if image_embeds is not None:
-            if image_embeds.ndim > 2:
-                image_embeds = image_embeds.reshape(-1, image_embeds.shape[-1])
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids,
-                inputs_embeds,
-                image_embeds.astype(inputs_embeds.dtype),
-                self.config.image_token_id,
-            )
-
-        if video_embeds is None and pixel_values_videos is not None:
-            if video_grid_thw is None:
-                raise ValueError("`video_grid_thw` must be provided when `pixel_values_videos` is not None.")
-            if video_max_grid_size is None:
-                video_max_grid_size = int(jnp.max(video_grid_thw[:, 1:]).item())
-            video_embeds, _ = self.visual(pixel_values_videos, video_grid_thw, video_max_grid_size)
-
-        if video_embeds is not None:
-            if video_embeds.ndim > 2:
-                video_embeds = video_embeds.reshape(-1, video_embeds.shape[-1])
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids,
-                inputs_embeds,
-                video_embeds.astype(inputs_embeds.dtype),
-                self.config.video_token_id,
-            )
-
-        return inputs_embeds  # pyright: ignore[reportReturnType]
+        """Compute embeddings by merging text, audio, image, and video inputs."""
+        del kwargs
+        return _merge_omni_embeddings(
+            text_embed_fn=super().compute_embedding,
+            audio_tower=self.audio,
+            visual=self.visual,
+            hidden_size=self.config.text_config.hidden_size,
+            audio_token_id=self.config.audio_token_id,
+            image_token_id=self.config.image_token_id,
+            video_token_id=self.config.video_token_id,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            input_features=input_features,
+            feature_lens=feature_lens,
+            feature_attention_mask=feature_attention_mask,
+            audio_embeds=audio_embeds,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            image_max_grid_size=image_max_grid_size,
+            image_embeds=image_embeds,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            video_max_grid_size=video_max_grid_size,
+            video_embeds=video_embeds,
+        )
 
     def forward(
         self,
@@ -4474,36 +1847,7 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         feature_lens: Int[Array, "batch"] | None = None,
         feature_attention_mask: Bool[Array, "batch time"] | None = None,
     ) -> VLMCausalLMOutput:
-        """Forward pass through the base Qwen3OmniMoe model with multimodal embedding fusion.
-
-        Computes embeddings from text, audio, image, and video inputs, then
-        processes them through the MoE transformer decoder.
-
-        Args:
-            input_ids: Input token IDs [batch, seq_len].
-            inputs_embeds: Pre-computed embeddings (overrides input_ids).
-            attention_mask: Attention mask for padding.
-            mask_info: Mask information for efficient attention.
-            position_ids: Position IDs for RoPE.
-            input_features: Audio mel-spectrogram features.
-            feature_lens: Valid mel-frame count for each audio sample.
-            feature_attention_mask: Padding mask over mel frames.
-            pixel_values: Image pixel values.
-            image_grid_thw: Grid dimensions for image patches.
-            image_max_grid_size: Maximum grid size for images.
-            pixel_values_videos: Video pixel values.
-            video_grid_thw: Grid dimensions for video patches.
-            video_max_grid_size: Maximum grid size for videos.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return all hidden states.
-            output_router_logits: Whether to return MoE router logits.
-            mode: Runtime mode (train, decode, etc.).
-            past_key_values: Cached key-value states for generation.
-            cache_metadata: Cache metadata for efficient caching.
-
-        Returns:
-            VLMCausalLMOutput with hidden states and optional router logits.
-        """
+        """Fuse multimodal embeddings and run the MoE decoder stack."""
         text_config = self.config.text_config
         output_router_logits = (
             output_router_logits if output_router_logits is not None else text_config.output_router_logits
@@ -4511,11 +1855,6 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else text_config.output_hidden_states
         )
-
-        all_router_logits = () if output_router_logits else None
-        all_attentions = () if output_attentions else None
-        all_hidden_states = () if output_hidden_states else None
-
         if input_ids is None and inputs_embeds is None:
             raise ValueError("You must provide either `input_ids` or `inputs_embeds`.")
         if input_ids is None and (pixel_values is not None or pixel_values_videos is not None):
@@ -4532,13 +1871,7 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
             self.config.image_token_id,
             self.config.video_token_id,
         )
-
-        if (
-            inputs_embeds is None
-            or input_features is not None
-            or pixel_values is not None
-            or pixel_values_videos is not None
-        ):
+        if inputs_embeds is None or any(x is not None for x in (input_features, pixel_values, pixel_values_videos)):
             if input_ids is None:
                 raise ValueError("`input_ids` must be provided to compute or merge multimodal embeddings.")
             inputs_embeds = self.compute_embedding(
@@ -4557,38 +1890,31 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
                 video_max_grid_size=video_max_grid_size,
             )
 
-        sequence_length = inputs_embeds.shape[1]
         mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
+            mask_info=mask_info, input_ids=input_ids, inputs_embeds=inputs_embeds, attention_mask=attention_mask
         )
         if position_ids is None:
             position_ids = mask_info.q_position_ids
-
-        hidden_states = inputs_embeds
         if mode is None:
             mode = (
                 common_types.MODE_DECODE
-                if sequence_length == 1 and past_key_values is not None
+                if inputs_embeds.shape[1] == 1 and past_key_values is not None
                 else common_types.MODE_TRAIN
             )
         if past_key_values is None:
             past_key_values = TransformerCache.init_empty(text_config.num_cache_layers)
 
         hidden_states = apply_logical_sharding(
-            hidden_states,
+            inputs_embeds,
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=text_config.runtime_sharding_resolver,
         )
-
+        all_router_logits = () if output_router_logits else None
+        all_attentions = () if output_attentions else None
+        all_hidden_states = () if output_hidden_states else None
         views = past_key_values.views if past_key_values is not None else None
-        has_cache_views = views is not None and any(v is not None for v in views)
-        needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
+        needs_trace_cache = mode == common_types.MODE_DECODE or (views is not None and any(v is not None for v in views))
         has_deepstack = bool(deepstack_visual_embeds)
-        # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,
@@ -4597,8 +1923,6 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
             extra=needs_trace_cache or bool(output_router_logits) or has_deepstack or text_config.is_looped,
         )
         cache_views = views if trace_layers else None
-        # Hoisted out of the loop body: the caching property must not be
-        # first materialized inside the lax.scan trace (tracer leak).
         frequencies = self.frequencies
 
         if text_config.is_looped:
@@ -4622,15 +1946,10 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
                     phys_idx = block.layer_idx
                     if phys_idx < len(deepstack_visual_embeds) and phys_idx not in applied_deepstack:
                         applied_deepstack.add(phys_idx)
-                        if return_shared_kv:
-                            layer_out, captured_kv = layer_res
-                        else:
-                            layer_out, captured_kv = layer_res, None
+                        layer_out, captured_kv = layer_res if return_shared_kv else (layer_res, None)
                         layer_out = DecoderLayerOutput(
                             hidden_states=_inject_visual_deepstack(
-                                layer_out.hidden_states,
-                                visual_pos_masks,
-                                deepstack_visual_embeds[phys_idx],
+                                layer_out.hidden_states, visual_pos_masks, deepstack_visual_embeds[phys_idx]
                             ),
                             attention_weight=layer_out.attention_weight,
                             router_logits=layer_out.router_logits,
@@ -4659,21 +1978,12 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         else:
 
             def _layer_loop(block, carry):
-                """Apply a single Talker MoE decoder layer inside the layer-stack scan.
-
-                Body of ``self.layers.scan`` for the Talker text decoder;
-                carries ``(hidden_states, cache_views, all_hidden_states,
-                all_attentions, all_router_logits, layer_index)``, optionally
-                accumulating per-layer hidden states, attention weights, and
-                MoE router logits.
-                """
-                hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx = carry
+                hs, cv, h_all, a_all, r_all, idx = carry
                 if output_hidden_states:
-                    all_hidden_states += (hidden_states,)
-
+                    h_all += (hs,)
                 with self._layer_stage_context(idx, layers=self.layers):
                     layer_outputs = block(
-                        hidden_states=hidden_states,
+                        hidden_states=hs,
                         mask_info=mask_info,
                         position_ids=position_ids,
                         mode=mode,
@@ -4683,28 +1993,18 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
                         output_router_logits=output_router_logits,
                         frequencies=frequencies,
                     )
-                hidden_states = layer_outputs.hidden_states
-                # Truthiness so an empty list never compares against a traced scan index.
+                hs = layer_outputs.hidden_states
                 if deepstack_visual_embeds and idx < len(deepstack_visual_embeds):
-                    hidden_states = _inject_visual_deepstack(
-                        hidden_states, visual_pos_masks, deepstack_visual_embeds[idx]
-                    )
-                hidden_states = self._mark_layer_stage_boundary(hidden_states, idx, layers=self.layers)
-
+                    hs = _inject_visual_deepstack(hs, visual_pos_masks, deepstack_visual_embeds[idx])
+                hs = self._mark_layer_stage_boundary(hs, idx, layers=self.layers)
                 if output_attentions:
-                    all_attentions += (layer_outputs.attention_weight,)
-
+                    a_all += (layer_outputs.attention_weight,)
                 cv = self._layer_cache_view_update(
-                    cv,
-                    idx,
-                    layer_outputs.cache_view,
-                    enabled=trace_layers,
-                    cache=past_key_values,
+                    cv, idx, layer_outputs.cache_view, enabled=trace_layers, cache=past_key_values
                 )
                 if output_router_logits and layer_outputs.router_logits is not None:
-                    all_router_logits += (layer_outputs.router_logits,)
-
-                return hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx + 1
+                    r_all += (layer_outputs.router_logits,)
+                return hs, cv, h_all, a_all, r_all, idx + 1
 
             hidden_states, _, all_hidden_states, all_attentions, all_router_logits, _ = self.layers.scan(
                 _layer_loop,
@@ -4712,8 +2012,8 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
                 trace=trace_layers,
                 **self._layer_scan_kwargs("text"),
             )
-        hidden_states = checkpoint_name(self.norm(hidden_states), "model_output")
 
+        hidden_states = checkpoint_name(self.norm(hidden_states), "model_output")
         return VLMCausalLMOutput(
             last_hidden_state=hidden_states,
             hidden_states=all_hidden_states,
@@ -4723,60 +2023,27 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         )
 
     def get_encoder(self):
-        """Base Qwen3-Omni model is decoder-only — no encoder.
-
-        Raises:
-            NotImplementedError: Always.
-        """
+        """Raise NotImplementedError — decoder-only model."""
         raise NotImplementedError("This is a decoder-only model.")
 
     def get_decoder(self):
-        """Return ``self`` — the model is its own decoder.
-
-        Returns:
-            spx.Module: ``self``.
-        """
+        """Return ``self``."""
         return self
 
     def get_lm_head(self):
-        """Base text model has no LM head.
-
-        Raises:
-            NotImplementedError: Always — the LM head lives on
-                :class:`Qwen3OmniMoeThinkerForConditionalGeneration`.
-        """
+        """Raise NotImplementedError — base model has no LM head."""
         raise NotImplementedError("Base model does not have a language model head.")
 
     def get_embedding(self):
-        """Return the text token embedding table.
-
-        Returns:
-            spx.Module: The :attr:`embed_tokens` module.
-        """
+        """Return the text token embedding table."""
         return self.embed_tokens
 
 
-@register_module(
-    TaskType.ANY_TO_ANY,
-    config=Qwen3OmniMoeThinkerConfig,
-    model_type="qwen3_omni_moe_thinker",
-)
+@register_module(TaskType.ANY_TO_ANY, config=Qwen3OmniMoeThinkerConfig, model_type="qwen3_omni_moe_thinker")
 class Qwen3OmniMoeThinkerForConditionalGeneration(
     BaseVisionLanguageModule[Qwen3OmniMoeThinkerTextModel, Qwen3OmniMoeThinkerConfig]  # type: ignore
 ):
-    """Qwen3OmniMoe Thinker for multimodal understanding (text output only).
-
-    This is the Thinker component that handles:
-    - Audio input encoding via audio_tower
-    - Vision (image/video) input encoding via visual
-    - MoE text decoder for understanding and text generation via model
-
-    Structure matches HuggingFace:
-    - audio_tower: Qwen3OmniMoeAudioEncoder (top level)
-    - visual: Qwen3OmniMoeVisionEncoder (top level)
-    - model: Qwen3OmniMoeThinkerTextModel (text-only, top level)
-    - lm_head: Linear projection (top level)
-    """
+    """Qwen3OmniMoe Thinker combining ``audio_tower``, ``visual``, MoE text ``model``, and ``lm_head``."""
 
     _task_type = TaskType.ANY_TO_ANY
     _model_type = "qwen3_omni_moe_thinker"
@@ -4784,7 +2051,6 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
     _auto_register = False
     _supports_video = True
     _uses_mrope = True
-
     loss_type = "ForCausalLM"
 
     def __init__(
@@ -4796,22 +2062,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Qwen3OmniMoe Thinker for conditional generation.
-
-        Args:
-            config (Qwen3OmniMoeThinkerConfig): Thinker configuration with
-                audio, vision, and text configurations.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize Thinker text model, audio tower, vision tower, and LM head."""
         text_model = Qwen3OmniMoeThinkerTextModel(
-            config=config.text_config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config.text_config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         super().__init__(
             config=config,
@@ -4826,23 +2079,12 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             spatial_merge_size=getattr(config.vision_config, "spatial_merge_size", 2),
             create_lm_head=False,
         )
-
         self.audio_tower = Qwen3OmniMoeAudioEncoder(
-            config=config.audio_config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config.audio_config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
-
         self.visual = Qwen3OmniMoeVisionEncoder(
-            config=config.vision_config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config.vision_config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
-
         text_config = config.text_config
         self.vocab_size = text_config.vocab_size
         self.lm_head = ParallelLinear(
@@ -4854,11 +2096,15 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             precision=precision,
             rngs=rngs,
         )
-
         self.spatial_merge_size = config.vision_config.spatial_merge_size
         self.image_token_id = config.image_token_id
         self.video_token_id = config.video_token_id
         self.audio_token_id = config.audio_token_id
+
+    @property
+    def audio(self):
+        """HuggingFace-compatible alias for ``audio_tower``."""
+        return self.audio_tower
 
     def get_rope_index(
         self,
@@ -4870,11 +2116,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         audio_seqlens=None,
         second_per_grids=None,
     ):
-        """Build prompt positions, including timed video and interleaved audio.
-
-        Generation preparation validates concrete metadata; raw-media compiled
-        training uses a token scan without host transfers or dynamic shapes.
-        """
+        """Build Omni 3D mRoPE positions (concrete host path or traced scan path)."""
         traced = any(
             isinstance(value, jax.core.Tracer)
             for value in jax.tree.leaves((input_ids, image_grid_thw, video_grid_thw, attention_mask, second_per_grids))
@@ -4934,6 +2176,51 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             model_kwargs.pop(name, None)
         return model_kwargs
 
+    def compute_embedding(
+        self,
+        input_ids: Int[Array, "batch seq_len"] | None,
+        *,
+        inputs_embeds: Float[Array, "batch seq_len hidden_dim"] | None = None,
+        input_features: Float[Array, "batch mel_bins time"] | None = None,
+        feature_lens: Int[Array, "batch"] | None = None,
+        feature_attention_mask: Bool[Array, "batch time"] | None = None,
+        audio_embeds: Array | None = None,
+        pixel_values: Float[Array, "num_patches channels h w"] | None = None,
+        image_grid_thw: Int[Array, "num_images 3"] | None = None,
+        image_max_grid_size: int | None = None,
+        image_embeds: Array | None = None,
+        pixel_values_videos: Float[Array, "num_patches channels h w"] | None = None,
+        video_grid_thw: Int[Array, "num_videos 3"] | None = None,
+        video_max_grid_size: int | None = None,
+        video_embeds: Array | None = None,
+        **kwargs,
+    ) -> Array:
+        """Compute embeddings by merging text, audio, image, and video inputs."""
+        del kwargs
+        return _merge_omni_embeddings(
+            text_embed_fn=self.model.compute_embedding,
+            audio_tower=self.audio_tower,
+            visual=self.visual,
+            hidden_size=self.config.text_config.hidden_size,
+            audio_token_id=self.audio_token_id,
+            image_token_id=self.image_token_id,
+            video_token_id=self.video_token_id,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            input_features=input_features,
+            feature_lens=feature_lens,
+            feature_attention_mask=feature_attention_mask,
+            audio_embeds=audio_embeds,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            image_max_grid_size=image_max_grid_size,
+            image_embeds=image_embeds,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            video_max_grid_size=video_max_grid_size,
+            video_embeds=video_embeds,
+        )
+
     def compute_embedding_with_info(
         self,
         input_ids,
@@ -4959,20 +2246,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         second_per_grids=None,
         **kwargs,
     ):
-        """Return merged embeddings plus every residual and position needed for replay.
-
-        Raw vision towers run once. Callers can pass the returned position IDs,
-        visual mask and DeepStack residuals to a forward with only inputs_embeds.
-        The legacy compute_embedding/feature-getter array APIs are unchanged.
-        """
+        """Return merged embeddings plus mRoPE positions and DeepStack residuals for replay."""
         if input_ids is None and any(
-            value is not None
-            for value in (
-                pixel_values,
-                pixel_values_videos,
-                image_embeds,
-                video_embeds,
-            )
+            value is not None for value in (pixel_values, pixel_values_videos, image_embeds, video_embeds)
         ):
             raise ValueError("`input_ids` must be provided to merge multimodal embeddings.")
         images, videos, raw_mask, raw_deepstack = _visual_deepstack_embeddings(
@@ -5028,134 +2304,6 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             deepstack_video_embeds=deepstack_video_embeds,
         )
 
-    @property
-    def audio(self):
-        """HuggingFace-compatible alias for the audio encoder.
-
-        Some upstream configs reference ``model.audio`` rather than the
-        EasyDeL-canonical ``model.audio_tower``; this property forwards
-        to the same underlying :class:`Qwen3OmniMoeAudioEncoder` so both
-        naming conventions resolve identically.
-
-        Returns:
-            spx.Module: ``self.audio_tower``.
-        """
-        return self.audio_tower
-
-    def compute_embedding(
-        self,
-        input_ids: Int[Array, "batch seq_len"] | None,
-        *,
-        inputs_embeds: Float[Array, "batch seq_len hidden_dim"] | None = None,
-        input_features: Float[Array, "batch mel_bins time"] | None = None,
-        feature_lens: Int[Array, "batch"] | None = None,
-        feature_attention_mask: Bool[Array, "batch time"] | None = None,
-        audio_embeds: Array | None = None,
-        pixel_values: Float[Array, "num_patches channels h w"] | None = None,
-        image_grid_thw: Int[Array, "num_images 3"] | None = None,
-        image_max_grid_size: int | None = None,
-        image_embeds: Array | None = None,
-        pixel_values_videos: Float[Array, "num_patches channels h w"] | None = None,
-        video_grid_thw: Int[Array, "num_videos 3"] | None = None,
-        video_max_grid_size: int | None = None,
-        video_embeds: Array | None = None,
-        **kwargs,
-    ) -> Array:
-        """Compute embeddings by merging text, audio, image, and video inputs.
-
-        Delegates text embedding to the underlying text model, then merges
-        multimodal embeddings (audio, image, video) at placeholder positions
-        using the top-level audio_tower and visual encoders.
-
-        Args:
-            input_ids: Input token IDs of shape (batch_size, sequence_length).
-            inputs_embeds: Pre-computed text embeddings. If None, computed from input_ids.
-            input_features: Raw audio features (mel-spectrogram) to encode.
-            feature_lens: Valid mel-frame count for each audio sample.
-            feature_attention_mask: Padding mask over mel frames.
-            audio_embeds: Pre-computed audio embeddings to merge.
-            pixel_values: Raw image pixel values to encode via vision encoder.
-            image_grid_thw: Grid dimensions (temporal, height, width) for each image.
-            image_max_grid_size: Maximum grid size for image position embeddings.
-            image_embeds: Pre-computed image embeddings to merge.
-            pixel_values_videos: Raw video pixel values to encode via vision encoder.
-            video_grid_thw: Grid dimensions (temporal, height, width) for each video.
-            video_max_grid_size: Maximum grid size for video position embeddings.
-            video_embeds: Pre-computed video embeddings to merge.
-            **kwargs: Additional keyword arguments.
-
-        Returns:
-            Array: Merged embeddings of shape (batch_size, sequence_length, hidden_size).
-
-        Raises:
-            ValueError: If input_ids is None when multimodal inputs are provided.
-        """
-        if inputs_embeds is None:
-            inputs_embeds = checkpoint_name(self.model.compute_embedding(input_ids), "embeddings")
-
-        if input_ids is None and (
-            input_features is not None
-            or audio_embeds is not None
-            or pixel_values is not None
-            or image_embeds is not None
-            or pixel_values_videos is not None
-            or video_embeds is not None
-        ):
-            raise ValueError("`input_ids` must be provided to merge multimodal embeddings.")
-
-        audio_valid_length = None
-        if audio_embeds is None and input_features is not None:
-            audio_embeds, audio_valid_length = _encode_audio_for_merging(
-                self.audio_tower, input_features, feature_lens, feature_attention_mask
-            )
-
-        if audio_embeds is not None:
-            if audio_embeds.ndim == 3:
-                audio_embeds = audio_embeds.reshape(-1, self.config.text_config.hidden_size)
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids,
-                inputs_embeds,
-                audio_embeds.astype(inputs_embeds.dtype),
-                self.audio_token_id,
-                multimodal_embeddings_valid_length=audio_valid_length,
-            )
-
-        if image_embeds is None and pixel_values is not None:
-            if image_grid_thw is None:
-                raise ValueError("`image_grid_thw` must be provided when `pixel_values` is not None.")
-            if image_max_grid_size is None:
-                image_max_grid_size = int(jnp.max(image_grid_thw[:, 1:]).item())
-            image_embeds, _ = self.visual(pixel_values, image_grid_thw, image_max_grid_size)
-
-        if image_embeds is not None:
-            if image_embeds.ndim > 2:
-                image_embeds = image_embeds.reshape(-1, image_embeds.shape[-1])
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids,
-                inputs_embeds,
-                image_embeds.astype(inputs_embeds.dtype),
-                self.image_token_id,
-            )
-
-        if video_embeds is None and pixel_values_videos is not None:
-            if video_grid_thw is None:
-                raise ValueError("`video_grid_thw` must be provided when `pixel_values_videos` is not None.")
-            if video_max_grid_size is None:
-                video_max_grid_size = int(jnp.max(video_grid_thw[:, 1:]).item())
-            video_embeds, _ = self.visual(pixel_values_videos, video_grid_thw, video_max_grid_size)
-
-        if video_embeds is not None:
-            if video_embeds.ndim > 2:
-                video_embeds = video_embeds.reshape(-1, video_embeds.shape[-1])
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids,
-                inputs_embeds,
-                video_embeds.astype(inputs_embeds.dtype),
-                self.video_token_id,
-            )
-
-        return inputs_embeds  # pyright: ignore[reportReturnType]
-
     def forward(
         self,
         input_ids: Int[Array, "batch seq_len"] | None = None,
@@ -5186,50 +2334,14 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         audio_seqlens: Array | None = None,
         second_per_grids: Array | None = None,
     ) -> MoeCausalLMOutput:
-        """Forward pass through the Thinker for multimodal conditional generation.
-
-        Fuses audio, vision, and text embeddings, runs the text decoder, and
-        optionally applies the LM head for next-token prediction.
-
-        Args:
-            input_ids: Input token IDs [batch, seq_len].
-            inputs_embeds: Pre-computed embeddings (overrides input_ids).
-            attention_mask: Attention mask for padding.
-            mask_info: Mask information for efficient attention.
-            position_ids: Position IDs for RoPE.
-            input_features: Audio mel-spectrogram features.
-            feature_lens: Valid mel-frame count for each audio sample.
-            feature_attention_mask: Padding mask over mel frames.
-            pixel_values: Image pixel values.
-            image_grid_thw: Grid dimensions for image patches.
-            image_max_grid_size: Maximum grid size for images.
-            pixel_values_videos: Video pixel values.
-            video_grid_thw: Grid dimensions for video patches.
-            video_max_grid_size: Maximum grid size for videos.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return all hidden states.
-            output_router_logits: Whether to return MoE router logits.
-            mode: Runtime mode (train, decode, etc.).
-            past_key_values: Cached key-value states for generation.
-            cache_metadata: Cache metadata for efficient caching.
-            apply_lm_head: Whether to apply the LM head for logits.
-
-        Returns:
-            MoeCausalLMOutput with logits (if apply_lm_head) and model outputs.
-        """
+        """Fuse audio/vision/text embeddings, run the MoE decoder, and optionally apply ``lm_head``."""
         if input_ids is None and inputs_embeds is None:
             raise ValueError("You must provide either `input_ids` or `inputs_embeds`.")
         if input_ids is None and (pixel_values is not None or pixel_values_videos is not None):
             raise ValueError("`input_ids` must be provided to merge multimodal embeddings.")
-        if (
-            inputs_embeds is None
-            or input_features is not None
-            or pixel_values is not None
-            or pixel_values_videos is not None
-        ):
+        if inputs_embeds is None or any(x is not None for x in (input_features, pixel_values, pixel_values_videos)):
             if input_ids is None:
                 raise ValueError("`input_ids` must be provided to compute or merge multimodal embeddings.")
-            # Text-only compiled training does not need host multimodal parsing.
             if pixel_values is None and pixel_values_videos is None and input_features is None:
                 inputs_embeds = self.compute_embedding(input_ids, inputs_embeds=inputs_embeds)
             else:
@@ -5272,11 +2384,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
         )
-
-        logits = None
-        if apply_lm_head:
-            logits = self.compute_lm_logits(self.prepare_lm_head_inputs(outputs.last_hidden_state))
-
+        logits = (
+            self.compute_lm_logits(self.prepare_lm_head_inputs(outputs.last_hidden_state)) if apply_lm_head else None
+        )
         return MoeCausalLMOutput(
             logits=logits,
             hidden_states=outputs.hidden_states,
@@ -5287,79 +2397,35 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         )
 
     def get_encoder(self):
-        """Return the vision encoder for compatibility with VLM utilities.
-
-        VLMs that follow ``EncoderDecoderProtocol`` expose the visual
-        tower as the encoder; the audio encoder is reachable separately
-        via :attr:`audio_tower` / :attr:`audio`.
-
-        Returns:
-            spx.Module: The :attr:`visual` :class:`Qwen3OmniMoeVisionEncoder`.
-        """
+        """Return the vision encoder."""
         return self.visual
 
     def get_decoder(self):
-        """Return the text decoder backbone.
-
-        Returns:
-            spx.Module: The wrapped
-            :class:`Qwen3OmniMoeThinkerTextModel` (a stack of MoE
-            decoder layers).
-        """
+        """Return the text decoder backbone."""
         return self.model
 
     def get_embedding(self):
-        """Return the text token embedding from the wrapped text model.
-
-        Returns:
-            spx.Module: ``self.model.embed_tokens``.
-        """
+        """Return the text token embedding table."""
         return self.model.embed_tokens
 
     def get_input_embeddings(self):
-        """HuggingFace-compatible alias of :meth:`get_embedding`.
-
-        Returns:
-            spx.Module: ``self.model.embed_tokens``.
-        """
+        """Return the text token embedding table."""
         return self.model.embed_tokens
 
     def set_input_embeddings(self, value):
-        """Replace the text token embedding in-place.
-
-        Args:
-            value: Replacement embedding module accepting ``input_ids``
-                of shape ``(batch, seq_len)``.
-        """
+        """Replace the text token embedding table."""
         self.model.embed_tokens = value
 
     def get_lm_head(self):
-        """Return the text-side LM head.
-
-        The Thinker emits text logits via :attr:`lm_head` even though
-        the inputs may include audio and visual tokens; speech tokens
-        are produced by the separate Talker / Code2Wav stack.
-
-        Returns:
-            ParallelLinear: The text LM head.
-        """
+        """Return the text LM head."""
         return self.lm_head
 
     def get_vision_tower(self) -> spx.Module:
-        """Return the vision encoder tower (VLM protocol method).
-
-        Returns:
-            spx.Module: ``self.visual`` (a
-            :class:`Qwen3OmniMoeVisionEncoder`).
-        """
+        """Return the vision encoder tower."""
         return self.visual
 
     def get_language_model(self) -> spx.Module:
-        """Return the text decoder (VLM protocol method).
-
-        Returns:
-            spx.Module: ``self.model``.
-        """
+        """Return the text decoder backbone."""
         return self.model
 
     def get_image_features(
@@ -5369,17 +2435,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         return_deepstack: bool = False,
         **kwargs,
     ) -> Float[Array, "num_patches hidden"] | tuple[tuple[Array, ...], list[Array]]:
-        """Extract image features from the vision encoder.
-
-        Args:
-            pixel_values: Input pixel values for the images.
-            image_grid_thw: Grid dimensions (temporal, height, width) for each image.
-            return_deepstack: Return ((merged_features,), residuals) instead of only features.
-            **kwargs: Additional arguments passed to the vision encoder.
-
-        Returns:
-            Image features, or the features and all intermediate residuals when requested.
-        """
+        """Extract image features (and optional DeepStack residuals) from ``visual``."""
         max_grid_size = kwargs.get("image_max_grid_size")
         if max_grid_size is None:
             max_grid_size = int(jnp.max(image_grid_thw[:, 1:]).item())
@@ -5393,17 +2449,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         return_deepstack: bool = False,
         **kwargs,
     ) -> Float[Array, "num_patches hidden"] | tuple[tuple[Array, ...], list[Array]]:
-        """Extract video features from the vision encoder.
-
-        Args:
-            pixel_values_videos: Input pixel values for the videos.
-            video_grid_thw: Grid dimensions (temporal, height, width) for each video.
-            return_deepstack: Return ((merged_features,), residuals) instead of only features.
-            **kwargs: Additional arguments passed to the vision encoder.
-
-        Returns:
-            Video features, or the features and all intermediate residuals when requested.
-        """
+        """Extract video features (and optional DeepStack residuals) from ``visual``."""
         max_grid_size = kwargs.get("video_max_grid_size")
         if max_grid_size is None:
             max_grid_size = int(jnp.max(video_grid_thw[:, 1:]).item())
@@ -5411,41 +2457,17 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         return ((merged,), deepstack) if return_deepstack else merged
 
     def get_audio_features(
-        self,
-        input_features: Float[Array, "batch mel_bins time"],
-        **kwargs,
+        self, input_features: Float[Array, "batch mel_bins time"], **kwargs
     ) -> Float[Array, "batch seq hidden"]:
-        """Extract audio features from the audio encoder.
-
-        Args:
-            input_features: Input mel-spectrogram features.
-            **kwargs: Additional arguments passed to the audio encoder.
-
-        Returns:
-            Audio features ready for merging with text embeddings.
-        """
-        audio_outputs = self.audio_tower(input_features, **kwargs)
-        return audio_outputs.last_hidden_state
+        """Extract audio features from ``audio_tower``."""
+        return self.audio_tower(input_features, **kwargs).last_hidden_state
 
 
 @register_module(TaskType.ANY_TO_ANY, config=Qwen3OmniMoeConfig, model_type="qwen3_omni_moe")
 class Qwen3OmniMoeForConditionalGeneration(
     BaseConditionalGenerationModule[Qwen3OmniMoeThinkerForConditionalGeneration, Qwen3OmniMoeConfig]  # type: ignore
 ):
-    """Full Qwen3OmniMoe model with Thinker, Talker, and Code2Wav.
-
-    This is the top-level model that combines:
-    - Thinker: Multimodal understanding (always loaded)
-    - Talker: Speech generation with MoE + shared experts (optional)
-    - Code2Wav: Codec-to-waveform vocoder (optional)
-
-    Args:
-        config: Full Qwen3OmniMoe configuration.
-        dtype: Computation dtype.
-        param_dtype: Parameter dtype.
-        precision: JAX precision.
-        rngs: Random number generators.
-    """
+    """Top-level Qwen3OmniMoe model combining Thinker, optional Talker, and optional Code2Wav."""
 
     _task_type = TaskType.ANY_TO_ANY
     _model_type = "qwen3_omni_moe"
@@ -5462,22 +2484,9 @@ class Qwen3OmniMoeForConditionalGeneration(
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize full Qwen3OmniMoe model with Thinker, Talker, and Code2Wav.
-
-        Args:
-            config (Qwen3OmniMoeConfig): Full configuration including thinker,
-                talker, and code2wav configurations.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize Thinker and (when ``enable_audio_output``) Talker + Code2Wav."""
         thinker = Qwen3OmniMoeThinkerForConditionalGeneration(
-            config=config.thinker_config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
+            config=config.thinker_config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
         )
         super().__init__(
             config=config,
@@ -5489,77 +2498,43 @@ class Qwen3OmniMoeForConditionalGeneration(
             rngs=rngs,
             create_lm_head=False,
         )
-
         self.has_talker = config.enable_audio_output
         if self.has_talker:
             self.talker = Qwen3OmniMoeTalkerForConditionalGeneration(
-                config=config.talker_config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
+                config=config.talker_config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
             )
             self.code2wav = Qwen3OmniMoeCode2Wav(
-                config=config.code2wav_config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
+                config=config.code2wav_config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
             )
 
     @property
     def visual(self):
-        """Forward to the Thinker's vision encoder.
-
-        The top-level Omni wrapper does not own the vision tower itself;
-        instead it delegates to the Thinker, which is the multimodal
-        understanding component that fuses vision/audio/text. This
-        property keeps the HF-style ``model.visual`` access pattern
-        working at the outer layer.
-
-        Returns:
-            spx.Module: ``self.thinker.visual`` (a
-            :class:`Qwen3OmniMoeVisionEncoder`).
-        """
+        """Forward to the Thinker's vision encoder."""
         return self.thinker.visual
 
     @property
     def audio(self):
-        """Forward to the Thinker's audio encoder.
-
-        Returns:
-            spx.Module: ``self.thinker.audio`` (a
-            :class:`Qwen3OmniMoeAudioEncoder`).
-        """
+        """Forward to the Thinker's audio encoder."""
         return self.thinker.audio
 
     def compute_embedding(self, input_ids, *args, **kwargs):
-        """Delegate embedding computation to the Thinker component.
-
-        Args:
-            input_ids: Input token IDs.
-            *args: Positional arguments forwarded to thinker.compute_embedding.
-            **kwargs: Keyword arguments forwarded to thinker.compute_embedding.
-
-        Returns:
-            Array: Merged multimodal embeddings from the Thinker.
-        """
+        """Delegate embedding computation to ``thinker``."""
         return self.thinker.compute_embedding(input_ids, *args, **kwargs)
 
     def compute_embedding_with_info(self, input_ids, *args, **kwargs):
-        """Preserve Thinker position metadata and DeepStack residuals for prefill."""
+        """Delegate embedding + position/DeepStack metadata computation to ``thinker``."""
         return self.thinker.compute_embedding_with_info(input_ids, *args, **kwargs)
 
     def get_rope_index(self, *args, **kwargs):
-        """Delegate Omni prompt positional indexing to the Thinker."""
+        """Delegate Omni prompt positional indexing to ``thinker``."""
         return self.thinker.get_rope_index(*args, **kwargs)
 
     def prepare_inputs_for_generation(self, *args, **kwargs):
-        """Prepare the Thinker's multimodal prompt and continuation cache."""
+        """Delegate generation input preparation to ``thinker``."""
         return self.thinker.prepare_inputs_for_generation(*args, **kwargs)
 
     def update_inputs_for_generation(self, model_outputs, model_kwargs):
-        """Delegate continuation updates and encoded-media cleanup to the Thinker."""
+        """Delegate generation continuation updates to ``thinker``."""
         return self.thinker.update_inputs_for_generation(model_outputs, model_kwargs)
 
     def forward(
@@ -5590,51 +2565,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         audio_seqlens: Array | None = None,
         second_per_grids: Array | None = None,
     ) -> MoeCausalLMOutput:
-        """Forward pass through the Thinker component.
-
-        For text generation use this method directly. For end-to-end
-        audio output, pair the Thinker logits with the Talker and the
-        Code2Wav (token-to-waveform) components, which the surrounding
-        Qwen3-Omni wrapper exposes separately.
-
-        Args:
-            input_ids: Token ids ``(batch, seq_len)``; mutually exclusive
-                with ``inputs_embeds``.
-            inputs_embeds: Pre-computed embeddings
-                ``(batch, seq_len, hidden_size)``.
-            attention_mask: Boolean mask ``(batch, seq_len)``.
-            mask_info: Optional pre-built ``MaskInfo`` carrying
-                causal/sliding masks.
-            position_ids: 1-D or 3-D position ids; the Thinker chooses
-                the layout based on whether mRoPE is enabled.
-            input_features: Mel-spectrogram features
-                ``(batch, mel_bins, time)`` for the audio encoder.
-            feature_lens: Valid mel-frame count for each audio sample.
-            feature_attention_mask: Padding mask over mel frames.
-            pixel_values: Packed image pixel values for the vision tower.
-            image_grid_thw: Per-image ``(T, H, W)`` grids.
-            pixel_values_videos: Packed video pixel values for the vision
-                tower.
-            video_grid_thw: Per-video ``(T, H, W)`` grids.
-            output_attentions: Whether to return per-layer attention
-                weights.
-            output_hidden_states: Whether to return per-layer hidden
-                states.
-            output_router_logits: Whether to return MoE router logits
-                (used for the auxiliary load-balancing loss).
-            mode: Runtime mode (train/decode); auto-detected if ``None``.
-            past_key_values: KV cache for autoregressive decoding.
-            cache_metadata: Metadata accompanying ``past_key_values``.
-            apply_lm_head: When ``True`` (default) project the final
-                hidden states through the LM head; when ``False`` return
-                the hidden states only.
-
-        Returns:
-            MoeCausalLMOutput: ``logits`` (or hidden states when
-            ``apply_lm_head=False``), updated KV cache, optional hidden
-            states / attentions, and router logits / aux loss when MoE
-            tracing is enabled.
-        """
+        """Delegate multimodal causal-LM forward pass to ``thinker``."""
         return self.thinker(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
@@ -5664,35 +2595,15 @@ class Qwen3OmniMoeForConditionalGeneration(
         )
 
     def get_encoder(self):
-        """Top-level Omni model has no monolithic encoder.
-
-        Audio, vision, and text encoders live inside the Thinker
-        component and are reachable via :attr:`audio` / :attr:`visual`
-        / :meth:`get_decoder`. Surfacing a single encoder here would
-        misrepresent the architecture, so this method intentionally
-        raises.
-
-        Raises:
-            NotImplementedError: Always.
-        """
+        """Raise NotImplementedError — decoder-only wrapper."""
         raise NotImplementedError("This is a decoder-only model.")
 
     def get_decoder(self):
-        """Return the Thinker's text decoder.
-
-        Returns:
-            spx.Module: ``self.thinker.get_decoder()`` — the underlying
-            :class:`Qwen3OmniMoeThinkerTextModel` that processes the
-            merged multimodal sequence.
-        """
+        """Return the Thinker's text decoder."""
         return self.thinker.get_decoder()
 
     def get_embedding(self):
-        """Return the Thinker's text token embedding.
-
-        Returns:
-            spx.Module: ``self.thinker.get_embedding()``.
-        """
+        """Return the Thinker's text token embedding."""
         return self.thinker.get_embedding()
 
     def get_image_features(
@@ -5702,39 +2613,15 @@ class Qwen3OmniMoeForConditionalGeneration(
         return_deepstack: bool = False,
         **kwargs,
     ) -> Float[Array, "num_patches hidden"] | tuple[tuple[Array, ...], list[Array]]:
-        """Extract image features via the Thinker's vision encoder.
-
-        Convenience wrapper that proxies to
-        :meth:`Qwen3OmniMoeThinkerForConditionalGeneration.get_image_features`
-        so callers operating on the top-level model do not need to
-        reach into the Thinker explicitly.
-
-        Args:
-            pixel_values: Packed image patches of shape
-                ``(num_patches, channels, height, width)``.
-            image_grid_thw: Per-image grid sizes ``(T, H, W)`` (``T == 1``
-                for still images), needed to delimit per-image token
-                spans in the vision tower output.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            Visual features of shape ``(num_patches, hidden_size)`` ready
-            for placeholder substitution into the text sequence.
-        """
+        """Extract image features via the Thinker's vision encoder."""
         return self.thinker.get_image_features(
-            pixel_values=pixel_values,
-            image_grid_thw=image_grid_thw,
-            return_deepstack=return_deepstack,
-            **kwargs,
+            pixel_values=pixel_values, image_grid_thw=image_grid_thw, return_deepstack=return_deepstack, **kwargs
         )
 
     def get_video_features(self, pixel_values_videos, video_grid_thw=None, return_deepstack=False, **kwargs):
-        """Extract video features, optionally retaining intermediate residuals."""
+        """Extract video features via the Thinker's vision encoder."""
         return self.thinker.get_video_features(
-            pixel_values_videos,
-            video_grid_thw,
-            return_deepstack=return_deepstack,
-            **kwargs,
+            pixel_values_videos, video_grid_thw, return_deepstack=return_deepstack, **kwargs
         )
 
 

@@ -94,6 +94,49 @@ _PROMETHEUS_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("cache_hit_rate", "gauge", "cache_hit_rate", "Cache hit rate (0-1)"),
     ("system_info", "info", "system_info", "System information"),
 )
+_PROMETHEUS_GAUGE_TABLES = (
+    (
+        "latest_scheduler",
+        (
+            ("waiting_requests", "num_waiting_requests"),
+            ("running_requests", "num_running_requests"),
+            ("scheduled_tokens", "num_scheduled_tokens"),
+        ),
+    ),
+    ("latest_runner", (("batch_size", "batch_size"),)),
+    (
+        "latest_cache",
+        (("cache_pages_total", "total_pages"), ("cache_pages_used", "used_pages"), ("cache_hit_rate", "cache_hit_rate")),
+    ),
+)
+_EYVAN_SECTION_FIELDS: dict[str, tuple[tuple[str, str], ...]] = {
+    "scheduler": (
+        ("waiting_requests", "num_waiting_requests"),
+        ("running_requests", "num_running_requests"),
+        ("scheduled_tokens", "num_scheduled_tokens"),
+        ("batch_size", "batch_size"),
+        ("schedule_time_s", "schedule_time"),
+    ),
+    "runner": (
+        ("execution_time_s", "execution_time"),
+        ("batch_size", "batch_size"),
+        ("num_tokens", "num_tokens"),
+        ("tokens_per_second", "tokens_per_second"),
+    ),
+    "cache": (("total_pages", "total_pages"), ("used_pages", "used_pages"), ("free_pages", "free_pages")),
+}
+_EYVAN_HIST_SPECS = (
+    ("hist/request_duration_s", "new_requests", "total_latency", False),
+    ("hist/ttft_s", "new_requests", "time_to_first_token", False),
+    ("hist/tokens_per_second", "new_requests", "tokens_per_second", True),
+    ("hist/schedule_duration_s", "new_scheduler_entries", "schedule_time", False),
+    ("hist/model_execution_duration_s", "new_runner_entries", "execution_time", False),
+)
+_SINGLETON_SPECS = {
+    "server": ("_monitoring_server", "_monitoring_server_owners"),
+    "console": ("_console_monitor", "_console_monitor_owners"),
+}
+_observe_new_entries = observe_new_entries
 
 
 def _require_positive_finite(value: tp.Any, name: str) -> float:
@@ -102,13 +145,17 @@ def _require_positive_finite(value: tp.Any, name: str) -> float:
     return float(value)
 
 
+def _join_thread(thread: threading.Thread | None, timeout: float = 2.0) -> None:
+    if isinstance(thread, threading.Thread) and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=timeout)
+
+
 def _normalize_eyvan_visibility(value: str | None) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
         raise TypeError(f"visibility must be a string when provided, got {type(value).__name__}: {value!r}")
-    cleaned = value.strip().lower()
-    if not cleaned:
+    if not (cleaned := value.strip().lower()):
         return None
     if cleaned not in _EYVAN_VALID_VISIBILITIES:
         raise ValueError(f"visibility must be one of ('private', 'shared', 'team'), got {value!r}")
@@ -133,26 +180,20 @@ def _collect_system_info() -> dict[str, str]:
     import platform
 
     info: dict[str, str] = {"python_version": platform.python_version()}
-    try:
+    with contextlib.suppress(Exception):
         import jax
 
-        info["jax_version"] = str(jax.__version__)
         info.update(
+            jax_version=str(jax.__version__),
             jax_backend=str(jax.default_backend()),
             device_count=str(jax.device_count()),
             process_count=str(jax.process_count()),
         )
-    except Exception:
-        pass
     return info
 
 
-_observe_new_entries = observe_new_entries
-
-
 def _normalize_eyvan_prefix(prefix: str) -> str:
-    raw = str(prefix).strip()
-    if not raw:
+    if not (raw := str(prefix).strip()):
         return ""
     cleaned = _EYVAN_KEY_UNSAFE.sub("_", raw).strip("/")
     if raw[-1] not in {"/", "_", "-", "."}:
@@ -182,10 +223,8 @@ def _resolve_eyvan_rank_and_env() -> tuple[int, dict[str, str] | None]:
     for key in ("EYVAN_DISTRIBUTED_PROCESS_ID", "JAX_PROCESS_ID"):
         if raw := (os.environ.get(key) or "").strip():
             has_env = True
-            try:
+            with contextlib.suppress(ValueError):
                 return max(0, int(raw)), None
-            except ValueError:
-                pass
     try:
         import jax
 
@@ -198,36 +237,16 @@ def _resolve_eyvan_rank_and_env() -> tuple[int, dict[str, str] | None]:
 def _collect_finite(items: tp.Iterable[tp.Any], attr: str, *, positive: bool = False) -> list[float]:
     return [
         fv
-        for item in items
-        if (v := getattr(item, attr, None)) is not None and math.isfinite(fv := float(v)) and (not positive or fv > 0)
+        for it in items
+        if (v := getattr(it, attr, None)) is not None and math.isfinite(fv := float(v)) and (not positive or fv > 0)
     ]
 
 
-_EYVAN_SECTION_FIELDS: dict[str, tuple[tuple[str, str], ...]] = {
-    "scheduler": (
-        ("waiting_requests", "num_waiting_requests"),
-        ("running_requests", "num_running_requests"),
-        ("scheduled_tokens", "num_scheduled_tokens"),
-        ("batch_size", "batch_size"),
-        ("schedule_time_s", "schedule_time"),
-    ),
-    "runner": (
-        ("execution_time_s", "execution_time"),
-        ("batch_size", "batch_size"),
-        ("num_tokens", "num_tokens"),
-        ("tokens_per_second", "tokens_per_second"),
-    ),
-    "cache": (("total_pages", "total_pages"), ("used_pages", "used_pages"), ("free_pages", "free_pages")),
-}
-
-
 def _flush_and_close_eyvan(exporter: EyvanMetricsExporter | None, *, status: str = "finished", ctx: str) -> None:
-    """Perform a final collector poll and close ``exporter`` if it is still open."""
     if exporter is None or exporter.closed:
         return
     try:
-        collector = get_metrics_collector()
-        if collector:
+        if collector := get_metrics_collector():
             exporter.update_from_metrics_collector(collector)
     except Exception:
         logging.debug("Failed final Eyvan metrics poll on %s", ctx, exc_info=True)
@@ -237,46 +256,55 @@ def _flush_and_close_eyvan(exporter: EyvanMetricsExporter | None, *, status: str
         logging.debug("Failed to close EyvanMetricsExporter on %s", ctx, exc_info=True)
 
 
-class PrometheusMetrics:
+class _SnapshotCursor:
+    """Incremental cursor state shared by Prometheus and Eyvan metric exporters."""
+
+    def _init_cursor(self) -> None:
+        self._completions_cursor, self._last_scheduler_entry, self._last_runner_entry = 0, None, None
+
+    def _collect_snapshot(self, collector: MetricsCollector) -> MetricsSnapshot:
+        snap = collect_metrics_snapshot(
+            collector,
+            completions_cursor=self._completions_cursor,
+            last_scheduler_entry=self._last_scheduler_entry,
+            last_runner_entry=self._last_runner_entry,
+        )
+        self._completions_cursor, self._last_scheduler_entry, self._last_runner_entry = (
+            snap.completions_cursor,
+            snap.last_scheduler_entry,
+            snap.last_runner_entry,
+        )
+        return snap
+
+
+class PrometheusMetrics(_SnapshotCursor):
     """Prometheus metrics exporter for eSurge."""
 
     def __init__(self, prefix: str = "esurge_"):
         if not PROMETHEUS_AVAILABLE:
             raise ImportError("prometheus_client not available. Install with: pip install prometheus-client")
-
-        self.prefix = prefix
-        self._collectors: list[tp.Any] = []
+        self.prefix, self._collectors = prefix, []
         factories = {"counter": Counter, "gauge": Gauge, "histogram": Histogram, "info": Info}
         try:
             for attr, kind, suffix, doc in _PROMETHEUS_METRIC_SPECS:
-                collector = factories[kind](f"{prefix}{suffix}", doc, **_PROMETHEUS_EXTRA.get(attr, {}))
-                self._collectors.append(collector)
-                setattr(self, attr, collector)
+                c = factories[kind](f"{prefix}{suffix}", doc, **_PROMETHEUS_EXTRA.get(attr, {}))
+                self._collectors.append(c)
+                setattr(self, attr, c)
             self.system_info.info(self._collect_system_info())
         except BaseException:
             self.close()
             raise
+        self._init_cursor()
 
-        self._completions_cursor: int = 0
-        self._last_scheduler_entry = None
-        self._last_runner_entry = None
-
-    @staticmethod
-    def _collect_system_info() -> dict[str, str]:
-        return _collect_system_info()
+    _collect_system_info = staticmethod(_collect_system_info)
+    _observe_new_entries = staticmethod(observe_new_entries)
 
     def close(self) -> None:
         """Unregister all collectors from the default Prometheus registry (idempotent)."""
         for collector in self._collectors:
-            try:
+            with contextlib.suppress(KeyError):
                 REGISTRY.unregister(collector)
-            except KeyError:
-                pass
         self._collectors = []
-
-    @staticmethod
-    def _observe_new_entries(deque, cursor, observe_fn):
-        return observe_new_entries(deque, cursor, observe_fn)
 
     def _observe_scheduler_entry(self, entry) -> None:
         self.schedule_duration.observe(entry.schedule_time)
@@ -285,16 +313,7 @@ class PrometheusMetrics:
 
     def update_from_metrics_collector(self, collector: MetricsCollector) -> None:
         """Update Prometheus gauges, counters, and histograms from ``collector``."""
-        snap = collect_metrics_snapshot(
-            collector,
-            completions_cursor=self._completions_cursor,
-            last_scheduler_entry=self._last_scheduler_entry,
-            last_runner_entry=self._last_runner_entry,
-        )
-        self._completions_cursor = snap.completions_cursor
-        self._last_scheduler_entry = snap.last_scheduler_entry
-        self._last_runner_entry = snap.last_runner_entry
-
+        snap = self._collect_snapshot(collector)
         self.tokens_per_second.set(snap.live_tps)
         for req in snap.new_requests:
             self.requests_total.labels(status="failed" if req.error else "completed").inc()
@@ -303,23 +322,19 @@ class PrometheusMetrics:
             if req.time_to_first_token:
                 self.time_to_first_token.observe(req.time_to_first_token)
             self.tokens_generated_total.inc(req.generated_tokens)
-        if (s := snap.latest_scheduler) is not None:
-            self.waiting_requests.set(s.num_waiting_requests)
-            self.running_requests.set(s.num_running_requests)
-            self.scheduled_tokens.set(s.num_scheduled_tokens)
+        for snap_attr, pairs in _PROMETHEUS_GAUGE_TABLES:
+            if (obj := getattr(snap, snap_attr)) is not None:
+                for metric_attr, obj_attr in pairs:
+                    getattr(self, metric_attr).set(getattr(obj, obj_attr))
+        if snap.latest_scheduler is not None:
             for entry in snap.new_scheduler_entries:
                 self._observe_scheduler_entry(entry)
-        if (r := snap.latest_runner) is not None:
-            self.batch_size.set(r.batch_size)
+        if snap.latest_runner is not None:
             for entry in snap.new_runner_entries:
                 self.model_execution_duration.observe(entry.execution_time)
-        if (c := snap.latest_cache) is not None:
-            self.cache_pages_total.set(c.total_pages)
-            self.cache_pages_used.set(c.used_pages)
-            self.cache_hit_rate.set(c.cache_hit_rate)
 
 
-class EyvanMetricsExporter:
+class EyvanMetricsExporter(_SnapshotCursor):
     """Eyvan experiment-tracking exporter for eSurge inference metrics."""
 
     def __init__(
@@ -340,16 +355,13 @@ class EyvanMetricsExporter:
     ) -> None:
         self.flush_interval_s = _require_positive_finite(flush_interval_s, "flush_interval_s")
         clean_visibility = _normalize_eyvan_visibility(visibility)
-        for field_name, field_val in (("owner", owner), ("experiment", experiment)):
-            if field_val is not None and not isinstance(field_val, str):
-                raise TypeError(
-                    f"{field_name} must be a string when provided, got {type(field_val).__name__}: {field_val!r}"
-                )
+        for fname, fval in (("owner", owner), ("experiment", experiment)):
+            if fval is not None and not isinstance(fval, str):
+                raise TypeError(f"{fname} must be a string when provided, got {type(fval).__name__}: {fval!r}")
 
         self.prefix = _normalize_eyvan_prefix(prefix)
         if run is not None:
-            self._run = run
-            self._owns_run = False
+            self._run, self._owns_run = run, False
             if config is not None and hasattr(run, "config"):
                 run.config(dict(config))
         else:
@@ -357,24 +369,22 @@ class EyvanMetricsExporter:
                 raise ImportError("eyvan.track not available. Install eyvan to enable Eyvan metrics tracking.")
             from easydel.trainers import eyvan_tracker as et
 
-            merged_config: dict[str, tp.Any] = {**_collect_system_info(), **(dict(config) if config is not None else {})}
+            merged_cfg = {**_collect_system_info(), **(dict(config) if config is not None else {})}
             resolved_project = _sanitize_eyvan_project(project)
-            m_name = merged_config.get("model_name") if isinstance(merged_config.get("model_name"), str) else None
-            m_type = merged_config.get("model_type") if isinstance(merged_config.get("model_type"), str) else None
+            m_name = merged_cfg.get("model_name") if isinstance(merged_cfg.get("model_name"), str) else None
+            m_type = merged_cfg.get("model_type") if isinstance(merged_cfg.get("model_type"), str) else None
             resolved_name = et.resolve_run_name(explicit_name=name, model_name=m_name or m_type, trainer_slug="esurge")
             resolved_uri = et.resolve_default_tracking_uri(explicit_uri=uri, project=resolved_project, org="default")
             slug = et.extract_model_slug(m_type, prefer_model_type=False) or et.extract_model_slug(
                 m_name, prefer_model_type=False
             )
             auto_tags = [*_DEFAULT_EYVAN_TAGS, *([slug] if slug else []), *et.detect_hardware_tags()]
-
             rank, env_override = _resolve_eyvan_rank_and_env()
             if rank == 0:
                 from easydel.utils.eyvan_helpers import _ensure_local_eyvan_store_writable
 
                 _ensure_local_eyvan_store_writable(resolved_uri, project=resolved_project, org="default")
-
-            optional = {
+            opt = {
                 k: v
                 for k, v in (
                     ("owner", _sanitize_eyvan_text(owner)),
@@ -389,51 +399,29 @@ class EyvanMetricsExporter:
                 project=resolved_project,
                 group=_sanitize_eyvan_text(group),
                 tags=et.merge_tags(auto_tags, tags),
-                config=merged_config,
+                config=merged_cfg,
                 run_id=run_id,
                 uri=resolved_uri,
                 ranks="zero",
                 episode_ranks="zero",
                 flush_interval_s=self.flush_interval_s,
-                **optional,
+                **opt,
             )
             self._owns_run = True
 
         self._lock, self._closed, self._step, self._start_monotonic = threading.Lock(), False, 0, time.monotonic()
-        self._completions_cursor = self._preempted_total = 0
-        self._last_scheduler_entry = self._last_runner_entry = None
+        self._preempted_total = 0
+        self._init_cursor()
         self._latest_summary: dict[str, tp.Any] = {}
         self._on_close_callbacks: list[tp.Callable[[], None]] = []
 
-    @property
-    def run(self) -> tp.Any:
-        return self._run
-
-    @property
-    def run_id(self) -> str | None:
-        value = getattr(self._run, "id", None)
-        return str(value) if value is not None else None
-
-    @property
-    def store_root(self) -> str | None:
-        value = getattr(self._run, "store_root", None)
-        return str(value) if value is not None else None
-
-    @property
-    def active(self) -> bool:
-        return bool(getattr(self._run, "active", True))
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
-
-    @property
-    def step(self) -> int:
-        return self._step
-
-    @property
-    def owns_run(self) -> bool:
-        return self._owns_run
+    run = property(lambda self: self._run)
+    run_id = property(lambda self: str(v) if (v := getattr(self._run, "id", None)) is not None else None)
+    store_root = property(lambda self: str(v) if (v := getattr(self._run, "store_root", None)) is not None else None)
+    active = property(lambda self: bool(getattr(self._run, "active", True)))
+    closed = property(lambda self: self._closed)
+    step = property(lambda self: self._step)
+    owns_run = property(lambda self: self._owns_run)
 
     def _add_close_callback(self, callback: tp.Callable[[], None]) -> None:
         with self._lock:
@@ -449,25 +437,14 @@ class EyvanMetricsExporter:
         with self._lock:
             if self._closed:
                 return {}
-
-            snap = collect_metrics_snapshot(
-                collector,
-                completions_cursor=self._completions_cursor,
-                last_scheduler_entry=self._last_scheduler_entry,
-                last_runner_entry=self._last_runner_entry,
-            )
-            self._completions_cursor, self._last_scheduler_entry, self._last_runner_entry = (
-                snap.completions_cursor,
-                snap.last_scheduler_entry,
-                snap.last_runner_entry,
-            )
+            snap = self._collect_snapshot(collector)
             self._preempted_total += sum(
                 int(e.num_preempted_requests) for e in snap.new_scheduler_entries if e.num_preempted_requests > 0
             )
-            preempted_total, p, sys_m = self._preempted_total, self.prefix, snap.system
+            preempted, p, sys_m = self._preempted_total, self.prefix, snap.system
             sched, runner, cache = snap.latest_scheduler, snap.latest_runner, snap.latest_cache
-            cache_hit_rate = float(cache.cache_hit_rate) if cache is not None else 0.0
-            cache_util = float(cache.used_pages) / float(cache.total_pages) if cache and cache.total_pages > 0 else 0.0
+            hit_rate = float(cache.cache_hit_rate) if cache is not None else 0.0
+            util = float(cache.used_pages) / float(cache.total_pages) if cache and cache.total_pages > 0 else 0.0
 
             summary_core: dict[str, tp.Any] = {
                 "requests_per_second": float(sys_m.requests_per_second),
@@ -478,8 +455,8 @@ class EyvanMetricsExporter:
                 "total_requests_completed": snap.total_completed,
                 "total_requests_failed": snap.total_failed,
                 "total_tokens_generated": snap.total_tokens_generated,
-                "cache_hit_rate": cache_hit_rate,
-                "cache_utilization": cache_util,
+                "cache_hit_rate": hit_rate,
+                "cache_utilization": util,
             }
             raw_scalars: dict[str, float] = {
                 **{f"{p}system/{k}": float(v) for k, v in summary_core.items()},
@@ -493,12 +470,9 @@ class EyvanMetricsExporter:
                         {f"{p}{section}/{k}": float(getattr(obj, a)) for k, a in _EYVAN_SECTION_FIELDS[section]}
                     )
             if sched is not None:
-                raw_scalars[f"{p}scheduler/preempted_requests_total"] = float(preempted_total)
+                raw_scalars[f"{p}scheduler/preempted_requests_total"] = float(preempted)
             if cache is not None:
-                raw_scalars[f"{p}cache/utilization"], raw_scalars[f"{p}cache/cache_hit_rate"] = (
-                    cache_util,
-                    cache_hit_rate,
-                )
+                raw_scalars[f"{p}cache/utilization"], raw_scalars[f"{p}cache/cache_hit_rate"] = util, hit_rate
 
             scalars = {_sanitize_eyvan_key(k): float(v) for k, v in raw_scalars.items()}
             step, elapsed_s = self._step, max(0.0, time.monotonic() - self._start_monotonic)
@@ -506,19 +480,13 @@ class EyvanMetricsExporter:
             axes = {"elapsed_s": elapsed_s}
             self._latest_summary = {
                 **summary_core,
-                "preempted_requests_total": preempted_total,
+                "preempted_requests_total": preempted,
                 "polls": self._step,
                 "elapsed_s": elapsed_s,
             }
             self._run.log(scalars, step=step, axes=axes)
-            for suffix, items, attr, pos in (
-                ("hist/request_duration_s", snap.new_requests, "total_latency", False),
-                ("hist/ttft_s", snap.new_requests, "time_to_first_token", False),
-                ("hist/tokens_per_second", snap.new_requests, "tokens_per_second", True),
-                ("hist/schedule_duration_s", snap.new_scheduler_entries, "schedule_time", False),
-                ("hist/model_execution_duration_s", snap.new_runner_entries, "execution_time", False),
-            ):
-                if values := _collect_finite(items, attr, positive=pos):
+            for suffix, items_attr, attr, pos in _EYVAN_HIST_SPECS:
+                if values := _collect_finite(getattr(snap, items_attr), attr, positive=pos):
                     self._run.histogram(_sanitize_eyvan_key(f"{p}{suffix}"), values, step=step, axes=axes)
             return scalars
 
@@ -528,7 +496,7 @@ class EyvanMetricsExporter:
             if self._closed:
                 return
             self._closed = True
-            summary_payload = {
+            summary = {
                 "total_requests_completed": 0,
                 "total_requests_failed": 0,
                 "total_tokens_generated": 0,
@@ -547,7 +515,7 @@ class EyvanMetricsExporter:
             return
         if hasattr(run, "summary") and not getattr(run, "finished", False):
             try:
-                run.summary(**summary_payload)
+                run.summary(**summary)
             except Exception:
                 logging.debug("Failed to record final Eyvan summary", exc_info=True)
         if owns_run:
@@ -555,9 +523,7 @@ class EyvanMetricsExporter:
                 if hasattr(run, "finish"):
                     run.finish(status=status)
             finally:
-                wt = getattr(run, "_thread", None)
-                if isinstance(wt, threading.Thread) and wt.is_alive() and wt is not threading.current_thread():
-                    wt.join(timeout=2.0)
+                _join_thread(getattr(run, "_thread", None))
         elif hasattr(run, "flush") and not getattr(run, "finished", False):
             try:
                 run.flush()
@@ -568,34 +534,15 @@ class EyvanMetricsExporter:
         return self
 
     def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: object) -> None:
-        status = "finished" if exc_type is None else ("aborted" if issubclass(exc_type, KeyboardInterrupt) else "failed")
-        self.close(status=status)
+        self.close(
+            status="finished"
+            if exc_type is None
+            else ("aborted" if issubclass(exc_type, KeyboardInterrupt) else "failed")
+        )
 
 
 class RichConsoleMonitor:
     """Rich console-based live monitoring dashboard for eSurge."""
-
-    def __init__(self, refresh_rate: float = 1.0):
-        if not RICH_AVAILABLE:
-            raise ImportError("rich not available. Install with: pip install rich")
-        self.console, self.refresh_rate, self.running, self._thread, self.layout = (
-            Console(),
-            refresh_rate,
-            False,
-            None,
-            Layout(),
-        )
-        self.layout.split_column(Layout(name="header", size=3), Layout(name="main"), Layout(name="footer", size=3))
-        self.layout["main"].split_row(Layout(name="left"), Layout(name="right"))
-
-    @staticmethod
-    def _kv_table(title: str, value_style: str, rows: list[tuple[str, str]]) -> Table:  # pyright: ignore[reportInvalidTypeForm]
-        table = Table(title=title, show_header=True)
-        table.add_column("Metric", style="cyan")
-        table.add_column("Value", style=value_style)
-        for label, value in rows or [("No Data", "Available")]:
-            table.add_row(label, value)
-        return table
 
     _SECTIONS: tp.ClassVar[dict[str, tuple[str, str, str, tp.Callable[[tp.Any], list[tuple[str, str]]]]]] = {
         "system": (
@@ -649,10 +596,26 @@ class RichConsoleMonitor:
         ),
     }
 
+    def __init__(self, refresh_rate: float = 1.0):
+        if not RICH_AVAILABLE:
+            raise ImportError("rich not available. Install with: pip install rich")
+        self.console, self.refresh_rate, self.running, self.layout = Console(), refresh_rate, False, Layout()
+        self._thread: threading.Thread | None = None
+        self.layout.split_column(Layout(name="header", size=3), Layout(name="main"), Layout(name="footer", size=3))
+        self.layout["main"].split_row(Layout(name="left"), Layout(name="right"))
+
+    @staticmethod
+    def _kv_table(title: str, value_style: str, rows: list[tuple[str, str]]) -> Table:  # pyright: ignore[reportInvalidTypeForm]
+        table = Table(title=title, show_header=True)
+        table.add_column("Metric", style="cyan")
+        table.add_column("Value", style=value_style)
+        for label, value in rows or [("No Data", "Available")]:
+            table.add_row(label, value)
+        return table
+
     def _build_section_table(self, snap: MetricsSnapshot, kind: str) -> Table:  # pyright: ignore[reportInvalidTypeForm]
         title, style, attr, fmt = self._SECTIONS[kind]
-        obj = getattr(snap, attr)
-        return self._kv_table(title, style, fmt(obj) if obj is not None else [])
+        return self._kv_table(title, style, fmt(obj) if (obj := getattr(snap, attr)) is not None else [])
 
     def _create_recent_requests_table(self, snap: MetricsSnapshot) -> Table:  # pyright: ignore[reportInvalidTypeForm]
         table = Table(title="Recent Requests", show_header=True)
@@ -675,8 +638,7 @@ class RichConsoleMonitor:
         return table
 
     def _update_layout(self) -> None:
-        collector = get_metrics_collector()
-        if not collector:
+        if not (collector := get_metrics_collector()):
             self.layout["header"].update(Panel("No metrics collector initialized", style="red"))
             return
         snap = collect_metrics_snapshot(collector, recent_limit=5)
@@ -692,22 +654,21 @@ class RichConsoleMonitor:
         self.layout["right"].update(right)
         self.layout["footer"].update(Panel("Press Ctrl+C to stop monitoring", style="dim"))
 
+    def _monitor_loop(self) -> None:
+        with Live(self.layout, console=self.console, refresh_per_second=1 / self.refresh_rate):
+            while self.running:
+                try:
+                    self._update_layout()
+                    time.sleep(self.refresh_rate)
+                except KeyboardInterrupt:
+                    break
+
     def start(self, blocking: bool = False) -> None:
         """Start the live console monitor background thread."""
         if self.running:
             return
         self.running = True
-
-        def _monitor_loop():
-            with Live(self.layout, console=self.console, refresh_per_second=1 / self.refresh_rate):
-                while self.running:
-                    try:
-                        self._update_layout()
-                        time.sleep(self.refresh_rate)
-                    except KeyboardInterrupt:
-                        break
-
-        self._thread = threading.Thread(target=_monitor_loop, daemon=True)
+        self._thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self._thread.start()
         if blocking:
             try:
@@ -718,8 +679,8 @@ class RichConsoleMonitor:
     def stop(self) -> None:
         """Stop the console monitor."""
         self.running = False
-        if self._thread:
-            self._thread.join(timeout=1.0)
+        thread, self._thread = self._thread, None
+        _join_thread(thread, timeout=1.0)
 
 
 class eSurgeMonitoringServer:
@@ -820,10 +781,8 @@ class eSurgeMonitoringServer:
         """Stop updater thread, flush/close Eyvan, close HTTP listener, and unregister collectors."""
         self.running = False
         self._update_stop_event.set()
-        if self._update_thread:
-            if self._update_thread.is_alive():
-                self._update_thread.join(timeout=2.0)
-            self._update_thread = None
+        thread, self._update_thread = self._update_thread, None
+        _join_thread(thread)
         _flush_and_close_eyvan(self.eyvan_exporter, ctx="server stop")
         if self._http_server is not None:
             try:
@@ -881,8 +840,7 @@ class _EyvanTrackerHandle:
             self._stopped = True
             self._stop_event.set()
             thread, self._thread = self._thread, None
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
+        _join_thread(thread)
         _flush_and_close_eyvan(self.exporter, status=status, ctx="tracker stop")
 
 
@@ -909,62 +867,46 @@ def _make_gc_finalizer(owner: object, owner_key: int, token: object, service: st
 
 
 def _stop_singleton_if_empty(service: str) -> None:
-    global _monitoring_server, _console_monitor
-    if service == "server" and not _monitoring_server_owners and _monitoring_server is not None:
-        _monitoring_server.stop()
-        _monitoring_server = None
-    elif service == "console" and not _console_monitor_owners and _console_monitor is not None:
-        _console_monitor.stop()
-        _console_monitor = None
+    inst_name, pool_name = _SINGLETON_SPECS[service]
+    g = globals()
+    if not g[pool_name] and g[inst_name] is not None:
+        g[inst_name].stop()
+        g[inst_name] = None
 
 
 def _release_gc_owner_lease(owner_key: int, token: object, service: str) -> None:
     eyvan_handle: _EyvanTrackerHandle | None = None
     with _monitoring_lock:
-        if service in ("server", "console"):
-            pool = _monitoring_server_owners if service == "server" else _console_monitor_owners
+        if service in _SINGLETON_SPECS:
+            pool = globals()[_SINGLETON_SPECS[service][1]]
             if (entry := pool.get(owner_key)) is not None and entry[0] is token:
                 pool.pop(owner_key, None)
                 _stop_singleton_if_empty(service)
-        elif service == "eyvan":
-            if (eyvan_entry := _eyvan_trackers.get(owner_key)) is not None and eyvan_entry[0] is token:
-                _eyvan_trackers.pop(owner_key, None)
-                eyvan_handle = eyvan_entry[1]
+        elif service == "eyvan" and (entry := _eyvan_trackers.get(owner_key)) is not None and entry[0] is token:
+            _eyvan_trackers.pop(owner_key, None)
+            eyvan_handle = entry[1]
     if eyvan_handle is not None:
         eyvan_handle.stop()
 
 
-def _acquire_owner_lease(
-    owners: dict[int | None, tuple[object, weakref.finalize | None] | None],
-    owner: object | None,
-    service: str,
-) -> None:
-    if owner is None:
-        owners[None] = None
-        return
-    owner_key = id(owner)
-    existing = owners.get(owner_key)
-    if existing is not None and (existing[1] is None or existing[1].alive):
-        return
-    token = object()
-    owners[owner_key] = (token, _make_gc_finalizer(owner, owner_key, token, service))
-
-
 def _start_singleton(service: str, factory: tp.Callable[[], tp.Any], owner: object | None) -> tp.Any:
-    global _monitoring_server, _console_monitor
-    pool = _monitoring_server_owners if service == "server" else _console_monitor_owners
+    inst_name, pool_name = _SINGLETON_SPECS[service]
+    g = globals()
     with _monitoring_lock:
-        inst = _monitoring_server if service == "server" else _console_monitor
-        if inst is None:
+        if (inst := g[inst_name]) is None:
             inst = factory()
             inst.start()
-            if service == "server":
-                _monitoring_server = inst
-            else:
-                _console_monitor = inst
+            g[inst_name] = inst
         else:
             inst.start()
-        _acquire_owner_lease(pool, owner, service)
+        pool = g[pool_name]
+        if owner is None:
+            pool[None] = None
+        else:
+            key = id(owner)
+            if (existing := pool.get(key)) is None or (existing[1] is not None and not existing[1].alive):
+                tok = object()
+                pool[key] = (tok, _make_gc_finalizer(owner, key, tok, service))
         return inst
 
 
@@ -1005,20 +947,10 @@ def _pop_stale_or_get_live_eyvan(
 def start_eyvan_tracking(
     name: str | None = None,
     *,
-    project: str | None = None,
-    group: str | None = None,
-    tags: tp.Iterable[str] | None = None,
-    uri: str | None = None,
-    run_id: str | None = None,
     update_interval: float = 5.0,
-    flush_interval_s: float = 5.0,
-    prefix: str = "esurge/",
-    config: tp.Mapping[str, tp.Any] | None = None,
-    run: tp.Any | None = None,
     owner: object | None = None,
     run_owner: str | None = None,
-    visibility: str | None = None,
-    experiment: str | None = None,
+    **exporter_kwargs: tp.Any,
 ) -> EyvanMetricsExporter:
     """Start an owner-scoped Eyvan metrics tracking exporter and polling loop."""
     interval, owner_key = (
@@ -1033,21 +965,7 @@ def start_eyvan_tracking(
     if stale is not None:
         stale.stop()
 
-    exporter = EyvanMetricsExporter(
-        name=name,
-        project=project,
-        group=group,
-        tags=tags,
-        uri=uri,
-        run_id=run_id,
-        flush_interval_s=flush_interval_s,
-        prefix=prefix,
-        config=config,
-        run=run,
-        owner=run_owner,
-        visibility=visibility,
-        experiment=experiment,
-    )
+    exporter = EyvanMetricsExporter(name=name, owner=run_owner, **exporter_kwargs)
     handle = _EyvanTrackerHandle(exporter=exporter, update_interval=interval)
     try:
         handle.start()
@@ -1082,12 +1000,12 @@ def stop_monitoring(*, owner: object | None = None) -> None:
     """Stop all monitoring services, or release only one owner's leases."""
     eyvan_to_stop: list[_EyvanTrackerHandle] = []
     with _monitoring_lock:
-        owner_key = None if owner is None else id(owner)
+        owner_key, g = (None if owner is None else id(owner)), globals()
         stop_flags = {
-            "server": owner is None or owner_key in _monitoring_server_owners,
-            "console": owner is None or owner_key in _console_monitor_owners,
+            svc: (owner is None or owner_key in g[pool_name]) for svc, (_, pool_name) in _SINGLETON_SPECS.items()
         }
-        for pool in (_monitoring_server_owners, _console_monitor_owners):
+        for _, pool_name in _SINGLETON_SPECS.values():
+            pool = g[pool_name]
             for k in list(pool) if owner is None else [owner_key]:
                 _detach_finalizer(pool.pop(k, None))
         for k in list(_eyvan_trackers) if owner is None else [owner_key]:

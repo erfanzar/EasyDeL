@@ -12,19 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Scheduler-to-runner sequence-state synchronization for eSurge.
-
-Owns the per-step reconciliation between the scheduler's decisions and the
-runner's host-side request state: request lifecycle in the
-:class:`SequenceBuffer` (add/remove/preempt/condense with DP-local row
-placement), decode-first row reordering, and the async-scheduling placeholder
-repair paths that materialize previously sampled tokens back into the buffer.
-
-The runner constructs one :class:`SequenceStateSync` per buffer generation
-(inside ``_setup_variables``) so the injected sequence buffer, requests dict,
-slot pool, and spec-commit scratch stay in lockstep with the runner's own
-handles.
-"""
+"""Scheduler-to-runner sequence-state synchronization for eSurge."""
 
 from __future__ import annotations
 
@@ -46,25 +34,25 @@ if typing.TYPE_CHECKING:
 logger = get_logger("eSurge")
 
 
-class SequenceStateSync:
-    """Synchronizes runner request/sequence state with scheduler output.
+def _clear_prefill_helpers(
+    req_state: CachedRequestState,
+    *,
+    clear_rope_deltas: bool = False,
+    clear_token_types: bool = False,
+) -> None:
+    """Drop cached VLM prefill helper arrays from ``req_state``."""
+    req_state.prefill_inputs_embeds = None
+    req_state.prefill_position_ids = None
+    req_state.prefill_visual_pos_masks = None
+    req_state.prefill_deepstack_visual_embeds = None
+    if clear_rope_deltas:
+        req_state.prefill_rope_deltas = None
+    if clear_token_types:
+        req_state.token_types = None
 
-    Attributes:
-        sequence_buffer: Live row-backed request state the model step reads.
-        requests: Live mapping of request id to :class:`CachedRequestState`.
-        slot_pool: Recurrent-state slot pool (assign/release + DP-rank map).
-        metadata: Paged-attention cache metadata (DP size, page counts).
-        executor_manager: Execution manager; only ``clear_recurrent_slots``
-            is called from here.
-        max_model_len: Maximum sequence length (token-position guard).
-        spec_decode_recurrent_candidates: Whether speculative recurrent
-            candidate commits are active (spec scratch must be cleared for
-            freed rows).
-        spec_recurrent_commit_cpu: Host scratch of pending spec recurrent
-            commits, cleared for removed rows.
-        pending_spec_recurrent_commit_by_req: Pending spec-commit token counts
-            by request id, dropped on finish/preempt.
-    """
+
+class SequenceStateSync:
+    """Synchronizes runner request/sequence state with scheduler output."""
 
     def __init__(
         self,
@@ -80,23 +68,7 @@ class SequenceStateSync:
         pending_spec_recurrent_commit_by_req: dict[str, int],
         defer_row_clears: bool = False,
     ) -> None:
-        """Capture the live state handles this synchronizer operates on.
-
-        Args:
-            sequence_buffer: Row-backed request state buffer.
-            requests: Request-id to cached-request-state mapping.
-            slot_pool: Recurrent slot pool for slot/rank bookkeeping.
-            metadata: Cache metadata carrying DP size and page counts.
-            executor_manager: Manager exposing ``clear_recurrent_slots``.
-            max_model_len: Maximum sequence length.
-            spec_decode_recurrent_candidates: Whether spec recurrent-candidate
-                commits are enabled.
-            spec_recurrent_commit_cpu: Pending spec-commit host scratch.
-            pending_spec_recurrent_commit_by_req: Pending spec-commit counts.
-            defer_row_clears: Identity-layout runners (device recurrent rows follow SequenceBuffer rows) leave the
-                zeroing of freed rows to the runner's row sync, which zeroes them in the same dispatch that moves
-                the surviving rows. Slot-pooled runners always clear here.
-        """
+        """Capture the live state handles this synchronizer operates on."""
         self.defer_row_clears = bool(defer_row_clears)
         self.sequence_buffer = sequence_buffer
         self.requests = requests
@@ -108,39 +80,52 @@ class SequenceStateSync:
         self.spec_recurrent_commit_cpu = spec_recurrent_commit_cpu
         self.pending_spec_recurrent_commit_by_req = pending_spec_recurrent_commit_by_req
 
+    def _trim_empty_slots(self, *, clear_when_empty: bool = False) -> None:
+        """Trim trailing empty rows on the sequence buffer when supported."""
+        if hasattr(self.sequence_buffer, "trim_trailing_empty_slots"):
+            self.sequence_buffer.trim_trailing_empty_slots()
+        elif clear_when_empty and self.sequence_buffer.num_reqs == 0:
+            self.sequence_buffer.req_ids.clear()
+            self.sequence_buffer.req_output_token_ids.clear()
+
+    def _partition_decode_first(
+        self,
+        lo: int,
+        hi: int,
+        scheduled_tokens: typing.Mapping[str, int],
+        *,
+        skip_right_none: bool = False,
+    ) -> None:
+        """Partition ``[lo, hi)`` in place so single-token decode rows precede prefill rows."""
+        req_ids = self.sequence_buffer.req_ids
+        computed = self.sequence_buffer.num_computed_tokens
+        i, j = lo, hi - 1
+        while i < j:
+            i_req_id = req_ids[i]
+            j_req_id = req_ids[j]
+            if i_req_id is None:
+                break
+            if j_req_id is None:
+                if skip_right_none:
+                    j -= 1
+                    continue
+                break
+            i_is_decode = scheduled_tokens.get(i_req_id, 0) == 1 and computed[i] > 0
+            j_is_decode = scheduled_tokens.get(j_req_id, 0) == 1 and computed[j] > 0
+            if i_is_decode:
+                i += 1
+            elif not j_is_decode:
+                j -= 1
+            else:
+                self.sequence_buffer.swap_states(i, j)
+                i += 1
+                j -= 1
+
     def update_states(self, scheduler_output: SchedulerOutput) -> bool:
-        """Update internal states based on scheduler output.
-
-        Synchronizes the runner's internal state with the scheduler's decisions.
-        Handles request lifecycle: adding new requests, removing finished ones,
-        updating cached requests, and managing the sequence buffer.
-
-        State Updates:
-            1. Remove finished requests from tracking
-            2. Remove unscheduled requests from buffer
-            3. Add new requests with their metadata
-            4. Update cached request states
-            5. Reorganize sequence buffer for efficiency
-
-        Args:
-            scheduler_output: Contains request scheduling decisions including:
-                - finished_req_ids: Requests that completed
-                - scheduled_new_reqs: New requests to add
-                - scheduled_cached_reqs: Existing requests to update
-                - num_scheduled_tokens: Tokens to generate per request
+        """Reconcile runner tracking, sequence buffer, and recurrent slots with ``scheduler_output``.
 
         Returns:
-            True if state changed (requests added/removed), indicating
-            potential buffer reorganization. False if no changes occurred.
-
-        Side Effects:
-            - Updates the ``requests`` dictionary
-            - Modifies sequence buffer contents
-            - May trigger buffer condensation
-
-        Note:
-            This method is called at the beginning of each execution cycle
-            to ensure the runner's state matches the scheduler's decisions.
+            ``True`` if requests were added, finished, or preempted.
         """
         dp_size = int(getattr(self.metadata, "data_parallel_size", 1) or 1)
         pages_per_shard_opt = pages_per_dp_shard(int(getattr(self.metadata, "num_pages", 0) or 0), dp_size)
@@ -154,18 +139,11 @@ class SequenceStateSync:
         pages_per_shard = int(pages_per_shard_opt or 0) if use_dp_local_rows else 0
 
         def infer_req_shard(page_ids: tuple[list[int], ...]) -> int | None:
-            """Infer the DP shard index that owns a request based on its page IDs.
-
-            Examines page IDs across all cache groups and returns the shard
-            index if all non-null pages belong to the same shard. Returns
-            None if DP-local rows are disabled or pages span multiple shards.
-            """
             if not use_dp_local_rows or pages_per_shard <= 0:
                 return None
             inferred: int | None = None
             for group_ids in page_ids:
                 for pid in group_ids:
-                    # 0 is reserved for null/padding page in page pool.
                     if int(pid) <= 0:
                         continue
                     shard = dp_shard_for_page_id(int(pid), pages_per_shard, dp_size)
@@ -180,70 +158,48 @@ class SequenceStateSync:
         for req_id, dp_rank in getattr(scheduler_output, "req_id_to_dp_rank", {}).items():
             self.slot_pool.dp_rank_by_req[str(req_id)] = int(dp_rank)
 
+        # 1-2) Remove finished and preempted requests from tracking, slot pool, and sequence buffer.
         removed_recurrent_slots: list[int] = []
-        finished_reqs: list[CachedRequestState] = []
-        for req_id in sorted(scheduler_output.finished_req_ids):
-            slot = self.slot_pool.release_slot(str(req_id), forget_rank=True)
+        removed_req_indices: list[int] = []
+        removed_req_index_by_id: dict[str, int] = {}
+
+        def _evict_req(req_id: str, *, forget_rank: bool) -> int | None:
+            slot = self.slot_pool.release_slot(str(req_id), forget_rank=forget_rank)
             if slot is not None:
-                # Every slot of the request's group is cleared for the group's next owner.
                 removed_recurrent_slots.extend(self.slot_pool.group_slots(int(slot)))
+            self.pending_spec_recurrent_commit_by_req.pop(str(req_id), None)
+            req_index = self.sequence_buffer.remove_request(req_id)
+            if req_index is not None:
+                removed_req_indices.append(req_index)
+            return req_index
+
+        for req_id in sorted(scheduler_output.finished_req_ids):
             finished_req = self.requests.pop(req_id, None)
             if finished_req is not None:
-                finished_reqs.append(finished_req)
-            self.pending_spec_recurrent_commit_by_req.pop(str(req_id), None)
-
-        if finished_reqs:
-            for finished_req in finished_reqs:
                 if isinstance(finished_req, CachedRequestState):
-                    # Detach this request's feature list instead of mutating feature
-                    # objects in place, so siblings still waiting in EngineCoreDriver
-                    # (not yet visible in self.requests) never lose raw vision data.
+                    # Detach instead of mutating shared features in place so queued siblings keep raw media.
                     finished_req.clear_vision_data(detach_features=True)
                 elif hasattr(finished_req, "clear_vision_data"):
                     finished_req.clear_vision_data()
-                finished_req.prefill_inputs_embeds = None
-                finished_req.prefill_position_ids = None
-                finished_req.prefill_rope_deltas = None
-                finished_req.prefill_visual_pos_masks = None
-                finished_req.prefill_deepstack_visual_embeds = None
-                finished_req.token_types = None
+                _clear_prefill_helpers(finished_req, clear_rope_deltas=True, clear_token_types=True)
+            _evict_req(req_id, forget_rank=True)
 
-        # 2) Remove finished from sequence buffer (functional)
-        removed_req_indices: list[int] = []
-        removed_req_index_by_id: dict[str, int] = {}
-        for req_id in sorted(scheduler_output.finished_req_ids):
-            req_index = self.sequence_buffer.remove_request(req_id)
-            if req_index is not None:
-                removed_req_indices.append(req_index)
-
-        # 3) Remove preempted requests from buffer.
-        # Only remove requests the scheduler explicitly preempted (evicted from
-        # running to waiting). Running requests that were merely skipped due to
-        # token budget exhaustion still hold valid rows and pages — removing them
-        # would force re-insertion next cycle and trigger "No free sequence row
-        # in target DP shard" errors when shard rows are full.
         for req_id in sorted(scheduler_output.preempted_req_ids):
-            req_index = self.sequence_buffer.remove_request(req_id)
-            self.pending_spec_recurrent_commit_by_req.pop(str(req_id), None)
-            slot = self.slot_pool.release_slot(str(req_id), forget_rank=False)
-            if slot is not None:
-                removed_recurrent_slots.extend(self.slot_pool.group_slots(int(slot)))
+            req_index = _evict_req(req_id, forget_rank=False)
             if req_index is not None:
-                removed_req_indices.append(req_index)
                 removed_req_index_by_id[req_id] = req_index
 
-        # 3b) Clear recurrent/SSM state for freed slots so the next request
-        # assigned to the same slot starts from a clean state. Slot-pooled
-        # runners clear physical slots; row-identity runners clear buffer rows.
+        # 3) Clear recurrent state and spec commit scratch for freed slots.
         slots_to_clear = removed_recurrent_slots if self.slot_pool.is_enabled() else removed_req_indices
         if slots_to_clear and (self.slot_pool.is_enabled() or not self.defer_row_clears):
             self.executor_manager.clear_recurrent_slots(slots_to_clear)
         if self.spec_decode_recurrent_candidates and removed_req_indices:
+            limit = int(self.spec_recurrent_commit_cpu.shape[1])
             for req_index in removed_req_indices:
-                if 0 <= int(req_index) < int(self.spec_recurrent_commit_cpu.shape[1]):
+                if 0 <= int(req_index) < limit:
                     self.spec_recurrent_commit_cpu[:, int(req_index)] = 0
 
-        # 4) Add new requests to tracking
+        # 4) Register newly scheduled requests.
         req_ids_to_add: list[str] = []
         for new_req_data in scheduler_output.scheduled_new_reqs:
             if new_req_data.sampling_params is None:
@@ -259,7 +215,6 @@ class SequenceStateSync:
                 page_ids=tuple(list(ids) for ids in new_req_data.page_ids),
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 output_token_ids=[],
-                # Vision-language model data
                 pixel_values=new_req_data.pixel_values,
                 image_grid_thw=new_req_data.image_grid_thw,
                 pixel_values_videos=new_req_data.pixel_values_videos,
@@ -268,7 +223,7 @@ class SequenceStateSync:
             )
             req_ids_to_add.append(req_id)
 
-        # 5) Update cached requests and page tables
+        # 5) Update cached requests and page tables.
         req_data = scheduler_output.scheduled_cached_reqs
         inflight_drafts = getattr(scheduler_output, "inflight_drafts", None) or {}
         upd_req_indices: list[int] = []
@@ -298,12 +253,7 @@ class SequenceStateSync:
                     )
                     if needs_vision_reprefill:
                         req_state._vision_processed = False
-                        req_state.prefill_rope_deltas = None
-                        req_state.prefill_inputs_embeds = None
-                        req_state.prefill_position_ids = None
-                        req_state.prefill_visual_pos_masks = None
-                        req_state.prefill_deepstack_visual_embeds = None
-                        req_state.token_types = None
+                        _clear_prefill_helpers(req_state, clear_rope_deltas=True, clear_token_types=True)
 
             req_index = self.sequence_buffer.req_id_to_index.get(req_id)
             if req_index is None:
@@ -318,53 +268,32 @@ class SequenceStateSync:
                 new_tokens = req_data.new_token_ids[i] if i < len(req_data.new_token_ids) else ()
                 self._rewind_to_committed(req_state, req_index, int(nct), new_tokens, scheduler_output)
             if resumed_from_preemption:
-                # Resumed requests may provide a full replacement page table.
                 self.sequence_buffer.page_table.add_row(new_page_ids, req_index)
-            else:
-                if any(len(ids) for ids in new_page_ids):
-                    batched_page_rows.append((req_index, new_page_ids))
+            elif any(len(ids) for ids in new_page_ids):
+                batched_page_rows.append((req_index, new_page_ids))
 
         if upd_req_indices:
-            # num_computed_tokens is now a NumPy array, use standard indexing
-            idx_arr = np.array(upd_req_indices, dtype=np.int32)
-            val_arr = np.array(upd_num_computed_vals, dtype=np.int32)
-            self.sequence_buffer.num_computed_tokens[idx_arr] = val_arr
-
+            self.sequence_buffer.num_computed_tokens[np.array(upd_req_indices, dtype=np.int32)] = np.array(
+                upd_num_computed_vals, dtype=np.int32
+            )
         if batched_page_rows:
-            indices = [ix for ix, _ in batched_page_rows]
-            pages_per_req = [ids for _, ids in batched_page_rows]
-            self.sequence_buffer.page_table.append_rows_batch(pages_per_req, indices)
+            self.sequence_buffer.page_table.append_rows_batch(
+                [ids for _, ids in batched_page_rows], [ix for ix, _ in batched_page_rows]
+            )
 
-        # 6) Add new / reinserted requests
-        # Prefer stable index reuse (same request index when possible), and under
-        # DP-local page sharding, try to keep request rows in the shard range that
-        # matches their current page IDs.
+        # 6) Insert new / resumed requests, preferring vacated rows (and respecting DP shard bounds).
         removed_pool = set(removed_req_indices)
 
         def _find_reuse_index_in_shard(shard_idx: int) -> int | None:
-            """Locate a row index inside ``shard_idx`` safe to reuse for a new request.
-
-            Under DP-local page sharding, each request must occupy a row whose
-            shard matches the shard that owns its allocated KV pages. This
-            helper first prefers rows being vacated this step (``removed_pool``
-            membership) at the highest available index, then falls back to any
-            currently empty slot inside the shard. Returns ``None`` when DP-local
-            row enforcement is disabled or no candidate exists in the shard.
-            """
             if not use_dp_local_rows:
                 return None
             lo = int(shard_idx) * rows_per_shard
             hi = lo + rows_per_shard
-
             shard_removed = [ix for ix in removed_pool if lo <= int(ix) < hi]
             if shard_removed:
                 return max(shard_removed)
-
             req_slots = self.sequence_buffer.req_ids
-            for ix in range(lo, hi):
-                if ix >= len(req_slots) or req_slots[ix] is None:
-                    return ix
-            return None
+            return next((ix for ix in range(lo, hi) if ix >= len(req_slots) or req_slots[ix] is None), None)
 
         for req_id in req_ids_to_add:
             req_state = self.requests[req_id]
@@ -380,7 +309,6 @@ class SequenceStateSync:
             if target_shard is not None and use_dp_local_rows:
                 lo = target_shard * rows_per_shard
                 hi = lo + rows_per_shard
-
                 if reuse_index is not None and not (lo <= int(reuse_index) < hi):
                     logger.warning(
                         "Dropping out-of-shard row reuse for req %s: reuse_index=%s target_shard=%s range=[%s,%s).",
@@ -391,14 +319,8 @@ class SequenceStateSync:
                         hi,
                     )
                     reuse_index = None
-
                 if reuse_index is None:
                     reuse_index = _find_reuse_index_in_shard(target_shard)
-
-                # Preserve DP-local block-table invariants: a request that already
-                # owns shard-local pages must never be inserted into a different
-                # row shard. If no row is available in this shard, surface a hard
-                # error so scheduler/accounting can be fixed.
                 if reuse_index is None:
                     raise RuntimeError(
                         "No free sequence row available in target DP shard for request insertion. "
@@ -408,7 +330,6 @@ class SequenceStateSync:
 
             if reuse_index is None and removed_pool:
                 reuse_index = max(removed_pool)
-
             if reuse_index is not None:
                 removed_pool.discard(reuse_index)
             if self.slot_pool.uses_spmd_dp():
@@ -421,25 +342,15 @@ class SequenceStateSync:
             else:
                 self._compact_dp_shards(dp_size, rows_per_shard)
 
-        # Drop cached VLM prompt helpers once prefill is complete to free host RAM.
-        # Raw media / cached mm_features are retained until finish so preemption
-        # re-prefill can recompute embeddings and mRoPE positions cleanly.
+        # Drop cached VLM prefill helpers once prompt prefill finishes (keep raw media for preemption).
         for req_state in self.requests.values():
             if (
                 req_state.prefill_inputs_embeds is not None
                 and req_state.num_computed_tokens >= req_state.num_prompt_tokens
             ):
-                req_state.prefill_inputs_embeds = None
-                req_state.prefill_position_ids = None
-                req_state.prefill_visual_pos_masks = None
-                req_state.prefill_deepstack_visual_embeds = None
+                _clear_prefill_helpers(req_state)
 
-        has_changes = (
-            len(scheduler_output.finished_req_ids) > 0
-            or len(scheduler_output.preempted_req_ids) > 0
-            or len(req_ids_to_add) > 0
-        )
-        return has_changes
+        return bool(scheduler_output.finished_req_ids or scheduler_output.preempted_req_ids or req_ids_to_add)
 
     def _compact_dp_shards(self, dp_size: int, rows_per_shard: int) -> None:
         """Compact intra-shard holes and trim trailing empty slots for DP-local rows."""
@@ -449,13 +360,8 @@ class SequenceStateSync:
                 lo = shard * rows_per_shard
                 if lo >= num_slots:
                     break
-                hi = min(lo + rows_per_shard, num_slots)
-                self.sequence_buffer.compact_holes_in_range(lo, hi)
-        if hasattr(self.sequence_buffer, "trim_trailing_empty_slots"):
-            self.sequence_buffer.trim_trailing_empty_slots()
-        elif self.sequence_buffer.num_reqs == 0:
-            self.sequence_buffer.req_ids.clear()
-            self.sequence_buffer.req_output_token_ids.clear()
+                self.sequence_buffer.compact_holes_in_range(lo, min(lo + rows_per_shard, num_slots))
+        self._trim_empty_slots(clear_when_empty=True)
 
     def _rewind_to_committed(
         self,
@@ -465,16 +371,7 @@ class SequenceStateSync:
         new_tokens: typing.Sequence[int],
         scheduler_output: SchedulerOutput,
     ) -> None:
-        """Rebuild a decode row the engine core scheduled from committed state from the core's own tokens.
-
-        A step dispatched before its predecessor committed leaves the row as if every draft the predecessor verified
-        was accepted, and a draft verified on the device leaves its rejected drafts in the row. When the core plans
-        the request's next step from committed state, the row becomes exactly the core's view: the committed tokens
-        this step feeds (``new_tokens``, from ``num_computed``), then the scheduled drafts. Only a step in which the
-        request samples (the core lists it in ``spec_slots``) is rebuilt: every other chunk is a prefill, including
-        a resumed request's recompute of its earlier outputs, which starts past the prompt and must keep the row's
-        full length so the chunk does not sample.
-        """
+        """Rebuild a decode row scheduled from committed state using the engine core's tokens."""
         scheduled = int(scheduler_output.num_scheduled_tokens.get(req_state.req_id, 0) or 0)
         num_prompt = int(req_state.num_prompt_tokens)
         if scheduled <= 0 or num_computed < num_prompt:
@@ -512,25 +409,7 @@ class SequenceStateSync:
         token: int,
         max_model_len: int,
     ) -> None:
-        """Replace one async placeholder with the token the step sampled.
-
-        The request's output list always takes the token. A request preempted while the step was in flight has
-        already left the sequence buffer, and its resume rebuilds the row from that list, so a placeholder left in
-        it would be recomputed into the KV cache as a real token. The buffer row is written only while the request
-        still holds one. A finished request (no longer tracked) is skipped.
-
-        Args:
-            sequence_buffer: Live sequence buffer.
-            requests: Live request-id to cached-request-state mapping.
-            req_state: The request state recorded when the placeholder was installed.
-            placeholder_idx: Token position of the placeholder.
-            token: The sampled token.
-            max_model_len: Maximum sequence length (token-position guard).
-
-        Raises:
-            RuntimeError: If the tracked request state no longer matches the registered request.
-            ValueError: If the placeholder position exceeds ``max_model_len``.
-        """
+        """Replace one async placeholder in ``req_state`` and (if still resident) ``sequence_buffer``."""
         req_id = req_state.req_id
         if req_id not in requests:
             return
@@ -547,47 +426,21 @@ class SequenceStateSync:
             sequence_buffer.token_ids[req_idx, placeholder_idx] = token
 
     def modify_prev_results(self, pre_results: AsyncPreResults | None) -> None:
-        """Apply previous iteration's tokens to sequence buffer.
-
-        This method is called at the beginning of each iteration when async
-        scheduling is enabled. It retrieves the tokens that were sampled
-        asynchronously in the previous iteration and applies them to the
-        sequence buffer.
-
-        The method blocks until the async token transfer is complete, then
-        updates the token_ids array and request output_token_ids lists.
-
-        Args:
-            pre_results: Deferred sampled-token payload from the previous
-                overlap window, or ``None`` for a no-op.
-        """
+        """Materialize deferred async sampled tokens from the previous step into the sequence buffer."""
         if pre_results is None:
             return
-
-        pre_windows = pre_results.windows
-        pre_request_seq_lens = pre_results.request_seq_lens
-
-        valid_sampled_token_ids: list[np.ndarray] = []
-        for window in pre_windows:
+        sampled_token_ids: list[list[int]] = []
+        for window in pre_results.windows:
             next_tokens_cpu = np.asarray(window.sampled_token_ids)
             for row_pos, is_valid in zip(window.row_positions, window.valid_mask, strict=False):
-                if not is_valid:
-                    valid_sampled_token_ids.append(np.array([], dtype=np.int32))
-                    continue
-                valid_sampled_token_ids.append(np.array([int(next_tokens_cpu[row_pos])], dtype=np.int32))
-
-        for pre_req_idx, _, req_state, placeholder_idx in pre_request_seq_lens:
-            sampled_ids = valid_sampled_token_ids[pre_req_idx]
-            if len(sampled_ids) == 0:
-                continue
-            self._repair_placeholder(
-                self.sequence_buffer,
-                self.requests,
-                req_state,
-                int(placeholder_idx),
-                int(sampled_ids[-1]),
-                self.max_model_len,
-            )
+                sampled_token_ids.append([int(next_tokens_cpu[row_pos])] if is_valid else [])
+        self.finalize_async_runner_state(
+            sampled_token_ids,
+            request_seq_lens=pre_results.request_seq_lens,
+            sequence_buffer=self.sequence_buffer,
+            requests=self.requests,
+            max_model_len=self.max_model_len,
+        )
 
     @staticmethod
     def finalize_async_runner_state(
@@ -598,33 +451,7 @@ class SequenceStateSync:
         requests: dict[str, CachedRequestState],
         max_model_len: int,
     ) -> None:
-        """Repair runner-side placeholders after async scheduler output drains.
-
-        The engine core inserts optimistic placeholders before the runner's
-        sampled token is host-visible. For PP decode we may launch the next
-        step from the previous device token directly, so the CPU repair should
-        happen when the previous async handle is drained, not inside the next
-        launch path. This finalizer consumes the tokens already materialized by
-        :class:`_AsyncExecutionHandle` and replaces the placeholder in both the
-        sequence buffer and the request's public output-token list.
-
-        Static so the runner delegator can pass its live buffer/request handles
-        explicitly (the payload-identity bookkeeping for
-        ``expected_pre_results`` stays on the runner).
-
-        Args:
-            sampled_token_ids: Per-output-index sampled-token lists.
-            request_seq_lens: ``(out_idx, row_idx, req_state, placeholder_idx)``
-                tuples recorded when the placeholders were installed.
-            sequence_buffer: Live sequence buffer to repair.
-            requests: Live request-id to cached-request-state mapping.
-            max_model_len: Maximum sequence length (token-position guard).
-
-        Raises:
-            RuntimeError: If a tracked request state no longer matches the
-                registered request.
-            ValueError: If a placeholder position exceeds ``max_model_len``.
-        """
+        """Repair runner-side placeholders after an async scheduler handle drains."""
         for pre_req_idx, _, req_state, placeholder_idx in request_seq_lens:
             if pre_req_idx >= len(sampled_token_ids):
                 continue
@@ -636,128 +463,36 @@ class SequenceStateSync:
             )
 
     def reorder_decode_first(self, scheduler_output: SchedulerOutput) -> None:
-        """Reorder active requests so decode requests are placed first.
-
-        Partitions the request buffer so all decode requests (single token,
-        with computed tokens > 0) appear before prefill requests. This ordering
-        matches the TPU runner behavior and enables optimized v3 attention
-        with request distribution.
-
-        Args:
-            scheduler_output: Used to determine scheduled tokens per request.
-
-        Side Effects:
-            - Modifies sequence_buffer ordering via swap_states().
-        """
-        i, j = 0, self.sequence_buffer.num_reqs - 1
-        while i < j:
-            i_req_id = self.sequence_buffer.req_ids[i]
-            j_req_id = self.sequence_buffer.req_ids[j]
-            if i_req_id is None or j_req_id is None:
-                break
-
-            i_is_decode = (
-                scheduler_output.num_scheduled_tokens.get(i_req_id, 0) == 1
-                and self.sequence_buffer.num_computed_tokens[i] > 0
-            )
-            j_is_decode = (
-                scheduler_output.num_scheduled_tokens.get(j_req_id, 0) == 1
-                and self.sequence_buffer.num_computed_tokens[j] > 0
-            )
-
-            if i_is_decode:
-                i += 1
-            elif not j_is_decode:
-                j -= 1
-            else:
-                # Swap to move a decode request forward.
-                self.sequence_buffer.swap_states(i, j)
-                i += 1
-                j -= 1
+        """Partition active rows so decode requests (1 token, computed > 0) precede prefill requests."""
+        self._partition_decode_first(0, self.sequence_buffer.num_reqs, scheduler_output.num_scheduled_tokens)
 
     def reorder_decode_first_per_shard(
         self,
         scheduler_output: SchedulerOutput,
         dp_size: int,
     ) -> None:
-        """Reorder decode requests first within each DP shard's row range.
-
-        Unlike reorder_decode_first which reorders across the entire buffer
-        (and would move requests across shard boundaries), this method
-        reorders decode-first independently within each shard's contiguous
-        row range: [shard * rows_per_shard, (shard+1) * rows_per_shard).
-
-        This preserves DP-local row placement while giving each shard's
-        rows the decode-first ordering that the v3 attention kernel expects.
-
-        Args:
-            scheduler_output: Used to determine scheduled tokens per request.
-            dp_size: Number of data-parallel shards.
-        """
-        # Use max_num_reqs (not num_slots) for shard boundaries to match
-        # update_states and the validation in batch_preparer, which both
-        # partition rows based on the fixed max_num_reqs capacity.
+        """Compact holes and partition decode requests first independently within each DP shard."""
         max_reqs = self.sequence_buffer.max_num_reqs
         if max_reqs <= 1 or dp_size <= 1:
             return
         if self.sequence_buffer.num_reqs == 0:
-            if hasattr(self.sequence_buffer, "trim_trailing_empty_slots"):
-                self.sequence_buffer.trim_trailing_empty_slots()
+            self._trim_empty_slots()
             return
         rows_per_shard = max_reqs // dp_size
         if rows_per_shard <= 1 or max_reqs % dp_size != 0:
             return
 
         num_slots = self.sequence_buffer.num_slots
+        req_ids = self.sequence_buffer.req_ids
         for shard in range(dp_size):
             lo = shard * rows_per_shard
             if lo >= num_slots:
                 break
             hi = min(lo + rows_per_shard, num_slots)
-
-            # 1) Compact holes (None slots) to the end of the shard range.
-            #    This ensures the attention kernel never encounters a 0-token
-            #    row in the middle of its processing range.
             self.sequence_buffer.compact_holes_in_range(lo, hi)
-
-            # 2) Decode-first partitioning on the compacted (hole-free) prefix.
-            #    Find the boundary between non-None rows and holes.
             shard_end = hi
-            while shard_end > lo and (
-                shard_end - 1 >= len(self.sequence_buffer.req_ids) or self.sequence_buffer.req_ids[shard_end - 1] is None
-            ):
+            while shard_end > lo and (shard_end - 1 >= len(req_ids) or req_ids[shard_end - 1] is None):
                 shard_end -= 1
+            self._partition_decode_first(lo, shard_end, scheduler_output.num_scheduled_tokens, skip_right_none=True)
 
-            i, j = lo, shard_end - 1
-            while i < j:
-                i_req_id = self.sequence_buffer.req_ids[i]
-                j_req_id = self.sequence_buffer.req_ids[j]
-
-                # Guard against empty slots that survived compaction
-                # (e.g. when prompt count < max_num_seqs).
-                if i_req_id is None:
-                    break  # no more populated slots from the left
-                if j_req_id is None:
-                    j -= 1
-                    continue
-
-                i_is_decode = (
-                    scheduler_output.num_scheduled_tokens.get(i_req_id, 0) == 1
-                    and self.sequence_buffer.num_computed_tokens[i] > 0
-                )
-                j_is_decode = (
-                    scheduler_output.num_scheduled_tokens.get(j_req_id, 0) == 1
-                    and self.sequence_buffer.num_computed_tokens[j] > 0
-                )
-
-                if i_is_decode:
-                    i += 1
-                elif not j_is_decode:
-                    j -= 1
-                else:
-                    self.sequence_buffer.swap_states(i, j)
-                    i += 1
-                    j -= 1
-
-        if hasattr(self.sequence_buffer, "trim_trailing_empty_slots"):
-            self.sequence_buffer.trim_trailing_empty_slots()
+        self._trim_empty_slots()

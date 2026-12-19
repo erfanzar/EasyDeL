@@ -43,11 +43,31 @@ except ImportError:
     _orjson = None
 
 _STREAM_END, _STREAM_ERROR = "end", "error"
+_EV_ITEM, _EV_TIMEOUT = "item", "timeout"
 
 
 def _fast_json_dumps(payload: tp.Any) -> str:
     """Serialize an SSE JSON payload using ``orjson`` when available."""
     return _orjson.dumps(payload).decode("utf-8") if _orjson is not None else json.dumps(payload)
+
+
+def _normalize_finish_reason(reason: str | None) -> str:
+    """Map empty or internal ``'finished'`` reasons onto OpenAI's ``'stop'``."""
+    return "stop" if (not reason or reason == "finished") else reason
+
+
+def _build_usage_info(
+    prompt_tokens: int, completion_tokens: int, *, cache_source: tp.Any = None, **extra: tp.Any
+) -> UsageInfo:
+    """Construct a :class:`UsageInfo` with optional prefix-cache fields."""
+    cache_kw = UsageInfo.cache_fields(cache_source) if cache_source is not None else {}
+    return UsageInfo(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        **cache_kw,
+        **extra,
+    )
 
 
 class _AdmissionStream:
@@ -103,23 +123,11 @@ class StreamCodec:
     """Protocol codec plugged into :class:`StreamingEndpointDriver`."""
 
     def __init__(
-        self,
-        server: tp.Any,
-        endpoint: str,
-        model: str,
-        request_id: str,
-        raw_request: Request,
-        *,
-        log: tp.Any = None,
+        self, server: tp.Any, endpoint: str, model: str, request_id: str, raw_request: Request, *, log: tp.Any = None
     ) -> None:
-        self.server, self.endpoint, self.model, self.request_id, self.raw_request = (
-            server,
-            endpoint,
-            model,
-            request_id,
-            raw_request,
-        )
-        self.log, self._stream_ended = log or logger, False
+        self.server, self.endpoint, self.model = server, endpoint, model
+        self.request_id, self.raw_request, self.log = request_id, raw_request, log or logger
+        self._stream_ended = False
 
     def mark_stream_ended(self) -> None:
         self._stream_ended = True
@@ -139,28 +147,29 @@ class StreamCodec:
     def debug_context_kwargs(self) -> dict[str, tp.Any]:
         return {}
 
-    def _log_and_build_error(
-        self, exc: Exception, *, queue_kind: str | None, disconnected: bool, stream_error: Exception | None
-    ) -> str:
+    def _record_usage(self, prompt_tokens: int, completion_tokens: int, *, record_api_key: bool = True) -> None:
+        self.server.metrics.total_tokens_generated += completion_tokens
+        if record_api_key:
+            self.server._record_api_key_usage(self.raw_request, prompt_tokens, completion_tokens)
+
+    @staticmethod
+    def _require_output(value: tp.Any, message: str = "Streaming finished without any output") -> None:
+        if value is None:
+            raise RuntimeError(message)
+
+    def _log_and_build_error(self, exc: Exception, **err_ctx: tp.Any) -> str:
         ctx = self.server._build_stream_debug_context(
             endpoint=self.endpoint,
             request_id=self.request_id,
             model=self.model,
-            queue_kind=queue_kind,
-            disconnected=disconnected,
-            stream_error=stream_error,
+            **err_ctx,
             **self.debug_context_kwargs(),
         )
         self.log.exception("Error during %s streaming: %s | context=%s", self.endpoint, exc, ctx)
         return create_error_response(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), self.request_id).body.decode()
 
-    def on_error(
-        self, exc: Exception, *, queue_kind: str | None, disconnected: bool, stream_error: Exception | None
-    ) -> str:
-        body = self._log_and_build_error(
-            exc, queue_kind=queue_kind, disconnected=disconnected, stream_error=stream_error
-        )
-        return f"data: {body}\n\n"
+    def on_error(self, exc: Exception, **err_ctx: tp.Any) -> str:
+        return f"data: {self._log_and_build_error(exc, **err_ctx)}\n\n"
 
 
 class StreamingEndpointDriver:
@@ -210,8 +219,47 @@ class StreamingEndpointDriver:
         }
         return StreamingResponse(self._generate(), media_type="text/event-stream", headers=headers)
 
+    async def _iter_events(self, queue: tp.Any, err_ctx: dict[str, tp.Any]) -> AsyncIterator[tuple[str, tp.Any]]:
+        if self.async_stream_iter_fn is not None:
+            stream_iter = self.async_stream_iter_fn()
+            try:
+                async for payload in stream_iter:
+                    self.server._observe_output_usage(self.codec.raw_request, payload, usage_key=self.usage_key)
+                    if await self.codec.raw_request.is_disconnected():
+                        self._safe_abort("after disconnect")
+                        err_ctx["disconnected"] = True
+                        return
+                    yield _EV_ITEM, payload
+                self.codec.mark_stream_ended()
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await stream_iter.aclose()
+            return
+        while True:
+            if await self.codec.raw_request.is_disconnected():
+                self._safe_abort("after disconnect")
+                err_ctx["disconnected"] = True
+                return
+            try:
+                kind, payload = (
+                    await asyncio.wait_for(queue.get(), timeout=self.ping_interval_s)
+                    if self.ping_interval_s is not None
+                    else await queue.get()
+                )
+            except TimeoutError:
+                yield _EV_TIMEOUT, None
+                continue
+            err_ctx["queue_kind"] = kind
+            if kind == _STREAM_END:
+                self.codec.mark_stream_ended()
+                return
+            if kind == _STREAM_ERROR:
+                err_ctx["stream_error"] = payload
+                raise tp.cast(Exception, payload)
+            yield _EV_ITEM, payload
+
     async def _generate(self) -> AsyncIterator[str]:
-        codec, server, raw_req = self.codec, self.server, self.codec.raw_request
+        codec, server = self.codec, self.server
         async with server._acquire_generation_slot(**self._slot_kwargs()):
             queue = (
                 None
@@ -219,66 +267,26 @@ class StreamingEndpointDriver:
                 else server._start_observed_stream_task(
                     self.stream_fn,
                     lambda: self.esurge.abort_request(codec.request_id),
-                    raw_req,
+                    codec.raw_request,
                     usage_key=self.usage_key,
                 )
             )
-            disconnected, last_kind, stream_error = False, None, None
+            err_ctx: dict[str, tp.Any] = {"queue_kind": None, "disconnected": False, "stream_error": None}
+            source = self._iter_events(queue, err_ctx)
             try:
-                if self.async_stream_iter_fn is not None:
-                    stream_iter = self.async_stream_iter_fn()
-                    try:
-                        async for payload in stream_iter:
-                            if isinstance(payload, RequestOutput):
-                                server._observe_api_key_stream_usage(
-                                    raw_req,
-                                    server._prompt_token_count_from_output(payload),
-                                    int(payload.num_generated_tokens or 0),
-                                    usage_key=self.usage_key,
-                                )
-                            if await raw_req.is_disconnected():
-                                self._safe_abort("after disconnect")
-                                disconnected = True
-                                break
-                            for frame in await codec.on_item(payload):
-                                yield frame
-                        else:
-                            codec.mark_stream_ended()
-                    finally:
-                        with anyio.CancelScope(shield=True):
-                            await stream_iter.aclose()
-                else:
-                    assert queue is not None
-                    while True:
-                        if await raw_req.is_disconnected():
-                            self._safe_abort("after disconnect")
-                            disconnected = True
-                            break
-                        if self.ping_interval_s is not None:
-                            try:
-                                kind, payload = await asyncio.wait_for(queue.get(), timeout=self.ping_interval_s)
-                            except TimeoutError:
-                                for frame in codec.on_timeout():
-                                    yield frame
-                                continue
-                        else:
-                            kind, payload = await queue.get()
-                        last_kind = kind
-                        if kind == _STREAM_END:
-                            codec.mark_stream_ended()
-                            break
-                        if kind == _STREAM_ERROR:
-                            stream_error = tp.cast(Exception, payload)
-                            raise stream_error
-                        for frame in await codec.on_item(payload):
+                try:
+                    async for ev, payload in source:
+                        for frame in codec.on_timeout() if ev == _EV_TIMEOUT else await codec.on_item(payload):
                             yield frame
-
-                if not disconnected:
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await source.aclose()
+                if not err_ctx["disconnected"]:
                     for frame in await codec.on_finish():
                         yield frame
             except Exception as exc:
                 server._mark_stream_failure()
-                yield codec.on_error(exc, queue_kind=last_kind, disconnected=disconnected, stream_error=stream_error)
+                yield codec.on_error(exc, **err_ctx)
             finally:
                 if queue is not None:
                     await server._close_stream_queue_and_wait(queue)
@@ -291,30 +299,23 @@ class ChatSSECodec(StreamCodec):
 
     def __init__(self, *args: tp.Any, tools: tp.Any, messages: tp.Any, **kwargs: tp.Any) -> None:
         super().__init__(*args, **kwargs)
-        self.tools, self.messages = tools, messages
-        self.last_chunk: ChatCompletionStreamResponse | None = None
-        self.last_delta: tp.Any = None
+        self.tools, self.messages, self.last_chunk, self.last_delta = tools, messages, None, None
 
     async def on_item(self, payload: tp.Any) -> list[str]:
         chunk = tp.cast(ChatCompletionStreamResponse, payload)
-        self.last_chunk = chunk
-        self.last_delta = chunk.choices[0].delta if chunk.choices else None
+        self.last_chunk, self.last_delta = chunk, (chunk.choices[0].delta if chunk.choices else None)
         if (usage := getattr(chunk, "usage", None)) is not None:
-            p_tok, c_tok = usage.prompt_tokens or 0, usage.completion_tokens or 0
-            self.server._observe_api_key_stream_usage(self.raw_request, p_tok, c_tok)
+            self.server._observe_output_usage(self.raw_request, chunk)
             if any(choice.finish_reason is not None for choice in chunk.choices):
-                self.server._record_api_key_usage(self.raw_request, p_tok, c_tok)
+                self.server._record_api_key_usage(
+                    self.raw_request, usage.prompt_tokens or 0, usage.completion_tokens or 0
+                )
         return [f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"]
 
     async def on_finish(self) -> list[str]:
-        if self.last_chunk is None:
-            raise RuntimeError("Streaming finished without any output")
-        usage = getattr(self.last_chunk, "usage", None)
-        p_tok, c_tok = (
-            (int(usage.prompt_tokens or 0), int(usage.completion_tokens or 0)) if usage is not None else (0, 0)
-        )
-        self.server.metrics.total_tokens_generated += c_tok
-        self.server._record_api_key_usage(self.raw_request, p_tok, c_tok)
+        self._require_output(self.last_chunk)
+        u = getattr(self.last_chunk, "usage", None)
+        self._record_usage(int(u.prompt_tokens or 0) if u else 0, int(u.completion_tokens or 0) if u else 0)
         return ["data: [DONE]\n\n"]
 
     def debug_context_kwargs(self) -> dict[str, tp.Any]:
@@ -335,15 +336,14 @@ class CompletionSSECodec(StreamCodec):
         super().__init__(*args, **kwargs)
         self.record_usage, self.stream_id, self.created_at = record_usage, f"cmpl-{uuid.uuid4().hex}", int(time.time())
         self.previous_texts: dict[int, str] = {}
-        self.prompt_tokens = self.total_generated = 0
-        self.generation_time = self.tokens_per_second = 0.0
+        self.prompt_tokens, self.total_generated, self.generation_time, self.tokens_per_second = 0, 0, 0.0, 0.0
         self.last_output: RequestOutput | None = None
 
     def is_completed(self) -> bool:
         return bool(self.last_output is not None and self.last_output.finished)
 
     def _chunk(self, choices: list[dict[str, tp.Any]], usage: dict[str, tp.Any] | None = None) -> str:
-        body: dict[str, tp.Any] = {
+        body = {
             "id": self.stream_id,
             "object": "text_completion",
             "created": self.created_at,
@@ -371,29 +371,21 @@ class CompletionSSECodec(StreamCodec):
         return [self._chunk(choices)] if choices else []
 
     async def on_finish(self) -> list[str]:
-        if self.last_output is None:
-            raise RuntimeError("Streaming finished without any output")
-        usage = UsageInfo(
-            prompt_tokens=self.prompt_tokens,
-            completion_tokens=self.total_generated,
-            total_tokens=self.prompt_tokens + self.total_generated,
+        self._require_output(self.last_output)
+        assert self.last_output is not None
+        usage = _build_usage_info(
+            self.prompt_tokens,
+            self.total_generated,
             tokens_per_second=self.tokens_per_second,
             processing_time=self.generation_time,
             first_token_time=self.last_output.first_token_time,
-            **UsageInfo.cache_fields(self.last_output),
+            cache_source=self.last_output,
         )
         choices = [
-            {
-                "index": c.index,
-                "text": "",
-                "logprobs": None,
-                "finish_reason": "stop" if (not c.finish_reason or c.finish_reason == "finished") else c.finish_reason,
-            }
+            {"index": c.index, "text": "", "logprobs": None, "finish_reason": _normalize_finish_reason(c.finish_reason)}
             for c in self.last_output.outputs
         ]
-        self.server.metrics.total_tokens_generated += self.total_generated
-        if self.record_usage:
-            self.server._record_api_key_usage(self.raw_request, self.prompt_tokens, self.total_generated)
+        self._record_usage(self.prompt_tokens, self.total_generated, record_api_key=self.record_usage)
         return [self._chunk(choices, usage.model_dump(exclude_none=True)), "data: [DONE]\n\n"]
 
     def debug_context_kwargs(self) -> dict[str, tp.Any]:
@@ -430,15 +422,12 @@ class ResponsesSSECodec(StreamCodec):
                 self._persisted = True
             if not self._accounted:
                 u = self.final_obj.usage
-                p_tok, c_tok = (int(u.input_tokens), int(u.output_tokens)) if u is not None else (0, 0)
-                self.server.metrics.total_tokens_generated += c_tok
-                self.server._record_api_key_usage(self.raw_request, p_tok, c_tok)
+                self._record_usage(int(u.input_tokens) if u else 0, int(u.output_tokens) if u else 0)
                 self._accounted = True
         return [self.server._sse_event(frame.event, frame.payload)]
 
     async def on_finish(self) -> list[str]:
-        if self.final_obj is None:
-            raise RuntimeError("Streaming finished without response.completed")
+        self._require_output(self.final_obj, "Streaming finished without response.completed")
         return []
 
     def debug_context_kwargs(self) -> dict[str, tp.Any]:
@@ -449,10 +438,6 @@ class ResponsesSSECodec(StreamCodec):
             "messages": self.messages,
         }
 
-    def on_error(
-        self, exc: Exception, *, queue_kind: str | None, disconnected: bool, stream_error: Exception | None
-    ) -> str:
-        body = self._log_and_build_error(
-            exc, queue_kind=queue_kind, disconnected=disconnected, stream_error=stream_error
-        )
+    def on_error(self, exc: Exception, **err_ctx: tp.Any) -> str:
+        body = self._log_and_build_error(exc, **err_ctx)
         return self.server._sse_event("response.error", {"type": "response.error", "error": json.loads(body)})

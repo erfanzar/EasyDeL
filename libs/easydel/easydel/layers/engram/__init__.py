@@ -12,17 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Engram: gated n-gram hash memory written into hyper-connection streams.
-
-* :class:`GatedEngram` / :class:`GatedEngramConfig` (``_layer``): the layer. Build it from a model config with
-  :meth:`GatedEngram.from_config`. Tables: bf16 parameter or released fp8 + e8m0 layout, on device or in host RAM.
-* ``_hashing``: host n-gram hashing bit-exact with DeepSeek's reference (:class:`EngramHasher`,
-  :class:`EngramWindowHasher`, :func:`build_engram_token_map`, :func:`engram_bucket_primes`,
-  :func:`engram_table_rows`).
-* ``_loader``: row-chunked fp8 table loader from safetensors (:func:`load_engram_tables`).
-* :class:`EngramModelMixin` (``_model``): table management plus the eSurge side-input and trainer host-batch hooks
-  for any model that carries engram layers.
-"""
+"""Engram: gated n-gram hash memory, host hashing, fp8 loader, and model mixin."""
 
 from ._hashing import (
     DEAD,

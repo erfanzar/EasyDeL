@@ -21,7 +21,6 @@ import json
 import os
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import typing as tp
@@ -31,8 +30,8 @@ from urllib.parse import urlparse
 
 from eformer.loggings import get_logger
 
-from ._math_utils import emit_eval_progress
-from .benchmark_registry import BenchmarkSpec, get_benchmark_spec
+from ._math_utils import emit_eval_progress, resolve_eval_output_dir
+from .benchmark_registry import get_benchmark_spec
 
 if tp.TYPE_CHECKING:
     from .eval_tracker import EvalTracker
@@ -78,44 +77,45 @@ class HarborEvalConfig:
     dry_run: bool = False
 
 
-def resolve_harbor_endpoints(
-    *,
-    openai_url: str | None = None,
-    anthropic_url: str | None = None,
-) -> tuple[str, str, str]:
+def resolve_harbor_endpoints(*, openai_url: str | None = None, anthropic_url: str | None = None) -> tuple[str, str, str]:
     """Normalize ``(anthropic_url, openai_url, host_ip)`` from either URL."""
-    raw_anth = (anthropic_url or "").strip().rstrip("/")
-    raw_oai = (openai_url or "").strip().rstrip("/")
+    raw_anth, raw_oai = (anthropic_url or "").strip().rstrip("/"), (openai_url or "").strip().rstrip("/")
     if not raw_anth and not raw_oai:
         raise ValueError("Provide either `openai_url` or `anthropic_url` for Harbor evaluation.")
     anth_src = raw_anth or raw_oai
     anth = anth_src[:-3] if anth_src.endswith("/v1") else anth_src
     oai = (raw_oai if raw_oai.endswith("/v1") else f"{raw_oai}/v1") if raw_oai else f"{anth}/v1"
-    host_ip = urlparse(anth).hostname or urlparse(oai).hostname or "127.0.0.1"
-    return anth, oai, host_ip
+    return anth, oai, urlparse(anth).hostname or urlparse(oai).hostname or "127.0.0.1"
+
+
+def _resolve_tool_path(override: str | None, *, which_name: str | None, fallback: Path, default: str) -> str:
+    if override and str(override).strip():
+        return str(override).strip()
+    if which_name and (found := shutil.which(which_name)):
+        return found
+    return str(fallback) if fallback.exists() else default
 
 
 def find_harbor_binary(harbor_bin: str | None = None) -> str:
     """Locate the ``harbor`` executable."""
-    if harbor_bin and str(harbor_bin).strip():
-        return str(harbor_bin).strip()
-    if which := shutil.which("harbor"):
-        return which
-    local_bin = Path.home() / ".local" / "bin" / "harbor"
-    return str(local_bin) if local_bin.exists() else "harbor"
+    return _resolve_tool_path(
+        harbor_bin, which_name="harbor", fallback=Path.home() / ".local/bin/harbor", default="harbor"
+    )
 
 
 def find_harbor_python(harbor_python: str | None = None) -> str:
     """Locate Harbor's Python interpreter for dataset task discovery."""
-    if harbor_python and str(harbor_python).strip():
-        return str(harbor_python).strip()
-    uv_tool_py = Path.home() / ".local" / "share" / "uv" / "tools" / "harbor" / "bin" / "python"
-    return str(uv_tool_py) if uv_tool_py.exists() else "python3"
+    return _resolve_tool_path(
+        harbor_python,
+        which_name=None,
+        fallback=Path.home() / ".local/share/uv/tools/harbor/bin/python",
+        default="python3",
+    )
 
 
 def resolve_harbor_dataset(benchmark: str) -> tuple[str, str]:
     """Return ``(canonical_benchmark_id, harbor_dataset_slug)`` for a Harbor benchmark."""
-    spec: BenchmarkSpec | None = get_benchmark_spec(benchmark)
+    spec = get_benchmark_spec(benchmark)
     if spec is None or spec.runner != "harbor":
         raise ValueError(
             f"Unsupported Harbor benchmark {benchmark!r}. "
@@ -150,7 +150,7 @@ def select_task_shard(
     exclude_tasks: collections.abc.Iterable[str] | None = None,
 ) -> list[str]:
     """Return the deterministic round-robin task slice owned by ``shard_index``."""
-    if shard_index < 0 or shard_index >= num_shards:
+    if not (0 <= shard_index < num_shards):
         raise ValueError(f"shard_index={shard_index} out of range for num_shards={num_shards}")
     return plan_harbor_shards(task_names, num_shards, exclude_tasks=exclude_tasks)[shard_index]
 
@@ -158,8 +158,7 @@ def select_task_shard(
 def discover_harbor_tasks(dataset_name: str, *, harbor_python: str | None = None) -> list[str]:
     """Query Harbor's ``DatasetConfig`` to list sorted task names for a dataset."""
     code = (
-        "import asyncio, json, sys\n"
-        "from harbor.models.job.config import DatasetConfig\n"
+        "import asyncio, json, sys\nfrom harbor.models.job.config import DatasetConfig\n"
         "async def go():\n"
         "    tcs = await DatasetConfig(name=sys.argv[1]).get_task_configs()\n"
         "    print(json.dumps(sorted(tc.get_task_id().get_name() for tc in tcs)))\n"
@@ -185,61 +184,53 @@ def build_harbor_command(
 ) -> list[str]:
     """Build the exact ``harbor run`` CLI invocation for a benchmark and agent."""
     _, dataset = resolve_harbor_dataset(benchmark)
-    agent = str(config.agent).strip()
-    if agent not in SUPPORTED_HARBOR_AGENTS:
+    if (agent := str(config.agent).strip()) not in SUPPORTED_HARBOR_AGENTS:
         raise ValueError(f"Unsupported Harbor agent {agent!r}. Supported: {', '.join(SUPPORTED_HARBOR_AGENTS)}")
 
     anth_url, oai_url, host_ip = resolve_harbor_endpoints(
         openai_url=config.openai_url, anthropic_url=config.anthropic_url
     )
     key = config.api_key or _LOCAL_FALLBACK_API_KEY
-    cmd: list[str] = [
-        find_harbor_binary(config.harbor_bin),
-        "run",
-        "--dataset",
-        dataset,
-        "--job-name",
-        job_name,
-        "--jobs-dir",
-        str(output_dir),
-        "--env",
-        "docker",
-        "--n-concurrent",
-        str(max(1, int(config.concurrency))),
-        "--n-attempts",
-        str(max(1, int(config.n_attempts))),
-        "--allow-agent-host",
-        host_ip,
+    flag_pairs: list[tuple[str, str]] = [
+        ("--dataset", dataset),
+        ("--job-name", job_name),
+        ("--jobs-dir", str(output_dir)),
+        ("--env", "docker"),
+        ("--n-concurrent", str(max(1, int(config.concurrency)))),
+        ("--n-attempts", str(max(1, int(config.n_attempts)))),
+        ("--allow-agent-host", host_ip),
     ]
     if int(config.max_retries) > 0:
-        cmd.extend(["--max-retries", str(int(config.max_retries)), "--retry-include", "RuntimeError"])
+        flag_pairs.extend([("--max-retries", str(int(config.max_retries))), ("--retry-include", "RuntimeError")])
     if config.n_tasks is not None and int(config.n_tasks) > 0:
-        cmd.extend(["--n-tasks", str(int(config.n_tasks))])
+        flag_pairs.append(("--n-tasks", str(int(config.n_tasks))))
 
-    def _add_pairs(flag: str, pairs: collections.abc.Iterable[tuple[str, str]]) -> None:
-        for k, v in pairs:
-            cmd.extend([flag, f"{k}={v}"])
-
-    if agent == "claude-code":
-        cmd.extend(["--agent", "claude-code", "--model", f"anthropic/{config.served_model}"])
-        ak = [("base_url", anth_url)]
-        if config.reasoning_effort and str(config.reasoning_effort).strip():
-            ak.append(("reasoning_effort", str(config.reasoning_effort).strip()))
-        _add_pairs("--ak", ak)
-        ae = [("ANTHROPIC_BASE_URL", anth_url), ("ANTHROPIC_API_KEY", key), ("ANTHROPIC_AUTH_TOKEN", key)]
-        if config.claude_max_output_tokens is not None and int(config.claude_max_output_tokens) > 0:
-            ae.append(("CLAUDE_CODE_MAX_OUTPUT_TOKENS", str(int(config.claude_max_output_tokens))))
-        _add_pairs("--ae", ae)
+    is_claude = agent == "claude-code"
+    flag_pairs.extend(
+        [("--agent", agent), ("--model", f"{'anthropic' if is_claude else 'openai'}/{config.served_model}")]
+    )
+    if is_claude:
+        ak = [("base_url", anth_url)] + (
+            [("reasoning_effort", effort)]
+            if config.reasoning_effort and (effort := str(config.reasoning_effort).strip())
+            else []
+        )
+        ae = [("ANTHROPIC_BASE_URL", anth_url), ("ANTHROPIC_API_KEY", key), ("ANTHROPIC_AUTH_TOKEN", key)] + (
+            [("CLAUDE_CODE_MAX_OUTPUT_TOKENS", str(int(config.claude_max_output_tokens)))]
+            if config.claude_max_output_tokens is not None and int(config.claude_max_output_tokens) > 0
+            else []
+        )
     else:
-        cmd.extend(["--agent", agent, "--model", f"openai/{config.served_model}"])
-        if agent == "terminus-2":
-            _add_pairs("--ak", [("api_base", oai_url)])
-        _add_pairs("--ae", [("OPENAI_API_KEY", key), ("OPENAI_BASE_URL", oai_url), ("OPENAI_API_BASE", oai_url)])
+        ak = [("api_base", oai_url)] if agent == "terminus-2" else []
+        ae = [("OPENAI_API_KEY", key), ("OPENAI_BASE_URL", oai_url), ("OPENAI_API_BASE", oai_url)]
 
-    for flag, names in (("--include-task-name", include_task_names), ("--exclude-task-name", exclude_task_names)):
-        for task_name in names or ():
-            cmd.extend([flag, str(task_name)])
-
+    flag_pairs.extend((flag, f"{k}={v}") for flag, pairs in (("--ak", ak), ("--ae", ae)) for k, v in pairs)
+    flag_pairs.extend(
+        (flag, str(name))
+        for flag, names in (("--include-task-name", include_task_names), ("--exclude-task-name", exclude_task_names))
+        for name in (names or ())
+    )
+    cmd = [find_harbor_binary(config.harbor_bin), "run", *(tok for pair in flag_pairs for tok in pair)]
     return ["sudo", "-n", "-E", *cmd] if _needs_sudo(config.use_sudo_docker) else cmd
 
 
@@ -271,39 +262,36 @@ def collect_harbor_trials(root: Path, *, worker_label: str | None = None) -> lis
             if isinstance(rewards, dict) and rewards
             else (verifier.get("reward") if isinstance(verifier, dict) else None)
         )
-        reward_val = _as_numeric_float(raw_reward)
-        exc_info = data.get("exception_info")
+        reward_val, exc_info = _as_numeric_float(raw_reward), data.get("exception_info")
         is_pass = reward_val is not None and reward_val >= 0.999
-        entry: dict[str, tp.Any] = {
-            "task_name": str(data["task_name"]),
-            "reward": reward_val,
-            "passed": bool(is_pass),
-            "has_error": bool(exc_info) and not is_pass,
-            "exception_type": exc_info.get("exception_type") if isinstance(exc_info, dict) else None,
-            "rewards": dict(rewards) if isinstance(rewards, dict) else {},
-        }
-        if worker_label is not None:
-            entry["worker"] = worker_label
-        trials.append(entry)
+        trials.append(
+            {
+                "task_name": str(data["task_name"]),
+                "reward": reward_val,
+                "passed": bool(is_pass),
+                "has_error": bool(exc_info) and not is_pass,
+                "exception_type": exc_info.get("exception_type") if isinstance(exc_info, dict) else None,
+                "rewards": dict(rewards) if isinstance(rewards, dict) else {},
+                **({"worker": worker_label} if worker_label is not None else {}),
+            }
+        )
     return trials
 
 
 def summarize_harbor_trials(
-    trials: collections.abc.Sequence[collections.abc.Mapping[str, tp.Any]],
-    *,
-    benchmark: str | None = None,
+    trials: collections.abc.Sequence[collections.abc.Mapping[str, tp.Any]], *, benchmark: str | None = None
 ) -> dict[str, tp.Any]:
     """Compute official pass/fail/error/partial summary statistics from Harbor trials."""
     trial_list = [dict(t) for t in trials]
     total = len(trial_list)
-    passed = sum(1 for t in trial_list if t.get("passed"))
-    errors = sum(1 for t in trial_list if t.get("has_error") and not t.get("passed"))
+    passed = sum(bool(t.get("passed")) for t in trial_list)
+    errors = sum(bool(t.get("has_error") and not t.get("passed")) for t in trial_list)
     partials = [
         val
         for t in trial_list
         if isinstance(t.get("rewards"), dict) and (val := _as_numeric_float(t["rewards"].get("partial"))) is not None
     ]
-    summary: dict[str, tp.Any] = {
+    return {
         "total_trials": total,
         "passed": passed,
         "failed": total - passed - errors,
@@ -312,10 +300,8 @@ def summarize_harbor_trials(
         "pass_pct": round(100.0 * passed / total, 2) if total else 0.0,
         "avg_partial": round(sum(partials) / len(partials), 4) if partials else None,
         "trials": trial_list,
+        **({"benchmark": benchmark} if benchmark is not None else {}),
     }
-    if benchmark is not None:
-        summary["benchmark"] = benchmark
-    return summary
 
 
 def merge_shard_results(
@@ -406,42 +392,18 @@ def _archive_summary_file(summary_path: Path, backup_dir: str | None) -> None:
         logger.warning("Failed to archive Harbor summary to %s: %s", backup_dir, exc)
 
 
-def _emit_harbor_progress(
-    benchmark: str,
-    completed: int,
-    expected_total: int,
-    summary_snapshot: collections.abc.Mapping[str, tp.Any],
-    *,
-    progress_callback: HarborProgressCallback | None,
-    tracker: EvalTracker | None,
-) -> None:
-    metrics = {k: float(summary_snapshot.get(k, 0)) for k in ("passed", "failed", "errors", "pass_rate", "pass_pct")}
-    emit_eval_progress(
-        benchmark,
-        completed,
-        expected_total,
-        metrics,
-        progress_callback=progress_callback,
-        tracker=tracker,
-        logger=logger,
-        label="Harbor progress",
-    )
-
-
 def _summary_meta(
     config: HarborEvalConfig, *, returncode: int, elapsed_s: float, job_dir: Path, sharded: bool
 ) -> dict[str, tp.Any]:
-    meta: dict[str, tp.Any] = {
+    return {
         "agent": config.agent,
         "model": config.served_model,
         "reasoning_effort": config.reasoning_effort,
         "returncode": returncode,
         "elapsed_s": elapsed_s,
         "job_dir": str(job_dir),
+        **({"shard_index": config.shard_index, "num_shards": config.num_shards} if sharded else {}),
     }
-    if sharded:
-        meta.update(shard_index=config.shard_index, num_shards=config.num_shards)
-    return meta
 
 
 def run_harbor_benchmark(
@@ -454,10 +416,7 @@ def run_harbor_benchmark(
     """Run a single Harbor agentic benchmark with live trial-progress polling."""
     canonical, dataset = resolve_harbor_dataset(benchmark)
     spec = get_benchmark_spec(canonical)
-    output_dir = (
-        Path(config.output_dir) if config.output_dir is not None else Path(tempfile.gettempdir()) / "easydel_harbor_eval"
-    )
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = resolve_eval_output_dir(config.output_dir, "easydel_harbor_eval")
 
     include_tasks = [str(t) for t in config.include_task_names] if config.include_task_names is not None else None
     exclude_tasks = [str(t) for t in (config.exclude_task_names or ())]
@@ -506,20 +465,21 @@ def run_harbor_benchmark(
         else (
             int(config.n_tasks) if config.n_tasks is not None and int(config.n_tasks) > 0 else int(spec.num_items or 0)
         )
-    )
-    if expected_total > 0 and int(config.n_attempts) > 1:
-        expected_total *= int(config.n_attempts)
+    ) * max(1, int(config.n_attempts))
 
     def _emit_if_changed(snap: dict[str, tp.Any], last: tuple[int, int, int]) -> tuple[int, int, int]:
         key = (int(snap["total_trials"]), int(snap["passed"]), int(snap["errors"]))
         if key[0] > 0 and key != last:
-            _emit_harbor_progress(
+            metrics = {k: float(snap.get(k, 0)) for k in ("passed", "failed", "errors", "pass_rate", "pass_pct")}
+            emit_eval_progress(
                 canonical,
                 key[0],
                 max(expected_total, key[0]),
-                snap,
+                metrics,
                 progress_callback=progress_callback,
                 tracker=tracker,
+                logger=logger,
+                label="Harbor progress",
             )
             return key
         return last
@@ -584,10 +544,9 @@ def run_harbor_benchmarks(
     tracker: EvalTracker | None = None,
 ) -> dict[str, tp.Any]:
     """Run one or more Harbor agentic benchmarks sequentially and return combined results."""
-    bench_list = [benchmarks] if isinstance(benchmarks, str) else list(benchmarks)
     results_map: dict[str, dict[str, tp.Any]] = {}
     summaries: list[dict[str, tp.Any]] = []
-    for bench in bench_list:
+    for bench in [benchmarks] if isinstance(benchmarks, str) else benchmarks:
         canonical, _ = resolve_harbor_dataset(bench)
         summary = run_harbor_benchmark(canonical, config=config, progress_callback=progress_callback, tracker=tracker)
         results_map[canonical] = summary
@@ -596,12 +555,17 @@ def run_harbor_benchmarks(
         "results": results_map,
         "summaries": summaries,
         "config": {
-            "agent": config.agent,
-            "served_model": config.served_model,
-            "reasoning_effort": config.reasoning_effort,
-            "concurrency": config.concurrency,
-            "max_retries": config.max_retries,
-            "claude_max_output_tokens": config.claude_max_output_tokens,
+            **{
+                k: getattr(config, k)
+                for k in (
+                    "agent",
+                    "served_model",
+                    "reasoning_effort",
+                    "concurrency",
+                    "max_retries",
+                    "claude_max_output_tokens",
+                )
+            },
             "output_dir": str(config.output_dir) if config.output_dir is not None else None,
         },
     }
