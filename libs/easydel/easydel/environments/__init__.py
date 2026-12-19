@@ -14,96 +14,51 @@
 
 """Reinforcement learning environments, Kiri/sandbox runtimes, and async rollout collectors."""
 
-from ._base import (
-    SandboxBashTool,
-    SandboxEditFileTool,
-    SandboxEnvironment,
-    SandboxPythonTool,
-    SandboxReadFileTool,
-    SandboxWriteFileTool,
-    build_environment,
-    list_environments,
-    make_environment_factory,
-    register_environment,
-)
-from .async_collector import (
-    AsyncEnvironmentRolloutCollector,
-    EpisodeRecord,
-    GeneratedTurn,
-    GroupRolloutBatch,
-)
-from .auto import AutoEnvironment, is_unscorable, make_environment_reward_fn
-from .code_judge import CodeJudgeEnvironment, extract_code_block
-from .harnesses import (
-    ContextLengthExceededError,
-    GatewayTurnOutput,
-    HarnessEnvironment,
-    HarnessPreset,
-    HarnessTITOGateway,
-    get_harness_preset,
-    list_harnesses,
-    register_harness,
-)
-from .judge import (
-    JudgeClient,
-    JudgeError,
-    LLMJudgeEnvironment,
-    PairwiseJudge,
-    RequestRateLimiter,
-    RubricJudge,
-    make_judge_reward_fn,
-    parse_judge_json,
-)
-from .kiri_installer import install_kiri, owned_kiri_daemons, shutdown_kiri_daemons
-from .prime_hub import (
-    DEFAULT_BLOCKED_EVAL_ENVS,
-    PrimeHubEnvironments,
-    PrimeHubEnvSpec,
-    PrimeRolloutMode,
-    PrimeVerifiersEnvironment,
-    check_eval_contamination,
-    clear_prime_environment_cache,
-    install_prime_environment,
-    is_prime_hub_spec,
-    load_prime_environment,
-    parse_prime_hub_shorthand,
-)
-from .python_tir import StatefulPythonEnvironment
-from .rewards import (
-    RewardShaper,
-    StructuralValidity,
-    compose_outcome_reward,
-    correct_answer_floor,
-    count_think_tokens,
-    gate_invalid,
-    lexicographic_blend,
-    structural_validity,
-    think_budget_penalty,
-    validate_structural_config,
-)
-from .runtime import (
-    ContainerConfig,
-    ContainerSandboxSession,
-    EngineSocketClient,
-    ExecResult,
-    KiriDaemonBudget,
-    KiriRuntime,
-    LocalSandboxSession,
-    SandboxInfraError,
-    SandboxPool,
-    SandboxSession,
-    discover_engine_endpoint,
-)
-from .swe_repo import (
-    SWERepoEnvironment,
-    apply_bug_patch_cleanly,
-    clear_repo_archive_cache,
-    seed_repo_archive_files,
-)
-from .synthetic import DifficultyTracker, SyntheticTaskStream, TaskSanityReport, TaskVerificationGate
-from .synthetic_tool import SyntheticToolEnvironment
-from .terminal import TerminalEnvironment
+from __future__ import annotations
 
+import importlib
+import typing as tp
+
+_EXPORTS: dict[str, str] = {
+    "_base": (
+        "SandboxBashTool SandboxEditFileTool SandboxEnvironment SandboxPythonTool SandboxReadFileTool "
+        "SandboxWriteFileTool build_environment list_environments make_environment_factory register_environment"
+    ),
+    "async_collector": "AsyncEnvironmentRolloutCollector EpisodeRecord GeneratedTurn GroupRolloutBatch",
+    "auto": "AutoEnvironment is_unscorable make_environment_reward_fn",
+    "code_judge": "CodeJudgeEnvironment extract_code_block",
+    "harnesses": (
+        "ContextLengthExceededError GatewayTurnOutput HarnessEnvironment HarnessPreset HarnessTITOGateway "
+        "get_harness_preset list_harnesses register_harness"
+    ),
+    "judge": (
+        "JudgeClient JudgeError LLMJudgeEnvironment PairwiseJudge RequestRateLimiter RubricJudge "
+        "make_judge_reward_fn parse_judge_json"
+    ),
+    "kiri_installer": "install_kiri owned_kiri_daemons shutdown_kiri_daemons",
+    "prime_hub": (
+        "DEFAULT_BLOCKED_EVAL_ENVS PrimeHubEnvironments PrimeHubEnvSpec PrimeRolloutMode PrimeVerifiersEnvironment "
+        "check_eval_contamination clear_prime_environment_cache install_prime_environment is_prime_hub_spec "
+        "load_prime_environment parse_prime_hub_shorthand"
+    ),
+    "python_tir": "StatefulPythonEnvironment",
+    "rewards": (
+        "RewardShaper StructuralValidity compose_outcome_reward correct_answer_floor count_think_tokens "
+        "gate_invalid lexicographic_blend structural_validity think_budget_penalty validate_structural_config"
+    ),
+    "runtime": (
+        "ContainerConfig ContainerSandboxSession EngineSocketClient ExecResult KiriDaemonBudget KiriRuntime "
+        "LocalSandboxSession SandboxInfraError SandboxPool SandboxSession discover_engine_endpoint"
+    ),
+    "swe_repo": "SWERepoEnvironment apply_bug_patch_cleanly clear_repo_archive_cache seed_repo_archive_files",
+    "synthetic": "DifficultyTracker SyntheticTaskStream TaskSanityReport TaskVerificationGate",
+    "synthetic_tool": "SyntheticToolEnvironment",
+    "terminal": "TerminalEnvironment",
+}
+
+_SYMBOL_TO_MODULE: dict[str, str] = {sym: mod for mod, syms in _EXPORTS.items() for sym in syms.split()}
+
+# Literal tuple required by `easydel/__init__.py` AST discovery.
 __all__ = (
     "DEFAULT_BLOCKED_EVAL_ENVS",
     "AsyncEnvironmentRolloutCollector",
@@ -187,3 +142,19 @@ __all__ = (
     "think_budget_penalty",
     "validate_structural_config",
 )
+
+
+def __getattr__(name: str) -> tp.Any:
+    if (mod_name := _SYMBOL_TO_MODULE.get(name)) is not None:
+        val = getattr(importlib.import_module(f".{mod_name}", __name__), name)
+        globals()[name] = val
+        return val
+    if name in _EXPORTS:
+        mod = importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)

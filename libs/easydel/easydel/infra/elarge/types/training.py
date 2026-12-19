@@ -368,7 +368,7 @@ def _ensure_initialized() -> None:
         unified_fields: dict[str, Any] = dict(ns["BaseTrainerCfg"].__annotations__)
 
         for canonical, args_cls in canonical_classes.items():
-            if canonical == "base":
+            if canonical == "base" or not dataclasses.is_dataclass(args_cls):
                 continue
             cls_defaults = _extract_dataclass_defaults(args_cls)
             diff = {

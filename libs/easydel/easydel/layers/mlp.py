@@ -497,26 +497,28 @@ def _legacy_composition(
     here too — for them ``act_fn(gate) * up`` would be wrong math, so the
     same declared combine executes on both the fused and fallback paths.
     """
-    gate_proj = getattr(mlp, "gate_proj", None)
-    up_proj = getattr(mlp, "up_proj", None)
+    gate_proj = getattr(mlp, getattr(mlp, "_gate_proj_name", "gate_proj"), None)
+    up_proj = getattr(mlp, getattr(mlp, "_up_proj_name", "up_proj"), None)
+    down_proj = getattr(mlp, getattr(mlp, "_down_proj_name", "down_proj"))
     if gate_proj is not None and up_proj is not None:
         gate_raw = checkpoint_name(gate_proj(hidden_states), "mlp_gate_raw")
         up = checkpoint_name(up_proj(hidden_states), "mlp_up")
     else:
-        gate_up = checkpoint_name(mlp.gate_up_proj(hidden_states), "mlp_gate_up")
+        gate_up_proj = getattr(mlp, getattr(mlp, "_gate_up_proj_name", "gate_up_proj"))
+        gate_up = checkpoint_name(gate_up_proj(hidden_states), "mlp_gate_up")
         gate_raw, up = split_fused_gate_up_projection(gate_up, config=config)
     declared = _declared_combine(mlp)
     if declared is not None:
         name, params = declared
         hidden = checkpoint_name(resolve_mlp_combine(name, params)(gate_raw, up), "mlp_gate")
-        return checkpoint_name(mlp.down_proj(hidden), "mlp_down")
+        return checkpoint_name(down_proj(hidden), "mlp_down")
     if activations_in_float32:
         out_dtype = getattr(mlp, "dtype", hidden_states.dtype)
         gate_f32 = checkpoint_name(mlp.act_fn(gate_raw.astype(jnp.float32)), "mlp_gate")
         hidden = (gate_f32 * up.astype(jnp.float32)).astype(out_dtype)
-        return checkpoint_name(mlp.down_proj(hidden), "mlp_down")
+        return checkpoint_name(down_proj(hidden), "mlp_down")
     gate = checkpoint_name(mlp.act_fn(gate_raw), "mlp_gate")
-    return checkpoint_name(mlp.down_proj(gate * up), "mlp_down")
+    return checkpoint_name(down_proj(gate * up), "mlp_down")
 
 
 def gated_mlp_forward(
@@ -617,108 +619,214 @@ def gated_mlp_forward(
 
 
 class GatedMLP(spx.Module):
-    """Parameterized dense gated MLP with fused gate/up checkpoint layout.
+    """Parameterized dense gated MLP supporting fused and separate gate/up layouts.
 
-    Projections live directly under ``gate_up_proj`` and ``down_proj`` so
-    model-specific subclasses keep their existing parameter paths. The shared
-    forward preserves fused-kernel dispatch, logical sharding, and remat tags.
+    Projections live directly under the configured attribute names (default
+    ``gate_up_proj`` and ``down_proj`` for fused layouts, or ``gate_proj``,
+    ``up_proj``, and ``down_proj`` for unfused layouts) so model-specific
+    subclasses preserve their exact checkpoint parameter paths. The shared
+    forward preserves fused-kernel dispatch, logical sharding, optional
+    residual dropout, and remat tags.
     """
+
+    _fused_gate_up: bool = True
+    _source_is_fused: bool = False
+    _use_bias: bool = False
+    _use_bias_attr: str | None = None
+    _hidden_act_attr: str = "hidden_act"
+    _hidden_size_attr: str = "hidden_size"
+    _intermediate_size_attr: str = "intermediate_size"
+    _initializer_range_attr: str = "initializer_range"
+    _dropout_rate_attr: str | None = None
+    _gate_proj_name: str = "gate_proj"
+    _up_proj_name: str = "up_proj"
+    _down_proj_name: str = "down_proj"
+    _gate_up_proj_name: str = "gate_up_proj"
+    _down_proj_class: type | None = None
+    _include_bias_in_reform: bool | None = None
+    _default_dtype: jnp.dtype = jnp.bfloat16
+    _default_param_dtype: jnp.dtype = jnp.bfloat16
+    _default_precision: jax.lax.PrecisionLike = None
 
     def __init__(
         self,
         config: EasyDeLBaseConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
+        dtype: jnp.dtype | None = None,
+        param_dtype: jnp.dtype | None = None,
         precision: jax.lax.PrecisionLike = None,
         *,
         rngs: spx.Rngs,
         hidden_size: int | None = None,
         intermediate_size: int | None = None,
         kernel_init: jax.nn.initializers.Initializer | None = None,
-        use_bias: bool = False,
+        use_bias: bool | None = None,
         hidden_act: str | None = None,
         act_fn: tp.Callable[[jax.Array], jax.Array] | None = None,
         layer_idx: int | None = None,
-        source_is_fused: bool = False,
+        source_is_fused: bool | None = None,
         include_bias_in_reform: bool | None = None,
+        fused_gate_up: bool | None = None,
+        dropout_rate: float | None = None,
+        gate_proj_name: str | None = None,
+        up_proj_name: str | None = None,
+        down_proj_name: str | None = None,
+        gate_up_proj_name: str | None = None,
+        down_proj_class: type | None = None,
     ):
         """Initialize column/row-parallel gated projections.
 
         Args:
-            config: Configuration providing ``hidden_size``, ``intermediate_size``,
-                ``hidden_act``, ``initializer_range``, and runtime sharding settings.
-            dtype: Activation computation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: Matmul precision.
-            rngs: Random number streams, consumed by gate/up then down projection.
-            hidden_size: Optional input/output-width override. A false value
-                falls back to ``config.hidden_size`` for compatibility.
-            intermediate_size: Optional intermediate-width override. A false value
-                falls back to ``config.intermediate_size`` for compatibility.
-            kernel_init: Initializer for both projections. Defaults to
-                ``normal(config.initializer_range)``; supply a different initializer
-                explicitly for submodels with a different initialization contract.
-            use_bias: Whether both ``gate_up_proj`` and ``down_proj`` include
-                learnable biases. Defaults to ``False``.
-            hidden_act: Optional activation name override (e.g. Gemma's
-                ``config.hidden_activation``). Ignored when ``act_fn`` is provided.
-            act_fn: Optional explicit activation callable overriding
-                ``ACT2FN[hidden_act]`` (e.g. conditional SwiGLU/GeGLU callables).
-            layer_idx: Optional layer index accepted for API parity with decoder
-                layer builders; unused.
-            source_is_fused: Set ``True`` when upstream checkpoints store
-                ``gate_up_proj`` pre-fused as a single tensor (e.g. GLM, Phi-3).
-            include_bias_in_reform: Explicit ``include_bias`` override forwarded to
-                ``build_reform_param``; ``None`` defers to ``use_bias``.
+            config: Configuration providing hidden/intermediate sizes, activation,
+                initializer range, and runtime sharding settings.
+            dtype: Activation computation dtype (defaults to ``_default_dtype``).
+            param_dtype: Parameter storage dtype (defaults to ``_default_param_dtype``).
+            precision: Matmul precision (defaults to ``_default_precision`` when None).
+            rngs: Random number streams.
+            hidden_size: Optional input/output-width override.
+            intermediate_size: Optional intermediate-width override.
+            kernel_init: Initializer for all projections. Defaults to
+                ``normal(getattr(config, _initializer_range_attr))``.
+            use_bias: Whether projections include learnable biases. ``None`` reads
+                ``_use_bias_attr`` from ``config`` if set, else ``_use_bias``.
+            hidden_act: Optional activation name override; ignored when ``act_fn`` is set.
+            act_fn: Optional explicit activation callable overriding ``ACT2FN[hidden_act]``.
+            layer_idx: Optional layer index accepted for API parity with layer builders.
+            source_is_fused: Whether upstream HF checkpoints store ``gate_up_proj`` pre-fused.
+            include_bias_in_reform: Explicit ``include_bias`` override for ``build_reform_param``.
+            fused_gate_up: Whether to fuse gate and up projections into one linear (default True).
+            dropout_rate: Optional output dropout rate applied after ``down_proj``.
+            gate_proj_name: Attribute name for separate gate projection (default ``"gate_proj"``).
+            up_proj_name: Attribute name for separate up projection (default ``"up_proj"``).
+            down_proj_name: Attribute name for down projection (default ``"down_proj"``).
+            gate_up_proj_name: Attribute name for fused gate/up projection (default ``"gate_up_proj"``).
+            down_proj_class: Optional linear class override for ``down_proj`` (default ``RowParallelLinear``).
         """
         from easydel.infra.utils import ACT2FN
 
-        del layer_idx
+        if dtype is None:
+            dtype = self._default_dtype
+        if param_dtype is None:
+            param_dtype = self._default_param_dtype
+        if precision is None and self._default_precision is not None:
+            precision = self._default_precision
+
         self.config = config
+        self.layer_idx = layer_idx
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
-        hidden_size = hidden_size or config.hidden_size
+
+        hidden_size = hidden_size or getattr(config, self._hidden_size_attr)
         self.hidden_size = hidden_size
-        intermediate_size = intermediate_size or config.intermediate_size
+        intermediate_size = intermediate_size or getattr(config, self._intermediate_size_attr)
         self.intermediate_size = intermediate_size
-        self._include_bias_in_reform = include_bias_in_reform
+
+        if use_bias is None:
+            use_bias = bool(getattr(config, self._use_bias_attr, False)) if self._use_bias_attr else self._use_bias
+        if source_is_fused is None:
+            source_is_fused = self._source_is_fused
+        if fused_gate_up is None:
+            fused_gate_up = self._fused_gate_up
+        self._fused_gate_up = fused_gate_up
+        if include_bias_in_reform is not None:
+            self._include_bias_in_reform = include_bias_in_reform
+
+        if gate_proj_name is not None:
+            self._gate_proj_name = gate_proj_name
+        if up_proj_name is not None:
+            self._up_proj_name = up_proj_name
+        if down_proj_name is not None:
+            self._down_proj_name = down_proj_name
+        if gate_up_proj_name is not None:
+            self._gate_up_proj_name = gate_up_proj_name
+
         if kernel_init is None:
-            kernel_init = jax.nn.initializers.normal(config.initializer_range)
-        self.gate_up_proj = ColumnParallelLinear(
-            hidden_size,
-            (intermediate_size, intermediate_size),
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=use_bias,
-            kernel_init=kernel_init,
-            precision=precision,
-            rngs=rngs,
-            layout=dense_gate_up_layout(intermediate_size, source_is_fused=source_is_fused),
+            kernel_init = jax.nn.initializers.normal(getattr(config, self._initializer_range_attr))
+
+        down_cls = down_proj_class or self._down_proj_class or RowParallelLinear
+
+        if fused_gate_up:
+            setattr(
+                self,
+                self._gate_up_proj_name,
+                ColumnParallelLinear(
+                    hidden_size,
+                    (intermediate_size, intermediate_size),
+                    dtype=dtype,
+                    param_dtype=param_dtype,
+                    use_bias=use_bias,
+                    kernel_init=kernel_init,
+                    precision=precision,
+                    rngs=rngs,
+                    layout=dense_gate_up_layout(intermediate_size, source_is_fused=source_is_fused),
+                ),
+            )
+        else:
+            setattr(
+                self,
+                self._gate_proj_name,
+                ColumnParallelLinear(
+                    hidden_size,
+                    intermediate_size,
+                    dtype=dtype,
+                    param_dtype=param_dtype,
+                    use_bias=use_bias,
+                    kernel_init=kernel_init,
+                    precision=precision,
+                    rngs=rngs,
+                ),
+            )
+            setattr(
+                self,
+                self._up_proj_name,
+                ColumnParallelLinear(
+                    hidden_size,
+                    intermediate_size,
+                    dtype=dtype,
+                    param_dtype=param_dtype,
+                    use_bias=use_bias,
+                    kernel_init=kernel_init,
+                    precision=precision,
+                    rngs=rngs,
+                ),
+            )
+
+        setattr(
+            self,
+            self._down_proj_name,
+            down_cls(
+                intermediate_size,
+                hidden_size,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                use_bias=use_bias,
+                kernel_init=kernel_init,
+                precision=precision,
+                rngs=rngs,
+            ),
         )
-        self.down_proj = RowParallelLinear(
-            intermediate_size,
-            hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=use_bias,
-            kernel_init=kernel_init,
-            precision=precision,
-            rngs=rngs,
-        )
+
+        if dropout_rate is None and self._dropout_rate_attr is not None:
+            dropout_rate = getattr(config, self._dropout_rate_attr, None)
+        if dropout_rate is not None:
+            self.dropout = spx.nn.Dropout(rate=dropout_rate, rngs=rngs)
+
         if act_fn is not None:
             self.act_fn = act_fn
         else:
-            act_name = hidden_act if hidden_act is not None else config.hidden_act
+            act_name = hidden_act if hidden_act is not None else getattr(config, self._hidden_act_attr)
             self.act_fn = ACT2FN[act_name]
 
     @property
     def reform_param(self):
         """Checkpoint rules fusing gate/up weights without adding a path prefix."""
+        if not self._fused_gate_up:
+            return {}
+        proj = getattr(self, self._gate_up_proj_name)
         if self._include_bias_in_reform is None:
-            return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-        return self.gate_up_proj.build_reform_param(
-            "gate_up_proj",
+            return proj.build_reform_param(self._gate_up_proj_name, config=self.config)
+        return proj.build_reform_param(
+            self._gate_up_proj_name,
             config=self.config,
             include_bias=self._include_bias_in_reform,
         )
@@ -732,18 +840,40 @@ class GatedMLP(spx.Module):
         Returns:
             Transformed activations with the same shape as the input.
         """
-        return gated_mlp_forward(self, hidden_states)
+        return gated_mlp_forward(self, hidden_states, dropout=getattr(self, "dropout", None))
 
 
 class UngatedMLP(spx.Module):
     """Shared ungated two-layer feed-forward block (``down_proj(act_fn(up_proj(x)))``).
 
     Mirrors :class:`GatedMLP` for architectures whose MLP applies a single
-    expansion projection followed by an activation (e.g. squared ReLU in Amazon
-    Ergo and Nemotron-H). Owns ``up_proj`` (:class:`ColumnParallelLinear`) and
-    ``down_proj`` (:class:`RowParallelLinear`) directly so checkpoint parameter
-    paths remain ``up_proj.{weight,bias}`` and ``down_proj.{weight,bias}``.
+    expansion projection followed by an activation (e.g. Phi, Falcon, GPT-J,
+    GPT-NeoX, MPT, GIDD, GPT-2). Projection attribute names are configurable
+    so model subclasses preserve exact checkpoint parameter paths.
     """
+
+    _up_proj_name: str = "up_proj"
+    _down_proj_name: str = "down_proj"
+    _up_proj_class: type | None = None
+    _down_proj_class: type | None = None
+    _use_bias: bool = False
+    _use_bias_attr: str | None = None
+    _hidden_act_attr: str = "hidden_act"
+    _hidden_size_attr: str = "hidden_size"
+    _intermediate_size_attr: str = "intermediate_size"
+    _intermediate_multiplier: int | None = None
+    _initializer_range_attr: str = "initializer_range"
+    _dropout_rate_attr: str | None = None
+    _dropout_attr_name: str = "dropout"
+    _scale: str | None = None
+    _act_attr_name: str = "act_fn"
+    _apply_logical_sharding_in_forward: bool = True
+    _checkpoint_names: tuple[str | None, str | None, str | None, str | None] = (
+        "mlp_up",
+        "mlp_act",
+        "mlp_down",
+        "mlp_output",
+    )
 
     def __init__(
         self,
@@ -753,96 +883,147 @@ class UngatedMLP(spx.Module):
         precision: jax.lax.PrecisionLike = None,
         *,
         rngs: spx.Rngs,
+        layer_idx: int | None = None,
         hidden_size: int | None = None,
         intermediate_size: int | None = None,
         kernel_init: jax.nn.initializers.Initializer | None = None,
-        use_bias: bool = False,
+        use_bias: bool | None = None,
         hidden_act: str | None = None,
         act_fn: tp.Callable[[jax.Array], jax.Array] | None = None,
-        apply_logical_sharding_in_forward: bool = True,
-        checkpoint_names: tuple[str | None, str | None, str | None, str | None] = (
-            "mlp_up",
-            "mlp_act",
-            "mlp_down",
-            "mlp_output",
-        ),
+        apply_logical_sharding_in_forward: bool | None = None,
+        checkpoint_names: tuple[str | None, str | None, str | None, str | None] | None = None,
+        up_proj_name: str | None = None,
+        down_proj_name: str | None = None,
+        dropout_rate: float | None = None,
+        dropout_attr_name: str | None = None,
+        scale: str | None = None,
+        up_proj_class: type | None = None,
+        down_proj_class: type | None = None,
+        up_proj_kwargs: dict[str, tp.Any] | None = None,
+        down_proj_kwargs: dict[str, tp.Any] | None = None,
     ):
         """Initialize column/row-parallel ungated projections.
 
         Args:
-            config: Configuration providing ``hidden_size``, ``intermediate_size``,
-                ``hidden_act``, ``initializer_range``, and runtime sharding settings.
+            config: Model configuration.
             dtype: Activation computation dtype.
             param_dtype: Parameter storage dtype.
             precision: Matmul precision.
-            rngs: Random number streams, consumed by ``up_proj`` then ``down_proj``.
-            hidden_size: Optional input/output-width override; defaults to
-                ``config.hidden_size``.
-            intermediate_size: Optional intermediate-width override; defaults to
-                ``config.intermediate_size``.
-            kernel_init: Initializer for both projections; defaults to
-                ``normal(config.initializer_range)``.
-            use_bias: Whether ``up_proj`` and ``down_proj`` include biases.
-                Defaults to ``False``.
-            hidden_act: Optional activation name override (e.g. Nemotron-H's
-                ``config.mlp_hidden_act``). Ignored when ``act_fn`` is provided.
-            act_fn: Optional explicit activation callable overriding
-                ``ACT2FN[hidden_act]``.
-            apply_logical_sharding_in_forward: When ``True`` (default), applies
-                ``HiddenStateSharding`` logical sharding constraints on input
-                and output in :meth:`forward`.
-            checkpoint_names: 4-tuple of optional remat checkpoint names
-                ``(up_name, act_name, down_name, output_name)``. Any ``None``
-                entry skips tagging that stage.
+            rngs: Random number streams, consumed by up then down projection.
+            hidden_size: Optional input/output-width override.
+            intermediate_size: Optional intermediate-width override.
+            kernel_init: Initializer for both projections.
+            use_bias: Whether projections include biases. ``None`` resolves via
+                ``_use_bias_attr`` / ``_use_bias``.
+            hidden_act: Optional activation name override; ignored when ``act_fn`` is set.
+            act_fn: Optional explicit activation callable overriding ``ACT2FN[hidden_act]``.
+            apply_logical_sharding_in_forward: Whether to constrain input/output with
+                ``HiddenStateSharding`` in :meth:`forward`.
+            checkpoint_names: 4-tuple ``(up_name, act_name, down_name, output_name)``.
+            up_proj_name: Attribute name for up projection (default ``"up_proj"``).
+            down_proj_name: Attribute name for down projection (default ``"down_proj"``).
+            dropout_rate: Optional dropout rate applied after down projection.
+            dropout_attr_name: Attribute name for dropout module (default ``"dropout"``).
+            scale: Optional linear scale mode (e.g. ``"fan_in"`` for GIDD).
+            up_proj_class: Optional class override for up projection (default ``ColumnParallelLinear``).
+            down_proj_class: Optional class override for down projection (default ``RowParallelLinear``).
+            up_proj_kwargs: Extra kwargs forwarded to ``up_proj_class``.
+            down_proj_kwargs: Extra kwargs forwarded to ``down_proj_class``.
         """
         from easydel.infra.utils import ACT2FN
 
         self.config = config
+        self.layer_idx = layer_idx
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
-        self.hidden_size = int(hidden_size or config.hidden_size)
-        self.intermediate_size = int(intermediate_size or config.intermediate_size)
+
+        if up_proj_name is not None:
+            self._up_proj_name = up_proj_name
+        if down_proj_name is not None:
+            self._down_proj_name = down_proj_name
+        if dropout_attr_name is not None:
+            self._dropout_attr_name = dropout_attr_name
+
+        resolved_hidden = int(hidden_size or getattr(config, self._hidden_size_attr))
+        self.hidden_size = resolved_hidden
+        if intermediate_size is not None:
+            resolved_inter = int(intermediate_size)
+        else:
+            cfg_inter = getattr(config, self._intermediate_size_attr, None)
+            if cfg_inter is not None:
+                resolved_inter = int(cfg_inter)
+            elif self._intermediate_multiplier is not None:
+                resolved_inter = resolved_hidden * self._intermediate_multiplier
+            else:
+                resolved_inter = 4 * resolved_hidden
+        self.intermediate_size = resolved_inter
+
+        if apply_logical_sharding_in_forward is None:
+            apply_logical_sharding_in_forward = self._apply_logical_sharding_in_forward
         self.apply_logical_sharding_in_forward = bool(apply_logical_sharding_in_forward)
-        self.checkpoint_names = checkpoint_names
+        self.checkpoint_names = self._checkpoint_names if checkpoint_names is None else checkpoint_names
+
+        if use_bias is None:
+            use_bias = bool(getattr(config, self._use_bias_attr, False)) if self._use_bias_attr else self._use_bias
+        if scale is None:
+            scale = self._scale
 
         if kernel_init is None:
-            kernel_init = jax.nn.initializers.normal(config.initializer_range)
-        self.up_proj = ColumnParallelLinear(
-            self.hidden_size,
-            self.intermediate_size,
-            use_bias=use_bias,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=kernel_init,
-            rngs=rngs,
-        )
-        self.down_proj = RowParallelLinear(
-            self.intermediate_size,
-            self.hidden_size,
-            use_bias=use_bias,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=kernel_init,
-            rngs=rngs,
-        )
-        if act_fn is not None:
-            self.act_fn = act_fn
-        else:
-            act_name = hidden_act if hidden_act is not None else config.hidden_act
-            self.act_fn = ACT2FN[act_name]
+            init_std = getattr(config, self._initializer_range_attr, 0.02)
+            kernel_init = jax.nn.initializers.normal(init_std)
 
-    def forward(self, hidden_states: jax.Array) -> jax.Array:
-        """Apply ``down_proj(act_fn(up_proj(hidden_states)))``.
+        up_cls = up_proj_class or self._up_proj_class or ColumnParallelLinear
+        down_cls = down_proj_class or self._down_proj_class or RowParallelLinear
+
+        base_up_kw: dict[str, tp.Any] = {
+            "use_bias": use_bias,
+            "dtype": dtype,
+            "param_dtype": param_dtype,
+            "precision": precision,
+            "kernel_init": kernel_init,
+            "rngs": rngs,
+        }
+        base_down_kw: dict[str, tp.Any] = {
+            "use_bias": use_bias,
+            "dtype": dtype,
+            "param_dtype": param_dtype,
+            "precision": precision,
+            "kernel_init": kernel_init,
+            "rngs": rngs,
+        }
+        if scale is not None:
+            base_up_kw["scale"] = scale
+            base_down_kw["scale"] = scale
+        if up_proj_kwargs:
+            base_up_kw.update(up_proj_kwargs)
+        if down_proj_kwargs:
+            base_down_kw.update(down_proj_kwargs)
+
+        setattr(self, self._up_proj_name, up_cls(self.hidden_size, self.intermediate_size, **base_up_kw))
+        setattr(self, self._down_proj_name, down_cls(self.intermediate_size, self.hidden_size, **base_down_kw))
+
+        if dropout_rate is None and self._dropout_rate_attr is not None:
+            dropout_rate = getattr(config, self._dropout_rate_attr, None)
+        if dropout_rate is not None:
+            setattr(self, self._dropout_attr_name, spx.nn.Dropout(rate=dropout_rate, rngs=rngs))
+
+        resolved_act = act_fn if act_fn is not None else ACT2FN[hidden_act or getattr(config, self._hidden_act_attr)]
+        setattr(self, self._act_attr_name, resolved_act)
+
+    def forward(self, hidden_states: jax.Array, deterministic: bool = True) -> jax.Array:
+        """Apply ``down_proj(act_fn(up_proj(hidden_states)))`` with optional dropout.
 
         Args:
             hidden_states: Input activations ``[..., hidden_size]``.
+            deterministic: Unused compatibility parameter retained for callers
+                passing ``deterministic=True`` (dropout mode is controlled via
+                Spectrax eval/train state).
 
         Returns:
             Transformed activations with the same shape as ``hidden_states``.
         """
+        del deterministic
         up_tag, act_tag, down_tag, out_tag = self.checkpoint_names
         if self.apply_logical_sharding_in_forward:
             hidden_states = apply_logical_sharding(
@@ -850,15 +1031,18 @@ class UngatedMLP(spx.Module):
                 dynamic_axes=common_types.HiddenStateSharding,
                 partition_manager=self.config.runtime_sharding_resolver,
             )
-        up = self.up_proj(hidden_states)
+        up = getattr(self, self._up_proj_name)(hidden_states)
         if up_tag is not None:
             up = checkpoint_name(up, up_tag)
-        act = self.act_fn(up)
+        act = getattr(self, self._act_attr_name)(up)
         if act_tag is not None:
             act = checkpoint_name(act, act_tag)
-        down = self.down_proj(act)
+        down = getattr(self, self._down_proj_name)(act)
         if down_tag is not None:
             down = checkpoint_name(down, down_tag)
+        dropout = getattr(self, self._dropout_attr_name, None)
+        if dropout is not None:
+            down = dropout(down)
         if self.apply_logical_sharding_in_forward:
             down = apply_logical_sharding(
                 down,

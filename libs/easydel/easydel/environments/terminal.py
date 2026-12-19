@@ -24,27 +24,12 @@ import re
 import secrets
 import typing as tp
 
-from easydel.trainers._shared.environment import ResetResult, StepResult, create_tool_call_parser
-
-from ._base import SandboxEnvironment, register_environment
+from ._base import ResetResult, SandboxEnvironment, StepResult, create_tool_call_parser, register_environment
 from .runtime import ContainerConfig, ContainerSandboxSession, KiriRuntime, SandboxInfraError, SandboxPool
-from .swe_repo import kill_agent_processes, unscorable_step
+from .swe_repo import CLEAN_VERIFY_ENV, kill_agent_processes, neutralize_workspace_hooks, unscorable_step
 
 _PLAIN_REWARD_RE = re.compile(r"^REWARD\s*=\s*-?\d+(?:\.\d+)?\s*$", re.MULTILINE)
 _BASH_BLOCK_RE = re.compile(r"```(?:bash|sh)\s*\n(.*?)```|<bash>\s*(.*?)\s*</bash>", re.DOTALL)
-_VERIFY_HOOK_BASENAMES = (
-    "sitecustomize.py",
-    "usercustomize.py",
-    "conftest.py",
-    "pytest.ini",
-    ".pytest.ini",
-    "pytest.toml",
-    ".pytest.toml",
-    "pytest.py",
-    "pytest",
-    "_pytest",
-)
-_VERIFY_HOOK_SUFFIXES = (".pth",)
 
 
 def _extract_shell_commands(action: str, parser: tp.Callable[[str], list[tuple[str, str]]]) -> list[str]:
@@ -59,33 +44,20 @@ def _extract_shell_commands(action: str, parser: tp.Callable[[str], list[tuple[s
                 continue
     if commands:
         return commands
-    for g1, g2 in _BASH_BLOCK_RE.findall(action):
-        cmd = (g1 or g2).strip()
-        if cmd:
-            commands.append(cmd)
-    return commands
+    return [cmd for g1, g2 in _BASH_BLOCK_RE.findall(action) if (cmd := (g1 or g2).strip())]
 
 
 def _parse_bounded_reward(raw_text: str) -> float:
-    """Parse a finite float and clamp to ``[0.0, 1.0]``; non-finite or invalid strings return ``0.0``."""
     try:
         val = float(raw_text)
     except ValueError:
         return 0.0
-    if not math.isfinite(val):
-        return 0.0
-    return max(0.0, min(1.0, val))
+    return max(0.0, min(1.0, val)) if math.isfinite(val) else 0.0
 
 
 @register_environment(["terminal", "bash_task"])
 class TerminalEnvironment(SandboxEnvironment):
-    """Stateful multi-turn shell environment graded by a post-episode verification script.
-
-    Seeds an isolated workspace via ``files`` and an optional ``setup_script``,
-    executes multi-turn ``bash`` commands, and runs ``verify_script`` only when
-    the agent submits (no command emitted) or hits ``max_steps``—preventing the
-    agent from reading the grading logic during interaction.
-    """
+    """Stateful multi-turn shell environment graded by a post-episode verification script."""
 
     def __init__(
         self,
@@ -127,6 +99,7 @@ class TerminalEnvironment(SandboxEnvironment):
     _infra_failure_step = staticmethod(unscorable_step)
 
     def reset(self, seed: int | None = None) -> ResetResult:
+        err: str | None = None
         try:
             session = self._open_session(seed=seed)
             if self._initial_files:
@@ -134,151 +107,55 @@ class TerminalEnvironment(SandboxEnvironment):
             if self._setup_script:
                 res = session.run_bash(self._setup_script, timeout=self._verify_timeout)
                 if res.infra_error:
-                    self.close()
-                    return ResetResult(
-                        observation=self._task_prompt,
-                        info={"env_error": True, "env_error_message": res.infra_error},
-                    )
-                if not res.ok:
-                    self.close()
-                    return ResetResult(
-                        observation=self._task_prompt,
-                        info={
-                            "env_error": True,
-                            "env_error_message": f"setup_script failed: {res.combined_output(1024)}",
-                        },
-                    )
+                    err = res.infra_error
+                elif not res.ok:
+                    err = f"setup_script failed: {res.combined_output(1024)}"
         except SandboxInfraError as exc:
+            err = str(exc)
+        if err is not None:
             self.close()
-            return ResetResult(
-                observation=self._task_prompt,
-                info={"env_error": True, "env_error_message": str(exc)},
-            )
-        return ResetResult(observation=self._task_prompt, info={"env_error": False})
+            return ResetResult(self._task_prompt, info={"env_error": True, "env_error_message": err})
+        return ResetResult(self._task_prompt, info={"env_error": False})
 
     def _uses_legacy_reward_marker(self) -> bool:
-        """Whether the trusted ``verify_script`` itself emits the old plain ``REWARD=`` marker.
-
-        Decided from the script text only, never from its output: verify output can echo agent-written files, so
-        an output-based check would let the policy turn a failing episode into an unscorable (discarded) one.
-        """
-        script = self._verify_script
-        return "REWARD=" in script and "ED_REWARD_NONCE" not in script and "ED_REWARD_FILE" not in script
+        s = self._verify_script
+        return "REWARD=" in s and "ED_REWARD_NONCE" not in s and "ED_REWARD_FILE" not in s
 
     def _reward_file_path(self, nonce: str) -> str:
-        """Per-verification score path, outside the agent workspace when the backend allows it."""
         if isinstance(self.session, ContainerSandboxSession):
             return f"/tmp/.ed_verify_{nonce}/reward"
-        # Local sessions run each command in a fresh ``/tmp``; the workspace is the only persistent location.
         return posixpath.join(self.session.workdir, f".ed_verify_{nonce}", "reward")
 
-    def _neutralize_workspace_hooks(self) -> str | None:
-        """Remove agent-planted Python startup / test hooks from the workspace before running ``verify_script``."""
-        session = self.session
-        # Restore user permissions on `.` and non-symlink directories first so `chmod 555 .` / `chmod 000`
-        # cannot prevent hook cleanup or creation of the local verification directory.
-        chmod_res = session.exec(
-            [
-                "/bin/sh",
-                "-c",
-                "chmod u+rwx . 2>/dev/null; find . -maxdepth 6 ! -type l -exec chmod u+rwx -- {} + 2>/dev/null || true",
-            ],
-            timeout=15.0,
-        )
-        if chmod_res.infra_error:
-            return chmod_res.infra_error
-        name_tests: list[str] = []
-        for name in [*_VERIFY_HOOK_BASENAMES, *(f"*{s}" for s in _VERIFY_HOOK_SUFFIXES)]:
-            name_tests += [*(["-o"] if name_tests else []), "-name", name]
-        clean_res = session.exec(
-            ["find", ".", "-maxdepth", "6", "(", *name_tests, ")", "-prune", "-exec", "rm", "-rf", "--", "{}", "+"],
-            timeout=15.0,
-        )
-        if clean_res.infra_error:
-            return clean_res.infra_error
-        # Restore any hook file that was explicitly part of the trusted initial task files.
-        if self._initial_files:
-            restore: dict[str, bytes | str] = {}
-            for path, content in self._initial_files.items():
-                base = posixpath.basename(path)
-                if base in _VERIFY_HOOK_BASENAMES or base.endswith(_VERIFY_HOOK_SUFFIXES):
-                    restore[path] = content
-            if restore:
-                try:
-                    session.write_files(restore)
-                except (OSError, ValueError):
-                    pass
-        return None
-
     def _run_verification(self, final_action: str) -> tuple[float, str, str | None]:
-        """Run ``verify_script`` and return ``(reward, output, infra_error)``.
-
-        The verifier reports its score through channels the agent cannot predict. A fresh nonce is drawn only
-        after the agent has finished, and the script receives ``ED_REWARD_FILE`` (a nonce-named path that is
-        created empty right before verification) and ``ED_REWARD_NONCE``. The reward is read, in order, from:
-
-        1. ``ED_REWARD_FILE`` (a finite float in ``[0, 1]``; non-finite values score ``0.0``);
-        2. a stdout line ``REWARD[<ED_REWARD_NONCE>]=<float>``;
-        3. the script's exit status (``0`` -> ``1.0``).
-
-        Plain ``REWARD=<float>`` markers are never trusted, because verify output can echo agent-written files.
-        When neither nonce channel was used, the script text uses the old plain ``REWARD=`` convention and its
-        stdout carries such a line, the result is unscorable instead of silently falling back to the exit status.
-
-        Before verification every agent process still running in the session is killed; if that is not possible
-        the episode is unscorable.
-        """
+        """Kill agent processes, neutralize workspace hooks, and run ``verify_script``."""
         session = self.session
-        kill_err = kill_agent_processes(session)
-        if kill_err is not None:
+        if (kill_err := kill_agent_processes(session)) is not None:
             return 0.0, "", kill_err
-        hook_err = self._neutralize_workspace_hooks()
-        if hook_err is not None:
+        if (hook_err := neutralize_workspace_hooks(session, restore_sources=(self._initial_files,))) is not None:
             return 0.0, "", hook_err
+
         nonce = secrets.token_hex(16)
         reward_path = self._reward_file_path(nonce)
         reward_dir = posixpath.dirname(reward_path)
-        prep = session.exec(
-            ["/bin/sh", "-c", 'mkdir -p "$1" && : > "$2"', "sh", reward_dir, reward_path],
-            timeout=10.0,
-        )
-        if prep.infra_error:
+        prep = session.exec(["/bin/sh", "-c", 'mkdir -p "$1" && : > "$2"', "sh", reward_dir, reward_path], timeout=10.0)
+        if prep.infra_error or not prep.ok:
             try:
                 session.exec(["rm", "-rf", "--", reward_dir], timeout=10.0)
             except SandboxInfraError:
                 pass
-            return 0.0, "", prep.infra_error
-        if not prep.ok:
-            try:
-                session.exec(["rm", "-rf", "--", reward_dir], timeout=10.0)
-            except SandboxInfraError:
-                pass
-            # Non-zero exit without infra_error indicates agent workspace tampering (e.g. broken perms/dir):
-            # score 0.0 instead of converting a failed rollout into discard=True.
+            if prep.infra_error:
+                return 0.0, "", prep.infra_error
             return 0.0, f"could not create verifier reward file: {prep.combined_output(1024)}", None
 
         file_text = ""
         try:
             verify_env = {
+                **CLEAN_VERIFY_ENV,
                 "AGENT_FINAL_RESPONSE": final_action,
                 "ED_REWARD_FILE": reward_path,
                 "ED_REWARD_NONCE": nonce,
-                "PYTHONNOUSERSITE": "1",
-                "PYTHONSAFEPATH": "1",
-                "PYTHONPATH": "",
-                "PYTHONSTARTUP": "",
-                "BASH_ENV": "",
-                "ENV": "",
-                "OPENBLAS_NUM_THREADS": "1",
-                "OMP_NUM_THREADS": "1",
-                "MKL_NUM_THREADS": "1",
-                "NUMEXPR_NUM_THREADS": "1",
             }
-            res = session.exec(
-                ["/bin/sh", "-c", self._verify_script],
-                env=verify_env,
-                timeout=self._verify_timeout,
-            )
+            res = session.exec(["/bin/sh", "-c", self._verify_script], env=verify_env, timeout=self._verify_timeout)
             if res.infra_error:
                 return 0.0, "", res.infra_error
             output = res.combined_output(2048).replace(nonce, "<nonce>")
@@ -294,12 +171,10 @@ class TerminalEnvironment(SandboxEnvironment):
 
         if file_text:
             return _parse_bounded_reward(file_text), output, None
-        marker = re.compile(rf"^REWARD\[{re.escape(nonce)}\]\s*=\s*(-?\d+(?:\.\d+)?)\s*$", re.MULTILINE)
-        matches = marker.findall(res.stdout)
+        matches = re.findall(rf"^REWARD\[{re.escape(nonce)}\]\s*=\s*(-?\d+(?:\.\d+)?)\s*$", res.stdout, re.MULTILINE)
         if matches:
             return _parse_bounded_reward(matches[-1]), output, None
         if self._uses_legacy_reward_marker() and _PLAIN_REWARD_RE.search(res.stdout):
-            # Old convention: grading it by exit status would silently change the score, so refuse to score.
             return (
                 0.0,
                 output,
@@ -309,41 +184,38 @@ class TerminalEnvironment(SandboxEnvironment):
             )
         return (1.0 if res.ok else 0.0), output, None
 
+    def _run_commands(self, commands: list[str]) -> tuple[list[str], StepResult | None]:
+        outputs: list[str] = []
+        for cmd in commands:
+            try:
+                res = self.session.run_bash(cmd)
+            except SandboxInfraError as exc:
+                return [], self._infra_failure_step(exc)
+            if res.infra_error:
+                return [], self._infra_failure_step(res.infra_error)
+            outputs.append(res.combined_output(4096))
+        return outputs, None
+
     def step(self, action: str) -> StepResult:
         self._step_count += 1
         commands = _extract_shell_commands(action, self._parser)
-        if commands and self._step_count < self._max_steps:
-            outputs: list[str] = []
-            for cmd in commands:
-                try:
-                    res = self.session.run_bash(cmd)
-                except SandboxInfraError as exc:
-                    return self._infra_failure_step(exc)
-                if res.infra_error:
-                    return self._infra_failure_step(res.infra_error)
-                outputs.append(res.combined_output(4096))
-            return StepResult(
-                observation="\n\n".join(outputs),
-                reward=0.0,
-                terminated=False,
-                truncated=False,
-                info={"step": self._step_count, "commands_run": len(commands), "env_error": False},
-            )
-
-        if commands and self._step_count == self._max_steps:
-            for cmd in commands:
-                try:
-                    res = self.session.run_bash(cmd)
-                except SandboxInfraError as exc:
-                    return self._infra_failure_step(exc)
-                if res.infra_error:
-                    return self._infra_failure_step(res.infra_error)
+        if commands and self._step_count <= self._max_steps:
+            outputs, err_step = self._run_commands(commands)
+            if err_step is not None:
+                return err_step
+            if self._step_count < self._max_steps:
+                return StepResult(
+                    observation="\n\n".join(outputs),
+                    reward=0.0,
+                    terminated=False,
+                    truncated=False,
+                    info={"step": self._step_count, "commands_run": len(commands), "env_error": False},
+                )
 
         try:
             reward, verify_out, infra_err = self._run_verification(action)
         except SandboxInfraError as exc:
             return self._infra_failure_step(exc)
-
         if infra_err is not None:
             return self._infra_failure_step(infra_err)
 

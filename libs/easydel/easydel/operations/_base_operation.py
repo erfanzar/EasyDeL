@@ -12,30 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Backend-dispatching base class for EasyDeL kernel-style operations.
+"""Backend-dispatching base class, capabilities, and registry for EasyDeL operations."""
 
-This module defines :class:`BaseOperation`, the abstract root of every
-operation that may have multiple backend-specific implementations (TPU, GPU,
-CPU, and the experimental TT backend). The base class wires up:
+from __future__ import annotations
 
-* A single backend-agnostic implementation (``forward_native``) that every
-  subclass must provide.
-* Per-backend override hooks (``forward_tpu``, ``forward_gpu``, ``forward_cpu``,
-  ``forward_rocm``, ``forward_cuda``, ``forward_tt``) that default to
-  ``forward_native`` so subclasses only override what they care about.
-* A ``__call__`` dispatcher that picks the right ``forward_*`` based on the
-  backend recorded in the instance's :class:`OperationMetadata`, with an
-  environment-variable escape hatch (``FORCE_NATIVE_RUNTIME``) for debugging.
-* A declarative :class:`OperationRequirements` machinery so callers can ask
-  what metadata fields and cache types an operation needs without
-  instantiating it.
-
-It also exposes :class:`OperationRegistry`, a class-decorator registry used
-by the higher-level attention dispatch in
-:mod:`easydel.operations._operation_impl` and the kernels under
-``easydel/operations/kernels/`` to look up implementations by name.
-"""
-
+import dataclasses
 import functools
 import typing as tp
 from abc import ABC, abstractmethod
@@ -46,131 +27,81 @@ from eformer.loggings import get_logger
 from easydel.utils.helpers import check_bool_flag
 
 from ._operation_meta import OperationMetadata
-from .requirements import (
-    CacheType,
-    ExecutionMode,
-    MetadataField,
-    OperationRequirements,
-)
+from .requirements import CacheType, ExecutionMode, MetadataField, OperationRequirements
 
-__all__ = ["BaseOperation", "OperationRegistry"]
+__all__ = ["BaseOperation", "OperationCapabilities", "OperationRegistry"]
 
 logger = get_logger("EasyDeL-BaseOperation")
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class OperationCapabilities:
+    """Declarative capability flags describing an operation's runtime contracts."""
+
+    supports_chunked_local_attention: bool = False
+    accepts_return_attention_weights: bool = False
+    preserves_none_precision: bool = False
+    requires_sdpa_for_multihost_varlen: bool = False
+    supports_prefix_shared: bool = False
+    supports_prefix_shared_grouped: bool = False
+
+
 class BaseOperation(ABC):
-    """Abstract base for kernel-style operations with backend-specific overrides.
+    """Abstract base for kernel-style operations with backend-specific dispatch.
 
-    Provides a uniform structure for defining a core operation
-    (:meth:`forward_native`) plus optional, optimized implementations for
-    different JAX hardware backends (TPU, GPU - CUDA/ROCm, CPU, TT). The
-    :meth:`__call__` dispatcher reads ``self.metadata.backend`` and routes the
-    call to the matching ``forward_*`` method, falling back to
-    :meth:`forward_native` when ``FORCE_NATIVE_RUNTIME`` is set.
-
-    Subclass contract:
-
-    * MUST implement :meth:`get_impl_name`, :meth:`get_impl_metadata`, and
-      :meth:`forward_native`.
-    * MAY override :meth:`forward_tpu`, :meth:`forward_gpu`, :meth:`forward_cpu`,
-      :meth:`forward_rocm`, :meth:`forward_cuda`, and :meth:`forward_tt` to
-      provide hardware-specialized variants. Defaults forward to
-      :meth:`forward_native` (and ``forward_cuda``/``forward_rocm`` to
-      :meth:`forward_gpu`).
-    * MAY override :meth:`get_requirements` to declare metadata-field and
-      cache-type requirements consumed by the inference engine.
-
-    Attributes:
-        metadata (OperationMetadata | None): Runtime configuration carried
-            on the instance and consulted by :meth:`__call__` to pick the
-            correct backend dispatch arm. Set by subclasses during
-            initialization; must be non-``None`` before the operation is
-            called.
+    Subclasses may declare ``impl_name`` and requirement class attributes instead
+    of overriding :meth:`get_impl_name` / :meth:`get_requirements`, and only need
+    to implement :meth:`forward_native` (other ``forward_*`` hooks default to it).
     """
 
     metadata: OperationMetadata | None = None
 
+    impl_name: tp.ClassVar[str | tuple[str, ...] | None] = None
+    requirements_name: tp.ClassVar[str | None] = None
+    required_metadata: tp.ClassVar[MetadataField] = MetadataField.basic()
+    optional_metadata: tp.ClassVar[MetadataField] = MetadataField.NONE
+    supported_cache: tp.ClassVar[CacheType | None] = None
+    preferred_cache: tp.ClassVar[CacheType | None] = None
+    requires_cache_default: tp.ClassVar[bool] = True
+    cache_view_class: tp.ClassVar[type | None] = None
+    capabilities: tp.ClassVar[OperationCapabilities] = OperationCapabilities()
+
     @classmethod
-    @abstractmethod
     def get_impl_name(cls) -> str | tuple[str, ...]:
-        """Return the unique name(s) identifying this implementation.
+        """Return the unique registered name(s) identifying this implementation."""
+        if cls.impl_name is not None:
+            return cls.impl_name
+        raise NotImplementedError(f"{cls.__name__} must define `impl_name` or override `get_impl_name()`.")
 
-        Used by :class:`OperationRegistry` for registration and lookup. May
-        return either a single string or a tuple of strings when the
-        implementation should be discoverable under multiple aliases.
-
-        Returns:
-            A single name or a tuple of aliases identifying this operation.
-        """
+    @classmethod
+    def get_capabilities(cls) -> OperationCapabilities:
+        """Return the declarative :class:`OperationCapabilities` for this operation."""
+        return cls.capabilities
 
     @abstractmethod
     def get_impl_metadata(self) -> OperationMetadata:
-        """Return the :class:`OperationMetadata` carried by this instance.
-
-        Returns:
-            The metadata supplied during construction. Concrete subclasses
-            typically just return ``self.metadata``.
-        """
+        """Return the :class:`OperationMetadata` carried by this instance."""
 
     @classmethod
-    def get_requirements(
-        cls,
-        mode: ExecutionMode = ExecutionMode.MIXED,
-    ) -> OperationRequirements:
-        """Declare the metadata fields and cache types this operation needs.
-
-        Subclasses override this to advertise:
-
-        * Required metadata fields (sequence lengths, page tables, segment
-          ids, etc.).
-        * Supported cache types (transformer, ragged pages, hybrid, etc.).
-
-        The inference engine consults the returned requirements to build only
-        the necessary metadata, validate cache compatibility up-front, and
-        emit clear errors when an operation cannot be paired with the
-        engine's selected cache backend.
-
-        Args:
-            mode: Execution mode (``PREFILL``, ``DECODE``, or ``MIXED``).
-                Some operations expose different requirements per mode
-                (e.g. decode-only paged variants).
-
-        Returns:
-            OperationRequirements describing metadata and cache needs. The
-            default implementation returns "basic metadata + any cache",
-            which is suitable for unconstrained training-time operators.
-
-        Example:
-            >>> from easydel.operations.requirements import (
-            ...     RequirementsBuilder, MetadataField, CacheType
-            ... )
-            >>> @classmethod
-            ... def get_requirements(cls, mode=ExecutionMode.MIXED):
-            ...     return (RequirementsBuilder(cls.get_impl_name())
-            ...         .require_metadata(MetadataField.PAGES_TABLES)
-            ...         .support_cache(CacheType.RAGGED_PAGES)
-            ...         .build())
-        """
-        # Default implementation: basic metadata, any cache type
-        # Subclasses should override with specific requirements
-        name = cls.get_impl_name()
-        if isinstance(name, tuple):
-            name = name[0]
+    def get_requirements(cls, mode: ExecutionMode = ExecutionMode.MIXED) -> OperationRequirements:
+        """Declare metadata fields and cache types required by this operation."""
+        del mode
+        name = cls.requirements_name
+        if name is None:
+            raw = cls.get_impl_name()
+            name = raw[0] if isinstance(raw, tuple) else raw
         return OperationRequirements.create(
             name=name,
-            required_metadata=MetadataField.basic(),
-            supported_cache=CacheType.any(),
+            required_metadata=cls.required_metadata,
+            optional_metadata=cls.optional_metadata,
+            supported_cache=CacheType.any() if cls.supported_cache is None else cls.supported_cache,
+            preferred_cache=cls.preferred_cache,
+            requires_cache=cls.requires_cache_default,
+            cache_view_class=cls.cache_view_class,
         )
 
     def current_backend(self) -> tp.Literal["tpu", "gpu", "cpu"]:
-        """Return the current JAX default backend as a lowercase string.
-
-        Returns:
-            One of ``"tpu"``, ``"gpu"``, or ``"cpu"`` as reported by
-            :func:`jax.default_backend`. Note: this is *not* what
-            :meth:`__call__` dispatches on — dispatch uses
-            ``self.metadata.backend`` instead.
-        """
+        """Return the current JAX default backend string."""
         return jax.default_backend()  # type: ignore[return-value]
 
     def resolve_ejkernel_platform(
@@ -180,30 +111,7 @@ class BaseOperation(ABC):
         *,
         use_metadata_platform: bool = True,
     ) -> str | None:
-        """Resolve the eJKernel platform override honoring ``FORCE_NATIVE_RUNTIME``.
-
-        Centralizes the EasyDeL -> eJKernel platform precedence contract in one place:
-
-        1. ``"xla"`` when ``FORCE_NATIVE_RUNTIME`` is enabled.
-        2. ``explicit_platform`` when supplied by the caller.
-        3. ``cfg.platform`` (or ``cfg["platform"]`` for dict configs) when non-``None``.
-        4. ``self.metadata.platform`` when ``use_metadata_platform`` is ``True`` and
-           the metadata platform is an eJKernel platform (not EasyDeL's ``"jax"``
-           default).
-        5. ``None`` otherwise (let eJKernel choose automatically).
-
-        Args:
-            cfg: Optional per-operation config object or mapping (e.g., returned by
-                :meth:`OperationMetadata.get_operation_config`).
-            explicit_platform: Optional per-call platform override.
-            use_metadata_platform: Whether to consult ``self.metadata.platform`` as
-                a fallback. Set ``False`` for adapters whose eJKernel operation
-                should auto-select its backend unless overridden explicitly or via
-                per-operation ``operation_configs``. Defaults to ``True``.
-
-        Returns:
-            Resolved platform string (or ``StrEnum`` value), or ``None``.
-        """
+        """Resolve eJKernel platform precedence honoring ``FORCE_NATIVE_RUNTIME=1``."""
         if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
             return "xla"
         if explicit_platform is not None:
@@ -223,138 +131,28 @@ class BaseOperation(ABC):
 
     @abstractmethod
     def forward_native(self, *args, **kwargs) -> tp.Any:
-        """Backend-agnostic implementation of the operation.
-
-        Subclasses MUST implement this method. It is the default that every
-        other ``forward_*`` falls back to when no hardware-specialized path
-        is provided, and it is also the path forced by
-        ``FORCE_NATIVE_RUNTIME=1``.
-
-        Args:
-            *args: Positional arguments forwarded by :meth:`__call__`.
-            **kwargs: Keyword arguments forwarded by :meth:`__call__`.
-
-        Returns:
-            The result of the operation. Concrete type depends on the
-            subclass.
-        """
+        """Backend-agnostic implementation (also used when ``FORCE_NATIVE_RUNTIME=1``)."""
 
     def forward_tpu(self, *args, **kwargs) -> tp.Any:
-        """TPU-specific implementation of the operation.
-
-        Defaults to :meth:`forward_native`. Override in subclasses to call
-        into a TPU-optimized kernel (typically a Pallas/Mosaic kernel).
-
-        Args:
-            *args: Positional arguments forwarded by :meth:`__call__`.
-            **kwargs: Keyword arguments forwarded by :meth:`__call__`.
-
-        Returns:
-            The result of the operation, potentially optimized for TPU.
-        """
         return self.forward_native(*args, **kwargs)
 
     def forward_tt(self, *args, **kwargs) -> tp.Any:
-        """Tenstorrent-specific implementation of the operation.
-
-        Defaults to :meth:`forward_native`. Override in subclasses to call
-        into a Tenstorrent-optimized kernel.
-
-        Args:
-            *args: Positional arguments forwarded by :meth:`__call__`.
-            **kwargs: Keyword arguments forwarded by :meth:`__call__`.
-
-        Returns:
-            The result of the operation, potentially optimized for TT.
-        """
         return self.forward_native(*args, **kwargs)
 
     def forward_cpu(self, *args, **kwargs) -> tp.Any:
-        """CPU-specific implementation of the operation.
-
-        Defaults to :meth:`forward_native`. Most operations have nothing
-        CPU-specific to add, so this is rarely overridden.
-
-        Args:
-            *args: Positional arguments forwarded by :meth:`__call__`.
-            **kwargs: Keyword arguments forwarded by :meth:`__call__`.
-
-        Returns:
-            The result of the operation, potentially optimized for CPU.
-        """
         return self.forward_native(*args, **kwargs)
 
     def forward_gpu(self, *args, **kwargs) -> tp.Any:
-        """Generic GPU implementation of the operation.
-
-        Defaults to :meth:`forward_native`. Serves as the common fallback
-        for both CUDA and ROCm — :meth:`forward_cuda` and
-        :meth:`forward_rocm` delegate here unless overridden.
-
-        Args:
-            *args: Positional arguments forwarded by :meth:`__call__`.
-            **kwargs: Keyword arguments forwarded by :meth:`__call__`.
-
-        Returns:
-            The result of the operation, potentially optimized for GPUs.
-        """
         return self.forward_native(*args, **kwargs)
 
     def forward_rocm(self, *args, **kwargs) -> tp.Any:
-        """ROCm (AMD GPU)-specific implementation of the operation.
-
-        Defaults to :meth:`forward_gpu`. Override only when a ROCm-specific
-        code path is needed (rare in EasyDeL today).
-
-        Args:
-            *args: Positional arguments forwarded by :meth:`__call__`.
-            **kwargs: Keyword arguments forwarded by :meth:`__call__`.
-
-        Returns:
-            The result of the operation, potentially optimized for ROCm.
-        """
         return self.forward_gpu(*args, **kwargs)
 
     def forward_cuda(self, *args, **kwargs) -> tp.Any:
-        """CUDA (NVIDIA GPU)-specific implementation of the operation.
-
-        Defaults to :meth:`forward_gpu`. Override when a kernel is
-        specifically tuned for or depends on CUDA-only features
-        (e.g. Triton/CUDA-graphs paths).
-
-        Args:
-            *args: Positional arguments forwarded by :meth:`__call__`.
-            **kwargs: Keyword arguments forwarded by :meth:`__call__`.
-
-        Returns:
-            The result of the operation, potentially optimized for CUDA.
-        """
         return self.forward_gpu(*args, **kwargs)
 
     def __call__(self, *args, **kwargs) -> tp.Any:
-        """Dispatch to the backend-appropriate ``forward_*`` method.
-
-        Reads ``self.metadata.backend`` and routes to :meth:`forward_tpu`,
-        :meth:`forward_gpu`, :meth:`forward_tt`, or :meth:`forward_native`
-        (used for CPU). The ``FORCE_NATIVE_RUNTIME`` environment flag (see
-        :func:`easydel.utils.helpers.check_bool_flag`) short-circuits
-        dispatch to :meth:`forward_native` for debugging.
-
-        Args:
-            *args: Positional arguments forwarded to the resolved
-                ``forward_*`` method.
-            **kwargs: Keyword arguments forwarded to the resolved
-                ``forward_*`` method.
-
-        Returns:
-            The value returned by the selected ``forward_*`` method.
-
-        Raises:
-            RuntimeError: If ``self.metadata.backend`` is not one of the
-                recognised :class:`~easydel.infra.etils.EasyDeLBackends`
-                values.
-        """
-
+        """Dispatch to the backend-appropriate ``forward_*`` method."""
         if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
             return self.forward_native(*args, **kwargs)
 
@@ -376,15 +174,7 @@ class BaseOperation(ABC):
 
     @functools.cached_property
     def EasyDeLBackends(self):
-        """Lazy import of :class:`easydel.infra.etils.EasyDeLBackends`.
-
-        Cached on the instance to avoid the import cost on every dispatch
-        through :meth:`__call__`. Used by ``match`` arms to compare
-        ``self.metadata.backend`` against the canonical backend enum.
-
-        Returns:
-            type: The ``EasyDeLBackends`` enum class.
-        """
+        """Lazy import of :class:`easydel.infra.etils.EasyDeLBackends`."""
         from easydel.infra.etils import EasyDeLBackends
 
         return EasyDeLBackends
@@ -394,86 +184,31 @@ _I = tp.TypeVar("ICa", bound=BaseOperation)
 
 
 class OperationRegistry:
-    """Class-level registry of :class:`BaseOperation` implementations.
-
-    Acts as a name-keyed plugin table populated by the
-    :meth:`OperationRegistry.register` decorator and read by the inference
-    engine and attention dispatch layers to materialize operations on demand.
-    Registration is performed at import time; the registry holds *classes*,
-    not instances, and :meth:`create` is the canonical instantiation path.
-
-    Attributes:
-        _registry (ClassVar[dict[str, type[BaseOperation]]]): Mapping from
-            registered implementation name to the operation class. Populated
-            by :meth:`register` and queried by :meth:`get`, :meth:`create`,
-            and :meth:`list_implementations`.
-    """
+    """Class-level registry of :class:`BaseOperation` implementations."""
 
     _registry: tp.ClassVar[dict[str, type[BaseOperation]]] = {}
 
     @classmethod
     def register(cls, impl_cls: type[_I]) -> type[_I]:
-        """Class decorator that registers an operation implementation.
-
-        The implementation is registered under each name returned by
-        ``impl_cls.get_impl_name()``. If the same name is registered twice
-        the second registration wins and a warning is logged.
-
-        Example:
-            >>> @OperationRegistry.register
-            ... class FlashOperationImpl(OperationImpl):
-            ...     @classmethod
-            ...     def get_impl_name(cls) -> str:
-            ...         return "flash"
-            ...     # ... implementation ...
-
-        Args:
-            impl_cls: The :class:`BaseOperation` subclass to register.
-
-        Returns:
-            The registered class, unchanged (so the decorator is transparent).
-        """
-
-        impl_names_raw: str | tuple[str, ...] = impl_cls.get_impl_name()
-        impl_names: list[str] | tuple[str, ...]
-        if not isinstance(impl_names_raw, list | tuple):
-            impl_names = [impl_names_raw]
-        else:
-            impl_names = impl_names_raw
-
-        impl_name: str
+        """Register ``impl_cls`` under every name returned by ``get_impl_name()``."""
+        impl_names_raw = impl_cls.get_impl_name()
+        impl_names = impl_names_raw if isinstance(impl_names_raw, list | tuple) else (impl_names_raw,)
         for impl_name in impl_names:
-            already_registered: bool = impl_name in cls._registry
-            if already_registered:
+            if impl_name in cls._registry:
                 logger.warning(f"Operation implementation '{impl_name}' already registered. Overwriting.")
             cls._registry[impl_name] = impl_cls
             logger.debug(f"Registered attention implementation: {impl_name}")
         return impl_cls
 
     @classmethod
-    def get(cls, impl_name: str) -> type[BaseOperation] | None:
-        """Look up an operation implementation class by registered name.
-
-        Args:
-            impl_name: Name the implementation was registered under (see
-                :meth:`register`).
-
-        Returns:
-            The :class:`BaseOperation` subclass registered for ``impl_name``.
-
-        Raises:
-            ValueError: If no implementation is registered under
-                ``impl_name``. The error message includes the list of all
-                available implementations.
-        """
-        is_registered: bool = impl_name in cls._registry
-        if not is_registered:
-            available_impls: list[str] = list(cls._registry.keys())
+    def get(cls, impl_name: str) -> type[BaseOperation]:
+        """Look up an operation implementation class by registered name."""
+        if impl_name not in cls._registry:
             raise ValueError(
-                f"Operation implementation '{impl_name}' not found. Available implementations: {available_impls}"
+                f"Operation implementation '{impl_name}' not found. "
+                f"Available implementations: {list(cls._registry.keys())}"
             )
-        impl_class: type[BaseOperation] = cls._registry[impl_name]
-        return impl_class
+        return cls._registry[impl_name]
 
     @classmethod
     def create(
@@ -482,47 +217,13 @@ class OperationRegistry:
         metadata: OperationMetadata,
         requires_cache: bool | None = None,
     ) -> BaseOperation:
-        """Look up and instantiate an operation implementation by name.
-
-        Retrieves the class registered for ``impl_name`` via :meth:`get` and
-        constructs it with the supplied ``metadata``. When ``requires_cache``
-        is given, the override is stored on the new instance without mutating
-        shared metadata, and is reported by
-        :meth:`OperationImpl.get_instance_requirements`.
-
-        Args:
-            impl_name: Registered name of the implementation to instantiate.
-            metadata: Runtime configuration handed to the constructor.
-            requires_cache: Optional instance-level override for the
-                operation's cache requirement.
-
-                * ``None`` — keep ``metadata.requires_cache`` as-is.
-                * ``False`` — disable the cache (e.g., for vision encoders).
-                * ``True`` — force the operation to require a cache.
-
-        Returns:
-            A freshly constructed :class:`BaseOperation` subclass instance.
-
-        Raises:
-            ValueError: If no implementation is registered under
-                ``impl_name`` (propagated from :meth:`get`).
-        """
-        impl_cls: type[BaseOperation] = cls.get(impl_name)
-        instance: BaseOperation = impl_cls(metadata)
+        """Instantiate an operation implementation with optional instance-level ``requires_cache`` override."""
+        instance = cls.get(impl_name)(metadata)
         if requires_cache is not None:
-            # Metadata is shared by operations in the same attention module. Keep
-            # the override local so creating another operation cannot change the
-            # requirements of one that has already been constructed.
             instance._requires_cache_override = requires_cache
         return instance
 
     @classmethod
     def list_implementations(cls) -> list[str]:
-        """Return the names of all registered operation implementations.
-
-        Returns:
-            A list of registered implementation names. Multiple entries may
-            point to the same class when that class declares aliases via
-            :meth:`BaseOperation.get_impl_name`.
-        """
+        """Return all registered operation implementation names."""
         return list(cls._registry.keys())

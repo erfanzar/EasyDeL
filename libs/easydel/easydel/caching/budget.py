@@ -1,4 +1,4 @@
-"""Import-safe page-pool sizing shared by homogeneous and mixed caches."""
+"""Import-safe page-pool sizing and sharded allocation helpers."""
 
 from __future__ import annotations
 
@@ -17,20 +17,7 @@ def cap_paged_cache_pages(
     data_parallel_size: int = 1,
     max_cache_tokens: int | None = None,
 ) -> int:
-    """Align a page pool to DP without exceeding an optional token ceiling.
-
-    Args:
-        num_pages: Available page count before alignment.
-        page_size: Tokens in each page.
-        data_parallel_size: Partitions of the page axis.
-        max_cache_tokens: Optional positive ceiling on total tokens.
-
-    Returns:
-        Positive, DP-aligned page count within the ceiling.
-
-    Raises:
-        ValueError: If dimensions are invalid or no aligned page fits.
-    """
+    """Align a page pool to ``data_parallel_size`` without exceeding ``max_cache_tokens``."""
     if page_size <= 0 or data_parallel_size <= 0:
         raise ValueError("page_size and data_parallel_size must be positive")
     pages = int(num_pages)
@@ -61,25 +48,7 @@ def compute_paged_cache_budget(
     num_pages_override: int | None = None,
     max_cache_tokens: int | None = None,
 ) -> PagedCacheBudget:
-    """Size a shared pool using the maximum physical-stage page footprint.
-
-    Args:
-        layer_page_bytes: Bytes occupied by one page in each layer, after
-            resolving its actual storage layout and dtype.
-        available_bytes: Effective HBM budget, required without an override.
-        page_size: Tokens per page.
-        data_parallel_size: Number of page-axis partitions.
-        stage_layer_groups: Optional physical-stage layer ownership groups.
-            Each iterable is consumed once, including generator groups.
-        num_pages_override: Optional explicitly requested page count.
-        max_cache_tokens: Optional positive total-token ceiling.
-
-    Returns:
-        Page count, maximum stage page footprint and busiest stage layer count.
-
-    Raises:
-        ValueError: If geometry is empty/invalid or no aligned pool fits.
-    """
+    """Size a shared page pool using the maximum physical-stage page footprint."""
     if not layer_page_bytes or any(int(size) <= 0 for size in layer_page_bytes.values()):
         raise ValueError("Per-layer page footprints must be nonempty and positive")
     groups = (
@@ -106,19 +75,11 @@ def compute_paged_cache_budget(
 
 
 _AGREEMENT_LOCK = threading.Lock()
-# (id(client), group) -> [client, {process_index: next round}]; holding the client keeps its id from being reused.
 _AGREEMENT_ROUNDS: dict[tuple[int, str], list[tp.Any]] = {}
 
 
 def mesh_process_indices(mesh: tp.Any) -> tuple[int, ...] | None:
-    """Return the sorted JAX process indices that own devices of ``mesh``.
-
-    Args:
-        mesh: A ``jax.sharding.Mesh``, or a wrapper exposing one as ``jax_mesh`` or ``mesh``.
-
-    Returns:
-        The process indices, or ``None`` when no device array can be found on ``mesh``.
-    """
+    """Return the sorted JAX process indices owning devices of ``mesh``, or ``None``."""
     import numpy as np
 
     for candidate in (mesh, getattr(mesh, "jax_mesh", None), getattr(mesh, "mesh", None)):
@@ -140,31 +101,7 @@ def min_across_processes(
     participants: tp.Iterable[int] | None = None,
     timeout_s: float = 1800.0,
 ) -> int:
-    """Return the minimum of ``value`` over the participating JAX processes.
-
-    Multi-controller runs size shared buffers such as paged KV pools from each host's own free HBM. After a real
-    checkpoint load the hosts' free memory (and its largest free block) differs slightly, so independently derived
-    page counts diverge, each host compiles a differently shaped step program, and the first collective step hangs
-    or halts the TPU. Agreeing on the minimum keeps the cache geometry identical on every host.
-
-    The values travel through the ``jax.distributed`` key-value store, so no device program runs. Every
-    participant must call this the same number of times in the same order, which holds for SPMD setup code: the
-    n-th call of each participant forms one round.
-
-    Args:
-        value: This process's value.
-        what: Description used in the log line.
-        participants: Process indices that share the buffer (for example :func:`mesh_process_indices` of its
-            mesh); ``None`` means every process. A process outside the set, or a set of one, keeps ``value``.
-        timeout_s: Seconds to wait for the other participants' values.
-
-    Returns:
-        The minimum over the participants (``value`` itself on a single process).
-
-    Raises:
-        RuntimeError: When a participant does not publish its value within ``timeout_s`` (chained to the key-value
-            store's error): the processes did not call this the same number of times in the same order.
-    """
+    """Return the minimum of ``value`` over participating JAX processes via the distributed KV store."""
     import jax
 
     count = int(jax.process_count())
@@ -179,7 +116,7 @@ def min_across_processes(
     logger = get_logger(__name__)
     try:
         from jax._src.distributed import global_state
-    except ImportError:  # private JAX module: without it no process can reach the key-value store
+    except ImportError:
         global_state = None
     client = getattr(global_state, "client", None)
     if client is None:
@@ -221,21 +158,7 @@ def sharded_tensor_bytes_per_device(
     spec: tp.Any,
     mesh: tp.Any = None,
 ) -> int:
-    """Return the per-device byte footprint of a sharded tensor.
-
-    Computes the full tensor size in bytes and divides by the product of mesh
-    axis sizes participating in ``spec`` after shape-divisibility sanitization
-    (matching the actual physical placement of the allocated buffer).
-
-    Args:
-        shape: Logical tensor shape.
-        dtype: JAX/NumPy dtype (or dtype-like).
-        spec: ``PartitionSpec`` describing the intended tensor sharding.
-        mesh: Target mesh (``jax.sharding.Mesh`` / ``SpxMesh`` / ``None``).
-
-    Returns:
-        Ceiling per-device bytes required for one shard of the tensor.
-    """
+    """Return the ceiling per-device byte footprint of a sharded tensor after divisibility sanitization."""
     import jax.numpy as jnp
 
     if not shape or any(int(d) <= 0 for d in shape):
@@ -264,24 +187,7 @@ def allocate_sharded_zeros(
     *,
     mesh: tp.Any = None,
 ) -> tp.Any:
-    """Allocate a zero-initialized array directly on its target sharding.
-
-    When a concrete mesh is active (or supplied), allocates directly via
-    ``jnp.zeros(..., device=NamedSharding(mesh, sanitized_spec))`` so large
-    recurrent or convolutional state buffers are created shard-by-shard across
-    devices instead of first materializing an unsharded full copy on device 0.
-    Falls back cleanly to ``with_sharding_constraint(jnp.zeros(...), spec)``
-    when no concrete mesh is bound or during abstract tracing.
-
-    Args:
-        shape: Target global array shape.
-        dtype: Target element dtype.
-        spec: ``PartitionSpec`` for the tensor.
-        mesh: Optional explicit mesh; defaults to the active stage mesh.
-
-    Returns:
-        Zero-initialized JAX array placed on the sanitized sharding.
-    """
+    """Allocate a zeroed array directly on its sanitized ``NamedSharding``, falling back to a sharding constraint."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding

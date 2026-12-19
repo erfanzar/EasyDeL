@@ -151,9 +151,7 @@ class RewardConfig(TrainingArguments):
     ):
         if self.activation_offloading:
             raise ValueError("`activation_offloading=True` is not supported by EasyDeL RewardTrainer.")
-        if self.dataset_num_proc is not None and (
-            isinstance(self.dataset_num_proc, bool) or self.dataset_num_proc <= 0
-        ):
+        if self.dataset_num_proc is not None and (isinstance(self.dataset_num_proc, bool) or self.dataset_num_proc <= 0):
             raise ValueError("`dataset_num_proc` must be positive when set.")
         if self.pad_to_multiple_of is not None and (
             isinstance(self.pad_to_multiple_of, bool) or self.pad_to_multiple_of <= 0

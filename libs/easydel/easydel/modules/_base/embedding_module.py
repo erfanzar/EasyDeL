@@ -12,49 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Generic base class for Embedding tasks.
-
-This module provides BaseEmbeddingModule, a generic, type-safe base class for
-creating embedding model wrappers that produce dense vector representations
-from input sequences. These embeddings are suitable for semantic search,
-retrieval-augmented generation, clustering, and similarity computation.
-
-Unlike sequence classification models, embedding models have no task-specific
-head — they pool the hidden states and optionally L2-normalize the result.
-
-Key Features:
-    - Generic typing with ModelT and ConfigT type parameters
-    - Configurable pooling strategies (last, first, mean, weighted_mean, max)
-    - Optional L2 normalization (standard for embedding models)
-    - Matryoshka truncation support for variable-dimension embeddings
-    - Convenience ``encode()`` method for tokenize-and-embed workflows
-    - Static similarity computation utilities
-
-Example:
-    Creating an embedding model::
-
-        from easydel.modules._base import BaseEmbeddingModule
-
-        class MyModelForEmbedding(
-            BaseEmbeddingModule[MyModel, MyConfig]
-        ):
-            _task_type = TaskType.EMBEDDING
-            _model_type = "my_model"
-            _config_class = MyConfig
-
-            def __init__(self, config, dtype=jnp.bfloat16, *, rngs):
-                super().__init__(
-                    config=config,
-                    base_model_class=MyModel,
-                    dtype=dtype,
-                    rngs=rngs,
-                    pooling_strategy="last",
-                )
-
-See Also:
-    - BaseTaskModule: Parent class with common task functionality
-    - BaseSequenceClassificationModule: Similar pattern with classification head
-"""
+"""Generic base class for Embedding tasks."""
 
 import jax
 import spectrax as spx
@@ -77,84 +35,36 @@ from ._base_task_module import BaseTaskModule, ConfigT, ModelT
 
 
 class BaseEmbeddingModule(BaseTaskModule[ModelT, ConfigT]):
-    """Generic base class for Embedding models.
+    """Generic base class for dense text embedding models with pooling, truncation, and L2 normalization."""
 
-    This class provides a fully-featured, type-safe base for creating embedding
-    model wrappers with support for:
-
-    - Generic typing (ModelT, ConfigT) for type safety
-    - Automatic model registration via class attributes
-    - Configurable pooling strategies (last, first, mean, weighted_mean, max)
-    - L2 normalization for cosine-similarity-ready embeddings
-    - Matryoshka (MRL) truncation for variable-dimension embeddings
-    - Convenience ``encode()`` method for raw text input
-
-    The embedding task produces a fixed-size vector for each input sequence by
-    pooling the transformer hidden states and optionally normalizing. No
-    task-specific learned head is required — the pooled hidden state IS the
-    embedding.
-
-    Example:
-        Basic usage::
-
-            model = Qwen2ForEmbedding.from_pretrained(...)
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-            embeddings = outputs.embeddings  # (batch_size, hidden_size)
-
-        Computing similarity::
-
-            sim = BaseEmbeddingModule.cosine_similarity(emb_a, emb_b)
-
-    Type Parameters:
-        ModelT: The base model type (must implement BaseModelProtocol).
-        ConfigT: The configuration type containing model hyperparameters.
-
-    Attributes:
-        _normalize_embeddings: Whether to L2-normalize output embeddings.
-        _embedding_dim: Optional truncation dimension for Matryoshka support.
-    """
+    _pooling_strategy: str = "last"
+    _normalize_embeddings: bool = True
+    _embedding_dim: int | None = None
 
     def __init__(
         self,
         config: ConfigT,
         base_model: ModelT | None = None,
         base_model_class: type[ModelT] | None = None,
-        base_model_name: str = "model",
+        base_model_name: str | None = None,
         dtype: jnp.dtype = jnp.bfloat16,
         param_dtype: jnp.dtype = jnp.bfloat16,
         precision: jax.lax.PrecisionLike = None,
         *,
         rngs: spx.Rngs,
-        pooling_strategy: str = "last",
+        pooling_strategy: str | None = None,
         router_aux_loss_coef: float | None = None,
-        normalize_embeddings: bool = True,
+        normalize_embeddings: bool | None = None,
         embedding_dim: int | None = None,
     ):
-        """Initialize the Embedding module.
+        """Initialize the embedding module with pooling, truncation, and L2 normalization settings."""
+        if pooling_strategy is None:
+            pooling_strategy = self._pooling_strategy
+        if normalize_embeddings is None:
+            normalize_embeddings = self._normalize_embeddings
+        if embedding_dim is None:
+            embedding_dim = self._embedding_dim
 
-        Creates an embedding model by wrapping a base transformer model with
-        pooling and optional normalization. No classification head is created.
-
-        Args:
-            config: Model configuration object. Must have ``hidden_size``
-                and optionally ``pad_token_id`` attributes.
-            base_model: Pre-instantiated base model instance.
-            base_model_class: Base model class to instantiate.
-            base_model_name: Attribute name for storing the base model.
-            dtype: Data type for computations.
-            param_dtype: Data type for parameters.
-            precision: JAX precision setting.
-            rngs: SpecTrax random number generators.
-            pooling_strategy: Strategy for pooling sequence representations.
-                One of ``"last"``, ``"first"``, ``"mean"``, ``"weighted_mean"``,
-                ``"max"``. Defaults to ``"last"`` (standard for decoder-only
-                models like GTE-Qwen2, E5-Mistral).
-            router_aux_loss_coef: Coefficient for MoE router auxiliary loss.
-            normalize_embeddings: Whether to L2-normalize output embeddings.
-                Defaults to ``True`` (standard for all modern embedding models).
-            embedding_dim: Optional truncation dimension for Matryoshka
-                (MRL) support. ``None`` means full ``hidden_size``.
-        """
         super().__init__(
             config=config,
             base_model=base_model,
@@ -183,28 +93,7 @@ class BaseEmbeddingModule(BaseTaskModule[ModelT, ConfigT]):
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
     ) -> EmbeddingOutput:
-        """Forward pass through the Embedding model.
-
-        Processes input through the base transformer, pools hidden states
-        to a single vector per sequence, optionally truncates to
-        ``embedding_dim``, and optionally L2-normalizes.
-
-        Args:
-            input_ids: Input token IDs ``(batch_size, sequence_length)``.
-            inputs_embeds: Pre-computed embeddings ``(batch_size, seq_len, hidden)``.
-            attention_mask: Binary mask ``(batch_size, sequence_length)``.
-            mask_info: Structured mask information for advanced attention.
-            position_ids: Position indices ``(batch_size, sequence_length)``.
-            mode: Runtime mode (train, eval, decode).
-            past_key_values: Cached KV states.
-            cache_metadata: Cache management metadata.
-            output_attentions: Include attention weights in output.
-            output_hidden_states: Include all layer hidden states in output.
-
-        Returns:
-            EmbeddingOutput with ``embeddings`` of shape
-            ``(batch_size, embedding_dim or hidden_size)``.
-        """
+        """Run the base model, pool hidden states, optionally truncate, and optionally L2-normalize."""
         outputs = self.base_model(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
@@ -242,27 +131,11 @@ class BaseEmbeddingModule(BaseTaskModule[ModelT, ConfigT]):
         )
 
     def get_task_head(self):
-        """Return ``None`` — embedding models have no learned task head.
-
-        Override of :meth:`BaseTaskModule.get_task_head`. Unlike
-        classification or causal-LM wrappers, the embedding wrapper
-        produces its output by pooling + L2-normalising the
-        transformer hidden states; there is no separate trainable
-        head module to surface here.
-
-        Returns:
-            ``None``.
-        """
+        """Return ``None`` — embedding models have no learned task head."""
         return None
 
     def get_lm_head(self):
-        """Embedding models do not produce vocabulary logits.
-
-        Raises:
-            NotImplementedError: Always — use
-                :meth:`forward` (or :meth:`encode`) to obtain the
-                pooled embedding instead of an LM head's logits.
-        """
+        """Raise NotImplementedError — embedding models have no LM head."""
         raise NotImplementedError("Embedding models do not have a language modeling head.")
 
     def encode(
@@ -274,36 +147,7 @@ class BaseEmbeddingModule(BaseTaskModule[ModelT, ConfigT]):
         normalize: bool | None = None,
         embedding_dim: int | None = None,
     ) -> Array:
-        """Encode texts into dense embedding vectors.
-
-        High-level convenience method that handles tokenization, batching,
-        forward pass, and concatenation. Accepts raw strings and returns
-        a single array of embeddings.
-
-        Args:
-            texts: Single text string or list of strings to encode.
-            tokenizer: Tokenizer instance. If ``None``, uses the tokenizer
-                stored in ``self.processing_class`` (set during loading).
-            max_length: Maximum sequence length for tokenization. If ``None``,
-                uses the model's configured ``max_position_embeddings``.
-            batch_size: Number of texts to process in each forward pass.
-            normalize: Override L2 normalization. If ``None``, uses the
-                model's configured ``_normalize_embeddings`` setting.
-            embedding_dim: Override Matryoshka truncation dimension.
-                If ``None``, uses the model's configured ``_embedding_dim``.
-
-        Returns:
-            Array of shape ``(num_texts, embedding_dim or hidden_size)``
-            containing the embedding vectors.
-
-        Raises:
-            ValueError: If no tokenizer is available.
-
-        Example:
-            >>> embeddings = model.encode(["Hello world", "How are you?"])
-            >>> embeddings.shape
-            (2, 1536)
-        """
+        """Tokenize, batch, and encode raw text strings into dense embeddings."""
         if isinstance(texts, str):
             texts = [texts]
 
@@ -353,16 +197,7 @@ class BaseEmbeddingModule(BaseTaskModule[ModelT, ConfigT]):
         a: Float[Array, "n dim"],
         b: Float[Array, "m dim"],
     ) -> Float[Array, "n m"]:
-        """Compute pairwise cosine similarity between two sets of embeddings.
-
-        Args:
-            a: First set of embeddings ``(n, dim)``.
-            b: Second set of embeddings ``(m, dim)``.
-
-        Returns:
-            Similarity matrix ``(n, m)`` where each entry ``[i, j]`` is the
-            cosine similarity between ``a[i]`` and ``b[j]``.
-        """
+        """Compute pairwise cosine similarity matrix ``(n, m)`` between two embedding sets."""
         a_norm = a / jnp.clip(jnp.linalg.norm(a, axis=-1, keepdims=True), min=1e-12)
         b_norm = b / jnp.clip(jnp.linalg.norm(b, axis=-1, keepdims=True), min=1e-12)
         return a_norm @ b_norm.T
@@ -372,15 +207,5 @@ class BaseEmbeddingModule(BaseTaskModule[ModelT, ConfigT]):
         a: Float[Array, "n dim"],
         b: Float[Array, "m dim"],
     ) -> Float[Array, "n m"]:
-        """Compute pairwise dot-product similarity between embeddings.
-
-        For L2-normalized embeddings, this is equivalent to cosine similarity.
-
-        Args:
-            a: First set of embeddings ``(n, dim)``.
-            b: Second set of embeddings ``(m, dim)``.
-
-        Returns:
-            Similarity matrix ``(n, m)``.
-        """
+        """Compute pairwise dot-product similarity matrix ``(n, m)`` between two embedding sets."""
         return a @ b.T

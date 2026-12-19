@@ -17,23 +17,18 @@
 from __future__ import annotations
 
 import collections.abc
-import concurrent.futures
 import inspect
 import math
 import typing as tp
 
-from easydel.trainers._shared.environment import AgenticEnvironment, StepResult
 from easydel.utils import Registry
 
-from ._base import build_environment, list_environments, register_environment
-from .harnesses import HarnessPreset
-from .prime_hub import (
-    PrimeHubEnvironments,
-    PrimeHubEnvSpec,
-    is_prime_hub_spec,
-    parse_prime_hub_shorthand,
-)
-from .runtime import ContainerConfig, KiriRuntime, SandboxPool
+if tp.TYPE_CHECKING:
+    from easydel.trainers._shared.environment import AgenticEnvironment, StepResult
+
+    from .harnesses import HarnessPreset
+    from .prime_hub import PrimeHubEnvironments, PrimeHubEnvSpec
+    from .runtime import ContainerConfig, KiriRuntime, SandboxPool
 
 
 def _extract_text(value: tp.Any) -> str:
@@ -43,33 +38,25 @@ def _extract_text(value: tp.Any) -> str:
     if isinstance(value, str):
         return value
     if isinstance(value, collections.abc.Mapping):
-        if "content" in value:
-            return _extract_text(value["content"])
-        if "text" in value:
-            return _extract_text(value["text"])
+        for key in ("content", "text"):
+            if key in value:
+                return _extract_text(value[key])
         return str(value)
     if isinstance(value, (list, tuple)):
-        parts: list[str] = []
-        for item in value:
-            part = _extract_text(item)
-            if part:
-                parts.append(part)
-        return "\n".join(parts)
+        return "\n".join(part for item in value if (part := _extract_text(item)))
     return str(value)
 
 
 def _as_column(val: tp.Any, n: int) -> list[tp.Any] | None:
-    """Return ``val`` as an ``n``-element list if it represents a per-sample column (including numpy arrays)."""
+    """Return ``val`` as an ``n``-element list if it represents a per-sample column."""
     if val is None or isinstance(val, (str, bytes, collections.abc.Mapping)):
         return None
     if isinstance(val, (list, tuple)):
         return list(val) if len(val) == n else None
-    if hasattr(val, "tolist") and hasattr(val, "shape"):
-        shape = getattr(val, "shape", ())
-        if isinstance(shape, tuple) and len(shape) >= 1 and shape[0] == n:
-            return list(val.tolist())
-        return None
     if hasattr(val, "tolist"):
+        if hasattr(val, "shape"):
+            shape = getattr(val, "shape", ())
+            return list(val.tolist()) if isinstance(shape, tuple) and len(shape) >= 1 and shape[0] == n else None
         converted = val.tolist()
         if isinstance(converted, list) and len(converted) == n:
             return converted
@@ -89,33 +76,43 @@ def _row_prompt(row: collections.abc.Mapping[str, tp.Any]) -> str:
 
 
 def _filter_ctor_kwargs(cls: type, kwargs: collections.abc.Mapping[str, tp.Any]) -> dict[str, tp.Any]:
-    sig = inspect.signature(cls.__init__)
-    params = sig.parameters
+    params = inspect.signature(cls.__init__).parameters
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
         return dict(kwargs)
-    allowed = set(params.keys()) - {"self"}
-    return {k: v for k, v in kwargs.items() if k in allowed}
+    return {k: v for k, v in kwargs.items() if k in params and k != "self"}
+
+
+def _resolve_prime_hub(spec: tp.Any) -> PrimeHubEnvironments | None:
+    from .prime_hub import PrimeHubEnvironments, is_prime_hub_spec, parse_prime_hub_shorthand
+
+    if isinstance(spec, PrimeHubEnvironments):
+        return spec
+    if isinstance(spec, str) and parse_prime_hub_shorthand(spec) is not None:
+        return PrimeHubEnvironments.from_config(spec)
+    if (
+        isinstance(spec, collections.abc.Mapping)
+        and is_prime_hub_spec(spec)
+        and ("envs" in spec or "prime_hub_envs" in spec)
+    ):
+        return PrimeHubEnvironments.from_config(spec)
+    return None
 
 
 class AutoEnvironment:
-    """Hugging Face-style factory for EasyDeL RL environments.
-
-    Provides plug-and-play environment resolution from a registered name, a
-    configuration mapping, a :class:`HarnessPreset`, or a raw dataset row::
-
-        env = AutoEnvironment.from_task(row, backend="kiri", runtime=pool)
-        env = AutoEnvironment.from_name("code_judge", stdin_tests=tests)
-        factory = AutoEnvironment.as_factory("auto", runtime=pool)
-    """
+    """Hugging Face-style factory for EasyDeL RL environments."""
 
     @staticmethod
     def list() -> list[str]:
         """Return all registered environment names."""
+        from ._base import list_environments
+
         return list_environments()
 
     @staticmethod
     def register(name: str | collections.abc.Sequence[str]):
         """Decorator registering a custom :class:`AgenticEnvironment` subclass."""
+        from ._base import register_environment
+
         return register_environment(name)
 
     @classmethod
@@ -153,17 +150,18 @@ class AutoEnvironment:
         **kwargs: tp.Any,
     ) -> AgenticEnvironment:
         """Instantiate an environment from a registered name, dict spec, Prime Hub spec, or :class:`HarnessPreset`."""
+        from ._base import _ensure_environments_registered, build_environment
+        from .harnesses import HarnessPreset
+        from .prime_hub import PrimeHubEnvSpec
+
+        _ensure_environments_registered()
         if isinstance(name, HarnessPreset):
             return build_environment("harness", harness=name, **kwargs)
-        if isinstance(name, PrimeHubEnvironments):
-            return name.make_environment(**kwargs)
+        if (hub := _resolve_prime_hub(name)) is not None:
+            return hub.make_environment(**kwargs)
         if isinstance(name, PrimeHubEnvSpec):
             return build_environment("prime_hub", prime_env=name, **kwargs)
-        if isinstance(name, str) and parse_prime_hub_shorthand(name) is not None:
-            return PrimeHubEnvironments.from_config(name).make_environment(**kwargs)
         if isinstance(name, collections.abc.Mapping):
-            if is_prime_hub_spec(name) and ("envs" in name or "prime_hub_envs" in name):
-                return PrimeHubEnvironments.from_config(name).make_environment(**kwargs)
             return build_environment(name, **kwargs)
         env_cls = Registry.get_or_raise("environment", name)
         return env_cls(**_filter_ctor_kwargs(env_cls, kwargs))
@@ -182,45 +180,40 @@ class AutoEnvironment:
         container_config: ContainerConfig | None = None,
         **overrides: tp.Any,
     ) -> AgenticEnvironment:
-        """Build an environment directly from a dataset row or task dictionary.
+        """Build an environment directly from a dataset row or task dictionary."""
+        from ._base import _ensure_environments_registered
+        from .harnesses import HarnessPreset
+        from .prime_hub import PrimeHubEnvSpec
 
-        Automatically maps standard prompt columns (``prompt``,
-        ``problem_statement``, ``task_prompt``, ``question``) and filters row
-        keys against the target environment's constructor signature.
-        """
+        _ensure_environments_registered()
         merged: dict[str, tp.Any] = dict(task)
         prompt = _row_prompt(task)
         if prompt:
-            if not isinstance(merged.get("prompt"), (str, list)):
-                merged["prompt"] = prompt
-            if not isinstance(merged.get("problem_statement"), str):
-                merged["problem_statement"] = prompt
-            if not isinstance(merged.get("task_prompt"), str):
-                merged["task_prompt"] = prompt
-
-        if runtime is not None:
-            merged["runtime"] = runtime
-        if backend is not None:
-            merged["backend"] = backend
-        if endpoint is not None:
-            merged["endpoint"] = endpoint
-        if container_config is not None:
-            merged["container_config"] = container_config
+            for key in ("problem_statement", "task_prompt"):
+                if not isinstance(merged.get(key), str):
+                    merged[key] = prompt
+        for key, val in (
+            ("runtime", runtime),
+            ("backend", backend),
+            ("endpoint", endpoint),
+            ("container_config", container_config),
+        ):
+            if val is not None:
+                merged[key] = val
         merged.update(overrides)
 
-        if isinstance(environment, PrimeHubEnvironments):
-            return environment.make_environment(merged)
+        if (hub := _resolve_prime_hub(environment)) is not None:
+            if prompt and not isinstance(merged.get("prompt"), (str, list)):
+                merged["prompt"] = prompt
+            return hub.make_environment(merged)
+
         if isinstance(environment, PrimeHubEnvSpec):
             env_name = "prime_hub"
             merged.setdefault("prime_env", environment)
-        elif isinstance(environment, str) and parse_prime_hub_shorthand(environment) is not None:
-            return PrimeHubEnvironments.from_config(environment).make_environment(merged)
         elif isinstance(environment, HarnessPreset):
             env_name = "harness"
             merged.setdefault("harness", environment)
         elif isinstance(environment, collections.abc.Mapping):
-            if is_prime_hub_spec(environment) and ("envs" in environment or "prime_hub_envs" in environment):
-                return PrimeHubEnvironments.from_config(environment).make_environment(merged)
             spec_copy = dict(environment)
             env_name = str(spec_copy.pop("name", None) or spec_copy.pop("type", None) or cls.infer_name(merged))
             merged = {**spec_copy, **merged}
@@ -229,9 +222,13 @@ class AutoEnvironment:
         else:
             env_name = cls.infer_name(merged)
 
+        if prompt:
+            allowed_prompt_types: tuple[type, ...] = (str, list) if env_name == "prime_hub" else (str,)
+            if not isinstance(merged.get("prompt"), allowed_prompt_types):
+                merged["prompt"] = prompt
+
         env_cls = Registry.get_or_raise("environment", env_name)
-        filtered = _filter_ctor_kwargs(env_cls, merged)
-        return env_cls(**filtered)
+        return env_cls(**_filter_ctor_kwargs(env_cls, merged))
 
     @classmethod
     def from_dataset(
@@ -270,33 +267,25 @@ class AutoEnvironment:
         container_config: ContainerConfig | None = None,
         **defaults: tp.Any,
     ) -> tp.Callable[..., AgenticEnvironment]:
-        """Create a trainer-compatible ``environment_factory(**task_or_empty)``.
+        """Create a trainer-compatible ``environment_factory(**task_or_empty)`` (precedence: defaults < task < kwargs)."""
+        from ._base import _ensure_environments_registered
+        from .prime_hub import PrimeHubEnvironments, PrimeHubEnvSpec
 
-        Factory ``defaults`` apply only when not overridden by per-call ``task`` keys or ``kwargs``
-        (precedence: ``defaults < task < kwargs``).
-        """
-        if isinstance(environment, PrimeHubEnvironments):
-            return environment.as_factory(**defaults)
+        _ensure_environments_registered()
+        if (hub := _resolve_prime_hub(environment)) is not None:
+            return hub.as_factory(**defaults)
         if isinstance(environment, PrimeHubEnvSpec):
             return PrimeHubEnvironments(environment).as_factory(**defaults)
-        if isinstance(environment, str) and parse_prime_hub_shorthand(environment) is not None:
-            return PrimeHubEnvironments.from_config(environment).as_factory(**defaults)
-        if (
-            isinstance(environment, collections.abc.Mapping)
-            and is_prime_hub_spec(environment)
-            and ("envs" in environment or "prime_hub_envs" in environment)
-        ):
-            return PrimeHubEnvironments.from_config(environment).as_factory(**defaults)
 
         base_defaults: dict[str, tp.Any] = {
             **{
                 k: v
-                for k, v in {
-                    "runtime": runtime,
-                    "backend": backend,
-                    "endpoint": endpoint,
-                    "container_config": container_config,
-                }.items()
+                for k, v in (
+                    ("runtime", runtime),
+                    ("backend", backend),
+                    ("endpoint", endpoint),
+                    ("container_config", container_config),
+                )
                 if v is not None
             },
             **defaults,
@@ -305,10 +294,7 @@ class AutoEnvironment:
         def _factory(task: collections.abc.Mapping[str, tp.Any] | None = None, **kwargs: tp.Any) -> AgenticEnvironment:
             combined_task = {**base_defaults, **(task or {}), **kwargs}
             if environment == "auto" or task or kwargs:
-                return cls.from_task(
-                    combined_task,
-                    environment=None if environment == "auto" else environment,
-                )
+                return cls.from_task(combined_task, environment=None if environment == "auto" else environment)
             return cls.from_name(environment, **base_defaults)
 
         if isinstance(environment, str):
@@ -325,44 +311,18 @@ class AutoEnvironment:
 
 
 def is_unscorable(result: StepResult) -> bool:
-    """Whether ``result`` carries no usable reward.
-
-    Environments flag a sample unscorable with ``info["discard"] = True`` when the grader itself failed
-    (sandbox/infra error, judge failure). Results with ``info["env_error"] = True`` are treated the same way.
-    """
+    """Whether ``result`` carries no usable reward (``info["discard"]`` or ``info["env_error"]``)."""
     info = result.info or {}
     return bool(info.get("discard") or info.get("env_error"))
 
 
-def _grade_single_turn(env: AgenticEnvironment, completion: str) -> StepResult | None:
-    """Grade one completion terminally, isolating per-sample exceptions into ``None`` (unscorable)."""
+def _grade_single_turn(item: tuple[AgenticEnvironment, str]) -> StepResult | None:
+    env, completion = item
     try:
         grader = getattr(env, "grade_single_turn", None)
-        if callable(grader):
-            return grader(completion)
-        return env.step(completion)
+        return grader(completion) if callable(grader) else env.step(completion)
     except Exception:
         return None
-
-
-def _grade_single_turn_batch(
-    envs: collections.abc.Sequence[AgenticEnvironment],
-    completions: collections.abc.Sequence[str],
-    *,
-    max_workers: int,
-) -> list[StepResult | None]:
-    if len(envs) <= 1:
-        return [_grade_single_turn(e, c) for e, c in zip(envs, completions, strict=True)]
-    workers = min(max(1, max_workers), len(envs))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="edenv-grade") as pool:
-        futs = [pool.submit(_grade_single_turn, e, c) for e, c in zip(envs, completions, strict=True)]
-        results: list[StepResult | None] = []
-        for f in futs:
-            try:
-                results.append(f.result())
-            except Exception:
-                results.append(None)
-        return results
 
 
 def make_environment_reward_fn(
@@ -376,21 +336,9 @@ def make_environment_reward_fn(
 ) -> tp.Callable[..., list[float | None]]:
     """Build a GRPO/AsyncGRPO-compatible ``reward_funcs`` callable for environments.
 
-    If the trainer already stepped environments during rollout and attached
-    ``environment_rewards`` in ``kwargs``, those rewards are returned directly
-    with zero duplicate execution. Otherwise (single-turn RLVR / code / math),
-    completions are graded concurrently via :class:`AutoEnvironment` in ``max_workers``
-    threads. Every completion is graded terminally: environments exposing
-    ``grade_single_turn`` (e.g. ``python_tir``) grade the final answer without
-    executing code blocks.
-
-    A ``None`` entry means the sample is unscorable (its environment failed to
-    reset, or the grader reported ``info["discard"]``/``info["env_error"]``);
-    trainers must drop such samples rather than treat them as reward 0.
-
-    The returned callable carries ``discard_unscorable = True``. Group-relative trainers use that marker to
-    opt this reward function into dropping a group when one of its samples scores ``None``; reward functions
-    without the marker keep NaN-aware handling of missing rewards.
+    Reuses precomputed ``environment_rewards`` when provided; otherwise grades single-turn completions
+    concurrently via :class:`AutoEnvironment`. Unscorable samples return ``None``, and the callable
+    carries ``discard_unscorable = True``.
     """
 
     def _reward_fn(
@@ -401,14 +349,9 @@ def make_environment_reward_fn(
         **kwargs: tp.Any,
     ) -> list[float | None]:
         if environment_rewards is not None:
-            out_rewards: list[float | None] = []
-            for r in environment_rewards:
-                if r is None:
-                    out_rewards.append(None)
-                else:
-                    val = float(r)
-                    out_rewards.append(val if math.isfinite(val) else None)
-            return out_rewards
+            return [
+                None if r is None else (val if math.isfinite(val := float(r)) else None) for r in environment_rewards
+            ]
         if completions is None:
             return []
 
@@ -418,24 +361,19 @@ def make_environment_reward_fn(
             return []
 
         columns: dict[str, list[tp.Any]] = {}
-        batch_payload = kwargs.get("batch")
-        if isinstance(batch_payload, collections.abc.Mapping):
-            for key, val in batch_payload.items():
-                col = _as_column(val, n)
-                if col is not None:
+        sources = (
+            (kwargs.get("batch"), {k: v for k, v in kwargs.items() if k != "batch"})
+            if isinstance(kwargs.get("batch"), collections.abc.Mapping)
+            else (kwargs,)
+        )
+        for src in sources:
+            for key, val in src.items():
+                if (col := _as_column(val, n)) is not None:
                     columns[key] = col
-        for key, val in kwargs.items():
-            if key == "batch":
-                continue
-            col = _as_column(val, n)
-            if col is not None:
-                columns[key] = col
 
         envs: list[AgenticEnvironment | None] = []
         for idx in range(n):
-            row: dict[str, tp.Any] = dict(defaults)
-            for key, col in columns.items():
-                row[key] = col[idx]
+            row: dict[str, tp.Any] = {**defaults, **{key: col[idx] for key, col in columns.items()}}
             if prompts is not None and idx < len(prompts):
                 row["prompt"] = _extract_text(prompts[idx])
             try:
@@ -452,8 +390,7 @@ def make_environment_reward_fn(
             envs.append(env)
 
         try:
-            active_envs: list[AgenticEnvironment] = []
-            active_comps: list[str] = []
+            active_items: list[tuple[AgenticEnvironment, str]] = []
             active_indices: list[int] = []
             for idx, (env, comp) in enumerate(zip(envs, comp_texts, strict=True)):
                 if env is None:
@@ -463,19 +400,22 @@ def make_environment_reward_fn(
                 except Exception:
                     continue
                 if not reset_res.info.get("env_error"):
-                    active_envs.append(env)
-                    active_comps.append(comp)
+                    active_items.append((env, comp))
                     active_indices.append(idx)
-            # A sample whose environment could not be constructed, reset, or graded is unscorable: ``None``, never 0.0.
             scores: list[float | None] = [None] * n
-            if active_envs:
-                results = _grade_single_turn_batch(active_envs, active_comps, max_workers=max_workers)
+            if active_items:
+                from ._base import _map_threads
+
+                results = _map_threads(
+                    _grade_single_turn,
+                    active_items,
+                    max_workers=max_workers,
+                    prefix="edenv-grade",
+                    default_on_error=None,
+                )
                 for idx, res in zip(active_indices, results, strict=True):
-                    if res is None or is_unscorable(res):
-                        scores[idx] = None
-                    else:
-                        val = float(res.reward)
-                        scores[idx] = val if math.isfinite(val) else None
+                    if res is not None and not is_unscorable(res) and math.isfinite(val := float(res.reward)):
+                        scores[idx] = val
             return scores
         finally:
             for env in envs:

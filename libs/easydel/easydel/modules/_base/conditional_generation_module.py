@@ -12,51 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Generic base class for Conditional Generation tasks.
-
-This module provides BaseConditionalGenerationModule for encoder-decoder
-models like T5, BART, as well as vision-language models like LLaVA.
-
-Conditional generation models generate output sequences conditioned on
-input sequences, which can include:
-    - Text-to-text: Translation, summarization (T5, BART)
-    - Image-to-text: Image captioning, VQA (LLaVA, BLIP)
-    - Speech-to-text: Transcription (Whisper)
-
-Key Features:
-    - Support for encoder-decoder architectures
-    - Support for vision-language models
-    - Configurable LM head with optional weight tying
-    - Logit capping for training stability
-    - Automatic registration with EasyDeL factory system
-
-Example:
-    Creating a conditional generation model:
-
-    ```python
-    class T5ForConditionalGeneration(
-        BaseConditionalGenerationModule[T5Model, T5Config]
-    ):
-        _task_type = TaskType.SEQ_2_SEQ_LM
-        _model_type = "t5"
-        _config_class = T5Config
-
-        def __init__(self, config, dtype=jnp.bfloat16, *, rngs):
-            super().__init__(
-                config=config,
-                base_model_class=T5Model,
-                base_model_name="model",
-                dtype=dtype,
-                rngs=rngs,
-                tie_word_embeddings=True,
-            )
-    ```
-
-See Also:
-    - BaseTaskModule: Parent class with common functionality
-    - BaseVisionLanguageModule: Specialized subclass for VLMs
-    - easydel.infra.modeling_outputs.Seq2SeqLMOutput: Output dataclass
-"""
+"""Generic base class for Conditional Generation (Seq2Seq / VLM) tasks."""
 
 from collections.abc import Callable
 
@@ -83,50 +39,7 @@ from ._base_task_module import BaseTaskModule, ConfigT, ModelT
 
 
 class BaseConditionalGenerationModule(BaseTaskModule[ModelT, ConfigT]):
-    """Generic base class for Conditional Generation (Seq2Seq).
-
-    This class supports both encoder-decoder models (T5, BART) and
-    vision-language models (LLaVA, Qwen2-VL). It provides the common
-    infrastructure for models that generate output sequences conditioned
-    on input sequences.
-
-    The model consists of:
-        - Base model: Encoder-decoder or VLM that processes inputs
-        - LM head: Projects hidden states to vocabulary logits
-
-    Example:
-        Explicit subclassing:
-
-        ```python
-        class LlavaForConditionalGeneration(
-            BaseConditionalGenerationModule[LlavaModel, LlavaConfig]
-        ):
-            _task_type = TaskType.SEQ_2_SEQ_LM
-            _model_type = "llava"
-            _config_class = LlavaConfig
-
-            def __init__(self, config, dtype=jnp.bfloat16, *, rngs):
-                super().__init__(
-                    config=config,
-                    base_model_class=LlavaModel,
-                    base_model_name="model",
-                    dtype=dtype,
-                    rngs=rngs,
-                    tie_word_embeddings=config.tie_word_embeddings,
-                )
-        ```
-
-    Type Parameters:
-        ModelT: The base model type (encoder-decoder or vision-language).
-            Must implement forward with appropriate inputs and return
-            an object with last_hidden_state.
-        ConfigT: The configuration type. Must have vocab_size and either
-            hidden_size or get_text_config() method.
-
-    Attributes:
-        lm_head (ColumnParallelLinear): The language modeling head that
-            projects hidden states to vocabulary logits.
-    """
+    """Generic base class for encoder-decoder and multimodal conditional-generation models."""
 
     def __init__(
         self,
@@ -148,64 +61,7 @@ class BaseConditionalGenerationModule(BaseTaskModule[ModelT, ConfigT]):
         create_lm_head: bool = True,
         router_aux_loss_coef: float | None = None,
     ):
-        """Initialize the Conditional Generation module.
-
-        Sets up the base model and language modeling head for sequence-to-sequence
-        or conditional generation tasks.
-
-        Args:
-            config: Model configuration. Must have:
-                - vocab_size: Size of the vocabulary
-                - hidden_size or get_text_config().hidden_size: Hidden dimension
-                Can also have optional attributes like tie_word_embeddings,
-                gradient_checkpointing, etc.
-            base_model: Pre-instantiated base model. If provided,
-                base_model_class is ignored.
-            base_model_class: Model class to instantiate. Required if
-                base_model is not provided.
-            base_model_name: Attribute name for storing the base model.
-                Defaults to "model".
-            dtype: Data type for computations. Defaults to jnp.bfloat16.
-            param_dtype: Data type for parameters. Defaults to jnp.bfloat16.
-            precision: JAX precision setting for matrix operations.
-            rngs: spectrax random number generators.
-            tie_word_embeddings: Whether to share weights between input
-                embeddings and LM head. Reduces parameters and can improve
-                generalization. Defaults to False.
-            logit_cap: Maximum absolute value for logits. If set, logits
-                are clipped to [-logit_cap, logit_cap]. Useful for training
-                stability. Defaults to None (no capping).
-            lm_head_name: Attribute name for the LM head. Defaults to "lm_head".
-            lm_head_bias: Whether to use bias in the LM head. Defaults to False.
-            lm_head_kernel_init: Custom kernel initializer for the LM head.
-            lm_head_class: Class to use for the LM head. Defaults to
-                ColumnParallelLinear for tensor parallelism support.
-            create_lm_head: Whether to create a new LM head. Set to False if
-                the base model already has an LM head. Defaults to True.
-            router_aux_loss_coef: Coefficient for the MoE router auxiliary loss.
-                Forwarded to :class:`BaseTaskModule` so that
-                :meth:`compute_router_aux_loss` returns the weighted router loss
-                for MoE base models. None disables aux loss. Defaults to None.
-
-        Example:
-            ```python
-            # Encoder-decoder model with weight tying
-            model = BaseConditionalGenerationModule(
-                config=t5_config,
-                base_model_class=T5Model,
-                tie_word_embeddings=True,
-                rngs=spx.Rngs(0),
-            )
-
-            # VLM without creating new LM head (using base model's head)
-            model = BaseConditionalGenerationModule(
-                config=llava_config,
-                base_model_class=LlavaModel,
-                create_lm_head=False,
-                rngs=spx.Rngs(0),
-            )
-            ```
-        """
+        """Initialize the conditional-generation module and optional LM head on the final PP stage."""
         super().__init__(
             config=config,
             base_model=base_model,
@@ -235,20 +91,7 @@ class BaseConditionalGenerationModule(BaseTaskModule[ModelT, ConfigT]):
             text_config = config.get_text_config()
 
             def _build_lm_head():
-                """Construct the LM head module on the current PP/sharding stage.
-
-                Closure factory used by
-                :meth:`_create_task_head_on_last_stage` to defer instantiation
-                until the final decoder stage's mesh context is active.
-                Captures the enclosing ``head_block``, the text-side config
-                dimensions, dtypes, bias flag, kernel initializer,
-                precision, and ``rngs`` from the surrounding ``__init__``
-                scope.
-
-                Returns:
-                    spx.Module: A freshly built LM head projecting
-                    ``text_config.hidden_size`` to ``text_config.vocab_size``.
-                """
+                """Construct the LM head module on the active PP/sharding stage."""
                 return head_block(
                     text_config.hidden_size,
                     text_config.vocab_size,
@@ -286,66 +129,7 @@ class BaseConditionalGenerationModule(BaseTaskModule[ModelT, ConfigT]):
         output_hidden_states: bool | None = None,
         **kwargs,
     ) -> Seq2SeqLMOutput:
-        """Forward pass for conditional generation.
-
-        Processes inputs through the encoder-decoder or VLM architecture and
-        produces output logits for next token prediction.
-
-        Args:
-            input_ids: Input token IDs of shape (batch_size, seq_len). For
-                encoder-decoder models, these are encoder inputs. For VLMs,
-                these may contain image placeholder tokens.
-            inputs_embeds: Pre-computed input embeddings of shape
-                (batch_size, seq_len, hidden_dim). Alternative to input_ids.
-            attention_mask: Mask of shape (batch_size, seq_len) where 1 indicates
-                valid positions and 0 indicates padding.
-            mask_info: Structured mask information for advanced attention patterns.
-            position_ids: Position indices for positional embeddings.
-            decoder_input_ids: Decoder input token IDs for encoder-decoder models.
-                Shape: (batch_size, decoder_seq_len).
-            decoder_attention_mask: Decoder attention mask for encoder-decoder models.
-            pixel_values: Image inputs for vision-language models. Shape:
-                (batch_size, channels, height, width).
-            mode: Runtime mode affecting computation (train, prefill, decode).
-            past_key_values: Cached key-value states for efficient generation.
-            cache_metadata: Metadata for cache operations.
-            apply_lm_head: Whether to apply the LM head and return logits.
-                Set to False to get hidden states only. Defaults to True.
-            output_attentions: Whether to return attention weights.
-            output_hidden_states: Whether to return all hidden states.
-            **kwargs: Additional model-specific arguments passed to base model.
-
-        Returns:
-            Seq2SeqLMOutput containing:
-                - logits: Vocabulary logits of shape (batch, seq_len, vocab_size)
-                  if apply_lm_head=True, else None.
-                - past_key_values: Updated KV cache for generation.
-                - decoder_hidden_states: Decoder hidden states if requested.
-                - decoder_attentions: Decoder attention weights if requested.
-                - cross_attentions: Cross-attention weights if applicable.
-                - encoder_last_hidden_state: Final encoder hidden states.
-                - encoder_hidden_states: All encoder hidden states if requested.
-                - encoder_attentions: Encoder attention weights if requested.
-
-        Example:
-            ```python
-            # Training forward pass
-            outputs = model(
-                input_ids=encoder_input_ids,
-                decoder_input_ids=decoder_input_ids,
-                attention_mask=encoder_attention_mask,
-            )
-            loss = cross_entropy(outputs.logits, labels)
-
-            # Generation with caching
-            outputs = model(
-                input_ids=input_ids,
-                past_key_values=cache,
-                mode=MODE_DECODE,
-            )
-            next_token = sample(outputs.logits[:, -1])
-            ```
-        """
+        """Run the base encoder-decoder/VLM model and optionally project vocabulary logits."""
         # Forward through base model
         # The base model handles encoder-decoder or vision-language logic
         outputs = self.base_model(
@@ -390,15 +174,7 @@ class BaseConditionalGenerationModule(BaseTaskModule[ModelT, ConfigT]):
         )
 
     def get_task_head(self):
-        """Return the language modeling head.
-
-        Returns:
-            The LM head module that projects hidden states to vocabulary logits.
-
-        Raises:
-            AttributeError: If no LM head is found with the configured name
-                and the base model doesn't have a get_lm_head method.
-        """
+        """Return the LM head module from this wrapper or its base model."""
         if hasattr(self, self._lm_head_name):
             return getattr(self, self._lm_head_name)
         if hasattr(self.base_model, "get_lm_head"):
@@ -407,28 +183,11 @@ class BaseConditionalGenerationModule(BaseTaskModule[ModelT, ConfigT]):
         raise AttributeError(f"{self.__class__.__name__} has no LM head named '{self._lm_head_name}'.")
 
     def get_lm_head(self):
-        """Return the language modeling head.
-
-        Alias for get_task_head() for API compatibility.
-
-        Returns:
-            The LM head module.
-        """
+        """Alias for :meth:`get_task_head`."""
         return self.get_task_head()
 
     def get_encoder(self):
-        """Return the encoder component if applicable.
-
-        For encoder-decoder models, returns the encoder that processes
-        input sequences. For decoder-only models used in conditional
-        generation, raises NotImplementedError.
-
-        Returns:
-            The encoder module for encoder-decoder architectures.
-
-        Raises:
-            NotImplementedError: If the model doesn't have an encoder.
-        """
+        """Return the encoder component if the base model defines one."""
         if hasattr(self.base_model, "get_encoder"):
             return self.base_model.get_encoder()
         raise NotImplementedError("This model does not have an encoder.")

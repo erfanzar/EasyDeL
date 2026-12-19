@@ -12,26 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Generic model-declared per-token side inputs (light module, no JAX / model imports).
-
-Some models need extra per-token arrays that only the host can build (n-gram hash ids, rows gathered from host-resident
-tables, image token types). eSurge knows nothing about them: a model opts in through optional class hooks that eSurge
-reads with ``getattr`` (every other model is untouched):
-
-* ``esurge_side_input_specs(model) -> dict[str, SideInputSpec]``: name, per-token shape and dtype of every array the
-  model's forward takes as a keyword argument ``[1, T, *per_token_shape]``. Static for a loaded model; an empty dict
-  means "no side inputs".
-* ``esurge_side_input_provider(model, tokenizer_state) -> SideInputProvider``: host builder of those arrays for one
-  step (see :class:`SideInputProvider`).
-* ``esurge_prepare_tokenizer(model, tokenizer) -> tokenizer_state | None``: optional tokenizer-derived state the
-  provider needs (validated against the config at engine start).
-* ``esurge_requires_token_types = True``: the model takes image-span ``token_types`` and eSurge pre-merges image
-  embeddings through the ``prefill_embeds`` channel. eSurge itself adds the ``token_types`` side input (int32, ``-1``
-  for text) and fills it from each request's prompt token types; the model does not declare it.
-
-Model hooks are looked up on ``type(model)`` and called with the model first, so they are ordinary methods (see
-:class:`easydel.layers.engram.EngramModelMixin` for an implementation).
-"""
+"""Model-declared per-token side inputs (lightweight host module, no JAX imports)."""
 
 from __future__ import annotations
 
@@ -41,26 +22,19 @@ import numpy as np
 
 from easydel.infra.side_inputs import SideInputProvider, SideInputSpec, SideInputWindow
 
-#: Side input eSurge adds for token-type VLMs: per-token image token type (``-1`` text, ``>= 0`` image span).
 TOKEN_TYPES = "token_types"
 _TOKEN_TYPES_SPEC = SideInputSpec((), np.int32, -1)
-#: Side input eSurge adds for models setting ``esurge_requires_tokens_to_end``: ``num_tokens - 1 - position`` per
-#: token (``0`` for a request's last known token, negative for speculative drafts, ``-1`` when the length is unknown).
-#: Padding rows carry a large value so they never count as close to the end.
 TOKENS_TO_END = "tokens_to_end"
 _TOKENS_TO_END_SPEC = SideInputSpec((), np.int32, 2**30)
 
 
 def _declared_specs(model: tp.Any) -> dict[str, SideInputSpec]:
-    """Specs from the model's own ``esurge_side_input_specs`` hook (empty without it)."""
     hook = getattr(type(model), "esurge_side_input_specs", None)
-    if hook is None:
-        return {}
-    return dict(hook(model) or {})
+    return dict(hook(model) or {}) if hook is not None else {}
 
 
 def model_side_input_specs(model: tp.Any) -> dict[str, SideInputSpec]:
-    """Every side input the model's forward takes: its declared specs plus ``token_types`` for token-type VLMs."""
+    """Return every side input ``model`` requires (declared + implicit token_types / tokens_to_end)."""
     specs = _declared_specs(model)
     if model_needs_token_types(model):
         specs.setdefault(TOKEN_TYPES, _TOKEN_TYPES_SPEC)
@@ -70,67 +44,61 @@ def model_side_input_specs(model: tp.Any) -> dict[str, SideInputSpec]:
 
 
 def model_has_side_inputs(model: tp.Any) -> bool:
-    """Whether ``model`` needs per-token side inputs every step."""
     return bool(model_side_input_specs(model))
 
 
-class TokenTypesSideInputProvider:
-    """Adds ``token_types`` (from each request's prompt token types) to an optional model provider's arrays."""
+class _WindowedSideInputWrapper:
+    """Base wrapper appending one per-window int32 side input to an optional inner provider."""
+
+    _NAME: str
+    _SPEC: SideInputSpec
 
     def __init__(self, inner: SideInputProvider | None = None) -> None:
-        """Wrap the model's own provider (``None`` when the model declares no side inputs of its own)."""
         self.inner = inner
 
+    def _fill_window(self, arr: np.ndarray, off: int, window: SideInputWindow, start: int, end: int) -> None:
+        raise NotImplementedError
+
     def build(self, windows: tp.Sequence[SideInputWindow], num_tokens: int) -> dict[str, np.ndarray]:
-        """The inner provider's arrays plus ``token_types [num_tokens]`` (``-1`` past each prompt and in padding)."""
         out = {} if self.inner is None else dict(self.inner.build(windows, num_tokens))
-        types_out = np.full((int(num_tokens),), _TOKEN_TYPES_SPEC.fill, dtype=_TOKEN_TYPES_SPEC.dtype)
+        arr = np.full((int(num_tokens),), self._SPEC.fill, dtype=self._SPEC.dtype)
         off = 0
         for window in windows:
             start, end = int(window.start), int(window.end)
             if end <= start:
                 continue
-            types = window.token_types
-            if types is not None and start < types.shape[0]:
-                hi = min(end, int(types.shape[0]))
-                types_out[off : off + hi - start] = types[start:hi]
+            self._fill_window(arr, off, window, start, end)
             off += end - start
-        out[TOKEN_TYPES] = types_out
+        out[self._NAME] = arr
         return out
 
 
-class TokensToEndSideInputProvider:
-    """Adds ``tokens_to_end [num_tokens]`` (distance of each token from its request's last known token)."""
+class TokenTypesSideInputProvider(_WindowedSideInputWrapper):
+    """Appends ``token_types [num_tokens]`` (``-1`` past each prompt and in padding)."""
 
-    def __init__(self, inner: SideInputProvider | None = None) -> None:
-        """Wrap an optional provider whose arrays are passed through."""
-        self.inner = inner
+    _NAME = TOKEN_TYPES
+    _SPEC = _TOKEN_TYPES_SPEC
 
-    def build(self, windows: tp.Sequence[SideInputWindow], num_tokens: int) -> dict[str, np.ndarray]:
-        """The inner provider's arrays plus ``tokens_to_end`` (``-1`` where a window's length is unknown)."""
-        out = {} if self.inner is None else dict(self.inner.build(windows, num_tokens))
-        dist = np.full((int(num_tokens),), _TOKENS_TO_END_SPEC.fill, dtype=_TOKENS_TO_END_SPEC.dtype)
-        off = 0
-        for window in windows:
-            start, end = int(window.start), int(window.end)
-            if end <= start:
-                continue
-            known = int(window.num_tokens)
-            if known < 0:
-                dist[off : off + end - start] = -1
-            else:
-                dist[off : off + end - start] = known - 1 - np.arange(start, end, dtype=np.int64)
-            off += end - start
-        out[TOKENS_TO_END] = dist
-        return out
+    def _fill_window(self, arr: np.ndarray, off: int, window: SideInputWindow, start: int, end: int) -> None:
+        types = window.token_types
+        if types is not None and start < types.shape[0]:
+            hi = min(end, int(types.shape[0]))
+            arr[off : off + hi - start] = types[start:hi]
+
+
+class TokensToEndSideInputProvider(_WindowedSideInputWrapper):
+    """Appends ``tokens_to_end [num_tokens]`` (``-1`` when window length is unknown)."""
+
+    _NAME = TOKENS_TO_END
+    _SPEC = _TOKENS_TO_END_SPEC
+
+    def _fill_window(self, arr: np.ndarray, off: int, window: SideInputWindow, start: int, end: int) -> None:
+        known = int(window.num_tokens)
+        arr[off : off + end - start] = -1 if known < 0 else known - 1 - np.arange(start, end, dtype=np.int64)
 
 
 def build_side_input_provider(model: tp.Any, tokenizer_state: tp.Any = None) -> SideInputProvider:
-    """Build the step provider of every side input in :func:`model_side_input_specs`.
-
-    Raises:
-        RuntimeError: If the model declares side inputs but no provider hook, or needs no side inputs at all.
-    """
+    """Build the composed ``SideInputProvider`` covering all ``model_side_input_specs``."""
     inner = None
     if _declared_specs(model):
         hook = getattr(type(model), "esurge_side_input_provider", None)
@@ -147,7 +115,7 @@ def build_side_input_provider(model: tp.Any, tokenizer_state: tp.Any = None) -> 
 
 
 def empty_side_inputs(model: tp.Any, num_tokens: int) -> dict[str, np.ndarray] | None:
-    """Padded placeholder arrays of every declared side input (compile-time signatures), or ``None``."""
+    """Return padded placeholder arrays for every declared side input, or ``None``."""
     specs = model_side_input_specs(model)
     if not specs:
         return None
@@ -158,21 +126,15 @@ def empty_side_inputs(model: tp.Any, num_tokens: int) -> dict[str, np.ndarray] |
 
 
 def model_needs_token_types(model: tp.Any) -> bool:
-    """Whether ``model`` declares per-token image token types (token-type VLM prefill)."""
     return bool(getattr(model, "esurge_requires_token_types", False))
 
 
 def model_needs_tokens_to_end(model: tp.Any) -> bool:
-    """Whether ``model`` wants each token's distance from its request's last known token (``tokens_to_end``)."""
     return bool(getattr(model, "esurge_requires_tokens_to_end", False))
 
 
 def prefill_embeds_dtype(model: tp.Any) -> tp.Any:
-    """Host dtype of the ``prefill_embeds`` scratch buffers: float32 for token-type models, float16 otherwise.
-
-    Pre-merged image embeddings are exact aligner rows; rounding them to float16 would make serving differ from the
-    stateless forward, so models that declare ``esurge_requires_token_types`` keep float32 on the host.
-    """
+    """Host dtype for ``prefill_embeds``: float32 for token-type VLMs, float16 otherwise."""
     return np.float32 if model_needs_token_types(model) else np.float16
 
 

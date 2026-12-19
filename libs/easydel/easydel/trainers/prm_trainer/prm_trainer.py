@@ -11,21 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Process reward model preprocessing and trainer."""
+"""Process reward model trainer."""
 
 from __future__ import annotations
 
 import typing as tp
 
-from easydel.infra.base_state import EasyDeLState
 from easydel.utils import Registry
 
-from ..model_loading import (
-    apply_chat_template_path,
-    apply_tokenizer_overrides,
-    disable_state_dropout,
-    reject_string_model_id,
-)
+from .._step_engine import StepEngine
 from ..trainer import Trainer
 from .prm_config import PRMConfig
 from .prm_preprocess import PRMPreprocessTransform
@@ -33,12 +27,7 @@ from .prm_preprocess import PRMPreprocessTransform
 
 @Registry.register("trainer", "prm")
 class PRMTrainer(Trainer):
-    """Token-classification trainer for process reward model supervision.
-
-    PRM expects an initialized EasyDeL token-classification module or state and
-    a tokenizer/processor. Raw PRM examples are transformed into token labels by
-    :class:`PRMPreprocessTransform`; already-tokenized sources pass through.
-    """
+    """Token-classification trainer for process reward model supervision."""
 
     arguments: PRMConfig
 
@@ -51,49 +40,25 @@ class PRMTrainer(Trainer):
         eval_dataset: tp.Any = None,
         data_collator: tp.Callable | None = None,
     ) -> None:
-        """Initialize process-reward token-classification training.
-
-        Args:
-            arguments: PRM configuration with sequence lengths, tokenizer
-                overrides, and dropout behavior.
-            model: Initialized EasyDeL token-classification module or state.
-                String model ids are rejected because EasyDeL trainers receive
-                already-created model objects.
-            processing_class: Tokenizer or processor used by PRM preprocessing.
-            train_dataset: Raw or pretokenized process-reward training data.
-            eval_dataset: Optional raw or pretokenized evaluation data.
-            data_collator: Optional collator override passed to the base
-                trainer.
-
-        Raises:
-            TypeError: If ``arguments`` is not ``PRMConfig``.
-            ValueError: If the processing class is missing or the model is a
-                string identifier instead of an initialized object.
-        """
+        """Initialize process-reward token-classification training."""
         if not isinstance(arguments, PRMConfig):
             raise TypeError(f"arguments must be PRMConfig, got {type(arguments)}")
         if processing_class is None:
             raise ValueError("processing_class must be specified.")
-        if isinstance(model, str):
-            reject_string_model_id(model, role="token-classification model")
-        if model is None:
-            raise ValueError("`model` must be provided to `PRMTrainer`.")
-        tokenizer = processing_class.tokenizer if hasattr(processing_class, "tokenizer") else processing_class
-        apply_tokenizer_overrides(tokenizer, eos_token=arguments.eos_token, pad_token=arguments.pad_token)
-        if arguments.chat_template_path is not None:
-            apply_chat_template_path(tokenizer, arguments.chat_template_path)
-        if getattr(tokenizer, "pad_token", None) is None and hasattr(tokenizer, "eos_token"):
-            tokenizer.pad_token = tokenizer.eos_token
-        if not isinstance(model, EasyDeLState):
-            model = model.to_state(trainable_selector=arguments.trainable_selector)
-        if arguments.disable_dropout:
-            model = disable_state_dropout(model)
+        _, model_state = StepEngine.prepare_tokenizer_and_state(
+            arguments,
+            processing_class,
+            model,
+            role="token-classification model",
+            trainer_name="PRMTrainer",
+            disable_dropout=bool(arguments.disable_dropout),
+        )
         self.arguments = arguments
         self.processing_class = processing_class
         self.data_collator = data_collator
         super().__init__(
             arguments=arguments,
-            model_state=model,
+            model_state=model_state,
             dataset_train=train_dataset,
             dataset_eval=eval_dataset,
             data_collator=data_collator,
@@ -101,13 +66,7 @@ class PRMTrainer(Trainer):
         )
 
     def _get_preprocess_transform(self, is_eval: bool = False) -> PRMPreprocessTransform:
-        """Return PRM preprocessing with the requested training or evaluation policy.
-
-        The transform is configured from trainer arguments, including step
-        separator, max lengths, final-step-only supervision, padding policy
-        (disabled when ``sequence_packing=True``), and padding multiple.
-        Pretokenized rows pass through unchanged.
-        """
+        """Return PRM preprocessing configured for train or eval supervision."""
         return PRMPreprocessTransform(
             tokenizer=getattr(self.processing_class, "tokenizer", self.processing_class),
             step_separator=self.arguments.step_separator,
@@ -141,13 +100,7 @@ class PRMTrainer(Trainer):
         pad_to_multiple_of: int | None = None,
         padding: bool | str = "max_length",
     ) -> dict[str, list[int]]:
-        """Convenience wrapper around :meth:`PRMPreprocessTransform.tokenize_row`.
-
-        Tests and offline preprocessing scripts can call this method without
-        constructing a trainer, while still using the same tokenization and
-        sparse-label rules as runtime PRM training.
-        """
-        pad_token_id = getattr(tokenizer, "pad_token_id", None)
+        """Convenience wrapper around :meth:`PRMPreprocessTransform.tokenize_row`."""
         return PRMPreprocessTransform.tokenize_row(
             features,
             tokenizer=tokenizer,
@@ -156,7 +109,7 @@ class PRMTrainer(Trainer):
             max_completion_length=max_completion_length,
             train_on_last_step_only=train_on_last_step_only,
             is_eval=is_eval,
-            pad_token_id=pad_token_id,
+            pad_token_id=getattr(tokenizer, "pad_token_id", None),
             pad_to_multiple_of=pad_to_multiple_of,
             padding=padding,
         )

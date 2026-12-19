@@ -11,18 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Top-level :class:`TrainingArguments` dataclass and supporting helpers.
-
-This module defines the configuration surface shared by every concrete
-EasyDeL trainer.  ``TrainingArguments`` exposes hyperparameters for the
-optimizer, scheduler, sharding, dataloaders, logging/checkpointing,
-generation and benchmarking, plus utility methods to construct an
-optimizer/scheduler pair and resolve save directories.
-
-Subclassed configs (DPO, GRPO, SFT, ...) extend this base with
-algorithm-specific knobs while reusing the shared serialization,
-checkpoint-resume, and W&B-init plumbing.
-"""
+"""Top-level :class:`TrainingArguments` dataclass and supporting helpers."""
 
 from __future__ import annotations
 
@@ -33,11 +22,9 @@ import functools
 import json
 import os
 import re
-import traceback
 import types
 import typing as tp
 import warnings
-import weakref
 from copy import deepcopy
 from dataclasses import InitVar, dataclass, field, fields
 
@@ -69,27 +56,19 @@ from easydel.trainers.process_encoder import ProcessEncoderConfig
 from easydel.trainers.randomized_yarn import RandomizedYaRNConfig
 from easydel.utils import Registry
 from easydel.utils.compiling_utils import hash_fn
-from easydel.utils.eyvan_helpers import (
-    is_eyvan_auto_track_enabled as is_eyvan_auto_track_enabled,
-)
-from easydel.utils.eyvan_helpers import (
-    set_eyvan_auto_track_enabled as set_eyvan_auto_track_enabled,
-)
+from easydel.utils.eyvan_helpers import is_eyvan_auto_track_enabled as is_eyvan_auto_track_enabled
+from easydel.utils.eyvan_helpers import set_eyvan_auto_track_enabled as set_eyvan_auto_track_enabled
+from easydel.utils.helpers import SummaryWriter
 
-from .eyvan_tracker import EyvanTracker, histogram_tuple_to_samples, trainer_logging_config
-from .metrics import LogWatcher, MetricsHistogram, compute_weight_stats, run_watchers
-from .training_utils import (
-    AFFINE_SUPPORTED_BITS as AFFINE_SUPPORTED_BITS,
-)
-from .training_utils import (
-    FIXED_QUANTIZATION_BITS_BY_MODE as FIXED_QUANTIZATION_BITS_BY_MODE,
-)
-from .training_utils import (
-    QuantizationMode as QuantizationMode,
-)
-from .training_utils import (
-    validate_quantization_bits,
-)
+from ._services import telemetry as _telemetry
+from ._services.telemetry import close_summary_writer as _close_summary_writer
+from ._services.telemetry import get_safe_arr as get_safe_arr
+from .eyvan_tracker import EyvanTracker
+from .metrics import LogWatcher
+from .training_utils import AFFINE_SUPPORTED_BITS as AFFINE_SUPPORTED_BITS
+from .training_utils import FIXED_QUANTIZATION_BITS_BY_MODE as FIXED_QUANTIZATION_BITS_BY_MODE
+from .training_utils import QuantizationMode as QuantizationMode
+from .training_utils import validate_quantization_bits
 from .utils import JaxDistributedConfig
 
 try:
@@ -97,47 +76,29 @@ try:
 except ImportError:
     wandb = None
 
-from easydel.utils.helpers import SummaryWriter
-
 if tp.TYPE_CHECKING:
     from jax import Array
     from torch import Tensor
 else:
     Array, Tensor = [tp.Any] * 2
 
-
 MetricsType = dict[str, float | list | tuple | np.ndarray | Array | Tensor | None]
 logger = get_logger(__name__)
 
 STE_QAT_QUANTIZATION_MODES: tuple[QuantizationMode, ...] = tp.get_args(QuantizationMode)
 STE_QAT_QUANTIZATION_MODES_DOC = ", ".join(f"'{mode}'" for mode in STE_QAT_QUANTIZATION_MODES)
-
-
-def get_safe_arr(xs):
-    """Convert single-element arrays to Python scalars for safe logging.
-
-    Args:
-        xs: Value to normalize. Can be a numpy/JAX array or scalar.
-
-    Returns:
-        Python scalar if input is a size-1 array, otherwise the original value.
-    """
-    if isinstance(xs, np.ndarray | np.generic | jax.Array):
-        if xs.size == 1:  # Only try .item() on size-1 arrays
-            return xs.item()
-        return xs
-    return xs
+AVAILABLE_BACKENDS: list[str] = ["cpu", "gpu", "tpu", None]
+_PARTITION_SPEC_REPR_PREFIXES: tuple[str, ...] = ("PartitionSpec(", "P(")
+_REMOVED_TRAINING_ARGS: dict[str, str] = {"use_esurge_generation": "trainers always generate through eSurge"}
+_OWN_OPTIMIZER_FIELD = {"steps": "max_training_steps", "mu_dtype": "tx_mu_dtype"}
 
 
 def _is_dtype_like(value: tp.Any) -> bool:
-    """Return True for numpy/JAX dtype objects and scalar dtype classes (e.g. ``jnp.bfloat16``)."""
+    """Return True for numpy/JAX dtype objects and scalar dtype classes."""
     if isinstance(value, np.dtype):
         return True
     if isinstance(value, type):
-        if issubclass(value, np.generic):
-            return True
-        if isinstance(getattr(value, "dtype", None), np.dtype):
-            return True
+        return issubclass(value, np.generic) or isinstance(getattr(value, "dtype", None), np.dtype)
     return False
 
 
@@ -162,17 +123,47 @@ def _parse_dtype(value: tp.Any) -> tp.Any:
 
 
 def _is_real_number(value: tp.Any) -> bool:
-    """Return True for real numeric scalars, explicitly excluding booleans."""
     return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, (bool, np.bool_))
 
 
 def _is_real_int(value: tp.Any) -> bool:
-    """Return True for integer scalars, explicitly excluding booleans."""
     return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
 
 
+def _coerce_float(value: tp.Any) -> tp.Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (float, int, np.floating, np.integer)):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            return float(value.strip())
+        except ValueError:
+            return value
+    return value
+
+
+def _coerce_int(value: tp.Any) -> tp.Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip():
+        stripped = value.strip()
+        try:
+            return int(stripped)
+        except ValueError:
+            try:
+                casted = float(stripped)
+            except ValueError:
+                return value
+            return int(casted) if casted.is_integer() else value
+    return value
+
+
 def _expects_tuple_type(field_type: tp.Any) -> bool:
-    """Return whether a type annotation is a tuple or an optional/union tuple (and not a list)."""
     if field_type is None:
         return False
     origin = tp.get_origin(field_type)
@@ -180,69 +171,24 @@ def _expects_tuple_type(field_type: tp.Any) -> bool:
         return True
     if origin in (tp.Union, types.UnionType):
         args = [arg for arg in tp.get_args(field_type) if arg is not type(None)]
-        has_tuple = any(tp.get_origin(arg) is tuple or arg is tuple for arg in args)
-        has_list = any(tp.get_origin(arg) is list or arg is list for arg in args)
-        return has_tuple and not has_list
+        return any(tp.get_origin(a) is tuple or a is tuple for a in args) and not any(
+            tp.get_origin(a) is list or a is list for a in args
+        )
     return False
 
 
-def _close_summary_writer(writer: tp.Any) -> None:
-    """Flush and close a TensorBoard SummaryWriter safely."""
-    if writer is None:
-        return
-    try:
-        if hasattr(writer, "flush"):
-            writer.flush()
-    except Exception:
-        pass
-    try:
-        if hasattr(writer, "close"):
-            writer.close()
-    except Exception:
-        pass
-
-
 def _normalize_partition_spec_entry(value: tp.Any) -> tp.Any:
-    """Recursively convert lists to tuples within a partition spec entry.
-
-    Args:
-        value: A partition spec entry that may contain nested lists or tuples.
-
-    Returns:
-        The entry with all lists converted to tuples, preserving other types as-is.
-    """
-    if isinstance(value, list):
-        return tuple(_normalize_partition_spec_entry(item) for item in value)
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return tuple(_normalize_partition_spec_entry(item) for item in value)
     return value
 
 
-_PARTITION_SPEC_REPR_PREFIXES: tuple[str, ...] = ("PartitionSpec(", "P(")
-
-
 def _parse_partition_spec(value: tp.Any) -> PartitionSpec:
-    """Parse a value into a JAX PartitionSpec.
-
-    Handles PartitionSpec instances, None, string representations (both
-    ``"PartitionSpec(...)"`` and the JAX 0.10+ ``"P(...)"`` repr), and
-    list/tuple inputs.
-
-    Args:
-        value: The value to parse. Can be a PartitionSpec, None, a string
-            representation, or a list/tuple of axis names.
-
-    Returns:
-        A PartitionSpec constructed from the parsed value.
-
-    Raises:
-        ValueError: If a string value cannot be parsed into a valid spec.
-    """
+    """Parse a PartitionSpec, None, string repr, or sequence into a JAX PartitionSpec."""
     if isinstance(value, PartitionSpec):
         return value
     if value is None:
         return PartitionSpec()
-
     parsed = value
     if isinstance(value, str):
         stripped = value.strip()
@@ -257,7 +203,6 @@ def _parse_partition_spec(value: tp.Any) -> PartitionSpec:
                 parsed = ast.literal_eval(stripped)
         except (SyntaxError, ValueError) as exc:
             raise ValueError(f"Invalid `step_partition_spec` value: {value!r}") from exc
-
     if isinstance(parsed, PartitionSpec):
         return parsed
     if isinstance(parsed, (list, tuple)):
@@ -265,35 +210,13 @@ def _parse_partition_spec(value: tp.Any) -> PartitionSpec:
     return PartitionSpec(_normalize_partition_spec_entry(parsed))
 
 
-_REMOVED_TRAINING_ARGS: dict[str, str] = {
-    "use_esurge_generation": "trainers always generate through eSurge",
-}
-"""Fields that saved configs may still carry, with why each was removed; loading drops them."""
-
-
 def _apply_training_args_legacy_aliases(data: dict[str, tp.Any]) -> dict[str, tp.Any]:
-    """Rewrite deprecated field names in a config dict to their current equivalents.
-
-    Translates ``quantization_block`` to ``quantization_group_size`` when the
-    new name is not already present, then removes the deprecated key. Keys of
-    removed fields (:data:`_REMOVED_TRAINING_ARGS`) are dropped with one
-    warning each.
-
-    Args:
-        data: A configuration dictionary, typically from deserialized JSON.
-
-    Returns:
-        A new dictionary with deprecated aliases replaced by current field names.
-    """
+    """Translate deprecated field aliases and drop removed fields from serialized configs."""
     data = dict(data)
     if "max_sequence_length" in data:
         legacy_max_seq_len = data.pop("max_sequence_length")
         if legacy_max_seq_len is not None:
-            warnings.warn(
-                "`max_sequence_length` is deprecated; use `max_length` instead.",
-                FutureWarning,
-                stacklevel=2,
-            )
+            warnings.warn("`max_sequence_length` is deprecated; use `max_length` instead.", FutureWarning, stacklevel=2)
             if data.get("max_length") is None:
                 data["max_length"] = legacy_max_seq_len
             elif data["max_length"] != legacy_max_seq_len:
@@ -314,13 +237,7 @@ def _apply_training_args_legacy_aliases(data: dict[str, tp.Any]) -> dict[str, tp
     return data
 
 
-AVAILABLE_BACKENDS: list[str] = ["cpu", "gpu", "tpu", None]
-
-_OWN_OPTIMIZER_FIELD = {"steps": "max_training_steps", "mu_dtype": "tx_mu_dtype"}
-
-
 def _looks_like_dtype(value: tp.Any) -> bool:
-    """Return whether ``value`` can be interpreted as a dtype (and is not ``None`` or a bool)."""
     if value is None or isinstance(value, bool):
         return False
     try:
@@ -331,30 +248,12 @@ def _looks_like_dtype(value: tp.Any) -> bool:
 
 
 def _same_optimizer_kwarg(own: tp.Any, extra: tp.Any) -> bool:
-    """Return whether an extra optimizer kwarg repeats the ``TrainingArguments`` value exactly.
-
-    Dtype-valued settings compare through ``jnp.dtype`` so ``jnp.float32`` and ``"float32"`` agree, and
-    plain numbers compare by value so ``1`` and ``1.0`` agree.
-
-    Args:
-        own: The value held by the ``TrainingArguments`` field.
-        extra: The value supplied through ``extra_optimizer_kwargs``.
-
-    Returns:
-        ``True`` when the two values are equivalent, ``False`` otherwise (including incomparable values).
-    """
     try:
         if own is extra:
             return True
         if _looks_like_dtype(own) and _looks_like_dtype(extra):
             return jnp.dtype(own) == jnp.dtype(extra)
-        numeric = (int, float)
-        if (
-            isinstance(own, numeric)
-            and isinstance(extra, numeric)
-            and not isinstance(own, bool)
-            and not isinstance(extra, bool)
-        ):
+        if _is_real_number(own) and _is_real_number(extra):
             return float(own) == float(extra)
         return bool(own == extra)
     except Exception:
@@ -1728,97 +1627,37 @@ class TrainingArguments:
 
     @property
     def can_log_metrics(self):
-        """Whether this process should log metrics.
-
-        Returns ``False`` when the process is not rank-zero and
-        ``log_all_workers`` is disabled. Can be overridden via the setter.
-
-        Returns:
-            bool: True if metrics logging is enabled for this process.
-        """
         if self._can_log_metrics is None:
-            if not self.is_process_zero and not self.log_all_workers:
-                return False
-            return self.report_metrics
+            return self.report_metrics if (self.is_process_zero or self.log_all_workers) else False
         return self._can_log_metrics
 
     @can_log_metrics.setter
     def can_log_metrics(self, val):
-        """Override the automatic metrics-logging decision.
-
-        Args:
-            val: Explicit boolean to force metrics logging on or off,
-                or None to revert to the default behavior.
-        """
         self._can_log_metrics = val
 
     @property
     def offload_device(self):
-        """Return the JAX device used for parameter offloading.
-
-        Resolves the device from ``offload_device_type`` and
-        ``offload_device_index``.
-
-        Returns:
-            jax.Device: The target offload device.
-        """
         return jax.devices(self.offload_device_type)[self.offload_device_index]
 
     @property
     def training_time_seconds(self) -> int | None:
-        """Convert ``training_time_limit`` to total seconds.
-
-        Returns:
-            The training time limit in seconds, or None if no limit is set.
-        """
-        if self.training_time_limit is None:
-            return None
-        return self._time_to_seconds(self.training_time_limit)
+        return None if self.training_time_limit is None else self._time_to_seconds(self.training_time_limit)
 
     @functools.cached_property
     def is_process_zero(self):
-        """Whether the current process is the rank-zero (main) process.
-
-        Returns:
-            bool: True if ``jax.process_index()`` is 0.
-        """
         return jax.process_index() == 0
 
     def _handle_deprecated_max_sequence_length(self, max_sequence_length: int | None) -> None:
-        """Migrate the deprecated ``max_sequence_length`` value to ``max_length``.
-
-        Emits a FutureWarning and sets ``max_length`` when it has not been
-        explicitly provided. If both are set to conflicting values,
-        ``max_length`` takes precedence and a warning is emitted.
-
-        Args:
-            max_sequence_length: The deprecated sequence-length value, or None
-                if it was not supplied.
-        """
         if max_sequence_length is None:
             return
-        warnings.warn(
-            "`max_sequence_length` is deprecated; use `max_length` instead.",
-            FutureWarning,
-            stacklevel=2,
-        )
-        if self.max_length is None:
+        warnings.warn("`max_sequence_length` is deprecated; use `max_length` instead.", FutureWarning, stacklevel=2)
+        if self.max_length is None or self.max_length == max_sequence_length:
             self.max_length = max_sequence_length
             return
-        if self.max_length == max_sequence_length:
-            return
-
-        # If `max_length` is still at the class default, treat the deprecated alias as the user's intent.
-        max_length_default = None
-        for field_obj in fields(self):
-            if field_obj.name == "max_length":
-                max_length_default = field_obj.default
-                break
-
+        max_length_default = next((f.default for f in fields(self) if f.name == "max_length"), None)
         if self.max_length == max_length_default:
             self.max_length = max_sequence_length
             return
-
         warnings.warn(
             f"Both `max_length` ({self.max_length}) and `max_sequence_length` ({max_sequence_length}) are set; "
             "ignoring `max_sequence_length`.",
@@ -1827,29 +1666,14 @@ class TrainingArguments:
         )
 
     def _handle_deprecated_quantization_block(self, quantization_block: int | None) -> None:
-        """Migrate the deprecated ``quantization_block`` value to ``quantization_group_size``.
-
-        Emits a FutureWarning and sets ``quantization_group_size`` when it has
-        not been explicitly provided. If both are set to conflicting values,
-        ``quantization_group_size`` takes precedence and a warning is emitted.
-
-        Args:
-            quantization_block: The deprecated quantization block size, or None
-                if it was not supplied.
-        """
         if quantization_block is None:
             return
         warnings.warn(
-            "`quantization_block` is deprecated; use `quantization_group_size` instead.",
-            FutureWarning,
-            stacklevel=2,
+            "`quantization_block` is deprecated; use `quantization_group_size` instead.", FutureWarning, stacklevel=2
         )
-        if self.quantization_group_size is None:
+        if self.quantization_group_size is None or self.quantization_group_size == quantization_block:
             self.quantization_group_size = quantization_block
             return
-        if self.quantization_group_size == quantization_block:
-            return
-
         warnings.warn(
             f"Both `quantization_group_size` ({self.quantization_group_size}) and "
             f"`quantization_block` ({quantization_block}) are set; ignoring `quantization_block`.",
@@ -1862,21 +1686,7 @@ class TrainingArguments:
         max_sequence_length: int | None,
         quantization_block: int | None,
     ):
-        """
-        Post-initialization setup and validation.
-
-        This method is automatically called after dataclass initialization.
-        It performs:
-        1. Configuration validation to catch invalid settings early
-        2. Distributed training setup based on backend and platform
-        3. Optimizer and scheduler configuration
-        4. Logging infrastructure initialization
-        5. Variable normalization and default value setting
-
-        Raises:
-            ValueError: If configuration validation fails
-            ValueError: If required conditions are not met
-        """
+        """Post-initialization setup and validation."""
         self._handle_deprecated_max_sequence_length(max_sequence_length)
         self._handle_deprecated_quantization_block(quantization_block)
         if self.max_length is None:
@@ -1888,29 +1698,11 @@ class TrainingArguments:
         self._setup_logging()
 
     def _validate_config(self):
-        """
-        Validate configuration settings for correctness and compatibility.
-
-        This method checks:
-        - Gradient accumulation steps are positive
-        - Backend is supported (CPU, GPU, TPU)
-        - Other configuration constraints are met
-
-        Raises:
-            ValueError: If gradient_accumulation_steps < 1 or backend is not recognized
-        """
         if self.gradient_accumulation_steps <= 0:
             raise ValueError("`gradient_accumulation_steps` can't be lower than 1.")
-        if self.total_batch_size <= 0:
-            raise ValueError("`total_batch_size` must be > 0.")
-        if self.eval_batch_size <= 0:
-            raise ValueError("`eval_batch_size` must be > 0.")
-        if self.max_length <= 0:
-            raise ValueError("`max_length` must be > 0.")
-        if self.log_steps <= 0:
-            raise ValueError("`log_steps` must be > 0.")
-        if self.report_steps <= 0:
-            raise ValueError("`report_steps` must be > 0.")
+        for name in ("total_batch_size", "eval_batch_size", "max_length", "log_steps", "report_steps"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"`{name}` must be > 0.")
         if self.warmup_steps < 0:
             raise ValueError("`warmup_steps` must be >= 0.")
         if self.gradient_accumulation_mode not in ("scan", "execution"):
@@ -1925,42 +1717,33 @@ class TrainingArguments:
         if bool(self.async_mode):
             self.esurge_async_scheduling = True
             self.esurge_overlap_execution = True
-            if self.max_inflight_tasks <= 0:
-                raise ValueError("`max_inflight_tasks` must be positive.")
-            if self.max_staleness < 0:
-                raise ValueError("`max_staleness` must be non-negative.")
-            if self.queue_maxsize < 0:
-                raise ValueError("`queue_maxsize` must be non-negative.")
-            if self.weight_sync_steps <= 0:
-                raise ValueError("`weight_sync_steps` must be positive.")
-            if self.request_timeout <= 0:
-                raise ValueError("`request_timeout` must be positive.")
-            if self.first_rollout_timeout <= 0:
-                raise ValueError("`first_rollout_timeout` must be positive.")
-            if self.heartbeat_stale_after_s <= 0:
-                raise ValueError("`heartbeat_stale_after_s` must be positive.")
+            for name in (
+                "max_inflight_tasks",
+                "weight_sync_steps",
+                "request_timeout",
+                "first_rollout_timeout",
+                "heartbeat_stale_after_s",
+            ):
+                if getattr(self, name) <= 0:
+                    raise ValueError(f"`{name}` must be positive.")
+            for name in ("max_staleness", "queue_maxsize"):
+                if getattr(self, name) < 0:
+                    raise ValueError(f"`{name}` must be non-negative.")
 
         self.sequence_packing = bool(self.sequence_packing)
-
         if self.backend not in AVAILABLE_BACKENDS:
             raise ValueError(f"Backend {self.backend} is not recognized. Available backends: {AVAILABLE_BACKENDS}")
-        if self.lmhead_chunksize is not None and self.lmhead_chunksize <= 0:
-            raise ValueError("`lmhead_chunksize` must be > 0 when specified.")
-        if self.quantization_group_size is not None and self.quantization_group_size <= 0:
-            raise ValueError("`quantization_group_size` must be > 0 when specified.")
+        for name in ("lmhead_chunksize", "quantization_group_size"):
+            val = getattr(self, name)
+            if val is not None and val <= 0:
+                raise ValueError(f"`{name}` must be > 0 when specified.")
         validate_quantization_bits(self.quantization_mode, self.quantization_bits)
         if not np.isfinite(float(self.eyvan_track_flush_interval_s)) or float(self.eyvan_track_flush_interval_s) <= 0:
             raise ValueError("`eyvan_track_flush_interval_s` must be a finite number > 0.")
         self._validate_data_lane_config()
 
     def _validate_data_lane_config(self) -> None:
-        """Validate the grain data-lane and assistant-only supervision fields.
-
-        Raises:
-            ValueError: On out-of-range values or when both grain lanes are configured.
-        """
-        arrayrecord_set = bool(self.arrayrecord_train_files or self.arrayrecord_train_datasets)
-        if arrayrecord_set and self.parquetra_train_datasets:
+        if bool(self.arrayrecord_train_files or self.arrayrecord_train_datasets) and self.parquetra_train_datasets:
             raise ValueError(
                 "`arrayrecord_train_*` and `parquetra_train_datasets` are mutually exclusive; set only one grain lane."
             )
@@ -1986,34 +1769,18 @@ class TrainingArguments:
             if int(value) < min_val:
                 raise ValueError(f"`{name}` must be >= {min_val}.")
         rate = self.arrayrecord_read_rate_limit_mb_per_sec
-        if rate is not None:
-            if not _is_real_number(rate) or rate < 0 or not np.isfinite(rate):
-                raise ValueError(
-                    "`arrayrecord_read_rate_limit_mb_per_sec` must be None, 0, or a positive finite number."
-                )
+        if rate is not None and (not _is_real_number(rate) or rate < 0 or not np.isfinite(rate)):
+            raise ValueError("`arrayrecord_read_rate_limit_mb_per_sec` must be None, 0, or a positive finite number.")
         burst = self.arrayrecord_read_rate_burst_seconds
         if not _is_real_number(burst) or not np.isfinite(float(burst)) or float(burst) <= 0:
             raise ValueError("`arrayrecord_read_rate_burst_seconds` must be a finite number > 0.")
 
     def _setup_distributed(self):
-        """
-        Configure JAX for distributed training.
-
-        This method initializes the JAX distributed configuration which handles:
-        - Multi-host setup for distributed training
-        - Device mesh creation for model parallelism
-        - Communication backend configuration
-        - Process coordination setup
-
-        The actual implementation is delegated to JaxDistributedConfig.
-        """
-
         JaxDistributedConfig.initialize(self.jax_distributed_config)
 
     def _build_optimizer_kwargs(self) -> dict[str, tp.Any]:
-        """Build optimizer keyword arguments from the current live fields."""
-        extra_optimizer_kwargs = self.extra_optimizer_kwargs if self.extra_optimizer_kwargs is not None else {}
-        own_optimizer_kwargs = {
+        extra = self.extra_optimizer_kwargs if self.extra_optimizer_kwargs is not None else {}
+        own = {
             "learning_rate": self.learning_rate,
             "learning_rate_end": self.learning_rate_end,
             "optimizer": self.optimizer,
@@ -2025,54 +1792,28 @@ class TrainingArguments:
             "clip_grad": self.clip_grad,
             "mu_dtype": _parse_dtype(self.tx_mu_dtype),
         }
-        # Extra kwargs must not silently override TrainingArguments fields; unset tx_mu_dtype may be filled.
         colliding = {
-            key: (own_optimizer_kwargs[key], value)
-            for key, value in extra_optimizer_kwargs.items()
-            if key in own_optimizer_kwargs
-            and not (key == "mu_dtype" and own_optimizer_kwargs[key] is None)
-            and not _same_optimizer_kwarg(own_optimizer_kwargs[key], value)
+            k: (own[k], v)
+            for k, v in extra.items()
+            if k in own and not (k == "mu_dtype" and own[k] is None) and not _same_optimizer_kwarg(own[k], v)
         }
         if colliding:
             details = "; ".join(
-                f"extra_optimizer_kwargs[{key!r}]={extra!r} would override "
-                f"TrainingArguments.{_OWN_OPTIMIZER_FIELD.get(key, key)}={own!r}"
-                for key, (own, extra) in sorted(colliding.items())
+                f"extra_optimizer_kwargs[{k!r}]={ev!r} would override "
+                f"TrainingArguments.{_OWN_OPTIMIZER_FIELD.get(k, k)}={ov!r}"
+                for k, (ov, ev) in sorted(colliding.items())
             )
             raise ValueError(
                 "extra_optimizer_kwargs collides with TrainingArguments' own optimizer settings: "
                 f"{details}. Set the TrainingArguments field directly, or pass optimizer-specific settings under "
                 "a name that does not shadow a TrainingArguments field."
             )
-        return {**own_optimizer_kwargs, **extra_optimizer_kwargs}
+        return {**own, **extra}
 
     def _setup_optimizer(self):
-        """
-        Configure optimizer and learning rate scheduler settings.
-
-        This method prepares the optimizer_kwargs dictionary with all necessary
-        parameters for optimizer creation, including:
-        - Learning rate and schedule parameters
-        - Weight decay and gradient clipping
-        - Optimizer-specific settings from extra_optimizer_kwargs
-        - Data type specifications for optimizer states
-
-        The actual optimizer creation is deferred until training setup.
-        """
         self.optimizer_kwargs = self._build_optimizer_kwargs()
 
     def _setup_logging(self):
-        """
-        Configure logging infrastructure for training monitoring.
-
-        This method handles the setup of various logging backends and ensures
-        compatibility with performance mode:
-        - Disables WandB in performance mode to reduce overhead
-        - Disables metrics reporting in performance mode
-        - Configures appropriate logging levels and destinations
-
-        Performance mode prioritizes speed over detailed monitoring.
-        """
         if self.use_wandb and self.performance_mode:
             logger.info("WandB logging disabled due to performance mode")
             self.use_wandb = False
@@ -2085,106 +1826,27 @@ class TrainingArguments:
             self._can_log_metrics = False
 
     def _ensure_variables(self):
-        """
-        Ensure all configuration variables are properly initialized.
-
-        This method:
-        - Converts string representations to proper types (e.g., PartitionSpec)
-        - Sets default values for optional parameters
-        - Initializes complex configuration objects (e.g., LossConfig)
-        - Normalizes configuration values for consistency
-
-        This ensures the configuration is ready for use by the trainer.
-        """
-
-        def _coerce_float(value: tp.Any) -> tp.Any:
-            """Best-effort coercion of a value to a Python float.
-
-            Handles numeric types, NumPy scalars, and whitespace-stripped
-            strings. Returns the original value unchanged if conversion is
-            not possible (e.g., non-numeric strings, booleans, None).
-
-            Args:
-                value: The value to coerce.
-
-            Returns:
-                A Python float if conversion succeeds, otherwise the
-                original value.
-            """
-            if value is None:
-                return None
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, (float, int, np.floating, np.integer)):
-                return float(value)
-            if isinstance(value, str):
-                stripped = value.strip()
-                if not stripped:
-                    return value
-                try:
-                    return float(stripped)
-                except ValueError:
-                    return value
-            return value
-
-        def _coerce_int(value: tp.Any) -> tp.Any:
-            """Best-effort coercion of a value to a Python int.
-
-            Handles int/float types, NumPy scalars, and whitespace-stripped
-            strings. Floats are converted only when they represent whole
-            numbers. Returns the original value unchanged if conversion is
-            not possible.
-
-            Args:
-                value: The value to coerce.
-
-            Returns:
-                A Python int if conversion succeeds, otherwise the original
-                value.
-            """
-            if value is None:
-                return None
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, (int, np.integer)):
-                return int(value)
-            if isinstance(value, float) and value.is_integer():
-                return int(value)
-            if isinstance(value, str):
-                stripped = value.strip()
-                if not stripped:
-                    return value
-                try:
-                    return int(stripped)
-                except ValueError:
-                    try:
-                        casted = float(stripped)
-                    except ValueError:
-                        return value
-                    return int(casted) if casted.is_integer() else value
-            return value
-
-        self.learning_rate = _coerce_float(self.learning_rate)
-        self.learning_rate_end = _coerce_float(self.learning_rate_end)
-        self.weight_decay = _coerce_float(self.weight_decay)
-        self.clip_grad = _coerce_float(self.clip_grad)
-        self.warmup_steps = _coerce_int(self.warmup_steps)
-        self.gradient_accumulation_steps = _coerce_int(self.gradient_accumulation_steps)
-        self.lmhead_chunksize = _coerce_int(self.lmhead_chunksize)
-        self.quantization_group_size = _coerce_int(self.quantization_group_size)
-        self.quantization_bits = _coerce_int(self.quantization_bits)
-        self.total_batch_size = _coerce_int(self.total_batch_size)
-        self.eval_batch_size = _coerce_int(self.eval_batch_size)
-        self.max_length = _coerce_int(self.max_length)
-        self.log_steps = _coerce_int(self.log_steps)
-        self.report_steps = _coerce_int(self.report_steps)
-        self.eyvan_track_flush_interval_s = _coerce_float(self.eyvan_track_flush_interval_s)
+        """Coerce, normalize, and type-check configuration fields after dataclass init."""
+        for attr in ("learning_rate", "learning_rate_end", "weight_decay", "clip_grad", "eyvan_track_flush_interval_s"):
+            setattr(self, attr, _coerce_float(getattr(self, attr)))
+        for attr in (
+            "warmup_steps",
+            "gradient_accumulation_steps",
+            "lmhead_chunksize",
+            "quantization_group_size",
+            "quantization_bits",
+            "total_batch_size",
+            "eval_batch_size",
+            "max_length",
+            "log_steps",
+            "report_steps",
+        ):
+            setattr(self, attr, _coerce_int(getattr(self, attr)))
         self.tx_mu_dtype = _parse_dtype(self.tx_mu_dtype)
 
         if self.use_eyvan_track is not None and not isinstance(self.use_eyvan_track, bool):
             raise TypeError(
-                "`use_eyvan_track` must be a bool or None, got "
-                f"{type(self.use_eyvan_track).__name__}: {self.use_eyvan_track!r}"
+                f"`use_eyvan_track` must be a bool or None, got {type(self.use_eyvan_track).__name__}: {self.use_eyvan_track!r}"
             )
         for name in (
             "eyvan_track_uri",
@@ -2194,16 +1856,16 @@ class TrainingArguments:
             "eyvan_track_owner",
             "eyvan_track_experiment",
         ):
-            value = getattr(self, name, None)
-            if value is not None:
-                if not isinstance(value, str):
-                    raise TypeError(f"`{name}` must be a string when provided, got {type(value).__name__}: {value!r}")
-                setattr(self, name, value.strip() or None)
+            val = getattr(self, name, None)
+            if val is not None:
+                if not isinstance(val, str):
+                    raise TypeError(f"`{name}` must be a string when provided, got {type(val).__name__}: {val!r}")
+                setattr(self, name, val.strip() or None)
+
         from easydel.trainers.eyvan_tracker import normalize_visibility
 
         self.eyvan_track_visibility = normalize_visibility(
-            self.eyvan_track_visibility,
-            field_name="eyvan_track_visibility",
+            self.eyvan_track_visibility, field_name="eyvan_track_visibility"
         )
         if self.eyvan_track_tags is not None:
             if isinstance(self.eyvan_track_tags, str):
@@ -2212,55 +1874,35 @@ class TrainingArguments:
                 self.eyvan_track_tags = [str(tag) for tag in self.eyvan_track_tags]
             else:
                 raise TypeError(
-                    "`eyvan_track_tags` must be a sequence of strings when provided, got "
-                    f"{type(self.eyvan_track_tags).__name__}."
+                    f"`eyvan_track_tags` must be a sequence of strings when provided, got {type(self.eyvan_track_tags).__name__}."
                 )
-        if not _is_real_number(self.eyvan_track_flush_interval_s):
-            raise TypeError(
-                "`eyvan_track_flush_interval_s` must be a number, got "
-                f"{type(self.eyvan_track_flush_interval_s).__name__}: {self.eyvan_track_flush_interval_s!r}"
-            )
         self.eyvan_report_progress = bool(self.eyvan_report_progress)
 
-        for name in ("learning_rate", "weight_decay"):
-            value = getattr(self, name, None)
-            if not _is_real_number(value):
-                raise TypeError(f"`{name}` must be a number, got {type(value).__name__}: {value!r}")
-
-        if self.learning_rate_end is not None and not _is_real_number(self.learning_rate_end):
-            raise TypeError(
-                "`learning_rate_end` must be a number when provided, got "
-                f"{type(self.learning_rate_end).__name__}: {self.learning_rate_end!r}"
-            )
+        for name in ("eyvan_track_flush_interval_s", "learning_rate", "weight_decay"):
+            val = getattr(self, name, None)
+            if not _is_real_number(val):
+                raise TypeError(f"`{name}` must be a number, got {type(val).__name__}: {val!r}")
+        for name in ("learning_rate_end", "clip_grad"):
+            val = getattr(self, name, None)
+            if val is not None and not _is_real_number(val):
+                raise TypeError(f"`{name}` must be a number when provided, got {type(val).__name__}: {val!r}")
 
         if self.param_lr_multipliers is not None:
             if not isinstance(self.param_lr_multipliers, dict):
                 raise TypeError(
-                    "`param_lr_multipliers` must be a dict[str, float] when provided, got "
-                    f"{type(self.param_lr_multipliers).__name__}."
+                    f"`param_lr_multipliers` must be a dict[str, float] when provided, got {type(self.param_lr_multipliers).__name__}."
                 )
             self.param_lr_multipliers = {str(k): float(v) for k, v in self.param_lr_multipliers.items()}
-
         if self.no_weight_decay_patterns is not None:
-            if isinstance(self.no_weight_decay_patterns, str):
-                self.no_weight_decay_patterns = [self.no_weight_decay_patterns]
-            else:
-                self.no_weight_decay_patterns = [str(p) for p in self.no_weight_decay_patterns]
+            self.no_weight_decay_patterns = (
+                [self.no_weight_decay_patterns]
+                if isinstance(self.no_weight_decay_patterns, str)
+                else [str(p) for p in self.no_weight_decay_patterns]
+            )
 
         self.optimizer_stochastic_rounding = bool(self.optimizer_stochastic_rounding)
-        if not _is_real_int(self.optimizer_stochastic_rounding_seed):
-            raise TypeError(
-                "`optimizer_stochastic_rounding_seed` must be an int, got "
-                f"{type(self.optimizer_stochastic_rounding_seed).__name__}: {self.optimizer_stochastic_rounding_seed!r}"
-            )
-        self.optimizer_stochastic_rounding_seed = int(self.optimizer_stochastic_rounding_seed)
-
-        if self.clip_grad is not None and not _is_real_number(self.clip_grad):
-            raise TypeError(
-                f"`clip_grad` must be a number when provided, got {type(self.clip_grad).__name__}: {self.clip_grad!r}"
-            )
-
         for name in (
+            "optimizer_stochastic_rounding_seed",
             "warmup_steps",
             "gradient_accumulation_steps",
             "total_batch_size",
@@ -2268,86 +1910,79 @@ class TrainingArguments:
             "log_steps",
             "report_steps",
         ):
-            value = getattr(self, name, None)
-            if not _is_real_int(value):
-                raise TypeError(f"`{name}` must be an int, got {type(value).__name__}: {value!r}")
+            val = getattr(self, name, None)
+            if not _is_real_int(val):
+                raise TypeError(f"`{name}` must be an int, got {type(val).__name__}: {val!r}")
+        self.optimizer_stochastic_rounding_seed = int(self.optimizer_stochastic_rounding_seed)
 
         for name in ("eval_batch_size", "lmhead_chunksize", "quantization_group_size", "quantization_bits"):
-            value = getattr(self, name, None)
-            if value is not None and not _is_real_int(value):
-                raise TypeError(f"`{name}` must be an int when provided, got {type(value).__name__}: {value!r}")
+            val = getattr(self, name, None)
+            if val is not None and not _is_real_int(val):
+                raise TypeError(f"`{name}` must be an int when provided, got {type(val).__name__}: {val!r}")
 
         if isinstance(self.quantization_mode, str):
-            quantization_mode = self.quantization_mode.strip().lower()
-            self.quantization_mode = tp.cast(QuantizationMode | None, quantization_mode or None)
+            self.quantization_mode = tp.cast(QuantizationMode | None, self.quantization_mode.strip().lower() or None)
         if self.quantization_mode is not None and self.quantization_mode not in STE_QAT_QUANTIZATION_MODES:
             raise ValueError(
                 f"`quantization_mode` must be one of {STE_QAT_QUANTIZATION_MODES_DOC}, got {self.quantization_mode!r}."
             )
 
         self.step_partition_spec = _parse_partition_spec(self.step_partition_spec)
+        if self.eval_batch_size is None:
+            self.eval_batch_size = self.total_batch_size
 
-        self.eval_batch_size = self.eval_batch_size if self.eval_batch_size is not None else self.total_batch_size
-        if self.pose is None:
-            self.pose = PoSEConfig()
-        elif isinstance(self.pose, dict):
-            self.pose = PoSEConfig.from_dict(self.pose)
-        if self.randomized_yarn is None:
-            self.randomized_yarn = RandomizedYaRNConfig()
-        elif isinstance(self.randomized_yarn, dict):
-            self.randomized_yarn = RandomizedYaRNConfig.from_dict(self.randomized_yarn)
+        for attr, cfg_cls in (
+            ("pose", PoSEConfig),
+            ("randomized_yarn", RandomizedYaRNConfig),
+            ("process_encoder", ProcessEncoderConfig),
+        ):
+            val = getattr(self, attr)
+            if val is None:
+                setattr(self, attr, cfg_cls())
+            elif isinstance(val, dict):
+                setattr(self, attr, cfg_cls.from_dict(val))
         if self.pose.enabled and self.randomized_yarn.enabled:
             raise ValueError(
                 "`pose.enabled` and `randomized_yarn.enabled` are mutually exclusive: both rewrite position_ids."
             )
-        if self.process_encoder is None:
-            self.process_encoder = ProcessEncoderConfig()
-        elif isinstance(self.process_encoder, dict):
-            self.process_encoder = ProcessEncoderConfig.from_dict(self.process_encoder)
         if self.loss_config is None:
             self.loss_config = LossConfig()
-        if isinstance(self.loss_config, dict):
+        elif isinstance(self.loss_config, dict):
             self.loss_config = LossConfig(**self.loss_config)
-        if self.generation_interval is not None and self.generation_interval <= 0:
-            logger.warning("`generation_interval` must be positive; disabling preview generation.")
-            self.generation_interval = None
-        if self.benchmark_interval is not None and self.benchmark_interval <= 0:
-            logger.warning("`benchmark_interval` must be positive; disabling benchmark hooks.")
-            self.benchmark_interval = None
+
+        for attr, msg in (
+            ("generation_interval", "`generation_interval` must be positive; disabling preview generation."),
+            ("benchmark_interval", "`benchmark_interval` must be positive; disabling benchmark hooks."),
+        ):
+            val = getattr(self, attr)
+            if val is not None and val <= 0:
+                logger.warning(msg)
+                setattr(self, attr, None)
         if self.generation_num_prompts is not None:
             self.generation_num_prompts = max(1, int(self.generation_num_prompts))
+
         if self.benchmarks is None:
             self.benchmarks = []
         elif isinstance(self.benchmarks, collections.abc.Mapping):
             self.benchmarks = [dict(self.benchmarks)]
         elif isinstance(self.benchmarks, collections.abc.Sequence) and not isinstance(self.benchmarks, (str, bytes)):
-            self.benchmarks = [dict(benchmark) for benchmark in self.benchmarks]
+            self.benchmarks = [dict(b) for b in self.benchmarks]
         else:
             raise TypeError("`benchmarks` must be a BenchmarkConfig or a sequence of BenchmarkConfig values.")
-        normalize_benchmark_configs(self.benchmarks)  # early validation; resolved again at runtime
+        normalize_benchmark_configs(self.benchmarks)
+
         if self.esurge_max_num_seq_buckets is not None:
             self.esurge_max_num_seq_buckets = [int(v) for v in self.esurge_max_num_seq_buckets]
-        if self.esurge_recurrent_prefix_snapshots is not None:
-            if (
-                isinstance(self.esurge_recurrent_prefix_snapshots, bool)
-                or int(self.esurge_recurrent_prefix_snapshots) < 0
-            ):
-                raise ValueError(
-                    "`esurge_recurrent_prefix_snapshots` must be a non-negative integer when provided, "
-                    f"got {self.esurge_recurrent_prefix_snapshots!r}."
-                )
-            self.esurge_recurrent_prefix_snapshots = int(self.esurge_recurrent_prefix_snapshots)
-        if self.esurge_decode_prefix_snapshots is not None:
-            self.esurge_decode_prefix_snapshots = bool(self.esurge_decode_prefix_snapshots)
-        if self.esurge_snapshot_aware_routing is not None:
-            self.esurge_snapshot_aware_routing = bool(self.esurge_snapshot_aware_routing)
-        if self.esurge_dp_admission_hold is not None:
-            if isinstance(self.esurge_dp_admission_hold, bool) or int(self.esurge_dp_admission_hold) < 0:
-                raise ValueError(
-                    "`esurge_dp_admission_hold` must be a non-negative integer when provided, "
-                    f"got {self.esurge_dp_admission_hold!r}."
-                )
-            self.esurge_dp_admission_hold = int(self.esurge_dp_admission_hold)
+        for attr in ("esurge_recurrent_prefix_snapshots", "esurge_dp_admission_hold"):
+            val = getattr(self, attr)
+            if val is not None:
+                if isinstance(val, bool) or int(val) < 0:
+                    raise ValueError(f"`{attr}` must be a non-negative integer when provided, got {val!r}.")
+                setattr(self, attr, int(val))
+        for attr in ("esurge_decode_prefix_snapshots", "esurge_snapshot_aware_routing"):
+            val = getattr(self, attr)
+            if val is not None:
+                setattr(self, attr, bool(val))
         if self.esurge_data_parallelism_axis is not None:
             self.esurge_data_parallelism_axis = str(self.esurge_data_parallelism_axis).strip()
             if not self.esurge_data_parallelism_axis:
@@ -2355,16 +1990,11 @@ class TrainingArguments:
         if self.esurge_sharding_axis_dims is not None or self.esurge_sharding_dcn_axis_dims is not None:
             from easydel.infra.mixins._inference_sharding import normalize_sharding_axis_dims
 
-            if self.esurge_sharding_axis_dims is not None:
-                self.esurge_sharding_axis_dims = normalize_sharding_axis_dims(
-                    self.esurge_sharding_axis_dims,
-                    field_name="esurge_sharding_axis_dims",
-                )
-            if self.esurge_sharding_dcn_axis_dims is not None:
-                self.esurge_sharding_dcn_axis_dims = normalize_sharding_axis_dims(
-                    self.esurge_sharding_dcn_axis_dims,
-                    field_name="esurge_sharding_dcn_axis_dims",
-                )
+            for attr in ("esurge_sharding_axis_dims", "esurge_sharding_dcn_axis_dims"):
+                val = getattr(self, attr)
+                if val is not None:
+                    setattr(self, attr, normalize_sharding_axis_dims(val, field_name=attr))
+
         self.dynamic_sequence_buckets = bool(self.dynamic_sequence_buckets)
         if self.sequence_length_buckets is not None:
             from ._shared.sequence_bucketing import normalize_sequence_length_buckets
@@ -2376,8 +2006,7 @@ class TrainingArguments:
         )
         if self.esurge_distributed_coordination not in {"replicated", "zmq"}:
             raise ValueError(
-                "`esurge_distributed_coordination` must be 'replicated' or 'zmq', "
-                f"got {self.esurge_distributed_coordination!r}."
+                f"`esurge_distributed_coordination` must be 'replicated' or 'zmq', got {self.esurge_distributed_coordination!r}."
             )
         if (
             isinstance(self.esurge_distributed_control_port, bool)
@@ -2385,16 +2014,15 @@ class TrainingArguments:
             or not 1 <= int(self.esurge_distributed_control_port) <= 65535
         ):
             raise ValueError(
-                "`esurge_distributed_control_port` must be an integer in [1, 65535], "
-                f"got {self.esurge_distributed_control_port!r}."
+                f"`esurge_distributed_control_port` must be an integer in [1, 65535], got {self.esurge_distributed_control_port!r}."
             )
         if self.esurge_distributed_auth_token is not None:
             if not isinstance(self.esurge_distributed_auth_token, str):
                 raise TypeError(
-                    "`esurge_distributed_auth_token` must be a string when provided, got "
-                    f"{type(self.esurge_distributed_auth_token).__name__}."
+                    f"`esurge_distributed_auth_token` must be a string when provided, got {type(self.esurge_distributed_auth_token).__name__}."
                 )
             self.esurge_distributed_auth_token = self.esurge_distributed_auth_token.strip() or None
+
         self.continuous_batching = bool(self.continuous_batching)
         if self.turn_timeout_seconds is not None:
             if isinstance(self.turn_timeout_seconds, bool) or float(self.turn_timeout_seconds) <= 0.0:
@@ -2408,80 +2036,60 @@ class TrainingArguments:
             raise ValueError(f"`straggler_grace_seconds` must be non-negative; got {self.straggler_grace_seconds!r}.")
         self.straggler_grace_seconds = float(self.straggler_grace_seconds)
 
-        def _inherit_generation_attr(attr, fallback_name):
-            """Copy a fallback attribute into a generation attribute if unset.
+        for attr, fallback_name in (
+            ("generation_num_return_sequences", "num_generations_per_prompt"),
+            ("generation_num_return_sequences", "num_return_sequences"),
+            ("generation_top_p", "top_p"),
+            ("generation_top_k", "top_k"),
+            ("generation_presence_penalty", "presence_penalty"),
+            ("generation_frequency_penalty", "frequency_penalty"),
+            ("generation_repetition_penalty", "repetition_penalty"),
+            ("generation_temperature", "temperature_sampling"),
+            ("generation_max_new_tokens", "max_completion_length"),
+        ):
+            if getattr(self, attr, None) is None and hasattr(self, fallback_name):
+                fb = getattr(self, fallback_name)
+                if fb is not None and fb is not False:
+                    setattr(self, attr, fb)
 
-            Sets ``self.<attr>`` to ``self.<fallback_name>`` when the
-            generation attribute is None and the fallback holds a
-            non-None, non-False value.
-
-            Args:
-                attr: Name of the generation attribute to populate.
-                fallback_name: Name of the legacy/alternative attribute to
-                    read from.
-            """
-            current = getattr(self, attr, None)
-            if current is None and hasattr(self, fallback_name):
-                fallback_value = getattr(self, fallback_name)
-                if fallback_value is not None and fallback_value is not False:
-                    setattr(self, attr, fallback_value)
-
-        _inherit_generation_attr("generation_num_return_sequences", "num_generations_per_prompt")
-        _inherit_generation_attr("generation_num_return_sequences", "num_return_sequences")
-        _inherit_generation_attr("generation_top_p", "top_p")
-        _inherit_generation_attr("generation_top_k", "top_k")
-        _inherit_generation_attr("generation_presence_penalty", "presence_penalty")
-        _inherit_generation_attr("generation_frequency_penalty", "frequency_penalty")
-        _inherit_generation_attr("generation_repetition_penalty", "repetition_penalty")
-        _inherit_generation_attr("generation_temperature", "temperature_sampling")
-        _inherit_generation_attr("generation_max_new_tokens", "max_completion_length")
-
-        self.generation_top_p = _coerce_float(self.generation_top_p)
-        self.generation_temperature = _coerce_float(self.generation_temperature)
-        self.generation_top_k = _coerce_int(self.generation_top_k)
-        self.generation_presence_penalty = _coerce_float(self.generation_presence_penalty)
-        self.generation_frequency_penalty = _coerce_float(self.generation_frequency_penalty)
-        self.generation_repetition_penalty = _coerce_float(self.generation_repetition_penalty)
-        self.generation_num_return_sequences = _coerce_int(self.generation_num_return_sequences)
-        self.generation_max_new_tokens = _coerce_int(self.generation_max_new_tokens)
+        for attr in (
+            "generation_top_p",
+            "generation_temperature",
+            "generation_presence_penalty",
+            "generation_frequency_penalty",
+            "generation_repetition_penalty",
+        ):
+            setattr(self, attr, _coerce_float(getattr(self, attr)))
+        for attr in ("generation_top_k", "generation_num_return_sequences", "generation_max_new_tokens"):
+            setattr(self, attr, _coerce_int(getattr(self, attr)))
 
         if self.generation_extra_kwargs is not None and not isinstance(
             self.generation_extra_kwargs, collections.abc.Mapping
         ):
             raise TypeError(
-                "`generation_extra_kwargs` must be a mapping when provided, got "
-                f"{type(self.generation_extra_kwargs).__name__}: {self.generation_extra_kwargs!r}"
+                f"`generation_extra_kwargs` must be a mapping when provided, got {type(self.generation_extra_kwargs).__name__}: {self.generation_extra_kwargs!r}"
             )
-        generation_extra_kwargs = dict(self.generation_extra_kwargs or {})
-
-        generation_kwargs = getattr(self, "generation_kwargs", None)
-        if generation_kwargs is not None:
-            if not isinstance(generation_kwargs, collections.abc.Mapping):
+        gen_extra = dict(self.generation_extra_kwargs or {})
+        gen_kwargs = getattr(self, "generation_kwargs", None)
+        if gen_kwargs is not None:
+            if not isinstance(gen_kwargs, collections.abc.Mapping):
                 raise TypeError(
-                    "`generation_kwargs` must be a mapping when provided, got "
-                    f"{type(generation_kwargs).__name__}: {generation_kwargs!r}"
+                    f"`generation_kwargs` must be a mapping when provided, got {type(gen_kwargs).__name__}: {gen_kwargs!r}"
                 )
-            generation_extra_kwargs.update(generation_kwargs)
-
-        for attr_name, kwarg_name in (("min_p", "min_p"),):
-            value = getattr(self, attr_name, None)
-            if value is not None and kwarg_name not in generation_extra_kwargs:
-                generation_extra_kwargs[kwarg_name] = value
-        for attr_name, kwarg_name in (
-            ("presence_penalty", "presence_penalty"),
-            ("frequency_penalty", "frequency_penalty"),
-            ("repetition_penalty", "repetition_penalty"),
-        ):
-            value = getattr(self, attr_name, None)
-            generation_value = getattr(self, f"generation_{attr_name}", None)
-            if value is not None and generation_value is None and kwarg_name not in generation_extra_kwargs:
-                generation_extra_kwargs[kwarg_name] = value
-        self.generation_extra_kwargs = generation_extra_kwargs or None
+            gen_extra.update(gen_kwargs)
+        min_p = getattr(self, "min_p", None)
+        if min_p is not None and "min_p" not in gen_extra:
+            gen_extra["min_p"] = min_p
+        for name in ("presence_penalty", "frequency_penalty", "repetition_penalty"):
+            val = getattr(self, name, None)
+            if val is not None and getattr(self, f"generation_{name}", None) is None and name not in gen_extra:
+                gen_extra[name] = val
+        self.generation_extra_kwargs = gen_extra or None
 
         if self.generation_do_sample is None:
             if any(
-                getattr(self, name, None) is not None
-                for name in ("generation_top_p", "generation_top_k", "generation_temperature")
+                getattr(self, k, None) is not None
+                for k in ("generation_top_p", "generation_top_k", "generation_temperature")
             ):
                 self.generation_do_sample = True
         if self.generation_do_sample is None and hasattr(self, "do_sample"):
@@ -2491,31 +2099,6 @@ class TrainingArguments:
 
     @staticmethod
     def _time_to_seconds(time_str: str) -> int:
-        """
-        Convert a human-readable time string to seconds.
-
-        Supports various time formats:
-        - Days: "1d", "2day", "3days"
-        - Hours: "23h", "2hour", "3hours"
-        - Minutes: "50min", "30m", "45minutes"
-        - Seconds: "30s", "120sec", "60seconds"
-        - Compound durations: "1d2h30m", "2 hours 30 minutes"
-
-        Args:
-            time_str: The time string to convert
-
-        Returns:
-            int: The equivalent time in seconds
-
-        Raises:
-            ValueError: If the time format is not recognized
-
-        Example:
-            >>> _time_to_seconds("2h30min")
-            9000
-            >>> _time_to_seconds("90min")
-            5400
-        """
         unit_to_seconds = {
             "d": 86400,
             "day": 86400,
@@ -2539,92 +2122,32 @@ class TrainingArguments:
         return sum(int(value) * unit_to_seconds[unit] for value, unit in re.findall(token, time_str.lower()))
 
     def get_path(self) -> ePathLike:
-        """Get the path to the checkpoint directory.
-
-        Returns:
-            ePathLike: The path to the checkpoint directory, combining
-                      save_directory and model_name.
-
-        Note:
-            Creates a model-specific subdirectory within the main save directory.
-        """
         return ePath(self.save_directory) / self.model_name  # pyright: ignore[reportReturnType]
 
     def ensure_checkpoint_path(self):
-        """Create the checkpoint directory if it doesn't exist.
-
-        Ensures the full checkpoint path including parent directories
-        exists on the filesystem. Safe to call multiple times.
-
-        Note:
-            Uses mkdir with parents=True to create full directory tree.
-        """
-        path = self.get_path()
-        path.mkdir(parents=True, exist_ok=True)
+        self.get_path().mkdir(parents=True, exist_ok=True)
 
     def get_tx_template(self, possible_max: int | None = None) -> GradientTransformation:
-        """Get the optimizer transformation without a specific step count.
-
-        Useful for creating a template optimizer when the total number of
-        training steps is not yet known (e.g., during checkpoint loading).
-
-        Args:
-            possible_max: Maximum step count to use. Defaults to 2^63-1.
-
-        Returns:
-            GradientTransformation: The configured Optax optimizer chain.
-        """
-        if possible_max is None:
-            possible_max = 2**63 - 1
-        optimizer = self.get_optimizer_and_scheduler(possible_max)[0]
-        if self.pruning_module is not None:
-            optimizer = self.pruning_module.wrap_optax(optimizer)
-        return optimizer
+        optimizer = self.get_optimizer_and_scheduler(2**63 - 1 if possible_max is None else possible_max)[0]
+        return self.pruning_module.wrap_optax(optimizer) if self.pruning_module is not None else optimizer
 
     def get_optimizer_and_scheduler(self, steps: int | None = None):
-        """
-        Create and return the optimizer and learning rate scheduler.
-
-        This method uses the OptimizerFactory to create the configured optimizer
-        and scheduler based on the training arguments. It handles:
-        - Standard optimizers (AdamW, SGD, etc.)
-        - Learning rate schedules (linear, cosine, constant)
-        - Gradient clipping and weight decay
-        - Custom optimizers and schedulers
-
-        Args:
-            steps: Optional override for the number of training steps.
-                   If not provided, uses the value from self.optimizer_kwargs.
-
-        Returns:
-            tuple: A tuple of (optimizer, scheduler) where:
-                - optimizer: Optax GradientTransformation
-                - scheduler: Learning rate schedule function
-
-        Note:
-            The optimizer is an Optax transformation chain that may include
-            gradient clipping, weight decay, and other transformations.
-        """
-
         optimizer_kwargs = deepcopy(self._build_optimizer_kwargs())
         if steps is not None:
             optimizer_kwargs["steps"] = steps
         scheduler = optimizer_kwargs.pop("scheduler", None)
-        if scheduler == "none":
+        if scheduler in ("none", EasyDeLSchedulers.NONE):
             scheduler = None
-        if scheduler == EasyDeLSchedulers.NONE:
-            scheduler = None
-        warmup_steps = optimizer_kwargs.pop("warmup_steps", None)
         scheduler_config = SchedulerConfig(
             scheduler_type=scheduler,
             steps=optimizer_kwargs.pop("steps"),
             learning_rate=optimizer_kwargs.pop("learning_rate"),
             learning_rate_end=optimizer_kwargs.pop("learning_rate_end"),
-            warmup_steps=warmup_steps or None,
+            warmup_steps=optimizer_kwargs.pop("warmup_steps", None) or None,
             exponent=optimizer_kwargs.pop("exponent", 1),
         )
         optimizer_kwargs.pop("gradient_accumulation_steps", 0)
-        optimizer, scheduler = OptimizerFactory.create(
+        return OptimizerFactory.create(
             optimizer_type=optimizer_kwargs.pop("optimizer"),
             scheduler_config=scheduler_config,
             clip_grad=optimizer_kwargs.pop("clip_grad"),
@@ -2636,22 +2159,10 @@ class TrainingArguments:
             custom_scheduler=self.custom_scheduler,
             **optimizer_kwargs,
         )
-        return optimizer, scheduler
 
     def get_streaming_checkpointer(self):
-        """Get the asynchronous checkpoint manager.
-
-        Returns:
-            AsyncCheckpointManager: The checkpoint manager for handling
-                                   asynchronous model checkpointing.
-
-        Note:
-            The AsyncCheckpointManager allows non-blocking checkpoint
-            saves during training, improving training efficiency.
-        """
         if self._im_a_hidden_checkpoint_manager is not None:
             return self._im_a_hidden_checkpoint_manager
-
         save_directory = self._get_save_directory()
         if save_directory is None:
             raise ValueError("A save_directory and model_name are required to create a checkpoint manager.")
@@ -2660,73 +2171,21 @@ class TrainingArguments:
             save_interval=self.get_save_interval_timedelta(),
             step_policies=self.get_checkpoint_policies(),
         )
-
         return self._im_a_hidden_checkpoint_manager
 
     def get_checkpoint_policies(self):
-        """Convert save_steps configuration to CheckpointInterval policies.
-
-        Returns:
-            list[CheckpointInterval]: List of checkpoint interval policies.
-                Returns empty list if save_steps is None.
-
-        Example:
-            >>> args = TrainingArguments(save_steps=1000)
-            >>> policies = args.get_checkpoint_policies()
-            >>> # Returns: [CheckpointInterval(every=1000, until=None)]
-        """
         from spectrax.serialization import CheckpointInterval
 
-        if self.save_steps is None:
-            return []
-        return [CheckpointInterval(every=self.save_steps, until=None)]
+        return [] if self.save_steps is None else [CheckpointInterval(every=self.save_steps, until=None)]
 
     def get_save_interval_timedelta(self):
-        """Get time-based checkpoint save interval as timedelta.
-
-        Returns:
-            timedelta | None: Time interval for temporary checkpoints,
-                or None if no time-based saving is configured.
-
-        Note:
-            Currently returns None. Can be extended to support
-            time-based checkpoint saving via new TrainingArguments field.
-        """
-        if self.save_interval_minutes is not None:
-            return datetime.timedelta(minutes=self.save_interval_minutes)
-        return None
+        return None if self.save_interval_minutes is None else datetime.timedelta(minutes=self.save_interval_minutes)
 
     @property
     def _tensorboard(self):
-        """Lazy initialization of the SpectraX TensorBoard writer.
-
-        Returns:
-            SummaryWriter | None: TensorBoard writer instance, or None if the
-                save path is not configured or metrics logging is disabled on
-                this worker.
-        """
-        if not self.can_log_metrics:
-            return None
-        writer = self.__dict__.get("_tensorboard_writer")
-        if writer is not None:
-            return writer
-        from easydel.utils.helpers import SummaryWriter
-
-        path = self._get_save_directory(create=True)
-        if path is None:
-            return None
-        writer = SummaryWriter(log_dir=str(path))
-        self.__dict__["_tensorboard_writer"] = writer
-        weakref.finalize(self, _close_summary_writer, writer)
-        return writer
+        return _telemetry.get_or_create_tensorboard(self)
 
     def get_tensorboard(self) -> SummaryWriter | None:
-        """Get the SpectraX TensorBoard SummaryWriter for logging metrics.
-
-        Returns:
-            SummaryWriter | None: The TensorBoard writer instance, or None if it
-                is not available, not configured, or disabled for this worker.
-        """
         if not self.can_log_metrics:
             return None
         try:
@@ -2735,9 +2194,7 @@ class TrainingArguments:
             return None
 
     def close_tensorboard(self) -> None:
-        """Flush and close the cached TensorBoard SummaryWriter, if one was opened."""
-        writer = self.__dict__.pop("_tensorboard_writer", None)
-        _close_summary_writer(writer)
+        _close_summary_writer(self.__dict__.pop("_tensorboard_writer", None))
 
     @staticmethod
     def resolve_eyvan_storage_path(
@@ -2747,35 +2204,16 @@ class TrainingArguments:
         create: bool | None = None,
         **kwargs: tp.Any,
     ) -> str:
-        """Resolve a regional Eyvan GCS path (``gs://eyvan_<region>/...``) for checkpoints or datasets.
-
-        Delegates lazily to :func:`easydel.utils.eyvan_helpers.storage_path` so
-        calling this helper never pulls in ``eyvan.sdk``, ``fastapi``, or ``uvicorn``.
-
-        Args:
-            *parts: Relative object path segments appended under the regional bucket
-                (e.g. ``args.resolve_eyvan_storage_path("checkpoints", "qwen3-8b")``).
-            region: Optional GCP region override (auto-detected when omitted).
-            zone: Optional GCP zone override (implies its parent region).
-            create: Consent-by-default bucket creation policy (``True``, ``False``, or ``None``).
-            **kwargs: Additional keyword arguments forwarded to
-                :func:`easydel.utils.eyvan_helpers.storage_path`.
-
-        Returns:
-            Canonical ``gs://`` URI string.
-        """
         from easydel.utils.eyvan_helpers import storage_path
 
         return storage_path(*parts, region=region, zone=zone, create=create, **kwargs)
 
     @property
     def eyvan_tracker(self) -> EyvanTracker:
-        """Return the unified :class:`EyvanTracker` attached to this configuration."""
         return EyvanTracker.for_arguments(self)
 
     @property
     def eyvan_tracking_enabled(self) -> bool:
-        """Whether Eyvan experiment tracking is active for this process."""
         return self.eyvan_tracker.enabled
 
     def _bind_eyvan_runtime_context(
@@ -2787,7 +2225,6 @@ class TrainingArguments:
         extra_trainer_tags: tp.Iterable[str] | None = None,
         auto_run_name: str | None = None,
     ) -> None:
-        """Record lightweight trainer/model/env metadata on :attr:`eyvan_tracker`."""
         self.eyvan_tracker.bind_context(
             trainer=trainer,
             model=model,
@@ -2803,134 +2240,29 @@ class TrainingArguments:
         model: tp.Any = None,
         trainer_slug: str | None = None,
     ) -> str:
-        """Resolve and cache the human-readable Eyvan run name for this config instance."""
         return self.eyvan_tracker.resolve_run_name(trainer=trainer, model=model, trainer_slug=trainer_slug)
 
-    def get_eyvan_track(
-        self,
-        *,
-        trainer: tp.Any = None,
-        model: tp.Any = None,
-        env_name: str | None = None,
-    ):
-        """Lazily initialize and return the cached Eyvan tracking :class:`~eyvan.track.Run`."""
+    def get_eyvan_track(self, *, trainer: tp.Any = None, model: tp.Any = None, env_name: str | None = None):
         return self.eyvan_tracker.ensure_run(trainer=trainer, model=model, env_name=env_name)
 
     def close_eyvan_track(self, status: str = "finished") -> None:
-        """Idempotently flush, finish, and clear the cached Eyvan tracking run."""
         self.eyvan_tracker.close(status=status)
 
     def get_wandb_init(self):
-        """
-        Initialize Weights & Biases for experiment tracking.
-
-        This method creates a new WandB run with appropriate configuration:
-        - Project name based on model name and optional prefix
-        - Run name with timestamp if not specified
-        - Configuration dictionary from training arguments
-        - Standard tags for EasyDeL experiments
-
-        The method handles process-level initialization, ensuring only the
-        main process creates the WandB run in distributed settings.
-
-        Returns:
-            wandb.Run | None: The initialized WandB run object, or None if:
-                - WandB is not installed
-                - use_wandb is False
-                - Not the main process and log_all_workers is False
-
-        Note:
-            WandB initialization is skipped in performance mode to reduce overhead.
-        """
-        if self.can_log_metrics:
-            if not self.use_wandb:
-                return None
-            if wandb is None:
-                warnings.warn(
-                    "you have used `use_wandb=True` but you haven't install wandb.",
-                    stacklevel=1,
-                )
-                return None
-            wandb_name = self.wandb_name
-            prefix = (self.trainer_prefix or "").strip()
-            project_suffix = f"-{prefix}" if prefix else ""
-            resolved_model_name = self.model_name if isinstance(self.model_name, str) and self.model_name else "model"
-            safe_model_name = resolved_model_name.lower().replace("/", "-")
-            if wandb_name is None:
-                wandb_name = self.build_wandb_run_name(safe_model_name)
-            else:
-                wandb_name = wandb_name + "-" + safe_model_name
-            return wandb.init(
-                project=getattr(self, "wandb_project", None) or f"EasyDeL{project_suffix}",
-                group=getattr(self, "wandb_run_group", None),
-                config=trainer_logging_config(self.to_dict()),
-                save_code=True,
-                name=wandb_name,
-                tags=["EasyDeL", "Jax", "Train", "LLM", "VLM"],
-                entity=self.wandb_entity,
-            )
-        return None
+        return _telemetry.init_wandb_run(self, wandb)
 
     @staticmethod
     def _wandb_token(value: tp.Any, fallback: str = "na") -> str:
-        """Normalize arbitrary config values into safe W&B name tokens."""
-        if value is None:
-            return fallback
-        if hasattr(value, "value"):
-            value = value.value
-        token = str(value).strip().lower()
-        token = token.replace("/", "-").replace(" ", "")
-        token = re.sub(r"[^a-z0-9._-]", "-", token)
-        token = re.sub(r"-{2,}", "-", token).strip("-")
-        return token or fallback
+        return _telemetry.wandb_token(value, fallback=fallback)
 
     @staticmethod
     def _wandb_float_token(value: float | int | None, fallback: str = "none") -> str:
-        """Format a numeric value as a compact string token for W&B run names.
+        return _telemetry.wandb_float_token(value, fallback=fallback)
 
-        Args:
-            value: The numeric value to format, or None.
-            fallback: String to return when ``value`` is None.
-
-        Returns:
-            A compact string representation (e.g., ``"5e-05"``) or the
-            fallback string.
-        """
-        if value is None:
-            return fallback
-        number = float(value)
-        token = f"{number:g}".replace("+", "")
-        return token
-
-    def build_wandb_run_name(
-        self,
-        model_name: str,
-        size_in_billion: float | None = None,
-    ) -> str:
-        """Build a structured default W&B run name.
-
-        Format (when size_in_billion is provided):
-            ``{model_name}-{size}b-b{batch}-lr{lr}-tx-{optimizer}``
-        Format (when size_in_billion is None):
-            ``{model_name}-b{batch}-lr{lr}-tx-{optimizer}``
-        """
-        batch = int(self.total_batch_size)
-        lr = self._wandb_float_token(self.learning_rate, fallback="none")
-        optimizer = self._wandb_token(self.optimizer, fallback="NA")
-        if size_in_billion is not None:
-            size = self._wandb_float_token(size_in_billion)
-            return f"{model_name}-{size}b-b{batch}-lr{lr}-tx-{optimizer}"
-        return f"{model_name}-b{batch}-lr{lr}-tx-{optimizer}"
+    def build_wandb_run_name(self, model_name: str, size_in_billion: float | None = None) -> str:
+        return _telemetry.build_wandb_run_name(self, model_name, size_in_billion=size_in_billion)
 
     def ensure_training_time_limit(self, time_passed):
-        """Check if training has exceeded the configured time limit.
-
-        Args:
-            time_passed: Elapsed training time in seconds.
-
-        Raises:
-            EasyDeLTimerError: If elapsed time exceeds training_time_limit.
-        """
         if self.training_time_limit is not None and time_passed > self._time_to_seconds(self.training_time_limit):
             raise EasyDeLTimerError("Time Out")
 
@@ -2942,137 +2274,24 @@ class TrainingArguments:
         *,
         axes: tp.Mapping[str, float | int] | None = None,
     ):
-        """
-        Log metrics to configured logging backends.
-
-        This method handles logging to multiple backends (WandB, TensorBoard,
-        Eyvan) and supports various metric types including scalars, histograms,
-        and distributions. It automatically filters and formats metrics for each
-        backend's requirements.
-
-        Args:
-            metrics: Dictionary of metric names to values. Values can be:
-                - Scalars (float, int)
-                - Arrays (numpy, JAX arrays)
-                - Histograms (tuple of bin_counts and bin_edges)
-                - Tensors (automatically converted)
-            step: The current training/evaluation step
-            log_as: Special logging mode:
-                - None: Regular step-based logging
-                - "summary": Log as final summary
-                - "config": Log as configuration
-            axes: Optional extra x-axis values (e.g. ``{"tokens": ..., "wall_s": ...}``)
-                forwarded to Eyvan tracking.
-
-        Note:
-            - Metrics are automatically filtered for None values
-            - Array metrics are converted to appropriate formats
-            - Gradient norm metrics are restructured for clarity
-            - Logging only occurs if can_log_metrics is True
-        """
-
         if self.can_log_metrics:
-            filtered_metrics = {k: v for k, v in metrics.items() if v is not None}
-            metrics = {self._restructure_metric_name(k): get_safe_arr(v) for k, v in filtered_metrics.items()}
-            self._log_to_wandb(metrics, step, log_as)
-            self._log_to_tensorboard(metrics, step, log_as)
-            self._log_to_eyvan(metrics, step, log_as, axes=axes)
+            filtered = {self._restructure_metric_name(k): get_safe_arr(v) for k, v in metrics.items() if v is not None}
+            self._log_to_wandb(filtered, step, log_as)
+            self._log_to_tensorboard(filtered, step, log_as)
+            self._log_to_eyvan(filtered, step, log_as, axes=axes)
 
     def _restructure_metric_name(self, metric_name: str) -> str:
-        """
-        Restructures the metric name for logging.
-
-        Args:
-          metric_name (str): The original metric name.
-
-        Returns:
-          str: The restructured metric name.
-        """
-        if metric_name.startswith("train/grad_norm/"):
-            return metric_name.replace("train/grad_norm/", "grad_norm/")
-        return metric_name
+        return (
+            metric_name.replace("train/grad_norm/", "grad_norm/")
+            if metric_name.startswith("train/grad_norm/")
+            else metric_name
+        )
 
     def log_weight_distribution(self, state, step: int):
-        """
-        Log weight distribution histograms and statistics.
-
-        This method computes and logs detailed statistics about model weights,
-        including histograms and summary statistics (mean, std, min, max).
-        It's useful for monitoring training stability and detecting issues
-        like gradient explosion or vanishing.
-
-        Args:
-            state: Model state containing parameters to analyze
-            step: Current training step for logging
-
-        Note:
-            - Only logs at intervals defined by weight_distribution_log_steps
-            - Uses weight_distribution_pattern to filter parameters
-            - Computes statistics across all processes in distributed training
-            - Logs both histograms and scalar statistics for each parameter
-        """
-        if self.weight_distribution_log_steps <= 0:
-            return
-        try:
-            if (step % self.weight_distribution_log_steps) == 0:
-                stats = compute_weight_stats(state.graphstate, self.weight_distribution_pattern)
-                stats = jax.device_get(stats)
-
-                metrics = {}
-                for key, histogram in stats.items():
-                    try:
-                        if isinstance(histogram, MetricsHistogram):
-                            path = key.replace("/", ".")
-                            metrics[f"weights-histogram/{path}"] = (
-                                histogram.bin_counts.tolist(),
-                                histogram.bin_edges.tolist(),
-                            )
-
-                            base_path = key.removesuffix("/histogram").replace("/", ".")
-                            metrics[f"weights-information/{base_path}/mean"] = float(
-                                np.asarray(histogram.mean).reshape(()).item()
-                            )
-                            metrics[f"weights-information/{base_path}/std"] = float(
-                                np.asarray(histogram.std).reshape(()).item()
-                            )
-                            metrics[f"weights-information/{base_path}/min"] = float(
-                                np.asarray(histogram.min).reshape(()).item()
-                            )
-                            metrics[f"weights-information/{base_path}/max"] = float(
-                                np.asarray(histogram.max).reshape(()).item()
-                            )
-                        else:
-                            path = key.replace("/", ".")
-                            metrics[f"weights-information/{path}"] = histogram
-                    except Exception as e:
-                        traceback.print_exc()
-                        raise e
-
-                self.log_metrics(metrics, step)
-
-        except Exception as e:
-            logger.warning(f"Failed to log weight distribution {e}...")
+        _telemetry.log_weight_distribution(self, state, step)
 
     def log_watchers(self, state, step: int):
-        """Run all registered ``LogWatcher`` instances and log their metrics.
-
-        Each watcher is only evaluated when ``step`` is a multiple of its
-        ``interval``. Results are sent through the standard
-        ``log_metrics`` pipeline (wandb / TensorBoard).
-
-        Args:
-            state: Model state whose ``graphstate`` contains the parameters.
-            step: Current training step.
-        """
-        if not self.watchers:
-            return
-        try:
-            metrics = run_watchers(self.watchers, state.graphstate, step)
-            if metrics:
-                metrics = jax.device_get(metrics)
-                self.log_metrics(metrics, step)
-        except Exception as e:
-            logger.warning(f"Failed to log watchers: {e}...")
+        _telemetry.log_watchers(self, state, step)
 
     def _log_to_wandb(
         self,
@@ -3080,59 +2299,7 @@ class TrainingArguments:
         step: int,
         log_as: tp.Literal["summary", "config"] | None = None,
     ):
-        """
-        Log metrics to Weights & Biases (wandb).
-
-        This method processes the given metrics and logs them to wandb if it's enabled and properly initialized.
-
-        Args:
-            metrics: A dictionary of metrics to log. Keys are metric names, values are the metric values.
-            step: The current step or iteration number.
-            log_as: How to log the metrics
-                (None for regular logging, "summary" for wandb.summary, "config" for wandb.config)
-        """
-        if self.use_wandb and wandb is not None:
-            if log_as == "summary":
-                wandb.summary.update(metrics)
-            elif log_as == "config":
-                wandb.config.update(metrics)
-            else:
-                wandb_metrics = {}
-                for key, value in metrics.items():
-                    try:
-                        if isinstance(value, tuple) and len(value) == 2:
-                            bin_counts, bin_edges = value
-                            if isinstance(bin_counts, list | np.ndarray | jax.Array) and isinstance(
-                                bin_edges, list | np.ndarray | jax.Array
-                            ):
-                                bin_counts = np.asarray(
-                                    jax.device_get(bin_counts) if isinstance(bin_counts, jax.Array) else bin_counts
-                                ).reshape(-1)
-                                bin_edges = np.asarray(
-                                    jax.device_get(bin_edges) if isinstance(bin_edges, jax.Array) else bin_edges
-                                ).reshape(-1)
-                                if bin_edges.dtype == jnp.bfloat16:
-                                    bin_edges = bin_edges.astype(np.float32)
-                                np_histogram = (bin_counts, bin_edges)
-
-                                wandb_metrics[key] = wandb.Histogram(np_histogram=np_histogram)
-                                continue
-
-                        wandb_metrics[key] = (
-                            self._create_wandb_histogram(value)
-                            if isinstance(value, float | int | list | tuple | np.ndarray | np.generic | jax.Array)
-                            else value
-                        )
-
-                    except Exception as e:
-                        warnings.warn(f"Failed to log metric {key} to wandb: {e}", stacklevel=3)
-
-                wandb_metrics = {k: v for k, v in wandb_metrics.items() if v is not None}
-
-                try:
-                    wandb.log(wandb_metrics, step=step)
-                except Exception as e:
-                    warnings.warn(f"Failed to log metrics to wandb: {e}", stacklevel=3)
+        _telemetry.log_to_wandb(self, metrics, step, log_as, wandb)
 
     def _log_to_tensorboard(
         self,
@@ -3140,40 +2307,8 @@ class TrainingArguments:
         step: int,
         log_as: tp.Literal["summary", "config"] | None = None,
     ):
-        """
-        Log metrics to TensorBoard.
-
-        Args:
-            metrics: A dictionary of metrics to log
-            step: The current step or iteration number
-            log_as: Currently not used for TensorBoard
-        """
-        summary_writer = self.get_tensorboard()
-        if summary_writer is not None:
-            try:
-                for key, value in metrics.items():
-                    try:
-                        if isinstance(value, float | int | np.floating | np.integer):
-                            summary_writer.add_scalar(
-                                key, float(value) if isinstance(value, np.floating) else value, step
-                            )
-                        elif isinstance(value, tuple) and len(value) == 2:
-                            bin_counts, bin_edges = value
-                            if isinstance(bin_counts, list | np.ndarray | jax.Array) and isinstance(
-                                bin_edges, list | np.ndarray | jax.Array
-                            ):
-                                samples = histogram_tuple_to_samples(bin_counts, bin_edges)
-                                if samples.size > 0:
-                                    summary_writer.add_histogram(key, samples, step)
-                        elif isinstance(value, list | np.ndarray | jax.Array):
-                            arr = np.asarray(jax.device_get(value) if isinstance(value, jax.Array) else value)
-                            if arr.dtype == jnp.bfloat16:
-                                arr = arr.astype(np.float32)
-                            summary_writer.add_histogram(key, arr, step)
-                    except Exception as e:
-                        warnings.warn(f"Failed to log metric {key} to TensorBoard: {e}", stacklevel=1)
-            finally:
-                summary_writer.flush()
+        del log_as
+        _telemetry.log_to_tensorboard(self, metrics, step)
 
     def _log_to_eyvan(
         self,
@@ -3183,163 +2318,33 @@ class TrainingArguments:
         *,
         axes: tp.Mapping[str, float | int] | None = None,
     ) -> None:
-        """Delegate metric logging and rank-0 progress reporting to :attr:`eyvan_tracker`."""
         self.eyvan_tracker.log_metrics(metrics, step, log_as, axes=axes)
 
-    def log_eyvan_completions(
-        self,
-        prompt: str,
-        responses: tp.Sequence[str],
-        *,
-        rewards: tp.Any = None,
-        advantages: tp.Any = None,
-        group: str | int | None = None,
-        answer: str | None = None,
-        tokens: tp.Any = None,
-        kl: tp.Any = None,
-        truncated: tp.Any = None,
-        policy_version: int | None = None,
-        step: int | None = None,
-    ) -> bool:
-        """Record one LLM-RL completion group via :attr:`eyvan_tracker`."""
-        return self.eyvan_tracker.log_completions(
-            prompt,
-            responses,
-            rewards=rewards,
-            advantages=advantages,
-            group=group,
-            answer=answer,
-            tokens=tokens,
-            kl=kl,
-            truncated=truncated,
-            policy_version=policy_version,
-            step=step,
-        )
+    def log_eyvan_completions(self, *args: tp.Any, **kwargs: tp.Any) -> bool:
+        return self.eyvan_tracker.log_completions(*args, **kwargs)
 
     log_eyvan_completions._eyvan_tracker_delegate = True  # type: ignore[attr-defined]
 
-    def log_eyvan_episode(
-        self,
-        ret: tp.Any,
-        length: int | None = None,
-        *,
-        success: bool | None = None,
-        kind: str = "train",
-        actor: str | int | None = None,
-        env: str | None = None,
-        seed: int | None = None,
-        policy_version: int | None = None,
-        learner_version: int | None = None,
-        checkpoint: str | None = None,
-        step: int | None = None,
-        axes: tp.Mapping[str, tp.Any] | None = None,
-        extra: tp.Mapping[str, tp.Any] | None = None,
-    ) -> bool:
-        """Record one completed RL episode via :attr:`eyvan_tracker`."""
-        return self.eyvan_tracker.log_episode(
-            ret,
-            length,
-            success=success,
-            kind=kind,
-            actor=actor,
-            env=env,
-            seed=seed,
-            policy_version=policy_version,
-            learner_version=learner_version,
-            checkpoint=checkpoint,
-            step=step,
-            axes=axes,
-            extra=extra,
-        )
+    def log_eyvan_episode(self, *args: tp.Any, **kwargs: tp.Any) -> bool:
+        return self.eyvan_tracker.log_episode(*args, **kwargs)
 
     log_eyvan_episode._eyvan_tracker_delegate = True  # type: ignore[attr-defined]
 
-    def log_eyvan_rollout(
-        self,
-        steps: tp.Any = None,
-        *,
-        tracks: tp.Mapping[str, tp.Any] | None = None,
-        actions: tp.Any = None,
-        action_names: tp.Any = None,
-        every: int = 1,
-        episode_id: str | int | None = None,
-        actor: str | int | None = None,
-        env: str | None = None,
-        kind: str = "train",
-        policy_version: int | None = None,
-        step: int | None = None,
-        axes: tp.Mapping[str, tp.Any] | None = None,
-    ) -> bool:
-        """Record a sampled RL trajectory via :attr:`eyvan_tracker`."""
-        return self.eyvan_tracker.log_rollout(
-            steps,
-            tracks=tracks,
-            actions=actions,
-            action_names=action_names,
-            every=every,
-            episode_id=episode_id,
-            actor=actor,
-            env=env,
-            kind=kind,
-            policy_version=policy_version,
-            step=step,
-            axes=axes,
-        )
+    def log_eyvan_rollout(self, *args: tp.Any, **kwargs: tp.Any) -> bool:
+        return self.eyvan_tracker.log_rollout(*args, **kwargs)
 
     log_eyvan_rollout._eyvan_tracker_delegate = True  # type: ignore[attr-defined]
 
-    def log_eyvan_histogram(
-        self,
-        key: str,
-        values: tp.Any,
-        *,
-        step: int | None = None,
-        bins: int = 64,
-        axes: tp.Mapping[str, tp.Any] | None = None,
-    ) -> bool:
-        """Record a numeric distribution histogram via :attr:`eyvan_tracker`."""
-        return self.eyvan_tracker.log_histogram(key, values, step=step, bins=bins, axes=axes)
+    def log_eyvan_histogram(self, *args: tp.Any, **kwargs: tp.Any) -> bool:
+        return self.eyvan_tracker.log_histogram(*args, **kwargs)
 
     log_eyvan_histogram._eyvan_tracker_delegate = True  # type: ignore[attr-defined]
 
     def _create_wandb_histogram(self, value):
-        """Create a wandb.Histogram object from the given value.
-
-        Args:
-            value: The value to convert into a wandb.Histogram. Can be:
-                  - JAX array
-                  - NumPy array or generic
-                  - Other numeric types
-
-        Returns:
-            wandb.Histogram | None: A wandb.Histogram object if successful,
-                                   None if an error occurs.
-
-        Note:
-            Handles dtype conversion for bfloat16 to float32 for
-            compatibility with wandb. Automatically moves JAX arrays to CPU.
-        """
-        try:
-            if isinstance(value, jax.Array | np.ndarray | np.generic):
-                value = np.array(jax.device_get(value))
-                if value.dtype == jnp.bfloat16:
-                    value = value.astype(np.float32)
-                return wandb.Histogram(value)
-            return value
-        except Exception as e:
-            warnings.warn(f"Failed to create wandb histogram: {e}", stacklevel=1)
-            return None
+        return _telemetry.create_wandb_histogram(value, wandb)
 
     @classmethod
     def _dict_from_json_file(cls, json_file: str | os.PathLike):
-        """Load a JSON file and return its contents as a dictionary.
-
-        Args:
-            json_file: Path to the JSON configuration file.
-
-        Returns:
-            dict: The parsed JSON contents.
-        """
         return json.loads(ePath(json_file).read_text())
 
     _RUNTIME_ONLY_FIELDS: tp.ClassVar[frozenset[str]] = frozenset(
@@ -3356,31 +2361,21 @@ class TrainingArguments:
     )
 
     def to_dict(self) -> dict[str, tp.Any]:
-        """Serializes this instance to a dictionary.
-
-        Returns:
-            dict[str, tp.Any]: A dictionary containing all serializable fields.
-        """
-        # Runtime-only fields (callables, live watchers, bucket objects/dataloaders,
-        # pruning wrappers, MPMD schedules) are not reconstructable from JSON and
-        # must not leak as stringified objects into the saved projection.
+        """Serialize all JSON-compatible fields to a dictionary."""
         result = {}
         for field_obj in fields(self):
-            value = getattr(self, field_obj.name)
-            if value is Ellipsis:
-                continue
-            if field_obj.name.startswith("_"):
-                continue
-            if field_obj.name in self._RUNTIME_ONLY_FIELDS:
+            name = field_obj.name
+            value = getattr(self, name)
+            if value is Ellipsis or name.startswith("_") or name in self._RUNTIME_ONLY_FIELDS:
                 continue
             if _is_dtype_like(value):
-                result[field_obj.name] = jnp.dtype(value).name
+                result[name] = jnp.dtype(value).name
             elif isinstance(value, tuple):
-                result[field_obj.name] = [jnp.dtype(v).name if _is_dtype_like(v) else v for v in value]
+                result[name] = [jnp.dtype(v).name if _is_dtype_like(v) else v for v in value]
             elif value is None:
-                result[field_obj.name] = None
+                result[name] = None
             elif hasattr(value, "to_dict") and callable(value.to_dict):
-                result[field_obj.name] = value.to_dict()
+                result[name] = value.to_dict()
             else:
                 candidate = (
                     {k: jnp.dtype(v).name if _is_dtype_like(v) else v for k, v in value.items()}
@@ -3389,24 +2384,15 @@ class TrainingArguments:
                 )
                 try:
                     json.dumps(candidate)
-                    result[field_obj.name] = candidate
+                    result[name] = candidate
                 except (TypeError, OverflowError):
-                    result[field_obj.name] = str(value)
+                    result[name] = str(value)
         return result
 
     @classmethod
     def from_dict(cls, data: dict[str, tp.Any]):
-        """Deserializes a dictionary into a TrainingArguments instance.
-
-        Args:
-            data: Dictionary containing field names and values.
-
-        Returns:
-            TrainingArguments: A new instance created from the dictionary.
-        """
+        """Deserialize a dictionary into a ``TrainingArguments`` (or subclass) instance."""
         data = _apply_training_args_legacy_aliases(data)
-
-        processed_data = {}
         try:
             type_hints = tp.get_type_hints(cls)
         except Exception:
@@ -3414,94 +2400,49 @@ class TrainingArguments:
             for base in reversed(cls.__mro__):
                 type_hints.update(getattr(base, "__annotations__", {}))
 
+        sub_configs = {
+            "pose": PoSEConfig,
+            "randomized_yarn": RandomizedYaRNConfig,
+            "process_encoder": ProcessEncoderConfig,
+        }
+        processed_data = {}
         for field_obj in fields(cls):
-            field_name = field_obj.name
-            if field_name not in data:
+            name = field_obj.name
+            if name not in data:
                 continue
-
-            value = data[field_name]
-            field_type = type_hints.get(field_name)
-
-            if field_name in cls._RUNTIME_ONLY_FIELDS and (
+            value = data[name]
+            if name in cls._RUNTIME_ONLY_FIELDS and (
                 isinstance(value, str)
-                or (
-                    field_name == "watchers" and isinstance(value, list) and any(isinstance(item, str) for item in value)
-                )
+                or (name == "watchers" and isinstance(value, list) and any(isinstance(x, str) for x in value))
             ):
                 continue
-
-            if field_name == "tx_mu_dtype":
-                processed_data[field_name] = _parse_dtype(value)
-            elif field_name == "pose" and isinstance(value, dict):
-                processed_data[field_name] = PoSEConfig.from_dict(value)
-            elif field_name == "randomized_yarn" and isinstance(value, dict):
-                processed_data[field_name] = RandomizedYaRNConfig.from_dict(value)
-            elif field_name == "process_encoder" and isinstance(value, dict):
-                processed_data[field_name] = ProcessEncoderConfig.from_dict(value)
-            elif field_name == "bucket_rule" and isinstance(value, dict):
-                # Reconstruct the BucketRule from its discriminator-tagged dict
-                # ({"kind": "mod", ...}). Deferred import avoids a cycle.
+            if name == "tx_mu_dtype":
+                processed_data[name] = _parse_dtype(value)
+            elif name in sub_configs and isinstance(value, dict):
+                processed_data[name] = sub_configs[name].from_dict(value)
+            elif name == "bucket_rule" and isinstance(value, dict):
                 from easydel.trainers.buckets import BucketRule
 
-                processed_data[field_name] = BucketRule.from_dict(value)
-            elif value is not None and isinstance(value, list) and _expects_tuple_type(field_type):
-                processed_data[field_name] = tuple(value)
+                processed_data[name] = BucketRule.from_dict(value)
+            elif value is not None and isinstance(value, list) and _expects_tuple_type(type_hints.get(name)):
+                processed_data[name] = tuple(value)
             else:
-                processed_data[field_name] = value
-
+                processed_data[name] = value
         return cls(**processed_data)
 
     def to_json_string(self) -> str:
-        """
-        Serializes this instance to a JSON string.
-
-        Returns:
-            `str`: String containing all the attributes that make up this configuration instance in JSON format.
-        """
         config_dict = self.to_dict()
         config_dict["trainer_config_class"] = self.__class__.__name__
         return json.dumps(config_dict, indent=2, sort_keys=True) + "\n"
 
     @classmethod
     def load_arguments(cls, json_file: str | os.PathLike):
-        """
-        Load training arguments from a JSON file.
-
-        This class method reconstructs a TrainingArguments instance from a
-        previously saved JSON configuration file. It handles class resolution
-        and proper type conversion.
-
-        Args:
-            json_file: Path to the JSON file containing saved arguments
-
-        Returns:
-            TrainingArguments: Reconstructed configuration object with all
-                              settings from the saved file
-
-        Note:
-            The JSON file should contain a 'trainer_config_class' field
-            for proper class resolution when using subclasses.
-        """
-
-        config_dict = cls._dict_from_json_file(json_file)
-        return cls.load_from_json(config_dict)
+        return cls.load_from_json(cls._dict_from_json_file(json_file))
 
     @classmethod
     def load_from_json(cls, config_dict):
-        """Reconstruct a TrainingArguments instance from a parsed JSON dictionary.
-
-        Args:
-            config_dict: Dictionary parsed from a JSON configuration file.
-                May contain a 'trainer_config_class' key for subclass resolution.
-
-        Returns:
-            TrainingArguments: Reconstructed configuration object.
-
-        Raises:
-            ValueError: If the trainer config class cannot be resolved.
-        """
         config_dict = _apply_training_args_legacy_aliases(config_dict)
-        if "trainer_config_class" in config_dict.keys():
+        if "trainer_config_class" in config_dict:
             import easydel as ed
 
             class_name = config_dict.pop("trainer_config_class")
@@ -3515,32 +2456,9 @@ class TrainingArguments:
         return cls.from_dict(config_dict)
 
     def save_arguments(self, json_file_path: str | os.PathLike | ePathLike):
-        """
-        Save training arguments to a JSON file.
-
-        This method serializes the current configuration to a JSON file,
-        preserving all settings for later reconstruction. The saved file
-        includes class information for proper deserialization.
-
-        Args:
-            json_file_path: Path where the JSON file will be saved.
-                           Parent directories are created if needed.
-
-        Note:
-            The saved JSON includes a 'trainer_config_class' field to
-            ensure proper class resolution when loading.
-        """
         ePath(json_file_path).write_text(self.to_json_string())
 
     def _get_save_directory(self, create: bool = True) -> ePathLike | None:
-        """Return the base checkpoint save directory.
-
-        Args:
-            create: If True, ensure the directory exists before returning.
-
-        Returns:
-            The checkpoint directory path, or None if no path is configured.
-        """
         if self.save_directory is None or self.model_name is None:
             return None
         if create:
@@ -3548,24 +2466,10 @@ class TrainingArguments:
         return self.get_path()
 
     def _get_save_directory_milestone(self, step, create: bool = True) -> ePathLike:
-        """Return the checkpoint directory for a specific training step.
-
-        Creates a subdirectory named ``run-{step}`` under the base save
-        directory.
-
-        Args:
-            step: The training step number used to name the subdirectory.
-            create: If True, create the directory (and parents) if it does
-                not exist.
-
-        Returns:
-            The milestone checkpoint directory path.
-        """
-        directory_name = f"run-{step}"
         savedir = self._get_save_directory(create=create)
         if savedir is None:
             return ePath("/dev/null")  # pyright: ignore[reportReturnType]
-        save_directory = savedir / directory_name
+        save_directory = savedir / f"run-{step}"
         if create:
             save_directory.mkdir(exist_ok=True, parents=True)
         return save_directory
@@ -3574,66 +2478,30 @@ class TrainingArguments:
 
 
 def _get_max_sequence_length(self: TrainingArguments) -> int | None:
-    """Getter for the deprecated ``max_sequence_length`` property.
-
-    Returns:
-        The current ``max_length`` value.
-    """
     return self.max_length
 
 
 def _set_max_sequence_length(self: TrainingArguments, value: int | None) -> None:
-    """Setter for the deprecated ``max_sequence_length`` property.
-
-    Emits a FutureWarning directing users to ``max_length``, then
-    forwards the value.
-
-    Args:
-        value: The sequence length to set.
-    """
-    warnings.warn(
-        "`max_sequence_length` is deprecated; use `max_length` instead.",
-        FutureWarning,
-        stacklevel=2,
-    )
+    warnings.warn("`max_sequence_length` is deprecated; use `max_length` instead.", FutureWarning, stacklevel=2)
     self.max_length = value
 
 
 TrainingArguments.max_sequence_length = property(
-    _get_max_sequence_length,
-    _set_max_sequence_length,
-    doc="Deprecated alias for `max_length`.",
+    _get_max_sequence_length, _set_max_sequence_length, doc="Deprecated alias for `max_length`."
 )
 
 
 def _get_quantization_block(self: TrainingArguments) -> int | None:
-    """Getter for the deprecated ``quantization_block`` property.
-
-    Returns:
-        The current ``quantization_group_size`` value.
-    """
     return self.quantization_group_size
 
 
 def _set_quantization_block(self: TrainingArguments, value: int | None) -> None:
-    """Setter for the deprecated ``quantization_block`` property.
-
-    Emits a FutureWarning directing users to ``quantization_group_size``,
-    then forwards the value.
-
-    Args:
-        value: The quantization block size to set.
-    """
     warnings.warn(
-        "`quantization_block` is deprecated; use `quantization_group_size` instead.",
-        FutureWarning,
-        stacklevel=2,
+        "`quantization_block` is deprecated; use `quantization_group_size` instead.", FutureWarning, stacklevel=2
     )
     self.quantization_group_size = value
 
 
 TrainingArguments.quantization_block = property(
-    _get_quantization_block,
-    _set_quantization_block,
-    doc="Deprecated alias for `quantization_group_size`.",
+    _get_quantization_block, _set_quantization_block, doc="Deprecated alias for `quantization_group_size`."
 )

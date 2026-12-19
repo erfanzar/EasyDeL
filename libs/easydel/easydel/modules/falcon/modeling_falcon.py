@@ -12,34 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Spectrax implementation of the Falcon decoder-only LLM family.
-
-Falcon (TII) is built around a few cost-saving choices: multi-query
-attention (one shared KV head), parallel attention/MLP (sum the two paths
-into the residual), and either RoPE or ALiBi for positional encoding. The
-``new_decoder_architecture`` flag selects the dual-LayerNorm variant used
-by the larger Falcon checkpoints.
-
-Helpers:
-
-- :func:`built_bloom_alibi` — build BLOOM-style ALiBi slopes for the given
-  number of heads.
-- :func:`dropout_add` — apply dropout then add the residual.
-
-Building blocks:
-
-- :class:`FalconAttention` — :class:`UnifiedAttention` subclass with MQA, RoPE
-  / ALiBi switching, and the parallel-attention plumbing.
-- :class:`FalconMlp` — feed-forward block (gated or plain depending on
-  config).
-- :class:`FalconBlock` — single decoder layer; supports parallel and
-  dual-LayerNorm layouts.
-
-Public model classes (registered with the factory):
-
-- :class:`FalconModel` — base decoder.
-- :class:`FalconForCausalLM` — causal LM head.
-"""
+"""Spectrax implementation of the Falcon decoder-only LLM family."""
 
 import math
 import typing
@@ -49,45 +22,41 @@ import jax
 import spectrax as spx
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax import numpy as jnp
-from jax.ad_checkpoint import checkpoint_name
-from jaxtyping import Array, Bool, Float, Int
-from spectrax import apply_logical_sharding, common_types, nn
+from jaxtyping import Array, Float, Int
+from spectrax import common_types, nn
 
 from easydel.caching import (
-    HybridCache,
     OperationsMetadata,
-    RaggedPagesCache,
     RaggedPagesCacheView,
     RaggedPagesMetadata,
-    TransformerCache,
     TransformerCacheView,
     TransformerMetadata,
 )
-from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
-from easydel.infra.modeling_outputs import BaseModelOutput, DecoderLayerOutput
-from easydel.infra.utils import auto_remat, blockwise_ffn
-from easydel.layers import ColumnParallelLinear, Embed, RowParallelLinear, dense_qkv_layout
+from easydel.infra.modeling_outputs import DecoderLayerOutput
+from easydel.infra.utils import blockwise_ffn
+from easydel.layers import ColumnParallelLinear, RowParallelLinear, dense_qkv_layout
 from easydel.layers.attention import UnifiedAttention
 from easydel.layers.attention._unified import (
     _has_packed_segments,
     _op_supports_alibi_slopes,
     _segment_local_positions,
 )
+from easydel.layers.mlp import UngatedMLP
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import build_alibi_bias, compute_alibi_slopes
-from easydel.modules._base import BaseCausalLMModule
+from easydel.modules._base import BaseCausalLMModule, BaseDecoderModel
 
 from .falcon_configuration import FalconConfig
 
 
 def bloom_alibi_slopes(num_attention_heads):
-    """Per-head BLOOM/Falcon ALiBi slopes (delegates to :func:`compute_alibi_slopes`)."""
+    """Per-head BLOOM/Falcon ALiBi slopes."""
     return compute_alibi_slopes(num_attention_heads, style="bloom")
 
 
 def built_bloom_alibi(attention_mask, num_attention_heads, *, kv_positions=None):
-    """Construct BLOOM-style ALiBi attention biases (delegates to :func:`build_alibi_bias`)."""
+    """Construct BLOOM-style ALiBi attention biases."""
     return build_alibi_bias(
         num_attention_heads,
         style="bloom",
@@ -96,46 +65,13 @@ def built_bloom_alibi(attention_mask, num_attention_heads, *, kv_positions=None)
     )
 
 
-def dropout_add(
-    nn_drop: nn.Dropout,
-    x: Array,
-    residual: Array,
-) -> Array:
-    """Apply dropout to ``x`` and add it to the residual stream.
-
-    Convenience helper used by :class:`FalconBlock` for the post-attention
-    and post-MLP residual additions. Behaves like ``residual + dropout(x)``.
-
-    Args:
-        nn_drop: Spectrax ``nn.Dropout`` module to apply to ``x``.
-        x: Sub-layer output to be dropped and added.
-        residual: Residual tensor that ``dropout(x)`` is added back into.
-
-    Returns:
-        Array of the same shape as ``x``/``residual`` equal to
-        ``residual + dropout(x)``.
-    """
-    out = nn_drop(inputs=x)
-    out = residual + out
-    return out
+def dropout_add(nn_drop: nn.Dropout, x: Array, residual: Array) -> Array:
+    """Apply dropout to ``x`` and add it to ``residual``."""
+    return residual + nn_drop(inputs=x)
 
 
 class FalconAttention(UnifiedAttention):
-    """Causal attention with fused QKV, MQA/GQA, and ALiBi/RoPE for Falcon.
-
-    Falcon stores the Q, K, V projections fused into a single
-    ``query_key_value`` linear (matching the HF Falcon checkpoint layout)
-    and routes the output through a ``dense`` projection. KV head count is
-    config-driven:
-
-    * ``config.multi_query=True`` selects MQA (``num_kv_heads = 1``).
-    * ``new_decoder_architecture`` enables GQA via ``config.num_kv_heads``.
-
-    Position handling is also config-driven: when ``config.alibi`` is set,
-    the attention type is ``"alibi"`` (additive linear-attention bias and
-    no RoPE); otherwise standard RoPE rotation is applied to Q/K. Per-layer
-    bias on every linear is gated by ``config.bias``.
-    """
+    """Causal attention with pre-fused ``query_key_value``, MQA/GQA, and ALiBi/RoPE."""
 
     projection_mapping: typing.ClassVar = dict(UnifiedAttention.projection_mapping)
     projection_mapping.update(
@@ -155,16 +91,7 @@ class FalconAttention(UnifiedAttention):
         rngs: spx.Rngs,
         layer_idx: int,
     ):
-        """Initialize Falcon attention layer with ALiBi or RoPE support.
-
-        Args:
-            config (FalconConfig): Model configuration with attention parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer in the model.
-        """
+        """Initialize Falcon attention with MQA/GQA and ALiBi or RoPE."""
         use_gqa = config.multi_query or (
             config.num_attention_heads != getattr(config, "num_kv_heads", config.num_attention_heads)
         )
@@ -181,13 +108,7 @@ class FalconAttention(UnifiedAttention):
         )
 
     def _get_alibi_slopes(self) -> Float[Array, "num_heads"]:
-        """Return Falcon's bf16-rounded, head-dim-scaled BLOOM ALiBi slopes.
-
-        Native slope-aware paged kernels (e.g. ``ragged_page_attention_v3``)
-        add ``slope_h * (k - q)`` directly to the scaled logits, matching the
-        HF Falcon bias ``bf16(slope_h) * key_pos / sqrt(head_dim)`` folded by
-        :class:`FalconModel` up to a query-constant softmax shift.
-        """
+        """Return Falcon's bf16-rounded, head-dim-scaled BLOOM ALiBi slopes."""
         return bloom_alibi_slopes(self.num_heads).astype(jnp.bfloat16).astype(jnp.float32) / math.sqrt(self.head_dim)
 
     def _create_fused_qkv_proj(
@@ -198,18 +119,7 @@ class FalconAttention(UnifiedAttention):
         precision: jax.lax.PrecisionLike,
         rngs: spx.Rngs,
     ) -> ColumnParallelLinear:
-        """Create the fused query-key-value projection layer.
-
-        Args:
-            config (FalconConfig): Model configuration.
-            dtype (jnp.dtype): Data type for computation.
-            param_dtype (jnp.dtype): Data type for parameters.
-            precision (jax.lax.PrecisionLike): Numerical precision.
-            rngs (spx.Rngs): Random number generator state.
-
-        Returns:
-            ColumnParallelLinear: Fused QKV projection layer.
-        """
+        """Create the pre-fused ``query_key_value`` projection layer."""
         qkv_layout = dense_qkv_layout(
             self.num_heads * self.head_dim,
             self.num_key_value_heads * self.head_dim,
@@ -229,19 +139,7 @@ class FalconAttention(UnifiedAttention):
 
     @property
     def reform_param(self):
-        """Reorder HF Falcon's fused ``query_key_value`` into EasyDeL's ``[Q | K | V]``.
-
-        HF packs the fused projection in one of three ways (``FalconAttention._split_heads``):
-
-        * ``new_decoder_architecture``: grouped per KV head,
-          ``(num_kv_heads, heads_per_kv + 2, head_dim)`` = ``[q_0..q_{g-1}, k, v]`` per group;
-        * classic MHA (``multi_query=False``): interleaved per head, ``(num_heads, 3, head_dim)``;
-        * classic MQA (``multi_query=True``): already contiguous ``[Q_all | K | V]``.
-
-        The runtime splits one contiguous ``[Q_all | K_all | V_all]`` tensor, so the
-        first two layouts are permuted on load (and back on export) around the
-        prefused layout rule, which owns the TP interleave and the transpose.
-        """
+        """Reorder HF Falcon's fused ``query_key_value`` into contiguous ``[Q | K | V]``."""
         qkv_attr = self._projection_attr("query_key_value_projection")
         rules = self.query_key_value_projection.build_reform_param(
             qkv_attr,
@@ -308,18 +206,7 @@ class FalconAttention(UnifiedAttention):
         precision: jax.lax.PrecisionLike,
         rngs: spx.Rngs,
     ) -> RowParallelLinear:
-        """Create the output projection layer.
-
-        Args:
-            config (FalconConfig): Model configuration.
-            dtype (jnp.dtype): Data type for computation.
-            param_dtype (jnp.dtype): Data type for parameters.
-            precision (jax.lax.PrecisionLike): Numerical precision.
-            rngs (spx.Rngs): Random number generator state.
-
-        Returns:
-            RowParallelLinear: Output projection layer.
-        """
+        """Create the attention output projection (``dense``)."""
         return RowParallelLinear(
             self.num_heads * self.head_dim,
             config.hidden_size,
@@ -332,15 +219,15 @@ class FalconAttention(UnifiedAttention):
         )
 
 
-class FalconMlp(spx.Module):
-    """Two-layer GELU feed-forward block for Falcon decoder layers.
+class FalconMlp(UngatedMLP):
+    """Two-layer exact-GELU feed-forward block for Falcon decoder layers."""
 
-    Computes ``dense_4h_to_h(gelu(dense_h_to_4h(x)))`` — the original
-    transformer-style MLP without gating. The intermediate width is
-    ``config.ff_factor * hidden_size`` (default ``ff_factor=4``). Activation
-    is ``gelu`` with ``approximate=False`` to match the upstream
-    HF Falcon implementation. Per-linear bias is gated by ``config.bias``.
-    """
+    _up_proj_name = "dense_h_to_4h"
+    _down_proj_name = "dense_4h_to_h"
+    _down_proj_class = ColumnParallelLinear
+    _use_bias_attr = "bias"
+    _intermediate_size_attr = "ffn_hidden_size"
+    _checkpoint_names = ("mlp_up", None, "mlp_down", None)
 
     def __init__(
         self,
@@ -350,91 +237,22 @@ class FalconMlp(spx.Module):
         precision: jax.lax.PrecisionLike = None,
         *,
         rngs: spx.Rngs,
-        layer_idx: int,
+        layer_idx: int | None = None,
     ):
-        """Initialize Falcon MLP block.
-
-        Args:
-            config (FalconConfig): Model configuration with MLP parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer in the model.
-        """
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.rngs = rngs
-        linear = partial(
-            ColumnParallelLinear,
+        """Initialize Falcon exact-GELU MLP block."""
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            use_bias=self.config.bias,
-        )
-        self.dense_h_to_4h = linear(
-            self.config.hidden_size,
-            self.config.ffn_hidden_size,
             rngs=rngs,
+            layer_idx=layer_idx,
+            act_fn=partial(jax.nn.gelu, approximate=False),
         )
-        self.dense_4h_to_h = linear(
-            self.config.ffn_hidden_size,
-            self.config.hidden_size,
-            rngs=rngs,
-        )
-
-    def forward(self, x: Array, deterministic: bool = True):
-        """Apply GELU feedforward transformation.
-
-        Args:
-            x (Array): Input tensor of shape [batch, seq_len, hidden_dim].
-            deterministic (bool, optional): Whether to use deterministic mode. Defaults to True.
-
-        Returns:
-            Array: Transformed hidden states of shape [batch, seq_len, hidden_dim].
-        """
-        x = apply_logical_sharding(
-            x,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        x = checkpoint_name(
-            self.dense_4h_to_h(jax.nn.gelu(checkpoint_name(self.dense_h_to_4h(x), name="mlp_up"), approximate=False)),
-            name="mlp_down",
-        )
-        x = apply_logical_sharding(
-            x,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return x
 
 
 class FalconBlock(spx.Module):
-    """One Falcon decoder layer (sequential or parallel residual mode).
-
-    Falcon has two block layouts depending on ``config.parallel_attn`` and
-    the legacy / ``new_decoder_architecture`` flag:
-
-    * **Parallel attention/MLP residual** (``parallel_attn=True``,
-      classic Falcon-7B layout).  A single ``input_layernorm`` feeds both
-      the attention and MLP paths and the two outputs are summed back into
-      the residual stream:
-      ``y = x + attn(input_ln(x)) + mlp(input_ln(x))``. Cheaper to run on
-      accelerators because the two computations are independent.
-    * **Sequential pre-norm** (``parallel_attn=False`` /
-      ``new_decoder_architecture=True``). Uses two layer norms
-      (``ln_attn``, ``ln_mlp``) and the standard pre-norm pattern:
-      ``x = x + attn(ln_attn(x))`` then ``x = x + mlp(ln_mlp(x))``.
-
-    Attention is :class:`FalconAttention` (fused QKV + ALiBi/RoPE), MLP is
-    :class:`FalconMlp` (GELU). Residual additions are protected by an
-    optional dropout (:func:`dropout_add`).
-    """
+    """Single Falcon decoder layer supporting sequential, single-LN, and dual-LN parallel modes."""
 
     def __init__(
         self,
@@ -446,16 +264,7 @@ class FalconBlock(spx.Module):
         rngs: spx.Rngs,
         layer_idx: int,
     ):
-        """Initialize Falcon decoder layer.
-
-        Args:
-            config (FalconConfig): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-            layer_idx (int): Index of this layer in the model.
-        """
+        """Initialize Falcon decoder layer matching HF norm/dropout conventions."""
         super().__init__()
         self.config = config
         self.dtype = dtype
@@ -463,49 +272,24 @@ class FalconBlock(spx.Module):
         self.precision = precision
         self.rngs = rngs
 
-        # Match HuggingFace: set default num_ln_in_parallel_attn for new_decoder_architecture
         if config.num_ln_in_parallel_attn is None and config.new_decoder_architecture:
             config.num_ln_in_parallel_attn = 2
 
+        ln = partial(
+            LayerNorm,
+            config.hidden_size,
+            epsilon=config.layer_norm_epsilon,
+            dtype=dtype,
+            param_dtype=param_dtype,
+        )
         if not config.parallel_attn and not config.new_decoder_architecture:
-            self.post_attention_layernorm = LayerNorm(
-                self.config.hidden_size,
-                epsilon=config.layer_norm_epsilon,
-                dtype=self.dtype,
-                param_dtype=self.param_dtype,
-                rngs=rngs,
-            )
-            self.input_layernorm = LayerNorm(
-                self.config.hidden_size,
-                epsilon=config.layer_norm_epsilon,
-                dtype=self.dtype,
-                param_dtype=self.param_dtype,
-                rngs=rngs,
-            )
+            self.post_attention_layernorm = ln(rngs=rngs)
+            self.input_layernorm = ln(rngs=rngs)
+        elif config.num_ln_in_parallel_attn == 2:
+            self.ln_attn = ln(rngs=rngs)
+            self.ln_mlp = ln(rngs=rngs)
         else:
-            if config.num_ln_in_parallel_attn == 2:
-                self.ln_attn = LayerNorm(
-                    self.config.hidden_size,
-                    epsilon=config.layer_norm_epsilon,
-                    dtype=self.dtype,
-                    param_dtype=self.param_dtype,
-                    rngs=rngs,
-                )
-                self.ln_mlp = LayerNorm(
-                    self.config.hidden_size,
-                    epsilon=config.layer_norm_epsilon,
-                    dtype=self.dtype,
-                    param_dtype=self.param_dtype,
-                    rngs=rngs,
-                )
-            else:
-                self.input_layernorm = LayerNorm(
-                    self.config.hidden_size,
-                    epsilon=config.layer_norm_epsilon,
-                    dtype=self.dtype,
-                    param_dtype=self.param_dtype,
-                    rngs=rngs,
-                )
+            self.input_layernorm = ln(rngs=rngs)
 
         self.mlp = FalconMlp(
             config=config,
@@ -523,7 +307,6 @@ class FalconBlock(spx.Module):
             rngs=rngs,
             layer_idx=layer_idx,
         )
-
         self.dropout = nn.Dropout(self.config.attention_dropout, rngs=rngs)
         self.dropout_mlp = nn.Dropout(self.config.hidden_dropout, rngs=rngs)
 
@@ -541,32 +324,8 @@ class FalconBlock(spx.Module):
         shared_global_kv: tuple | None = None,
         return_shared_kv: bool = False,
     ) -> DecoderLayerOutput | tuple[DecoderLayerOutput, tuple | None]:
-        """Forward pass through the decoder layer.
-
-        Applies layer normalization, attention, and MLP with residual connections.
-        Supports parallel or sequential attention/MLP computation based on config.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, sequence_length, hidden_dim).
-            mask_info (MaskInfo | None): Attention mask information including causal masks.
-            position_ids (Array): Position indices for tokens, shape (batch_size, sequence_length).
-            mode (RUNTIME_MODE_TYPES): Runtime mode (train, decode, etc.) for optimization.
-            cache_view (TransformerCacheView | RaggedPagesCacheView | None, optional): Cache view.
-                Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Cache metadata. Defaults to None.
-            output_attentions (bool, optional): Whether to return attention weights. Defaults to False.
-            frequencies (Array | None, optional): Precomputed RoPE frequencies. Defaults to None.
-            alibi (Array | None, optional): Precomputed ALiBi positional biases. Defaults to None.
-            shared_global_kv (tuple | None, optional): Pass-1 global KV stream for dual-stream looping.
-            return_shared_kv (bool, optional): When True, return ``(DecoderLayerOutput, captured_kv)``.
-
-        Returns:
-            DecoderLayerOutput (or ``(DecoderLayerOutput, captured_kv)`` when ``return_shared_kv=True``).
-        """
+        """Run Falcon attention + MLP block in parallel or sequential mode."""
         residual = hidden_states
-
-        # Match HuggingFace logic for layer normalization
         if self.config.new_decoder_architecture and self.config.num_ln_in_parallel_attn == 2:
             attention_layernorm_out = self.ln_attn(hidden_states)
             mlp_layernorm_out = self.ln_mlp(hidden_states)
@@ -592,7 +351,6 @@ class FalconBlock(spx.Module):
         else:
             attn_outputs, captured_kv = attn_res, None
 
-        # Match HuggingFace logic for mlp_layernorm_out assignment (the dual-LN path keeps ``ln_mlp(x)``).
         if not self.config.new_decoder_architecture:
             if self.config.parallel_attn:
                 mlp_layernorm_out = attention_layernorm_out
@@ -608,11 +366,7 @@ class FalconBlock(spx.Module):
             mlp_layernorm_out = attention_layernorm_out
 
         if self.config.use_scan_mlp:
-            mlp_output = blockwise_ffn(
-                self.mlp,
-                mlp_layernorm_out,
-                self.config.scan_mlp_chunk_size,
-            )
+            mlp_output = blockwise_ffn(self.mlp, mlp_layernorm_out, self.config.scan_mlp_chunk_size)
         else:
             mlp_output = self.mlp(mlp_layernorm_out)
 
@@ -631,175 +385,50 @@ class FalconBlock(spx.Module):
 
 
 @register_module(TaskType.BASE_MODULE, config=FalconConfig, model_type="falcon")
-class FalconModel(EasyDeLBaseModule):
-    """Falcon backbone (registered as ``BASE_MODULE``).
+class FalconModel(BaseDecoderModel):
+    """Falcon decoder backbone (registered as ``BASE_MODULE``)."""
 
-    Stack: ``word_embeddings`` -> ``num_hidden_layers`` :class:`FalconBlock`
-    blocks -> final ``LayerNorm`` (``ln_f``). Attention follows the
-    fused-QKV layout from :class:`FalconAttention` (MQA / GQA / MHA based
-    on config) and uses either ALiBi or RoPE for positional encoding.
-    Decoder layers can run in parallel-residual or sequential pre-norm
-    mode (``config.parallel_attn`` / ``new_decoder_architecture``).
-    Returns :class:`BaseModelOutput`.
+    _layer_class = FalconBlock
+    _embed_attr = "word_embeddings"
+    _layers_attr = "h"
+    _norm_attr = "ln_f"
+    _norm_class = LayerNorm
+    _norm_eps_attr = "layer_norm_epsilon"
+    _validate_sequence_length = False
+    _apply_input_sharding = False
+    _checkpoint_embeddings = False
+    _checkpoint_model_output = False
 
-    Attributes:
-        config (FalconConfig): Configuration for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: Precision setting for JAX operations.
-    """
+    def _get_supports_hybrid_loop_kv(self) -> bool:
+        """Disable hybrid looped KV sharing when ALiBi biases are active."""
+        return not self.config.alibi
 
-    def __init__(
+    def _make_extra_layer_kwargs(
         self,
-        config: FalconConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
         *,
-        rngs: spx.Rngs,
+        hidden_states,
+        attention_mask,
+        mask_info,
+        position_ids,
+        mode,
+        past_key_values,
+        views,
+        has_cache_views,
+        output_attentions,
+        output_router_logits,
+        frequencies,
+        default_frequencies,
     ):
-        """Initialize Falcon base model.
-
-        Args:
-            config (FalconConfig): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
-            self.word_embeddings = Embed(
-                num_embeddings=config.vocab_size,
-                features=config.hidden_size,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-        remat_layer_block = auto_remat(
-            FalconBlock,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
-        self.h = nn.ModuleList([])
-        for i in range(self.config.num_hidden_layers):
-            with self.assign_layer_stage(i, total_layers=self.config.num_hidden_layers):
-                self.h.append(
-                    remat_layer_block(
-                        config=config,
-                        layer_idx=i,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-        self._init_loop_modules(rngs=rngs)
-        final_layer_idx = max(0, self.config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=self.config.num_hidden_layers):
-            self.ln_f = LayerNorm(
-                self.config.hidden_size,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                epsilon=config.layer_norm_epsilon,
-                rngs=rngs,
-            )
-
-    def forward(
-        self,
-        input_ids: Int[Array, "batch seq_len"] | None = None,
-        inputs_embeds: Float[Array, "batch seq_len hidden_dim"] | None = None,
-        attention_mask: Bool[Array, "batch seq_len"] | None = None,
-        mask_info: MaskInfo | None = None,
-        position_ids: Int[Array, "batch seq_len"] | None = None,
-        mode: common_types.RUNTIME_MODE_TYPES | None = None,  # type: ignore
-        past_key_values: TransformerCache | RaggedPagesCache | HybridCache | None = None,
-        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
-        output_attentions: bool | None = None,
-        output_hidden_states: bool | None = None,
-    ) -> BaseModelOutput:
-        """Performs forward pass through the Falcon transformer model.
-
-        Processes input tokens through embeddings, stacked Falcon decoder blocks with optional
-        ALiBi positional biases or RoPE, and final layer normalization. Supports both parallel
-        and sequential attention/MLP computation modes.
-
-        Args:
-            input_ids: Input token IDs of shape (batch_size, sequence_length). Either this
-                or `inputs_embeds` must be provided but not both.
-            inputs_embeds: Pre-computed input embeddings of shape (batch_size, sequence_length,
-                hidden_size). Use instead of `input_ids` for custom embeddings.
-            attention_mask: Boolean mask of shape (batch_size, sequence_length) indicating
-                which tokens to attend to (True) and which to ignore (False).
-            mask_info: Pre-computed mask information. If provided, overrides `attention_mask`.
-            position_ids: Explicit position indices of shape (batch_size, sequence_length).
-                Required when using RoPE (alibi=False), auto-generated if not provided.
-            mode: Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER). Auto-detected if None.
-            past_key_values: Cached key/value states for efficient autoregressive generation.
-            cache_metadata: Metadata for paged attention mechanisms.
-            output_attentions: Whether to return attention weights from all layers.
-            output_hidden_states: Whether to return hidden states from all layers.
-
-        Returns:
-            BaseModelOutput containing:
-                - last_hidden_state: Final layer output of shape (batch, seq_len, hidden_size)
-                - hidden_states: Tuple of all layer outputs if output_hidden_states=True
-                - attentions: Tuple of all attention weights if output_attentions=True
-                - past_key_values: Updated cache for next generation step
-
-        Raises:
-            ValueError: If neither `input_ids` nor `inputs_embeds` is provided, or if both
-                are provided simultaneously.
-        """
-        all_hidden_states = () if output_hidden_states else None
-        all_attentions = () if output_attentions else None
-        if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError(
-                "You cannot specify both input_ids and inputs_embeds at the same time, and must specify either one"
-            )
-        if inputs_embeds is None:
-            inputs_embeds = self.word_embeddings(input_ids.astype("i4"))
-
-        sequence_length = inputs_embeds.shape[1]
-        mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-        )
-
-        if position_ids is None:
-            position_ids = mask_info.q_position_ids
-
-        if mode is None:
-            mode = (
-                common_types.MODE_DECODE
-                if sequence_length == 1 and past_key_values is not None
-                else common_types.MODE_TRAIN
-            )
-        if past_key_values is None:
-            past_key_values = TransformerCache.init_empty(self.config.num_cache_layers)
-        hidden_states = inputs_embeds
-
-        views = past_key_values.views if past_key_values is not None else None
-        has_cache_views = views is not None and any(v is not None for v in views)
+        """Compute BLOOM-style ALiBi bias tensor when ``config.alibi`` is enabled."""
+        del position_ids, mode, past_key_values, output_attentions, output_router_logits
+        del frequencies, default_frequencies
+        sequence_length = hidden_states.shape[1]
         alibi = None
         first_impl = self.h[0].self_attention.attention_performer.impl if len(self.h) > 0 else None
-        # Paged/native-slope serving passes per-head slopes directly to the kernel
-        # via UnifiedAttention.forward_alibi; no per-key bias tensor is needed.
         ragged_serving = (bool(views) and isinstance(views[0], RaggedPagesCacheView)) or (
             first_impl is not None and _op_supports_alibi_slopes(first_impl)
         )
         if self.config.alibi and not ragged_serving:
-            # Packed multi-document inputs must reset ALiBi key positions at each
-            # segment boundary rather than running cumsum across concatenated docs.
             raw_kv_pos = getattr(mask_info, "kv_positions", None)
             if not has_cache_views and (_has_packed_segments(mask_info) or raw_kv_pos is not None):
                 kv_seg = getattr(mask_info, "_kv_segment_ids", None)
@@ -820,24 +449,14 @@ class FalconModel(EasyDeLBaseModule):
                     valid_mask,
                     self.config.num_attention_heads,
                     kv_positions=alibi_kv_positions,
-                ).astype(inputs_embeds.dtype) / jnp.asarray(math.sqrt(self.config.head_dim), dtype=inputs_embeds.dtype)
+                ).astype(hidden_states.dtype) / jnp.asarray(math.sqrt(self.config.head_dim), dtype=hidden_states.dtype)
             else:
-                # HF folds ALiBi into the logits before scaling QK^T. On decode,
-                # build the per-key positions over the full static cache capacity:
-                # the query mask alone has width one and would zero every slope.
                 alibi_mask = attention_mask if attention_mask is not None else mask_info.q_attention_mask
-                # Any dense-cache step (decode or a multi-token continuation) attends over the cache width, so
-                # ALiBi needs absolute per-key positions there; a width-S mask restarted positions at 0 and left
-                # cached keys with a zero bias (r15 S10-1, previously only MODE_DECODE was rebuilt).
                 if views and isinstance(views[0], TransformerCacheView):
                     view = views[0]
                     if view.key is not None:
                         kv_len = view.key.shape[1]
                         if alibi_mask is not None and alibi_mask.shape[-1] > sequence_length:
-                            # Honor an explicit full-window mask, including interior padding. Like HF,
-                            # the caller's mask is trusted as-is (it must cover the tokens being
-                            # written, as ``generate`` does); the same mask also gates attention, so
-                            # ALiBi positions and visible keys stay consistent.
                             alibi_mask = jnp.pad(
                                 jnp.asarray(alibi_mask, dtype=jnp.bool_)[:, :kv_len],
                                 ((0, 0), (0, max(0, kv_len - alibi_mask.shape[-1]))),
@@ -848,7 +467,6 @@ class FalconModel(EasyDeLBaseModule):
                             rel = kv_positions - view.indexes[:, None]
                             in_new = (rel >= 0) & (rel < sequence_length)
                             if alibi_mask is not None and alibi_mask.shape[-1] == sequence_length:
-                                # New columns keep the caller's per-token validity (left padding of a prefill).
                                 new_valid = jnp.take_along_axis(
                                     jnp.asarray(alibi_mask, dtype=jnp.bool_),
                                     jnp.clip(rel, 0, sequence_length - 1),
@@ -859,192 +477,16 @@ class FalconModel(EasyDeLBaseModule):
                 alibi = built_bloom_alibi(
                     jnp.asarray(alibi_mask, dtype=jnp.int32),
                     self.config.num_attention_heads,
-                ).astype(inputs_embeds.dtype) / jnp.asarray(math.sqrt(self.config.head_dim), dtype=inputs_embeds.dtype)
-        needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-        trace_layers = self._layer_scan_trace(
-            False,
-            output_hidden_states=output_hidden_states,
-            output_attentions=output_attentions,
-            cache_views=views,
-            extra=needs_trace_cache or self.config.is_looped,
-        )
-        cache_views = views if trace_layers else None
-        # Hoisted out of the loop body: the caching property must not be
-        # first materialized inside the lax.scan trace (tracer leak).
-        frequencies = self.frequencies
-
-        if self.config.is_looped:
-
-            def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
-                if self.config.alibi and (shared_global_kv is not None or return_shared_kv):
-                    raise NotImplementedError(
-                        "FalconModel with alibi=True does not support loop_kv_cache_mode='hybrid_sliding_window'; "
-                        "use loop_kv_cache_mode='separate'."
-                    )
-                return block(
-                    hidden_states=h,
-                    mask_info=mask_info,
-                    position_ids=position_ids,
-                    mode=mode,
-                    cache_view=cache_view,
-                    cache_metadata=cache_metadata,
-                    output_attentions=output_attentions,
-                    frequencies=frequencies,
-                    alibi=alibi,
-                    shared_global_kv=shared_global_kv,
-                    return_shared_kv=return_shared_kv,
-                )
-
-            hidden_states, all_hidden_states, all_attentions, _ = self._run_looped_layers(
-                layers=self.h,
-                hidden_states=hidden_states,
-                step_fn=_loop_step,
-                mask_info=mask_info,
-                cache_views=cache_views,
-                past_key_values=past_key_values,
-                trace_layers=trace_layers,
-                can_scan=not needs_trace_cache,
-                scan_scope="text",
-                output_hidden_states=output_hidden_states,
-                output_attentions=output_attentions,
-            )
-        else:
-
-            def _layer_loop(layer, carry):
-                """Per-layer step body for :meth:`nn.ModuleList.scan`.
-
-                Threads ``(hidden_states, cache_views, all_hidden_states,
-                all_attentions, idx)`` through one Falcon decoder block (parallel
-                or sequential layout depending on ``config.parallel_attn``),
-                passing in the precomputed ALiBi tensor when configured, and
-                threads the layer's cache view through the carry.
-                """
-                hidden_states, cv, all_hidden_states, all_attentions, idx = carry
-                if output_hidden_states:
-                    all_hidden_states += (hidden_states,)
-                with self._layer_stage_context(idx, layers=self.h):
-                    layer_outputs = layer(
-                        hidden_states=hidden_states,
-                        mask_info=mask_info,
-                        position_ids=position_ids,
-                        mode=mode,
-                        cache_view=self._layer_cache_view_at(cv, idx, enabled=trace_layers, cache=past_key_values),
-                        cache_metadata=cache_metadata,
-                        output_attentions=output_attentions,
-                        frequencies=frequencies,
-                        alibi=alibi,
-                    )
-                hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.h)
-                if output_attentions:
-                    all_attentions += (layer_outputs.attention_weight,)
-
-                cv = self._layer_cache_view_update(
-                    cv,
-                    idx,
-                    layer_outputs.cache_view,
-                    enabled=trace_layers,
-                    cache=past_key_values,
-                )
-
-                return hidden_states, cv, all_hidden_states, all_attentions, idx + 1
-
-            hidden_states, _, all_hidden_states, all_attentions, _ = self.h.scan(
-                _layer_loop,
-                (hidden_states, cache_views, all_hidden_states, all_attentions, 0),
-                trace=trace_layers,
-                **self._layer_scan_kwargs("text"),
-            )
-        hidden_states = self.ln_f(hidden_states)
-
-        if all_hidden_states is not None:
-            all_hidden_states += (hidden_states,)
-
-        return BaseModelOutput(
-            last_hidden_state=hidden_states,
-            hidden_states=all_hidden_states,
-            attentions=all_attentions,
-            past_key_values=past_key_values,
-        )
-
-    def get_encoder(self):
-        """Return the encoder sub-module.
-
-        Raises:
-            NotImplementedError: Falcon is decoder-only and exposes no encoder.
-        """
-        raise NotImplementedError("This is a decoder-only model and does not have an encoder.")
-
-    def get_decoder(self):
-        """Return the decoder sub-module (``self`` for a decoder-only stack).
-
-        Returns:
-            FalconModel: This module, since Falcon has no separate decoder.
-        """
-        return self
-
-    def get_lm_head(self):
-        """Return the LM head.
-
-        Raises:
-            NotImplementedError: The bare backbone carries no LM head; see
-                :class:`FalconForCausalLM`.
-        """
-        raise NotImplementedError("The base model does not have a language model head.")
-
-    def get_embedding(self):
-        """Return the token embedding layer.
-
-        Returns:
-            Embed: The ``word_embeddings`` lookup table.
-        """
-        return self.word_embeddings
+                ).astype(hidden_states.dtype) / jnp.asarray(math.sqrt(self.config.head_dim), dtype=hidden_states.dtype)
+        return {"alibi": alibi}
 
 
 @register_module(TaskType.CAUSAL_LM, config=FalconConfig, model_type="falcon")
 class FalconForCausalLM(BaseCausalLMModule[FalconModel, FalconConfig]):
-    """Falcon backbone + ``vocab_size`` LM head for autoregressive generation.
-
-    Wraps :class:`FalconModel` with an unbiased linear LM head producing
-    token logits. Supports ALiBi-positioned and RoPE-positioned variants
-    interchangeably through the underlying attention; KV head count
-    (MQA / GQA / MHA) is honoured at inference for KV-cache layout.
-
-    Attributes:
-        config (FalconConfig): Configuration for the model.
-        dtype (jnp.dtype): Data type for computations (default is jnp.bfloat16).
-        param_dtype (jnp.dtype): Data type for parameters (default is jnp.bfloat16).
-        precision: Precision setting for JAX operations.
-    """
+    """Falcon backbone + LM head for causal language modeling."""
 
     _task_type = TaskType.CAUSAL_LM
     _model_type = "falcon"
     _config_class = FalconConfig
-
-    def __init__(
-        self,
-        config: FalconConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize Falcon model for causal language modeling.
-
-        Args:
-            config (FalconConfig): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            base_model_class=FalconModel,
-            base_model_name="transformer",
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            lm_head_bias=False,
-        )
+    _base_model_class = FalconModel
+    _base_model_name = "transformer"

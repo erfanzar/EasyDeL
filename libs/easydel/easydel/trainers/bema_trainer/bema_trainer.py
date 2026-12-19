@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""BEMA reference-model update helpers for DPO."""
+"""BEMA DPO trainer with resumable reference-model smoothing."""
 
 from __future__ import annotations
 
@@ -37,41 +37,15 @@ Registry.register("trainer-arguments", "bema_dpo")(DPOConfig)
 
 @Registry.register("trainer", "bema_dpo")
 class BEMADPOTrainer(DPOTrainer):
-    """DPO trainer with native JAX BEMA reference-state updates.
+    """DPO trainer with native JAX BEMA reference-state updates."""
 
-    The trainer delegates all DPO data loading, loss computation, and optimizer
-    behavior to :class:`DPOTrainer`. Its only extra responsibility is to call a
-    :class:`BEMACallback` after each step and swap the reference state when the
-    BEMA schedule says an update is due.
-    """
-
-    def __init__(
-        self,
-        *args: tp.Any,
-        bema_callback: BEMACallback | None = None,
-        **kwargs: tp.Any,
-    ) -> None:
-        """Create a DPO trainer with an attached BEMA reference updater.
-
-        Args:
-            *args: Positional arguments forwarded unchanged to
-                :class:`DPOTrainer`.
-            bema_callback: Optional callback controlling EMA/BEMA smoothing and
-                reference-model replacement cadence. When omitted, a default
-                callback is created with reference updates enabled.
-            **kwargs: Keyword arguments forwarded unchanged to
-                :class:`DPOTrainer`.
-
-        The constructor only wires the callback and delegates all model,
-        dataset, tokenizer, and optimizer setup to the parent DPO trainer.
-        """
+    def __init__(self, *args: tp.Any, bema_callback: BEMACallback | None = None, **kwargs: tp.Any) -> None:
         self.bema_callback = bema_callback or BEMACallback(update_ref_model=True)
         self._last_bema_ref_update_step: int | None = None
         self._bema_checkpoint_manager: AsyncCheckpointManager | None = None
         super().__init__(*args, **kwargs)
 
     def _get_bema_checkpoint_manager(self) -> AsyncCheckpointManager:
-        """Return a cached ``AsyncCheckpointManager`` without spawning cleanup daemon threads."""
         manager = getattr(self, "_bema_checkpoint_manager", None)
         if manager is None:
             manager = AsyncCheckpointManager()
@@ -84,7 +58,6 @@ class BEMADPOTrainer(DPOTrainer):
         batch: dict[str, tp.Any],
         is_train: bool,
     ) -> tuple[dict[str, tp.Any], dict[str, float | int | str]]:
-        """Drop stale precomputed reference log-probs when BEMA updates ``reference_state``."""
         batch, infos = super()._preprocess_batch_input(state, batch, is_train)
         if getattr(self.bema_callback, "update_ref_model", False) and self.reference_state is not None:
             batch = dict(batch)
@@ -98,13 +71,12 @@ class BEMADPOTrainer(DPOTrainer):
         return batch, infos
 
     def _save_state(self, state: EasyDeLState, save_directory: str | None = None, *args, **kwargs) -> str:
-        """Save the policy, reference and all BEMA histories as one resumable checkpoint."""
+        """Save policy, reference, and all BEMA smoothing histories as one resumable checkpoint."""
         if save_directory is None:
             save_directory = self.arguments._get_save_directory_milestone(
                 step=self._get_current_step(state), create=False
             )
-        directory = str(save_directory)
-        auxiliary_path = ePath(directory) / "bema"
+        auxiliary_path = ePath(str(save_directory)) / "bema"
         manifest_path = auxiliary_path / "manifest.json"
         callback = self.bema_callback
         histories = {name: getattr(callback, f"_{name}_graphstate") for name in ("theta0", "ema", "bema")}
@@ -113,15 +85,13 @@ class BEMADPOTrainer(DPOTrainer):
             "complete": False,
             "histories": [name for name, tree in histories.items() if tree is not None],
             "has_reference": self.reference_state is not None,
-            "callback": {field.name: getattr(callback, field.name) for field in fields(callback) if field.init},
+            "callback": {f.name: getattr(callback, f.name) for f in fields(callback) if f.init},
         }
         write_manifest = jax.process_index() == 0
+        auxiliary_path.mkdir(parents=True, exist_ok=True)
         if write_manifest:
-            auxiliary_path.mkdir(parents=True, exist_ok=True)
             manifest_path.write_text(json.dumps(manifest))
-        else:
-            auxiliary_path.mkdir(parents=True, exist_ok=True)
-        # Mark the compound save incomplete before the policy becomes discoverable.
+
         directory = super()._save_state(state, save_directory, *args, **kwargs)
         manager = self._get_bema_checkpoint_manager()
         for name, graphstate in histories.items():
@@ -129,10 +99,7 @@ class BEMADPOTrainer(DPOTrainer):
                 manager.save_pytree(graphstate.raw(), path=str(auxiliary_path), prefix=name, write_index=True)
         if self.reference_state is not None:
             manager.save_pytree(
-                self.reference_state.graphstate.raw(),
-                path=str(auxiliary_path),
-                prefix="reference",
-                write_index=True,
+                self.reference_state.graphstate.raw(), path=str(auxiliary_path), prefix="reference", write_index=True
             )
             manager.save_pytree(
                 self.reference_state.graphother.raw(),
@@ -140,6 +107,7 @@ class BEMADPOTrainer(DPOTrainer):
                 prefix="reference_other",
                 write_index=True,
             )
+
         if jax.process_count() > 1:
             from jax.experimental import multihost_utils
 
@@ -154,12 +122,11 @@ class BEMADPOTrainer(DPOTrainer):
         return directory
 
     def _load_auxiliary_states(self, checkpoint_path: str) -> None:
-        """Restore BEMA before BaseTrainer can remove the loaded policy checkpoint."""
+        """Restore BEMA histories and reference state from a checkpoint."""
         super()._load_auxiliary_states(checkpoint_path)
         auxiliary_path = ePath(checkpoint_path) / "bema"
         manifest_path = auxiliary_path / "manifest.json"
         if not manifest_path.exists():
-            # Backward compatibility for checkpoints predating BEMA persistence.
             return
         manifest = json.loads(manifest_path.read_text())
         if manifest.get("format") != "easydel-bema-v1" or manifest.get("complete") is not True:
@@ -170,17 +137,17 @@ class BEMADPOTrainer(DPOTrainer):
             return
         if self.reference_state is None:
             raise ValueError("BEMA checkpoint requires a configured reference model.")
+
         template_state = self.reference_state
         model = template_state.model
         manager = self._get_bema_checkpoint_manager()
 
         def load_graphstate(prefix, template):
-            raw_template = jax.eval_shape(template.raw)
             raw, _ = manager.load_pytree(
                 mesh=model.mesh,
                 path=str(auxiliary_path),
                 prefix=prefix,
-                template=raw_template,
+                template=jax.eval_shape(template.raw),
                 sharding_rules=model.resolve_shardings_regex(),
             )
             restored = spx.State(raw)
@@ -194,12 +161,11 @@ class BEMADPOTrainer(DPOTrainer):
         callback = BEMACallback(**manifest["callback"])
         for name in histories:
             setattr(callback, f"_{name}_graphstate", load_graphstate(name, template_state.graphstate))
-        reference = template_state.replace(
+        self.bema_callback = callback
+        self.reference_state = template_state.replace(
             graphstate=load_graphstate("reference", template_state.graphstate),
             graphother=load_graphstate("reference_other", template_state.graphother),
         )
-        self.bema_callback = callback
-        self.reference_state = reference
 
     def on_step_end(
         self,
@@ -207,26 +173,16 @@ class BEMADPOTrainer(DPOTrainer):
         metrics: LossMetrics,
         step: int,
     ) -> tuple[EasyDeLState, LossMetrics]:
-        """Run the normal DPO post-step hook and refresh the reference state.
-
-        ``Trainer._train_epoch`` invokes ``on_step_end`` with the post-update
-        1-based ``current_step`` (``1`` on the first training step), while
-        :class:`BEMACallback` schedules updates on a 0-based index so
-        ``update_after=0`` / ``ref_model_update_after=0`` fire on the first
-        step. When BEMA swaps ``self.reference_state``, the update flag is both
-        attached to ``metrics.other_metrics`` and recorded so
-        :meth:`log_metrics` logs ``train/bema/ref_model_updated`` even when
-        ``StepMetrics.calculate`` ran before ``on_step_end``.
-        """
         state, metrics = super().on_step_end(state, metrics, step)
         if self.reference_state is not None:
-            previous_reference = self.reference_state
-            bema_step = max(int(step) - 1, 0)
-            self.reference_state = self.bema_callback.update_reference_state(state, self.reference_state, bema_step)
-            if self.reference_state is not previous_reference:
-                other_metrics = dict(metrics.other_metrics or {})
-                other_metrics["bema/ref_model_updated"] = jnp.asarray(1)
-                metrics = metrics.replace(other_metrics=other_metrics)
+            prev_ref = self.reference_state
+            self.reference_state = self.bema_callback.update_reference_state(
+                state, self.reference_state, max(int(step) - 1, 0)
+            )
+            if self.reference_state is not prev_ref:
+                other = dict(metrics.other_metrics or {})
+                other["bema/ref_model_updated"] = jnp.asarray(1)
+                metrics = metrics.replace(other_metrics=other)
                 self._last_bema_ref_update_step = step
         return state, metrics
 
@@ -239,11 +195,8 @@ class BEMADPOTrainer(DPOTrainer):
         *args: tp.Any,
         **kwargs: tp.Any,
     ):
-        """Ensure ``bema/ref_model_updated`` emitted in ``on_step_end`` is logged."""
-        pending_step = getattr(self, "_last_bema_ref_update_step", None)
-        if mode == "train" and pending_step == step and isinstance(metrics, dict):
+        if mode == "train" and getattr(self, "_last_bema_ref_update_step", None) == step and isinstance(metrics, dict):
             if "train/bema/ref_model_updated" not in metrics and "bema/ref_model_updated" not in metrics:
-                metrics = dict(metrics)
-                metrics["train/bema/ref_model_updated"] = 1
+                metrics = {**metrics, "train/bema/ref_model_updated": 1}
             self._last_bema_ref_update_step = None
         return super().log_metrics(metrics, pbar, step, mode, *args, **kwargs)

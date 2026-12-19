@@ -12,100 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Base utilities for transformer decoder layers.
-
-This module provides common patterns and utility functions for implementing
-transformer decoder layers. Rather than requiring strict inheritance, it offers
-composable static methods that can be used by any decoder layer implementation.
-
-The utilities follow the pre-norm transformer architecture pattern where
-normalization is applied before each sub-layer (attention, MLP) with
-residual connections around the sub-layers.
-
-Key Patterns:
-    Pre-Norm Residual:
-        The standard pattern used by most modern transformers::
-
-            hidden = hidden + sublayer(norm(hidden))
-
-        This is implemented via pre_norm_residual_attn() and pre_norm_residual_mlp().
-
-    Block-wise FFN:
-        For memory efficiency during training, the MLP can be processed in
-        chunks along the sequence dimension via blockwise_ffn().
-
-    Standard Decoder Layer:
-        The complete pattern combining attention and MLP::
-
-            hidden = hidden + attention(norm(hidden))
-            hidden = hidden + mlp(norm(hidden))
-
-Classes:
-    BaseDecoderLayer:
-        Collection of static methods for decoder layer operations.
-
-Functions:
-    blockwise_ffn:
-        Apply MLP in chunks for memory efficiency.
-
-Example:
-    Using pre-norm residual patterns in a custom decoder layer::
-
-        >>> from easydel.layers.attention import BaseDecoderLayer
-        >>> import spectrax as spx
-        >>>
-        >>> class MyDecoderLayer(spx.Module):
-        ...     def __init__(self, config, rngs):
-        ...         self.attention = MyAttention(config, rngs=rngs)
-        ...         self.mlp = MyMLP(config, rngs=rngs)
-        ...         self.input_layernorm = RMSNorm(config.hidden_size, rngs=rngs)
-        ...         self.post_attention_layernorm = RMSNorm(config.hidden_size, rngs=rngs)
-        ...
-        ...     def forward(self, hidden_states, mask_info, position_ids, mode, ...):
-        ...         # Attention with pre-norm residual
-        ...         hidden_states, attn_out = BaseDecoderLayer.pre_norm_residual_attn(
-        ...             hidden_states,
-        ...             self.attention,
-        ...             self.input_layernorm,
-        ...             mask_info,
-        ...             position_ids,
-        ...             mode
-        ...         )
-        ...         # MLP with pre-norm residual
-        ...         hidden_states = BaseDecoderLayer.pre_norm_residual_mlp(
-        ...             hidden_states,
-        ...             self.mlp,
-        ...             self.post_attention_layernorm
-        ...         )
-        ...         return hidden_states, attn_out
-
-    Using the complete standard decoder layer::
-
-        >>> output = BaseDecoderLayer.standard_decoder_layer_call(
-        ...     hidden_states,
-        ...     attention_module=self.attention,
-        ...     mlp_module=self.mlp,
-        ...     input_norm=self.input_layernorm,
-        ...     post_attn_norm=self.post_attention_layernorm,
-        ...     mask_info=mask_info,
-        ...     position_ids=position_ids,
-        ...     mode=mode,
-        ...     partition_manager=config.runtime_sharding_resolver
-        ... )
-
-Note:
-    These utilities are designed to work with JAX's checkpoint system via
-    checkpoint_name() for memory-efficient gradient computation during training.
-
-See Also:
-    - easydel.layers.attention_unified: UnifiedAttention for attention implementation
-    - easydel.layers.caching: Cache view implementations for KV caching
-    - easydel.infra.modeling_outputs: Output container types
-"""
+"""Reusable transformer decoder layer helpers (:class:`BaseDecoderLayer`) and declarative base (:class:`TransformerDecoderLayer`)."""
 
 from collections.abc import Callable
-from typing import cast
+from typing import Any, Literal, cast
 
+import jax
+import jax.numpy as jnp
+import spectrax as spx
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Float, Int
@@ -121,53 +35,11 @@ from easydel.caching import (
 )
 from easydel.infra.modeling_outputs import AttentionLayerOutput, DecoderLayerOutput
 from easydel.infra.utils import blockwise_ffn as _blockwise_ffn
+from easydel.layers.norms import LayerNorm, RMSNorm
 
 
 class BaseDecoderLayer:
-    """Utility class providing common decoder layer patterns.
-
-    This class provides static methods for common operations in transformer
-    decoder layers. It is not meant to be instantiated directly, but rather
-    used as a collection of composable utilities.
-
-    The methods implement the pre-norm transformer architecture pattern
-    where layer normalization is applied before each sub-layer, with
-    residual connections around the sub-layers.
-
-    Static Methods:
-        pre_norm_residual_attn:
-            Apply attention with pre-norm residual connection.
-            Pattern: ``hidden = hidden + attention(norm(hidden))``
-
-        pre_norm_residual_mlp:
-            Apply MLP with pre-norm residual connection.
-            Pattern: ``hidden = hidden + mlp(norm(hidden))``
-
-        apply_output_sharding:
-            Apply sharding constraints to decoder layer output.
-
-        standard_decoder_layer_call:
-            Complete standard decoder layer forward pass combining
-            both attention and MLP with pre-norm residuals.
-
-    Example:
-        >>> # Use individual methods for custom control flow
-        >>> hidden, attn_out = BaseDecoderLayer.pre_norm_residual_attn(
-        ...     hidden_states, attention_fn, norm_fn, mask_info, ...
-        ... )
-        >>> hidden = BaseDecoderLayer.pre_norm_residual_mlp(
-        ...     hidden, mlp_fn, post_norm_fn
-        ... )
-        >>>
-        >>> # Or use the combined standard call
-        >>> output = BaseDecoderLayer.standard_decoder_layer_call(
-        ...     hidden_states, attention_fn, mlp_fn, input_norm, post_norm, ...
-        ... )
-
-    Note:
-        These methods are designed to work with JAX's gradient checkpointing
-        via checkpoint_name() for memory-efficient training.
-    """
+    """Static helper collection for pre-norm residual attention/MLP blocks and output sharding."""
 
     @staticmethod
     def pre_norm_residual_attn(
@@ -189,60 +61,7 @@ class BaseDecoderLayer:
         tuple[Float[Array, "batch seq_len hidden_dim"], AttentionLayerOutput]
         | tuple[Float[Array, "batch seq_len hidden_dim"], AttentionLayerOutput, tuple | None]
     ):
-        """Run the pre-LN attention sub-block: ``h = h + attn(norm(h))``.
-
-        Implements the canonical pre-norm residual pattern (Wang et al.,
-        Llama, Mistral) — the residual stream stays in its native dtype
-        while normalization happens before the attention call. Both the
-        normalised tensor and the post-residual tensor are wrapped with
-        :func:`jax.ad_checkpoint.checkpoint_name` so that gradient
-        rematerialisation policies can decide which intermediate to keep.
-
-        Args:
-            hidden_states: Residual-stream tensor of shape
-                ``[batch, seq_len, hidden_dim]``. Cast preserved in the
-                residual; only ``norm_module``'s output flows into attention.
-            attention_module: Callable that consumes the normalised
-                hidden states plus the masking / position / cache stack
-                and returns an :class:`AttentionLayerOutput`. Typically a
-                :class:`UnifiedAttention` or :class:`FlexibleAttentionModule`.
-            norm_module: Pre-attention normalization layer (RMSNorm /
-                LayerNorm). Called on ``hidden_states`` *before* attention.
-            mask_info: ejkernel :class:`MaskInfo` describing the attention
-                mask (causal, sliding-window, document-packing, etc.) or
-                ``None`` for full visibility.
-            position_ids: Per-token absolute positions, shape
-                ``[batch, seq_len]``. Forwarded to attention for RoPE / ALiBi
-                lookup.
-            mode: SpecTrax runtime mode marker (training vs. various
-                inference flavors); used by attention to pick the right
-                kernel and cache code-path.
-            cache_view: Optional KV-cache view (transformer / ragged-pages /
-                unified). Mutated in-place by attention when running in an
-                inference mode.
-            cache_metadata: Companion metadata (page tables, cumulative
-                lengths) for paged caches; ignored in training.
-            output_attentions: When ``True`` instructs the attention module
-                to also return materialized softmax weights — expensive but
-                required for interpretability paths.
-            frequencies: Pre-computed RoPE cos/sin cache of shape
-                ``[seq_len, head_dim]`` (or whatever the attention module
-                expects). ``None`` when the model uses ALiBi or no
-                positional bias.
-            checkpoint_names: ``(norm_name, residual_name)`` labels passed
-                to :func:`checkpoint_name`; the SpecTrax remat policy keys
-                off these names.
-            checkpoint_norm: When ``False`` the normalised activation is not
-                tagged (families such as Llama that never named it).
-
-        Returns:
-            ``(updated_hidden_states, attn_outputs)`` where
-            ``updated_hidden_states`` has shape
-            ``[batch, seq_len, hidden_dim]`` and is the post-residual
-            tensor, and ``attn_outputs`` is the
-            :class:`AttentionLayerOutput` from the attention call (carrying
-            the optionally-returned weights and the updated cache view).
-        """
+        """Run pre-LN attention sub-block ``h = h + attn(norm(h))`` with remat ``checkpoint_name`` tags."""
         norm_name: str
         residual_name: str
         norm_name, residual_name = checkpoint_names
@@ -292,36 +111,7 @@ class BaseDecoderLayer:
         checkpoint_names: tuple[str, str] = ("norm", "residual"),
         checkpoint_norm: bool = True,
     ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Run the pre-LN MLP sub-block: ``h = h + mlp(norm(h))``.
-
-        Mirrors :meth:`pre_norm_residual_attn` for the feed-forward branch
-        of a transformer block. Optionally chunks the MLP along the
-        sequence axis via :func:`blockwise_ffn` to bound peak activation
-        memory on long contexts — useful when the FFN intermediate
-        (typically 4× ``hidden_dim`` for dense, 8×+ for SwiGLU) is the
-        memory hot-spot during training.
-
-        Args:
-            hidden_states: Residual-stream tensor of shape
-                ``[batch, seq_len, hidden_dim]``.
-            mlp_module: Callable feed-forward block (dense, SwiGLU, MoE,
-                etc.). Receives the normalised tensor and returns the
-                same shape.
-            norm_module: Pre-MLP normalization layer (typically RMSNorm).
-            use_scan: When ``True`` apply ``mlp_module`` block-wise via
-                :func:`blockwise_ffn` to reduce peak memory; otherwise
-                call it once on the full sequence.
-            scan_chunk_size: Sequence-axis chunk size used when
-                ``use_scan=True``. Defaults to 1024.
-            checkpoint_names: ``(norm_name, residual_name)`` labels passed
-                to :func:`checkpoint_name` for remat policy targeting.
-            checkpoint_norm: When ``False`` the normalised activation is not
-                tagged (families such as Llama that never named it).
-
-        Returns:
-            Updated hidden-states tensor of shape
-            ``[batch, seq_len, hidden_dim]`` after the residual add.
-        """
+        """Run pre-LN MLP sub-block ``h = h + mlp(norm(h))`` with optional :func:`blockwise_ffn` scan."""
         norm_name: str
         residual_name: str
         norm_name, residual_name = checkpoint_names
@@ -348,26 +138,7 @@ class BaseDecoderLayer:
     def apply_output_sharding(
         hidden_states: Float[Array, "batch seq_len hidden_dim"], partition_manager
     ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Constrain the residual stream to the model's hidden-state sharding.
-
-        Wraps :func:`spectrax.apply_logical_sharding` with the canonical
-        ``HiddenStateSharding`` axis spec so that every decoder layer exits
-        with the same partitioning regardless of internal sharding choices
-        made by attention/MLP. This is crucial after MoE blocks (which may
-        produce expert-sharded outputs) and after tensor-parallel attention
-        where the residual axis temporarily diverges from the configured
-        layout.
-
-        Args:
-            hidden_states: Decoder-layer output tensor of shape
-                ``[batch, seq_len, hidden_dim]``.
-            partition_manager: SpecTrax partition manager carrying the
-                model-level mesh and axis-name resolution.
-
-        Returns:
-            ``hidden_states`` with a sharding constraint matching
-            :data:`common_types.HiddenStateSharding`.
-        """
+        """Apply canonical ``HiddenStateSharding`` constraint to decoder-layer output."""
         return cast(
             Array,
             apply_logical_sharding(
@@ -397,47 +168,7 @@ class BaseDecoderLayer:
         shared_global_kv: tuple | None = None,
         return_shared_kv: bool = False,
     ) -> DecoderLayerOutput | tuple[DecoderLayerOutput, tuple | None]:
-        """Drive a full pre-LN transformer decoder block end-to-end.
-
-        Three logical steps:
-
-        1. ``h = h + attention(input_norm(h))`` via :meth:`pre_norm_residual_attn`,
-           checkpoint labels ``("attn_norm", "attn_residual")``.
-        2. ``h = h + mlp(post_attn_norm(h))`` via :meth:`pre_norm_residual_mlp`,
-           checkpoint labels ``("mlp_norm", "mlp_residual")``; optionally
-           sequence-chunked when ``use_scan_mlp=True``.
-        3. :meth:`apply_output_sharding` to re-pin the residual stream to
-           the model's hidden-state partitioning before the next layer.
-
-        Returns the same triple of (hidden, attention weights, cache view)
-        any caller needs to feed into the next decoder layer.
-
-        Args:
-            hidden_states: Residual-stream tensor of shape
-                ``[batch, seq_len, hidden_dim]``.
-            attention_module: Attention sub-block callable.
-            mlp_module: Feed-forward sub-block callable.
-            input_norm: Pre-attention normalization layer.
-            post_attn_norm: Pre-MLP normalization layer.
-            mask_info: ejkernel mask descriptor (causal, sliding-window, …)
-                or ``None``.
-            position_ids: ``[batch, seq_len]`` absolute positions.
-            mode: SpecTrax runtime mode (training / generate / prefill / …).
-            partition_manager: Partition manager whose ``HiddenStateSharding``
-                spec is enforced on the output.
-            cache_view: Optional KV cache view for inference; updated in
-                place by attention.
-            cache_metadata: Cache metadata companion (page tables, etc.).
-            output_attentions: Whether to materialise softmax weights.
-            frequencies: Optional RoPE cos/sin cache.
-            use_scan_mlp: Sequence-chunk the MLP for memory savings.
-            scan_mlp_chunk_size: Chunk width when ``use_scan_mlp=True``.
-
-        Returns:
-            :class:`DecoderLayerOutput` carrying the post-block hidden
-            states (sharded), the optional attention weights, and the
-            updated cache view from the attention call.
-        """
+        """Execute a full pre-LN decoder block (attention + MLP + output sharding)."""
         # Attention with pre-norm residual
         hidden_states_after_attn: Float[Array, "batch_size seq_len hidden_dim"]
         attn_outputs: AttentionLayerOutput
@@ -529,3 +260,492 @@ def blockwise_ffn(
         correctly, as different chunks are processed independently.
     """
     return _blockwise_ffn(mlp_module, inputs, chunk_size)
+
+
+NormTopology = Literal["pre", "sandwich_4norm", "post", "post_residual", "parallel"]
+
+
+class TransformerDecoderLayer(spx.Module):
+    """Declarative transformer decoder block supporting all standard norm/residual topologies.
+
+    Subclasses declare their attention, MLP, norm classes, topology, and exact
+    ``spx.Module`` attribute names via class attributes (or override the
+    ``_build_*`` / ``_resolve_*`` hooks) while preserving bit-for-bit identical
+    checkpoint parameter paths and forward semantics.
+
+    Supported ``_norm_topology`` modes:
+        - ``"pre"``: ``x = x + d(s * attn(pre_norm(x)))``,
+          ``x = x + d(s * mlp(mlp_pre_norm(x)))``.
+        - ``"sandwich_4norm"``: ``x = x + attn_post_norm(attn(attn_pre_norm(x)))``,
+          ``x = x + mlp_post_norm(mlp(mlp_pre_norm(x)))`` (Gemma2/3, GLM4, Xerxes/2).
+        - ``"post"``: ``x = x + attn_post_norm(attn(x))``,
+          ``x = x + mlp_post_norm(mlp(x))`` (Olmo2/3, Exaone4).
+        - ``"post_residual"``: ``x = attn_pre_norm(x + d(attn(x)))``,
+          ``x = mlp_pre_norm(x + d(mlp(x)))`` (OPT-350M post-LN).
+        - ``"parallel"``: ``attn_in = attn_pre_norm(x)``,
+          ``mlp_in = mlp_pre_norm(x)`` if dual-norm else ``attn_in``,
+          ``x = x + d(attn(attn_in)) + d(mlp(mlp_in))`` (Cohere/2, Phi, GPT-J,
+          StableLM, GPT-NeoX, Falcon).
+    """
+
+    _norm_topology: NormTopology = "pre"
+    _parallel_dual_norm: bool = False
+
+    _attn_class: type[spx.Module] | None = None
+    _mlp_class: type[spx.Module] | None = None
+    _norm_class: type[spx.Module] | None = None
+
+    _attn_takes_layer_idx: bool = True
+    _mlp_takes_layer_idx: bool = False
+
+    _norm_eps_attr: str = "rms_norm_eps"
+    _norm_dim_attr: str = "hidden_size"
+
+    _attn_attr: str = "self_attn"
+    _mlp_attr: str = "mlp"
+    _attn_pre_norm_attr: str | None = "input_layernorm"
+    _attn_post_norm_attr: str | None = None
+    _mlp_pre_norm_attr: str | None = "post_attention_layernorm"
+    _mlp_post_norm_attr: str | None = None
+
+    _resid_dropout_attr: str | None = None
+    _attn_resid_dropout_attr: str | None = None
+    _mlp_resid_dropout_attr: str | None = None
+    _resid_dropout_rate_attr: str | None = None
+    _attn_resid_dropout_rate_attr: str | None = None
+    _mlp_resid_dropout_rate_attr: str | None = None
+
+    _resid_scale_attr: str | None = None
+    _apply_norm_sharding: bool = False
+    _apply_mid_sharding: bool = False
+    _apply_output_sharding: bool = True
+    _checkpoint_residual: bool = True
+    _checkpoint_layer_output: bool = True
+    _pass_alibi: bool = False
+    _default_dtype: jnp.dtype = jnp.bfloat16
+    _default_param_dtype: jnp.dtype = jnp.bfloat16
+    _default_precision: jax.lax.PrecisionLike = None
+
+    def __init__(
+        self,
+        config: Any,
+        layer_idx: int = 0,
+        dtype: jnp.dtype | None = None,
+        param_dtype: jnp.dtype | None = None,
+        precision: jax.lax.PrecisionLike = None,
+        *,
+        rngs: spx.Rngs,
+    ):
+        """Initialize the decoder layer components under their configured attribute names."""
+        if dtype is None:
+            dtype = self._default_dtype
+        if param_dtype is None:
+            param_dtype = self._default_param_dtype
+        if precision is None and self._default_precision is not None:
+            precision = self._default_precision
+
+        self.config = config
+        self.layer_idx = layer_idx
+        self.dtype = dtype
+        self.param_dtype = param_dtype
+        self.precision = precision
+
+        setattr(self, self._attn_attr, self._build_attention(config, layer_idx, dtype, param_dtype, precision, rngs))
+        setattr(self, self._mlp_attr, self._build_mlp(config, layer_idx, dtype, param_dtype, precision, rngs))
+
+        created_norms: set[str] = set()
+        for role, attr in (
+            ("attn_pre", self._attn_pre_norm_attr),
+            ("attn_post", self._attn_post_norm_attr),
+            ("mlp_pre", self._mlp_pre_norm_attr),
+            ("mlp_post", self._mlp_post_norm_attr),
+        ):
+            if attr is not None and attr not in created_norms and self._should_create_norm(role):
+                setattr(self, attr, self._build_norm(config, dtype, param_dtype, rngs, role=role))
+                created_norms.add(attr)
+
+        if self._resid_dropout_attr is not None:
+            rate = float(getattr(config, self._resid_dropout_rate_attr, 0.0)) if self._resid_dropout_rate_attr else 0.0
+            setattr(self, self._resid_dropout_attr, spx.nn.Dropout(rate=rate, rngs=rngs))
+        if self._attn_resid_dropout_attr is not None:
+            rate_attr = self._attn_resid_dropout_rate_attr or self._resid_dropout_rate_attr
+            rate = float(getattr(config, rate_attr, 0.0)) if rate_attr else 0.0
+            setattr(self, self._attn_resid_dropout_attr, spx.nn.Dropout(rate=rate, rngs=rngs))
+        if self._mlp_resid_dropout_attr is not None:
+            rate_attr = self._mlp_resid_dropout_rate_attr or self._resid_dropout_rate_attr
+            rate = float(getattr(config, rate_attr, 0.0)) if rate_attr else 0.0
+            setattr(self, self._mlp_resid_dropout_attr, spx.nn.Dropout(rate=rate, rngs=rngs))
+
+        self._post_init(config, layer_idx, dtype, param_dtype, precision, rngs)
+
+    def _post_init(
+        self,
+        config: Any,
+        layer_idx: int,
+        dtype: jnp.dtype,
+        param_dtype: jnp.dtype,
+        precision: jax.lax.PrecisionLike,
+        rngs: spx.Rngs,
+    ) -> None:
+        """Optional hook called at the end of ``__init__`` for subclass-specific setup."""
+
+    def _should_create_norm(self, role: str) -> bool:
+        """Return whether to instantiate the norm for ``role`` (override for conditional norms)."""
+        del role
+        return True
+
+    def _build_attention(
+        self,
+        config: Any,
+        layer_idx: int,
+        dtype: jnp.dtype,
+        param_dtype: jnp.dtype,
+        precision: jax.lax.PrecisionLike,
+        rngs: spx.Rngs,
+    ) -> spx.Module:
+        """Construct the attention submodule."""
+        assert self._attn_class is not None, f"{type(self).__name__} must set _attn_class or override _build_attention"
+        kwargs: dict[str, Any] = {
+            "config": config,
+            "dtype": dtype,
+            "param_dtype": param_dtype,
+            "precision": precision,
+            "rngs": rngs,
+        }
+        if self._attn_takes_layer_idx:
+            kwargs["layer_idx"] = layer_idx
+        return self._attn_class(**kwargs)
+
+    def _build_mlp(
+        self,
+        config: Any,
+        layer_idx: int,
+        dtype: jnp.dtype,
+        param_dtype: jnp.dtype,
+        precision: jax.lax.PrecisionLike,
+        rngs: spx.Rngs,
+    ) -> spx.Module:
+        """Construct the MLP / MoE submodule."""
+        assert self._mlp_class is not None, f"{type(self).__name__} must set _mlp_class or override _build_mlp"
+        kwargs: dict[str, Any] = {
+            "config": config,
+            "dtype": dtype,
+            "param_dtype": param_dtype,
+            "precision": precision,
+            "rngs": rngs,
+        }
+        if self._mlp_takes_layer_idx:
+            kwargs["layer_idx"] = layer_idx
+        return self._mlp_class(**kwargs)
+
+    def _norm_kwargs(self, config: Any, role: str) -> dict[str, Any]:
+        """Return extra keyword arguments for norm construction."""
+        del config, role
+        return {}
+
+    def _build_norm(
+        self,
+        config: Any,
+        dtype: jnp.dtype,
+        param_dtype: jnp.dtype,
+        rngs: spx.Rngs,
+        *,
+        role: str,
+    ) -> spx.Module:
+        """Construct a normalization submodule for ``role``."""
+        norm_cls = self._norm_class or RMSNorm
+        dim = getattr(config, self._norm_dim_attr)
+        eps = getattr(config, self._norm_eps_attr, 1e-5)
+        extra = self._norm_kwargs(config, role)
+        if norm_cls is RMSNorm:
+            return RMSNorm(dim=dim, eps=eps, dtype=dtype, param_dtype=param_dtype, **extra)
+        if norm_cls is LayerNorm:
+            return LayerNorm(dim, epsilon=eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs, **extra)
+        return norm_cls(config, dtype=dtype, param_dtype=param_dtype, **extra)
+
+    def _get_norm_topology(self) -> NormTopology:
+        """Return the active norm/residual topology (override for config-dependent layouts)."""
+        return self._norm_topology
+
+    def _is_parallel_dual_norm(self) -> bool:
+        """Return whether parallel mode normalizes attention and MLP with distinct norms."""
+        return self._parallel_dual_norm
+
+    def _resolve_frequencies(self, frequencies: Any, default_frequencies: Any = None) -> Any:
+        """Select per-layer RoPE frequencies (override for hybrid/local-global RoPE)."""
+        del default_frequencies
+        return frequencies
+
+    def _should_scan_mlp(self) -> bool:
+        """Return whether to execute the MLP through ``blockwise_ffn``."""
+        return bool(getattr(self.config, "use_scan_mlp", False))
+
+    def _apply_hidden_sharding(self, hidden_states: Array) -> Array:
+        return cast(
+            Array,
+            apply_logical_sharding(
+                hidden_states,
+                dynamic_axes=common_types.HiddenStateSharding,
+                partition_manager=self.config.runtime_sharding_resolver,
+            ),
+        )
+
+    def _apply_resid_scale(self, x: Array) -> Array:
+        if self._resid_scale_attr is None:
+            return x
+        scale = getattr(self, self._resid_scale_attr, 1.0)
+        return x if scale == 1.0 else scale * x
+
+    def _apply_dropout(self, x: Array, branch: Literal["attn", "mlp"]) -> Array:
+        specific_attr = self._attn_resid_dropout_attr if branch == "attn" else self._mlp_resid_dropout_attr
+        attr = specific_attr or self._resid_dropout_attr
+        if attr is None:
+            return x
+        drop = getattr(self, attr, None)
+        return drop(x) if drop is not None else x
+
+    def _add_residual(self, residual: Array, delta: Array) -> Array:
+        out = residual + self._apply_resid_scale(delta)
+        return checkpoint_name(out, "residual") if self._checkpoint_residual else out
+
+    def _call_attention(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Int[Array, "batch seq_len"] | None,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: TransformerCacheView | RaggedPagesCacheView | UnifiedAttentionCacheView | None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None,
+        output_attentions: bool,
+        frequencies: Any,
+        *,
+        alibi: Array | None = None,
+        shared_global_kv: tuple | None = None,
+        return_shared_kv: bool = False,
+        extra_attn_kwargs: dict[str, Any] | None = None,
+    ) -> tuple[AttentionLayerOutput, tuple | None]:
+        """Dispatch to the configured attention submodule."""
+        attn = getattr(self, self._attn_attr)
+        kwargs: dict[str, Any] = {}
+        if self._pass_alibi or alibi is not None:
+            kwargs["alibi"] = alibi
+        if shared_global_kv is not None:
+            kwargs["shared_global_kv"] = shared_global_kv
+        if return_shared_kv:
+            kwargs["return_shared_kv"] = True
+        if extra_attn_kwargs:
+            kwargs.update(extra_attn_kwargs)
+        attn_res = attn(
+            hidden_states,
+            mask_info,
+            position_ids,
+            mode,
+            cache_view,
+            cache_metadata,
+            output_attentions,
+            frequencies,
+            **kwargs,
+        )
+        if return_shared_kv:
+            return attn_res[0], attn_res[1]
+        return attn_res, None
+
+    def _call_mlp(self, hidden_states: Array) -> tuple[Array, Array | None]:
+        """Dispatch to the configured MLP/MoE submodule (with optional blockwise scan)."""
+        mlp = getattr(self, self._mlp_attr)
+        if self._should_scan_mlp():
+            out = _blockwise_ffn(mlp, hidden_states, self.config.scan_mlp_chunk_size)
+        else:
+            out = mlp(hidden_states)
+        if isinstance(out, tuple):
+            return out[0], out[1]
+        return out, None
+
+    def _resolve_norms(self):
+        """Return ``(attn_pre_norm, attn_post_norm, mlp_pre_norm, mlp_post_norm)``."""
+        return (
+            getattr(self, self._attn_pre_norm_attr, None) if self._attn_pre_norm_attr else None,
+            getattr(self, self._attn_post_norm_attr, None) if self._attn_post_norm_attr else None,
+            getattr(self, self._mlp_pre_norm_attr, None) if self._mlp_pre_norm_attr else None,
+            getattr(self, self._mlp_post_norm_attr, None) if self._mlp_post_norm_attr else None,
+        )
+
+    def forward(
+        self,
+        hidden_states: Float[Array, "batch seq_len hidden_dim"],
+        mask_info: MaskInfo | None,
+        position_ids: Int[Array, "batch seq_len"] | None = None,
+        mode: common_types.RUNTIME_MODE_TYPES = common_types.MODE_TRAIN,  # type: ignore
+        cache_view: TransformerCacheView | RaggedPagesCacheView | UnifiedAttentionCacheView | None = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        frequencies: Any = None,
+        *,
+        default_frequencies: Any = None,
+        alibi: Array | None = None,
+        output_router_logits: bool = False,
+        shared_global_kv: tuple | None = None,
+        return_shared_kv: bool = False,
+    ) -> DecoderLayerOutput | tuple[DecoderLayerOutput, tuple | None]:
+        """Execute one transformer decoder layer according to ``_get_norm_topology()``."""
+        topology = self._get_norm_topology()
+        resolved_freqs = self._resolve_frequencies(frequencies, default_frequencies)
+
+        attn_pre_norm, attn_post_norm, mlp_pre_norm, mlp_post_norm = self._resolve_norms()
+
+        router_logits: Array | None = None
+
+        if topology == "parallel":
+            residual = hidden_states
+            attn_in = attn_pre_norm(hidden_states) if attn_pre_norm is not None else hidden_states
+            if self._apply_norm_sharding:
+                attn_in = self._apply_hidden_sharding(attn_in)
+            if self._is_parallel_dual_norm() and mlp_pre_norm is not None:
+                mlp_in = mlp_pre_norm(hidden_states)
+            else:
+                mlp_in = attn_in
+            attn_outputs, captured_kv = self._call_attention(
+                attn_in,
+                mask_info,
+                position_ids,
+                mode,
+                cache_view,
+                cache_metadata,
+                output_attentions,
+                resolved_freqs,
+                alibi=alibi,
+                shared_global_kv=shared_global_kv,
+                return_shared_kv=return_shared_kv,
+            )
+            attn_out = self._apply_dropout(attn_outputs.attention_output, "attn")
+            mlp_out, router_logits = self._call_mlp(mlp_in)
+            mlp_out = self._apply_dropout(mlp_out, "mlp")
+            hidden_states = self._add_residual(residual, attn_out + mlp_out)
+        elif topology == "sandwich_4norm":
+            residual = hidden_states
+            attn_in = attn_pre_norm(hidden_states) if attn_pre_norm is not None else hidden_states
+            if self._apply_norm_sharding:
+                attn_in = self._apply_hidden_sharding(attn_in)
+            attn_outputs, captured_kv = self._call_attention(
+                attn_in,
+                mask_info,
+                position_ids,
+                mode,
+                cache_view,
+                cache_metadata,
+                output_attentions,
+                resolved_freqs,
+                alibi=alibi,
+                shared_global_kv=shared_global_kv,
+                return_shared_kv=return_shared_kv,
+            )
+            attn_out = attn_outputs.attention_output
+            if attn_post_norm is not None:
+                attn_out = attn_post_norm(attn_out)
+            hidden_states = self._add_residual(residual, self._apply_dropout(attn_out, "attn"))
+            if self._apply_mid_sharding:
+                hidden_states = self._apply_hidden_sharding(hidden_states)
+            residual = hidden_states
+            mlp_in = mlp_pre_norm(hidden_states) if mlp_pre_norm is not None else hidden_states
+            mlp_out, router_logits = self._call_mlp(mlp_in)
+            if mlp_post_norm is not None:
+                mlp_out = mlp_post_norm(mlp_out)
+            hidden_states = self._add_residual(residual, self._apply_dropout(mlp_out, "mlp"))
+        elif topology == "post":
+            residual = hidden_states
+            attn_outputs, captured_kv = self._call_attention(
+                hidden_states,
+                mask_info,
+                position_ids,
+                mode,
+                cache_view,
+                cache_metadata,
+                output_attentions,
+                resolved_freqs,
+                alibi=alibi,
+                shared_global_kv=shared_global_kv,
+                return_shared_kv=return_shared_kv,
+            )
+            attn_out = attn_outputs.attention_output
+            if attn_post_norm is not None:
+                attn_out = attn_post_norm(attn_out)
+            hidden_states = self._add_residual(residual, self._apply_dropout(attn_out, "attn"))
+            if self._apply_mid_sharding:
+                hidden_states = self._apply_hidden_sharding(hidden_states)
+            residual = hidden_states
+            mlp_out, router_logits = self._call_mlp(hidden_states)
+            if mlp_post_norm is not None:
+                mlp_out = mlp_post_norm(mlp_out)
+            hidden_states = self._add_residual(residual, self._apply_dropout(mlp_out, "mlp"))
+        elif topology == "post_residual":
+            residual = hidden_states
+            attn_outputs, captured_kv = self._call_attention(
+                hidden_states,
+                mask_info,
+                position_ids,
+                mode,
+                cache_view,
+                cache_metadata,
+                output_attentions,
+                resolved_freqs,
+                alibi=alibi,
+                shared_global_kv=shared_global_kv,
+                return_shared_kv=return_shared_kv,
+            )
+            hidden_states = self._add_residual(residual, self._apply_dropout(attn_outputs.attention_output, "attn"))
+            if self._apply_mid_sharding:
+                hidden_states = self._apply_hidden_sharding(hidden_states)
+            if attn_pre_norm is not None:
+                hidden_states = attn_pre_norm(hidden_states)
+            residual = hidden_states
+            mlp_out, router_logits = self._call_mlp(hidden_states)
+            hidden_states = self._add_residual(residual, self._apply_dropout(mlp_out, "mlp"))
+            if mlp_pre_norm is not None:
+                hidden_states = mlp_pre_norm(hidden_states)
+        else:  # "pre"
+            residual = hidden_states
+            attn_in = attn_pre_norm(hidden_states) if attn_pre_norm is not None else hidden_states
+            if self._apply_norm_sharding:
+                attn_in = self._apply_hidden_sharding(attn_in)
+            attn_outputs, captured_kv = self._call_attention(
+                attn_in,
+                mask_info,
+                position_ids,
+                mode,
+                cache_view,
+                cache_metadata,
+                output_attentions,
+                resolved_freqs,
+                alibi=alibi,
+                shared_global_kv=shared_global_kv,
+                return_shared_kv=return_shared_kv,
+            )
+            hidden_states = self._add_residual(residual, self._apply_dropout(attn_outputs.attention_output, "attn"))
+            if self._apply_mid_sharding:
+                hidden_states = self._apply_hidden_sharding(hidden_states)
+            residual = hidden_states
+            mlp_in = mlp_pre_norm(hidden_states) if mlp_pre_norm is not None else hidden_states
+            mlp_out, router_logits = self._call_mlp(mlp_in)
+            hidden_states = self._add_residual(residual, self._apply_dropout(mlp_out, "mlp"))
+
+        if self._checkpoint_layer_output:
+            hidden_states = checkpoint_name(hidden_states, "layer_output")
+        if self._apply_output_sharding:
+            hidden_states = self._apply_hidden_sharding(hidden_states)
+
+        out_kwargs: dict[str, Any] = {
+            "hidden_states": hidden_states,
+            "attention_weight": attn_outputs.attention_weight,
+            "cache_view": attn_outputs.cache_view,
+        }
+        if router_logits is not None and (output_router_logits or not self._filter_router_logits_by_flag()):
+            out_kwargs["router_logits"] = router_logits
+
+        decoder_out = DecoderLayerOutput(**out_kwargs)
+        if return_shared_kv:
+            return decoder_out, captured_kv
+        return decoder_out
+
+    def _filter_router_logits_by_flag(self) -> bool:
+        """When True, only emit ``router_logits`` if ``output_router_logits=True``."""
+        return False

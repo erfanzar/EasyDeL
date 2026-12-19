@@ -36,13 +36,7 @@ __all__ = [
 
 @dataclass
 class ValidationResult:
-    """Result of a validation check.
-
-    Attributes:
-        is_valid: Whether the validation passed.
-        errors: List of error messages if validation failed.
-        warnings: List of warning messages (non-fatal issues).
-    """
+    """Result of validating operation requirements."""
 
     is_valid: bool
     errors: list[str]
@@ -50,84 +44,32 @@ class ValidationResult:
 
     @classmethod
     def success(cls, warnings: list[str] | None = None) -> ValidationResult:
-        """Build a successful :class:`ValidationResult`.
-
-        Args:
-            warnings: Optional non-fatal warnings to attach.
-
-        Returns:
-            ValidationResult: ``is_valid=True`` with the supplied warnings
-            (or an empty list).
-        """
+        """Return a passing :class:`ValidationResult`."""
         return cls(is_valid=True, errors=[], warnings=warnings or [])
 
     @classmethod
     def failure(cls, errors: list[str], warnings: list[str] | None = None) -> ValidationResult:
-        """Build a failed :class:`ValidationResult`.
-
-        Args:
-            errors: Error messages explaining the failure.
-            warnings: Optional non-fatal warnings to attach.
-
-        Returns:
-            ValidationResult: ``is_valid=False`` with the supplied errors
-            and warnings.
-        """
+        """Return a failing :class:`ValidationResult`."""
         return cls(is_valid=False, errors=errors, warnings=warnings or [])
 
     def __bool__(self) -> bool:
-        """Truth value for use in boolean contexts.
-
-        Returns:
-            bool: The :attr:`is_valid` flag.
-        """
         return self.is_valid
 
     def raise_if_invalid(self, error_class: type[Exception] = ValueError) -> None:
-        """Raise an exception if validation failed.
-
-        Args:
-            error_class: The exception class to raise.
-
-        Raises:
-            error_class: If validation failed, with all errors in the message.
-        """
+        """Raise ``error_class`` with joined error messages if validation failed."""
         if not self.is_valid:
             raise error_class("\n".join(self.errors))
 
 
 def get_metadata_field_names(fields: MetadataField) -> list[str]:
-    """Get human-readable names for metadata fields.
-
-    Args:
-        fields: The metadata fields to get names for.
-
-    Returns:
-        List of field names.
-    """
-    names = []
-    for field in MetadataField:
-        if field != MetadataField.NONE and field in fields:
-            names.append(field.name)
-    return names
+    """Return human-readable flag names set in ``fields``."""
+    return [f.name for f in MetadataField if f != MetadataField.NONE and f in fields and f.name is not None]
 
 
-def validate_cache_compatibility(
-    requirements: OperationRequirements,
-    cache_type: CacheType,
-) -> ValidationResult:
-    """Validate that a cache type is compatible with operation requirements.
-
-    Args:
-        requirements: The operation requirements.
-        cache_type: The cache type to validate.
-
-    Returns:
-        ValidationResult indicating compatibility.
-    """
+def validate_cache_compatibility(requirements: OperationRequirements, cache_type: CacheType) -> ValidationResult:
+    """Validate that ``cache_type`` satisfies ``requirements``."""
     if requirements.cache.is_compatible_with(cache_type):
         return ValidationResult.success()
-
     supported_names = [ct.name for ct in CacheType if ct in requirements.cache.supported and ct != CacheType.NONE]
     return ValidationResult.failure(
         errors=[
@@ -137,138 +79,61 @@ def validate_cache_compatibility(
     )
 
 
-def validate_metadata_availability(
-    requirements: OperationRequirements,
-    available: MetadataField,
-) -> ValidationResult:
-    """Validate that all required metadata fields are available.
-
-    Args:
-        requirements: The operation requirements.
-        available: The metadata fields that are available.
-
-    Returns:
-        ValidationResult indicating whether all required fields are present.
-    """
+def validate_metadata_availability(requirements: OperationRequirements, available: MetadataField) -> ValidationResult:
+    """Validate that all required metadata fields in ``requirements`` exist in ``available``."""
     if requirements.metadata.is_satisfied_by(available):
         unused_optional = requirements.metadata.optional & ~available
-        warnings = []
-        if unused_optional != MetadataField.NONE:
-            unused_names = get_metadata_field_names(unused_optional)
-            warnings.append(f"Optional metadata fields not available: {unused_names}")
+        warnings = (
+            [f"Optional metadata fields not available: {get_metadata_field_names(unused_optional)}"]
+            if unused_optional != MetadataField.NONE
+            else []
+        )
         return ValidationResult.success(warnings=warnings)
-
-    missing = requirements.metadata.missing_fields(available)
-    missing_names = get_metadata_field_names(missing)
+    missing_names = get_metadata_field_names(requirements.metadata.missing_fields(available))
     return ValidationResult.failure(
         errors=[f"Operation '{requirements.name}' requires metadata fields that are not available: {missing_names}"]
     )
 
 
 class RequirementsValidator:
-    """Validator for operation requirements against runtime configuration.
-
-    Provides comprehensive validation of operation requirements including
-    cache compatibility and metadata availability.
-    """
+    """Validate operation requirements against runtime cache and metadata availability."""
 
     def __init__(
-        self,
-        cache_type: CacheType,
-        available_metadata: MetadataField,
-        mode: ExecutionMode = ExecutionMode.MIXED,
+        self, cache_type: CacheType, available_metadata: MetadataField, mode: ExecutionMode = ExecutionMode.MIXED
     ):
-        """Initialize the validator.
-
-        Args:
-            cache_type: The cache type being used.
-            available_metadata: The metadata fields that are available.
-            mode: The execution mode.
-        """
         self.cache_type = cache_type
         self.available_metadata = available_metadata
         self.mode = mode
 
     def validate(self, requirements: OperationRequirements) -> ValidationResult:
-        """Validate operation requirements against runtime configuration.
+        """Validate a single :class:`OperationRequirements`."""
+        cache_res = validate_cache_compatibility(requirements, self.cache_type)
+        meta_res = validate_metadata_availability(requirements, self.available_metadata)
+        errors = [*cache_res.errors, *meta_res.errors]
+        warnings = [*cache_res.warnings, *meta_res.warnings]
+        return ValidationResult.failure(errors, warnings) if errors else ValidationResult.success(warnings)
 
-        Args:
-            requirements: The operation requirements to validate.
-
-        Returns:
-            ValidationResult with all validation errors and warnings.
-        """
-        all_errors: list[str] = []
-        all_warnings: list[str] = []
-
-        cache_result = validate_cache_compatibility(requirements, self.cache_type)
-        all_errors.extend(cache_result.errors)
-        all_warnings.extend(cache_result.warnings)
-
-        metadata_result = validate_metadata_availability(requirements, self.available_metadata)
-        all_errors.extend(metadata_result.errors)
-        all_warnings.extend(metadata_result.warnings)
-
-        if all_errors:
-            return ValidationResult.failure(errors=all_errors, warnings=all_warnings)
-        return ValidationResult.success(warnings=all_warnings)
-
-    def validate_all(
-        self,
-        requirements_list: Sequence[OperationRequirements],
-    ) -> ValidationResult:
-        """Validate multiple operation requirements.
-
-        Args:
-            requirements_list: List of operation requirements to validate.
-
-        Returns:
-            Combined ValidationResult for all operations.
-        """
-        all_errors: list[str] = []
-        all_warnings: list[str] = []
-
+    def validate_all(self, requirements_list: Sequence[OperationRequirements]) -> ValidationResult:
+        """Validate a sequence of :class:`OperationRequirements`."""
+        errors: list[str] = []
+        warnings: list[str] = []
         for reqs in requirements_list:
-            result = self.validate(reqs)
-            all_errors.extend(result.errors)
-            all_warnings.extend(result.warnings)
+            res = self.validate(reqs)
+            errors.extend(res.errors)
+            warnings.extend(res.warnings)
+        return ValidationResult.failure(errors, warnings) if errors else ValidationResult.success(warnings)
 
-        if all_errors:
-            return ValidationResult.failure(errors=all_errors, warnings=all_warnings)
-        return ValidationResult.success(warnings=all_warnings)
-
-    def get_combined_metadata_requirements(
-        self,
-        requirements_list: Sequence[OperationRequirements],
-    ) -> MetadataField:
-        """Get the union of all required metadata fields.
-
-        Args:
-            requirements_list: List of operation requirements.
-
-        Returns:
-            Combined required metadata fields.
-        """
+    def get_combined_metadata_requirements(self, requirements_list: Sequence[OperationRequirements]) -> MetadataField:
+        """Return union of required metadata fields across ``requirements_list``."""
         combined = MetadataField.NONE
         for reqs in requirements_list:
             combined |= reqs.metadata.required
         return combined
 
-    def get_common_cache_types(
-        self,
-        requirements_list: Sequence[OperationRequirements],
-    ) -> CacheType:
-        """Get cache types supported by all operations.
-
-        Args:
-            requirements_list: List of operation requirements.
-
-        Returns:
-            Cache types that are supported by all operations.
-        """
+    def get_common_cache_types(self, requirements_list: Sequence[OperationRequirements]) -> CacheType:
+        """Return intersection of supported cache types across ``requirements_list``."""
         if not requirements_list:
             return CacheType.any()
-
         common = requirements_list[0].cache.supported
         for reqs in requirements_list[1:]:
             common &= reqs.cache.supported

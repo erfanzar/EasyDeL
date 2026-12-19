@@ -12,20 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reusable KV + multi-channel short causal convolution cache.
-
-Serves transformer architectures (such as Inkling 2 and Inkling 2 Loop) whose
-decoder layers pair a standard full or sliding-window KV cache with one or more
-float32 rolling short-convolution buffers per logical layer slot (for example
-key/value short convolutions plus post-attention and post-MLP convolutions).
-
-Each :class:`ConvKVCacheView` wraps a :class:`TransformerCacheView` alongside a
-tuple of ``[batch, kernel_size - 1, dim]`` float32 convolution history buffers
-and exposes ``indexes``, ``starts``, and ``transformer`` accessors so
-:class:`~easydel.infra.mixins.generation.EasyGenerationMixin` and
-:class:`~easydel.layers.attention.FlexibleAttentionModule` interoperate with it
-directly.
-"""
+"""Reusable KV + multi-channel float32 short causal convolution cache."""
 
 from __future__ import annotations
 
@@ -51,32 +38,12 @@ from easydel.infra.utils import AttnMaskDetail, AttnMaskType
 from .._abstracts import BaseCache, BaseCacheConfig, BaseCacheView, OperationsMetadata
 from ..transformer import TransformerCacheConfig, TransformerCacheView, TransformerMetadata
 
-__all__ = (
-    "ConvKVCache",
-    "ConvKVCacheConfig",
-    "ConvKVCacheView",
-)
+__all__ = ("ConvKVCache", "ConvKVCacheConfig", "ConvKVCacheView")
 
 
 @auto_pytree
 class ConvKVCacheConfig(BaseCacheConfig):
-    """Static configuration for :class:`ConvKVCache`.
-
-    Attributes:
-        batch_size: Number of sequences in the batch.
-        sequence_length: Maximum cached sequence length.
-        num_hidden_layers: Total number of logical cache slots (may exceed
-            physical layer count for looped architectures).
-        conv_kernel_size: Causal short-convolution kernel width; each rolling
-            buffer stores ``max(0, conv_kernel_size - 1)`` history steps.
-        layer_kv_shapes: Per-slot ``(num_key_value_heads, head_dim)`` pairs.
-        layer_conv_dims: Per-slot tuple of feature widths for each convolution
-            buffer owned by that slot.
-        layer_sliding_windows: Per-slot sliding-window size, or ``None`` for
-            full-attention slots.
-        pad_token_id: Padding token id forwarded to :class:`TransformerCacheConfig`.
-        masking_details: Optional per-slot :class:`AttnMaskDetail` metadata.
-    """
+    """Static configuration for :class:`ConvKVCache`."""
 
     batch_size: int = field(pytree_node=False)
     sequence_length: int = field(pytree_node=False)
@@ -101,33 +68,14 @@ class ConvKVCacheConfig(BaseCacheConfig):
         pad_token_id: int | None = None,
         masking_details: dict[int, AttnMaskDetail] | None = None,
     ) -> ConvKVCacheConfig:
-        """Create and validate a :class:`ConvKVCacheConfig`.
-
-        Args:
-            batch_size: Positive batch size.
-            sequence_length: Positive maximum cached sequence length.
-            conv_kernel_size: Positive causal convolution kernel width.
-            layer_kv_shapes: Sequence of ``(num_kv_heads, head_dim)`` pairs,
-                one per logical cache slot.
-            layer_conv_dims: Sequence of per-slot convolution feature widths.
-            layer_sliding_windows: Optional per-slot sliding window sizes
-                (``None`` entries indicate full attention).
-            pad_token_id: Optional pad token id (defaults to ``-100``).
-            masking_details: Optional per-slot :class:`AttnMaskDetail` map.
-
-        Returns:
-            Validated :class:`ConvKVCacheConfig`.
-
-        Raises:
-            ValueError: If dimensions are non-positive or per-slot sequences
-                disagree in length.
-        """
-        if batch_size <= 0:
-            raise ValueError(f"batch_size must be positive, got {batch_size}.")
-        if sequence_length <= 0:
-            raise ValueError(f"sequence_length must be positive, got {sequence_length}.")
-        if conv_kernel_size <= 0:
-            raise ValueError(f"conv_kernel_size must be positive, got {conv_kernel_size}.")
+        """Validate dimensions and construct a :class:`ConvKVCacheConfig`."""
+        for name, val in (
+            ("batch_size", batch_size),
+            ("sequence_length", sequence_length),
+            ("conv_kernel_size", conv_kernel_size),
+        ):
+            if val <= 0:
+                raise ValueError(f"{name} must be positive, got {val}.")
         kv_shapes = tuple((int(h), int(d)) for h, d in layer_kv_shapes)
         if not kv_shapes:
             raise ValueError("layer_kv_shapes must be non-empty.")
@@ -136,14 +84,15 @@ class ConvKVCacheConfig(BaseCacheConfig):
             raise ValueError(
                 f"layer_conv_dims length ({len(conv_dims)}) must match layer_kv_shapes length ({len(kv_shapes)})."
             )
-        if layer_sliding_windows is None:
-            windows: tuple[int | None, ...] = (None,) * len(kv_shapes)
-        else:
-            windows = tuple(None if w is None else int(w) for w in layer_sliding_windows)
-            if len(windows) != len(kv_shapes):
-                raise ValueError(
-                    f"layer_sliding_windows length ({len(windows)}) must match layer_kv_shapes ({len(kv_shapes)})."
-                )
+        windows = (
+            (None,) * len(kv_shapes)
+            if layer_sliding_windows is None
+            else tuple(None if w is None else int(w) for w in layer_sliding_windows)
+        )
+        if len(windows) != len(kv_shapes):
+            raise ValueError(
+                f"layer_sliding_windows length ({len(windows)}) must match layer_kv_shapes ({len(kv_shapes)})."
+            )
         resolved_details = masking_details
         if resolved_details is None:
             resolved_details = {
@@ -178,22 +127,18 @@ class ConvKVCacheView(BaseCacheView):
 
     @property
     def transformer(self) -> TransformerCacheView:
-        """Expose the underlying KV view for generic cache utilities."""
         return self.kv
 
     @property
     def indexes(self) -> Array:
-        """Current write cursor per batch element (delegates to ``self.kv.indexes``)."""
         return self.kv.indexes
 
     @property
     def starts(self) -> Array:
-        """Per-batch prompt start offset (delegates to ``self.kv.starts``)."""
         return self.kv.starts
 
     @property
     def masking_details(self) -> AttnMaskDetail | None:
-        """Per-slot attention masking details (delegates to ``self.kv.masking_details``)."""
         return self.kv.masking_details
 
     @classmethod
@@ -212,13 +157,9 @@ class ConvKVCacheView(BaseCacheView):
         """Allocate one KV + short-convolution cache view for ``layer_index``."""
         mesh = resolve_stage_cache_mesh(mesh)
         resolver = coerce_runtime_sharding_resolver(
-            runtime_sharding_resolver if runtime_sharding_resolver is not None else partition_manager,
-            mesh=mesh,
+            runtime_sharding_resolver if runtime_sharding_resolver is not None else partition_manager, mesh=mesh
         )
         num_kv_heads, head_dim = metadata.layer_kv_shapes[layer_index]
-        sliding_window = metadata.layer_sliding_windows[layer_index]
-        mask_detail = metadata.masking_details.get(layer_index) if metadata.masking_details else None
-
         kv_config = TransformerCacheConfig.create(
             batch_size=metadata.batch_size,
             sequence_length=metadata.sequence_length,
@@ -228,7 +169,7 @@ class ConvKVCacheView(BaseCacheView):
             value_heads=num_kv_heads,
             key_dim=head_dim,
             value_dim=head_dim,
-            sliding_window=sliding_window,
+            sliding_window=metadata.layer_sliding_windows[layer_index],
         )
         kv_view = TransformerCacheView.init(
             config=kv_config,
@@ -238,9 +179,8 @@ class ConvKVCacheView(BaseCacheView):
             starts=starts,
             quantizer=quantizer,
             runtime_sharding_resolver=resolver,
-            masking_details=mask_detail,
+            masking_details=metadata.masking_details.get(layer_index) if metadata.masking_details else None,
         )
-
         state_len = max(0, metadata.conv_kernel_size - 1)
         conv_states: list[Array] = []
         for dim in metadata.layer_conv_dims[layer_index]:
@@ -254,22 +194,15 @@ class ConvKVCacheView(BaseCacheView):
             )
             sharding = Ns(mesh, resolver.resolve(axes=axes, mode=common_types.MODE_PREFILL, shape=shape))
             conv_states.append(jnp.zeros(shape, dtype=jnp.float32, device=sharding))
-
-        return cls(
-            kv=kv_view,
-            conv_states=tuple(conv_states),
-            metadata=metadata,
-            layer_index=layer_index,
-        )
+        return cls(kv=kv_view, conv_states=tuple(conv_states), metadata=metadata, layer_index=layer_index)
 
     def update_conv_state(self, conv_idx: int, masked_x_fp32: Array) -> tuple[Array, ConvKVCacheView]:
         """Prepend cached conv history to ``masked_x_fp32`` and return ``(context, updated_view)``."""
         state = self.conv_states[conv_idx]
         state_len = state.shape[1]
         context = jnp.concatenate([state, masked_x_fp32], axis=1)
-        new_state = context[:, -state_len:, :] if state_len > 0 else state
         states = list(self.conv_states)
-        states[conv_idx] = new_state
+        states[conv_idx] = context[:, -state_len:, :] if state_len > 0 else state
         return context, self.replace(conv_states=tuple(states))
 
     def concatenate_to_cache(
@@ -301,11 +234,8 @@ class ConvKVCacheView(BaseCacheView):
         return k_out, v_out, aligned_mask, self.replace(kv=new_kv), mask_detail
 
     def reset(self) -> ConvKVCacheView:
-        """Return a zeroed copy of this cache view."""
-        return self.replace(
-            kv=self.kv.reset(),
-            conv_states=tuple(jnp.zeros_like(s) for s in self.conv_states),
-        )
+        """Zero KV and rolling convolution buffers."""
+        return self.replace(kv=self.kv.reset(), conv_states=tuple(jnp.zeros_like(s) for s in self.conv_states))
 
 
 @auto_pytree
@@ -325,19 +255,7 @@ class ConvKVCache(BaseCache):
         quantizer: tp.Any = None,
         layer_context_fn: tp.Callable[[int], tp.ContextManager[tp.Any]] | None = None,
     ) -> ConvKVCache:
-        """Allocate a :class:`ConvKVCache` with all logical layer views initialized.
-
-        Args:
-            mesh: Device mesh (SPMD ``Mesh`` or MPMD ``SpxMesh``).
-            metadata: Static cache configuration.
-            partition_manager: Runtime sharding resolver or partition manager.
-            dtype: Data type for KV buffers (short-conv buffers stay float32).
-            starts: Optional per-batch start offsets.
-            quantizer: Optional KV cache quantizer.
-            layer_context_fn: Optional callable returning a context manager for
-                each logical slot index (e.g. ``self._layer_stage_context`` for
-                stage-local MPMD cache allocation).
-        """
+        """Allocate all logical layer views."""
         ctx_fn = layer_context_fn if layer_context_fn is not None else (lambda _idx: contextlib.nullcontext())
         views: list[ConvKVCacheView | None] = []
         with mesh:
@@ -355,15 +273,6 @@ class ConvKVCache(BaseCache):
                         )
                     )
         return cls(views=views)
-
-    @classmethod
-    def init_empty(cls, num_hidden_layers: int) -> ConvKVCache:
-        """Create a stateless placeholder cache with ``None`` views."""
-        return cls(views=[None for _ in range(num_hidden_layers)])
-
-    def reset(self) -> ConvKVCache:
-        """Zero every allocated cache view."""
-        return self.replace(views=[None if v is None else v.reset() for v in self.views])
 
     def get_seq_length(self, layer_idx: int = 0) -> Array | int:
         """Return the current cached sequence length (or 0 if uninitialized)."""

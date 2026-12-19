@@ -11,70 +11,29 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Implementation helpers for native EasyDeL pytree merging.
-
-The public callback accepts trainer states, model wrappers, or raw pytrees.
-This module normalizes those inputs to graphstates and performs the actual
-leaf-wise merge. It contains no model loading, Hub interaction, or mergekit
-subprocess calls; all work happens in memory on the pytrees supplied by the
-caller.
-"""
+"""Native in-memory pytree merge helpers for :mod:`easydel.trainers.merge_callback`."""
 
 from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
 
+from .._preference_base import is_concrete_floating_array
 from .merge_config import MergeConfig
 from .merge_methods import MergeLeafContext, get_merge_method
 
 
 def _as_graphstate(state_or_tree: object) -> object:
-    """Normalize supported merge inputs to the pytree that should be merged.
-
-    Args:
-        state_or_tree: Either an ``EasyDeLState``-like object exposing
-            ``graphstate``, a wrapper exposing ``model.graphstate``, or an
-            already-extracted pytree.
-
-    Returns:
-        The graphstate/pytree to merge. Array leaves are not copied and raw
-        pytrees are returned unchanged.
-    """
+    """Normalize supported merge inputs (state, wrapper, or raw pytree) to a graphstate."""
     if hasattr(state_or_tree, "graphstate"):
         return state_or_tree.graphstate
-    if hasattr(state_or_tree, "model"):
-        model = state_or_tree.model
-        if hasattr(model, "graphstate"):
-            return model.graphstate
+    if hasattr(state_or_tree, "model") and hasattr(state_or_tree.model, "graphstate"):
+        return state_or_tree.model.graphstate
     return state_or_tree
 
 
-def merge_pytrees(policy_tree: object, target_tree: object, config: "MergeConfig") -> object:
-    """Merge matching array leaves from a policy pytree and target pytree.
-
-    Args:
-        policy_tree: Base pytree. Its structure defines the output structure,
-            and its non-array or incompatible leaves are preserved unchanged.
-        target_tree: Target pytree with the same tree definition as
-            ``policy_tree``. Matching array leaves provide interpolation values
-            or task vectors depending on ``config.method``.
-        config: Merge settings controlling method selection, weight
-            normalization, density scheduling, interpolation value, and
-            deterministic random seed.
-
-    Returns:
-        A pytree with the same structure as ``policy_tree``. For every pair of
-        leaves where both sides are array-like and shapes match, the registered
-        merge method output is inserted. Other leaves remain the original policy
-        leaf so metadata and non-trainable structure are not accidentally
-        rewritten.
-
-    Raises:
-        ValueError: If the two pytrees have different tree definitions or the
-            configured merge method name is unknown.
-    """
-
+def merge_pytrees(policy_tree: object, target_tree: object, config: MergeConfig) -> object:
+    """Merge matching floating-point array leaves of ``policy_tree`` and ``target_tree``."""
     policy_weight = float(config.policy_model_weight)
     target_weight = float(config.target_model_weight)
     denom = policy_weight + target_weight
@@ -89,21 +48,9 @@ def merge_pytrees(policy_tree: object, target_tree: object, config: "MergeConfig
 
     merged_leaves = list(policy_leaves)
     merge_method = get_merge_method(config.method)
-    densities = tuple(float(density) for density in config.target_model_density) or (1.0,)
+    densities = tuple(float(d) for d in config.target_model_density) or (1.0,)
     for index, (policy_leaf, target_leaf) in enumerate(zip(policy_leaves, target_leaves, strict=True)):
-        if (
-            isinstance(policy_leaf, jax.ShapeDtypeStruct)
-            or isinstance(target_leaf, jax.ShapeDtypeStruct)
-            or not hasattr(policy_leaf, "shape")
-            or not hasattr(target_leaf, "shape")
-            or not hasattr(policy_leaf, "dtype")
-            or not hasattr(target_leaf, "dtype")
-        ):
-            continue
-        if not (
-            jnp.issubdtype(policy_leaf.dtype, jnp.floating)
-            and jnp.issubdtype(target_leaf.dtype, jnp.floating)
-        ):
+        if not (is_concrete_floating_array(policy_leaf) and is_concrete_floating_array(target_leaf)):
             continue
         policy_arr = policy_leaf if isinstance(policy_leaf, jax.Array) else jnp.asarray(policy_leaf)
         target_arr = target_leaf if isinstance(target_leaf, jax.Array) else jnp.asarray(target_leaf)
@@ -118,5 +65,4 @@ def merge_pytrees(policy_tree: object, target_tree: object, config: "MergeConfig
             index,
         )
         merged_leaves[index] = merge_method(policy_arr, target_arr, ctx)
-
     return jax.tree_util.tree_unflatten(policy_treedef, merged_leaves)
