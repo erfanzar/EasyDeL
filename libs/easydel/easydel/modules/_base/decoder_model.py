@@ -371,7 +371,7 @@ class BaseDecoderModel(EasyDeLBaseModule):
         """Shared decoder backbone execution supporting scan, loop, MPMD, and MoE outputs."""
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError(
-                "You cannot specify both input_ids and inputs_embeds at the same time, and must specify either one"
+                "You must specify exactly one of input_ids or inputs_embeds; cannot specify both or neither."
             )
 
         inputs_embeds_provided = inputs_embeds is not None
@@ -431,7 +431,8 @@ class BaseDecoderModel(EasyDeLBaseModule):
             num_cache_layers = getattr(self.config, "num_cache_layers", None)
             if num_cache_layers is None:
                 num_cache_layers = len(layers)
-            past_key_values = TransformerCache.init_empty(num_cache_layers)
+            cache_type = RaggedPagesCache if isinstance(cache_metadata, RaggedPagesMetadata) else TransformerCache
+            past_key_values = cache_type.init_empty(num_cache_layers)
 
         if self._apply_input_sharding:
             hidden_states = apply_logical_sharding(

@@ -116,3 +116,4 @@ class Olmo3ForSequenceClassification(BaseSequenceClassificationModule[Olmo3Model
     _model_type = "olmo3"
     _config_class = Olmo3Config
     _base_model_class = Olmo3Model
+    _ignore_apply_lm_head = True

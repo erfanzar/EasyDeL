@@ -32,6 +32,7 @@ from easydel.caching import (
     TransformerMetadata,
 )
 from easydel.infra.modeling_outputs import SequenceClassifierOutput
+from easydel.infra.sequence_packing import token_attention_mask_from_mask_info
 from easydel.infra.utils import auto_remat
 from easydel.layers import ColumnParallelLinear
 
@@ -45,6 +46,7 @@ class BaseSequenceClassificationModule(BaseTaskModule[ModelT, ConfigT]):
     _score_head_name: str = "score"
     _score_head_bias: bool = False
     _score_head_input_dim_attr: str | None = None
+    _ignore_apply_lm_head: bool = False
 
     def __init__(
         self,
@@ -135,13 +137,30 @@ class BaseSequenceClassificationModule(BaseTaskModule[ModelT, ConfigT]):
         attention_mask: Bool[Array, "batch seq_len"] | None = None,
         mask_info: MaskInfo | None = None,
         position_ids: Int[Array, "batch seq_len"] | None = None,
+        segment_ids: Int[Array, "batch seq_len"] | None = None,
         mode: common_types.RUNTIME_MODE_TYPES | None = None,  # type:ignore
         past_key_values: TransformerCache | RaggedPagesCache | HybridCache | None = None,
         cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        apply_lm_head: bool = True,
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
     ) -> SequenceClassifierOutput:
         """Run the base model, pool hidden states, and project class logits."""
+        if mask_info is None and segment_ids is not None:
+            q_segment_ids = kv_segment_ids = segment_ids
+            padding_info = None
+            if attention_mask is not None:
+                padding_info = MaskInfo.dynamic_init(attention_mask=attention_mask)
+                q_segment_ids = jnp.where(padding_info.q_segment_ids >= 0, segment_ids, -1)
+                kv_segment_ids = jnp.where(padding_info.kv_segment_ids >= 0, segment_ids, -1)
+            mask_info = MaskInfo.from_segments(q_segment_ids=q_segment_ids, kv_segment_ids=kv_segment_ids)
+            if padding_info is not None and attention_mask is not None and attention_mask.ndim > 2:
+                mask_info = mask_info.replace(
+                    attention_mask=(
+                        mask_info.get_or_compute_attention_mask() & padding_info.get_or_compute_attention_mask()
+                    )
+                )
+
         outputs = self.base_model(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
@@ -155,6 +174,17 @@ class BaseSequenceClassificationModule(BaseTaskModule[ModelT, ConfigT]):
             output_hidden_states=output_hidden_states,
         )
 
+        aux_loss = self.compute_aux_loss(outputs, attention_mask=attention_mask)
+
+        if not apply_lm_head and not self._ignore_apply_lm_head:
+            return SequenceClassifierOutput(
+                logits=None,
+                past_key_values=outputs.past_key_values,
+                hidden_states=outputs.hidden_states,
+                attentions=outputs.attentions,
+                aux_loss=aux_loss,
+            )
+
         hidden_states = outputs.last_hidden_state
 
         score_head = getattr(self, self._score_head_name)
@@ -164,13 +194,17 @@ class BaseSequenceClassificationModule(BaseTaskModule[ModelT, ConfigT]):
         else:
             batch_size = inputs_embeds.shape[0]
 
-        if self.config.pad_token_id is None and attention_mask is None and batch_size != 1:
+        pool_mask = attention_mask
+        if pool_mask is None and mask_info is not None:
+            pool_mask = token_attention_mask_from_mask_info(mask_info, hidden_states.shape[1])
+        elif pool_mask is not None and pool_mask.ndim > 2:
+            pool_mask = MaskInfo.dynamic_init(attention_mask=pool_mask).q_segment_ids >= 0
+
+        if self.config.pad_token_id is None and pool_mask is None and batch_size != 1:
             raise ValueError("Cannot handle batch sizes > 1 if no padding token is defined.")
 
-        pooled_hidden = self.pool_sequence(hidden_states, input_ids=input_ids, attention_mask=attention_mask)
+        pooled_hidden = self.pool_sequence(hidden_states, input_ids=input_ids, attention_mask=pool_mask)
         pooled_logits = score_head(pooled_hidden)
-
-        aux_loss = self.compute_aux_loss(outputs, attention_mask=attention_mask)
 
         return SequenceClassifierOutput(
             logits=pooled_logits,

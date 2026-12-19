@@ -297,7 +297,9 @@ def _call_model_filtered(
     lmhead_chunksize = resolve_lmhead_chunksize(model) if allow_headless else None
     if lmhead_chunksize is not None:
         call_kwargs["apply_lm_head"] = False
-    call_kwargs = sanitize_model_call_kwargs(filter_kwargs_for_callable(getattr(model, "forward", model), call_kwargs))
+    filtered = sanitize_model_call_kwargs(filter_kwargs_for_callable(getattr(model, "forward", model), call_kwargs))
+    call_kwargs.clear()
+    call_kwargs.update(filtered)
     return model(**call_kwargs), lmhead_chunksize
 
 
@@ -1775,12 +1777,13 @@ def compile_preference_step_pair(
 
     train_step.static_argnums_ = train_static_argnums
     eval_step.static_argnums_ = eval_static_argnums
-    args.ensure_checkpoint_path()
+    if hasattr(args, "ensure_checkpoint_path"):
+        args.ensure_checkpoint_path()
     return TrainerConfigureFunctionOutput(
         sharded_training_step_function=train_step,
         sharded_evaluation_step_function=eval_step,
         mesh=mesh,
-        checkpoint_manager=args.get_streaming_checkpointer(),
+        checkpoint_manager=args.get_streaming_checkpointer() if hasattr(args, "get_streaming_checkpointer") else None,
     )
 
 
