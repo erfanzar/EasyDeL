@@ -597,8 +597,149 @@ def _post_init_hints(cls: ast.ClassDef) -> tuple[list[dict[str, Any]], dict[str,
 # --------------------------------------------------------------------------- eLarge
 
 
-def _eval_defaults(node: ast.expr, env: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Evaluate a defaults dict literal, following ``**TABLE["key"]`` spreads."""
+def _extract_enum_values(modules: Iterable[_Module]) -> dict[str, dict[str, Any]]:
+    """Extract ``EnumClass.MEMBER -> literal`` tables from parsed modules via AST."""
+
+    enums: dict[str, dict[str, Any]] = {}
+    for module in modules:
+        for stmt in module.tree.body:
+            if not isinstance(stmt, ast.ClassDef):
+                continue
+            base_names = {_last_name(base) for base in stmt.bases}
+            if not (base_names & {"Enum", "StrEnum", "IntEnum"}):
+                continue
+            members: dict[str, Any] = {}
+            for body_stmt in stmt.body:
+                target: ast.expr | None = None
+                value: ast.expr | None = None
+                if isinstance(body_stmt, ast.Assign) and len(body_stmt.targets) == 1:
+                    target, value = body_stmt.targets[0], body_stmt.value
+                elif isinstance(body_stmt, ast.AnnAssign):
+                    target, value = body_stmt.target, body_stmt.value
+                if isinstance(target, ast.Name) and not target.id.startswith("_") and value is not None:
+                    try:
+                        members[target.id] = _literal(value)
+                    except ValueError:
+                        continue
+            if members:
+                enums[stmt.name] = members
+    return enums
+
+
+def _extract_module_constants(modules: Iterable[_Module]) -> dict[str, dict[str, Any]]:
+    """Extract top-level literal constants per module via AST."""
+
+    constants: dict[str, dict[str, Any]] = {}
+    for module in modules:
+        mod_consts: dict[str, Any] = {}
+        for stmt in module.tree.body:
+            target: ast.expr | None = None
+            value: ast.expr | None = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target, value = stmt.targets[0], stmt.value
+            elif isinstance(stmt, ast.AnnAssign):
+                target, value = stmt.target, stmt.value
+            if isinstance(target, ast.Name) and not target.id.startswith("_") and value is not None:
+                try:
+                    mod_consts[target.id] = _literal(value)
+                except ValueError:
+                    continue
+        if mod_consts:
+            constants[module.module] = mod_consts
+    return constants
+
+
+def _resolve_field_default(
+    entry: dict[str, Any],
+    module_name: str,
+    enum_values: dict[str, dict[str, Any]],
+    module_constants: dict[str, dict[str, Any]],
+) -> tuple[bool, Any]:
+    """Resolve a dataclass field entry to a JSON-safe default value via pure AST."""
+
+    if entry.get("init_only"):
+        return False, None
+    if "default" in entry:
+        return True, entry["default"]
+    if "default_expr" in entry:
+        try:
+            expr = ast.parse(entry["default_expr"], mode="eval").body
+        except SyntaxError:
+            return False, None
+        if isinstance(expr, ast.Name):
+            mod_consts = module_constants.get(module_name, {})
+            if expr.id in mod_consts:
+                return True, mod_consts[expr.id]
+        elif isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            members = enum_values.get(expr.value.id, {})
+            if expr.attr in members:
+                return True, members[expr.attr]
+        elif isinstance(expr, ast.Call) and _last_name(expr.func) in {"PartitionSpec", "P"}:
+            try:
+                return True, [_literal(arg) for arg in expr.args]
+            except ValueError:
+                return False, None
+        return False, None
+    if "default_factory" in entry:
+        factory = entry["default_factory"]
+        if factory == "list":
+            return True, []
+        if factory == "dict":
+            return True, {}
+        if factory.startswith("lambda"):
+            try:
+                expr = ast.parse(factory, mode="eval").body
+            except SyntaxError:
+                return False, None
+            if isinstance(expr, ast.Lambda) and not expr.args.args:
+                try:
+                    return True, _literal(expr.body)
+                except ValueError:
+                    return False, None
+    return False, None
+
+
+def _eval_dict_expr(node: ast.expr, env: dict[str, Any]) -> dict[str, Any] | None:
+    """Evaluate a dict literal, ``dict(VAR)``, ``VAR``, or simple dict comprehension."""
+
+    if isinstance(node, ast.Dict):
+        return _eval_defaults(node, env)
+    if isinstance(node, ast.Name) and isinstance(env.get(node.id), dict):
+        return dict(env[node.id])
+    if (
+        isinstance(node, ast.Call)
+        and _last_name(node.func) == "dict"
+        and len(node.args) == 1
+        and not node.keywords
+        and isinstance(node.args[0], ast.Name)
+        and isinstance(env.get(node.args[0].id), dict)
+    ):
+        return dict(env[node.args[0].id])
+    if isinstance(node, ast.DictComp) and len(node.generators) == 1:
+        gen = node.generators[0]
+        if gen.ifs or not isinstance(gen.target, ast.Name):
+            return None
+        if not (isinstance(node.key, ast.Name) and node.key.id == gen.target.id):
+            return None
+        try:
+            keys = _literal(gen.iter)
+        except ValueError:
+            return None
+        if not isinstance(keys, list) or not all(isinstance(item, str) for item in keys):
+            return None
+        val_dict = _eval_dict_expr(node.value, env)
+        if val_dict is not None:
+            return {name: dict(val_dict) for name in keys}
+        try:
+            val_lit = _literal(node.value)
+        except ValueError:
+            return None
+        return {name: val_lit for name in keys}
+    return None
+
+
+def _eval_defaults(node: ast.expr, env: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate a defaults dict literal, following ``**VAR``, ``**TABLE["key"]``, and dict-comp spreads."""
 
     if not isinstance(node, ast.Dict):
         return {}
@@ -613,16 +754,31 @@ def _eval_defaults(node: ast.expr, env: dict[str, dict[str, Any]]) -> dict[str, 
                 spread = env[value.value.id].get(ref)
                 if isinstance(spread, dict):
                     out.update(spread)
+            else:
+                spread = _eval_dict_expr(value, env)
+                if spread is not None:
+                    out.update(spread)
             continue
         try:
             name = _literal(key)
-            out[name] = _literal(value)
         except ValueError:
             continue
+        try:
+            out[name] = _literal(value)
+        except ValueError:
+            nested = _eval_dict_expr(value, env)
+            if nested is not None:
+                out[name] = nested
     return out
 
 
-def _elarge_tables(path: Path) -> dict[str, Any]:
+def _elarge_tables(
+    path: Path,
+    classes: dict[str, dict[str, Any]] | None = None,
+    lineages: dict[str, list[str]] | None = None,
+    enum_values: dict[str, dict[str, Any]] | None = None,
+    module_constants: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Aliases and defaults the eLarge runner applies (``infra/elarge/types/training.py``)."""
 
     if not path.is_file():
@@ -631,6 +787,7 @@ def _elarge_tables(path: Path) -> dict[str, Any]:
     aliases: dict[str, str] = {}
     base: dict[str, Any] = {}
     specific: dict[str, dict[str, Any]] = {}
+    dict_env: dict[str, dict[str, Any]] = {}
     for stmt in tree.body:
         target: ast.expr | None = None
         value: ast.expr | None = None
@@ -643,9 +800,11 @@ def _elarge_tables(path: Path) -> dict[str, Any]:
                 literal = _literal(value)
                 aliases = {str(key): str(val) for key, val in literal.items()}
             elif target.id == "BASE_TRAINER_DEFAULTS":
-                base = _eval_defaults(value, {})
+                base = _eval_defaults(value, dict_env)
             elif target.id == "TRAINER_SPECIFIC_DEFAULTS" and isinstance(value, ast.Dict):
                 specific = _eval_trainer_table(value, specific)
+            elif isinstance(value, ast.Dict):
+                dict_env[target.id] = _eval_defaults(value, dict_env)
             continue
         if (
             isinstance(stmt, ast.Expr)
@@ -657,6 +816,52 @@ def _elarge_tables(path: Path) -> dict[str, Any]:
             and isinstance(stmt.value.args[0], ast.Dict)
         ):
             specific = _eval_trainer_table(stmt.value.args[0], specific)
+
+    if not base and classes and BASE_CLASS in classes:
+        enums = enum_values or {}
+        consts = module_constants or {}
+        base_mod = classes[BASE_CLASS]["module"]
+        raw_base: dict[str, Any] = {}
+        for field_name, entry in classes[BASE_CLASS]["fields"].items():
+            ok, val = _resolve_field_default(entry, base_mod, enums, consts)
+            if ok:
+                raw_base[field_name] = val
+        base_overrides = dict_env.get("_BASE_ELARGE_OVERRIDES", {})
+        base = {
+            **{k: v for k, v in raw_base.items() if not (k == "metrics_to_show_in_rich_pbar" and v is None)},
+            **base_overrides,
+        }
+        if not specific and lineages:
+            reg_pairs: list[tuple[str, str]] = []
+            for cls_name, cls_info in classes.items():
+                for raw_id in cls_info.get("registered_ids", ()):
+                    reg_pairs.append((raw_id, cls_name))
+            canonical_classes: dict[str, str] = {}
+            for raw_id, cls_name in sorted(reg_pairs):
+                normalized = raw_id.lower()
+                canonical = aliases.get(normalized, normalized)
+                canonical_classes.setdefault(canonical, cls_name)
+            trainer_overrides = dict_env.get("_ELARGE_TRAINER_OVERRIDES", {})
+            for canonical, cls_name in canonical_classes.items():
+                if canonical == "base":
+                    continue
+                lineage = [cls for cls in lineages.get(cls_name, [cls_name]) if cls in classes]
+                cls_defaults: dict[str, Any] = {}
+                cls_field_names: set[str] = set()
+                for anc in reversed(lineage):
+                    anc_mod = classes[anc]["module"]
+                    for field_name, entry in classes[anc]["fields"].items():
+                        if not entry.get("init_only"):
+                            cls_field_names.add(field_name)
+                        ok, val = _resolve_field_default(entry, anc_mod, enums, consts)
+                        if ok:
+                            cls_defaults[field_name] = val
+                diff = {key: val for key, val in cls_defaults.items() if key not in raw_base or raw_base[key] != val}
+                overrides = trainer_overrides.get(canonical)
+                if isinstance(overrides, dict):
+                    diff.update({key: val for key, val in overrides.items() if key in cls_field_names})
+                specific[canonical] = diff
+
     return {"base_defaults": base, "trainer_defaults": specific, "trainer_type_aliases": aliases}
 
 
@@ -814,7 +1019,15 @@ def build_catalog(source: Path) -> dict[str, Any]:
         if choices:
             info["validated_choices"] = choices
 
-    elarge = _elarge_tables(package_root / "infra" / "elarge" / "types" / "training.py")
+    enum_values = _extract_enum_values(alias_modules)
+    module_constants = _extract_module_constants(alias_modules)
+    elarge = _elarge_tables(
+        package_root / "infra" / "elarge" / "types" / "training.py",
+        classes=classes,
+        lineages=lineages,
+        enum_values=enum_values,
+        module_constants=module_constants,
+    )
     type_aliases: dict[str, str] = elarge["trainer_type_aliases"]
 
     trainers: dict[str, dict[str, Any]] = {}
@@ -1113,6 +1326,141 @@ def _extract_dict_param_accesses(nodes: Iterable[ast.AST], dict_var: str) -> dic
     return found
 
 
+def _extract_schema_keys(node: ast.expr, str_consts: dict[str, str]) -> list[str]:
+    """Extract parameter keys from a flat validation schema dict (supporting ``dict.fromkeys(S.split(), ...)``)."""
+
+    if not isinstance(node, ast.Dict):
+        return []
+    keys: list[str] = []
+    for key, value in zip(node.keys, node.values, strict=True):
+        if key is None:
+            if (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Attribute)
+                and value.func.attr == "fromkeys"
+                and _last_name(value.func.value) == "dict"
+                and value.args
+            ):
+                seq = value.args[0]
+                if (
+                    isinstance(seq, ast.Call)
+                    and isinstance(seq.func, ast.Attribute)
+                    and seq.func.attr == "split"
+                    and not seq.args
+                ):
+                    src = seq.func.value
+                    text: str | None = None
+                    if isinstance(src, ast.Name):
+                        text = str_consts.get(src.id)
+                    elif isinstance(src, ast.Constant) and isinstance(src.value, str):
+                        text = src.value
+                    if text:
+                        for token in text.split():
+                            if token not in keys:
+                                keys.append(token)
+            continue
+        if isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value not in keys:
+            keys.append(key.value)
+    return keys
+
+
+def _parse_action_aliases(node: ast.expr | None) -> dict[str, list[str]]:
+    """Parse ``_ACTION_ALIASES`` (dict literal or ``dict(p.split(':') for p in '...'.split())``)."""
+
+    by_canonical: dict[str, list[str]] = {}
+    if node is None:
+        return by_canonical
+    pairs: list[tuple[str, str]] = []
+    if isinstance(node, ast.Dict):
+        try:
+            raw = _literal(node)
+        except ValueError:
+            raw = {}
+        if isinstance(raw, dict):
+            pairs = [(str(k), str(v)) for k, v in raw.items()]
+    elif (
+        isinstance(node, ast.Call)
+        and _last_name(node.func) == "dict"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.GeneratorExp)
+        and len(node.args[0].generators) == 1
+    ):
+        iter_node = node.args[0].generators[0].iter
+        if (
+            isinstance(iter_node, ast.Call)
+            and isinstance(iter_node.func, ast.Attribute)
+            and iter_node.func.attr == "split"
+            and isinstance(iter_node.func.value, ast.Constant)
+            and isinstance(iter_node.func.value.value, str)
+        ):
+            for token in iter_node.func.value.value.split():
+                if ":" in token:
+                    alias, canonical = token.split(":", 1)
+                    pairs.append((alias, canonical))
+    for alias, canonical in pairs:
+        by_canonical.setdefault(canonical, []).append(alias)
+    return {canonical: sorted(set(aliases)) for canonical, aliases in by_canonical.items()}
+
+
+def _collect_deprecated_params(
+    root_nodes: Iterable[ast.AST],
+    params: dict[str, Any],
+    funcs: dict[str, ast.FunctionDef],
+) -> list[str]:
+    """Find parameter names referenced in deprecation messages within ``root_nodes`` and local helpers."""
+
+    deprecated: list[str] = []
+    queue: list[ast.AST] = list(root_nodes)
+    visited_funcs: set[str] = set()
+    while queue:
+        root = queue.pop(0)
+        for sub in ast.walk(root):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and "deprecated" in sub.value.lower():
+                for param_name in params:
+                    if param_name in sub.value and param_name not in deprecated:
+                        deprecated.append(param_name)
+            elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                callee = sub.func.id
+                if callee in funcs and callee not in visited_funcs:
+                    visited_funcs.add(callee)
+                    queue.extend(funcs[callee].body)
+    return sorted(deprecated)
+
+
+def _extract_validated_schema_params(nodes: Iterable[ast.AST], schemas: dict[str, list[str]]) -> list[str]:
+    """Collect keys referenced via ``_validate_params(params, _SCHEMA, ...)`` calls."""
+
+    keys: list[str] = []
+    for root in nodes:
+        for node in ast.walk(root):
+            if (
+                isinstance(node, ast.Call)
+                and _last_name(node.func) == "_validate_params"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == "params"
+                and isinstance(node.args[1], ast.Name)
+                and node.args[1].id in schemas
+            ):
+                for key in schemas[node.args[1].id]:
+                    if key not in keys:
+                        keys.append(key)
+    return keys
+
+
+def _merge_param_accesses(target: dict[str, dict[str, Any]], extra: dict[str, dict[str, Any]]) -> None:
+    """Merge extracted dict-param entries into ``target`` without losing defaults or required flags."""
+
+    for key, info in extra.items():
+        if key not in target:
+            target[key] = dict(info)
+            continue
+        if "default" in info and "default" not in target[key]:
+            target[key]["default"] = info["default"]
+        if info.get("required") and "default" not in target[key]:
+            target[key]["required"] = True
+
+
 def _extract_elarge_actions(elarge_script_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     """Extract supported actions, action params, and ``serve`` / ``serve.replicas`` schema from ``elarge.py``."""
 
@@ -1124,58 +1472,121 @@ def _extract_elarge_actions(elarge_script_path: Path) -> tuple[dict[str, Any], d
     serve_deprecated: list[str] = []
     replicas_fields: dict[str, dict[str, Any]] = {}
 
+    funcs: dict[str, ast.FunctionDef] = {}
+    str_consts: dict[str, str] = {}
+    schemas: dict[str, list[str]] = {}
+    action_handlers_node: ast.Dict | None = None
+    action_aliases_node: ast.expr | None = None
+
     for stmt in tree.body:
-        if isinstance(stmt, ast.FunctionDef) and stmt.name == "_serve_replicated":
-            replicas_fields = _extract_dict_param_accesses(stmt.body, "replicas_params")
-        elif isinstance(stmt, ast.FunctionDef) and stmt.name == "_run_action":
-            for body_stmt in stmt.body:
-                if not isinstance(body_stmt, ast.If):
-                    continue
-                test = body_stmt.test
-                if not (
-                    isinstance(test, ast.Compare)
-                    and len(test.ops) == 1
-                    and isinstance(test.left, ast.Name)
-                    and test.left.id == "action"
-                ):
-                    continue
-                names: list[str] = []
-                if isinstance(test.ops[0], ast.Eq) and isinstance(test.comparators[0], ast.Constant):
-                    if isinstance(test.comparators[0].value, str):
-                        names = [test.comparators[0].value]
-                elif isinstance(test.ops[0], ast.In) and isinstance(
-                    test.comparators[0], ast.Set | ast.Tuple | ast.List
-                ):
-                    for elt in test.comparators[0].elts:
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                            names.append(elt.value)
-                if not names:
-                    continue
-                canonical = names[0]
-                aliases = sorted(n for n in names[1:])
-                params = _extract_dict_param_accesses(body_stmt.body, "params")
-                if canonical in {"to_json", "to_yaml"}:
-                    params.setdefault("path", {"required": True, "type": "str"})
-                deprecated: list[str] = []
-                for sub in ast.walk(body_stmt):
-                    if (
-                        isinstance(sub, ast.Constant)
-                        and isinstance(sub.value, str)
-                        and "deprecated" in sub.value.lower()
-                    ):
-                        for param_name in params:
-                            if param_name in sub.value and param_name not in deprecated:
-                                deprecated.append(param_name)
-                if canonical == "serve":
-                    serve_fields = {k: dict(v) for k, v in params.items()}
-                    serve_deprecated = sorted(deprecated)
-                entry: dict[str, Any] = {
-                    "aliases": aliases,
-                    "params": params,
-                }
-                if deprecated:
-                    entry["deprecated_params"] = sorted(deprecated)
-                actions[canonical] = entry
+        if isinstance(stmt, ast.FunctionDef):
+            funcs[stmt.name] = stmt
+            continue
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            target, value = stmt.target, stmt.value
+        if not (isinstance(target, ast.Name) and value is not None):
+            continue
+        if target.id == "_ACTION_HANDLERS" and isinstance(value, ast.Dict):
+            action_handlers_node = value
+        elif target.id == "_ACTION_ALIASES":
+            action_aliases_node = value
+        elif isinstance(value, ast.Constant) and isinstance(value.value, str):
+            str_consts[target.id] = value.value
+        elif isinstance(value, ast.Dict) and target.id.endswith("_SCHEMA"):
+            schemas[target.id] = _extract_schema_keys(value, str_consts)
+
+    serve_replicated = funcs.get("_serve_replicated")
+    if serve_replicated is not None:
+        replicas_fields = _extract_dict_param_accesses(serve_replicated.body, "replicas_params")
+        for node in ast.walk(serve_replicated):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                continue
+            callee = funcs.get(node.func.id)
+            if callee is None:
+                continue
+            param_names = [arg.arg for arg in (*callee.args.posonlyargs, *callee.args.args)]
+            matched_var: str | None = None
+            for idx, arg_node in enumerate(node.args):
+                if isinstance(arg_node, ast.Name) and arg_node.id == "replicas_params" and idx < len(param_names):
+                    matched_var = param_names[idx]
+                    break
+            if matched_var is None:
+                for kw in node.keywords:
+                    if kw.arg and isinstance(kw.value, ast.Name) and kw.value.id == "replicas_params":
+                        matched_var = kw.arg
+                        break
+            if matched_var is not None:
+                _merge_param_accesses(replicas_fields, _extract_dict_param_accesses(callee.body, matched_var))
+
+    if action_handlers_node is not None:
+        aliases_by_canonical = _parse_action_aliases(action_aliases_node)
+        for key, handler_expr in zip(action_handlers_node.keys, action_handlers_node.values, strict=True):
+            if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                continue
+            canonical = key.value
+            aliases = aliases_by_canonical.get(canonical, [])
+            params: dict[str, dict[str, Any]] = {}
+            deprecated: list[str] = []
+            if isinstance(handler_expr, ast.Name) and handler_expr.id in funcs:
+                handler_fn = funcs[handler_expr.id]
+                params = _extract_dict_param_accesses(handler_fn.body, "params")
+                for schema_key in _extract_validated_schema_params(handler_fn.body, schemas):
+                    params.setdefault(schema_key, {"required": False})
+                deprecated = _collect_deprecated_params(handler_fn.body, params, funcs)
+            if canonical in {"to_json", "to_yaml"}:
+                params.setdefault("path", {"required": True, "type": "str"})
+            if canonical == "serve":
+                serve_fields = {k: dict(v) for k, v in params.items()}
+                serve_deprecated = deprecated
+            entry: dict[str, Any] = {
+                "aliases": aliases,
+                "params": params,
+            }
+            if deprecated:
+                entry["deprecated_params"] = deprecated
+            actions[canonical] = entry
+    elif "_run_action" in funcs:
+        for body_stmt in funcs["_run_action"].body:
+            if not isinstance(body_stmt, ast.If):
+                continue
+            test = body_stmt.test
+            if not (
+                isinstance(test, ast.Compare)
+                and len(test.ops) == 1
+                and isinstance(test.left, ast.Name)
+                and test.left.id == "action"
+            ):
+                continue
+            names: list[str] = []
+            if isinstance(test.ops[0], ast.Eq) and isinstance(test.comparators[0], ast.Constant):
+                if isinstance(test.comparators[0].value, str):
+                    names = [test.comparators[0].value]
+            elif isinstance(test.ops[0], ast.In) and isinstance(test.comparators[0], ast.Set | ast.Tuple | ast.List):
+                for elt in test.comparators[0].elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        names.append(elt.value)
+            if not names:
+                continue
+            canonical = names[0]
+            aliases = sorted(n for n in names[1:])
+            params = _extract_dict_param_accesses(body_stmt.body, "params")
+            if canonical in {"to_json", "to_yaml"}:
+                params.setdefault("path", {"required": True, "type": "str"})
+            deprecated = _collect_deprecated_params([body_stmt], params, funcs)
+            if canonical == "serve":
+                serve_fields = {k: dict(v) for k, v in params.items()}
+                serve_deprecated = deprecated
+            entry = {
+                "aliases": aliases,
+                "params": params,
+            }
+            if deprecated:
+                entry["deprecated_params"] = deprecated
+            actions[canonical] = entry
 
     serve_section: dict[str, Any] = {
         "summary": "eSurge OpenAI-compatible HTTP serving action parameters from easydel.scripts.elarge.",
@@ -1292,12 +1703,83 @@ def _extract_environments(env_dir: Path, package_root: Path) -> dict[str, Any]:
     return {"registered": registered, "harnesses": harnesses}
 
 
+def _extract_spec_parsers(specs_path: Path) -> dict[str, dict[str, Any]]:
+    """Extract spec-registered parsers from ``_specs.py`` (``_spec(...)`` / ``ThinkingParserSpec(...)``)."""
+
+    specs: dict[str, dict[str, Any]] = {}
+    if not specs_path.is_file():
+        return specs
+    tree = ast.parse(specs_path.read_text(encoding="utf-8"), filename=str(specs_path))
+    for stmt in tree.body:
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            target, value = stmt.target, stmt.value
+        if not (isinstance(target, ast.Name) and isinstance(value, ast.Call)):
+            continue
+        call: ast.Call | None = None
+        func_name = _last_name(value.func)
+        if func_name == "_spec":
+            call = value
+        elif (
+            func_name == "build_thinking_parser"
+            and value.args
+            and isinstance(value.args[0], ast.Call)
+            and _last_name(value.args[0].func) == "ThinkingParserSpec"
+        ):
+            call = value.args[0]
+        if call is None:
+            continue
+        kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
+        cls_node = call.args[0] if len(call.args) >= 1 else kws.get("class_name")
+        names_node = call.args[1] if len(call.args) >= 2 else kws.get("names")
+        doc_node = call.args[2] if len(call.args) >= 3 else kws.get("doc")
+        mod_node = kws.get("module_name") or kws.get("module")
+        if cls_node is None or names_node is None:
+            continue
+        try:
+            cls_name = _literal(cls_node)
+            raw_names = _literal(names_node)
+        except ValueError:
+            continue
+        if not isinstance(cls_name, str):
+            continue
+        if isinstance(raw_names, str):
+            names = [raw_names]
+        elif isinstance(raw_names, list) and raw_names and all(isinstance(item, str) for item in raw_names):
+            names = list(raw_names)
+        else:
+            continue
+        explicit_mod: str | None = None
+        if mod_node is not None:
+            try:
+                raw_mod = _literal(mod_node)
+            except ValueError:
+                raw_mod = None
+            if isinstance(raw_mod, str):
+                explicit_mod = raw_mod
+        specs[target.id] = {
+            "id": names[0],
+            "aliases": names[1:],
+            "class": cls_name,
+            "summary": _summary(_string_value(doc_node)) or "",
+            "_explicit_module": explicit_mod,
+        }
+    return specs
+
+
 def _extract_registered_parsers(parsers_dir: Path, package_root: Path) -> list[dict[str, Any]]:
-    """Extract registered tool or reasoning parsers decorated with ``register_module(...)``."""
+    """Extract registered tool or reasoning parsers from ``@register_module`` classes and ``_specs.py`` factories."""
 
     parsers: list[dict[str, Any]] = []
     if not parsers_dir.is_dir():
         return parsers
+    specs_path = parsers_dir / "_specs.py"
+    spec_defs = _extract_spec_parsers(specs_path)
+    emitted_specs: set[str] = set()
+
     for path in sorted(parsers_dir.glob("*.py")):
         if path.name.startswith("_") or path.name.startswith("abstract_") or path.name == "utils.py":
             continue
@@ -1305,20 +1787,50 @@ def _extract_registered_parsers(parsers_dir: Path, package_root: Path) -> list[d
         tree = ast.parse(source, filename=str(path))
         mod_name = "easydel." + ".".join(path.relative_to(package_root).with_suffix("").parts)
         for stmt in tree.body:
-            if not isinstance(stmt, ast.ClassDef):
-                continue
-            names = _decorator_registered_names(stmt, {"register_module"})
-            if not names:
+            if isinstance(stmt, ast.ClassDef):
+                names = _decorator_registered_names(stmt, {"register_module"})
+                if not names:
+                    continue
+                parsers.append(
+                    {
+                        "id": names[0],
+                        "aliases": names[1:],
+                        "class": stmt.name,
+                        "module": mod_name,
+                        "summary": _summary(ast.get_docstring(stmt)) or "",
+                    }
+                )
+            elif isinstance(stmt, ast.ImportFrom) and stmt.level == 1 and stmt.module == "_specs":
+                for alias in stmt.names:
+                    spec = spec_defs.get(alias.name)
+                    if spec is None or alias.name in emitted_specs:
+                        continue
+                    parsers.append(
+                        {
+                            "id": spec["id"],
+                            "aliases": list(spec["aliases"]),
+                            "class": spec["class"],
+                            "module": mod_name,
+                            "summary": spec["summary"],
+                        }
+                    )
+                    emitted_specs.add(alias.name)
+
+    if spec_defs:
+        specs_mod = "easydel." + ".".join(specs_path.relative_to(package_root).with_suffix("").parts)
+        for var_name, spec in spec_defs.items():
+            if var_name in emitted_specs:
                 continue
             parsers.append(
                 {
-                    "id": names[0],
-                    "aliases": names[1:],
-                    "class": stmt.name,
-                    "module": mod_name,
-                    "summary": _summary(ast.get_docstring(stmt)) or "",
+                    "id": spec["id"],
+                    "aliases": list(spec["aliases"]),
+                    "class": spec["class"],
+                    "module": spec["_explicit_module"] or specs_mod,
+                    "summary": spec["summary"],
                 }
             )
+
     parsers.sort(key=lambda item: item["id"])
     return parsers
 

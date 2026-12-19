@@ -12,66 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Data management utilities for EasyDeL.
+"""EasyData: streaming, sharded, and transformable dataset pipelines for EasyDeL.
 
-This module provides comprehensive tools for loading, mixing, and managing datasets
-for training and evaluation. It supports both text and visual datasets with flexible
-mixing strategies, streaming capabilities, and efficient data processing pipelines.
-
-Key Features:
-    - Flexible dataset loading from HuggingFace Hub and local files
-    - Multiple dataset formats support (JSON, Parquet, CSV, Arrow, TSV, TXT)
-    - Dataset mixing with custom ratios and strategies
-    - Streaming and non-streaming modes
-    - Token packing for efficient training
-    - Automatic preprocessing and tokenization
-    - Block-deterministic mixing for reproducible training
-    - Per-dataset tokenization and save paths
-    - Dynamic weight scheduling for training
-    - Async data loading with JAX sharding
-    - Ray distributed preprocessing
-    - Comprehensive transform DSL (map, filter, field ops, chat templates)
-
-Package Structure:
-    - core/: Foundation layer (protocols, config, types)
-    - sources/: Data source implementations
-    - transforms/: Transform DSL and processing stages
-    - execution/: Data loading, saving, caching, pipeline
-    - distributed/: Ray integration
-
-Example (Legacy API):
-    >>> from easydel.data import DatasetMixture, TextDatasetInform
-    >>> from easydel.data import build_dataset
-    >>>
-    >>> mixture = DatasetMixture(
-    ...     informs=[TextDatasetInform(type="json", data_files="data.json")],
-    ...     batch_size=32,
-    ... )
-    >>> dataset = build_dataset(mixture)
-
-Example (New Pipeline API):
-    >>> from easydel.data import Pipeline, DatasetConfig, PipelineConfig
-    >>>
-    >>> config = PipelineConfig(
-    ...     datasets=[
-    ...         DatasetConfig(
-    ...             data_files="data/*.json",
-    ...             tokenizer="meta-llama/Llama-2-7b",
-    ...             save_path="/output/tokenized",
-    ...         )
-    ...     ],
-    ... )
-    >>> pipeline = Pipeline.from_config(config)
-    >>> for batch in pipeline.source().tokenize().pack().load().build():
-    ...     train_step(batch)
-
-Example (New Transform API):
-    >>> from easydel.data import JsonShardedSource
-    >>> from easydel.data.transforms import ChatTemplateTransform
-    >>>
-    >>> source = JsonShardedSource("conversations.jsonl")
-    >>> # Apply chat template to convert messages to text
-    >>> formatted = source.apply_chat_template(tokenizer)
+Subpackages:
+    - ``core``: Protocols, config dataclasses, and dataset inform types.
+    - ``sources``: Sharded data sources (Parquet, JSON, Arrow, CSV, Text, HuggingFace).
+    - ``transforms``: Transform DSL, tokenization, packing, and dataset mixing.
+    - ``execution``: Pipeline builder, saving, caching, and async data loading.
+    - ``distributed``: Ray distributed preprocessing utilities.
 """
 
 from . import core, distributed, execution, sources, transforms, utils
@@ -340,29 +288,7 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    """Module-level ``__getattr__`` that forwards trainer-transform names to :mod:`easydel.trainers`.
-
-    The trainer-side preprocessing transforms (SFT, DPO, KTO, …)
-    used to live under ``easydel.data.transforms`` and many user
-    scripts still import them from here. To preserve that import
-    surface without creating a circular dependency between
-    :mod:`easydel.data` and :mod:`easydel.trainers`, this hook
-    intercepts attribute lookups for the names listed in
-    :data:`_TRAINER_TRANSFORMS` and lazily resolves them through
-    :mod:`easydel.trainers.prompt_transforms`. Any other missing
-    attribute raises ``AttributeError`` as usual.
-
-    Args:
-        name: Attribute name being looked up on the module.
-
-    Returns:
-        Any: The matching trainer transform class.
-
-    Raises:
-        AttributeError: When ``name`` is not in
-            :data:`_TRAINER_TRANSFORMS` and is not otherwise
-            defined at module top level.
-    """
+    """Lazily forward trainer preprocessing transform names to ``easydel.trainers.prompt_transforms``."""
     if name in _TRAINER_TRANSFORMS:
         from easydel.trainers import prompt_transforms
 

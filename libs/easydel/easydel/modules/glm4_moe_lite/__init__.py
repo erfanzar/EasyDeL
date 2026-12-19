@@ -12,13 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GLM-4-MoE-Lite: lightweight MoE decoder with MLA attention.
-
-This module implements the GLM-4 MoE Lite architecture with:
-- Multi-head Latent Attention (MLA) using low-rank KV compression
-- Grouped top-k MoE routing with shared experts
-- Dense-to-sparse MLP schedule per layer
-"""
+"""GLM-4-MoE-Lite: lightweight MoE decoder with MLA attention."""
 
 from .glm4_moe_lite_configuration import Glm4MoeLiteConfig
 from .modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM, Glm4MoeLiteModel

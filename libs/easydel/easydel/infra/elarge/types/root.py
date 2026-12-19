@@ -12,15 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Top-level eLMConfig TypedDict.
-
-Defines the root configuration structure that combines all ELM subsystem
-configurations into a single declarative specification.
-"""
+"""Top-level eLMConfig TypedDict combining all ELM subsystem sections."""
 
 from __future__ import annotations
 
-from typing import NotRequired, Required, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, Required, TypedDict
 
 from .data import DataMixtureCfg
 from .engine import BaseCfg, eSurgeCfg
@@ -28,42 +24,20 @@ from .eval import EvalKwargs
 from .infra import PlatformCfg, ShardingCfg
 from .model import LoaderCfg, ModelCfg
 from .quantization import QuantizationCfg
-from .training import TrainerConfig
+
+if TYPE_CHECKING:
+    from .training import TrainerConfig
+else:
+    TrainerConfig = dict[str, Any]
 
 
 class eLMConfig(TypedDict, total=False):
     """Complete ELM (EasyDeL Large Model) configuration structure.
 
-    This is the top-level configuration type that combines all configuration
-    sections for model loading, sharding, quantization, inference, training,
-    and data pipelines into a single declarative specification.
-
-    Attributes:
-        model: Model identification and source configuration (required).
-        target_model: Frozen target/verifier model config for
-            speculative-decoding drafter training.
-        teacher_model: Teacher model config for knowledge distillation
-            workflows.
-        reference_model: Reference model config for preference optimization
-            (DPO, ORPO, etc.).
-        loader: Data type, precision, and device settings for model loading.
-        teacher_loader: Optional loader overrides for the distillation
-            teacher; falls back to ``loader`` when absent.
-        sharding: Distributed sharding and mesh configuration.
-        teacher_sharding: Optional sharding overrides for the distillation
-            teacher; falls back to ``sharding`` when absent. The same
-            ``<role>_loader`` / ``<role>_sharding`` pattern applies to the
-            target, reference, and reward auxiliary models. Overrides may
-            change partitioning (``partition_axis``) but must keep the
-            primary mesh (same ``axis_dims`` / ``axis_names``).
-        platform: Hardware backend and platform selection.
-        quantization: Weight and KV cache quantization settings.
-        base_config: Base model configuration values and operation overrides.
-        mixture: Dataset mixture and data pipeline configuration.
-        esurge: eSurge inference engine configuration.
-        trainer: Training configuration (trainer type, hyperparameters,
-            loss settings).
-        eval: Default evaluation keyword arguments for lm-evaluation-harness.
+    Combines model identification (plus optional auxiliary ``teacher_model``,
+    ``target_model``, ``reference_model``, and per-role ``<role>_{loader,sharding,base_config}``
+    overrides), loading, sharding, platform, quantization, base model config,
+    data mixture, eSurge inference, trainer, and evaluation sections.
     """
 
     model: Required[ModelCfg]

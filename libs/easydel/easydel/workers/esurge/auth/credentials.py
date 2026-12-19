@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Where an HTTP request's API key is read from.
-
-Keys are accepted only in ``Authorization: Bearer <key>`` or ``X-API-Key: <key>``. Query strings end up in
-access logs, proxy logs and browser history, and request-body fields such as OpenAI's ``user`` are not secrets,
-so neither is ever read as a credential.
-"""
+"""Extract API keys exclusively from ``Authorization: Bearer`` or ``X-API-Key`` headers."""
 
 from __future__ import annotations
 
@@ -25,31 +20,15 @@ from collections.abc import Mapping
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:
-    """Value of header ``name`` (case-insensitive), or ``None``."""
-    for key, value in headers.items():
-        if key.lower() == name:
-            return value
-    return None
+    return next((v for k, v in headers.items() if k.lower() == name), None)
 
 
 def api_key_from_headers(headers: Mapping[str, str]) -> str | None:
-    """Return the API key a request presents, or ``None`` when it presents none.
-
-    Header names and the ``Bearer`` scheme are case-insensitive; the key itself is returned exactly, only
-    stripped of surrounding whitespace. ``Authorization: Bearer`` wins over ``X-API-Key``.
-
-    Args:
-        headers: Request headers (a Starlette ``Headers`` or any string mapping).
-
-    Returns:
-        The presented key, or ``None``.
-    """
-    authorization = _header(headers, "authorization")
-    if authorization:
+    """Return the API key presented in ``Authorization: Bearer`` or ``X-API-Key``, or ``None``."""
+    if authorization := _header(headers, "authorization"):
         scheme, _, token = authorization.strip().partition(" ")
         if scheme.lower() == "bearer" and token.strip():
             return token.strip()
-    api_key = _header(headers, "x-api-key")
-    if api_key and api_key.strip():
+    if (api_key := _header(headers, "x-api-key")) and api_key.strip():
         return api_key.strip()
     return None

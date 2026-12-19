@@ -12,21 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Subprocess entry point for the tokenizer ZMQ worker.
-
-Detokenization is native and in-process in :mod:`surgecore`; only prompt tokenization retains a subprocess so its
-HuggingFace call does not contend with the model process. The worker accepts ``tokenize``, ``drain`` and ``shutdown``
-commands over ZMQ pyobj messages.
-
-Invocation: ``python -m easydel.workers.esurge.pipeline.worker_main tokenizer --endpoint ENDPOINT
---tokenizer-path PATH --tokenizer-kwargs JSON_OBJECT``.
-"""
+"""Subprocess entry point for the tokenizer ZMQ worker."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import typing as tp
 
 
 def _configure_worker_environment() -> None:
@@ -40,22 +33,33 @@ def _configure_worker_environment() -> None:
 if __name__ == "__main__":
     _configure_worker_environment()
 
-# Third-party imports must follow subprocess environment isolation.
-import zmq  # noqa: E402
+# Third-party and EasyDeL imports must follow subprocess environment isolation.
+import zmq as zmq  # noqa: E402
 from transformers import AutoTokenizer as AutoTokenizer  # noqa: E402
 
+from easydel.workers._zmq_rpc import is_parent_alive as _is_parent_alive  # noqa: E402
+from easydel.workers._zmq_rpc import serve_zmq_rpc_worker  # noqa: E402
 
-def _is_parent_alive(parent_pid: int) -> bool:
-    """Return whether ``parent_pid`` is still this worker's live parent process."""
-    if parent_pid <= 0 or os.getppid() != parent_pid:
-        return False
-    try:
-        os.kill(parent_pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+
+def _handle_tokenize(tokenizer: tp.Any, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    encoded = tokenizer(message["prompt"], return_tensors=None)
+    token_ids = encoded["input_ids"]
+    if token_ids and isinstance(token_ids[0], list):
+        token_ids = token_ids[0]
+    return {"status": "ok", "tokens": list(token_ids)}
+
+
+def _handle_tokenize_batch(tokenizer: tp.Any, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    encoded = tokenizer(list(message["prompts"]), return_tensors=None)
+    return {"status": "ok", "tokens": [list(ids) for ids in encoded["input_ids"]]}
+
+
+_TOKENIZER_HANDLERS: dict[str, tp.Callable[[tp.Any, dict[str, tp.Any]], dict[str, tp.Any]]] = {
+    "tokenize": _handle_tokenize,
+    "tokenize_batch": _handle_tokenize_batch,
+    "drain": lambda _tok, _msg: {"status": "ok"},
+    "shutdown": lambda _tok, _msg: {"status": "ok"},
+}
 
 
 def _tokenizer_worker(
@@ -76,48 +80,15 @@ def _tokenizer_worker(
     if "trust_remote_code" not in tokenizer_kwargs:
         tokenizer_kwargs["trust_remote_code"] = flags.get_bool(flags.ESURGE_WORKER_TRUST_REMOTE_CODE)
     tokenizer = load_tokenizer(tokenizer_path, **tokenizer_kwargs)
-    ctx = zmq.Context()
-    socket = ctx.socket(zmq.REP)
-    socket.bind(endpoint)
-    try:
-        while True:
-            if parent_pid is not None:
-                if not _is_parent_alive(parent_pid):
-                    break
-                if not socket.poll(parent_poll_interval_ms):
-                    continue
-            message = socket.recv_pyobj()
-            try:
-                cmd = message.get("cmd")
-                if cmd == "tokenize":
-                    prompt = message["prompt"]
-                    encoded = tokenizer(prompt, return_tensors=None)
-                    token_ids = encoded["input_ids"]
-                    if token_ids and isinstance(token_ids[0], list):
-                        token_ids = token_ids[0]
-                    socket.send_pyobj({"status": "ok", "tokens": list(token_ids)})
-                elif cmd == "tokenize_batch":
-                    # One call over the whole list: the fast tokenizer encodes the prompts in parallel, and each
-                    # prompt's ids equal those of its own ``tokenize`` call.
-                    encoded = tokenizer(list(message["prompts"]), return_tensors=None)
-                    socket.send_pyobj({"status": "ok", "tokens": [list(ids) for ids in encoded["input_ids"]]})
-                elif cmd == "drain":
-                    socket.send_pyobj({"status": "ok"})
-                elif cmd == "shutdown":
-                    socket.send_pyobj({"status": "ok"})
-                    break
-                else:
-                    socket.send_pyobj({"status": "error", "message": f"Unknown cmd {cmd}"})
-            except Exception as error:
-                socket.send_pyobj({"status": "error", "message": str(error), "exception_type": type(error).__name__})
-    finally:
-        socket.close(0)
-        ctx.term()
-        if parent_pid is not None and endpoint.startswith("ipc://"):
-            try:
-                os.unlink(endpoint[len("ipc://") :])
-            except OSError:
-                pass
+    serve_zmq_rpc_worker(
+        endpoint,
+        _TOKENIZER_HANDLERS,
+        tokenizer,
+        parent_pid=parent_pid,
+        parent_poll_interval_ms=parent_poll_interval_ms,
+        unlink_on_exit=parent_pid is not None,
+        worker_name="tokenizer",
+    )
 
 
 def main() -> None:

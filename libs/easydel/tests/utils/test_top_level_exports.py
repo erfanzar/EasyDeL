@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify top-level ``easydel/__init__.py`` static exports stay aligned with ``_import_structure``."""
+"""Verify top-level ``easydel/__init__.pyi`` PEP 561 exports stay aligned with runtime ``_import_structure``."""
 
 from __future__ import annotations
 
@@ -21,75 +21,78 @@ from pathlib import Path
 
 import pytest
 
-_EASYDEL_INIT = Path(__file__).resolve().parents[2] / "easydel" / "__init__.py"
+_EASYDEL_DIR = Path(__file__).resolve().parents[2] / "easydel"
+_EASYDEL_STUB = _EASYDEL_DIR / "__init__.pyi"
 
 
-def _parse_easydel_init() -> tuple[dict[str, list[str]], set[str], set[str], list[str]]:
-    tree = ast.parse(_EASYDEL_INIT.read_text(encoding="utf-8"))
-    import_structure: dict[str, list[str]] | None = None
-    tc_symbols: set[str] = set()
-    tc_submodules: set[str] = set()
-    static_all: list[str] | None = None
+def _parse_easydel_stub() -> tuple[dict[str, str], set[str], set[str]]:
+    tree = ast.parse(_EASYDEL_STUB.read_text(encoding="utf-8"))
+    stub_symbol_modules: dict[str, str] = {}
+    stub_submodules: set[str] = set()
+    stub_ann_names: set[str] = set()
 
-    for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "_import_structure"
-        ):
-            import_structure = ast.literal_eval(node.value)
-        elif isinstance(node, ast.If):
-            test = node.test
-            is_type_checking = (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
-                isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
-            )
-            if not is_type_checking:
-                continue
-            for stmt in node.body:
-                if isinstance(stmt, ast.ImportFrom):
-                    for alias in stmt.names:
-                        name = alias.asname or alias.name
-                        if stmt.module is None:
-                            tc_submodules.add(name)
-                        else:
-                            tc_symbols.add(name)
-                elif (
-                    isinstance(stmt, ast.Assign)
-                    and len(stmt.targets) == 1
-                    and isinstance(stmt.targets[0], ast.Name)
-                    and stmt.targets[0].id == "__all__"
-                ):
-                    raw = ast.literal_eval(stmt.value)
-                    assert isinstance(raw, (list, tuple))
-                    static_all = list(raw)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom):
+            assert stmt.level == 1, f"PEP 561 stub export must be package-relative (`from .<mod> import ...`): {stmt}"
+            for alias in stmt.names:
+                name = alias.asname or alias.name
+                assert alias.asname == alias.name, (
+                    f"PEP 561 stub export must be explicit (`{alias.name} as {alias.name}`)"
+                )
+                if stmt.module is None:
+                    assert name not in stub_submodules, f"Duplicate subpackage export in __init__.pyi: {name}"
+                    stub_submodules.add(name)
+                else:
+                    assert name not in stub_symbol_modules, (
+                        f"Duplicate symbol export in __init__.pyi: {name} "
+                        f"({stub_symbol_modules[name]!r} vs {stmt.module!r})"
+                    )
+                    stub_symbol_modules[name] = stmt.module
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            stub_ann_names.add(stmt.target.id)
 
-    assert import_structure is not None, "_import_structure missing from easydel/__init__.py"
-    assert static_all is not None, "static literal __all__ missing from TYPE_CHECKING in easydel/__init__.py"
-    return import_structure, tc_symbols, tc_submodules, static_all
+    return stub_symbol_modules, stub_submodules, stub_ann_names
 
 
 @pytest.mark.cpu_ok
 def test_easydel_top_level_static_exports_match_import_structure() -> None:
-    """PEP 561 type checkers need a static __all__ matching every lazy export in _import_structure."""
-    import_structure, tc_symbols, tc_submodules, static_all = _parse_easydel_init()
+    """PEP 561 stub ``__init__.pyi`` must match every lazy export in runtime ``easydel._import_structure``."""
+    import easydel
 
-    struct_symbols = {sym for syms in import_structure.values() for sym in syms}
+    import_structure: dict[str, list[str]] = easydel._import_structure
+    stub_symbol_modules, stub_submodules, stub_ann_names = _parse_easydel_stub()
+
+    struct_symbol_modules: dict[str, str] = {}
+    for module, syms in import_structure.items():
+        for sym in syms:
+            assert sym not in struct_symbol_modules, (
+                f"Duplicate symbol across _import_structure: {sym} ({struct_symbol_modules[sym]!r} vs {module!r})"
+            )
+            struct_symbol_modules[sym] = module
+
+    struct_symbols = set(struct_symbol_modules)
+    stub_symbols = set(stub_symbol_modules)
     struct_submodules = {module.split(".")[0] for module in import_structure}
 
-    assert struct_symbols - tc_symbols == set(), (
-        f"Symbols in _import_structure missing from TYPE_CHECKING: {sorted(struct_symbols - tc_symbols)}"
+    assert struct_symbols - stub_symbols == set(), (
+        f"Symbols in _import_structure missing from __init__.pyi: {sorted(struct_symbols - stub_symbols)}"
     )
-    assert tc_symbols - struct_symbols == set(), (
-        f"Symbols in TYPE_CHECKING missing from _import_structure: {sorted(tc_symbols - struct_symbols)}"
+    assert stub_symbols - struct_symbols == set(), (
+        f"Symbols in __init__.pyi missing from _import_structure: {sorted(stub_symbols - struct_symbols)}"
     )
-    assert struct_submodules - tc_submodules == set(), (
-        f"Subpackages in _import_structure missing from TYPE_CHECKING: {sorted(struct_submodules - tc_submodules)}"
+    mismatched_modules = {
+        sym: (struct_symbol_modules[sym], stub_symbol_modules[sym])
+        for sym in sorted(struct_symbols)
+        if struct_symbol_modules[sym] != stub_symbol_modules[sym]
+    }
+    assert mismatched_modules == {}, (
+        f"Symbols in __init__.pyi mapped to different modules than _import_structure: {mismatched_modules}"
     )
-    assert len(static_all) == len(set(static_all)), "Duplicate entries in static __all__"
-
-    expected_all = {"__version__"} | struct_symbols | struct_submodules
-    assert set(static_all) == expected_all, (
-        f"Static __all__ drift — missing: {sorted(expected_all - set(static_all))}, "
-        f"extra: {sorted(set(static_all) - expected_all)}"
+    assert struct_submodules - stub_submodules == set(), (
+        f"Subpackages in _import_structure missing from __init__.pyi: {sorted(struct_submodules - stub_submodules)}"
     )
+    assert stub_submodules - struct_submodules == set(), (
+        f"Subpackages in __init__.pyi missing from _import_structure: {sorted(stub_submodules - struct_submodules)}"
+    )
+    assert "__version__" in stub_ann_names
+    assert "_import_structure" in stub_ann_names

@@ -12,41 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline teacher cache: content-keyed teacher top-k next-token distributions per training row.
+"""Offline content-keyed teacher cache storing top-k next-token log-probs and tail mass per row.
 
-A dump pass runs a frozen teacher once over the training rows and stores, per tokenized row, the
-teacher's top-k token ids and log-probabilities (temperature 1, normalised over the FULL vocabulary)
-at every position plus the log tail mass ``log(1 - sum_k p_k)``. Distillation then reads the cache
-instead of running the teacher. Records are keyed by the blake2b-128 digest of the row's ``input_ids``
-(post chat template, post truncation -- exactly the token list the packed collator materialises), so
-a training run joins the cache by content, independent of order, sharding or mixing.
-
-The tail is computed as ``lse(non-top-k) - lse(all)`` rather than ``log(1 - sum p)``, which stays
-exact when the top-k mass is within float32 epsilon of 1.
-
-Layout on disk (local path or ``gs://``, through :data:`eformer.paths.ePath`)::
-
-    <root>/MANIFEST.json                 written LAST by one process; a reader refuses a root without it
-    <root>/host-<hhhh>/part-<nnnnn>.npz  one writer per host prefix -> disjoint objects, no coordination
-    <root>/host-<hhhh>/DONE.json         per-host totals, written on close
-
-A part is an ``.npz`` whose small members (``keys``, ``n_tokens``, ``row_offsets``, ``layout``) are the
-index and whose flat token-major members (``ids``, ``supervised``, ``topk_idx``, ``topk_logp``,
-``tail_logp``) are the payload; ``np.load`` reads zip members lazily, so building the key index touches
-only the small members. ``layout`` records where the dump saw each row ``(step, window, offset)``.
-
-Pieces:
-
-* :func:`row_key` -- the record key.
-* :class:`TeacherCacheWriter` -- the dump side (one per host; parts rotate at ``part_bytes``) and
-  :func:`write_manifest` to seal a finished dump.
-* :class:`TeacherCacheReader` -- the training side: manifest contract check, key index, LRU of decoded
-  parts, :meth:`TeacherCacheReader.fill_windows` to place records on a ``(windows, seq_len)`` grid. A
-  missing row raises :class:`TeacherCacheMiss`; there is no fallback.
-* :func:`layout_sidecar` / :func:`records_from_windows` -- the per-window ``(key, offset, n_tokens)``
-  sidecar a packed collator attaches, and its inverse for the dump.
-* :func:`teacher_topk_from_logits` / :func:`chunked_teacher_topk` -- the device-side dump math, including
-  the vocabulary-parallel (``shard_map``) variant.
+Disk layout (local or ``gs://`` via ``eformer.paths.ePath``):
+    - ``<root>/MANIFEST.json``: Commit point written last by one process.
+    - ``<root>/host-<hhhh>/part-<nnnnn>.npz``: Per-host rotated parts with index + token-major payloads.
+    - ``<root>/host-<hhhh>/DONE.json``: Per-host totals written on close.
 """
 
 from __future__ import annotations
@@ -77,25 +48,15 @@ EMPTY_TAIL_LOGP = -88.0
 
 
 class TeacherCacheMiss(KeyError):
-    """A row the cache does not hold. Fatal by design: training must not silently continue without it."""
+    """Raised when the cache does not hold a requested row."""
 
 
 class TeacherCacheMismatch(ValueError):
-    """The cache was produced under different assumptions than this run (teacher, tokenizer, alignment, k)."""
+    """Raised when cache metadata or stored tokens disagree with the current run."""
 
 
 def row_key(input_ids: tp.Sequence[int] | np.ndarray) -> bytes:
-    """Return the record key of a row: blake2b-128 of its tokens as little-endian int32 bytes.
-
-    Args:
-        input_ids: The row's 1-D token ids.
-
-    Returns:
-        bytes: 16-byte digest. Depends on tokens only (not labels, not the source dataset).
-
-    Raises:
-        ValueError: If ``input_ids`` is not 1-D.
-    """
+    """Return the blake2b-128 key for a 1-D sequence of int32 token ids."""
     ids = np.ascontiguousarray(np.asarray(input_ids, dtype="<i4"))
     if ids.ndim != 1:
         raise ValueError(f"row_key expects a 1-D token list, got shape {ids.shape}")
@@ -103,12 +64,12 @@ def row_key(input_ids: tp.Sequence[int] | np.ndarray) -> bytes:
 
 
 def key_to_array(key: bytes) -> np.ndarray:
-    """Return ``key`` as a ``uint8[16]`` array (the on-disk / sidecar representation)."""
+    """Convert a 16-byte key into a ``uint8[16]`` array."""
     return np.frombuffer(key, dtype=np.uint8).copy()
 
 
 def key_hex(key: bytes | np.ndarray) -> str:
-    """Return the hex string of a key given as bytes or a ``uint8`` array."""
+    """Return the hex representation of a key given as bytes or a ``uint8`` array."""
     if isinstance(key, np.ndarray):
         key = key.astype(np.uint8).tobytes()
     return key.hex()
@@ -141,17 +102,7 @@ def part_name(part_index: int) -> str:
 
 
 class TeacherCacheWriter:
-    """Append records for ONE host under ``<root>/host-<h>/``; parts rotate at ``part_bytes`` of payload.
-
-    Writers of different hosts touch disjoint objects, so a multi-host dump needs no coordination until
-    :func:`write_manifest`.
-
-    Args:
-        root: Cache root (local path or ``gs://`` URI).
-        host_index: This process's index; the only thing that keeps writers disjoint.
-        k: Top-k width every record must carry.
-        part_bytes: Buffered payload bytes per part before it is flushed (default 256 MiB).
-    """
+    """Append teacher top-k records for one host under ``<root>/host-<h>/``, rotating at ``part_bytes``."""
 
     def __init__(self, root: str, *, host_index: int, k: int, part_bytes: int = 256 << 20):
         if int(k) <= 0:
@@ -192,25 +143,7 @@ class TeacherCacheWriter:
         window: int = -1,
         offset: int = -1,
     ) -> bytes:
-        """Buffer one row's record and return its key.
-
-        Args:
-            input_ids: ``[n]`` row tokens.
-            supervised: ``[n]`` supervised mask (stored as ``uint8``).
-            topk_idx: ``[n, k]`` teacher top-k token ids.
-            topk_logp: ``[n, k]`` full-vocabulary log-probs of those ids (stored as ``float16``).
-            tail_logp: ``[n]`` log tail mass (stored as ``float16``).
-            step: Optional dump step the row was seen at.
-            window: Optional window index inside that step.
-            offset: Optional token offset inside that window.
-
-        Returns:
-            bytes: The record key (:func:`row_key` of ``input_ids``).
-
-        Raises:
-            RuntimeError: If the writer is closed.
-            ValueError: On an empty row or disagreeing shapes.
-        """
+        """Buffer one row's teacher top-k record and return its :func:`row_key`."""
         if self._closed:
             raise RuntimeError("writer is closed")
         ids = np.ascontiguousarray(np.asarray(input_ids, dtype=np.int32))
@@ -243,11 +176,7 @@ class TeacherCacheWriter:
         return key
 
     def flush(self) -> str | None:
-        """Write the buffered records as one part.
-
-        Returns:
-            str | None: The part path, or ``None`` when nothing was buffered.
-        """
+        """Write buffered records as one ``.npz`` part and return its path, or ``None`` if empty."""
         if not self._keys:
             return None
         n_tokens = np.asarray(self._n_tokens, dtype=np.int32)
@@ -278,14 +207,7 @@ class TeacherCacheWriter:
         return path
 
     def close(self) -> dict:
-        """Flush and write this host's ``DONE.json``.
-
-        Returns:
-            dict: The ``DONE.json`` contents (host index, k, rows, tokens, part list).
-
-        Raises:
-            RuntimeError: If the writer was already closed.
-        """
+        """Flush pending records and write this host's ``DONE.json``."""
         if self._closed:
             raise RuntimeError("writer already closed")
         self.flush()
@@ -310,22 +232,7 @@ def write_manifest(
     wait_seconds: float = 0.0,
     poll_seconds: float = 5.0,
 ) -> dict:
-    """Collect every host's ``DONE.json`` and write ``MANIFEST.json`` (the commit point of a dump).
-
-    Args:
-        root: Cache root.
-        meta: Reader contract fields (:data:`MANIFEST_REQUIRED_FIELDS`); anything else is stored verbatim.
-        host_count: Number of writer hosts expected.
-        wait_seconds: How long to wait for missing hosts before refusing.
-        poll_seconds: Upper bound of the sleep between polls while waiting.
-
-    Returns:
-        dict: The manifest written.
-
-    Raises:
-        ValueError: If ``meta`` lacks a contract field or a host's ``k`` disagrees with ``meta["k"]``.
-        RuntimeError: If some host never wrote ``DONE.json`` within ``wait_seconds``.
-    """
+    """Collect every host's ``DONE.json`` and commit ``MANIFEST.json``."""
     for field in MANIFEST_REQUIRED_FIELDS:
         if field not in meta:
             raise ValueError(f"manifest meta lacks {field!r}")
@@ -364,19 +271,7 @@ def write_manifest(
 
 
 class TeacherCacheReader:
-    """Key -> record lookup over a finished cache, with the manifest contract checked up front.
-
-    Args:
-        root: Cache root holding ``MANIFEST.json``.
-        expect: Contract fields that must equal the manifest's (e.g. ``teacher_uri``, ``tokenizer``,
-            ``segment_align``); compared as strings.
-        topk: The k this run trains on (``0`` = the cache's k). Must be ``<=`` the cache's k.
-        part_cache: Number of decoded parts kept in memory (LRU).
-
-    Raises:
-        TeacherCacheMismatch: When the manifest is missing, has another format version or k, or an
-            ``expect`` field differs.
-    """
+    """Key -> record lookup over a finalized teacher cache with upfront manifest validation."""
 
     def __init__(self, root: str, *, expect: dict | None = None, topk: int = 0, part_cache: int = 2):
         self.root = str(root)
@@ -414,7 +309,6 @@ class TeacherCacheReader:
                 raise TeacherCacheMismatch(f"part {self.parts[i]} has k={int(npz['k'])}, manifest says {self.k_cache}")
             keys = np.asarray(npz["keys"], dtype=np.uint8)
             for r in range(keys.shape[0]):
-                # Duplicates (identical rows) resolve to the FIRST record: identical tokens, identical teacher.
                 self._index.setdefault(keys[r].tobytes(), (i, r))
 
     def __len__(self) -> int:
@@ -437,21 +331,7 @@ class TeacherCacheReader:
         return got
 
     def get(self, key: bytes, *, input_ids: np.ndarray | None = None) -> dict[str, np.ndarray]:
-        """Return the record for ``key``, verifying the stored tokens re-hash to it.
-
-        Args:
-            key: Record key (:func:`row_key`).
-            input_ids: Optional tokens the record must equal (guards hash collisions and truncation changes).
-
-        Returns:
-            dict[str, np.ndarray]: ``input_ids``, ``supervised``, ``topk_idx`` ``[n, topk]``, ``topk_logp``
-            ``[n, topk]`` and ``tail_logp`` ``[n]``. When ``topk < k_cache`` the tail is re-derived from the
-            kept log-probs.
-
-        Raises:
-            TeacherCacheMiss: When the cache holds no record for ``key``.
-            TeacherCacheMismatch: On a corrupt record or tokens differing from ``input_ids``.
-        """
+        """Return the record for ``key``, verifying stored tokens re-hash and optionally match ``input_ids``."""
         hit = self._index.get(key)
         if hit is None:
             detail = ""
@@ -475,7 +355,6 @@ class TeacherCacheReader:
         if self.topk == self.k_cache:
             tail = part["tail_logp"][a:b]
         else:
-            # The stored tail belongs to the full k; re-derive it in fp32 from the kept log-probs.
             mass = np.sum(np.exp(logp.astype(np.float32)), axis=-1)
             tail = np.log(np.clip(1.0 - mass, 1e-7, 1.0)).astype(np.float16)
         return {
@@ -494,23 +373,7 @@ class TeacherCacheReader:
         seq_len: int,
         input_ids: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
-        """Place records on a ``(windows, seq_len)`` grid from a collator's layout sidecar.
-
-        Args:
-            layout_keys: ``uint8[W, D, 16]`` record keys per window / document slot (unused slots carry
-                ``layout_span[..., 1] == 0``).
-            layout_span: ``int32[W, D, 2]`` ``(offset, n_tokens)`` per slot.
-            seq_len: Grid width.
-            input_ids: Optional ``[W, seq_len]`` tokens to verify each record against its cells.
-
-        Returns:
-            dict[str, np.ndarray]: ``teacher_topk_idx int32[W, S, k]``, ``teacher_topk_logp float32[W, S, k]``
-            and ``teacher_tail_logp float32[W, S]``; pad cells are zero (they carry no loss mask).
-
-        Raises:
-            TeacherCacheMiss: When any slot's record is missing.
-            TeacherCacheMismatch: When a record's length disagrees with its slot.
-        """
+        """Scatter cached teacher records onto a ``(windows, seq_len)`` grid from layout sidecars."""
         layout_keys = np.asarray(layout_keys, dtype=np.uint8)
         layout_span = np.asarray(layout_span, dtype=np.int32)
         n_windows = int(layout_keys.shape[0])
@@ -544,18 +407,7 @@ def layout_sidecar(
     n_windows: int,
     align: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build the ``(layout_keys, layout_span)`` sidecar of a collated window set.
-
-    Args:
-        rows: The rows of the batch.
-        placement: ``placement[w]`` lists row indices in window order.
-        n_windows: Static window count (windows beyond ``len(placement)`` stay empty).
-        align: Each row's footprint is its length rounded up to this multiple, so offsets match a
-            materialiser that aligns document starts.
-
-    Returns:
-        tuple[np.ndarray, np.ndarray]: ``uint8[W, D, 16]`` keys and ``int32[W, D, 2]`` ``(offset, n)`` spans.
-    """
+    """Build ``(layout_keys, layout_span)`` sidecar arrays for a collated window set."""
     if int(align) < 1:
         raise ValueError("align must be >= 1")
     if len(placement) > n_windows:
@@ -583,23 +435,7 @@ def records_from_windows(
     window_indices: tp.Iterable[int],
     step: int = -1,
 ) -> tp.Iterator[dict]:
-    """Cut a window set's dump output back into per-row records using the batch's layout sidecar.
-
-    Args:
-        batch: Collated batch carrying ``input_ids``, ``labels`` and the two layout sidecar fields.
-        topk_idx: ``[W, S, k]`` dump output.
-        topk_logp: ``[W, S, k]`` dump output.
-        tail_logp: ``[W, S]`` dump output.
-        window_indices: Windows to emit (e.g. this host's addressable windows).
-        step: Dump step recorded in each record's layout.
-
-    Yields:
-        dict: Keyword arguments for :meth:`TeacherCacheWriter.append` (``supervised`` from
-        ``labels != -100``).
-
-    Raises:
-        ValueError: When a sidecar key does not match the grid tokens at its span.
-    """
+    """Slice window-grid teacher dump outputs back into per-row ``TeacherCacheWriter.append`` dicts."""
     keys = np.asarray(batch[LAYOUT_KEYS_FIELD])
     span = np.asarray(batch[LAYOUT_SPAN_FIELD])
     ids = np.asarray(batch["input_ids"])
@@ -631,27 +467,7 @@ def teacher_topk_from_logits(
     vocab_offset: jax.Array | int = 0,
     vocab_axis_name: str | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Top-k ids, their full-vocabulary log-probs and the log tail mass from (possibly sharded) logits.
-
-    Inside ``shard_map`` (``vocab_axis_name`` set) each member holds a vocabulary slice starting at
-    ``vocab_offset``: a local ``top_k``, an ``all_gather`` of the candidates, a second ``top_k`` over them,
-    the logsumexp via ``pmax``/``psum``, and the tail as the logsumexp of every NON-selected local entry,
-    ``psum``-combined. ``log(1 - sum p)`` would cancel to 0 in fp32 once the top-k mass passes ``1 - 1e-7``;
-    this formulation does not.
-
-    Args:
-        logits: ``[..., V_local]`` logits.
-        k: Top-k width.
-        vocab_offset: Global id of this member's first vocabulary entry.
-        vocab_axis_name: Mesh axis the vocabulary is sharded over, or ``None`` for unsharded logits.
-
-    Returns:
-        tuple: ``(idx int32[..., k], logp float32[..., k], tail_logp float32[...])``. An empty tail is
-        reported as :data:`EMPTY_TAIL_LOGP`.
-
-    Raises:
-        ValueError: When ``k`` exceeds an unsharded vocabulary.
-    """
+    """Compute top-k ids, full-vocab log-probs, and exact log tail mass from (optionally sharded) logits."""
     x = logits.astype(jnp.float32)
     v_local = int(x.shape[-1])
     kk = min(int(k), v_local)
@@ -674,7 +490,6 @@ def teacher_topk_from_logits(
         idx = jnp.take_along_axis(cand_idx, pos, axis=-1)
     else:
         vals, idx = local_vals, local_idx
-    # Tail: mask the selected ids living on this member, logsumexp the rest, combine over the vocab axis.
     loc = idx - offset
     hit = (loc >= 0) & (loc < v_local)
     onehot = jax.nn.one_hot(jnp.where(hit, loc, 0), v_local, dtype=jnp.float32) * hit[..., None].astype(jnp.float32)
@@ -702,24 +517,7 @@ def chunked_teacher_topk(
     vp_logit_spec: tp.Any = None,
     vp_token_spec: tp.Any = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Dump pass over one window set: ``[B, S, H]`` hidden -> ``(idx int32, logp f16, tail f16)``.
-
-    Runs ``lm_head_fn`` per ``chunk_size`` positions inside ``lax.scan`` so no ``[S, V]`` tensor is
-    materialised. With a vocabulary-sharded logit spec (``vp_logit_spec[-1]`` names a mesh axis) the top-k
-    runs under ``jax.shard_map`` via :func:`teacher_topk_from_logits`.
-
-    Args:
-        hidden: ``[B, S, H]`` final hidden states.
-        lm_head_fn: Maps ``[B, chunk, H]`` hidden to ``[B, chunk, V]`` logits.
-        k: Top-k width.
-        chunk_size: Positions per scan step.
-        vp_mesh: Mesh for the vocabulary-parallel path (``None`` = unsharded).
-        vp_logit_spec: ``PartitionSpec`` of the ``[B, chunk, V]`` logits.
-        vp_token_spec: ``PartitionSpec`` whose first two entries shard ``[B, chunk]``.
-
-    Returns:
-        tuple: ``(idx int32[B, S, k], logp float16[B, S, k], tail float16[B, S])``.
-    """
+    """Run ``lm_head_fn`` in scanned sequence chunks and return ``(idx int32, logp f16, tail f16)``."""
     from jax.sharding import PartitionSpec
 
     batch, seq = int(hidden.shape[0]), int(hidden.shape[1])
@@ -744,7 +542,6 @@ def chunked_teacher_topk(
                 offset = jax.lax.axis_index(vocab_axis) * v_local
                 return teacher_topk_from_logits(x, k, vocab_offset=offset, vocab_axis_name=vocab_axis)
 
-            # Outputs are replicated after the all_gather, but VMA inference still marks them varying.
             idx, logp, tail = jax.shard_map(
                 body,
                 mesh=vp_mesh,

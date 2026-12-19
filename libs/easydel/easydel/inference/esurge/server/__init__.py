@@ -12,54 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""eSurge Server module providing OpenAI-compatible API endpoints.
-
-This module exposes the eSurge inference engine through a FastAPI-based REST API
-server that is fully compatible with the OpenAI API specification. It provides
-comprehensive authentication, rate limiting, quota management, and audit logging
-capabilities for production deployments.
-
-Key Components:
-    eSurgeApiServer: Main API server class with OpenAI-compatible endpoints.
-    eSurgeAdapter: Adapter bridging eSurge engine with the API server infrastructure.
-    AuthEndpointsMixin: Mixin providing admin endpoints for API key management.
-    CreateApiKeyRequest: Pydantic model for API key creation requests.
-    UpdateApiKeyRequest: Pydantic model for API key update requests.
-
-Authentication System:
-    The module integrates with the enhanced authentication system from
-    `easydel.workers.esurge.auth`, providing:
-    - Role-based access control (RBAC) with Admin, User, and Service roles
-    - Rate limiting at multiple time granularities (minute, hour, day)
-    - Token and request quotas with monthly reset capabilities
-    - IP-based access control (allowlists and blocklists)
-    - Comprehensive audit logging for compliance
-
-Example:
-    Basic server setup with a single model::
-
-        from easydel.inference.esurge import eSurge
-        from easydel.inference.esurge.server import eSurgeApiServer
-
-        # Create eSurge instance
-        esurge = eSurge.from_pretrained("model-name")
-
-        # Create and run server
-        server = eSurgeApiServer(esurge, require_api_key=True)
-        server.run(host="0.0.0.0", port=8000)
-
-    Multi-model deployment::
-
-        esurge_map = {
-            "gpt-4": eSurge.from_pretrained("model-a"),
-            "gpt-3.5-turbo": eSurge.from_pretrained("model-b"),
-        }
-        server = eSurgeApiServer(esurge_map, enable_function_calling=True)
-
-See Also:
-    - `easydel.inference.esurge.esurge_engine`: Core eSurge inference engine
-    - `easydel.workers.esurge.auth`: Authentication and authorization components
-"""
+"""OpenAI- and Anthropic-compatible FastAPI server for eSurge inference engines."""
 
 from easydel.workers.esurge.auth import (
     ApiKeyMetadata,
@@ -75,21 +28,18 @@ from easydel.workers.esurge.auth import (
     RateLimitExceeded,
 )
 
+from ._streaming import ChatSSECodec, CompletionSSECodec, ResponsesSSECodec, StreamCodec, StreamingEndpointDriver
 from .anthropic_endpoints import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
     AnthropicEndpointsMixin,
     AnthropicMessagesRequest,
     AnthropicMessagesResponse,
+    AnthropicSSECodec,
     AnthropicUsage,
     create_anthropic_error_response,
 )
-from .api_server import (
-    ServerStatus,
-    create_error_response,
-    eSurgeAdapter,
-    eSurgeApiServer,
-)
+from .api_server import ServerStatus, create_error_response, eSurgeAdapter, eSurgeApiServer
 from .auth_endpoints import AuthEndpointsMixin, CreateApiKeyRequest, UpdateApiKeyRequest
 
 __all__ = (
@@ -98,6 +48,7 @@ __all__ = (
     "AnthropicEndpointsMixin",
     "AnthropicMessagesRequest",
     "AnthropicMessagesResponse",
+    "AnthropicSSECodec",
     "AnthropicUsage",
     "ApiKeyMetadata",
     "ApiKeyPermissions",
@@ -105,6 +56,8 @@ __all__ = (
     "ApiKeyStatus",
     "AuthEndpointsMixin",
     "AuthStorage",
+    "ChatSSECodec",
+    "CompletionSSECodec",
     "CreateApiKeyRequest",
     "EnhancedApiKeyManager",
     "PermissionDenied",
@@ -112,7 +65,10 @@ __all__ = (
     "QuotaExceeded",
     "RateLimitConfig",
     "RateLimitExceeded",
+    "ResponsesSSECodec",
     "ServerStatus",
+    "StreamCodec",
+    "StreamingEndpointDriver",
     "UpdateApiKeyRequest",
     "create_anthropic_error_response",
     "create_error_response",

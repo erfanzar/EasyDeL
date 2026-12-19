@@ -12,22 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek-V4.1 configuration (HF ``model_type="deepseek_v41"``, text tower ``deepseek_v41_text``).
-
-DeepSeek-V4.1 keeps V4's shared-KV MQA with sinks, grouped output projection, mHC hyper-connections and
-``sqrtsoftplus`` MoE, but changes the attention schedule and adds new components:
-
-- Per-layer integer ``compress_ratios`` (0 = sliding window only, ``r`` = window plus ``r``-to-1 compressed KV),
-  listed for the backbone layers followed by the MTP layers.
-- Compressed KV is produced only by ``kv_source_layer_ids`` and re-used by every later layer with a compressed
-  ratio; indexer top-k selections come from ``index_source_layer_ids``; one ``candidate_source_layer_id`` publishes
-  a block pre-filter for later index sources.
-- Engram n-gram hash embeddings on ``engram_layer_ids`` whose table sizes are derived from a prime-bucket layout.
-- DSpark MTP layers and a vision tower (``vision_config``).
-
-Semantics follow DeepSeek's reference implementation (``inference/model.py`` in the model repository); see
-``.agents/projects/deepseek-v41/SPEC.md``. transformers does not ship this architecture.
-"""
+"""Configuration for DeepSeek-V4.1 models."""
 
 from __future__ import annotations
 
@@ -35,9 +20,9 @@ import typing as tp
 
 from easydel.infra.base_module import EasyDeLBaseConfig
 from easydel.infra.factory import register_config
+from easydel.infra.utils import AttnMaskDetail, AttnMaskType
 from easydel.layers.engram._hashing import engram_bucket_primes, engram_table_rows
 
-# Released DeepSeek-V4.1-Flash schedule: 40 backbone layers + 3 MTP layers.
 _DEFAULT_COMPRESS_RATIOS: tuple[int, ...] = (0, 0) + (2,) * 18 + (1,) * 20 + (0, 0, 0)
 
 _TEXT_DEFAULTS: dict[str, tp.Any] = {
@@ -106,14 +91,11 @@ _TEXT_DEFAULTS: dict[str, tp.Any] = {
     "dspark_n_routed_experts": 128,
     "dspark_num_experts_per_tok": 3,
     "image_token_id": 129264,
-    # Read by the reused DeepSeek-V4 MoE / expert / hyper-connection modules.
     "mlp_bias": False,
     "hc_use_fused_coefficients": None,
     "mlp_layer_types": None,
 }
 
-#: Defaults of the nested ``vision_config`` (released ``config.json``; ``rms_norm_eps`` is hard-coded in ``vision.py``).
-#: ``num_hidden_layers=0`` keeps vision disabled unless the layer count is given explicitly.
 _VISION_DEFAULTS: dict[str, tp.Any] = {
     "num_hidden_layers": 0,
     "hidden_size": 1024,
@@ -140,40 +122,7 @@ _LIST_FIELDS = (
 
 @register_config("deepseek_v41")
 class DeepseekV41Config(EasyDeLBaseConfig):
-    """Configuration for DeepSeek-V4.1 (text tower; composite HF checkpoints are absorbed).
-
-    All text fields keep the Hugging Face ``config.json`` names (see ``_TEXT_DEFAULTS`` for the released
-    defaults). A composite checkpoint config (``model_type="deepseek_v41"`` with nested ``text_config`` /
-    ``vision_config``) is flattened: precedence is explicit flat kwargs > nested ``text_config`` > defaults.
-    ``vision_config`` is kept as a plain dict for the vision wrapper; the raw HF ``quantization_config`` (fp8
-    32x32 blocks, fp4 experts) is preserved verbatim for load-time decoding.
-
-    Cross-layer ownership (reference ``Attention.__init__`` / ``SharedAttentionRuntime``):
-
-    - a layer with ratio > 0 attends to the compressed KV written by the most recent KV source at or before it,
-      and that source must have the same ratio;
-    - only index sources run the indexer; other compressed layers re-use the most recent top-k selection;
-    - an index source owns indexer keys only when it is also a KV source, otherwise it reads its KV source's keys;
-    - index sources after ``candidate_source_layer_id`` restrict their scores to its published block candidates.
-
-    Optional training / memory features (defaults preserve the reference behaviour):
-
-    - ``engram_table_memory_kind``: ``"device"`` (default) keeps the engram embedding tables in accelerator memory;
-      ``"pinned_host"`` stores them in pinned host memory (non-trainable ``buffers`` leaves, same names) and gathers
-      only the looked-up rows to the device.
-    - ``engram_table_dtype``: ``"param"`` (default) stores each engram table as one ``param_dtype`` parameter;
-      ``"fp8"`` keeps the released layout (float8_e4m3fn ``embed.weight`` + uint8 e8m0 ``embed.scale`` buffers,
-      row-sharded over all devices, dequantized per looked-up row). Use it with ``engram_table_memory_kind="pinned_host"``
-      and fill the tables with ``easydel.layers.engram.load_engram_tables``.
-    - ``quantize_expert_chunk``: ``None`` (default) quantizes each stacked expert kernel in one step at load; an int
-      quantizes that many experts at a time so the fp32 temporaries stay bounded (result is identical).
-    - ``indexer_aux_loss_coef``: ``0.0`` (default) leaves the indexer without a training signal (hard top-k). A
-      positive value adds ``coef * sum_layers KL(stop_grad(dense head-summed attention over compressed entries) ||
-      softmax(indexer scores))`` to the loss (DSA indexer warm-up objective), updating only the indexer parameters.
-    - ``ced_prefill_skip``: ``True`` (default) lets eSurge prefill skip the window-only decoder layers after the last
-      KV source on steps whose tokens all lie outside their receptive field (exact; see
-      ``modeling_deepseek_v41._ced_decoder_tail``). ``False`` always runs every layer.
-    """
+    """Configuration for DeepSeek-V4.1 (shared compressed KV, Engram, DSpark MTP, optional vision)."""
 
     model_type: str = "deepseek_v41"
     keys_to_ignore_at_inference: tp.ClassVar = ["past_key_values"]
@@ -181,17 +130,10 @@ class DeepseekV41Config(EasyDeLBaseConfig):
         "num_local_experts": "n_routed_experts",
         "intermediate_size": "moe_intermediate_size",
     }
-    # ``rope_parameters`` is keyed by rope-type label, not by ``layer_types``. Transformers >= 5.17 only treats the
-    # dict as nested when its keys are in ``_rope_type_labels`` (``RotaryEmbeddingConfigMixin.nested_rope_parameter_keys``);
-    # without this it validates ``{"main", "compress"}`` as one flat dict and warns about both keys (same as HF V4).
     _rope_type_labels: tp.ClassVar[tuple[str, ...]] = ("main", "compress")
 
-    def validate_rope(self):
-        """Validate the ``main`` and ``compress`` rope sub-dicts separately (mirrors HF ``DeepseekV4Config``).
-
-        The yarn/llama3/longrope validators read ``self.rope_parameters[...]`` directly, so ``rope_parameters`` points
-        at the sub-dict under validation and is restored afterwards.
-        """
+    def validate_rope(self) -> None:
+        """Validate nested ``main`` and ``compress`` RoPE parameter tables."""
         rope_parameters_dict = getattr(self, "rope_parameters", None) or {}
         ignore_keys = getattr(self, "ignore_keys_at_rope_validation", None)
         for label in self._rope_type_labels:
@@ -224,11 +166,8 @@ class DeepseekV41Config(EasyDeLBaseConfig):
         if self.compress_ratios is None:
             self.compress_ratios = list(_DEFAULT_COMPRESS_RATIOS)
         if len(self.compress_ratios) == self.num_hidden_layers:
-            # MTP layers are window-only; allow configs that list only the backbone.
             self.compress_ratios = self.compress_ratios + [0] * self.num_nextn_predict_layers
 
-        # V4.1 has no hash-routed MoE: every backbone and MTP layer uses learned top-k routing. The reused V4 MoE block
-        # selects its router from this list.
         if self.mlp_layer_types is None:
             self.mlp_layer_types = ["moe"] * (self.num_hidden_layers + self.num_nextn_predict_layers)
         else:
@@ -251,11 +190,6 @@ class DeepseekV41Config(EasyDeLBaseConfig):
             self.quantization_config = hf_quantization_config
 
     def _build_rope_parameters(self, rope_parameters: dict | None, rope_scaling: dict | None) -> dict:
-        """Split RoPE settings into the ``main`` (window-only layers) and ``compress`` (ratio > 0) entries.
-
-        The flat HF ``rope_scaling`` yarn dict applies to compressed layers only; window-only layers use plain
-        RoPE at ``rope_theta``. Yarn here never rescales cos/sin (``attention_factor=1``), as in the reference.
-        """
         rp = dict(rope_parameters or rope_scaling or {})
         if isinstance(rp.get("main"), dict) and isinstance(rp.get("compress"), dict):
             return {"main": dict(rp["main"]), "compress": dict(rp["compress"])}
@@ -271,11 +205,7 @@ class DeepseekV41Config(EasyDeLBaseConfig):
         return {"main": main, "compress": compress}
 
     def validate_schedule(self) -> None:
-        """Check the compression / sharing schedule against the reference ownership rules.
-
-        Raises:
-            ValueError: On any inconsistent length, out-of-range layer id, or ownership violation.
-        """
+        """Validate compression ratios, source-layer links, Engram, and MTP invariants."""
         n, mtp = self.num_hidden_layers, self.num_nextn_predict_layers
         ratios = self.compress_ratios
         if len(ratios) != n + mtp:
@@ -350,86 +280,54 @@ class DeepseekV41Config(EasyDeLBaseConfig):
             )
 
     def layer_compress_ratio(self, layer_idx: int) -> int:
-        """Compression ratio of a backbone (or MTP) layer; 0 means sliding window only."""
         return int(self.compress_ratios[layer_idx])
 
     def rope_label(self, layer_idx: int) -> str:
-        """``"compress"`` for compressed layers (yarn, ``compress_rope_theta``), ``"main"`` otherwise."""
         return "compress" if self.layer_compress_ratio(layer_idx) > 0 else "main"
 
     def is_kv_source(self, layer_idx: int) -> bool:
-        """Whether the layer runs a compressor and writes the shared compressed KV."""
         return layer_idx < self.num_hidden_layers and layer_idx in self.kv_source_layer_ids
 
     def is_index_source(self, layer_idx: int) -> bool:
-        """Whether the layer runs the indexer and publishes a new top-k selection."""
         return layer_idx < self.num_hidden_layers and layer_idx in self.index_source_layer_ids
 
     def kv_source_layer(self, layer_idx: int) -> int | None:
-        """Most recent KV source at or before ``layer_idx`` for a compressed layer, else ``None``."""
         if layer_idx >= self.num_hidden_layers or self.layer_compress_ratio(layer_idx) == 0:
             return None
         earlier = [s for s in self.kv_source_layer_ids if s <= layer_idx]
         return max(earlier) if earlier else None
 
     def topk_source_layer(self, layer_idx: int) -> int | None:
-        """Most recent index source at or before ``layer_idx`` for a compressed layer, else ``None``."""
         if layer_idx >= self.num_hidden_layers or self.layer_compress_ratio(layer_idx) == 0:
             return None
         earlier = [s for s in self.index_source_layer_ids if s <= layer_idx]
         return max(earlier) if earlier else None
 
     def index_key_source_layer(self, layer_idx: int) -> int | None:
-        """Layer owning the indexer keys an index source scores against (itself when it is a KV source)."""
-        if not self.is_index_source(layer_idx):
-            return None
-        return self.kv_source_layer(layer_idx)
+        return self.kv_source_layer(layer_idx) if self.is_index_source(layer_idx) else None
 
     def owns_index_keys(self, layer_idx: int) -> bool:
-        """Whether the layer carries indexer ``wk``/``k_norm`` parameters."""
         return self.is_index_source(layer_idx) and self.is_kv_source(layer_idx)
 
     def uses_candidates(self, layer_idx: int) -> bool:
-        """Whether an index source restricts its scores to the candidate source's published blocks."""
         cand = self.candidate_source_layer_id
         return self.is_index_source(layer_idx) and cand is not None and 0 <= cand < layer_idx
 
     def engram_primes(self) -> tuple[tuple[tuple[int, ...], ...], ...]:
-        """Prime bucket moduli ``[engram layer][ngram size - 2][head]``."""
         return engram_bucket_primes(
             len(self.engram_layer_ids), self.engram_max_ngram_size, self.engram_n_heads, self.engram_vocab_size
         )
 
     def engram_table_rows(self) -> list[int]:
-        """Rows of each engram table: the sum of its prime buckets.
-
-        Raises:
-            ValueError: If ``engram_num_embeddings`` is set and disagrees with the derived layout (the hash
-                offsets would then address the wrong rows).
-        """
         return engram_table_rows(self)
 
     @property
     def vision_enabled(self) -> bool:
-        """Whether the config carries a vision tower (``vision_config`` with ``num_hidden_layers > 0``).
-
-        The layer count must be given explicitly: a ``vision_config`` without ``num_hidden_layers`` (or an empty
-        one) leaves vision disabled, mirroring the reference ``ModelArgs.vision_enabled`` (``vision_n_layers > 0``).
-        """
         vision_config = getattr(self, "vision_config", None)
         return isinstance(vision_config, dict) and int(vision_config.get("num_hidden_layers") or 0) > 0
 
     def vision_params(self) -> dict[str, tp.Any]:
-        """Vision tower / aligner settings with the released ``vision_config`` values as defaults.
-
-        Only normalizes (fills defaults, coerces types); structural validation (head divisibility, even rotary
-        width) happens when the vision modules are built so a bare config never raises here.
-
-        Returns:
-            Dict with ``num_hidden_layers``, ``hidden_size``, ``num_attention_heads``, ``intermediate_size``,
-            ``patch_size``, ``rope_theta``, ``downsample_ratio``, ``max_image_tokens``, ``min_pixels``,
-            ``max_wh_ratio`` and ``rms_norm_eps``.
-        """
+        """Return resolved vision encoder hyperparameters with defaults filled in."""
         raw = getattr(self, "vision_config", None)
         raw = raw if isinstance(raw, dict) else {}
         params = {name: raw.get(name, default) for name, default in _VISION_DEFAULTS.items()}
@@ -448,21 +346,15 @@ class DeepseekV41Config(EasyDeLBaseConfig):
         params["rms_norm_eps"] = float(params["rms_norm_eps"])
         return params
 
-    def get_mask_details(self) -> dict:
-        """Report every backbone layer as sliding-window attention for engine page accounting.
-
-        As in DeepSeek-V4, token KV is a ``sliding_window`` ring on every layer; compressed state lives in the
-        compressed-window cache, not in KV pages.
-        """
-        from easydel.infra.utils import AttnMaskDetail, AttnMaskType
-
+    def get_mask_details(self) -> dict[int, AttnMaskDetail]:
+        """Return sliding-window mask details for all backbone layers."""
         return {
             layer_idx: AttnMaskDetail(mask_type=AttnMaskType.SLIDING, size=self.sliding_window, chunks=None)
             for layer_idx in range(self.num_hidden_layers)
         }
 
     def rope_parameters_for_label(self, label: str) -> dict:
-        """Rope parameters for ``"main"`` or ``"compress"`` (read by ``easydel.layers.rotary.labeled_rope_cos_sin``)."""
+        """Return RoPE parameters for the given label (``"main"`` or ``"compress"``)."""
         private = getattr(self, "_v4_rope_parameters", None)
         if isinstance(private, dict) and isinstance(private.get(label), dict):
             return private[label]

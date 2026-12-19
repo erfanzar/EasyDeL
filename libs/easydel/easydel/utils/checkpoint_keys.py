@@ -12,28 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Declarative checkpoint-key rules: map a released checkpoint's tensor names onto EasyDeL parameter names.
-
-Families that publish weights in a vendor layout (DeepSeek-V4 / V4.1 native naming, GLM-5-Next's composite VLM
-checkpoint, Kimi-Linear's ``block_sparse_moe``) declare a :class:`KeyRuleSet` as the class attribute
-``checkpoint_key_rules``. The loader (:meth:`EasyDeLBaseModule._get_checkpoint_key_normalizer`, eager and streaming
-bridge paths) applies it to every raw key before ``reform_param`` fusion; a ``None`` result marks a tensor the model
-does not own (it is skipped). Tensor layout changes (expert stacking, gate/up fusion) stay in ``reform_param``.
-
-A rule set is an ordered list, evaluated top to bottom on one key:
-
-- :class:`Map` -- if ``pattern`` full-matches the current key, the result is ``target`` filled from the match
-  (``None`` = unowned) and evaluation stops.
-- :class:`Rewrite` -- substitute ``pattern`` (``re.sub`` search semantics) and continue with the rewritten key.
-- :class:`Nested` -- if ``pattern`` full-matches, map a derived key through another rule set and wrap the result
-  (DSpark stages reuse the backbone's block rules); evaluation stops.
-
-If no terminal rule matches, ``otherwise`` decides: ``None`` (unowned, the default), :data:`KEEP`, or another
-:class:`KeyRuleSet` to fall back to.
-
-Templates use :meth:`str.format`: ``{0}`` is the whole matched key and ``{name}`` a named group (unmatched groups
-are ``""``). ``rename`` maps a group name to a lookup table applied to that group's value before filling.
-"""
+"""Declarative checkpoint-key rules mapping vendor tensor names onto EasyDeL parameter names."""
 
 from __future__ import annotations
 
@@ -43,9 +22,7 @@ from dataclasses import dataclass, field
 
 __all__ = ("KEEP", "KeyRuleSet", "Map", "Nested", "Rewrite")
 
-#: Target template returning the key unchanged.
 KEEP: tp.Final[str] = "{0}"
-
 _Rename = tp.Mapping[str, tp.Mapping[str, str]]
 
 
@@ -58,13 +35,7 @@ def _groups(match: re.Match, rename: _Rename) -> dict[str, str]:
 
 @dataclass(frozen=True)
 class Map:
-    """Terminal rule: on a full match, return ``target`` filled from the match (``None`` = unowned).
-
-    Attributes:
-        pattern: Regular expression, full-matched against the current key.
-        target: Output template, or ``None`` when the model does not own the tensor.
-        rename: ``{group_name: {value: replacement}}`` applied before filling the template.
-    """
+    """Terminal rule: on full match of ``pattern``, return ``target`` formatted from match (``None`` = unowned)."""
 
     pattern: str
     target: str | None
@@ -85,13 +56,7 @@ class Map:
 
 @dataclass(frozen=True)
 class Rewrite:
-    """Non-terminal rule: substitute ``pattern`` in the key (search semantics) and continue.
-
-    Attributes:
-        pattern: Regular expression searched in the current key.
-        replacement: Template filled from each match (``{0}`` = the matched text, ``{name}`` = named groups).
-        count: Maximum substitutions (``0`` = all, like :meth:`str.replace`).
-    """
+    """Non-terminal rule: substitute ``pattern`` (search semantics) and continue evaluating rules."""
 
     pattern: str
     replacement: str
@@ -109,19 +74,7 @@ class Rewrite:
 
 @dataclass(frozen=True)
 class Nested:
-    """Terminal rule delegating to another rule set.
-
-    On a full match of ``pattern``, ``inner_key`` (filled from the match) is mapped through ``rules``; the inner
-    result must full-match ``inner_result`` (filled from the outer match, values regex-escaped) and ``target`` is
-    filled from both matches' named groups. Any miss is unowned.
-
-    Attributes:
-        pattern: Outer regular expression.
-        rules: Rule set the derived key is mapped through.
-        inner_key: Template of the derived key.
-        inner_result: Template of the regex the inner result must full-match.
-        target: Output template (outer and inner named groups; inner names win).
-    """
+    """Terminal rule delegating a derived ``inner_key`` through another :class:`KeyRuleSet`."""
 
     pattern: str
     rules: KeyRuleSet
@@ -152,22 +105,9 @@ Rule = Map | Rewrite | Nested
 
 
 class KeyRuleSet:
-    """Ordered checkpoint-key rules; calling it maps one raw key to an EasyDeL name or ``None`` (unowned).
+    """Ordered checkpoint-key rules mapping one raw key to an EasyDeL name or ``None`` (unowned)."""
 
-    Args:
-        rules: Rules evaluated in order (see the module docstring).
-        otherwise: Result when no terminal rule matches: ``None`` (unowned), a template such as :data:`KEEP`, or a
-            :class:`KeyRuleSet` applied to the (possibly rewritten) key.
-        name: Label used in ``repr``.
-    """
-
-    def __init__(
-        self,
-        rules: tp.Sequence[Rule],
-        *,
-        otherwise: str | KeyRuleSet | None = None,
-        name: str = "",
-    ):
+    def __init__(self, rules: tp.Sequence[Rule], *, otherwise: str | KeyRuleSet | None = None, name: str = ""):
         for rule in rules:
             if not isinstance(rule, Map | Rewrite | Nested):
                 raise TypeError(f"KeyRuleSet rules must be Map / Rewrite / Nested, got {type(rule).__name__}.")
@@ -176,7 +116,7 @@ class KeyRuleSet:
         self.name = name
 
     def normalize(self, key: str) -> str | None:
-        """Map ``key`` to its EasyDeL parameter name, or ``None`` when the model does not own it."""
+        """Map ``key`` to its EasyDeL parameter name, or ``None`` when unowned."""
         for rule in self.rules:
             if isinstance(rule, Rewrite):
                 key = rule.apply(key)
@@ -186,9 +126,7 @@ class KeyRuleSet:
                 return result
         if self.otherwise is None:
             return None
-        if isinstance(self.otherwise, KeyRuleSet):
-            return self.otherwise(key)
-        return self.otherwise.format(key)
+        return self.otherwise(key) if isinstance(self.otherwise, KeyRuleSet) else self.otherwise.format(key)
 
     __call__ = normalize
 

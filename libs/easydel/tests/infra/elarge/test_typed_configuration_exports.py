@@ -174,3 +174,168 @@ def test_explicit_linear_overrides_reach_typed_configuration():
     assert actual.pattern == "q_proj"
     assert actual.group_size == 16
     assert original.group_size == 32
+
+
+def test_trainer_defaults_and_normalized_configs_are_json_and_yaml_serializable(tmp_path):
+    import json
+
+    import yaml
+    from easydel.infra.elarge.types import (
+        ELARGE_ONLY_TRAINER_KEYS,
+        get_trainer_defaults,
+        get_training_arguments_class,
+        normalize_trainer_config,
+    )
+
+    for trainer_type in ("sft", "dpo", "grpo", "prm", "distillation"):
+        defaults = get_trainer_defaults(trainer_type)
+        normalized = normalize_trainer_config({"trainer_type": trainer_type})
+        for payload in (defaults, normalized):
+            json.dumps(payload)
+            yaml.safe_dump(payload)
+            processing.make_serializable(payload)
+
+    normalized_sft = normalize_trainer_config({"trainer_type": "sft"})
+    processing.save_elm_config(config(trainer=normalized_sft), tmp_path / "elm.json")
+
+    args_cls = get_training_arguments_class("sft")
+    args_payload = {k: v for k, v in normalized_sft.items() if k not in {"trainer_type", *ELARGE_ONLY_TRAINER_KEYS}}
+    args = args_cls(**args_payload)
+    assert tuple(args.step_partition_spec) == (("dp", "fsdp"), "sp")
+    assert processing.make_serializable(args.step_partition_spec) == [["dp", "fsdp"], "sp"]
+
+
+def test_elarge_typed_dicts_resolve_with_get_type_hints_and_clean_all_exports():
+    import typing
+
+    from easydel.infra.elarge import types as elarge_types
+    from easydel.infra.elarge.types import (
+        BaseTrainerCfg,
+        GRPOTrainerCfg,
+        LossConfig,
+        TrainerConfig,
+        eLMConfig,
+    )
+
+    assert elarge_types._LAZY_TRAINING_EXPORTS <= set(elarge_types.__all__)
+    assert "EmbeddingTrainerCfg" in elarge_types.__all__
+    assert "OnlineActorCriticTrainerCfg" in elarge_types.__all__
+    assert "_TRAINERS_WITH_COMPLETION_LENGTH" not in elarge_types._LAZY_TRAINING_EXPORTS
+    assert not hasattr(elarge_types, "_TRAINERS_WITH_COMPLETION_LENGTH")
+
+    assert typing.get_type_hints(eLMConfig)["trainer"] is TrainerConfig
+    assert len(typing.get_type_hints(LossConfig)) > 0
+    assert len(typing.get_type_hints(BaseTrainerCfg)) > 0
+    assert len(typing.get_type_hints(GRPOTrainerCfg)) > 0
+    assert len(typing.get_type_hints(TrainerConfig)) > 0
+
+
+def test_completion_length_derivation_excludes_offline_distillation_and_guards_negative():
+    from easydel.infra.elarge.types import normalize_trainer_config
+    from easydel.infra.elarge.types import training as elarge_training
+
+    assert "distillation" not in elarge_training._TRAINERS_WITH_COMPLETION_LENGTH
+    assert "gold" not in elarge_training._TRAINERS_WITH_COMPLETION_LENGTH
+    assert (
+        normalize_trainer_config({"trainer_type": "distillation", "max_length": 4096, "max_prompt_length": 1024})[
+            "max_completion_length"
+        ]
+        is None
+    )
+    assert (
+        normalize_trainer_config({"trainer_type": "dpo", "max_length": 512, "max_prompt_length": 1024})[
+            "max_completion_length"
+        ]
+        is None
+    )
+    assert (
+        normalize_trainer_config({"trainer_type": "dpo", "max_length": 1024, "max_prompt_length": 256})[
+            "max_completion_length"
+        ]
+        == 768
+    )
+
+
+def test_partial_kwargs_wrapper_trainer_and_env_factory_none_binding():
+    import inspect
+
+    from easydel.infra.base_state import EasyDeLState
+    from easydel.trainers.agent_flow_trainer import AgentFlowTrainer
+    from easydel.trainers.group_relative_policy_optimization import GRPOTrainer
+
+    class WrapperTrainer:
+        def __init__(self, arguments, model, **kwargs):
+            self.arguments = arguments
+            self.model = model
+            self.kwargs = kwargs
+
+    class FakeState(EasyDeLState):
+        def __init__(self):
+            pass
+
+        def to_state(self, *args, **kwargs):
+            raise AssertionError("to_state must not be called on an existing EasyDeLState")
+
+    class FakeModel:
+        def to_state(self, state_cls=None):
+            return FakeState()
+
+    for trainer_type, expected_keys in (
+        ("sft", {"processing_class", "train_dataset"}),
+        ("dpo", {"processing_class", "reference_model", "train_dataset"}),
+        ("grpo", {"processing_class", "reward_funcs", "train_dataset"}),
+    ):
+        elm = eLargeModel(config(trainer={"trainer_type": trainer_type}))
+        elm._model = FakeModel()
+        elm._tokenizer = object()
+        trainer = elm.build_trainer(
+            train_dataset=[],
+            reward_funcs=(lambda *a, **kw: [1.0]) if trainer_type == "grpo" else None,
+            reference_model=FakeModel() if trainer_type == "dpo" else None,
+            trainer_class=WrapperTrainer,
+        )
+        assert expected_keys <= set(trainer.kwargs)
+
+    grpo_sig = inspect.signature(GRPOTrainer.__init__)
+
+    class StubGRPO(GRPOTrainer):
+        pass
+
+    def _grpo_init(self, *args, **kwargs):
+        grpo_sig.bind(self, *args, **kwargs)
+
+    _grpo_init.__signature__ = grpo_sig
+    StubGRPO.__init__ = _grpo_init
+
+    elm_grpo = eLargeModel(config(trainer={"trainer_type": "grpo"}))
+    elm_grpo._model = FakeModel()
+    elm_grpo._tokenizer = object()
+    elm_grpo.build_trainer(
+        train_dataset=[],
+        reward_funcs=lambda *a, **kw: [1.0],
+        env_factory=None,
+        trainer_class=StubGRPO,
+    )
+
+    af_sig = inspect.signature(AgentFlowTrainer.__init__)
+
+    class StubAF(AgentFlowTrainer):
+        pass
+
+    def _af_init(self, *args, **kwargs):
+        af_sig.bind(self, *args, **kwargs)
+        self.captured = kwargs
+
+    _af_init.__signature__ = af_sig
+    StubAF.__init__ = _af_init
+
+    elm_af = eLargeModel(config(trainer={"trainer_type": "agent_flow", "base_trainer_type": "gkd"}))
+    elm_af._model = FakeModel()
+    elm_af._tokenizer = object()
+    af_trainer = elm_af.build_trainer(
+        train_dataset=[],
+        teacher_model=FakeState(),
+        base_state_class=FakeState,
+        trainer_class=StubAF,
+    )
+    assert isinstance(af_trainer.captured["teacher_model"], EasyDeLState)

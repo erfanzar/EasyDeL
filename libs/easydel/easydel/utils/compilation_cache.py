@@ -12,21 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Where JAX's persistent compilation cache lives, resolved without user setup.
-
-Order, first match wins:
-
-1. An explicit directory passed by the caller (a serving YAML's ``compilation_cache_dir``).
-2. A directory JAX already has (``JAX_COMPILATION_CACHE_DIR`` or ``jax.config``); it is left alone.
-3. On Google Cloud: ``gs://easydel-caching-<region>-<project number>/jax-<jax version>/<model>``. The bucket is
-   created in this VM's project and region on first use, with uniform access, public access prevention and a 90-day
-   object lifetime. It is used only when it belongs to this project: JAX loads and runs whatever executables it finds
-   in its cache, and bucket names are global, so a bucket owned by anyone else is refused.
-4. Otherwise no persistent cache (JAX's default).
-
-On a multi-host slice every process resolves the same directory. JAX writes entries only from distributed process 0
-and every process reads them, so one shared directory keeps every host warm; a host-local directory does not.
-"""
+"""Automatic resolution of JAX's persistent compilation cache directory (explicit, existing, or GCP bucket)."""
 
 from __future__ import annotations
 
@@ -49,7 +35,7 @@ _resolved: dict[str, str | None] = {}
 
 @dataclasses.dataclass(frozen=True)
 class GcpLocation:
-    """The Google Cloud project and region this process runs in."""
+    """Google Cloud project and region for the current process."""
 
     project_id: str
     project_number: str
@@ -57,20 +43,17 @@ class GcpLocation:
 
 
 class BucketStore(tp.Protocol):
-    """The two Cloud Storage calls the resolver needs."""
+    """Minimal Cloud Storage bucket protocol used by the cache resolver."""
 
-    def get(self, bucket: str) -> dict[str, tp.Any] | None:
-        """Bucket metadata, or ``None`` when the bucket does not exist."""
-
-    def create(self, bucket: str, *, project_id: str, region: str) -> None:
-        """Create ``bucket``; succeeds silently when it already exists."""
+    def get(self, bucket: str) -> dict[str, tp.Any] | None: ...
+    def create(self, bucket: str, *, project_id: str, region: str) -> None: ...
 
 
 def _metadata(path: str, timeout_s: float) -> str | None:
-    request = urllib.request.Request(_METADATA_URL + path, headers={"Metadata-Flavor": "Google"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
-            return response.read().decode().strip() or None
+        req = urllib.request.Request(_METADATA_URL + path, headers={"Metadata-Flavor": "Google"})
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return resp.read().decode().strip() or None
     except Exception:
         return None
 
@@ -78,36 +61,31 @@ def _metadata(path: str, timeout_s: float) -> str | None:
 def detect_gcp(
     *, fetch: tp.Callable[[str, float], str | None] = _metadata, timeout_s: float = 1.0
 ) -> GcpLocation | None:
-    """This VM's project and region from the GCE metadata server, or ``None`` off Google Cloud."""
-    zone = fetch("instance/zone", timeout_s)
-    if not zone:
+    """Return this VM's GCP project and region from GCE metadata, or ``None`` off GCP."""
+    if not (zone := fetch("instance/zone", timeout_s)):
         return None
-    project_id = fetch("project/project-id", timeout_s)
-    project_number = fetch("project/numeric-project-id", timeout_s)
-    zone_name = zone.rsplit("/", 1)[-1]  # projects/123/zones/europe-west4-b
+    project_id, project_number = fetch("project/project-id", timeout_s), fetch("project/numeric-project-id", timeout_s)
+    zone_name = zone.rsplit("/", 1)[-1]
     region = zone_name.rsplit("-", 1)[0] if zone_name.count("-") >= 2 else ""
-    if not (project_id and project_number and region):
-        return None
-    return GcpLocation(project_id=project_id, project_number=project_number, region=region)
+    return GcpLocation(project_id, project_number, region) if (project_id and project_number and region) else None
 
 
 class GcsBuckets:
-    """Cloud Storage JSON API with the process's default Google credentials."""
+    """Cloud Storage JSON API client using the process's default Google credentials."""
 
     def __init__(self, timeout_s: float = 15.0):
         import google.auth
         from google.auth.transport.requests import AuthorizedSession
 
         credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_write"])
-        self._session = AuthorizedSession(credentials)
-        self._timeout_s = timeout_s
+        self._session, self._timeout_s = AuthorizedSession(credentials), timeout_s
 
     def get(self, bucket: str) -> dict[str, tp.Any] | None:
-        response = self._session.get(f"{_STORAGE_URL}/{bucket}", timeout=self._timeout_s)
-        if response.status_code == 404:
+        resp = self._session.get(f"{_STORAGE_URL}/{bucket}", timeout=self._timeout_s)
+        if resp.status_code == 404:
             return None
-        response.raise_for_status()
-        return response.json()
+        resp.raise_for_status()
+        return resp.json()
 
     def create(self, bucket: str, *, project_id: str, region: str) -> None:
         body = {
@@ -118,36 +96,30 @@ class GcsBuckets:
             "iamConfiguration": {"uniformBucketLevelAccess": {"enabled": True}, "publicAccessPrevention": "enforced"},
             "lifecycle": {"rule": [{"action": {"type": "Delete"}, "condition": {"age": OBJECT_LIFETIME_DAYS}}]},
         }
-        response = self._session.post(_STORAGE_URL, params={"project": project_id}, json=body, timeout=self._timeout_s)
-        if response.status_code != 409:  # 409: it exists (another host of the slice created it first)
-            response.raise_for_status()
+        resp = self._session.post(_STORAGE_URL, params={"project": project_id}, json=body, timeout=self._timeout_s)
+        if resp.status_code != 409:
+            resp.raise_for_status()
 
 
 def cache_namespace(model: tp.Any) -> str:
-    """A directory-safe name for ``model``: a checkpoint path's last component, else the config's name."""
-    if isinstance(model, str):
-        name = model.rstrip("/").rsplit("/", 1)[-1]
-    else:
-        config = getattr(model, "config", None)
-        name = str(getattr(config, "_name_or_path", "") or "").rstrip("/").rsplit("/", 1)[-1]
-        name = name or type(model).__name__
+    """Return a directory-safe namespace for ``model`` (path basename or class name)."""
+    raw = model if isinstance(model, str) else str(getattr(getattr(model, "config", None), "_name_or_path", "") or "")
+    name = raw.rstrip("/").rsplit("/", 1)[-1] or ("" if isinstance(model, str) else type(model).__name__)
     return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.")[:100] or "default"
 
 
 def bucket_name(location: GcpLocation) -> str:
-    """``easydel-caching-<region>-<project number>``; the project number keeps the global name ours."""
+    """Return ``easydel-caching-<region>-<project_number>``."""
     return f"{BUCKET_PREFIX}-{location.region}-{location.project_number}"
 
 
 def _owned_bucket(store: BucketStore, location: GcpLocation) -> str | None:
     name = bucket_name(location)
-    metadata = store.get(name)
-    if metadata is None:
+    if (metadata := store.get(name)) is None:
         store.create(name, project_id=location.project_id, region=location.region)
         logger.info(f"created gs://{name} for the JAX compilation cache")
         metadata = store.get(name)
-    owner = str((metadata or {}).get("projectNumber", ""))
-    if owner != location.project_number:
+    if (owner := str((metadata or {}).get("projectNumber", ""))) != location.project_number:
         logger.warning(
             f"gs://{name} belongs to project {owner or '?'}, not {location.project_number}; JAX would run "
             "executables from it, so it is not used for the compilation cache"
@@ -163,20 +135,16 @@ def resolve_gcs_cache_dir(
     store_factory: tp.Callable[[], BucketStore] = GcsBuckets,
     jax_version: str | None = None,
 ) -> str | None:
-    """The Google Cloud cache directory for ``namespace``, or ``None`` off Google Cloud or when unusable."""
-    location = locate()
-    if location is None:
+    """Return the GCP GCS cache directory for ``namespace``, or ``None`` when unavailable."""
+    if (location := locate()) is None:
         return None
     if importlib.util.find_spec("etils") is None:
         logger.warning("on Google Cloud but etils[epath] is not installed, so JAX cannot use a gs:// cache")
         return None
     try:
         bucket = _owned_bucket(store_factory(), location)
-    except Exception as exc:  # no permission, no credentials, network: compile without a shared cache
-        logger.warning(
-            f"compilation cache bucket {bucket_name(location)} is unavailable ({type(exc).__name__}: {exc}); "
-            "compiling without a shared cache"
-        )
+    except Exception as exc:
+        logger.warning(f"cache bucket {bucket_name(location)} unavailable ({type(exc).__name__}: {exc}); skipping cache")
         return None
     if bucket is None:
         return None
@@ -188,14 +156,7 @@ def resolve_gcs_cache_dir(
 
 
 def configure_compilation_cache(namespace: str, explicit: str | None = None) -> str | None:
-    """Point JAX's persistent compilation cache at the resolved directory and return it (``None``: no cache).
-
-    Call it before the first compile that should be cached. Resolution runs once per namespace per process.
-
-    Args:
-        namespace: Per-model directory name (see :func:`cache_namespace`).
-        explicit: A directory the user chose; it always wins.
-    """
+    """Configure JAX's persistent compilation cache (explicit > existing > auto GCP) and return its path."""
     import jax
     from jax.experimental.compilation_cache import compilation_cache as jax_cache
 
@@ -211,8 +172,7 @@ def configure_compilation_cache(namespace: str, explicit: str | None = None) -> 
         return current or None
     if namespace not in _resolved:
         _resolved[namespace] = resolve_gcs_cache_dir(namespace)
-    path = _resolved[namespace]
-    if path:
+    if path := _resolved[namespace]:
         jax_cache.set_cache_dir(path)
         logger.info(f"JAX compilation cache: {path} (Google Cloud, automatic)")
     return path
