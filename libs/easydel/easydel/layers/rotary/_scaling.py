@@ -24,24 +24,7 @@ def rope_scaling_from_rope_parameters(
     rope_scaling: dict[str, tp.Any] | None,
     default: dict[str, tp.Any] | None = None,
 ) -> dict[str, tp.Any] | None:
-    """Normalize HF ``rope_parameters`` while preserving legacy config semantics.
-
-    Explicit ``rope_scaling`` wins and is returned unchanged unless its legacy
-    ``type`` key needs a ``rope_type`` alias. Otherwise supported fields are
-    copied from ``rope_parameters``. When both inputs are absent, ``default``
-    is copied, including an independent copy of each list-valued field.
-
-    Args:
-        rope_parameters: HF-style RoPE parameters mapping or ``None``.
-        rope_scaling: EasyDeL RoPE scaling mapping or ``None``.
-        default: Fallback mapping when both inputs are absent. ``None`` returns
-            ``None``. Family-specific presets belong to the calling config.
-
-    Returns:
-        A normalized scaling mapping, or ``None`` when no inputs or fallback
-        are supplied. Values copied from ``rope_parameters`` retain their
-        identity, matching the existing configuration contract.
-    """
+    """Normalize HF ``rope_parameters`` while preserving legacy config semantics."""
     return _normalize_rope_parameters(
         rope_parameters,
         rope_scaling,

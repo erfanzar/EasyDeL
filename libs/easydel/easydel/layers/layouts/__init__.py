@@ -8,30 +8,11 @@
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused projection layouts, builders, splitters and reform rules.
-
-Public surface for the layout package. The pieces fit together as follows:
-
-* :mod:`.dense` owns :class:`FusedColumnLayout` and :class:`FusedSegment`,
-  the declarative descriptors used by dense fused projections (Q/K/V,
-  gate/up). :func:`dense_qkv_layout` and :func:`dense_gate_up_layout`
-  build the two canonical instances.
-* :mod:`.moe` owns :class:`FusedExpertLayout`, the MoE expert counterpart
-  whose expert / TP axis layout differs from dense projections.
-* :mod:`.builders` exposes the high-level ``build_fused_*`` constructors
-  that wire a layout onto a fresh :class:`ColumnParallelLinear`, plus
-  the matching ``split_fused_*`` activation splitters.
-* :mod:`.reform` provides the checkpoint reform rule generators
-  (``*_fusion_reform_param``) consumed by the EasyDeL checkpoint loader.
-* :mod:`.runtime` owns the pure-JAX runtime splitters and the TP
-  sharding helpers; :mod:`.torch_packing` provides the torch-side
-  counterparts used at checkpoint load time.
-* :mod:`.types` centralises :data:`ReformRule` / :data:`ReformParam`
-  type aliases.
-"""
+"""Fused projection layouts, builders, splitters, canonical TP transforms, and reform rules."""
 
 from __future__ import annotations
 

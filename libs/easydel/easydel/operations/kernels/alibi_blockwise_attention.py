@@ -22,20 +22,13 @@ import jax
 from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
     alibi_blockwise_attention as ejkernel_alibi_blockwise_attention,
 )
-from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax import numpy as jnp
 from jax.sharding import Mesh, PartitionSpec
-from jaxtyping import Array, Bool, Float, Int
+from jaxtyping import Array
 from spectrax import with_sharding_constraint
 
 from .._operation_impl import OperationImpl, OperationRegistry
-from ..requirements import (
-    CacheType,
-    ExecutionMode,
-    MetadataField,
-    OperationRequirements,
-    RequirementsBuilder,
-)
+from ..requirements import CacheType, MetadataField
 from ._common import get_operation_config
 
 __all__ = ("AlibiBlockwiseAttn",)
@@ -43,49 +36,28 @@ __all__ = ("AlibiBlockwiseAttn",)
 
 @OperationRegistry.register
 class AlibiBlockwiseAttn(OperationImpl):
-    """Cache-free Q/K-tiled online-softmax ALiBi attention adapter.
+    """Cache-free Q/K-tiled online-softmax ALiBi attention adapter over eJKernel."""
 
-    Registered under ``"alibi_blockwise_attention"``. Wraps
-    ``ejkernel.modules.alibi_blockwise_attention`` for memory-bounded ALiBi
-    attention when the active attention backend does not accept native
-    ``alibi_slopes`` or additive ``bias`` tensors.
-    """
-
-    @classmethod
-    def get_impl_name(cls) -> str | tuple[str, ...]:
-        """Return the registered operation name ``"alibi_blockwise_attention"``."""
-        return "alibi_blockwise_attention"
-
-    @classmethod
-    def get_requirements(
-        cls,
-        mode: ExecutionMode = ExecutionMode.MIXED,
-    ) -> OperationRequirements:
-        """Declare stateless, cache-free requirements for ALiBi blockwise attention."""
-        del mode
-        return (
-            RequirementsBuilder("alibi_blockwise_attention")
-            .require_metadata(MetadataField.NONE)
-            .support_cache(CacheType.any())
-            .no_cache_required()
-            .build()
-        )
+    impl_name = "alibi_blockwise_attention"
+    required_metadata = MetadataField.NONE
+    supported_cache = CacheType.any()
+    requires_cache_default = False
 
     @jax.named_scope("easydel-alibi-blockwise-attention-native")
     def forward_native(
         self,
-        query: Float[Array, "batch q_len num_q_heads head_dim"],
-        key: Float[Array, "batch kv_len num_kv_heads head_dim"],
-        value: Float[Array, "batch kv_len num_kv_heads vhead_dim"],
-        alibi_slopes: Float[Array, "..."] | None = None,
-        alibi_bias: Float[Array, "..."] | None = None,
-        attention_mask: Bool[Array, "..."] | None = None,
-        q_segment_ids: Int[Array, "..."] | None = None,
-        kv_segment_ids: Int[Array, "..."] | None = None,
-        q_positions: Int[Array, "batch q_len"] | None = None,
-        kv_positions: Int[Array, "batch kv_len"] | None = None,
-        softmax_aux: Float[Array, "..."] | None = None,
-        mask_info: MaskInfo | None = None,
+        query: Array,
+        key: Array,
+        value: Array,
+        alibi_slopes: Array | None = None,
+        alibi_bias: Array | None = None,
+        attention_mask: Array | None = None,
+        q_segment_ids: Array | None = None,
+        kv_segment_ids: Array | None = None,
+        q_positions: Array | None = None,
+        kv_positions: Array | None = None,
+        softmax_aux: Array | None = None,
+        mask_info: tp.Any = None,
         *,
         softmax_scale: float | None = None,
         causal: bool = False,
@@ -103,59 +75,23 @@ class AlibiBlockwiseAttn(OperationImpl):
         in_specs: tuple[PartitionSpec | None, ...] | None = None,
         out_specs: PartitionSpec | None = None,
         **kwargs,
-    ) -> Float[Array, "batch q_len num_q_heads vhead_dim"]:
-        """Execute Q/K-tiled online-softmax ALiBi attention via eJKernel.
-
-        Args:
-            query: Queries ``[batch, q_len, num_q_heads, head_dim]``.
-            key: Keys ``[batch, kv_len, num_kv_heads, head_dim]``.
-            value: Values ``[batch, kv_len, num_kv_heads, vhead_dim]``.
-            alibi_slopes: Optional per-head ALiBi slopes.
-            alibi_bias: Optional additive ALiBi bias tensor.
-            attention_mask: Optional boolean attention mask.
-            q_segment_ids: Optional query packed-document segment IDs.
-            kv_segment_ids: Optional key/value packed-document segment IDs.
-            q_positions: Optional query token positions ``[batch, q_len]``.
-            kv_positions: Optional key token positions ``[batch, kv_len]``.
-            softmax_aux: Optional attention sink logits.
-            mask_info: Optional :class:`~ejkernel.types.MaskInfo`.
-            softmax_scale: Logit scale; defaults to ``head_dim ** -0.5``.
-            causal: Whether to apply causal masking.
-            sliding_window: Optional sliding window size or ``(left, right)`` pair.
-            logits_soft_cap: Optional tanh logit soft-cap.
-            query_chunk_size: Query tile size override.
-            key_chunk_size: Key/value tile size override.
-            softmax_dtype: Softmax accumulation dtype (defaults to metadata's
-                ``runtime_softmax_dtype`` or ``jnp.float32``).
-            out_dtype: Output dtype override (defaults to ``query.dtype``).
-            precision: Optional JAX matmul precision.
-            output_sharding: Optional output :class:`PartitionSpec` applied via
-                :func:`spectrax.with_sharding_constraint` when a mesh is available.
-            platform: Optional eJKernel platform override.
-            cfg: Optional eJKernel ``AlibiBlockwiseAttentionConfig`` override.
-            mesh: Optional device mesh for ``shard_map`` or output sharding constraint.
-            in_specs: Optional ``shard_map`` input partition specs.
-            out_specs: Optional ``shard_map`` output partition spec.
-            **kwargs: Ignored extra keyword arguments.
-
-        Returns:
-            Attention output ``[batch, q_len, num_q_heads, vhead_dim]``.
-        """
+    ) -> Array:
+        """Execute Q/K-tiled online-softmax ALiBi attention via eJKernel."""
         del kwargs
         resolved_cfg = cfg if cfg is not None else get_operation_config(self.metadata, self.get_impl_name())
         resolved_platform = self.resolve_ejkernel_platform(
-            cfg=resolved_cfg,
-            explicit_platform=platform,
-            use_metadata_platform=False,
+            cfg=resolved_cfg, explicit_platform=platform, use_metadata_platform=False
         )
         eff_softmax_dtype = (
             softmax_dtype
             if softmax_dtype is not None
             else (getattr(self.metadata, "runtime_softmax_dtype", None) or jnp.float32)
         )
-        shard_mesh = None
-        if in_specs is not None and out_specs is not None:
-            shard_mesh = mesh if mesh is not None else getattr(self.metadata, "mesh", None)
+        shard_mesh = (
+            (mesh if mesh is not None else getattr(self.metadata, "mesh", None))
+            if (in_specs is not None and out_specs is not None)
+            else None
+        )
         out = ejkernel_alibi_blockwise_attention(
             query,
             key,

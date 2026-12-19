@@ -12,57 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Abstract base class for all task-specific modules.
-
-This module provides the foundation for all task-specific model wrappers,
-including auto-registration, feature management, and common interfaces.
-
-The BaseTaskModule class serves as the abstract base for creating specialized
-model wrappers for different NLP and ML tasks such as:
-    - Causal Language Modeling (BaseCausalLMModule)
-    - Sequence Classification (BaseSequenceClassificationModule)
-    - Token Classification (BaseTokenClassificationModule)
-    - Question Answering (BaseQuestionAnsweringModule)
-    - Conditional Generation (BaseConditionalGenerationModule)
-    - Image Classification (BaseImageClassificationModule)
-    - Vision-Language Modeling (BaseVisionLanguageModule)
-
-Key Features:
-    - Generic typing support with ModelT and ConfigT type parameters
-    - Automatic registration with EasyDeL's factory system
-    - Modular feature system for logit capping, embedding tying, etc.
-    - Configurable task heads with gradient checkpointing support
-    - Consistent interface across all task-specific modules
-
-Example:
-    Creating a custom task module:
-
-    ```python
-    class MyModelForCausalLM(BaseTaskModule[MyModel, MyConfig]):
-        _task_type = TaskType.CAUSAL_LM
-        _model_type = "my_model"
-        _config_class = MyConfig
-
-        def __init__(self, config, dtype=jnp.bfloat16, *, rngs):
-            super().__init__(
-                config=config,
-                base_model_class=MyModel,
-                dtype=dtype,
-                rngs=rngs,
-            )
-
-        def forward(self, input_ids, **kwargs):
-            # Implementation
-            pass
-
-        def get_task_head(self):
-            return self.lm_head
-    ```
-
-See Also:
-    - easydel.infra.base_module.EasyDeLBaseModule: Parent class
-    - easydel.infra.factory: Registration and TaskType definitions
-"""
+"""Abstract base class and logit-postprocessing helpers for EasyDeL task wrappers."""
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -128,6 +78,34 @@ def apply_logit_softcapping(logits: Array, cap_value: float | None) -> Array:
     return cap * jnp.tanh(logits / cap)
 
 
+def make_scaled_logit_postprocess(
+    scale: float | None,
+    *,
+    clip_fn: Callable[[Array], Array] | None = None,
+) -> Callable[[Array], Array] | None:
+    """Build a scalar-only logit postprocessor applying optional clipping then scalar scaling.
+
+    Captures only scalar ``scale`` and ``clip_fn`` (never a live model) so
+    split/compiled LM-head callbacks release the owning module cleanly.
+    """
+    if scale is None or scale == 1.0:
+        return clip_fn
+    scalar = float(scale)
+    if clip_fn is None:
+
+        def _scale(logits: Array) -> Array:
+            """Apply the captured scalar logit scale."""
+            return logits * scalar
+
+        return _scale
+
+    def _clip_then_scale(logits: Array) -> Array:
+        """Apply base clipping before scalar logit scaling."""
+        return clip_fn(logits) * scalar
+
+    return _clip_then_scale
+
+
 def make_softcap_logit_postprocess(
     cap_value: float | None,
     *,
@@ -165,79 +143,32 @@ def make_softcap_logit_postprocess(
 
 
 class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
-    """Abstract base class for all task-specific modules.
+    """Abstract generic base class for task-specific EasyDeL model wrappers.
 
-    This class provides the foundation for creating task-specific model wrappers
-    (e.g., ForCausalLM, ForSequenceClassification) with automatic registration,
-    feature management, and consistent interfaces.
-
-    The class uses Python's Generic typing system to provide type safety when
-    working with different base model and configuration types. Subclasses should
-    specify their concrete types:
-
-    ```python
-    class MyForCausalLM(BaseTaskModule[MyModel, MyConfig]):
-        ...
-    ```
-
-    Type Parameters:
-        ModelT: The base model type (must implement BaseModelProtocol).
-            This is the underlying transformer model that will be wrapped.
-        ConfigT: The configuration type (must extend EasyDeLBaseConfig).
-            This contains all hyperparameters and settings for the model.
-
-    Attributes:
-        config (ConfigT): Model configuration containing hyperparameters.
-        dtype (jnp.dtype): Data type for computations (e.g., jnp.bfloat16).
-        param_dtype (jnp.dtype): Data type for model parameters.
-        precision (jax.lax.PrecisionLike): Precision setting for JAX operations.
-
-    Class Attributes:
-        _task_type (TaskType | None): The TaskType this module implements.
-            Set in subclasses to enable auto-registration (e.g., TaskType.CAUSAL_LM).
-        _auto_register (bool): Whether to auto-register this module with the
-            EasyDeL factory system. Defaults to True.
-        _model_type (str | None): Model type string for registration
-            (e.g., "mistral", "arctic", "llama"). Must be set for registration.
-        _config_class (type | None): The configuration class for this model.
-            Must be set for registration.
-
-    Note:
-        Subclasses must implement:
-            - forward: Forward pass through the model
-            - get_task_head: Return the task-specific head (e.g., lm_head)
+    Supports declarative class-level registration and wiring (``_task_type``,
+    ``_model_type``, ``_config_class``, ``_base_model_class``, ``_base_model_name``,
+    ``_tie_word_embeddings*``, ``_logit_scale_attr``, ``_use_final_logit_softcapping``,
+    ``_router_aux_loss_coef_attr``), chunked LM-head projection, and pooling/aux-loss features.
     """
 
-    # Class variables for registration (to be set by subclasses)
+    # Class variables for registration and declarative task setup (set by subclasses)
     _task_type: TaskType | None = None
     _auto_register: bool = True
     _model_type: str | None = None
     _config_class: type | None = None
+    _base_model_class: type | None = None
+    _base_model_name: str = "model"
+    _tie_word_embeddings: bool | None = None
+    _tie_word_embeddings_from_config: bool = False
+    _logit_scale_attr: str | None = None
     _use_final_logit_softcapping: bool = False
+    _router_aux_loss_coef_attr: str | None = None
+    _default_dtype: jnp.dtype = jnp.bfloat16
+    _default_param_dtype: jnp.dtype = jnp.bfloat16
+    _default_precision: jax.lax.PrecisionLike = None
 
     def __init_subclass__(cls, **kwargs):
-        """Handle automatic registration when subclassed.
-
-        This method is called automatically by Python when a class inherits
-        from BaseTaskModule. It registers the module with the EasyDeL factory
-        system if auto-registration is enabled and all required class attributes
-        are set.
-
-        The registration allows models to be loaded via AutoModel classes:
-        ```python
-        model = AutoModelForCausalLM.from_pretrained("model_name")
-        ```
-
-        Args:
-            **kwargs: Additional keyword arguments passed to parent __init_subclass__.
-
-        Note:
-            Registration only occurs when all of:
-                - _auto_register is True
-                - _task_type is set
-                - _model_type is set
-                - _config_class is set
-        """
+        """Handle automatic registration and declarative subclass wiring."""
         super().__init_subclass__(**kwargs)
 
         if cls._auto_register and cls._task_type is not None:
@@ -249,88 +180,61 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
                     model_type=cls._model_type,
                 )(cls)
 
+        if "_base_model_class" in cls.__dict__ and cls._base_model_class is not None and "__init__" not in cls.__dict__:
+            default_dtype = cls._default_dtype
+            default_param_dtype = cls._default_param_dtype
+            default_precision = cls._default_precision
+
+            def __init__(
+                self,
+                config: Any,
+                dtype: jnp.dtype = default_dtype,
+                param_dtype: jnp.dtype = default_param_dtype,
+                precision: jax.lax.PrecisionLike = default_precision,
+                *,
+                rngs: spx.Rngs,
+            ):
+                super(cls, self).__init__(
+                    config=config,
+                    dtype=dtype,
+                    param_dtype=param_dtype,
+                    precision=precision,
+                    rngs=rngs,
+                )
+
+            cls.__init__ = __init__  # type: ignore[method-assign]
+
+        if (
+            "_logit_scale_attr" in cls.__dict__
+            and cls._logit_scale_attr is not None
+            and "get_lm_logit_postprocess" not in cls.__dict__
+        ):
+            scale_attr = cls._logit_scale_attr
+
+            def _get_scaled_lm_logit_postprocess(self, _scale_attr: str = scale_attr):
+                return BaseTaskModule._build_lm_logit_postprocess(self, logit_scale_attr=_scale_attr)
+
+            cls.get_lm_logit_postprocess = _get_scaled_lm_logit_postprocess  # type: ignore[method-assign]
+
     def __init__(
         self,
         config: ConfigT,
         base_model: ModelT | None = None,
         base_model_class: type[ModelT] | None = None,
-        base_model_name: str = "model",
+        base_model_name: str | None = None,
         dtype: jnp.dtype = jnp.bfloat16,
         param_dtype: jnp.dtype = jnp.bfloat16,
         precision: jax.lax.PrecisionLike = None,
         *,
         rngs: spx.Rngs,
-        tie_word_embeddings: bool = False,
+        tie_word_embeddings: bool | None = None,
         logit_cap: float | None = None,
         router_aux_loss_coef: float | None = None,
         pooling_strategy: str = "last",
         head_bias: bool = False,
         head_kernel_init: Callable | None = None,
     ):
-        """Initialize the base task module.
-
-        This constructor sets up the base model, configures features like logit
-        capping and embedding tying, and prepares the module for task-specific
-        head creation in subclasses.
-
-        Args:
-            config: Model configuration containing hyperparameters such as
-                hidden_size, vocab_size, num_layers, etc.
-            base_model: Pre-instantiated base model instance. If provided,
-                base_model_class is ignored. Useful when sharing a base model
-                across multiple task heads.
-            base_model_class: Base model class to instantiate. Required if
-                base_model is not provided. The class will be instantiated
-                with the same dtype, param_dtype, precision, and rngs.
-            base_model_name: Attribute name under which to store the base model.
-                Common values include "model", "transformer", "bert", etc.
-                Defaults to "model".
-            dtype: Data type for computations. Affects activations and
-                intermediate values. Defaults to jnp.bfloat16.
-            param_dtype: Data type for model parameters (weights). Can differ
-                from dtype for mixed-precision training. Defaults to jnp.bfloat16.
-            precision: Precision setting for JAX matrix operations. Can be
-                None (default), jax.lax.Precision.DEFAULT, HIGH, or HIGHEST.
-            rngs: spectrax random number generators for initialization and
-                dropout. Must include at least 'parameters' key.
-            tie_word_embeddings: Whether to share weights between the input
-                embedding layer and the output projection (LM head). Reduces
-                parameters and can improve performance. Defaults to False.
-            logit_cap: Maximum absolute value for output logits. If set,
-                logits are clipped to [-logit_cap, logit_cap]. Useful for
-                stabilizing training. Defaults to None (no capping).
-            router_aux_loss_coef: Coefficient for Mixture-of-Experts router
-                auxiliary loss. Encourages balanced expert utilization.
-                Defaults to None (no aux loss). Common values: 0.001-0.1.
-            pooling_strategy: Strategy for reducing sequence to single vector.
-                Options: "last" (last non-pad token), "first" (first token/CLS),
-                "mean" (average all tokens), "max" (max pooling).
-                Defaults to "last".
-            head_bias: Whether to include bias in the task-specific head
-                (e.g., lm_head, classifier). Defaults to False.
-            head_kernel_init: Custom kernel initializer for the task head.
-                If None, uses normal distribution with stddev from
-                config.initializer_range (default 0.02).
-
-        Raises:
-            ValueError: If neither base_model nor base_model_class is provided.
-
-        Example:
-            ```python
-            class MyForCausalLM(BaseTaskModule[MyModel, MyConfig]):
-                def __init__(self, config, dtype=jnp.bfloat16, *, rngs):
-                    super().__init__(
-                        config=config,
-                        base_model_class=MyModel,
-                        base_model_name="model",
-                        dtype=dtype,
-                        rngs=rngs,
-                        tie_word_embeddings=config.tie_word_embeddings,
-                        logit_cap=30.0,  # Cap logits at +/- 30
-                    )
-                    # Create task head...
-            ```
-        """
+        """Initialize the base model wrapper and task features (logit cap, tying, aux loss, pooling, remat)."""
         super().__init__(
             config=config,
             dtype=dtype,
@@ -339,7 +243,11 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
             rngs=rngs,
         )
 
+        if base_model_name is None:
+            base_model_name = self._base_model_name
         if base_model is None:
+            if base_model_class is None:
+                base_model_class = self._base_model_class
             if base_model_class is None:
                 raise ValueError("Either base_model or base_model_class must be provided")
             base_model = base_model_class(
@@ -352,6 +260,20 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
 
         setattr(self, base_model_name, base_model)
         self._base_model_name = base_model_name
+
+        if tie_word_embeddings is None:
+            if self._tie_word_embeddings is not None:
+                tie_word_embeddings = self._tie_word_embeddings
+            elif self._tie_word_embeddings_from_config:
+                tie_word_embeddings = bool(getattr(config, "tie_word_embeddings", False))
+            else:
+                tie_word_embeddings = False
+
+        if router_aux_loss_coef is None and self._router_aux_loss_coef_attr is not None:
+            router_aux_loss_coef = getattr(config, self._router_aux_loss_coef_attr, None)
+
+        if self._logit_scale_attr is not None and not hasattr(self, self._logit_scale_attr):
+            setattr(self, self._logit_scale_attr, getattr(config, self._logit_scale_attr, None))
 
         self._head_bias = head_bias
         self._head_kernel_init = head_kernel_init or jax.nn.initializers.normal(
@@ -374,23 +296,7 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         )
 
     def _base_model_layer_count_for_head(self) -> int:
-        """Return the decoder/text stack length used for task-head placement.
-
-        Task heads such as ``lm_head`` consume the final hidden states produced
-        by the decoder/text stack. In pipeline-parallel (PP) mode their
-        parameters should therefore be created under the final layer's stage
-        assignment. Different model families expose that stack under different
-        attribute names, so this helper probes the common containers
-        (``language_model``/``text_model``/``decoder``/``model``/
-        ``transformer``/``gpt``) and the common layer-list names
-        (``layers``/``h``/``blocks``/``block``/``layer``) without forcing
-        every wrapper to add a model-specific branch.
-
-        Returns:
-            int: The number of decoder layers found, or ``0`` when no
-            recognised stack is present (in which case callers should fall
-            back to creating the task head outside any stage context).
-        """
+        """Return decoder stack length for final-stage PP placement, or ``0`` if unknown."""
         candidates = [self.base_model]
         for owner in list(candidates):
             for attr_name in ("language_model", "text_model", "decoder", "model", "transformer", "gpt"):
@@ -412,26 +318,7 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         return 0
 
     def _create_task_head_on_last_stage(self, factory: Callable[[], Any]) -> Any:
-        """Create a task head on the decoder's final pipeline-parallel stage.
-
-        When pipeline parallelism is active, task heads (``lm_head``,
-        ``classifier``, etc.) should live on the same PP stage as the final
-        decoder layer so that the head's parameters and the hidden states it
-        consumes are already co-located. This helper probes the decoder stack
-        for its layer count, opens an :meth:`assign_layer_stage` context for
-        the last stage, and invokes ``factory`` inside it. When no decoder
-        stack is found (rare or non-PP setups), ``factory`` is invoked
-        directly without a stage context.
-
-        Args:
-            factory: Zero-arg callable that constructs and returns the task
-                head module. Typically a closure over the head class and its
-                hyperparameters.
-
-        Returns:
-            The task head module returned by ``factory``, built under the
-            final stage's mesh context when applicable.
-        """
+        """Construct a task head via ``factory`` inside the decoder's final PP stage context."""
         stage_total = self._base_model_layer_count_for_head()
         if stage_total:
             with self.assign_layer_stage(stage_total - 1, total_layers=stage_total):
@@ -440,53 +327,11 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
 
     @property
     def base_model(self) -> ModelT:
-        """Access the base model via the configured attribute name.
-
-        This property provides a consistent way to access the underlying
-        transformer model regardless of what attribute name was used
-        during initialization (e.g., "model", "transformer", "bert").
-
-        Returns:
-            ModelT: The base model instance that was either passed to
-                __init__ or instantiated from base_model_class.
-
-        Example:
-            ```python
-            # Access base model for direct operations
-            hidden_states = module.base_model(input_ids)
-
-            # Get embedding layer
-            embeddings = module.base_model.get_embedding()
-            ```
-        """
+        """Access the wrapped base model via ``self._base_model_name``."""
         return getattr(self, self._base_model_name)
 
     def apply_logit_cap(self, logits):
-        """Apply logit capping if configured.
-
-        Logit capping clips output logits to a specified range to prevent
-        extreme values that can cause numerical instability during training
-        or lead to overconfident predictions.
-
-        Args:
-            logits: Input logits tensor of any shape, typically
-                (batch_size, sequence_length, vocab_size) for language models.
-
-        Returns:
-            Logits tensor with values clipped to [-cap, cap] if logit capping
-            is enabled, otherwise returns the input unchanged.
-
-        Example:
-            ```python
-            # In forward pass
-            raw_logits = self.lm_head(hidden_states)
-            capped_logits = self.apply_logit_cap(raw_logits)
-            # capped_logits are now in range [-logit_cap, logit_cap]
-            ```
-
-        Note:
-            This method is a no-op if logit_cap was not set during initialization.
-        """
+        """Apply symmetric logit clipping if configured, otherwise return ``logits`` unchanged."""
         if self._logit_cap_feature is not None:
             return self._logit_cap_feature.apply(logits)
         return logits
@@ -631,34 +476,54 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
 
         return _clip
 
+    def _resolve_logit_scale(self, logit_scale_attr: str | None = None) -> float | None:
+        """Resolve an optional scalar logit multiplier from the instance or config.
+
+        Checks the live instance attribute before falling back to ``self.config`` so
+        subclasses or test doubles that set ``self.logit_scale`` directly work without
+        requiring a full config object. Returns ``None`` when no scale is configured or
+        when the scale is unity (``1.0``).
+        """
+        attr = logit_scale_attr if logit_scale_attr is not None else getattr(self, "_logit_scale_attr", None)
+        if attr is None:
+            return None
+        raw = getattr(self, attr, None)
+        if raw is None:
+            raw = getattr(getattr(self, "config", None), attr, None)
+        if raw is None or raw == 1.0:
+            return None
+        return float(raw)
+
+    def _build_lm_logit_postprocess(self, *, logit_scale_attr: str | None = None) -> Callable[[Array], Array] | None:
+        """Compose base clipping, optional scalar scaling, and optional tanh soft-capping."""
+        post = self.get_base_lm_logit_postprocess()
+        scale = BaseTaskModule._resolve_logit_scale(self, logit_scale_attr)
+        if scale is not None:
+            post = make_scaled_logit_postprocess(scale, clip_fn=post)
+        if getattr(self, "_use_final_logit_softcapping", False):
+            post = make_softcap_logit_postprocess(
+                resolve_final_logit_softcapping(getattr(self, "config", None)),
+                clip_fn=post,
+            )
+        return post
+
     def get_lm_logit_postprocess(self) -> Callable[[Array], Array] | None:
         """Capture the complete post-projection transform for split LM heads.
 
         The ordinary task head projects first and then applies
-        :meth:`apply_logit_cap` (plus optional ``final_logit_softcapping`` when
-        the subclass opts in via ``_use_final_logit_softcapping = True``) in
+        :meth:`apply_logit_cap`, optional scalar logit scaling (when
+        ``_logit_scale_attr`` is set), and optional ``final_logit_softcapping``
+        (when ``_use_final_logit_softcapping = True``) in
         :meth:`compute_lm_logits`. This hook reproduces that stage, including
         existing custom overrides. The standard clipping implementation captures
         only the scalar cap. ``None`` explicitly declares an identity transform,
         not permission for a caller to infer transformations from configuration
         attributes.
 
-        Subclasses adding transformations in ``apply_lm_head`` or
-        ``compute_lm_logits`` must override this hook with their complete
-        ordered transform, composing :meth:`get_base_lm_logit_postprocess`
-        where their full-logit path applies base clipping. Such callables
-        must capture only scalar settings or parameter-free components.
-
         Returns:
             A pure logits-to-logits callable, or ``None`` for identity.
         """
-        clip_fn = self.get_base_lm_logit_postprocess()
-        if not getattr(self, "_use_final_logit_softcapping", False):
-            return clip_fn
-        return make_softcap_logit_postprocess(
-            resolve_final_logit_softcapping(getattr(self, "config", None)),
-            clip_fn=clip_fn,
-        )
+        return BaseTaskModule._build_lm_logit_postprocess(self)
 
     def make_lm_head_fn(self, vocab_shard_stage: int | None = None) -> Callable[[Array], Array]:
         """Trace-safe LM-head projection with logit post-processing.
@@ -692,32 +557,7 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         return _project
 
     def _resolve_lmhead_chunksize(self, seq_len: int | None = None) -> int | None:
-        """Resolve the configured LM-head token chunk size for the current input.
-
-        Reads ``config.lmhead_chunksize`` and applies validation and clamping
-        logic to produce a usable chunk size value. The chunk size controls how
-        many tokens are projected through the LM head at once, which is useful
-        for reducing peak memory when the vocabulary is large.
-
-        The resolution rules are:
-        1. If ``config.lmhead_chunksize`` is ``None``, chunking is disabled
-           and ``None`` is returned.
-        2. If the configured value is ``<= 0``, chunking is disabled and
-           ``None`` is returned.
-        3. If ``seq_len`` is provided, the chunk size is clamped to
-           ``[1, seq_len]`` so it never exceeds the actual sequence length.
-        4. Otherwise, the raw (positive) chunk size is returned as-is.
-
-        Args:
-            seq_len: The sequence length of the current input. When provided,
-                the returned chunk size will be clamped to at most this value.
-                Pass ``None`` when the sequence length is unknown or not
-                applicable (e.g., for non-3D inputs).
-
-        Returns:
-            The resolved chunk size as a positive integer, or ``None`` if
-            chunking is not configured or has been disabled (value <= 0).
-        """
+        """Return positive ``config.lmhead_chunksize`` clamped to ``seq_len``, or ``None`` if disabled."""
 
         chunk_size = self.config.lmhead_chunksize
         if chunk_size is None:
@@ -730,23 +570,7 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         return max(1, min(chunk_size, int(seq_len)))
 
     def prepare_lm_head_inputs(self, hidden_states: Array) -> Array:
-        """Apply the shared pre-LM-head hidden-state transform.
-
-        Resolves the configured ``HiddenStateSharding`` partitioning so the
-        hidden states arrive at the LM head with the correct sharding for
-        tensor-parallel vocab projection. Under MPMD pipeline parallelism
-        (``pp > 1``), stage-local sharding is already authoritative so the
-        global sharding constraint is skipped. Subclasses may override to
-        insert additional pre-projection ops (e.g., final norm) before the head.
-
-        Args:
-            hidden_states: Hidden states with shape
-                ``(batch_size, sequence_length, hidden_size)``.
-
-        Returns:
-            Array: ``hidden_states`` with logical sharding applied when not
-            running under MPMD; same shape as the input.
-        """
+        """Apply ``HiddenStateSharding`` before the LM head (no-op under MPMD ``pp > 1``)."""
         mesh = getattr(self.config, "_hidden_mesh", None)
         if mesh is None:
             mesh = getattr(self.config, "mesh", None)
@@ -768,25 +592,7 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         )
 
     def _constrain_lm_logits(self, logits: Array) -> Array:
-        """Apply logical-axis sharding constraints to full-rank LM logits.
-
-        Routes the logits tensor through ``apply_logical_sharding`` with
-        ``(BATCH, LENGTH, VOCAB)`` axes so that the produced logits respect
-        the configured partition rules (e.g., vocab-parallel sharding) before
-        being returned to the caller. Non-3-D inputs are passed through
-        unchanged because the chunked LM-head path may produce auxiliary
-        shapes (e.g., per-chunk accumulators) where the standard axis mapping
-        does not apply.
-
-        Args:
-            logits: Logits tensor. Expected shape is
-                ``(batch_size, sequence_length, vocab_size)``; any other rank
-                is returned unchanged.
-
-        Returns:
-            Array: The same logits with logical-axis sharding applied when
-            ``logits.ndim == 3``, otherwise the input unchanged.
-        """
+        """Apply ``(BATCH, LENGTH, VOCAB)`` logical sharding to 3-D LM logits."""
         if logits.ndim != 3:
             return logits
         return cast(
@@ -800,39 +606,9 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         )
 
     def compute_lm_logits(self, hidden_states: Array) -> Array:
-        """Project hidden states to vocabulary logits, optionally chunking across tokens.
+        """Project hidden states to vocabulary logits (optionally token-chunked via ``lmhead_chunksize``)."""
 
-        When ``lmhead_chunksize`` is configured on the model config, the
-        sequence/token dimension is split into fixed-size chunks and each
-        chunk is projected through the LM head independently. This avoids
-        materializing the full ``[batch, seq_len, vocab_size]`` logit tensor
-        at once, significantly reducing peak memory for long sequences or
-        large vocabularies.
-
-        Chunked projection is implemented with ``jax.checkpoint`` per chunk
-        (so activations are recomputed during the backward pass rather than
-        stored) and ``jax.lax.fori_loop`` to iterate over chunks without
-        unrolling the loop in the XLA computation graph.
-
-        If the hidden states are not 3-D, if chunking is not configured, or
-        if the sequence length is already within a single chunk, the
-        projection falls back to a single unchunked call.
-
-        Padding is applied when the sequence length is not evenly divisible
-        by the chunk size; the extra positions are sliced off before
-        returning.
-
-        Args:
-            hidden_states: Model hidden states to project. Expected shape is
-                ``(batch_size, seq_len, hidden_dim)`` for the chunked path.
-                Non-3-D inputs bypass chunking and are projected directly.
-
-        Returns:
-            Logit tensor of shape ``(batch_size, seq_len, vocab_size)`` (or
-            matching the input rank when chunking is bypassed), with logit
-            capping applied if configured.
-        """
-
+        scale = BaseTaskModule._resolve_logit_scale(self)
         softcap = (
             resolve_final_logit_softcapping(getattr(self, "config", None))
             if getattr(self, "_use_final_logit_softcapping", False)
@@ -842,6 +618,8 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         if chunk_size is None or hidden_states.ndim != 3 or hidden_states.shape[1] <= chunk_size:
             logits = checkpoint_name(self.apply_lm_head(hidden_states), "lm_head_output")
             logits = self.apply_logit_cap(logits)
+            if scale is not None:
+                logits = logits * scale
             if softcap:
                 logits = apply_logit_softcapping(logits, softcap)
             return self._constrain_lm_logits(logits)
@@ -858,6 +636,8 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
             """Project a single chunk of hidden states through the LM head with logit capping."""
             logits = checkpoint_name(self.apply_lm_head(chunk_hidden_states), "lm_head_output")
             logits = self.apply_logit_cap(logits)
+            if scale is not None:
+                logits = logits * scale
             if softcap:
                 logits = apply_logit_softcapping(logits, softcap)
             return self._constrain_lm_logits(logits)
@@ -887,34 +667,7 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         return self._constrain_lm_logits(logits)
 
     def compute_router_aux_loss(self, outputs, attention_mask=None) -> Any:
-        """Compute router auxiliary loss for MoE models if configured.
-
-        For Mixture-of-Experts (MoE) models, this method computes an auxiliary
-        loss that encourages balanced utilization across experts. This prevents
-        the router from collapsing to always select the same few experts.
-
-        Args:
-            outputs: Model outputs containing per-layer ``all_router_losses``
-                or raw ``router_logits`` from which to compute load balancing.
-            attention_mask: Optional mask excluding padding from router-logit loss.
-
-        Returns:
-            The weighted sum of router losses multiplied by router_aux_loss_coef,
-            or None if MoE auxiliary loss is not configured or no router losses
-            are available in the outputs.
-
-        Example:
-            ```python
-            outputs = self.base_model(input_ids)
-            aux_loss = self.compute_router_aux_loss(outputs)
-            if aux_loss is not None:
-                total_loss = lm_loss + aux_loss
-            ```
-
-        Note:
-            This method is a no-op if router_aux_loss_coef was not set
-            during initialization or if the model is not an MoE model.
-        """
+        """Compute weighted MoE router load-balancing auxiliary loss if configured."""
         if self._router_aux_loss_feature is None:
             return None
 
@@ -996,142 +749,30 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         return indexer if router is None else router + indexer
 
     def pool_sequence(self, hidden_states, input_ids=None, attention_mask=None):
-        """Pool sequence of hidden states to a single vector.
-
-        Reduces a sequence of hidden state vectors to a single vector
-        representation, which is required for sequence-level tasks like
-        classification.
-
-        Args:
-            hidden_states: Tensor of shape (batch_size, sequence_length, hidden_dim)
-                containing the hidden states for each token position.
-            input_ids: Optional tensor of shape (batch_size, sequence_length)
-                containing input token IDs. Required for "last" pooling strategy
-                when attention_mask is not provided, to find non-padding positions.
-            attention_mask: Optional tensor of shape (batch_size, sequence_length)
-                indicating valid (1) vs padding (0) positions. Preferred over
-                input_ids for finding sequence lengths.
-
-        Returns:
-            Tensor of shape (batch_size, hidden_dim) containing the pooled
-            representation for each sequence in the batch.
-
-        Raises:
-            ValueError: If using "last" pooling strategy without input_ids
-                or attention_mask.
-
-        Example:
-            ```python
-            # Pool for classification
-            hidden_states = outputs.last_hidden_state
-            pooled = self.pool_sequence(hidden_states, input_ids=input_ids)
-            logits = self.classifier(pooled)
-            ```
-
-        Note:
-            The pooling strategy is configured during initialization via
-            the pooling_strategy parameter.
-        """
-        return self._pooling_feature.pool(hidden_states, input_ids, attention_mask=attention_mask)
+        """Pool ``hidden_states`` along the sequence axis using the configured strategy."""
+        pooling = getattr(self, "_pooling_feature", None)
+        if pooling is None:
+            return hidden_states[:, -1]
+        return pooling.pool(hidden_states, input_ids, attention_mask=attention_mask)
 
     @abstractmethod
     def forward(self, *args, **kwargs):
-        """Forward pass through the module.
-
-        This method must be implemented by subclasses to define the specific
-        task logic (e.g., language modeling, classification, etc.).
-
-        The signature varies by task type but typically includes:
-            - input_ids: Input token IDs
-            - attention_mask: Attention mask
-            - position_ids: Position IDs
-            - past_key_values: KV cache for generation
-            - output_attentions: Whether to return attention weights
-            - output_hidden_states: Whether to return all hidden states
-
-        Returns:
-            A task-specific output dataclass (e.g., CausalLMOutput,
-            SequenceClassifierOutput, etc.).
-
-        Raises:
-            NotImplementedError: Always raised in base class. Subclasses
-                must provide implementation.
-        """
+        """Forward pass through the task module (implemented by subclasses)."""
         raise NotImplementedError
 
     def get_encoder(self):
-        """Return the encoder part of the model's architecture.
-
-        For encoder-decoder models (like T5, BART), this returns the encoder
-        component. For decoder-only models (like GPT, LLaMA), this raises
-        NotImplementedError.
-
-        Returns:
-            The encoder module for encoder-decoder architectures.
-
-        Raises:
-            NotImplementedError: For decoder-only models that don't have
-                a separate encoder component.
-        """
+        """Return the encoder component, or raise NotImplementedError for decoder-only models."""
         raise NotImplementedError("This is a decoder-only model and does not have an encoder.")
 
     def get_decoder(self):
-        """Return the decoder part of the model's architecture.
-
-        For both encoder-decoder and decoder-only models, this returns the
-        decoder component that generates output sequences.
-
-        Returns:
-            The decoder module from the base model.
-        """
+        """Return the decoder component from ``self.base_model``."""
         return self.base_model.get_decoder()
 
     @abstractmethod
     def get_task_head(self):
-        """Return the task-specific output head.
-
-        Each task type has a specific head that transforms hidden states
-        into task-appropriate outputs:
-            - CausalLM: lm_head (projects to vocabulary)
-            - Classification: classifier/score (projects to num_labels)
-            - QA: qa_outputs (projects to start/end logits)
-
-        Returns:
-            The task-specific head module (typically a Linear layer).
-
-        Raises:
-            NotImplementedError: Always raised in base class. Subclasses
-                must provide implementation.
-
-        Example:
-            ```python
-            # In CausalLM
-            def get_task_head(self):
-                return self.lm_head
-
-            # In SequenceClassification
-            def get_task_head(self):
-                return self.score
-            ```
-        """
+        """Return the task-specific output head module."""
         raise NotImplementedError
 
     def get_embedding(self):
-        """Return the input embedding layer of the model.
-
-        The embedding layer converts token IDs to dense vectors. This is
-        needed for operations like weight tying (sharing embeddings with
-        the output projection).
-
-        Returns:
-            The embedding module from the base model, typically containing
-            an embedding matrix of shape (vocab_size, hidden_size).
-
-        Example:
-            ```python
-            embedding = module.get_embedding()
-            if tie_embeddings:
-                lm_head.weight = embedding.weight.T
-            ```
-        """
+        """Return the input embedding layer from ``self.base_model``."""
         return self.base_model.get_embedding()

@@ -30,7 +30,7 @@ from easydel.data.core.protocols import ShardedDataSource, ShardInfo
 
 from .auto import AutoEnvironment
 from .harnesses import HarnessPreset
-from .runtime import ContainerConfig, KiriRuntime, SandboxPool
+from .runtime import ContainerConfig, KiriRuntime, SandboxInfraError, SandboxPool
 
 
 @dataclasses.dataclass(frozen=True)
@@ -47,11 +47,8 @@ class TaskSanityReport:
 class TaskVerificationGate:
     """Two-phase sanity gate ensuring synthesized tasks are neither trivial nor broken.
 
-    1. **Triviality check**: Runs ``baseline_action`` (default empty/no-op) in an
-       isolated environment; rejects if reward ``>= pass_threshold``.
-    2. **Solvability check**: Runs the task's ``reference_solution`` (or
-       ``reference_actions`` sequence for multi-turn tasks); rejects if reward
-       ``< pass_threshold`` or if an infrastructure ``env_error`` occurs.
+    1. **Triviality check**: baseline/no-op action must score ``< pass_threshold``.
+    2. **Solvability check**: ``reference_solution``/``reference_actions`` must score ``>= pass_threshold``.
     """
 
     def __init__(
@@ -70,7 +67,6 @@ class TaskVerificationGate:
         self._container_config = container_config
         self._pass_threshold = float(pass_threshold)
         self._baseline_action = baseline_action
-
         self._lock = threading.Lock()
         self._stats = {
             "checked": 0,
@@ -89,6 +85,58 @@ class TaskVerificationGate:
         with self._lock:
             self._stats[key] += 1
 
+    def _run_phase(
+        self,
+        task: collections.abc.Mapping[str, tp.Any],
+        actions: list[str] | None,
+        *,
+        step_err_label: str,
+        baseline_reward: float | None = None,
+    ) -> tuple[float | None, TaskSanityReport | None]:
+        env = AutoEnvironment.from_task(
+            task,
+            environment=None if self._environment == "auto" else self._environment,
+            runtime=self._runtime,
+            backend=self._backend,
+            container_config=self._container_config,
+        )
+        try:
+            r0 = env.reset()
+            if r0.info.get("env_error"):
+                self._inc("rejected_infra_error")
+                return None, TaskSanityReport(
+                    accepted=False,
+                    reason=str(r0.info.get("env_error_message", "reset env_error")),
+                    baseline_reward=baseline_reward,
+                    env_error=True,
+                )
+            if actions is None:
+                act = self._baseline_action
+                if act is None:
+                    from .code_judge import CodeJudgeEnvironment
+
+                    act = "```python\npass\n```" if isinstance(env, CodeJudgeEnvironment) else ""
+                run_actions = [act]
+            else:
+                run_actions = actions
+            total = 0.0
+            for act in run_actions:
+                step_res = env.step(act)
+                if step_res.info.get("env_error"):
+                    self._inc("rejected_infra_error")
+                    return None, TaskSanityReport(
+                        accepted=False,
+                        reason=str(step_res.info.get("env_error_message", step_err_label)),
+                        baseline_reward=baseline_reward,
+                        env_error=True,
+                    )
+                total += float(step_res.reward)
+                if step_res.terminated or step_res.truncated:
+                    break
+            return total, None
+        finally:
+            env.close()
+
     def verify(self, task: collections.abc.Mapping[str, tp.Any]) -> TaskSanityReport:
         """Validate ``task`` against baseline failure and reference solution success."""
         self._inc("checked")
@@ -98,112 +146,50 @@ class TaskVerificationGate:
             self._inc("rejected_missing_reference")
             return TaskSanityReport(accepted=False, reason="missing reference_solution or reference_actions")
 
-        # Phase 1: Baseline / empty action must NOT pass.
-        env_base = AutoEnvironment.from_task(
-            task,
-            environment=None if self._environment == "auto" else self._environment,
-            runtime=self._runtime,
-            backend=self._backend,
-            container_config=self._container_config,
-        )
-        try:
-            r0 = env_base.reset()
-            if r0.info.get("env_error"):
-                self._inc("rejected_infra_error")
-                return TaskSanityReport(
-                    accepted=False,
-                    reason=str(r0.info.get("env_error_message", "reset env_error")),
-                    env_error=True,
-                )
-            baseline_act = self._baseline_action
-            if baseline_act is None:
-                from .code_judge import CodeJudgeEnvironment
+        base_reward, err = self._run_phase(task, None, step_err_label="baseline env_error")
+        if err is not None:
+            return err
+        assert base_reward is not None
+        if base_reward >= self._pass_threshold:
+            self._inc("rejected_trivial")
+            return TaskSanityReport(
+                accepted=False,
+                reason=f"trivial task: baseline scored {base_reward}",
+                baseline_reward=base_reward,
+            )
 
-                baseline_act = "```python\npass\n```" if isinstance(env_base, CodeJudgeEnvironment) else ""
-            base_step = env_base.step(baseline_act)
-            if base_step.info.get("env_error"):
-                self._inc("rejected_infra_error")
-                return TaskSanityReport(
-                    accepted=False,
-                    reason=str(base_step.info.get("env_error_message", "baseline env_error")),
-                    env_error=True,
-                )
-            base_reward = float(base_step.reward)
-            if base_reward >= self._pass_threshold:
-                self._inc("rejected_trivial")
-                return TaskSanityReport(
-                    accepted=False,
-                    reason=f"trivial task: baseline scored {base_reward}",
-                    baseline_reward=base_reward,
-                )
-        finally:
-            env_base.close()
-
-        # Phase 2: Reference solution / multi-turn action sequence MUST pass.
         if isinstance(ref_actions, str):
-            actions: list[str] = [ref_actions]
+            actions = [ref_actions]
         elif isinstance(ref_actions, (list, tuple)):
             actions = [str(a) for a in ref_actions]
         else:
             actions = [str(ref_solution)]
-        env_ref = AutoEnvironment.from_task(
-            task,
-            environment=None if self._environment == "auto" else self._environment,
-            runtime=self._runtime,
-            backend=self._backend,
-            container_config=self._container_config,
+
+        ref_reward, err = self._run_phase(
+            task, actions, step_err_label="reference env_error", baseline_reward=base_reward
         )
-        try:
-            r1 = env_ref.reset()
-            if r1.info.get("env_error"):
-                self._inc("rejected_infra_error")
-                return TaskSanityReport(
-                    accepted=False,
-                    reason=str(r1.info.get("env_error_message", "reset env_error")),
-                    baseline_reward=base_reward,
-                    env_error=True,
-                )
-            total_reward = 0.0
-            for act in actions:
-                step_res = env_ref.step(act)
-                if step_res.info.get("env_error"):
-                    self._inc("rejected_infra_error")
-                    return TaskSanityReport(
-                        accepted=False,
-                        reason=str(step_res.info.get("env_error_message", "reference env_error")),
-                        baseline_reward=base_reward,
-                        env_error=True,
-                    )
-                total_reward += float(step_res.reward)
-                if step_res.terminated or step_res.truncated:
-                    break
-            if total_reward < self._pass_threshold:
-                self._inc("rejected_unsolvable")
-                return TaskSanityReport(
-                    accepted=False,
-                    reason=f"reference solution scored {total_reward} < {self._pass_threshold}",
-                    baseline_reward=base_reward,
-                    reference_reward=total_reward,
-                )
-            self._inc("accepted")
+        if err is not None:
+            return err
+        assert ref_reward is not None
+        if ref_reward < self._pass_threshold:
+            self._inc("rejected_unsolvable")
             return TaskSanityReport(
-                accepted=True,
-                reason="ok",
+                accepted=False,
+                reason=f"reference solution scored {ref_reward} < {self._pass_threshold}",
                 baseline_reward=base_reward,
-                reference_reward=total_reward,
+                reference_reward=ref_reward,
             )
-        finally:
-            env_ref.close()
+        self._inc("accepted")
+        return TaskSanityReport(
+            accepted=True,
+            reason="ok",
+            baseline_reward=base_reward,
+            reference_reward=ref_reward,
+        )
 
 
 class DifficultyTracker:
-    """Thread-safe rolling ``pass@k`` tracker for online curriculum & filtering.
-
-    Tracks per-task solve rates over the most recent ``window_size`` rollouts.
-    Tasks whose solve rate reaches ``max_solve_rate`` (e.g. ``1.0``) are retired
-    from active RL sampling, while tasks in ``(min_solve_rate, max_solve_rate)``
-    deliver maximum group-relative advantage variance.
-    """
+    """Thread-safe rolling ``pass@k`` tracker for online curriculum and filtering."""
 
     def __init__(
         self,
@@ -215,9 +201,7 @@ class DifficultyTracker:
     ):
         if window_size <= 0:
             raise ValueError("window_size must be positive.")
-        min_r = float(min_solve_rate)
-        max_r = float(max_solve_rate)
-        thresh = float(pass_threshold)
+        min_r, max_r, thresh = float(min_solve_rate), float(max_solve_rate), float(pass_threshold)
         if not (math.isfinite(min_r) and math.isfinite(max_r) and 0.0 <= min_r <= max_r <= 1.0):
             raise ValueError("Solve-rate bounds must satisfy 0 <= min_solve_rate <= max_solve_rate <= 1.")
         if not math.isfinite(thresh):
@@ -230,24 +214,12 @@ class DifficultyTracker:
         self._history: dict[str, collections.deque[float]] = {}
 
     def record(self, task_id: str, rewards: collections.abc.Sequence[float | None]) -> float:
-        """Record rollout rewards for ``task_id`` and return its updated rolling pass rate.
-
-        ``None`` and non-finite entries (unscorable samples) are ignored.
-        """
-        valid: list[float] = []
-        for r in rewards:
-            if r is None:
-                continue
-            val = float(r)
-            if math.isfinite(val):
-                valid.append(val)
+        """Record rollout rewards for ``task_id`` and return its updated rolling pass rate."""
+        valid = [val for r in rewards if r is not None and math.isfinite(val := float(r))]
         if not valid:
             return self.solve_rate(task_id) or 0.0
         with self._lock:
-            buf = self._history.get(task_id)
-            if buf is None:
-                buf = collections.deque(maxlen=self._window_size)
-                self._history[task_id] = buf
+            buf = self._history.setdefault(task_id, collections.deque(maxlen=self._window_size))
             for val in valid:
                 buf.append(1.0 if val >= self._pass_threshold else 0.0)
             return sum(buf) / len(buf)
@@ -255,51 +227,31 @@ class DifficultyTracker:
     def solve_rate(self, task_id: str) -> float | None:
         with self._lock:
             buf = self._history.get(task_id)
-            if not buf:
-                return None
-            return sum(buf) / len(buf)
+            return sum(buf) / len(buf) if buf else None
 
     def is_admissible(self, task_id: str, *, strict_band: bool = False) -> bool:
-        """Return whether ``task_id`` should be sampled for RL.
-
-        Unseen tasks are always admissible. Once observed, tasks with solve rate
-        ``>= max_solve_rate`` (when ``max_solve_rate == 1.0``) are retired. When
-        ``strict_band=True``, requires ``min_solve_rate < rate < max_solve_rate``.
-        """
+        """Return whether ``task_id`` should be sampled for RL (unseen tasks are always admissible)."""
         rate = self.solve_rate(task_id)
         if rate is None:
             return True
-        if strict_band:
-            return self._min_rate < rate < self._max_rate
-        return rate < self._max_rate
+        return (self._min_rate < rate < self._max_rate) if strict_band else (rate < self._max_rate)
 
     def summary(self) -> dict[str, int | float]:
         with self._lock:
             rates = [sum(b) / len(b) for b in self._history.values() if b]
-            total = len(rates)
-            if total == 0:
+            if not rates:
                 return {"tracked_tasks": 0, "mastered": 0, "unsolved": 0, "active_band": 0}
-            mastered = sum(1 for r in rates if r >= self._max_rate)
-            unsolved = sum(1 for r in rates if r <= self._min_rate)
-            active = sum(1 for r in rates if self._min_rate < r < self._max_rate)
             return {
-                "tracked_tasks": total,
-                "mastered": mastered,
-                "unsolved": unsolved,
-                "active_band": active,
+                "tracked_tasks": len(rates),
+                "mastered": sum(1 for r in rates if r >= self._max_rate),
+                "unsolved": sum(1 for r in rates if r <= self._min_rate),
+                "active_band": sum(1 for r in rates if self._min_rate < r < self._max_rate),
                 "mean_solve_rate": sum(rates) / len(rates),
             }
 
 
 class SyntheticTaskStream(ShardedDataSource[dict[str, tp.Any]]):
-    """Streaming ``ShardedDataSource`` that synthesizes and sandbox-verifies tasks on the fly.
-
-    Compatible with :func:`easydel.data.block_mixture_interleave`, Hugging Face
-    trainer dataloaders, and direct iteration. Background worker threads call
-    ``generator_fn(seed)``, optionally validate each task through
-    :class:`TaskVerificationGate`, and enqueue verified rows into a bounded
-    buffer so the TPU/GPU learner never stalls waiting on task generation.
-    """
+    """Streaming ``ShardedDataSource`` that synthesizes and sandbox-verifies tasks on the fly."""
 
     def __init__(
         self,
@@ -316,23 +268,7 @@ class SyntheticTaskStream(ShardedDataSource[dict[str, tp.Any]]):
         generator_backoff: float = 0.05,
         generator_backoff_max: float = 2.0,
     ):
-        """Create the stream.
-
-        Args:
-            generator_fn: ``seed -> task`` callable (``None`` skips the seed).
-            verification_gate: Optional two-phase sanity gate applied to each task.
-            difficulty_tracker: Optional tracker; retired tasks are skipped.
-            num_workers: Background producer threads.
-            buffer_size: Maximum buffered verified tasks.
-            max_tasks: Optional cap on tasks yielded per iteration.
-            base_seed: First seed handed to ``generator_fn``.
-            strip_reference: Remove ``reference_solution``/``reference_actions`` before yielding.
-            max_consecutive_generator_failures: Consecutive ``generator_fn`` exceptions (across workers) after
-                which the stream stops and re-raises the last exception from :meth:`next_task` / iteration. The
-                same threshold applies separately to consecutive ``verification_gate.verify`` exceptions.
-            generator_backoff: Initial sleep after a ``generator_fn`` exception; doubles per consecutive failure.
-            generator_backoff_max: Cap on the back-off sleep.
-        """
+        """Initialize the background synthesis stream with optional verification gate and curriculum tracker."""
         if num_workers <= 0:
             raise ValueError("num_workers must be positive.")
         if buffer_size <= 0:
@@ -388,7 +324,6 @@ class SyntheticTaskStream(ShardedDataSource[dict[str, tp.Any]]):
         with self._lifecycle_lock:
             if self._started:
                 return self._stop
-            # Allocate a fresh Event per start so workers from a previous closed executor stay permanently stopped.
             stop_event = threading.Event()
             self._stop = stop_event
             with self._failure_lock:
@@ -406,36 +341,13 @@ class SyntheticTaskStream(ShardedDataSource[dict[str, tp.Any]]):
             self._started = True
             return stop_event
 
-    def _record_generator_failure(self, exc: BaseException, stop_event: threading.Event) -> float:
-        """Record a ``generator_fn`` failure and return the back-off delay before the next attempt.
-
-        Failures are counted across all workers; after ``max_consecutive_generator_failures`` in a row the
-        stream stops and keeps ``exc`` as its fatal error.
-        """
+    def _record_failure(self, counter_attr: str, exc: BaseException, stop_event: threading.Event) -> float:
         with self._failure_lock:
             if stop_event.is_set():
                 return 0.0
-            self._consecutive_generator_failures += 1
+            count = getattr(self, counter_attr) + 1
+            setattr(self, counter_attr, count)
             self._last_generator_error = exc
-            count = self._consecutive_generator_failures
-            if count >= self._max_generator_failures:
-                if self._fatal_error is None:
-                    self._fatal_error = exc
-                stop_event.set()
-        return min(self._backoff_max, self._backoff_base * (2.0 ** (count - 1)))
-
-    def _record_gate_failure(self, exc: BaseException, stop_event: threading.Event) -> float:
-        """Record a ``verification_gate.verify`` exception and return the back-off delay before the next task.
-
-        Uses the same consecutive-failure threshold as generator failures; any gate verdict (accepted or not)
-        resets the count. Only once the threshold is reached does the stream stop with ``exc`` as its fatal error.
-        """
-        with self._failure_lock:
-            if stop_event.is_set():
-                return 0.0
-            self._consecutive_gate_failures += 1
-            self._last_generator_error = exc
-            count = self._consecutive_gate_failures
             if count >= self._max_generator_failures:
                 if self._fatal_error is None:
                     self._fatal_error = exc
@@ -448,8 +360,7 @@ class SyntheticTaskStream(ShardedDataSource[dict[str, tp.Any]]):
             try:
                 raw = self._generator_fn(seed)
             except Exception as exc:
-                delay = self._record_generator_failure(exc, stop_event)
-                if stop_event.wait(delay):
+                if stop_event.wait(self._record_failure("_consecutive_generator_failures", exc, stop_event)):
                     return
                 continue
             if stop_event.is_set():
@@ -469,34 +380,26 @@ class SyntheticTaskStream(ShardedDataSource[dict[str, tp.Any]]):
                 try:
                     report = self._gate.verify(task)
                 except Exception as exc:
-                    # Transient gate failures are retried like generator failures; only a run of
-                    # ``max_consecutive_generator_failures`` stops the stream with ``exc`` as its fatal error.
-                    delay = self._record_gate_failure(exc, stop_event)
-                    if stop_event.wait(delay):
+                    if stop_event.wait(self._record_failure("_consecutive_gate_failures", exc, stop_event)):
                         return
                     continue
                 if stop_event.is_set():
                     return
                 with self._failure_lock:
                     self._consecutive_gate_failures = 0
-                if not report.accepted:
-                    if report.env_error:
-                        with self._failure_lock:
+                    if not report.accepted:
+                        if report.env_error:
                             if stop_event.is_set():
                                 return
                             self._consecutive_infra_failures += 1
                             if self._consecutive_infra_failures >= 8 and self._gate.stats().get("accepted", 0) == 0:
-                                from .runtime import SandboxInfraError
-
                                 if self._fatal_error is None:
                                     self._fatal_error = SandboxInfraError(report.reason)
                                 stop_event.set()
                                 return
-                    else:
-                        with self._failure_lock:
+                        else:
                             self._consecutive_infra_failures = 0
-                    continue
-                with self._failure_lock:
+                        continue
                     self._consecutive_infra_failures = 0
 
             if self._strip_reference:
@@ -541,9 +444,7 @@ class SyntheticTaskStream(ShardedDataSource[dict[str, tp.Any]]):
             raise KeyError(f"Unknown shard {shard_name!r}")
         stop_event = self._ensure_started()
         count = 0
-        while True:
-            if self._max_tasks is not None and count >= self._max_tasks:
-                break
+        while self._max_tasks is None or count < self._max_tasks:
             try:
                 item = self._queue.get(timeout=0.1)
             except queue.Empty:
@@ -565,10 +466,7 @@ class SyntheticTaskStream(ShardedDataSource[dict[str, tp.Any]]):
         return self.open_shard("synthetic_stream_0")
 
     def stats(self) -> dict[str, tp.Any]:
-        out: dict[str, tp.Any] = {
-            "emitted": self._emitted,
-            "buffered": self._queue.qsize(),
-        }
+        out: dict[str, tp.Any] = {"emitted": self._emitted, "buffered": self._queue.qsize()}
         if self._gate is not None:
             out["gate"] = self._gate.stats()
         if self._difficulty is not None:

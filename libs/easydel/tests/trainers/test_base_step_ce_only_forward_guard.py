@@ -31,16 +31,27 @@ pytestmark = pytest.mark.cpu_ok
 
 @pytest.mark.parametrize("model_type", [GemmaForCausalLM, Gemma2ForCausalLM, CohereForCausalLM])
 def test_reviewed_ce_only_forwards_are_eligible(model_type):
-    assert model_type.forward is not BaseCausalLMModule.forward
     assert _has_reviewed_ce_only_forward(model_type)
 
 
 def test_moe_and_unreviewed_subclasses_fail_closed():
-    class UnreviewedGemma(GemmaForCausalLM):
+    class ReviewedCustomForward(BaseCausalLMModule):
+        _ce_only_forward = True
+
+        def forward(self, *args, **kwargs):
+            raise NotImplementedError
+
+    class UnreviewedSubclassOfReviewed(ReviewedCustomForward):
         pass
 
+    class UnreviewedCustomGemma(GemmaForCausalLM):
+        def forward(self, *args, **kwargs):
+            raise NotImplementedError
+
+    assert _has_reviewed_ce_only_forward(ReviewedCustomForward)
     assert not _has_reviewed_ce_only_forward(MixtralForCausalLM)
-    assert not _has_reviewed_ce_only_forward(UnreviewedGemma)
+    assert not _has_reviewed_ce_only_forward(UnreviewedSubclassOfReviewed)
+    assert not _has_reviewed_ce_only_forward(UnreviewedCustomGemma)
 
 
 class _UnreviewedForward(BaseCausalLMModule):

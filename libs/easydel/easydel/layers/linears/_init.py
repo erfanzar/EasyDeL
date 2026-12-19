@@ -25,23 +25,11 @@ __all__ = ("rescaled_residual_init",)
 
 
 def rescaled_residual_init(num_layers: int):
-    """Kernel initializer for residual-branch output projections (``rescale_prenorm_residual``).
-
-    Mirrors the reference Mamba ``_init_weights``: ``kaiming_uniform(a=sqrt(5))`` (uniform in
-    ``[-1/sqrt(fan_in), 1/sqrt(fan_in)]``) divided by ``sqrt(num_layers)``, so the variance contributed by the
-    pre-norm residual stream does not grow with depth.
-
-    Args:
-        num_layers: Number of residual blocks (``config.num_hidden_layers``).
-
-    Returns:
-        An initializer ``(key, shape, dtype) -> Array`` for a ``(fan_in, fan_out)`` kernel.
-    """
+    """Residual-branch output projection initializer (``kaiming_uniform / sqrt(num_layers)``)."""
     scale = 1.0 / math.sqrt(num_layers)
 
     def init(key, shape, dtype=jnp.float32):
         bound = 1.0 / math.sqrt(shape[0])
-        weight = jax.random.uniform(key, shape, jnp.float32, -bound, bound)
-        return (weight * scale).astype(dtype)
+        return (jax.random.uniform(key, shape, jnp.float32, -bound, bound) * scale).astype(dtype)
 
     return init

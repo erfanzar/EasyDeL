@@ -14,6 +14,8 @@
 
 """Generic base modules for task-specific model wrappers."""
 
+from easydel.layers.attention._decoder_base import TransformerDecoderLayer
+
 # Protocol definitions
 # Factory functions
 from ._auto_mapper import (
@@ -32,6 +34,7 @@ from ._auto_mapper import (
 from ._base_task_module import (
     BaseTaskModule,
     apply_logit_softcapping,
+    make_scaled_logit_postprocess,
     make_softcap_logit_postprocess,
     resolve_final_logit_softcapping,
 )
@@ -67,6 +70,7 @@ from ._vlm_features import (
 # Task-specific base modules
 from .causal_lm_module import BaseCausalLMModule
 from .conditional_generation_module import BaseConditionalGenerationModule
+from .decoder_model import BaseDecoderModel
 from .embedding_module import BaseEmbeddingModule
 from .image_classification_module import BaseImageClassificationModule
 from .question_answering_module import BaseQuestionAnsweringModule
@@ -79,6 +83,7 @@ __all__ = [
     "AUTO_MODEL_FACTORY_REGISTRY",
     "BaseCausalLMModule",
     "BaseConditionalGenerationModule",
+    "BaseDecoderModel",
     "BaseEmbeddingModule",
     "BaseImageClassificationModule",
     "BaseModelProtocol",
@@ -97,6 +102,7 @@ __all__ = [
     "RouterAuxLossFeature",
     "SequenceLengthPoolingFeature",
     "TieEmbeddingsFeature",
+    "TransformerDecoderLayer",
     "VideoProcessingFeature",
     "VisionEncoderFeature",
     "VisionLanguageProtocol",
@@ -112,6 +118,7 @@ __all__ = [
     "create_token_classification_class",
     "flatten_mrope_position_ids_for_text",
     "has_concrete_no_tokens",
+    "make_scaled_logit_postprocess",
     "make_softcap_logit_postprocess",
     "mrope_position_ids_from_mm_token_types",
     "pixel_unshuffle_grid",

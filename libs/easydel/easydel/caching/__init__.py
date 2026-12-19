@@ -12,57 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Caching systems for efficient inference.
-
-Provides various caching mechanisms for different model architectures
-to optimize memory usage and computation during inference.
-
-Cache Types:
-    TransformerCache: Standard KV-cache for transformer models
-    RaggedPagesCache: Paged cache for efficient memory management
-    RecurrentCache: Unified cache for state-space and linear attention models
-        (Mamba, Mamba2, GatedDeltaNet, RWKV, RetNet)
-    HybridCache: Cache for hybrid models mixing attention types (e.g., Qwen3Next)
-    KDACache: Cache for KDA (Key-Driven Attention) models
-
-Key Features:
-    - Memory-efficient caching strategies
-    - Support for various attention patterns
-    - Page-based memory management
-    - Sliding window and local attention support
-    - Unified recurrent/linear cache for state-space models
-    - Hybrid caching for mixed-attention architectures
-
-Example:
-    >>> from easydel.caching import TransformerCache
-    >>> # Create a transformer cache
-    >>> cache = TransformerCache.init(
-    ...     batch_size=2,
-    ...     max_length=1024,
-    ...     num_heads=16,
-    ...     head_dim=64,
-    ...     dtype=jnp.bfloat16
-    ... )
-    >>> # Update cache with new key-value pairs
-    >>> cache = cache.update(keys, values, positions)
-
-    >>> from easydel.caching import RecurrentCache, RecurrentCacheConfig
-    >>> # Create a recurrent cache for Mamba-style models
-    >>> metadata = RecurrentCacheConfig.create_for_mamba(
-    ...     num_hidden_layers=24,
-    ...     partition_axis=partition_axis,
-    ...     batch_size=2,
-    ...     intermediate_size=2048,
-    ...     ssm_state_size=16,
-    ...     conv_kernel_size=4
-    ... )
-    >>> cache = RecurrentCache.init_cache(config=metadata, dtype=jnp.float32)
-
-Note:
-    Different cache types are optimized for specific model
-    architectures and attention patterns. Choose the appropriate
-    cache based on your model's requirements.
-"""
+"""Caching systems for EasyDeL inference (transformer, paged, recurrent, hybrid, compressed window, QSA)."""
 
 from ._abstracts import OperationsMetadata, unwrap_metadata
 from ._metadatabuilder import AttentionMetadataBuilder

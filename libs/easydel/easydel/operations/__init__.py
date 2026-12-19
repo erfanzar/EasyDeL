@@ -62,7 +62,7 @@ from ejkernel.modules.operations.configs import (  # pyright: ignore[reportMissi
 )
 
 from ._attention_outputs import AttentionOutput
-from ._operation_impl import OperationImpl, OperationMetadata, OperationRegistry
+from ._operation_impl import OperationCapabilities, OperationImpl, OperationMetadata, OperationRegistry
 from .executor import OperationExecutor
 from .kernels import (
     AlibiBlockwiseAttn,
@@ -188,6 +188,7 @@ __all__ = (
     "MoeRowGatherQuantizedOp",
     "MoeRowGatherSumOp",
     "MoeRowGatherSumPackedOp",
+    "OperationCapabilities",
     "OperationExecutor",
     "OperationImpl",
     "OperationMetadata",

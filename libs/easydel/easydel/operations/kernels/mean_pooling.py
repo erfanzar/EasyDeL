@@ -12,93 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Mean-pooling operation adapter over eJKernel ``mean_pooling``.
-
-Wires eJKernel's stateless sequence mean-pooling operation into EasyDeL's
-``OperationRegistry`` under ``"mean_pooling"``.
-"""
+"""Mean-pooling operation adapter over eJKernel ``mean_pooling``."""
 
 from __future__ import annotations
 
-import typing as tp
-
-import jax
-from ejkernel.modules import mean_pooling as ejkernel_mean_pooling  # pyright: ignore[reportMissingTypeStubs]
-from jaxtyping import Array, Float, Int
-
-from .._operation_impl import OperationImpl, OperationRegistry
-from ..requirements import (
-    CacheType,
-    ExecutionMode,
-    MetadataField,
-    OperationRequirements,
-    RequirementsBuilder,
+from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
+    mean_pooling as ejkernel_mean_pooling,  # noqa: F401
 )
-from ._common import get_operation_config, resolve_platform
+
+from ._common import make_ejkernel_op
 
 __all__ = ("MeanPoolingOp",)
 
-
-@OperationRegistry.register
-class MeanPoolingOp(OperationImpl):
-    """Stateless sequence mean-pooling adapter over eJKernel ``mean_pooling``.
-
-    Registered under ``"mean_pooling"``. Supports fixed-length sequences and
-    packed variable-length sequences via ``cu_seqlens``.
-    """
-
-    @classmethod
-    def get_impl_name(cls) -> str | tuple[str, ...]:
-        """Return the registered operation name ``"mean_pooling"``."""
-        return "mean_pooling"
-
-    @classmethod
-    def get_requirements(
-        cls,
-        mode: ExecutionMode = ExecutionMode.MIXED,
-    ) -> OperationRequirements:
-        """Declare stateless, cache-free requirements for mean pooling."""
-        del mode
-        return (
-            RequirementsBuilder("mean_pooling")
-            .require_metadata(MetadataField.NONE)
-            .support_cache(CacheType.any())
-            .no_cache_required()
-            .build()
-        )
-
-    @jax.named_scope("easydel-mean-pooling-native")
-    def forward_native(
-        self,
-        x: Float[Array, "... hidden_dim"],
-        cu_seqlens: Int[Array, "num_seqs_plus_one"] | None = None,  # noqa: F821
-        *,
-        chunk_size: int = 32,
-        platform: str | None = None,
-        cfg: tp.Any = None,
-        **ignore,
-    ) -> Float[Array, "batch hidden_dim"]:
-        """Execute mean pooling through eJKernel ``mean_pooling``.
-
-        Args:
-            x: Input hidden states ``[..., hidden_dim]``.
-            cu_seqlens: Optional cumulative sequence lengths ``[num_seqs + 1]``
-                for packed inputs.
-            chunk_size: Chunk size for block pooling on 4-D inputs.
-            platform: Optional eJKernel platform override.
-            cfg: Optional eJKernel ``MeanPoolingConfig`` override.
-            **ignore: Additional ignored keyword arguments.
-
-        Returns:
-            Mean-pooled hidden states ``[batch, hidden_dim]``.
-        """
-        del ignore
-        resolved_cfg = cfg if cfg is not None else get_operation_config(self.metadata, self.get_impl_name())
-        resolved_platform = resolve_platform(platform, cfg=resolved_cfg)
-        return ejkernel_mean_pooling(
-            x,
-            cu_seqlens,
-            chunk_size=chunk_size,
-            platform=resolved_platform,
-            cfg=resolved_cfg,
-        )
+MeanPoolingOp = make_ejkernel_op("MeanPoolingOp", "mean_pooling", "ejkernel_mean_pooling", module=__name__)

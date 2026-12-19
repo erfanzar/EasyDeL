@@ -12,20 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stateful sandbox sessions backed by Kiri containers (default) or local child processes.
-
-The default ``backend="kiri"`` connects directly to Kiri's ~2.5 ms Rust
-container engine over its Unix socket via the Docker Engine v1.41 HTTP API,
-booting an already-installed daemon when none is running (installing Kiri is an
-explicit ``easydel setup kiri`` / ``easydel-install-kiri`` step). Daemons booted
-by this process are tracked and stopped by :meth:`KiriRuntime.close`,
-:meth:`SandboxPool.close`, ``kiri_installer.shutdown_kiri_daemons`` or at
-interpreter exit. ``backend="docker"`` targets any Docker-compatible daemon,
-``backend="auto"`` tries Kiri, then Docker, then falls back to local execution,
-and ``backend="local"`` runs each episode as child processes inside a
-persistent per-episode temporary workspace jailed with ``bwrap``; running local
-commands unjailed requires an explicit ``ContainerConfig(use_jail="off")``.
-"""
+"""Stateful sandbox sessions backed by Kiri/Docker containers or local child processes."""
 
 from __future__ import annotations
 
@@ -34,6 +21,7 @@ import asyncio
 import collections.abc
 import dataclasses
 import hashlib
+import http.client
 import inspect
 import io
 import json
@@ -56,7 +44,8 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-from easydel.trainers._shared.sandbox import SandboxResult
+if tp.TYPE_CHECKING:
+    from easydel.trainers._shared.sandbox import SandboxResult
 
 _POSIX = os.name == "posix"
 _CPU_BUDGET_RETURNCODE: int | None = -signal.SIGXCPU if _POSIX else None
@@ -65,16 +54,14 @@ _DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _IDLE_CONTAINER_CMD = ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done"]
 _TERM_GRACE_S = 0.2
 _JAIL_POLICIES = ("auto", "required", "pidns", "off")
+_HEX_BYTES = b"0123456789abcdefABCDEF"
 
 SANDBOX_TOKEN_HEADER = "X-EasyDeL-Sandbox-Token"
-"""HTTP header carrying the shared secret that authenticates clients to a cross-host sandbox bridge."""
+"""HTTP header carrying the shared secret for authenticated cross-host sandbox bridges."""
 
-# Wraps every container exec. Arguments: pid file, backstop seconds, stdin file ("" for none), argv.
-# The command runs in a background subshell that alone opens the stdin file, unlinks it and execs the
-# command (through ``setsid`` when available, so it leads its own process group): the parent shell
-# and the backstop killer never hold the stdin file, so no other process exposes it via /proc/<pid>/fd.
-# The command pid is recorded for the client's kill path, and the SIGKILL backstop is a sibling
-# (never an ancestor) whose output is detached so it cannot hold the exec stream open.
+# Wraps every container exec: args = (pid_file, backstop_s, stdin_file_or_empty, *argv).
+# The child subshell alone opens & unlinks stdin (so no sibling exposes it in /proc/<pid>/fd) and execs
+# under setsid when available; a detached sibling SIGKILLs the group if the client backstop expires.
 _EXEC_WATCHDOG_SCRIPT = (
     "f=$1; t=$2; s=$3; shift 3; g=; if command -v setsid >/dev/null 2>&1; then g=setsid; fi; "
     '( if [ -n "$s" ]; then exec <"$s" || exit 126; rm -f "$s" </dev/null; fi; exec $g "$@" ) & p=$!; '
@@ -89,6 +76,7 @@ _EXEC_KILL_SCRIPT = (
     'p=$(cat "$1" 2>/dev/null) || exit 0; kill -KILL -"$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; rm -f "$1"'
 )
 _TAR_READ_SLACK_BYTES = 16 * 1024
+_TAR_META_TYPEFLAGS = (b"x", b"g", b"L", b"K", b"X")
 
 
 class SandboxInfraError(RuntimeError):
@@ -96,7 +84,7 @@ class SandboxInfraError(RuntimeError):
 
 
 def _signal_group(pgid: int, sig: int) -> bool:
-    """Send ``sig`` to process group ``pgid``; return ``False`` when the group is gone or not ours."""
+    """Send ``sig`` to process group ``pgid``; return ``False`` if gone or not ours."""
     try:
         os.killpg(pgid, sig)
     except (ProcessLookupError, PermissionError):
@@ -104,37 +92,29 @@ def _signal_group(pgid: int, sig: int) -> bool:
     return True
 
 
-def _terminate_process_groups(pgids: collections.abc.Iterable[int], *, grace: float = _TERM_GRACE_S) -> None:
-    """SIGTERM every group in ``pgids``, then SIGKILL whatever survives ``grace`` seconds.
+def _wait_groups_gone(pgids: list[int], timeout: float) -> list[int]:
+    """Poll ``pgids`` with signal 0 until all exit or ``timeout`` elapses; return survivors."""
+    live = list(pgids)
+    deadline = time.monotonic() + max(0.0, timeout)
+    while live and time.monotonic() < deadline:
+        time.sleep(0.01)
+        live = [g for g in live if _signal_group(g, 0)]
+    return live
 
-    The caller's own process group is never signalled.
-    """
+
+def _terminate_process_groups(pgids: collections.abc.Iterable[int], *, grace: float = _TERM_GRACE_S) -> None:
+    """SIGTERM every process group in ``pgids`` (excluding our own), then SIGKILL survivors."""
     if not _POSIX:
         return
     own = os.getpgrp()
     live = [g for g in pgids if g > 0 and g != own and _signal_group(g, signal.SIGTERM)]
-    deadline = time.monotonic() + grace
-    while live and time.monotonic() < deadline:
-        time.sleep(0.01)
-        live = [g for g in live if _signal_group(g, 0)]
-    for g in live:
+    for g in _wait_groups_gone(live, grace):
         _signal_group(g, signal.SIGKILL)
 
 
 @dataclasses.dataclass(frozen=True)
 class ExecResult:
-    """Outcome of executing one command inside a stateful sandbox session.
-
-    Attributes:
-        ok: ``True`` when the command exited with code 0 without timing out
-            or encountering an infrastructure error.
-        stdout: Captured standard output (truncated to ``max_output_chars``).
-        stderr: Captured standard error (truncated to ``max_output_chars``).
-        returncode: Process exit status, or ``None`` on timeout/infra failure.
-        timed_out: ``True`` when execution exceeded its time budget.
-        infra_error: Non-empty message when the container/daemon failed rather
-            than the user command itself.
-    """
+    """Outcome of executing one command inside a stateful sandbox session."""
 
     ok: bool
     stdout: str
@@ -143,8 +123,18 @@ class ExecResult:
     timed_out: bool = False
     infra_error: str | None = None
 
+    @classmethod
+    def _infra(cls, message: str, *, stdout: str = "", stderr: str = "") -> ExecResult:
+        return cls(ok=False, stdout=stdout, stderr=stderr, returncode=None, infra_error=message)
+
+    @classmethod
+    def _timeout(cls) -> ExecResult:
+        return cls(ok=False, stdout="", stderr="", returncode=None, timed_out=True)
+
     def to_sandbox_result(self) -> SandboxResult:
         """Convert to :class:`easydel.trainers._shared.sandbox.SandboxResult`."""
+        from easydel.trainers._shared.sandbox import SandboxResult
+
         err = f"{self.stderr}\n{self.infra_error}".strip() if self.infra_error else self.stderr
         return SandboxResult(
             ok=self.ok and self.infra_error is None,
@@ -159,15 +149,9 @@ class ExecResult:
         if self.infra_error:
             text = f"Sandbox infrastructure error: {self.infra_error}"
         elif self.timed_out:
-            text = "Error: command timed out."
-            if self.stdout:
-                text = f"{self.stdout}\n{text}"
+            text = f"{self.stdout}\nError: command timed out." if self.stdout else "Error: command timed out."
         else:
-            parts: list[str] = []
-            if self.stdout:
-                parts.append(self.stdout)
-            if self.stderr:
-                parts.append(f"[stderr]\n{self.stderr}")
+            parts = [p for p in (self.stdout, f"[stderr]\n{self.stderr}" if self.stderr else "") if p]
             if self.returncode not in (0, None):
                 parts.append(f"[exit code: {self.returncode}]")
             text = "\n".join(parts) if parts else "(no output)"
@@ -178,39 +162,7 @@ class ExecResult:
 
 @dataclasses.dataclass
 class ContainerConfig:
-    """Resource, filesystem, and security configuration for one sandbox episode.
-
-    Attributes:
-        image: OCI image name used when running on Kiri or Docker backends.
-        workdir: Default working directory inside a container session.
-        memory_mb: Hard memory limit in MiB (0 disables cgroup/rlimit cap).
-        cpus: Fractional CPU quota per container (e.g. ``1.0`` = one core).
-        pids_limit: Maximum concurrent processes inside a container.
-        network: Allow outbound network access. ``None`` (default) disables the
-            network wherever the backend can enforce it; an explicit ``False``
-            demands isolation and makes an unjailed local session raise.
-        read_only_rootfs: Mount the container root filesystem read-only. The
-            local backend enforces it only inside the ``bwrap`` jail and raises
-            when it is requested with ``use_jail="off"``.
-        tmpfs_mb: Size in MiB for ephemeral ``/tmp`` tmpfs mount (0 disables).
-        workspace_tmpfs_mb: Optional tmpfs size in MiB for ``workdir`` so dense
-            file writes stay in RAM and never hit host disks.
-        timeout: Default per-command execution timeout in seconds.
-        max_output_chars: Maximum characters retained per output stream.
-        env: Extra environment variables injected into every command.
-        binds: Volume bind specs (``host:container:ro``) for container backends.
-        pull_if_missing: Pull ``image`` automatically when absent locally.
-        use_jail: Jail policy for the local backend. ``"auto"`` and
-            ``"required"`` both jail commands with ``bwrap`` and raise
-            :class:`SandboxInfraError` when it is unavailable; ``"pidns"`` uses
-            ``bwrap`` when present or otherwise isolates every command in a
-            private Linux user+PID namespace via ``unshare`` (raising
-            :class:`SandboxInfraError` when neither is usable); only an explicit
-            ``"off"`` runs model commands completely unjailed.
-        max_stdin_bytes: Largest stdin payload (UTF-8 bytes) accepted per command.
-        max_file_size_mb: ``RLIMIT_FSIZE`` cap in MiB for files written by local
-            commands (0 disables the cap).
-    """
+    """Resource, filesystem, and security configuration for one sandbox episode."""
 
     image: str = "python:3.11-slim"
     workdir: str = "/workspace"
@@ -232,17 +184,19 @@ class ContainerConfig:
 
 
 def _parse_tmpfs_size_mb(raw: str) -> int | None:
-    """Parse a mount ``size=`` value (bytes, k/m/g suffix) into MiB, or ``None`` if invalid."""
     text = raw.strip().lower()
     if not text:
         return None
-    if text.endswith("m") and text[:-1].isascii() and text[:-1].isdigit():
-        return int(text[:-1])
-    if text.endswith("g") and text[:-1].isascii() and text[:-1].isdigit():
-        return int(text[:-1]) * 1024
-    if text.endswith("k") and text[:-1].isascii() and text[:-1].isdigit():
-        kb = int(text[:-1])
-        return 0 if kb <= 0 else max(1, (kb + 1023) // 1024)
+    suffix_scales = {"m": (1, 1), "g": (1024, 1), "k": (1, 1024)}
+    if text[-1] in suffix_scales:
+        digits = text[:-1]
+        if not (digits.isascii() and digits.isdigit()):
+            return None
+        num = int(digits)
+        mul, div = suffix_scales[text[-1]]
+        if div == 1:
+            return num * mul
+        return 0 if num <= 0 else max(1, (num + div - 1) // div)
     if text.isascii() and text.isdigit():
         b = int(text)
         return 0 if b <= 0 else max(1, (b + 1024 * 1024 - 1) // (1024 * 1024))
@@ -250,11 +204,10 @@ def _parse_tmpfs_size_mb(raw: str) -> int | None:
 
 
 def _has_blocked_tmpfs_option(text: str) -> bool:
-    for part in text.split(","):
-        token = part.strip().lower()
-        if token in ("size", "nr_blocks") or token.startswith(("size=", "nr_blocks=")):
-            return True
-    return False
+    return any(
+        (tok := part.strip().lower()) in ("size", "nr_blocks") or tok.startswith(("size=", "nr_blocks="))
+        for part in text.split(",")
+    )
 
 
 def _filter_tmpfs_options(raw_opt_list: tp.Any) -> list[tp.Any]:
@@ -265,38 +218,39 @@ def _filter_tmpfs_options(raw_opt_list: tp.Any) -> list[tp.Any]:
         if isinstance(entry, list):
             if not all(isinstance(item, str) for item in entry):
                 raise ValueError("TmpfsOptions.Options entries must be lists of strings")
-            if not entry or any(_has_blocked_tmpfs_option(item) for item in entry):
-                continue
-            filtered.append(entry)
+            if entry and not any(_has_blocked_tmpfs_option(item) for item in entry):
+                filtered.append(entry)
         elif isinstance(entry, str):
-            if _has_blocked_tmpfs_option(entry):
-                continue
-            filtered.append(entry)
+            if not _has_blocked_tmpfs_option(entry):
+                filtered.append(entry)
         else:
             raise ValueError("TmpfsOptions.Options entries must be strings or lists of strings")
     return filtered
 
 
+def _pop_ci(mapping: dict[str, tp.Any], key_cf: str) -> tuple[bool, tp.Any]:
+    """Pop all keys matching ``key_cf`` case-insensitively and return ``(found, last_value)``."""
+    keys = [k for k in list(mapping) if k.casefold() == key_cf]
+    if not keys:
+        return False, None
+    val = mapping.pop(keys[-1])
+    for k in keys[:-1]:
+        mapping.pop(k, None)
+    return True, val
+
+
+def _clamp_int(raw: tp.Any, cap: int, label: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{label} must be an integer, not bool")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ValueError(f"{label} must be finite")
+    value = int(raw or 0)
+    return cap if value <= 0 else min(value, cap)
+
+
 @dataclasses.dataclass(frozen=True)
 class KiriDaemonBudget:
-    """Per-daemon resource budget for RAM-backed (``/dev/shm``) Kiri pools.
-
-    Containers are clamped to the budget in two places: by
-    :class:`EngineSocketClient` in the process that booted the daemon, and by
-    that process's TCP bridges for every container-create request they forward
-    (so remote hosts of a pod pool are clamped too). A client that talks to the
-    daemon's Unix socket directly from another process is not clamped. The
-    defaults are deliberately conservative; raise them explicitly for
-    heavyweight tasks.
-
-    Attributes:
-        cpus: Maximum CPU quota (``NanoCpus``) of any one container.
-        memory_mb: Maximum memory limit in MiB of any one container.
-        pids_limit: Maximum ``PidsLimit`` of any one container.
-        tmpfs_mb: RAM-backed storage in MiB the daemon may claim under its data
-            directory (free space is checked before the daemon boots) and the
-            largest tmpfs mount any one container may request.
-    """
+    """Per-daemon resource budget for RAM-backed (``/dev/shm``) Kiri pools."""
 
     cpus: float = 4.0
     memory_mb: int = 8192
@@ -306,33 +260,20 @@ class KiriDaemonBudget:
     def clamp_host_config(self, host_config: dict[str, tp.Any]) -> dict[str, tp.Any]:
         """Return ``host_config`` with CPU, memory, pids and tmpfs limits capped by this budget.
 
-        A missing, zero or negative limit (unlimited for the engine) is replaced by the cap.
-
         Raises:
             ValueError: When a limit is not an integer or mount config has an invalid shape.
         """
         out = dict(host_config)
-
-        def _capped(key: str, cap: int) -> int:
-            raw = out.get(key)
-            if isinstance(raw, bool):
-                raise ValueError(f"{key} must be an integer, not bool")
-            if isinstance(raw, float) and not math.isfinite(raw):
-                raise ValueError(f"{key} must be finite")
-            value = int(raw or 0)
-            return cap if value <= 0 else min(value, cap)
-
         if self.memory_mb > 0:
-            mem_cap = int(self.memory_mb) * 1024 * 1024
-            out["Memory"] = _capped("Memory", mem_cap)
-            if "MemorySwap" in out and out["MemorySwap"] is not None:
-                out["MemorySwap"] = _capped("MemorySwap", out["Memory"])
+            out["Memory"] = _clamp_int(out.get("Memory"), int(self.memory_mb) * 1024 * 1024, "Memory")
+            if out.get("MemorySwap") is not None:
+                out["MemorySwap"] = _clamp_int(out.get("MemorySwap"), out["Memory"], "MemorySwap")
         if self.cpus > 0:
-            out["NanoCpus"] = _capped("NanoCpus", int(float(self.cpus) * 1_000_000_000))
+            out["NanoCpus"] = _clamp_int(out.get("NanoCpus"), int(float(self.cpus) * 1_000_000_000), "NanoCpus")
         if self.pids_limit > 0:
-            out["PidsLimit"] = _capped("PidsLimit", int(self.pids_limit))
-        if self.tmpfs_mb > 0 and "ShmSize" in out and out["ShmSize"] is not None:
-            out["ShmSize"] = _capped("ShmSize", int(self.tmpfs_mb) * 1024 * 1024)
+            out["PidsLimit"] = _clamp_int(out.get("PidsLimit"), int(self.pids_limit), "PidsLimit")
+        if self.tmpfs_mb > 0 and out.get("ShmSize") is not None:
+            out["ShmSize"] = _clamp_int(out.get("ShmSize"), int(self.tmpfs_mb) * 1024 * 1024, "ShmSize")
 
         tmpfs = out.get("Tmpfs")
         if tmpfs is not None and self.tmpfs_mb > 0:
@@ -362,39 +303,24 @@ class KiriDaemonBudget:
                 m = dict(mount)
                 m_type = next((v for k, v in m.items() if k.casefold() == "type"), "")
                 if str(m_type).lower() == "tmpfs":
-                    opts_keys = [k for k in list(m) if k.casefold() == "tmpfsoptions"]
-                    raw_opts = m.pop(opts_keys[-1]) if opts_keys else None
-                    for k in opts_keys[:-1]:
-                        m.pop(k, None)
+                    _, raw_opts = _pop_ci(m, "tmpfsoptions")
                     if raw_opts is None:
                         t_opts: dict[str, tp.Any] = {}
                     elif isinstance(raw_opts, dict):
                         t_opts = dict(raw_opts)
                     else:
                         raise ValueError("HostConfig.Mounts TmpfsOptions must be an object")
-                    size_keys = [k for k in list(t_opts) if k.casefold() == "sizebytes"]
-                    raw_size = t_opts.pop(size_keys[-1]) if size_keys else None
-                    for k in size_keys[:-1]:
-                        t_opts.pop(k, None)
-                    if raw_size is None:
-                        clamped_size = max_tmpfs_bytes
-                    else:
-                        if isinstance(raw_size, bool):
-                            raise ValueError("TmpfsOptions.SizeBytes must be an integer, not bool")
-                        if isinstance(raw_size, float) and not math.isfinite(raw_size):
-                            raise ValueError("TmpfsOptions.SizeBytes must be finite")
-                        size_val = int(raw_size)
-                        clamped_size = max_tmpfs_bytes if size_val <= 0 else min(size_val, max_tmpfs_bytes)
-                    t_opts["SizeBytes"] = clamped_size
-                    opt_keys = [k for k in list(t_opts) if k.casefold() == "options"]
-                    if opt_keys:
-                        raw_opt_list = t_opts.pop(opt_keys[-1])
-                        for k in opt_keys[:-1]:
-                            t_opts.pop(k, None)
-                        if raw_opt_list is not None:
-                            filtered_opts = _filter_tmpfs_options(raw_opt_list)
-                            if filtered_opts:
-                                t_opts["Options"] = filtered_opts
+                    _, raw_size = _pop_ci(t_opts, "sizebytes")
+                    t_opts["SizeBytes"] = (
+                        max_tmpfs_bytes
+                        if raw_size is None
+                        else _clamp_int(raw_size, max_tmpfs_bytes, "TmpfsOptions.SizeBytes")
+                    )
+                    has_opts, raw_opt_list = _pop_ci(t_opts, "options")
+                    if has_opts and raw_opt_list is not None:
+                        filtered_opts = _filter_tmpfs_options(raw_opt_list)
+                        if filtered_opts:
+                            t_opts["Options"] = filtered_opts
                     m["TmpfsOptions"] = t_opts
                 clamped_mounts.append(m)
             out["Mounts"] = clamped_mounts
@@ -409,47 +335,100 @@ class _HTTPResponse:
     truncated: bool = False
 
 
-class _DeadlineReader:
-    """Buffered socket reader that enforces one monotonic deadline across every ``recv``."""
+class _DeadlineRawIO(io.RawIOBase):
+    """RawIO adapter over a socket enforcing a single monotonic deadline on every recv."""
 
     def __init__(self, sock: socket.socket, deadline: float):
         self._sock = sock
         self._deadline = deadline
-        self._buf = bytearray()
-        self._eof = False
 
-    def _fill(self) -> bool:
-        if self._eof:
-            return False
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: tp.Any) -> int:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("container engine response exceeded its deadline")
         self._sock.settimeout(remaining)
-        chunk = self._sock.recv(65536)
-        if not chunk:
-            self._eof = True
-            return False
-        self._buf += chunk
-        return True
+        return self._sock.recv_into(b)
 
-    def readline(self, limit: int = 65536) -> bytes:
-        while True:
-            idx = self._buf.find(b"\n", 0, limit)
-            if idx >= 0:
-                return self._take(idx + 1)
-            if len(self._buf) >= limit or not self._fill():
-                return self._take(min(limit, len(self._buf)))
 
-    def read(self, n: int) -> bytes:
-        """Return ``n`` bytes, or fewer only at end of stream."""
-        while len(self._buf) < n and self._fill():
-            pass
-        return self._take(min(n, len(self._buf)))
+class _DeadlineSocket:
+    """Socket proxy enforcing one monotonic deadline across sends and ``http.client`` reads."""
 
-    def _take(self, n: int) -> bytes:
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
-        return out
+    def __init__(self, sock: socket.socket, deadline: float):
+        self._sock = sock
+        self._deadline = deadline
+
+    def makefile(self, mode: str = "rb", buffering: int | None = None) -> tp.Any:
+        raw = _DeadlineRawIO(self._sock, self._deadline)
+        return raw if buffering == 0 else io.BufferedReader(raw, buffer_size=65536)
+
+    def sendall(self, data: bytes | bytearray | memoryview) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("container engine request exceeded its deadline")
+        self._sock.settimeout(remaining)
+        self._sock.sendall(data)
+
+    def settimeout(self, timeout: float | None) -> None:
+        remaining = self._deadline - time.monotonic()
+        eff = remaining if timeout is None else min(timeout, remaining)
+        self._sock.settimeout(max(0.001, eff))
+
+    def close(self) -> None:
+        self._sock.close()
+
+
+class _EngineHTTPResponse(http.client.HTTPResponse):
+    """``http.client.HTTPResponse`` enforcing strict RFC 7230 hex chunk sizes."""
+
+    def _read_next_chunk_size(self) -> int:
+        line = self.fp.readline(http.client._MAXLINE + 1)
+        if len(line) > http.client._MAXLINE:
+            raise http.client.LineTooLong("chunk size")
+        token = line.split(b";", 1)[0].strip()
+        if not token or not token.isascii() or not all(ch in _HEX_BYTES for ch in token):
+            self.close()
+            raise http.client.HTTPException(f"Malformed HTTP chunk size from container engine: {token!r}")
+        return int(token, 16)
+
+
+class _EngineHTTPConnection(http.client.HTTPConnection):
+    """``http.client.HTTPConnection`` over Unix or TCP sockets with a monotonic deadline."""
+
+    response_class = _EngineHTTPResponse
+
+    def __init__(self, connect_fn: tp.Callable[[float], socket.socket], connect_timeout: float, deadline: float):
+        super().__init__("kiri", timeout=connect_timeout)
+        self._connect_fn = connect_fn
+        self._connect_timeout = connect_timeout
+        self._deadline = deadline
+
+    def connect(self) -> None:
+        self.sock = _DeadlineSocket(self._connect_fn(self._connect_timeout), self._deadline)
+
+
+def _consume_http_response(
+    resp: http.client.HTTPResponse, *, method: str, max_body_bytes: int | None = None
+) -> _HTTPResponse:
+    """Validate headers and read ``resp`` up to ``max_body_bytes`` without draining excess data."""
+    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+    if resp.status in (204, 304) or method == "HEAD":
+        return _HTTPResponse(status=resp.status, headers=resp_headers, body=b"")
+    for raw_cl in resp.headers.get_all("content-length") or ():
+        cl = raw_cl.strip()
+        if not cl or not cl.isascii() or not cl.isdigit():
+            raise SandboxInfraError(f"Invalid Content-Length header from container engine: {cl!r}")
+    cap = None if max_body_bytes is None else max(0, int(max_body_bytes))
+    if cap is None:
+        return _HTTPResponse(status=resp.status, headers=resp_headers, body=resp.read())
+    if not resp.chunked and resp.length is not None and resp.length > cap:
+        return _HTTPResponse(status=resp.status, headers=resp_headers, body=resp.read(cap), truncated=True)
+    data = resp.read(cap + 1)
+    if len(data) > cap:
+        return _HTTPResponse(status=resp.status, headers=resp_headers, body=data[:cap], truncated=True)
+    return _HTTPResponse(status=resp.status, headers=resp_headers, body=data)
 
 
 def _parse_endpoint(endpoint: str) -> tuple[str, str | tuple[str, int]]:
@@ -457,14 +436,8 @@ def _parse_endpoint(endpoint: str) -> tuple[str, str | tuple[str, int]]:
         return "unix", endpoint[len("unix://") :]
     if endpoint.startswith(("http://", "tcp://")):
         parsed = urllib.parse.urlparse(endpoint)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 2375
-        return "tcp", (host, port)
+        return "tcp", (parsed.hostname or "127.0.0.1", parsed.port or 2375)
     return "unix", endpoint
-
-
-def _sh_quote(arg: str) -> str:
-    return "'" + arg.replace("'", "'\"'\"'") + "'"
 
 
 def _demux_docker_stream(payload: bytes, max_chars: int) -> tuple[str, str]:
@@ -472,79 +445,56 @@ def _demux_docker_stream(payload: bytes, max_chars: int) -> tuple[str, str]:
     if not payload:
         return "", ""
     mv = memoryview(payload)
-    pos = 0
-    total = len(mv)
-    out_chunks: list[bytes] = []
-    err_chunks: list[bytes] = []
-    out_bytes = 0
-    err_bytes = 0
+    pos, total = 0, len(mv)
+    out_chunks, err_chunks = [], []
+    out_bytes = err_bytes = 0
     byte_cap = max(max_chars * 4, 4096)
 
     while pos + 8 <= total:
-        stream_type = mv[pos]
-        if stream_type not in (0, 1, 2) or mv[pos + 1] != 0 or mv[pos + 2] != 0 or mv[pos + 3] != 0:
-            text = bytes(mv).decode("utf-8", errors="replace")
-            return text[:max_chars], ""
+        stype = mv[pos]
+        if stype not in (0, 1, 2) or mv[pos + 1] or mv[pos + 2] or mv[pos + 3]:
+            return bytes(mv).decode("utf-8", errors="replace")[:max_chars], ""
         frame_len = struct.unpack(">I", mv[pos + 4 : pos + 8])[0]
         pos += 8
-        if pos + frame_len > total:
-            frame = bytes(mv[pos:total])
-            pos = total
-        else:
-            frame = bytes(mv[pos : pos + frame_len])
-            pos += frame_len
-        if stream_type == 1 and out_bytes < byte_cap:
+        end = min(total, pos + frame_len)
+        frame = bytes(mv[pos:end])
+        pos = end
+        if stype == 1 and out_bytes < byte_cap:
             keep = frame[: byte_cap - out_bytes]
             out_chunks.append(keep)
             out_bytes += len(keep)
-        elif stream_type == 2 and err_bytes < byte_cap:
+        elif stype == 2 and err_bytes < byte_cap:
             keep = frame[: byte_cap - err_bytes]
             err_chunks.append(keep)
             err_bytes += len(keep)
 
     if pos != total and not out_chunks and not err_chunks:
-        text = payload.decode("utf-8", errors="replace")
-        return text[:max_chars], ""
-
-    stdout = b"".join(out_chunks).decode("utf-8", errors="replace")[:max_chars]
-    stderr = b"".join(err_chunks).decode("utf-8", errors="replace")[:max_chars]
-    return stdout, stderr
-
-
-_TAR_META_TYPEFLAGS = (b"x", b"g", b"L", b"K", b"X")
+        return payload.decode("utf-8", errors="replace")[:max_chars], ""
+    return (
+        b"".join(out_chunks).decode("utf-8", errors="replace")[:max_chars],
+        b"".join(err_chunks).decode("utf-8", errors="replace")[:max_chars],
+    )
 
 
 def _normalize_container_relpath(rel_path: str, base_dir: str) -> str:
     """Validate and normalize ``rel_path`` relative to ``base_dir`` inside a container."""
     base = posixpath.normpath(base_dir)
-    if posixpath.isabs(rel_path):
-        clean = posixpath.relpath(posixpath.normpath(rel_path), base)
-    else:
-        clean = rel_path.lstrip("/")
-    clean = posixpath.normpath(clean)
+    raw = posixpath.relpath(posixpath.normpath(rel_path), base) if posixpath.isabs(rel_path) else rel_path.lstrip("/")
+    clean = posixpath.normpath(raw)
     if clean in ("", ".", "..") or clean.startswith("../") or posixpath.isabs(clean):
         raise ValueError(f"File path '{rel_path}' escapes base_dir '{base_dir}'.")
     return clean
 
 
 def _first_regular_tar_member(archive: bytes, max_bytes: int | None) -> bytes | None:
-    """Return the data of the first regular-file member of a (possibly truncated) ustar/pax archive.
-
-    Parses tar headers directly so an archive cut short by a body cap still yields
-    the leading ``max_bytes`` bytes of the file, which :mod:`tarfile` would reject.
-    Only PAX/GNU extended metadata headers are skipped; if the first real tar entry
-    is a directory, link, FIFO, or other non-file entry, ``None`` is returned rather
-    than descending into a directory's children.
-    """
-    pos = 0
-    total = len(archive)
+    """Return data of the first regular-file member of a (possibly truncated) ustar/pax archive."""
+    pos, total = 0, len(archive)
     while pos + 512 <= total:
         header = archive[pos : pos + 512]
         if header == b"\0" * 512:
             return None
-        size_field = header[124:136].split(b"\0", 1)[0].strip()
         try:
-            size = int(size_field or b"0", 8)
+            size = int(header[124:136].split(b"\0", 1)[0].strip() or b"0", 8)
         except ValueError:
             return None
         if size < 0:
@@ -562,7 +512,7 @@ def _first_regular_tar_member(archive: bytes, max_bytes: int | None) -> bytes | 
 
 
 class EngineSocketClient:
-    """Minimal HTTP/1.1 client for Kiri and Docker Engine v1.41 sockets."""
+    """HTTP/1.1 client for Kiri and Docker Engine v1.41 sockets built on ``http.client``."""
 
     api_prefix: str = "/v1.41"
 
@@ -574,16 +524,7 @@ class EngineSocketClient:
         token: str | None = None,
         budget: KiriDaemonBudget | None = None,
     ):
-        """Create a client for ``endpoint``.
-
-        Args:
-            endpoint: ``unix://``, ``http://`` or ``tcp://`` engine address.
-            connect_timeout: Socket connect timeout in seconds.
-            token: Shared secret sent as :data:`SANDBOX_TOKEN_HEADER` on every
-                request (required by authenticated cross-host bridges).
-            budget: Optional per-daemon resource budget; container creates are
-                clamped to it.
-        """
+        """Create a client for ``endpoint`` (``unix://``, ``http://`` or ``tcp://``)."""
         self.endpoint = endpoint
         self._kind, self._addr = _parse_endpoint(endpoint)
         self._connect_timeout = float(connect_timeout)
@@ -600,8 +541,7 @@ class EngineSocketClient:
             sock.settimeout(timeout)
             sock.connect(tp.cast(str, self._addr))
             return sock
-        addr = tp.cast(tuple[str, int], self._addr)
-        sock = socket.create_connection(addr, timeout=timeout)
+        sock = socket.create_connection(tp.cast(tuple[str, int], self._addr), timeout=timeout)
         sock.settimeout(timeout)
         return sock
 
@@ -616,49 +556,34 @@ class EngineSocketClient:
         timeout: float = 30.0,
         max_body_bytes: int | None = None,
     ) -> _HTTPResponse:
-        if isinstance(body, dict):
-            payload = json.dumps(body).encode("utf-8")
-        elif body is None:
-            payload = b""
-        else:
-            payload = body
-
-        headers = [
-            f"{method} {path} HTTP/1.1",
-            "Host: kiri",
-            "Connection: close",
-            f"Content-Length: {len(payload)}",
-        ]
-        if payload or method in ("POST", "PUT"):
-            headers.append(f"Content-Type: {content_type}")
-        if self._token:
-            headers.append(f"{SANDBOX_TOKEN_HEADER}: {self._token}")
-        if extra_headers:
-            for k, v in extra_headers.items():
-                headers.append(f"{k}: {v}")
-        raw_head = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii")
-
+        payload = json.dumps(body).encode("utf-8") if isinstance(body, dict) else (b"" if body is None else body)
         deadline = time.monotonic() + max(0.0, float(timeout))
+        conn = _EngineHTTPConnection(self._connect, max(0.01, min(self._connect_timeout, timeout)), deadline)
         try:
-            sock = self._connect(max(0.01, min(self._connect_timeout, timeout)))
+            conn.connect()
         except OSError as exc:
             raise SandboxInfraError(f"Failed to connect to container engine at {self.endpoint}: {exc}") from exc
 
         try:
-            sock.settimeout(max(0.01, deadline - time.monotonic()))
-            sock.sendall(raw_head)
-            if payload:
-                sock.sendall(payload)
-            return self._read_response(sock, method=method, max_body_bytes=max_body_bytes, deadline=deadline)
-        except TimeoutError:
+            conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            conn.putheader("Host", "kiri")
+            conn.putheader("Connection", "close")
+            conn.putheader("Content-Length", str(len(payload)))
+            if payload or method in ("POST", "PUT"):
+                conn.putheader("Content-Type", content_type)
+            if self._token:
+                conn.putheader(SANDBOX_TOKEN_HEADER, self._token)
+            for k, v in (extra_headers or {}).items():
+                conn.putheader(k, v)
+            conn.endheaders(payload or None)
+            resp = conn.getresponse()
+            return _consume_http_response(resp, method=method, max_body_bytes=max_body_bytes)
+        except (TimeoutError, SandboxInfraError):
             raise
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise SandboxInfraError(f"Container engine I/O error on {method} {path}: {exc}") from exc
         finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
+            conn.close()
 
     @staticmethod
     def _read_response(
@@ -668,103 +593,40 @@ class EngineSocketClient:
         max_body_bytes: int | None = None,
         deadline: float | None = None,
     ) -> _HTTPResponse:
-        """Read one HTTP response, enforcing ``deadline`` across all reads and capping the body.
-
-        Reading stops as soon as ``max_body_bytes`` body bytes are collected (the
-        response is then flagged ``truncated``); the remainder is never pulled
-        off the socket, so a peer streaming forever cannot hold the caller.
-        """
-        reader = _DeadlineReader(sock, deadline if deadline is not None else time.monotonic() + 30.0)
-        status_line = reader.readline(65536)
-        if not status_line:
-            raise SandboxInfraError("Empty HTTP status line from container engine.")
-        parts = status_line.decode("latin-1", errors="replace").strip().split(" ", 2)
-        if len(parts) < 2 or not parts[1].isascii() or not parts[1].isdigit():
-            raise SandboxInfraError(f"Malformed HTTP status line: {status_line!r}")
-        status = int(parts[1])
-
-        resp_headers: dict[str, str] = {}
-        while True:
-            line = reader.readline(65536)
-            if not line or line in (b"\r\n", b"\n"):
-                break
-            decoded = line.decode("latin-1", errors="replace").rstrip("\r\n")
-            if ":" in decoded:
-                k, v = decoded.split(":", 1)
-                resp_headers[k.strip().lower()] = v.strip()
-
-        # Kiri keeps 204/304 connections open without a body; return immediately.
-        if status in (204, 304) or method == "HEAD":
-            return _HTTPResponse(status=status, headers=resp_headers, body=b"")
-
-        cap = None if max_body_bytes is None else max(0, int(max_body_bytes))
-        transfer_encoding = resp_headers.get("transfer-encoding", "").lower()
-        if "chunked" in transfer_encoding:
-            chunks: list[bytes] = []
-            collected = 0
-            while True:
-                size_line = reader.readline(65536)
-                if not size_line:
-                    break
-                token = size_line.strip().split(b";", 1)[0].strip()
-                if not token:
-                    continue
-                if not token.isascii() or not all(ch in b"0123456789abcdefABCDEF" for ch in token):
-                    raise SandboxInfraError(f"Malformed HTTP chunk size from container engine: {token!r}")
-                chunk_len = int(token, 16)
-                if chunk_len == 0:
-                    reader.readline(65536)
-                    break
-                if cap is not None and collected + chunk_len > cap:
-                    keep = reader.read(cap - collected)
-                    chunks.append(keep)
-                    return _HTTPResponse(status=status, headers=resp_headers, body=b"".join(chunks), truncated=True)
-                data = reader.read(chunk_len)
-                if not data:
-                    break
-                reader.read(2)
-                chunks.append(data)
-                collected += len(data)
-            return _HTTPResponse(status=status, headers=resp_headers, body=b"".join(chunks))
-
-        if "content-length" in resp_headers:
-            raw_len = resp_headers["content-length"].strip()
-            if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
-                raise SandboxInfraError(f"Invalid Content-Length header from container engine: {raw_len!r}")
-            length = int(raw_len)
-            if cap is not None and length > cap:
-                return _HTTPResponse(status=status, headers=resp_headers, body=reader.read(cap), truncated=True)
-            return _HTTPResponse(status=status, headers=resp_headers, body=reader.read(length))
-
-        # Read-until-close body: stop at the cap rather than draining a stream that may never end.
-        chunks = []
-        collected = 0
-        while cap is None or collected < cap:
-            want = 65536 if cap is None else min(65536, cap - collected)
-            piece = reader.read(want)
-            if not piece:
-                return _HTTPResponse(status=status, headers=resp_headers, body=b"".join(chunks))
-            chunks.append(piece)
-            collected += len(piece)
-        return _HTTPResponse(status=status, headers=resp_headers, body=b"".join(chunks), truncated=True)
+        """Read one HTTP response from ``sock``, enforcing ``deadline`` and ``max_body_bytes``."""
+        dsock = _DeadlineSocket(sock, deadline if deadline is not None else time.monotonic() + 30.0)
+        resp = _EngineHTTPResponse(dsock, method=method)
+        try:
+            resp.begin()
+            return _consume_http_response(resp, method=method, max_body_bytes=max_body_bytes)
+        except (TimeoutError, SandboxInfraError):
+            raise
+        except http.client.HTTPException as exc:
+            raise SandboxInfraError(f"Malformed HTTP response from container engine: {exc}") from exc
+        finally:
+            resp.close()
 
     @staticmethod
     def _error_message(resp: _HTTPResponse) -> str:
         if resp.body:
+            text = resp.body.decode("utf-8", errors="replace")
             try:
-                parsed = json.loads(resp.body.decode("utf-8", errors="replace"))
+                parsed = json.loads(text)
                 if isinstance(parsed, dict) and "message" in parsed:
                     return str(parsed["message"])
             except json.JSONDecodeError:
                 pass
-            return resp.body.decode("utf-8", errors="replace").strip()
+            return text.strip()
         return f"HTTP {resp.status}"
 
     def ping(self, timeout: float = 2.0) -> bool:
-        """Return ``True`` when the engine responds to ``/_ping``."""
+        """Return ``True`` when the engine responds 2xx to ``/_ping``."""
         try:
-            resp = self._request("GET", "/_ping", extra_headers={"X-Kiri-Background": "1"}, timeout=timeout)
-            return 200 <= resp.status < 300
+            return (
+                200
+                <= self._request("GET", "/_ping", extra_headers={"X-Kiri-Background": "1"}, timeout=timeout).status
+                < 300
+            )
         except Exception:
             return False
 
@@ -783,11 +645,7 @@ class EngineSocketClient:
         return "docker"
 
     def ensure_image(self, image: str, *, pull: bool = True, timeout: float = 300.0) -> None:
-        """Verify ``image`` exists locally, pulling it when ``pull=True``.
-
-        Images confirmed present are cached per client, so repeated episode
-        creation skips the inspect round trip.
-        """
+        """Verify ``image`` exists locally (caching confirmed images), pulling when ``pull=True``."""
         with self._images_lock:
             if image in self._present_images:
                 return
@@ -803,7 +661,7 @@ class EngineSocketClient:
             self._present_images.add(image)
 
     def container_gateway_ip(self, container_id: str) -> str | None:
-        """Return the network gateway IP of ``container_id`` (the host bridge address), if any."""
+        """Return the network gateway IP of ``container_id``, if any."""
         resp = self._request("GET", f"{self.api_prefix}/containers/{container_id}/json", timeout=10.0)
         if not (200 <= resp.status < 300):
             return None
@@ -827,8 +685,7 @@ class EngineSocketClient:
         """Create an isolated idle container and return its ID."""
         if config.pull_if_missing:
             self.ensure_image(config.image, pull=True)
-
-        tmpfs: dict[str, str] = {}
+        tmpfs = {}
         if config.tmpfs_mb > 0:
             tmpfs["/tmp"] = f"rw,exec,nosuid,size={config.tmpfs_mb}m"
         if config.workspace_tmpfs_mb > 0:
@@ -905,11 +762,8 @@ class EngineSocketClient:
         with tarfile.open(fileobj=buf, mode="w") as tf:
             for rel_path, content in files.items():
                 raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-                clean = _normalize_container_relpath(rel_path, base_dir)
-                info = tarfile.TarInfo(name=clean)
-                info.size = len(raw)
-                info.mtime = now
-                info.mode = 0o644
+                info = tarfile.TarInfo(name=_normalize_container_relpath(rel_path, base_dir))
+                info.size, info.mtime, info.mode = len(raw), now, 0o644
                 tf.addfile(info, io.BytesIO(raw))
         encoded_path = urllib.parse.quote(base_dir, safe="/")
         resp = self._request(
@@ -923,22 +777,7 @@ class EngineSocketClient:
             raise SandboxInfraError(f"Archive upload failed: {self._error_message(resp)}")
 
     def get_file(self, container_id: str, path: str, *, max_bytes: int | None = None) -> bytes:
-        """Download a single file from ``container_id`` via tar archive.
-
-        Args:
-            container_id: Target container.
-            path: Absolute path of the file inside the container.
-            max_bytes: When set, at most this many bytes of the file are
-                returned and the archive download itself stops after
-                ``max_bytes`` plus a small tar-header margin.
-
-        Returns:
-            The (possibly truncated) file contents.
-
-        Raises:
-            FileNotFoundError: When the path is missing or is not a regular file.
-            SandboxInfraError: When the container engine returns a server error or fails I/O.
-        """
+        """Download a single regular file from ``container_id`` via tar archive."""
         encoded_path = urllib.parse.quote(path, safe="/")
         body_cap = None if max_bytes is None else max(0, int(max_bytes)) + _TAR_READ_SLACK_BYTES
         resp = self._request(
@@ -968,46 +807,19 @@ class EngineSocketClient:
         max_output_chars: int = 16384,
         max_stdin_bytes: int = 16 * 1024 * 1024,
     ) -> ExecResult:
-        """Execute ``cmd`` inside a running container and return captured output.
-
-        ``timeout`` is one monotonic deadline for the whole call (not a per-read
-        idle timeout). When it expires the command's process group is SIGKILLed
-        inside the container and ``timed_out=True`` is reported. Output is read
-        only up to a byte cap derived from ``max_output_chars``; a command that
-        exceeds it is killed and reported as failed with partial output.
-
-        Args:
-            container_id: Running container to execute in.
-            cmd: Argv of the command.
-            workdir: Working directory inside the container.
-            env: Extra environment variables.
-            stdin: Optional text fed to the command's standard input.
-            timeout: Overall wall-clock budget in seconds.
-            max_output_chars: Characters kept per output stream.
-            max_stdin_bytes: Largest accepted UTF-8 ``stdin`` payload.
-
-        Returns:
-            The :class:`ExecResult` of the command.
-        """
+        """Execute ``cmd`` in ``container_id`` with one overall deadline and bounded output."""
         deadline = time.monotonic() + max(0.0, float(timeout))
         if stdin is not None and len(stdin.encode("utf-8", errors="replace")) > max_stdin_bytes:
-            return ExecResult(
-                ok=False,
-                stdout="",
-                stderr=f"stdin payload exceeds max_stdin_bytes={max_stdin_bytes}.",
-                returncode=None,
-            )
+            return ExecResult(False, "", f"stdin payload exceeds max_stdin_bytes={max_stdin_bytes}.", None)
         stdin_path: str | None = None
-        killed = False
-        exec_started = False
+        killed = exec_started = False
         pid_path = f"/tmp/.ed_pid_{uuid.uuid4().hex}"
         backstop_s = max(1, math.ceil(float(timeout))) + 2
 
         try:
             if stdin is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return ExecResult(ok=False, stdout="", stderr="", returncode=None, timed_out=True)
+                if (remaining := deadline - time.monotonic()) <= 0:
+                    return ExecResult._timeout()
                 stdin_name = f".ed_stdin_{uuid.uuid4().hex}"
                 stdin_path = f"/tmp/{stdin_name}"
                 try:
@@ -1016,21 +828,9 @@ class EngineSocketClient:
                     else:
                         self.put_files(container_id, {stdin_name: stdin}, base_dir="/tmp")
                 except TimeoutError:
-                    return ExecResult(ok=False, stdout="", stderr="", returncode=None, timed_out=True)
+                    return ExecResult._timeout()
 
-            # The in-container SIGKILL backstop fires a little after the client deadline,
-            # so the client normally observes the timeout first and kills via the pid file.
-            exec_cmd = [
-                "/bin/sh",
-                "-c",
-                _EXEC_WATCHDOG_SCRIPT,
-                "sh",
-                pid_path,
-                str(backstop_s),
-                stdin_path or "",
-                *cmd,
-            ]
-
+            exec_cmd = ["/bin/sh", "-c", _EXEC_WATCHDOG_SCRIPT, "sh", pid_path, str(backstop_s), stdin_path or "", *cmd]
             create_payload: dict[str, tp.Any] = {
                 "AttachStdout": True,
                 "AttachStderr": True,
@@ -1043,9 +843,8 @@ class EngineSocketClient:
             if env:
                 create_payload["Env"] = [f"{k}={v}" for k, v in env.items()]
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return ExecResult(ok=False, stdout="", stderr="", returncode=None, timed_out=True)
+            if (remaining := deadline - time.monotonic()) <= 0:
+                return ExecResult._timeout()
             try:
                 created = self._request(
                     "POST",
@@ -1054,33 +853,15 @@ class EngineSocketClient:
                     timeout=min(15.0, remaining),
                 )
             except TimeoutError:
-                return ExecResult(ok=False, stdout="", stderr="", returncode=None, timed_out=True)
+                return ExecResult._timeout()
             if not (200 <= created.status < 300):
-                return ExecResult(
-                    ok=False,
-                    stdout="",
-                    stderr="",
-                    returncode=None,
-                    infra_error=f"exec create failed: {self._error_message(created)}",
-                )
+                return ExecResult._infra(f"exec create failed: {self._error_message(created)}")
             try:
                 exec_id = json.loads(created.body.decode("utf-8")).get("Id")
             except (UnicodeDecodeError, json.JSONDecodeError, AttributeError) as exc:
-                return ExecResult(
-                    ok=False,
-                    stdout="",
-                    stderr="",
-                    returncode=None,
-                    infra_error=f"exec create returned invalid JSON: {exc}",
-                )
+                return ExecResult._infra(f"exec create returned invalid JSON: {exc}")
             if not exec_id:
-                return ExecResult(
-                    ok=False,
-                    stdout="",
-                    stderr="",
-                    returncode=None,
-                    infra_error="exec create returned no Id.",
-                )
+                return ExecResult._infra("exec create returned no Id.")
 
             remaining = deadline - time.monotonic()
             try:
@@ -1097,7 +878,7 @@ class EngineSocketClient:
             except TimeoutError:
                 killed = True
                 self._kill_exec(container_id, pid_path)
-                return ExecResult(ok=False, stdout="", stderr="", returncode=None, timed_out=True)
+                return ExecResult._timeout()
             except BaseException:
                 if exec_started:
                     killed = True
@@ -1105,59 +886,33 @@ class EngineSocketClient:
                 raise
 
             if not (200 <= started.status < 300):
-                return ExecResult(
-                    ok=False,
-                    stdout="",
-                    stderr="",
-                    returncode=None,
-                    infra_error=f"exec start failed: {self._error_message(started)}",
-                )
+                return ExecResult._infra(f"exec start failed: {self._error_message(started)}")
 
             stdout, stderr = _demux_docker_stream(started.body, max_output_chars)
             if getattr(started, "truncated", False):
                 killed = True
                 self._kill_exec(container_id, pid_path)
                 note = "[output limit exceeded; command killed]"
-                return ExecResult(
-                    ok=False,
-                    stdout=stdout,
-                    stderr=f"{stderr}\n{note}" if stderr else note,
-                    returncode=None,
-                )
+                return ExecResult(False, stdout, f"{stderr}\n{note}" if stderr else note, None)
+
             inspected = self._request("GET", f"{self.api_prefix}/exec/{exec_id}/json", timeout=10.0)
             if not (200 <= inspected.status < 300):
-                return ExecResult(
-                    ok=False,
-                    stdout=stdout,
-                    stderr=stderr,
-                    returncode=None,
-                    infra_error=f"exec inspect failed: {self._error_message(inspected)}",
+                return ExecResult._infra(
+                    f"exec inspect failed: {self._error_message(inspected)}", stdout=stdout, stderr=stderr
                 )
             try:
                 meta = json.loads(inspected.body.decode("utf-8", errors="replace"))
             except json.JSONDecodeError as exc:
-                return ExecResult(
-                    ok=False,
-                    stdout=stdout,
-                    stderr=stderr,
-                    returncode=None,
-                    infra_error=f"exec inspect returned invalid JSON: {exc}",
-                )
+                return ExecResult._infra(f"exec inspect returned invalid JSON: {exc}", stdout=stdout, stderr=stderr)
             if not isinstance(meta, dict) or bool(meta.get("Running", False)) or meta.get("ExitCode") is None:
-                return ExecResult(
-                    ok=False,
-                    stdout=stdout,
-                    stderr=stderr,
-                    returncode=None,
-                    infra_error="exec inspect returned null ExitCode or still-running process.",
+                return ExecResult._infra(
+                    "exec inspect returned null ExitCode or still-running process.", stdout=stdout, stderr=stderr
                 )
             exit_code = int(meta["ExitCode"])
             return ExecResult(ok=(exit_code == 0), stdout=stdout, stderr=stderr, returncode=exit_code)
         except (SandboxInfraError, TimeoutError) as exc:
-            return ExecResult(ok=False, stdout="", stderr="", returncode=None, infra_error=str(exc))
+            return ExecResult._infra(str(exc))
         finally:
-            # After a kill the kill script removes the pid file itself; removing it here
-            # concurrently could race the kill and leave the command running.
             leftovers = [p for p in (stdin_path, pid_path if (exec_started and not killed) else None) if p]
             if leftovers:
                 try:
@@ -1166,7 +921,6 @@ class EngineSocketClient:
                     pass
 
     def _kill_exec(self, container_id: str, pid_path: str) -> None:
-        """SIGKILL the process group recorded in ``pid_path`` by the exec watchdog (best effort)."""
         try:
             self._detached_exec(container_id, ["/bin/sh", "-c", _EXEC_KILL_SCRIPT, "sh", pid_path])
         except Exception:
@@ -1176,16 +930,10 @@ class EngineSocketClient:
         self._detached_exec(container_id, ["rm", "-f", *paths])
 
     def _detached_exec(self, container_id: str, cmd: list[str], *, user: str | None = None) -> str | None:
-        """Start ``cmd`` detached in ``container_id`` and return the exec id (``None`` if not created)."""
         payload: dict[str, tp.Any] = {"AttachStdout": False, "AttachStderr": False, "Tty": False, "Cmd": cmd}
         if user is not None:
             payload["User"] = user
-        created = self._request(
-            "POST",
-            f"{self.api_prefix}/containers/{container_id}/exec",
-            body=payload,
-            timeout=5.0,
-        )
+        created = self._request("POST", f"{self.api_prefix}/containers/{container_id}/exec", body=payload, timeout=5.0)
         if not (200 <= created.status < 300):
             return None
         try:
@@ -1195,24 +943,12 @@ class EngineSocketClient:
         if not exec_id:
             return None
         started = self._request(
-            "POST",
-            f"{self.api_prefix}/exec/{exec_id}/start",
-            body={"Detach": True, "Tty": False},
-            timeout=5.0,
+            "POST", f"{self.api_prefix}/exec/{exec_id}/start", body={"Detach": True, "Tty": False}, timeout=5.0
         )
         return str(exec_id) if 200 <= started.status < 300 else None
 
     def kill_all_processes(self, container_id: str, *, wait: float = _KILL_ALL_WAIT_S) -> None:
-        """SIGKILL every process in ``container_id`` except its pid 1, as root.
-
-        Runs POSIX ``kill -9 -1`` in a detached root exec (the signalling shell
-        and pid 1 are spared), then waits up to ``wait`` seconds for the exec to
-        finish. Only processes in the container's pid namespace are reachable.
-
-        Raises:
-            SandboxInfraError: When the kill exec cannot be created, started, or
-                confirmed finished within ``wait`` seconds.
-        """
+        """SIGKILL every process in ``container_id`` except pid 1, waiting up to ``wait`` seconds."""
         exec_id = self._detached_exec(container_id, ["/bin/sh", "-c", _KILL_ALL_SCRIPT], user="root")
         if exec_id is None:
             raise SandboxInfraError(f"Could not start the process-kill exec in container {container_id}.")
@@ -1244,46 +980,28 @@ _UNSHARE_PREFIX_CACHE: dict[tuple[str, bool], tuple[str, ...] | None] = {}
 
 
 def _resolve_unshare_pidns_prefix(*, unshare_net: bool = False) -> tuple[str, ...] | None:
-    """Return a working Linux ``unshare`` user+PID namespace prefix, or ``None`` if unavailable.
-
-    Probes ``unshare`` once per ``(binary_path, unshare_net)`` pair using the strongest
-    flag set accepted by the host kernel and ``util-linux`` version, preferring
-    ``--map-current-user`` (preserves the caller's non-root UID) and
-    ``--kill-child=SIGKILL`` (kernel-enforced reaping of all descendants, including
-    ``setsid()`` processes, whenever ``unshare`` exits or is killed).
-    """
-    if not _POSIX:
-        return None
-    unshare_bin = shutil.which("unshare")
-    if unshare_bin is None:
+    """Return a probed Linux ``unshare`` user+PID namespace prefix, or ``None`` if unavailable."""
+    if not _POSIX or (unshare_bin := shutil.which("unshare")) is None:
         return None
     cache_key = (unshare_bin, bool(unshare_net))
     with _UNSHARE_PREFIX_LOCK:
         if cache_key in _UNSHARE_PREFIX_CACHE:
             return _UNSHARE_PREFIX_CACHE[cache_key]
-
     true_bin = "/bin/true" if os.path.exists("/bin/true") else (shutil.which("true") or "/bin/true")
-    net_flags: tuple[str, ...] = ("--net",) if unshare_net else ()
-    candidates: tuple[tuple[str, ...], ...] = (
-        (
-            unshare_bin,
-            "--user",
-            "--map-current-user",
-            "--pid",
-            "--fork",
-            "--mount-proc",
-            "--kill-child=SIGKILL",
-            *net_flags,
-        ),
-        (unshare_bin, "--user", "--map-current-user", "--pid", "--fork", "--mount-proc", *net_flags),
-        (unshare_bin, "--user", "--pid", "--fork", "--mount-proc", "--kill-child=SIGKILL", *net_flags),
-        (unshare_bin, "--user", "--pid", "--fork", "--mount-proc", *net_flags),
+    net = ("--net",) if unshare_net else ()
+    base = (unshare_bin, "--user")
+    mid = ("--pid", "--fork", "--mount-proc")
+    candidates = (
+        (*base, "--map-current-user", *mid, "--kill-child=SIGKILL", *net),
+        (*base, "--map-current-user", *mid, *net),
+        (*base, *mid, "--kill-child=SIGKILL", *net),
+        (*base, *mid, *net),
     )
     resolved: tuple[str, ...] | None = None
-    for candidate in candidates:
+    for cand in candidates:
         try:
             probe = subprocess.run(
-                [*candidate, "--", true_bin],
+                [*cand, "--", true_bin],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1291,11 +1009,10 @@ def _resolve_unshare_pidns_prefix(*, unshare_net: bool = False) -> tuple[str, ..
                 check=False,
             )
             if probe.returncode == 0:
-                resolved = candidate
+                resolved = cand
                 break
         except (OSError, subprocess.SubprocessError):
             continue
-
     with _UNSHARE_PREFIX_LOCK:
         _UNSHARE_PREFIX_CACHE[cache_key] = resolved
     return resolved
@@ -1303,9 +1020,7 @@ def _resolve_unshare_pidns_prefix(*, unshare_net: bool = False) -> tuple[str, ..
 
 _POST_EXEC_RLIMIT_CODE = (
     "import os, resource, signal, sys\n"
-    "cpu = int(sys.argv[1])\n"
-    "mem = int(sys.argv[2])\n"
-    "fsize = int(sys.argv[3])\n"
+    "cpu, mem, fsize = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])\n"
     "try:\n"
     "    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGXCPU})\n"
     "    signal.signal(signal.SIGXCPU, signal.SIG_DFL)\n"
@@ -1313,10 +1028,7 @@ _POST_EXEC_RLIMIT_CODE = (
     "    pass\n"
     "resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))\n"
     "if mem > 0:\n"
-    "    try:\n"
-    "        resource.setrlimit(resource.RLIMIT_AS, (mem, mem))\n"
-    "    except (ValueError, OSError):\n"
-    "        pass\n"
+    "    try:\n        resource.setrlimit(resource.RLIMIT_AS, (mem, mem))\n    except (ValueError, OSError):\n        pass\n"
     "if fsize > 0:\n"
     "    resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))\n"
     "os.execvp(sys.argv[4], sys.argv[4:])\n"
@@ -1357,34 +1069,15 @@ class SandboxSession(abc.ABC):
         stdin: str | None = None,
         timeout: float | None = None,
     ) -> ExecResult:
-        """Non-blocking wrapper around :meth:`exec` for async RL loops."""
-        return await asyncio.to_thread(
-            self.exec,
-            cmd,
-            workdir=workdir,
-            env=env,
-            stdin=stdin,
-            timeout=timeout,
-        )
+        """Non-blocking wrapper around :meth:`exec`."""
+        return await asyncio.to_thread(self.exec, cmd, workdir=workdir, env=env, stdin=stdin, timeout=timeout)
 
-    def run_python(
-        self,
-        code: str,
-        *,
-        stdin: str | None = None,
-        timeout: float | None = None,
-    ) -> ExecResult:
+    def run_python(self, code: str, *, stdin: str | None = None, timeout: float | None = None) -> ExecResult:
         """Execute an isolated Python snippet inside the session."""
         py_bin = sys.executable if isinstance(self, LocalSandboxSession) else "python3"
         return self.exec([py_bin, "-I", "-c", code], stdin=stdin, timeout=timeout)
 
-    def run_bash(
-        self,
-        command: str,
-        *,
-        shell: str = "/bin/sh",
-        timeout: float | None = None,
-    ) -> ExecResult:
+    def run_bash(self, command: str, *, shell: str = "/bin/sh", timeout: float | None = None) -> ExecResult:
         """Execute a shell command inside the session."""
         return self.exec([shell, "-c", command], timeout=timeout)
 
@@ -1394,29 +1087,10 @@ class SandboxSession(abc.ABC):
 
     @abc.abstractmethod
     def read_file(self, path: str, *, max_chars: int | None = None) -> str:
-        """Read a UTF-8 file from the session workspace.
-
-        Args:
-            path: Workspace-relative or session-rooted path.
-            max_chars: When set, only enough of the file is read to return at
-                most ``max_chars + 1`` characters (the extra character lets
-                callers detect truncation); the rest is never loaded.
-
-        Returns:
-            The decoded (possibly truncated) file text.
-        """
+        """Read a UTF-8 file from the session workspace (up to ``max_chars + 1`` when bounded)."""
 
     def kill_sandbox_processes(self) -> None:
-        """SIGKILL every process running inside the sandbox, leaving the session usable.
-
-        Used before grading so background processes the policy started cannot
-        tamper with verification. Implementations must never signal processes
-        outside the sandbox.
-
-        Raises:
-            NotImplementedError: When the session type cannot enumerate its processes.
-            SandboxInfraError: When the kill could not be carried out.
-        """
+        """SIGKILL every process running inside the sandbox, leaving the session usable."""
         raise NotImplementedError(f"{type(self).__name__} does not implement kill_sandbox_processes().")
 
     @abc.abstractmethod
@@ -1447,12 +1121,7 @@ class ContainerSandboxSession(SandboxSession):
             self._client_accepts_max_stdin = isinstance(client, EngineSocketClient)
         try:
             client.start_container(self._container_id)
-            res = client.exec_run(
-                self._container_id,
-                ["mkdir", "-p", "--", config.workdir],
-                workdir="/",
-                timeout=10.0,
-            )
+            res = client.exec_run(self._container_id, ["mkdir", "-p", "--", config.workdir], workdir="/", timeout=10.0)
             if res.infra_error or res.timed_out or (not res.ok and isinstance(client, EngineSocketClient)):
                 detail = res.infra_error or res.stderr or f"exit code {res.returncode}"
                 raise SandboxInfraError(f"Failed to prepare container workdir '{config.workdir}': {detail}")
@@ -1485,21 +1154,12 @@ class ContainerSandboxSession(SandboxSession):
         timeout: float | None = None,
     ) -> ExecResult:
         if self._closed:
-            return ExecResult(ok=False, stdout="", stderr="", returncode=None, infra_error="Session is closed.")
+            return ExecResult._infra("Session is closed.")
         if stdin is not None and len(stdin.encode("utf-8", errors="replace")) > self._config.max_stdin_bytes:
-            return ExecResult(
-                ok=False,
-                stdout="",
-                stderr=f"stdin payload exceeds max_stdin_bytes={self._config.max_stdin_bytes}.",
-                returncode=None,
-            )
+            return ExecResult(False, "", f"stdin payload exceeds max_stdin_bytes={self._config.max_stdin_bytes}.", None)
         argv = ["/bin/sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
-        merged_env = dict(self._config.env)
-        if env:
-            merged_env.update(env)
-        extra_kwargs: dict[str, tp.Any] = {}
-        if self._client_accepts_max_stdin:
-            extra_kwargs["max_stdin_bytes"] = self._config.max_stdin_bytes
+        merged_env = {**self._config.env, **(env or {})}
+        extra = {"max_stdin_bytes": self._config.max_stdin_bytes} if self._client_accepts_max_stdin else {}
         return self._client.exec_run(
             self._container_id,
             argv,
@@ -1508,7 +1168,7 @@ class ContainerSandboxSession(SandboxSession):
             stdin=stdin,
             timeout=float(timeout if timeout is not None else self._config.timeout),
             max_output_chars=self._config.max_output_chars,
-            **extra_kwargs,
+            **extra,
         )
 
     def write_files(self, files: collections.abc.Mapping[str, bytes | str]) -> None:
@@ -1516,22 +1176,19 @@ class ContainerSandboxSession(SandboxSession):
             raise SandboxInfraError("Session is closed.")
         if not files:
             return
-        normalized_paths = [_normalize_container_relpath(p, self._config.workdir) for p in files]
-        dirs = sorted({posixpath.dirname(c) for c in normalized_paths if posixpath.dirname(c) not in ("", ".")})
+        norm_paths = [_normalize_container_relpath(p, self._config.workdir) for p in files]
+        dirs = sorted({posixpath.dirname(c) for c in norm_paths if posixpath.dirname(c) not in ("", ".")})
         if dirs:
-            mkdir_targets = [posixpath.join(self._config.workdir, d) for d in dirs]
-            res = self._client.exec_run(
-                self._container_id,
-                ["mkdir", "-p", "--", *mkdir_targets],
-                workdir="/",
-                timeout=10.0,
-            )
+            targets = [posixpath.join(self._config.workdir, d) for d in dirs]
+            res = self._client.exec_run(self._container_id, ["mkdir", "-p", "--", *targets], workdir="/", timeout=10.0)
             if res.infra_error or res.timed_out:
-                detail = res.infra_error or "command timed out"
-                raise SandboxInfraError(f"Failed to create directories in container: {detail}")
+                raise SandboxInfraError(
+                    f"Failed to create directories in container: {res.infra_error or 'command timed out'}"
+                )
             if not res.ok:
-                detail = res.stderr or f"exit code {res.returncode}"
-                raise OSError(f"Failed to create directories in container: {detail}")
+                raise OSError(
+                    f"Failed to create directories in container: {res.stderr or f'exit code {res.returncode}'}"
+                )
         self._client.put_files(self._container_id, files, base_dir=self._config.workdir)
 
     def read_file(self, path: str, *, max_chars: int | None = None) -> str:
@@ -1541,11 +1198,12 @@ class ContainerSandboxSession(SandboxSession):
         if max_chars is None:
             return self._client.get_file(self._container_id, full).decode("utf-8", errors="replace")
         limit = max(0, int(max_chars))
-        raw = self._client.get_file(self._container_id, full, max_bytes=limit * 4 + 4)
-        return raw.decode("utf-8", errors="replace")[: limit + 1]
+        return self._client.get_file(self._container_id, full, max_bytes=limit * 4 + 4).decode(
+            "utf-8", errors="replace"
+        )[: limit + 1]
 
     def kill_sandbox_processes(self) -> None:
-        """SIGKILL every process in the container except pid 1 (runs ``kill -9 -1`` as root inside it)."""
+        """SIGKILL every process in the container except pid 1."""
         if self._closed:
             raise SandboxInfraError("Session is closed.")
         self._client.kill_all_processes(self._container_id)
@@ -1563,32 +1221,26 @@ def _rmtree_force(root: str) -> None:
     """Remove ``root``, restoring directory permissions (without following symlinks) if needed."""
     abs_root = os.path.abspath(root)
 
-    def _within_root(p: str) -> bool:
+    def _within(p: str) -> bool:
         ap = os.path.abspath(p)
         return ap == abs_root or ap.startswith(abs_root + os.sep)
 
     def _on_error(func: tp.Any, path: str, _exc: tp.Any) -> None:
         try:
-            if _within_root(path) and not os.path.islink(path):
-                mode = stat.S_IMODE(os.lstat(path).st_mode)
-                os.chmod(path, mode | stat.S_IRWXU)
-            parent = os.path.dirname(path)
-            if parent and _within_root(parent) and not os.path.islink(parent):
-                pmode = stat.S_IMODE(os.lstat(parent).st_mode)
-                os.chmod(parent, pmode | stat.S_IRWXU)
+            for candidate in (path, os.path.dirname(path)):
+                if candidate and _within(candidate) and not os.path.islink(candidate):
+                    os.chmod(candidate, stat.S_IMODE(os.lstat(candidate).st_mode) | stat.S_IRWXU)
             if func in (os.unlink, os.remove, os.rmdir):
                 func(path)
         except (OSError, TypeError):
             pass
 
+    rm_kw = {"onexc": _on_error} if sys.version_info >= (3, 12) else {"onerror": _on_error}
     for attempt in range(5):
         if not os.path.exists(root):
             return
         try:
-            if sys.version_info >= (3, 12):
-                shutil.rmtree(root, onexc=_on_error)
-            else:
-                shutil.rmtree(root, onerror=_on_error)
+            shutil.rmtree(root, **rm_kw)
         except OSError:
             pass
         if not os.path.exists(root):
@@ -1597,26 +1249,33 @@ def _rmtree_force(root: str) -> None:
             time.sleep(0.05)
 
 
-class LocalSandboxSession(SandboxSession):
-    """Default child-process session with a persistent per-episode workspace.
+def _open_regular_fd(
+    path: str,
+    flags: int,
+    *,
+    open_mode: str,
+    err_label: str,
+    dir_fd: int | None = None,
+    file_mode: int = 0o644,
+) -> tp.IO[bytes]:
+    """Open a regular file non-blockingly with ``O_NOFOLLOW``, rejecting FIFOs/symlinks/devices."""
+    full_flags = flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, full_flags, file_mode, dir_fd=dir_fd) if dir_fd is not None else os.open(path, full_flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(err_label)
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+        return os.fdopen(fd, open_mode)
+    except BaseException:
+        os.close(fd)
+        raise
 
-    When running unjailed (without ``bwrap``), :meth:`close` and
-    :meth:`kill_sandbox_processes` only kill the process groups spawned and
-    tracked by this session; any child process that calls ``setsid()`` to
-    create a new session/process group escapes cleanup.
-    """
+
+class LocalSandboxSession(SandboxSession):
+    """Child-process session with a persistent per-episode workspace and optional ``bwrap``/``unshare`` jail."""
 
     def __init__(self, config: ContainerConfig):
-        """Create a session for ``config``.
-
-        Raises:
-            ValueError: For an unknown ``use_jail`` policy.
-            SandboxInfraError: When the jail is required (``"auto"`` or
-                ``"required"``) but ``bwrap`` is unavailable, or when running
-                with ``use_jail="off"`` while ``network=False`` or
-                ``read_only_rootfs=True`` are requested (they cannot be enforced
-                without the jail).
-        """
         policy = config.use_jail
         if policy not in _JAIL_POLICIES:
             raise ValueError(f"use_jail must be one of {_JAIL_POLICIES}; got {policy!r}.")
@@ -1673,31 +1332,49 @@ class LocalSandboxSession(SandboxSession):
         """Whether commands run in a private PID namespace (via ``bwrap`` or ``unshare``)."""
         return self._bwrap is not None or self._unshare_prefix is not None
 
+    def _strip_workdir_prefix(self, abs_path: str) -> str:
+        cfg_wd = self._config.workdir.rstrip("/")
+        if cfg_wd and abs_path == cfg_wd:
+            return ""
+        if cfg_wd and abs_path.startswith(cfg_wd + "/"):
+            return abs_path[len(cfg_wd) + 1 :]
+        return abs_path.lstrip("/")
+
     def _resolve_local_path(self, rel_or_abs: str) -> str:
         if os.path.isabs(rel_or_abs):
             real = os.path.realpath(rel_or_abs)
             if real == self._root or real.startswith(self._root + os.sep):
                 return real
-            cfg_wd = self._config.workdir.rstrip("/")
-            if cfg_wd and rel_or_abs == cfg_wd:
-                return self._root
-            if cfg_wd and rel_or_abs.startswith(cfg_wd + "/"):
-                stripped = rel_or_abs[len(cfg_wd) + 1 :]
-            else:
-                stripped = rel_or_abs.lstrip("/")
-            target = os.path.realpath(os.path.join(self._root, stripped))
+            target = os.path.realpath(os.path.join(self._root, self._strip_workdir_prefix(rel_or_abs)))
         else:
             target = os.path.realpath(os.path.join(self._root, rel_or_abs))
         if target != self._root and not target.startswith(self._root + os.sep):
             raise ValueError(f"Path '{rel_or_abs}' escapes sandbox workspace.")
         return target
 
+    def _resolve_local_write_relpath(self, rel_or_abs: str) -> str:
+        """Resolve ``rel_or_abs`` lexically relative to ``self._root`` without following symlinks."""
+        if os.path.isabs(rel_or_abs):
+            norm = os.path.normpath(rel_or_abs)
+            if norm == self._root:
+                return ""
+            if norm.startswith(self._root + os.sep):
+                return norm[len(self._root) + 1 :]
+            if rel_or_abs.startswith(self._root + os.sep):
+                raise ValueError(f"Path '{rel_or_abs}' escapes sandbox workspace.")
+            joined = os.path.normpath(os.path.join(self._root, self._strip_workdir_prefix(rel_or_abs)))
+        else:
+            joined = os.path.normpath(os.path.join(self._root, rel_or_abs))
+        if joined != self._root and not joined.startswith(self._root + os.sep):
+            raise ValueError(f"Path '{rel_or_abs}' escapes sandbox workspace.")
+        return "" if joined == self._root else joined[len(self._root) + 1 :]
+
     @staticmethod
     def _sandbox_path() -> str:
         py_dirs = [os.path.dirname(os.path.abspath(sys.executable))]
-        real_py_dir = os.path.dirname(os.path.realpath(sys.executable))
-        if real_py_dir not in py_dirs:
-            py_dirs.append(real_py_dir)
+        real_dir = os.path.dirname(os.path.realpath(sys.executable))
+        if real_dir not in py_dirs:
+            py_dirs.append(real_dir)
         return f"{':'.join(py_dirs)}:{_DEFAULT_PATH}"
 
     def _build_bwrap_argv(self, argv: list[str], cwd: str) -> list[str]:
@@ -1713,20 +1390,15 @@ class LocalSandboxSession(SandboxSession):
             "--die-with-parent",
         ]
         runtime_dirs = ["/usr", "/bin", "/sbin", "/lib", "/lib64"]
-        for candidate in (
-            os.path.realpath(sys.base_prefix),
-            os.path.abspath(sys.prefix),
-            os.path.realpath(sys.prefix),
-        ):
-            if candidate and not any(candidate == d or candidate.startswith(d + "/") for d in runtime_dirs):
-                runtime_dirs.append(candidate)
+        for cand in (os.path.realpath(sys.base_prefix), os.path.abspath(sys.prefix), os.path.realpath(sys.prefix)):
+            if cand and not any(cand == d or cand.startswith(d + "/") for d in runtime_dirs):
+                runtime_dirs.append(cand)
         for d in runtime_dirs:
             if os.path.exists(d):
                 cmd += ["--ro-bind", d, d]
         cmd += ["--dev", "/dev", "--proc", "/proc"]
         if self._config.tmpfs_mb > 0:
-            tmpfs_bytes = int(self._config.tmpfs_mb) * 1024 * 1024
-            cmd += ["--size", str(tmpfs_bytes), "--tmpfs", "/tmp"]
+            cmd += ["--size", str(int(self._config.tmpfs_mb) * 1024 * 1024), "--tmpfs", "/tmp"]
         else:
             cmd += ["--dir", "/tmp"]
         if not self._config.network:
@@ -1736,10 +1408,7 @@ class LocalSandboxSession(SandboxSession):
                 if os.path.exists(p):
                     cmd += ["--ro-bind", p, p]
         exe_arg = argv[0]
-        if os.path.isabs(exe_arg):
-            resolved_exe = exe_arg
-        elif os.sep in exe_arg or (os.altsep and os.altsep in exe_arg):
-            # Relative path (e.g. "./run.sh" or "sub/tool"): resolve against sandbox cwd, never host cwd.
+        if os.path.isabs(exe_arg) or os.sep in exe_arg or (os.altsep and os.altsep in exe_arg):
             resolved_exe = exe_arg
         else:
             resolved_exe = shutil.which(exe_arg, path=self._sandbox_path()) or exe_arg
@@ -1755,20 +1424,13 @@ class LocalSandboxSession(SandboxSession):
         timeout: float | None = None,
     ) -> ExecResult:
         if self._closed:
-            return ExecResult(ok=False, stdout="", stderr="", returncode=None, infra_error="Session is closed.")
+            return ExecResult._infra("Session is closed.")
         cwd = self._resolve_local_path(workdir) if workdir else self._root
         os.makedirs(cwd, exist_ok=True)
         budget = float(timeout if timeout is not None else self._config.timeout)
-        stdin_bytes: bytes | None = None
-        if stdin is not None:
-            stdin_bytes = stdin.encode("utf-8", errors="replace")
-            if len(stdin_bytes) > self._config.max_stdin_bytes:
-                return ExecResult(
-                    ok=False,
-                    stdout="",
-                    stderr=f"stdin payload exceeds max_stdin_bytes={self._config.max_stdin_bytes}.",
-                    returncode=None,
-                )
+        stdin_bytes = stdin.encode("utf-8", errors="replace") if stdin is not None else None
+        if stdin_bytes is not None and len(stdin_bytes) > self._config.max_stdin_bytes:
+            return ExecResult(False, "", f"stdin payload exceeds max_stdin_bytes={self._config.max_stdin_bytes}.", None)
         cpu_cap = math.ceil(budget) + 1
         mem_bytes = int(self._config.memory_mb) * 1024 * 1024 if self._config.memory_mb > 0 else 0
         fsize_bytes = int(self._config.max_file_size_mb) * 1024 * 1024 if self._config.max_file_size_mb > 0 else 0
@@ -1777,12 +1439,12 @@ class LocalSandboxSession(SandboxSession):
         full_argv = self._build_bwrap_argv(argv, cwd) if self._bwrap is not None else argv
         if _POSIX:
             if _PRLIMIT_BIN is not None:
-                rlimit_prefix = [_PRLIMIT_BIN, f"--cpu={cpu_cap}:{cpu_cap + 1}"]
+                rlimit = [_PRLIMIT_BIN, f"--cpu={cpu_cap}:{cpu_cap + 1}"]
                 if mem_bytes > 0:
-                    rlimit_prefix.append(f"--as={mem_bytes}:{mem_bytes}")
+                    rlimit.append(f"--as={mem_bytes}:{mem_bytes}")
                 if fsize_bytes > 0:
-                    rlimit_prefix.append(f"--fsize={fsize_bytes}:{fsize_bytes}")
-                limited_argv = [*rlimit_prefix, "--", *full_argv]
+                    rlimit.append(f"--fsize={fsize_bytes}:{fsize_bytes}")
+                limited_argv = [*rlimit, "--", *full_argv]
             else:
                 limited_argv = [
                     sys.executable,
@@ -1799,17 +1461,15 @@ class LocalSandboxSession(SandboxSession):
         else:
             spawn_argv = full_argv
 
-        proc_env = {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
-        proc_env.update(
-            PATH=self._sandbox_path(),
-            HOME=self._root,
-            TMPDIR=self._root,
-            PYTHONDONTWRITEBYTECODE="1",
-        )
-        proc_env.update(self._config.env)
-        if env:
-            proc_env.update(env)
-
+        proc_env = {
+            **{k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ},
+            "PATH": self._sandbox_path(),
+            "HOME": self._root,
+            "TMPDIR": self._root,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            **self._config.env,
+            **(env or {}),
+        }
         try:
             proc = subprocess.Popen(
                 spawn_argv,
@@ -1825,7 +1485,7 @@ class LocalSandboxSession(SandboxSession):
                 with self._pgid_lock:
                     self._spawned_pgids.add(proc.pid)
         except OSError as exc:
-            return ExecResult(ok=False, stdout="", stderr="", returncode=None, infra_error=str(exc))
+            return ExecResult._infra(str(exc))
 
         out_buf: list[bytes] = []
         err_buf: list[bytes] = []
@@ -1837,10 +1497,7 @@ class LocalSandboxSession(SandboxSession):
                 return
             kept = 0
             try:
-                while True:
-                    chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
-                    if not chunk:
-                        break
+                while chunk := (stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)):
                     if kept < byte_cap:
                         piece = chunk[: byte_cap - kept]
                         sink.append(piece)
@@ -1854,8 +1511,6 @@ class LocalSandboxSession(SandboxSession):
                     pass
 
         def _feed(stream: tp.IO[bytes], payload: bytes) -> None:
-            # Runs off the caller's thread so a child that never reads stdin cannot block
-            # the deadline/kill path; the write fails with EPIPE once the child is killed.
             try:
                 stream.write(payload)
             except (BrokenPipeError, OSError, ValueError):
@@ -1866,20 +1521,12 @@ class LocalSandboxSession(SandboxSession):
                 except (BrokenPipeError, OSError, ValueError):
                     pass
 
-        def _kill_proc_group() -> None:
-            if _POSIX:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    proc.kill()
-            else:
+        def _kill_group() -> None:
+            if not (_POSIX and _signal_group(proc.pid, signal.SIGKILL)):
                 proc.kill()
 
-        t_out: threading.Thread | None = None
-        t_err: threading.Thread | None = None
-        t_in: threading.Thread | None = None
-        timed_out = False
-        killed_group = False
+        t_out = t_err = t_in = None
+        timed_out = killed_group = False
         try:
             t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
             t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
@@ -1888,17 +1535,15 @@ class LocalSandboxSession(SandboxSession):
             if stdin_bytes is not None and proc.stdin is not None:
                 t_in = threading.Thread(target=_feed, args=(proc.stdin, stdin_bytes), daemon=True)
                 t_in.start()
-
             try:
                 proc.wait(timeout=budget)
             except subprocess.TimeoutExpired:
-                timed_out = True
-                killed_group = True
-                _kill_proc_group()
+                timed_out = killed_group = True
+                _kill_group()
                 proc.wait()
         except BaseException:
             killed_group = True
-            _kill_proc_group()
+            _kill_group()
             try:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
@@ -1916,9 +1561,7 @@ class LocalSandboxSession(SandboxSession):
                     thread.join(timeout=1.0)
             if _POSIX:
                 if killed_group:
-                    kill_deadline = time.monotonic() + 0.5
-                    while _signal_group(proc.pid, 0) and time.monotonic() < kill_deadline:
-                        time.sleep(0.01)
+                    _wait_groups_gone([proc.pid], 0.5)
                 if not _signal_group(proc.pid, 0):
                     with self._pgid_lock:
                         self._spawned_pgids.discard(proc.pid)
@@ -1932,129 +1575,65 @@ class LocalSandboxSession(SandboxSession):
             timed_out=timed_out,
         )
 
-    def _resolve_local_write_relpath(self, rel_or_abs: str) -> str:
-        """Resolve ``rel_or_abs`` lexically relative to ``self._root`` without following symlinks."""
-        if os.path.isabs(rel_or_abs):
-            norm = os.path.normpath(rel_or_abs)
-            if norm == self._root:
-                return ""
-            if norm.startswith(self._root + os.sep):
-                return norm[len(self._root) + 1 :]
-            if rel_or_abs.startswith(self._root + os.sep):
-                raise ValueError(f"Path '{rel_or_abs}' escapes sandbox workspace.")
-            cfg_wd = self._config.workdir.rstrip("/")
-            if cfg_wd and rel_or_abs == cfg_wd:
-                return ""
-            if cfg_wd and rel_or_abs.startswith(cfg_wd + "/"):
-                stripped = rel_or_abs[len(cfg_wd) + 1 :]
-            else:
-                stripped = rel_or_abs.lstrip("/")
-            joined = os.path.normpath(os.path.join(self._root, stripped))
-        else:
-            joined = os.path.normpath(os.path.join(self._root, rel_or_abs))
-        if joined != self._root and not joined.startswith(self._root + os.sep):
-            raise ValueError(f"Path '{rel_or_abs}' escapes sandbox workspace.")
-        return "" if joined == self._root else joined[len(self._root) + 1 :]
-
     def write_files(self, files: collections.abc.Mapping[str, bytes | str]) -> None:
         if self._closed:
             raise SandboxInfraError("Session is closed.")
         for rel_path, content in files.items():
-            rel = self._resolve_local_write_relpath(rel_path)
-            parts = [p for p in rel.split(os.sep) if p and p != "."]
+            parts = [p for p in self._resolve_local_write_relpath(rel_path).split(os.sep) if p and p != "."]
             if not parts:
                 raise IsADirectoryError(f"Cannot write '{rel_path}': destination is a directory.")
             raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-            if _POSIX:
-                parent_parts, filename = parts[:-1], parts[-1]
-                dir_fd: int | None = None
-                try:
-                    dir_fd = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY)
-                    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-                    for part in parent_parts:
-                        try:
-                            os.mkdir(part, 0o755, dir_fd=dir_fd)
-                        except FileExistsError:
-                            pass
-                        next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
-                        os.close(dir_fd)
-                        dir_fd = next_fd
-                    open_flags = (
-                        os.O_WRONLY
-                        | os.O_CREAT
-                        | os.O_TRUNC
-                        | getattr(os, "O_NONBLOCK", 0)
-                        | getattr(os, "O_NOFOLLOW", 0)
-                    )
-                    fd = os.open(filename, open_flags, 0o644, dir_fd=dir_fd)
-                    try:
-                        if not stat.S_ISREG(os.fstat(fd).st_mode):
-                            raise OSError(f"Cannot write '{rel_path}': destination is not a regular file.")
-                        if hasattr(os, "set_blocking"):
-                            os.set_blocking(fd, True)
-                        f = os.fdopen(fd, "wb")
-                    except BaseException:
-                        os.close(fd)
-                        raise
-                    with f:
-                        f.write(raw)
-                finally:
-                    if dir_fd is not None:
-                        try:
-                            os.close(dir_fd)
-                        except OSError:
-                            pass
-            else:
+            if not _POSIX:
                 target = self._resolve_local_path(rel_path)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with open(target, "wb") as f:
                     f.write(raw)
+                continue
+            dir_fd: int | None = None
+            try:
+                dir_fd = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY)
+                dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+                for part in parts[:-1]:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=dir_fd)
+                    except FileExistsError:
+                        pass
+                    next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                    os.close(dir_fd)
+                    dir_fd = next_fd
+                with _open_regular_fd(
+                    parts[-1],
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                    open_mode="wb",
+                    err_label=f"Cannot write '{rel_path}': destination is not a regular file.",
+                    dir_fd=dir_fd,
+                ) as f:
+                    f.write(raw)
+            finally:
+                if dir_fd is not None:
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass
 
     def read_file(self, path: str, *, max_chars: int | None = None) -> str:
         if self._closed:
             raise SandboxInfraError("Session is closed.")
-        target = self._resolve_local_path(path)
-        # O_NONBLOCK keeps an agent-created FIFO from blocking the open; O_NOFOLLOW refuses a symlink swapped in
-        # after the path was resolved. Anything that is not a regular file (FIFO, socket, device) is refused.
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(target, flags)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise OSError(f"'{path}' is not a regular file.")
-            if hasattr(os, "set_blocking"):
-                os.set_blocking(fd, True)
-            f = os.fdopen(fd, "rb")
-        except BaseException:
-            os.close(fd)
-            raise
-        with f:
-            # UTF-8 uses at most 4 bytes per character; read only what max_chars can need.
+        with _open_regular_fd(
+            self._resolve_local_path(path), os.O_RDONLY, open_mode="rb", err_label=f"'{path}' is not a regular file."
+        ) as f:
             raw = f.read() if max_chars is None else f.read(max(0, int(max_chars)) * 4 + 4)
         text = raw.decode("utf-8", errors="replace")
         return text if max_chars is None else text[: max(0, int(max_chars)) + 1]
 
     def kill_sandbox_processes(self) -> None:
-        """SIGKILL every process group this session started and wait briefly for them to exit.
-
-        Every command runs as the leader of a new process group, so its
-        background children (``&``, ``nohup``) die with the group. When jailed,
-        each command's ``bwrap`` owns a private pid namespace whose init dies
-        with it (``--die-with-parent``), taking every process in the namespace,
-        including ``setsid``'d ones. Unjailed local mode (explicit
-        ``use_jail='off'``) cannot guarantee that a process which called
-        ``setsid()`` is reaped. Processes this session did not start are never
-        signalled, and the caller's own process group is skipped.
-        """
+        """SIGKILL every process group this session started (excluding our own)."""
         if not _POSIX:
             raise SandboxInfraError("kill_sandbox_processes requires a POSIX host.")
         own = os.getpgrp()
         with self._pgid_lock:
             pgids = [g for g in self._spawned_pgids if g > 0 and g != own]
-        live = [g for g in pgids if _signal_group(g, signal.SIGKILL)]
-        deadline = time.monotonic() + _KILL_ALL_WAIT_S
-        while live and time.monotonic() < deadline:
-            time.sleep(0.01)
-            live = [g for g in live if _signal_group(g, 0)]
+        live = _wait_groups_gone([g for g in pgids if _signal_group(g, signal.SIGKILL)], _KILL_ALL_WAIT_S)
         with self._pgid_lock:
             self._spawned_pgids.difference_update(g for g in pgids if g not in live)
 
@@ -2068,34 +1647,12 @@ class LocalSandboxSession(SandboxSession):
                     self._spawned_pgids.clear()
                 if pgids:
                     _terminate_process_groups(pgids, grace=0.05)
-                    live = [g for g in pgids if _signal_group(g, 0)]
-                    deadline = time.monotonic() + _KILL_ALL_WAIT_S
-                    while live and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                        live = [g for g in live if _signal_group(g, 0)]
+                    _wait_groups_gone([g for g in pgids if _signal_group(g, 0)], _KILL_ALL_WAIT_S)
             _rmtree_force(self._root)
 
 
 def discover_engine_endpoint(backend: str = "kiri", *, auto_install: bool = False) -> tuple[str | None, str]:
-    """Resolve an execution backend endpoint.
-
-    Explicit sockets are passed to :class:`KiriRuntime` / :class:`SandboxPool`
-    as ``endpoint=``; only the standard ``DOCKER_HOST`` variable is consulted.
-
-    Args:
-        backend: ``"kiri"`` (default; boots an installed Kiri daemon when none
-            answers), ``"docker"`` (require Docker-compatible daemon), ``"auto"``
-            (try Kiri, then Docker, then the bwrap-jailed local backend), or
-            ``"local"`` (child-process sandbox).
-        auto_install: Download Kiri when no binary is installed (off by default;
-            run ``easydel setup kiri`` instead).
-
-    Returns:
-        ``(endpoint, resolved_backend)`` where ``endpoint`` is ``None`` for ``"local"``.
-
-    Raises:
-        SandboxInfraError: When the requested backend is unavailable.
-    """
+    """Resolve an execution backend endpoint into ``(endpoint, resolved_backend)``."""
     endpoint, kind, _started = _discover_engine_endpoint(backend, auto_install=auto_install)
     return endpoint, kind
 
@@ -2116,11 +1673,9 @@ def _discover_engine_endpoint(backend: str, *, auto_install: bool = False) -> tu
         f"unix://{home / '.kiri' / 'run' / 'docker.sock'}",
         f"unix://{home / 'Library' / 'Application Support' / 'Kiri' / 'run' / 'docker.sock'}",
     ]
-
     if mode in {"auto", "kiri"}:
         for cand in kiri_candidates:
-            sock_path = cand.removeprefix("unix://")
-            if os.path.exists(sock_path) and EngineSocketClient(cand).ping():
+            if os.path.exists(cand.removeprefix("unix://")) and EngineSocketClient(cand).ping():
                 return cand, "kiri", False
         if mode == "kiri":
             from .kiri_installer import _ensure_daemon
@@ -2128,17 +1683,11 @@ def _discover_engine_endpoint(backend: str, *, auto_install: bool = False) -> tu
             booted, started = _ensure_daemon(auto_install=auto_install)
             return booted, "kiri", started
 
-    docker_candidates: list[str] = []
-    docker_env = os.environ.get("DOCKER_HOST")
-    if docker_env:
-        docker_candidates.append(docker_env)
-    docker_candidates.extend(
-        [
-            "unix:///var/run/docker.sock",
-            f"unix://{home / '.orbstack' / 'run' / 'docker.sock'}",
-            f"unix://{home / '.docker' / 'run' / 'docker.sock'}",
-        ]
-    )
+    docker_candidates = ([os.environ["DOCKER_HOST"]] if os.environ.get("DOCKER_HOST") else []) + [
+        "unix:///var/run/docker.sock",
+        f"unix://{home / '.orbstack' / 'run' / 'docker.sock'}",
+        f"unix://{home / '.docker' / 'run' / 'docker.sock'}",
+    ]
     for cand in docker_candidates:
         if cand.startswith("unix://") and not os.path.exists(cand.removeprefix("unix://")):
             continue
@@ -2156,16 +1705,7 @@ def _discover_engine_endpoint(backend: str, *, auto_install: bool = False) -> tu
 
 
 class KiriRuntime:
-    """Factory that provisions :class:`SandboxSession` instances.
-
-    Defaults to ``backend="kiri"``: an existing Kiri daemon is reused, or an
-    installed ``kiri`` binary is booted (installation itself is an explicit
-    ``easydel setup kiri`` step unless ``auto_install=True``). Daemons booted by
-    this runtime are stopped by :meth:`close`. Pass ``backend="local"`` or
-    ``backend="auto"`` (or an explicit ``endpoint``) to run locally or target
-    another Engine socket. When ``backend="auto"`` falls back to local
-    execution the session always requires the ``bwrap`` jail.
-    """
+    """Factory that provisions :class:`SandboxSession` instances (Kiri, Docker, auto, or local)."""
 
     def __init__(
         self,
@@ -2176,15 +1716,6 @@ class KiriRuntime:
         auto_install: bool = False,
         token: str | None = None,
     ):
-        """Create a runtime.
-
-        Args:
-            backend: ``"kiri"``, ``"docker"``, ``"auto"`` or ``"local"``.
-            endpoint: Explicit engine endpoint (skips discovery).
-            config: Default :class:`ContainerConfig` for sessions.
-            auto_install: Download Kiri when no binary is installed.
-            token: Shared secret sent to authenticated sandbox bridges.
-        """
         self._requested_backend = backend.lower()
         self._explicit_endpoint = endpoint
         self._default_config = config or ContainerConfig()
@@ -2231,17 +1762,16 @@ class KiriRuntime:
         endpoint, backend_kind = self.resolve()
         if endpoint is None or backend_kind == "local":
             if self._requested_backend == "auto" and cfg.use_jail == "auto":
-                # Reached by fallback: never silently downgrade to unjailed execution.
                 cfg = dataclasses.replace(cfg, use_jail="required")
             return LocalSandboxSession(cfg)
         return ContainerSandboxSession(self._client(endpoint), cfg)
 
     async def create_session_async(self, config: ContainerConfig | None = None) -> SandboxSession:
-        """Non-blocking :meth:`create_session` for async RL rollout workers."""
+        """Non-blocking :meth:`create_session`."""
         return await asyncio.to_thread(self.create_session, config)
 
     def close(self) -> None:
-        """Stop the Kiri daemons this runtime booted (daemons it merely reused are left running)."""
+        """Stop the Kiri daemons this runtime booted (reused daemons keep running)."""
         with self._clients_lock:
             self._clients.clear()
         with self._owned_lock:
@@ -2260,13 +1790,7 @@ class KiriRuntime:
 
 
 class SandboxPool:
-    """Consistent-hashed pool of sandbox runtimes for synchronous and async RL.
-
-    Routes ``acquire(affinity_key=...)`` deterministically by ``affinity_key``
-    (e.g. ``rollout_id``) so multi-turn steps of an asynchronous trajectory
-    land on the same sandbox node while balancing episodes across CPU hosts.
-    Daemons booted while building the pool are stopped by :meth:`close`.
-    """
+    """Consistent-hashed pool of sandbox runtimes for synchronous and async RL."""
 
     def __init__(
         self,
@@ -2277,37 +1801,17 @@ class SandboxPool:
         token: str | None = None,
         auto_install: bool = False,
     ):
-        """Create a pool.
-
-        Args:
-            endpoints: Engine endpoints, or ``"shm:N"`` / ``"pod-shm:N"`` specs that
-                boot local RAM-backed daemons (pod specs stay host-local; use
-                :meth:`from_pod_shm` with ``expose_bridge=True`` for cross-host pools).
-            backend: Backend used when no endpoints are given.
-            config: Default :class:`ContainerConfig`.
-            token: Shared secret sent to authenticated sandbox bridges.
-            auto_install: Download Kiri when booting daemons and none is installed.
-        """
         self._config = config or ContainerConfig()
         self._token = token
         self._auto_install = bool(auto_install)
         self._owned_daemons: list[str] = []
         self._owned_bridges: list[tuple[str, int]] = []
-        resolved_endpoints: list[str] | None = None
-        if isinstance(endpoints, str):
-            resolved_endpoints = self._expand_endpoint_specs([endpoints])
-        elif endpoints:
-            resolved_endpoints = self._expand_endpoint_specs(list(endpoints))
-
-        if resolved_endpoints:
+        raw_specs = [endpoints] if isinstance(endpoints, str) else (list(endpoints) if endpoints else [])
+        resolved = self._expand_endpoint_specs(raw_specs) if raw_specs else []
+        if resolved:
+            rt_backend = "kiri" if backend == "local" else backend
             self._runtimes = [
-                KiriRuntime(
-                    backend="kiri" if backend == "local" else backend,
-                    endpoint=ep,
-                    config=self._config,
-                    token=token,
-                )
-                for ep in resolved_endpoints
+                KiriRuntime(backend=rt_backend, endpoint=ep, config=self._config, token=token) for ep in resolved
             ]
         else:
             self._runtimes = [
@@ -2326,14 +1830,37 @@ class SandboxPool:
                 if parsed is None:
                     expanded.append(spec)
                     continue
-                _scope, count = parsed
-                uris, started = _ensure_shm_pool(num_daemons=count, auto_install=self._auto_install)
+                uris, started = _ensure_shm_pool(num_daemons=parsed[1], auto_install=self._auto_install)
                 self._owned_daemons.extend(started)
                 expanded.extend(uris)
         except BaseException:
             self.close()
             raise
         return expanded
+
+    @classmethod
+    def _build_shm_pool(
+        cls,
+        endpoints: list[str],
+        started: list[str],
+        opened_bridges: list[tuple[str, int]],
+        *,
+        config: ContainerConfig | None,
+        token: str | None = None,
+    ) -> SandboxPool:
+        from .kiri_installer import _close_tcp_bridges, shutdown_kiri_daemons
+
+        try:
+            pool = cls(endpoints=endpoints, backend="kiri", config=config, token=token)
+        except BaseException:
+            if opened_bridges:
+                _close_tcp_bridges(opened_bridges)
+            if started:
+                shutdown_kiri_daemons(started)
+            raise
+        pool._owned_daemons.extend(started)
+        pool._owned_bridges.extend(opened_bridges)
+        return pool
 
     @classmethod
     def from_pod_shm(
@@ -2350,12 +1877,8 @@ class SandboxPool:
         bridge_token: str | None = None,
         allowed_peers: collections.abc.Sequence[str] | None = None,
     ) -> SandboxPool:
-        """Create a RAM-backed Kiri pool, optionally spanning every TPU host (e.g. 4x8 = 32 daemons).
-
-        Cross-host pools require ``expose_bridge=True`` and a ``bridge_token``
-        shared by every host; see ``kiri_installer.ensure_kiri_pod_shm_pool``.
-        """
-        from .kiri_installer import _close_tcp_bridges, _ensure_pod_shm_pool, shutdown_kiri_daemons
+        """Create a RAM-backed Kiri pool, optionally spanning every TPU host."""
+        from .kiri_installer import _ensure_pod_shm_pool
 
         endpoints, started, opened_bridges = _ensure_pod_shm_pool(
             num_daemons_per_host,
@@ -2368,17 +1891,7 @@ class SandboxPool:
             bridge_token=bridge_token,
             allowed_peers=list(allowed_peers) if allowed_peers is not None else None,
         )
-        try:
-            pool = cls(endpoints=endpoints, backend="kiri", config=config, token=bridge_token)
-        except BaseException:
-            if opened_bridges:
-                _close_tcp_bridges(opened_bridges)
-            if started:
-                shutdown_kiri_daemons(started)
-            raise
-        pool._owned_daemons.extend(started)
-        pool._owned_bridges.extend(opened_bridges)
-        return pool
+        return cls._build_shm_pool(endpoints, started, opened_bridges, config=config, token=bridge_token)
 
     @classmethod
     def from_local_shm(
@@ -2391,24 +1904,13 @@ class SandboxPool:
         budget: KiriDaemonBudget | None = None,
         kiri_bin: str | None = None,
     ) -> SandboxPool:
-        """Create a local RAM-backed Kiri pool in ``/dev/shm`` with zero external CPU VMs."""
-        from .kiri_installer import _ensure_shm_pool, shutdown_kiri_daemons
+        """Create a local RAM-backed Kiri pool in ``/dev/shm``."""
+        from .kiri_installer import _ensure_shm_pool
 
         endpoints, started = _ensure_shm_pool(
-            num_daemons,
-            data_dir=data_dir,
-            kiri_bin=kiri_bin,
-            auto_install=auto_install,
-            budget=budget,
+            num_daemons, data_dir=data_dir, kiri_bin=kiri_bin, auto_install=auto_install, budget=budget
         )
-        try:
-            pool = cls(endpoints=endpoints, backend="kiri", config=config)
-        except BaseException:
-            if started:
-                shutdown_kiri_daemons(started)
-            raise
-        pool._owned_daemons.extend(started)
-        return pool
+        return cls._build_shm_pool(endpoints, started, [], config=config)
 
     @property
     def size(self) -> int:
@@ -2426,28 +1928,18 @@ class SandboxPool:
         digest = hashlib.sha256(str(affinity_key).encode("utf-8")).digest()
         return int.from_bytes(digest[:8], "big") % len(self._runtimes)
 
-    def acquire(
-        self,
-        *,
-        affinity_key: str | int | None = None,
-        config: ContainerConfig | None = None,
-    ) -> SandboxSession:
+    def acquire(self, *, affinity_key: str | int | None = None, config: ContainerConfig | None = None) -> SandboxSession:
         """Provision a session pinned by ``affinity_key``."""
-        idx = self.select_index(affinity_key)
-        return self._runtimes[idx].create_session(config=config or self._config)
+        return self._runtimes[self.select_index(affinity_key)].create_session(config=config or self._config)
 
     async def acquire_async(
-        self,
-        *,
-        affinity_key: str | int | None = None,
-        config: ContainerConfig | None = None,
+        self, *, affinity_key: str | int | None = None, config: ContainerConfig | None = None
     ) -> SandboxSession:
-        """Non-blocking :meth:`acquire` for async RL rollout workers."""
-        idx = self.select_index(affinity_key)
-        return await self._runtimes[idx].create_session_async(config=config or self._config)
+        """Non-blocking :meth:`acquire`."""
+        return await self._runtimes[self.select_index(affinity_key)].create_session_async(config=config or self._config)
 
     def close(self) -> None:
-        """Stop the daemons and TCP bridges this pool (or its runtimes) opened; reused daemons keep running."""
+        """Stop the daemons and TCP bridges this pool (or its runtimes) opened."""
         for rt in getattr(self, "_runtimes", []):
             rt.close()
         bridges = list(getattr(self, "_owned_bridges", []))

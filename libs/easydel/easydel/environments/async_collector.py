@@ -12,27 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Asynchronous multi-turn RL environment trajectory collection and filtering.
-
-Bridges :class:`AgenticEnvironment` / Kiri ``SandboxPool`` instances to EasyDeL's
-asynchronous online RL stack (:class:`BoundedAsyncRolloutCoordinator` and
-:class:`OnlineRLTrajectory`), implementing:
-
-* **Completion-order collection** so slow multi-turn sandboxes never block short
-  trajectories;
-* **Token-in-Token-out (TITO)** span tracking where model-generated action
-  tokens carry ``action_mask=1`` and ``behavior_logps`` while environment
-  observations carry ``attention_mask=1, action_mask=0``;
-* **Multi-version staleness tracking** ``(w_0, ..., w_k)`` across multi-turn
-  weight syncs, dropping trajectories whose oldest policy version ``w_0`` lags
-  by more than ``max_staleness``;
-* **Environment crash isolation** (``info["env_error"]``), dropping infra-failed
-  rollouts and padding incomplete GRPO groups when at least half of the group
-  succeeded.
-"""
+"""Asynchronous multi-turn RL environment trajectory collection and filtering."""
 
 from __future__ import annotations
 
+import collections
 import collections.abc
 import dataclasses
 import math
@@ -47,33 +31,25 @@ from easydel.trainers._online_rl.async_rollout import (
     AsyncRolloutError,
     AsyncRolloutWorkerError,
     BoundedAsyncRolloutCoordinator,
-    CompletedRollout,
     PolicySnapshot,
-    RolloutTicket,
 )
 from easydel.trainers._online_rl.trajectory import (
     OnlineRLTrajectory,
-    OnlineRLTrajectoryCollator,
     TrajectorySegment,
     TrajectorySpan,
 )
-from easydel.trainers._shared.environment import AgenticEnvironment
 
 from ._base import make_environment_factory
+
+if tp.TYPE_CHECKING:
+    from easydel.trainers._online_rl.async_rollout import CompletedRollout, RolloutTicket
+    from easydel.trainers._online_rl.trajectory import OnlineRLTrajectoryCollator
+    from easydel.trainers._shared.environment import AgenticEnvironment
 
 
 @dataclasses.dataclass(frozen=True)
 class GeneratedTurn:
-    """Single model turn returned by a token-in-token-out generation callback.
-
-    Attributes:
-        token_ids: Generated token IDs for this assistant turn (non-empty).
-        text: Decoded assistant action text passed to ``env.step(text)``.
-        logprobs: Optional per-token behavior log-probabilities aligned 1:1
-            with ``token_ids``.
-        policy_version: Policy weight version used to sample this turn. When
-            ``None``, defaults to the snapshot version active at turn start.
-    """
+    """Single model turn returned by a token-in-token-out generation callback."""
 
     token_ids: list[int]
     text: str
@@ -110,9 +86,8 @@ class EpisodeRecord:
 class GroupRolloutBatch:
     """Filtered and group-balanced episodes ready for group-relative RL.
 
-    ``episodes[i].trajectory is trajectories[i]`` for every ``i``. With ``drop_env_errors=False`` the
-    infra-failed episodes are reported in ``env_error_episodes`` instead: they never count toward a group's
-    ``min_valid`` threshold, are never used for padding and never appear in ``episodes``.
+    ``episodes[i].trajectory is trajectories[i]`` for every ``i``. With ``drop_env_errors=False``,
+    infra-failed episodes are reported separately in ``env_error_episodes``.
     """
 
     episodes: list[EpisodeRecord]
@@ -139,11 +114,8 @@ def _format_observation_turn(obs: str) -> str:
 class AsyncEnvironmentRolloutCollector:
     """Completion-order asynchronous collector for multi-turn RL environments.
 
-    Workers step environments concurrently in background threads. Before each
-    turn of an ongoing episode, the worker reads the latest published
-    :class:`PolicySnapshot` so multi-turn rollouts automatically pick up weight
-    updates while tracking ``(oldest_policy_version, latest_policy_version)``
-    for staleness filtering.
+    Workers step environments concurrently in background threads, picking up the latest
+    :class:`PolicySnapshot` before each turn while tracking ``(oldest_policy_version, latest_policy_version)``.
     """
 
     def __init__(
@@ -176,12 +148,8 @@ class AsyncEnvironmentRolloutCollector:
         self._traj_id_lock = threading.Lock()
         self._aside_lock = threading.Lock()
         self._aside: collections.deque[CompletedRollout[EpisodeRecord] | AsyncRolloutError] = collections.deque()
-        # Single consumer: the drain loops of ``collect_episodes`` / ``collect_groups`` never run concurrently, so
-        # one call can never take a completion another call is waiting for.
         self._drain_lock = threading.Lock()
-        # Submissions of an aborted ``collect_groups`` call; their completions are discarded on arrival.
         self._orphans: set[int] = set()
-
         self._snapshot_lock = threading.Lock()
         self._latest_snapshot: PolicySnapshot[tp.Any] | None = None
         self._coordinator: BoundedAsyncRolloutCoordinator[tp.Any, _EpisodeTask, EpisodeRecord] = (
@@ -197,16 +165,7 @@ class AsyncEnvironmentRolloutCollector:
     def coordinator(self) -> BoundedAsyncRolloutCoordinator[tp.Any, _EpisodeTask, EpisodeRecord]:
         return self._coordinator
 
-    def _free_capacity(self) -> int:
-        """Submissions that fit right now without blocking ``submit`` (may be ``0``; all callers counted)."""
-        return max(0, self._max_outstanding - self._coordinator.outstanding_count)
-
     def _set_aside(self, outcome: CompletedRollout[EpisodeRecord] | AsyncRolloutError) -> None:
-        """Keep a completion of a submission that the current ``collect_groups`` call did not make.
-
-        Foreign completions are never counted toward the group batch; :meth:`collect_episodes` consumes them
-        first, in the order they were set aside.
-        """
         with self._aside_lock:
             self._aside.append(outcome)
 
@@ -215,7 +174,6 @@ class AsyncEnvironmentRolloutCollector:
             return self._aside.popleft() if self._aside else None
 
     def _pop_own_aside(self, ours: set[int]) -> CompletedRollout[EpisodeRecord] | AsyncRolloutError | None:
-        """Remove and return the first set-aside completion whose submission id is in ``ours``."""
         with self._aside_lock:
             for index, outcome in enumerate(self._aside):
                 if outcome.ticket.submission_id in ours:
@@ -224,13 +182,11 @@ class AsyncEnvironmentRolloutCollector:
         return None
 
     def _orphan(self, submission_ids: collections.abc.Iterable[int]) -> None:
-        """Cancel ``submission_ids`` where possible and mark all of them so later drains discard their completions."""
         for submission_id in list(submission_ids):
             self._orphans.add(submission_id)
             self._coordinator.cancel(submission_id)
 
     def _take_orphan(self, submission_id: int) -> bool:
-        """Return ``True`` (and forget the id) when ``submission_id`` belongs to an aborted ``collect_groups`` call."""
         if submission_id in self._orphans:
             self._orphans.discard(submission_id)
             return True
@@ -243,11 +199,6 @@ class AsyncEnvironmentRolloutCollector:
             return len(self._aside)
 
     def _classify(self, ep: EpisodeRecord, current_policy_version: int) -> str:
-        """Return ``"keep"``, ``"env_error"`` (dropped) or ``"stale"`` for a completed episode.
-
-        With ``drop_env_errors=False`` env-error episodes are kept as zero-reward records whose
-        ``env_error`` flag is set (their ``trajectory`` is ``None``); consumers must check the flag.
-        """
         if ep.env_error:
             if self._drop_env_errors:
                 return "env_error"
@@ -298,34 +249,69 @@ class AsyncEnvironmentRolloutCollector:
         return self._coordinator.submit(task, snapshot=active_snap, timeout=timeout)
 
     def _run_episode(self, initial_snapshot: PolicySnapshot[tp.Any], task: _EpisodeTask) -> EpisodeRecord:
+        def _record(
+            *,
+            trajectory: OnlineRLTrajectory | None = None,
+            total_reward: float = 0.0,
+            turns: int = 0,
+            oldest: int = initial_snapshot.version,
+            latest: int = initial_snapshot.version,
+            terminated: bool = True,
+            truncated: bool = True,
+            env_error: bool = False,
+            msg: str | None = None,
+        ) -> EpisodeRecord:
+            return EpisodeRecord(
+                prompt_index=task.prompt_index,
+                group_id=task.group_id,
+                trajectory=trajectory,
+                total_reward=total_reward,
+                turns=turns,
+                oldest_policy_version=oldest,
+                latest_policy_version=latest,
+                terminated=terminated,
+                truncated=truncated,
+                env_error=env_error,
+                env_error_message=msg,
+            )
+
         env = self._env_factory(**task.env_kwargs)
         try:
             reset_res = env.reset(seed=task.seed)
             if reset_res.info.get("env_error"):
-                return EpisodeRecord(
-                    prompt_index=task.prompt_index,
-                    group_id=task.group_id,
-                    trajectory=None,
-                    total_reward=0.0,
-                    turns=0,
-                    oldest_policy_version=initial_snapshot.version,
-                    latest_policy_version=initial_snapshot.version,
-                    terminated=True,
-                    truncated=True,
-                    env_error=True,
-                    env_error_message=str(reset_res.info.get("env_error_message", "reset env_error")),
-                )
+                return _record(env_error=True, msg=str(reset_res.info.get("env_error_message", "reset env_error")))
 
-            prompt_tokens = list(self._encode(reset_res.observation))
-            if not prompt_tokens:
-                prompt_tokens = [0]
-
-            all_tokens: list[int] = list(prompt_tokens)
-            action_mask: list[bool] = [False] * len(prompt_tokens)
-            rewards: list[float] = [0.0] * len(prompt_tokens)
-            behavior_logps: list[float] = [0.0] * len(prompt_tokens)
+            all_tokens: list[int] = []
+            action_mask: list[bool] = []
+            rewards: list[float] = []
+            behavior_logps: list[float] = []
+            spans: list[TrajectorySpan] = []
             has_all_logps = True
-            spans: list[TrajectorySpan] = [TrajectorySpan(start=0, stop=len(prompt_tokens), kind="prompt", segment_id=0)]
+
+            def _append(
+                ids: list[int],
+                *,
+                kind: tp.Literal["prompt", "action", "observation"],
+                is_action: bool = False,
+                logps: collections.abc.Sequence[float] | None = None,
+            ) -> None:
+                nonlocal has_all_logps
+                start = len(all_tokens)
+                all_tokens.extend(ids)
+                action_mask.extend([is_action] * len(ids))
+                rewards.extend([0.0] * len(ids))
+                if is_action:
+                    if logps is not None and len(logps) == len(ids):
+                        behavior_logps.extend(float(lp) for lp in logps)
+                    else:
+                        has_all_logps = False
+                        behavior_logps.extend([0.0] * len(ids))
+                else:
+                    behavior_logps.extend([0.0] * len(ids))
+                spans.append(TrajectorySpan(start=start, stop=len(all_tokens), kind=kind, segment_id=0))
+
+            prompt_tokens = list(self._encode(reset_res.observation)) or [0]
+            _append(prompt_tokens, kind="prompt")
 
             turn_versions: list[int] = []
             total_reward = 0.0
@@ -344,32 +330,16 @@ class AsyncEnvironmentRolloutCollector:
 
                 ver = int(gen.policy_version) if gen.policy_version is not None else snap.version
                 turn_versions.append(ver)
-
-                act_start = len(all_tokens)
-                all_tokens.extend(act_ids)
-                action_mask.extend([True] * len(act_ids))
-                rewards.extend([0.0] * len(act_ids))
-                if gen.logprobs is not None and len(gen.logprobs) == len(act_ids):
-                    behavior_logps.extend(float(lp) for lp in gen.logprobs)
-                else:
-                    has_all_logps = False
-                    behavior_logps.extend([0.0] * len(act_ids))
-                spans.append(TrajectorySpan(start=act_start, stop=len(all_tokens), kind="action", segment_id=0))
+                _append(act_ids, kind="action", is_action=True, logps=gen.logprobs)
 
                 step_res = env.step(gen.text)
                 if step_res.info.get("env_error"):
-                    return EpisodeRecord(
-                        prompt_index=task.prompt_index,
-                        group_id=task.group_id,
-                        trajectory=None,
-                        total_reward=0.0,
+                    return _record(
                         turns=turn_idx + 1,
-                        oldest_policy_version=min(turn_versions),
-                        latest_policy_version=max(turn_versions),
-                        terminated=True,
-                        truncated=True,
+                        oldest=min(turn_versions),
+                        latest=max(turn_versions),
                         env_error=True,
-                        env_error_message=str(step_res.info.get("env_error_message", "step env_error")),
+                        msg=str(step_res.info.get("env_error_message", "step env_error")),
                     )
 
                 step_reward = float(step_res.reward)
@@ -383,33 +353,21 @@ class AsyncEnvironmentRolloutCollector:
                 if turn_idx + 1 < turn_limit and step_res.observation:
                     obs_ids = [int(t) for t in self._encode(self._format_obs(step_res.observation))]
                     if obs_ids:
-                        obs_start = len(all_tokens)
-                        all_tokens.extend(obs_ids)
-                        action_mask.extend([False] * len(obs_ids))
-                        rewards.extend([0.0] * len(obs_ids))
-                        behavior_logps.extend([0.0] * len(obs_ids))
-                        spans.append(
-                            TrajectorySpan(start=obs_start, stop=len(all_tokens), kind="observation", segment_id=0)
-                        )
+                        _append(obs_ids, kind="observation")
 
             if not terminated and not truncated:
                 truncated = True
 
             oldest_ver = min(turn_versions) if turn_versions else initial_snapshot.version
             latest_ver = max(turn_versions) if turn_versions else initial_snapshot.version
-
             if not any(action_mask):
-                return EpisodeRecord(
-                    prompt_index=task.prompt_index,
-                    group_id=task.group_id,
-                    trajectory=None,
+                return _record(
                     total_reward=total_reward,
                     turns=len(turn_versions),
-                    oldest_policy_version=oldest_ver,
-                    latest_policy_version=latest_ver,
+                    oldest=oldest_ver,
+                    latest=latest_ver,
                     terminated=terminated,
                     truncated=True,
-                    env_error=False,
                 )
 
             with self._traj_id_lock:
@@ -436,17 +394,14 @@ class AsyncEnvironmentRolloutCollector:
                     "truncated": truncated,
                 },
             )
-            return EpisodeRecord(
-                prompt_index=task.prompt_index,
-                group_id=task.group_id,
+            return _record(
                 trajectory=traj,
                 total_reward=total_reward,
                 turns=len(turn_versions),
-                oldest_policy_version=oldest_ver,
-                latest_policy_version=latest_ver,
+                oldest=oldest_ver,
+                latest=latest_ver,
                 terminated=terminated,
                 truncated=truncated,
-                env_error=False,
             )
         finally:
             env.close()
@@ -458,15 +413,7 @@ class AsyncEnvironmentRolloutCollector:
         current_policy_version: int,
         timeout_per_episode: float | None = None,
     ) -> tuple[list[EpisodeRecord], dict[str, int]]:
-        """Drain ``count`` episodes with a trajectory in completion order, filtering stale/crashed runs.
-
-        With ``drop_env_errors=False`` trajectory-less env-error records are returned too (flag set, counted in
-        ``stats["kept_env_error"]``) but never count toward ``count``. Completions of an aborted
-        :meth:`collect_groups` call are discarded (``stats["dropped_orphaned"]``).
-
-        The collector is single-consumer: this drain and the one in :meth:`collect_groups` hold the same lock, so
-        concurrent calls run one after the other.
-        """
+        """Drain ``count`` episodes with a trajectory in completion order, filtering stale/crashed runs."""
         if count <= 0:
             raise ValueError(f"count must be positive, got {count}")
         valid: list[EpisodeRecord] = []
@@ -481,7 +428,6 @@ class AsyncEnvironmentRolloutCollector:
 
         with self._drain_lock:
             while with_trajectory < count and (self.set_aside_count > 0 or self._coordinator.outstanding_count > 0):
-                # Completions set aside by ``collect_groups`` (submissions it did not make) are consumed first.
                 aside = self._pop_aside()
                 try:
                     if isinstance(aside, AsyncRolloutError):
@@ -493,10 +439,7 @@ class AsyncEnvironmentRolloutCollector:
                     self._take_orphan(exc.ticket.submission_id)
                     continue
                 except AsyncRolloutWorkerError as exc:
-                    if self._take_orphan(exc.ticket.submission_id):
-                        stats["dropped_orphaned"] += 1
-                    else:
-                        stats["worker_errors"] += 1
+                    stats["dropped_orphaned" if self._take_orphan(exc.ticket.submission_id) else "worker_errors"] += 1
                     continue
 
                 if self._take_orphan(completed.ticket.submission_id):
@@ -504,11 +447,8 @@ class AsyncEnvironmentRolloutCollector:
                     continue
                 ep = completed.value
                 verdict = self._classify(ep, current_policy_version)
-                if verdict == "env_error":
-                    stats["dropped_env_error"] += 1
-                    continue
-                if verdict == "stale":
-                    stats["dropped_stale"] += 1
+                if verdict != "keep":
+                    stats[f"dropped_{verdict}"] += 1
                     continue
                 valid.append(ep)
                 if ep.trajectory is None:
@@ -532,25 +472,17 @@ class AsyncEnvironmentRolloutCollector:
             current_policy_version=current_policy_version,
             timeout_per_episode=timeout_per_episode,
         )
-        # Kept env-error records (``drop_env_errors=False``) have no trajectory: never collated or averaged.
         episodes = [ep for ep in episodes if ep.trajectory is not None]
         if not episodes:
             raise RuntimeError(f"No valid episodes survived filtering; stats={stats}")
         trajectories = [ep.trajectory for ep in episodes if ep.trajectory is not None]
         collated = collator(trajectories)
-        mean_lag = float(np.mean([ep.staleness(current_policy_version) for ep in episodes]))
-        mean_turns = float(np.mean([ep.turns for ep in episodes]))
-        mean_reward = float(np.mean([ep.total_reward for ep in episodes]))
         metrics: dict[str, float | int] = {
             "async_env/collected": len(episodes),
-            "async_env/dropped_stale": stats["dropped_stale"],
-            "async_env/dropped_env_error": stats["dropped_env_error"],
-            "async_env/kept_env_error": stats["kept_env_error"],
-            "async_env/dropped_orphaned": stats["dropped_orphaned"],
-            "async_env/worker_errors": stats["worker_errors"],
-            "async_env/mean_staleness": mean_lag,
-            "async_env/mean_turns": mean_turns,
-            "async_env/mean_reward": mean_reward,
+            **{f"async_env/{k}": v for k, v in stats.items()},
+            "async_env/mean_staleness": float(np.mean([ep.staleness(current_policy_version) for ep in episodes])),
+            "async_env/mean_turns": float(np.mean([ep.turns for ep in episodes])),
+            "async_env/mean_reward": float(np.mean([ep.total_reward for ep in episodes])),
         }
         return collated, metrics
 
@@ -566,10 +498,8 @@ class AsyncEnvironmentRolloutCollector:
     ) -> GroupRolloutBatch:
         """Submit and collect ``num_groups * group_size`` episodes with GLM-5 group recovery.
 
-        If environment crashes or staleness drops leave a group incomplete, groups
-        with ``>= ceil(group_size / 2)`` valid rollouts are padded by repeating
-        valid members; sparser groups are dropped so group-relative advantages
-        are never computed on degenerate singletons.
+        Groups with ``>= ceil(group_size / 2)`` valid rollouts are padded by repeating valid members;
+        sparser groups are dropped.
         """
         if num_groups <= 0 or group_size <= 0:
             raise ValueError("num_groups and group_size must be positive.")
@@ -588,14 +518,6 @@ class AsyncEnvironmentRolloutCollector:
         ours: set[int] = set()
         next_idx = 0
 
-        # Interleave submission and draining: the coordinator only frees capacity in ``next_completed``, so
-        # submitting everything up front deadlocks when ``num_groups * group_size > max_outstanding``. Only this
-        # call's own submission ids count as in flight; capacity is recomputed from the live coordinator count
-        # each iteration (other callers may hold credits), and at zero capacity the loop drains instead of
-        # blocking in ``submit``. Completions of foreign submissions are set aside for ``collect_episodes``.
-        # The drain holds the single-consumer lock shared with ``collect_episodes``. If it raises (for example a
-        # ``TimeoutError`` from ``timeout_per_episode``), this call's in-flight submissions are cancelled where
-        # possible and orphaned, so no later call ever returns them, and the exception propagates.
         with self._drain_lock:
             try:
                 while next_idx < len(pending) or ours:
@@ -636,7 +558,6 @@ class AsyncEnvironmentRolloutCollector:
                     elif verdict == "stale":
                         dropped_stale += 1
                     elif ep.env_error:
-                        # Kept (drop_env_errors=False) but reported separately: never a valid member or padding.
                         env_error_episodes.append(ep)
                     else:
                         by_group.setdefault(ep.group_id, []).append(ep)
@@ -644,8 +565,6 @@ class AsyncEnvironmentRolloutCollector:
                 self._orphan(ours)
                 raise
             if ours:
-                # Submissions whose completion never reached this call (consumed outside the collector): count
-                # them as dropped and make sure a late arrival is discarded rather than handed to another call.
                 dropped_env_error += len(ours)
                 self._orphan(ours)
 
@@ -661,16 +580,13 @@ class AsyncEnvironmentRolloutCollector:
                 continue
             if len(members) < group_size:
                 need = group_size - len(members)
-                padded = [members[i % len(members)] for i in range(need)]
-                members = [*members, *padded]
+                members = [*members, *(members[i % len(members)] for i in range(need))]
                 padded_samples += need
             final_episodes.extend(members[:group_size])
 
-        # Every final member carries a trajectory, so this keeps ``episodes[i]`` aligned with ``trajectories[i]``.
-        trajectories = [ep.trajectory for ep in final_episodes if ep.trajectory is not None]
         return GroupRolloutBatch(
             episodes=final_episodes,
-            trajectories=trajectories,
+            trajectories=[ep.trajectory for ep in final_episodes if ep.trajectory is not None],
             dropped_stale=dropped_stale,
             dropped_env_error=dropped_env_error,
             dropped_groups=dropped_groups,

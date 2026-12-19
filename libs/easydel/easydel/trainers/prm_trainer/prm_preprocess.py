@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Process reward model preprocessing and trainer."""
+"""Process reward model preprocessing transform."""
 
 from __future__ import annotations
 
@@ -19,13 +19,7 @@ import typing as tp
 
 
 class PRMPreprocessTransform:
-    """Tokenize process-reward examples into token-classification labels.
-
-    Raw rows contain a prompt, ordered completion steps, and one label per step.
-    The transform creates one token sequence where prompt tokens and non-final
-    step tokens are masked with ``-100`` and each step label is placed on the
-    final emitted token for that step.
-    """
+    """Tokenize process-reward examples into sparse token-classification labels."""
 
     def __init__(
         self,
@@ -39,27 +33,6 @@ class PRMPreprocessTransform:
         pad_to_multiple_of: int | None = None,
         padding: bool | str = "max_length",
     ) -> None:
-        """Store tokenizer and labeling options for PRM row conversion.
-
-        Args:
-            tokenizer: Tokenizer or processor tokenizer used to encode prompts,
-                completion steps, separators, and optional BOS tokens.
-            step_separator: Text appended after each completion step before the
-                sparse step label is placed on the final emitted token.
-            max_length: Optional total sequence cap after prompt and completion
-                concatenation.
-            max_completion_length: Optional cap applied to concatenated
-                completion-step tokens before prompt truncation is resolved.
-            train_on_last_step_only: If true, non-final step labels are masked
-                during training.
-            is_eval: Keeps all labels available for evaluation even when
-                last-step-only training is requested.
-            pad_to_multiple_of: Optional padding multiple used after
-                ``max_length`` is selected.
-            padding: Padding strategy (``"max_length"`` / ``True`` to pad to
-                ``max_length``, or ``False`` / ``"do_not_pad"`` to leave rows
-                unpadded for sequence packing).
-        """
         self._tokenizer = tokenizer
         self._step_separator = step_separator
         self._max_length = max_length
@@ -72,13 +45,7 @@ class PRMPreprocessTransform:
         self._pad_token_id = 0 if pad_id is None else int(pad_id)
 
     def __call__(self, example: dict[str, tp.Any]) -> dict[str, tp.Any]:
-        """Tokenize a raw PRM example unless it already contains model fields.
-
-        Pretokenized examples with both ``input_ids`` and ``labels`` are
-        returned unchanged. Raw examples are expected to contain ``prompt``,
-        ``completions``, and ``labels`` and are converted with the constructor's
-        separator, length, padding, and last-step supervision options.
-        """
+        """Tokenize a raw PRM example unless it already contains ``input_ids`` and ``labels``."""
         if "input_ids" in example and "labels" in example:
             return example
         return self.tokenize_row(
@@ -108,14 +75,7 @@ class PRMPreprocessTransform:
         pad_to_multiple_of: int | None = None,
         padding: bool | str = "max_length",
     ) -> dict[str, list[int]]:
-        """Tokenize one PRM row into input ids, attention mask, and step labels.
-
-        Prompt tokens are masked with ``-100``. Each completion step contributes
-        its label only on the separator-final token for that step; when
-        ``train_on_last_step_only`` is active during training, truncation is
-        applied before masking non-final steps so the last surviving step
-        retains supervision.
-        """
+        """Tokenize one PRM row into ``input_ids``, ``attention_mask``, and sparse step ``labels``."""
         prompt_ids = list(tokenizer(features["prompt"], add_special_tokens=False)["input_ids"])
         completions = list(features["completions"])
         raw_labels = list(features["labels"])
@@ -125,54 +85,40 @@ class PRMPreprocessTransform:
             raise ValueError("PRM examples require at least one completion step.")
 
         step_labels = [int(label) for label in raw_labels]
-        separator_ids = tokenizer.encode(step_separator, add_special_tokens=False)
+        separator_ids = list(tokenizer.encode(step_separator, add_special_tokens=False))
         completion_pieces = [
-            list(tokenizer(completion, add_special_tokens=False)["input_ids"]) + list(separator_ids)
+            list(tokenizer(completion, add_special_tokens=False)["input_ids"]) + separator_ids
             for completion in completions
         ]
-
-        def build_completion_labels(token_budget: int | None = None) -> tuple[list[int], list[int]]:
-            """Build completion tokens and sparse PRM labels within a token budget.
-
-            Applies truncation across completion steps first, then optionally
-            masks non-final surviving steps when ``train_on_last_step_only`` is
-            enabled so truncated rows never collapse to all ``-100`` labels.
-            """
-            remaining = token_budget
-            emitted_steps: list[tuple[list[int], int]] = []
-            for completion_ids, step_label in zip(completion_pieces, step_labels, strict=True):
-                if remaining is not None:
-                    # A prefix cannot inherit the verdict for a complete step.
-                    if len(completion_ids) > remaining:
-                        break
-                    remaining -= len(completion_ids)
-                if not completion_ids:
-                    continue
-                emitted_steps.append((completion_ids, step_label))
-
-            if not emitted_steps:
-                raise ValueError("PRM requires room for at least one complete step including its separator.")
-            out_completion_ids: list[int] = []
-            out_labels: list[int] = []
-            mask_non_final = bool(train_on_last_step_only and not is_eval)
-            last_idx = len(emitted_steps) - 1
-            for idx, (completion_ids, step_label) in enumerate(emitted_steps):
-                out_completion_ids.extend(completion_ids)
-                effective_label = -100 if (mask_non_final and idx < last_idx) else step_label
-                out_labels.extend([-100] * (len(completion_ids) - 1) + [effective_label])
-            return out_completion_ids, out_labels
-
-        bos_token_id = getattr(tokenizer, "bos_token_id", None)
-        has_bos = bos_token_id is not None
-        if has_bos and prompt_ids and prompt_ids[0] == bos_token_id:
-            prompt_body = prompt_ids[1:]
-        else:
-            prompt_body = prompt_ids
 
         completion_budget = max_completion_length
         if max_length is not None:
             completion_budget = max_length if completion_budget is None else min(completion_budget, max_length)
-        completion_ids, labels = build_completion_labels(completion_budget)
+
+        remaining = completion_budget
+        emitted_steps: list[tuple[list[int], int]] = []
+        for piece, step_label in zip(completion_pieces, step_labels, strict=True):
+            if remaining is not None:
+                if len(piece) > remaining:
+                    break
+                remaining -= len(piece)
+            if piece:
+                emitted_steps.append((piece, step_label))
+        if not emitted_steps:
+            raise ValueError("PRM requires room for at least one complete step including its separator.")
+
+        completion_ids: list[int] = []
+        labels: list[int] = []
+        mask_non_final = bool(train_on_last_step_only and not is_eval)
+        last_idx = len(emitted_steps) - 1
+        for idx, (piece, step_label) in enumerate(emitted_steps):
+            completion_ids.extend(piece)
+            effective_label = -100 if (mask_non_final and idx < last_idx) else step_label
+            labels.extend([-100] * (len(piece) - 1) + [effective_label])
+
+        bos_token_id = getattr(tokenizer, "bos_token_id", None)
+        has_bos = bos_token_id is not None
+        prompt_body = prompt_ids[1:] if (has_bos and prompt_ids and prompt_ids[0] == bos_token_id) else prompt_ids
 
         if max_length is not None:
             prompt_budget = max(max_length - len(completion_ids), 0)
@@ -182,8 +128,7 @@ class PRMPreprocessTransform:
                 elif prompt_budget == 1:
                     prompt_ids = [bos_token_id]
                 else:
-                    body_budget = prompt_budget - 1
-                    prompt_ids = [bos_token_id, *prompt_body[-body_budget:]]
+                    prompt_ids = [bos_token_id, *prompt_body[-(prompt_budget - 1) :]]
             else:
                 prompt_ids = prompt_body[-prompt_budget:] if prompt_budget > 0 else []
         else:
@@ -191,15 +136,13 @@ class PRMPreprocessTransform:
 
         input_ids = prompt_ids + completion_ids
         labels = [-100] * len(prompt_ids) + labels
-
         attention_mask = [1] * len(input_ids)
-        should_pad = padding is not False and padding != "do_not_pad"
-        if should_pad:
+
+        if padding is not False and padding != "do_not_pad":
             target_length = max_length if padding in ("max_length", True) else None
-            if target_length is None and pad_to_multiple_of is not None and len(input_ids) % pad_to_multiple_of != 0:
-                target_length = ((len(input_ids) // pad_to_multiple_of) + 1) * pad_to_multiple_of
-            elif target_length is not None and pad_to_multiple_of is not None and target_length % pad_to_multiple_of != 0:
-                target_length = ((target_length // pad_to_multiple_of) + 1) * pad_to_multiple_of
+            base_len = len(input_ids) if target_length is None else target_length
+            if pad_to_multiple_of is not None and base_len % pad_to_multiple_of != 0:
+                target_length = ((base_len // pad_to_multiple_of) + 1) * pad_to_multiple_of
             if target_length is not None and len(input_ids) < target_length:
                 pad_id = 0 if pad_token_id is None else int(pad_token_id)
                 pad_len = target_length - len(input_ids)

@@ -12,24 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Adapter contract for externally quantized checkpoint formats.
-
-A checkpoint format is supported by writing **one** :class:`CheckpointQuantAdapter`
-subclass and registering it. The adapter owns every format-specific decision —
-how to read the checkpoint's ``quantization_config``, which tensor suffixes it
-consumes, which runtime target it maps onto, and how to convert (and invert)
-the tensors. Everything else — path matching, rule generation, layer swapping,
-sharding, kernels — is shared.
-
-If a format needs anything beyond an adapter (a layer class, a forward-path
-branch, a model edit), the seam in :mod:`._canonical` is wrong and should be
-fixed there rather than worked around here.
-
-Adapters compose *primitives*, they do not implement them. Bit-unpacking,
-e8m0/e4m3 decoding, block dequantization and requantization live once in
-``ejkernel.quantization``; an adapter that reimplements one is a review
-failure.
-"""
+"""Adapter contract, :class:`DeclarativeCheckpointAdapter`, and registry for pre-quantized checkpoints."""
 
 from __future__ import annotations
 
@@ -43,77 +26,36 @@ from eformer.loggings import get_logger
 
 from easydel.utils.registery import Registry
 
-from ._canonical import CanonicalQuantizedWeight, QuantSpec, SourceFormat
+from .._configs import QuantizationType
+from ._canonical import ActivationPolicy, CanonicalQuantizedWeight, QuantSpec, SourceFormat
+from ._decode import largest_supported_group_size
 
 if tp.TYPE_CHECKING:
     from jax import Array
 
 logger = get_logger(__name__)
 
-#: Registry category holding every checkpoint-quantization adapter.
 CHECKPOINT_QUANT_CATEGORY = "checkpoint-quant"
 
 
 @dataclass(frozen=True, slots=True)
 class IgnoreRules:
-    """Layers a checkpoint declares as *not* quantized.
-
-    Checkpoints express this two different ways and the distinction is
-    load-bearing, so both are kept rather than collapsed:
-
-    * ``ignored_layers`` (compressed-tensors, fp8) lists **exact leaf module
-      names** such as ``model.layers.0.self_attn.q_proj``.
-    * ``modules_to_not_convert`` (AWQ, MXFP4) uses HF's matching (transformers
-      ``should_convert_module``): an entry excludes a path when it names a
-      container the path sits beneath, a **suffix** of the path (Mixtral's
-      AWQ checkpoints ship ``"gate"`` for every ``block_sparse_moe.gate``),
-      or matches as a start-anchored regex — which is how gpt-oss's
-      glob-style entries (``model.layers.*.self_attn``) work.
-
-    Matching one with the other's semantics silently quantizes layers the
-    checkpoint never quantized — and then *demands* quantized tensors the
-    checkpoint never wrote — which shows up as garbage logits or a failed
-    load far from the cause.
-
-    compressed-tensors additionally allows ``re:`` prefixed regexes in its
-    ``ignore`` list, which is the third form.
-
-    Attributes:
-        exact: Fully-qualified module paths that must match exactly.
-        prefixes: ``modules_to_not_convert`` entries, matched with HF's
-            semantics (containment / suffix / start-anchored regex).
-        patterns: Regexes searched against the path.
-    """
+    """Layers a checkpoint declares as unquantized (exact paths, HF prefixes/suffixes, and regex patterns)."""
 
     exact: frozenset[str] = frozenset()
     prefixes: tuple[str, ...] = ()
     patterns: tuple[str, ...] = ()
 
     def matches(self, path: str) -> bool:
-        """Whether ``path`` is excluded from quantization.
-
-        Args:
-            path: Dotted module path, e.g. ``model.layers.0.self_attn.q_proj``.
-
-        Returns:
-            ``True`` when the path is listed exactly, sits under an ignored
-            container, or matches an ignore regex.
-        """
-        if path in self.exact:
-            return True
-        if any(_module_pattern_matches(entry, path) for entry in self.prefixes):
-            return True
-        return any(re.search(pattern, path) for pattern in self.patterns)
+        """Return ``True`` when ``path`` is excluded from quantization."""
+        return (
+            path in self.exact
+            or any(_module_pattern_matches(entry, path) for entry in self.prefixes)
+            or any(re.search(pattern, path) for pattern in self.patterns)
+        )
 
     def merged_with(self, other: IgnoreRules) -> IgnoreRules:
-        """Union this rule set with another.
-
-        Args:
-            other: Rules to merge in.
-
-        Returns:
-            A new :class:`IgnoreRules` covering both.
-        """
+        """Union this rule set with ``other``."""
         return IgnoreRules(
             exact=self.exact | other.exact,
             prefixes=(*self.prefixes, *other.prefixes),
@@ -122,30 +64,7 @@ class IgnoreRules:
 
 
 def _module_pattern_matches(entry: str, path: str) -> bool:
-    """HF-compatible ``modules_to_not_convert`` matching for one entry.
-
-    Mirrors transformers' ``should_convert_module``: an entry excludes
-    ``path`` when
-
-    1. ``path`` ends with the entry verbatim (``"gate"`` excludes
-       ``model.layers.0.block_sparse_moe.gate`` — how Mixtral-AWQ protects
-       its routers);
-    2. the entry, read as a start-anchored regex, covers a dot-terminated
-       prefix of the path (``"model.vision_tower"`` excludes everything
-       beneath the tower; ``"model.layers.*.self_attn"`` — gpt-oss's
-       glob-style form — excludes every attention projection); or
-    3. the entry, read as a start-anchored regex, matches the path itself.
-
-    Entries that are not valid regexes fall back to literal container
-    matching (exact name or dotted-prefix).
-
-    Args:
-        entry: One ``modules_to_not_convert`` entry.
-        path: Dotted module path being resolved.
-
-    Returns:
-        ``True`` when the entry excludes the path.
-    """
+    """HF-compatible ``modules_to_not_convert`` matching (suffix, container prefix regex, or whole regex)."""
     if path.endswith(entry):
         return True
     container = _compile_or_none(f"{entry}\\.")
@@ -159,38 +78,65 @@ def _module_pattern_matches(entry: str, path: str) -> bool:
 
 @functools.cache
 def _compile_or_none(pattern: str) -> re.Pattern[str] | None:
-    """Compile a ``modules_to_not_convert`` regex once per process.
-
-    Checkpoints can list well over a thousand entries (GLM-5.3-Flash ships
-    1509) and every checkpoint key is matched against all of them. ``re``
-    caches only 512 compiled patterns, so uncached calls recompiled every
-    entry for every key and stalled checkpoint conversion for over an hour.
-
-    Args:
-        pattern: Regex source.
-
-    Returns:
-        The compiled pattern, or ``None`` when ``pattern`` is not a valid regex.
-    """
     try:
         return re.compile(pattern)
     except re.error:
         return None
 
 
+def parse_ignore_rules(quant_config: tp.Mapping[str, tp.Any]) -> IgnoreRules:
+    """Parse ``ignored_layers``, ``ignore`` (including ``re:`` patterns), and ``modules_to_not_convert``."""
+    exact: set[str] = set()
+    patterns: list[str] = []
+    for key in ("ignored_layers", "ignore"):
+        for entry in quant_config.get(key) or ():
+            if isinstance(entry, str) and entry.startswith("re:"):
+                patterns.append(entry[3:])
+            else:
+                exact.add(str(entry))
+    prefixes = tuple(str(entry) for entry in (quant_config.get("modules_to_not_convert") or ()))
+    return IgnoreRules(exact=frozenset(exact), prefixes=prefixes, patterns=tuple(patterns))
+
+
+def parse_activation_policy(
+    scheme: str | None,
+    *,
+    dtype: tp.Literal["int8", "fp8_e4m3"] = "fp8_e4m3",
+) -> ActivationPolicy:
+    """Translate an ``activation_scheme`` string into an :class:`ActivationPolicy`."""
+    if scheme == "dynamic":
+        return ActivationPolicy.dynamic(dtype)
+    if scheme == "static":
+        return ActivationPolicy.static(dtype)
+    return ActivationPolicy.none()
+
+
+def build_affine_spec(
+    *,
+    bits: int,
+    group_size: int | None,
+    expert_dim: bool,
+    activation: ActivationPolicy,
+    contracting_hint: int | None = None,
+) -> QuantSpec:
+    """Build an affine :class:`QuantSpec`, resolving a legal group size for per-channel schemes."""
+    resolved = (
+        largest_supported_group_size(int(contracting_hint or 128))
+        if not group_size or int(group_size) <= 0
+        else int(group_size)
+    )
+    return QuantSpec(
+        dtype=QuantizationType.AFFINE,
+        group_size=resolved,
+        bits=bits,
+        expert_dim=expert_dim,
+        activation=activation,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ConfigParse:
-    """An adapter's reading of a checkpoint's ``quantization_config``.
-
-    Attributes:
-        default: Format applied to every non-ignored layer, or ``None`` when
-            the checkpoint only quantizes explicitly targeted layers.
-        overrides: Ordered ``(pattern, format)`` pairs, consulted before
-            :attr:`default`. Patterns are regexes matched against the dotted
-            module path — this is how compressed-tensors' ``config_groups``
-            target different schemes at different layers.
-        ignored: Layers the checkpoint leaves unquantized.
-    """
+    """An adapter's reading of a checkpoint's ``quantization_config``."""
 
     default: SourceFormat | None = None
     overrides: tuple[tuple[str, SourceFormat], ...] = ()
@@ -198,70 +144,24 @@ class ConfigParse:
 
 
 class CheckpointQuantAdapter(abc.ABC):
-    """Base class for one on-disk quantized weight format.
-
-    Subclasses are registered under the checkpoint's ``quant_method`` string
-    and are used purely as namespaces — every hook is a ``classmethod`` and no
-    instance is ever created.
-
-    Class Attributes:
-        quant_methods: The ``quant_method`` values this adapter claims.
-            Registered as lookup aliases by :func:`register_adapter`.
-    """
+    """Base namespace class for one on-disk quantized checkpoint format."""
 
     quant_methods: tp.ClassVar[tuple[str, ...]] = ()
 
     @classmethod
     @abc.abstractmethod
     def parse_config(cls, quant_config: tp.Mapping[str, tp.Any]) -> ConfigParse:
-        """Read the checkpoint's ``quantization_config`` block.
-
-        Args:
-            quant_config: The raw ``quantization_config`` mapping from the
-                checkpoint's ``config.json``.
-
-        Returns:
-            The parsed per-format view used to resolve individual layers.
-
-        Raises:
-            ValueError: If the config is malformed or declares a scheme this
-                adapter does not implement.
-        """
+        """Read the checkpoint's ``quantization_config`` block."""
 
     @classmethod
     @abc.abstractmethod
     def target_spec(cls, source: SourceFormat, *, expert_dim: bool = False) -> QuantSpec:
-        """Choose the runtime target for a given on-disk format.
-
-        This is where requantization policy lives. A source with no matching
-        ejkernel mode (e.g. ``128x128`` block-scaled fp8) must map onto one
-        that exists; :meth:`to_canonical` then performs the conversion.
-
-        Args:
-            source: The on-disk format for this layer.
-            expert_dim: ``True`` when the weight carries a leading expert
-                axis (stacked MoE experts).
-
-        Returns:
-            The :class:`QuantSpec` the runtime will execute.
-        """
+        """Choose the runtime :class:`QuantSpec` target for ``source``."""
 
     @classmethod
     @abc.abstractmethod
     def source_suffixes(cls, source: SourceFormat) -> tuple[str, ...]:
-        """Checkpoint tensor suffixes consumed for one weight.
-
-        Order is significant: :meth:`to_canonical` receives the tensors keyed
-        by these suffixes, and reform rules list them as ``sources`` in this
-        order.
-
-        Args:
-            source: The on-disk format for this layer.
-
-        Returns:
-            Suffixes relative to the layer prefix, e.g.
-            ``("weight", "weight_scale_inv")``.
-        """
+        """Return the ordered checkpoint tensor suffixes consumed for one weight."""
 
     @classmethod
     @abc.abstractmethod
@@ -272,17 +172,7 @@ class CheckpointQuantAdapter(abc.ABC):
         source: SourceFormat,
         target: QuantSpec,
     ) -> CanonicalQuantizedWeight:
-        """Convert checkpoint tensors into the canonical representation.
-
-        Args:
-            tensors: Checkpoint tensors keyed by the suffixes returned from
-                :meth:`source_suffixes`.
-            source: The on-disk format.
-            target: The runtime target chosen by :meth:`target_spec`.
-
-        Returns:
-            The canonical weight the layer will hold.
-        """
+        """Convert checkpoint tensors into :class:`CanonicalQuantizedWeight`."""
 
     @classmethod
     def from_canonical(
@@ -292,24 +182,7 @@ class CheckpointQuantAdapter(abc.ABC):
         source: SourceFormat,
         target: QuantSpec,
     ) -> tuple[Array, ...]:
-        """Invert :meth:`to_canonical` for checkpoint export.
-
-        Optional. Formats whose target differs from their source may be
-        genuinely non-invertible (requantization loses the original codes); in
-        that case leaving this unimplemented is correct, and export raises
-        with a clear message instead of writing a silently wrong checkpoint.
-
-        Args:
-            weight: The canonical weight to serialize back.
-            source: The on-disk format to reproduce.
-            target: The runtime target the weight is held in.
-
-        Returns:
-            Tensors in the order given by :meth:`source_suffixes`.
-
-        Raises:
-            NotImplementedError: If this format cannot be re-serialized.
-        """
+        """Invert :meth:`to_canonical` for checkpoint export (optional)."""
         raise NotImplementedError(
             f"{cls.__name__} does not implement checkpoint export. "
             f"Exporting a model loaded from a {source.quant_method!r} checkpoint requires "
@@ -317,40 +190,113 @@ class CheckpointQuantAdapter(abc.ABC):
         )
 
 
+class DeclarativeCheckpointAdapter(CheckpointQuantAdapter):
+    """Declarative base adapter for single-scheme pre-quantized checkpoint formats.
+
+    Subclasses declare format metadata as class attributes and implement
+    :meth:`_decode_dense` (and optionally :meth:`_build_source_format` or
+    :meth:`_extract_output_scale`), eliminating repetitive ``parse_config``,
+    ``target_spec``, ``source_suffixes``, and ``to_canonical`` boilerplate.
+    """
+
+    source_method: tp.ClassVar[str | None] = None
+    source_weight_dtype: tp.ClassVar[str | None] = None
+    default_group_size: tp.ClassVar[int | None] = None
+    has_global_scale: tp.ClassVar[bool] = False
+    read_activation_scheme: tp.ClassVar[bool] = False
+    target_dtype: tp.ClassVar[QuantizationType] = QuantizationType.AFFINE
+    target_group_size: tp.ClassVar[int | None] = None
+    target_bits: tp.ClassVar[int] = 4
+    base_suffixes: tp.ClassVar[tuple[str, ...]] = ("weight", "weight_scale")
+    static_activation_suffix: tp.ClassVar[str | None] = None
+
+    @classmethod
+    def _build_source_format(cls, quant_config: tp.Mapping[str, tp.Any]) -> SourceFormat:
+        group_size = (
+            int(quant_config.get("group_size", cls.default_group_size)) if cls.default_group_size is not None else None
+        )
+        activation = (
+            parse_activation_policy(quant_config.get("activation_scheme"))
+            if cls.read_activation_scheme
+            else ActivationPolicy.none()
+        )
+        return SourceFormat(
+            quant_method=cls.source_method or cls.quant_methods[0],
+            weight_dtype=cls.source_weight_dtype,
+            group_size=group_size,
+            has_global_scale=cls.has_global_scale,
+            activation=activation,
+            raw=dict(quant_config),
+        )
+
+    @classmethod
+    def parse_config(cls, quant_config: tp.Mapping[str, tp.Any]) -> ConfigParse:
+        return ConfigParse(default=cls._build_source_format(quant_config), ignored=parse_ignore_rules(quant_config))
+
+    @classmethod
+    def target_spec(cls, source: SourceFormat, *, expert_dim: bool = False) -> QuantSpec:
+        bits = (
+            int(source.raw.get("bits", cls.target_bits))
+            if cls.target_dtype is QuantizationType.AFFINE
+            else cls.target_bits
+        )
+        if cls.target_dtype is QuantizationType.AFFINE:
+            return build_affine_spec(
+                bits=bits,
+                group_size=cls.target_group_size if cls.target_group_size is not None else source.group_size,
+                expert_dim=expert_dim,
+                activation=source.activation,
+            )
+        return QuantSpec(
+            dtype=cls.target_dtype,
+            group_size=int(cls.target_group_size if cls.target_group_size is not None else (source.group_size or 32)),
+            bits=bits,
+            expert_dim=expert_dim,
+            activation=source.activation,
+        )
+
+    @classmethod
+    def source_suffixes(cls, source: SourceFormat) -> tuple[str, ...]:
+        suffixes = cls.base_suffixes
+        if cls.static_activation_suffix and source.activation.kind.value == "static":
+            return (*suffixes, cls.static_activation_suffix)
+        return suffixes
+
+    @classmethod
+    @abc.abstractmethod
+    def _decode_dense(cls, tensors: tp.Mapping[str, Array], source: SourceFormat) -> Array:
+        """Decode checkpoint tensors to dense float array in ``[in, out]`` layout."""
+
+    @classmethod
+    def _extract_output_scale(cls, tensors: tp.Mapping[str, Array], source: SourceFormat) -> Array | None:
+        del tensors, source
+        return None
+
+    @classmethod
+    def to_canonical(
+        cls,
+        tensors: tp.Mapping[str, Array],
+        *,
+        source: SourceFormat,
+        target: QuantSpec,
+    ) -> CanonicalQuantizedWeight:
+        dense = cls._decode_dense(tensors, source)
+        act_scale = tensors.get(cls.static_activation_suffix) if cls.static_activation_suffix else None
+        return CanonicalQuantizedWeight.from_dense(
+            dense,
+            spec=target,
+            output_scale=cls._extract_output_scale(tensors, source),
+            activation_scale=act_scale,
+        )
+
+
 def register_adapter(
     *quant_methods: str,
     overwrite: bool = False,
 ) -> tp.Callable[[type[CheckpointQuantAdapter]], type[CheckpointQuantAdapter]]:
-    """Register a :class:`CheckpointQuantAdapter` under its ``quant_method`` names.
-
-    Args:
-        *quant_methods: Checkpoint ``quant_method`` strings this adapter
-            handles. Defaults to the class's own ``quant_methods`` attribute
-            when omitted.
-        overwrite: Replace an existing registration instead of raising.
-
-    Returns:
-        A class decorator that records the adapter and returns it unchanged.
-
-    Example:
-        >>> @register_adapter("fp8")
-        ... class Fp8Adapter(CheckpointQuantAdapter):
-        ...     ...
-    """
+    """Register a :class:`CheckpointQuantAdapter` under its ``quant_method`` names."""
 
     def decorator(adapter_cls: type[CheckpointQuantAdapter]) -> type[CheckpointQuantAdapter]:
-        """Record ``adapter_cls`` in the global registry.
-
-        Args:
-            adapter_cls: The adapter class being registered.
-
-        Returns:
-            ``adapter_cls`` unchanged.
-
-        Raises:
-            TypeError: If the class is not a :class:`CheckpointQuantAdapter`.
-            ValueError: If no ``quant_method`` names are available.
-        """
         if not issubclass(adapter_cls, CheckpointQuantAdapter):
             raise TypeError(f"{adapter_cls.__name__} must subclass CheckpointQuantAdapter to be registered.")
         names = tuple(quant_methods) or adapter_cls.quant_methods
@@ -370,18 +316,7 @@ def register_adapter(
 
 
 def get_adapter(quant_method: str) -> type[CheckpointQuantAdapter]:
-    """Look up the adapter registered for a checkpoint ``quant_method``.
-
-    Args:
-        quant_method: The checkpoint's ``quant_method`` string.
-
-    Returns:
-        The registered adapter class.
-
-    Raises:
-        NotImplementedError: If no adapter claims this method, listing what is
-            available so the message is actionable.
-    """
+    """Look up the adapter registered for ``quant_method``."""
     adapter = Registry.get(CHECKPOINT_QUANT_CATEGORY, quant_method)
     if adapter is None:
         available = sorted(Registry.list_implementations(CHECKPOINT_QUANT_CATEGORY))
@@ -393,9 +328,5 @@ def get_adapter(quant_method: str) -> type[CheckpointQuantAdapter]:
 
 
 def available_quant_methods() -> list[str]:
-    """List every ``quant_method`` with a registered adapter.
-
-    Returns:
-        Sorted list of supported ``quant_method`` strings.
-    """
+    """Return sorted list of every registered ``quant_method``."""
     return sorted(Registry.list_implementations(CHECKPOINT_QUANT_CATEGORY))

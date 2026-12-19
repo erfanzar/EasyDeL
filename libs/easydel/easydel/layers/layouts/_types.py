@@ -8,23 +8,11 @@
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Type aliases and TYPE_CHECKING-only imports for the layouts package.
-
-Centralises forward-declared types so the rest of the package never
-needs to manage its own ``TYPE_CHECKING`` blocks:
-
-* ``Array`` and ``EasyDeLBaseConfig`` are imported under
-  ``TYPE_CHECKING`` for accurate static analysis; at runtime they
-  collapse to :class:`typing.Any` so circular imports are avoided.
-* :data:`ReformRule` describes one entry of a reform-rule mapping
-  (``{"sources": ..., "fuser": ..., "inverse_fuser": ..., ...}``).
-* :data:`ReformParam` is the full mapping from regex-anchored target
-  tensor names to their :data:`ReformRule` payload, as consumed by the
-  EasyDeL checkpoint loader / exporter.
-"""
+"""Type aliases and TYPE_CHECKING imports for :mod:`easydel.layers.layouts`."""
 
 from __future__ import annotations
 

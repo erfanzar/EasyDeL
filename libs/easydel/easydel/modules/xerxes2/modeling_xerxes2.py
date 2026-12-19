@@ -12,17 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Xerxes2 model implementation for EasyDeL.
-
-This module implements the second-generation Xerxes experimental
-decoder-only language model. Architecturally it inherits the modern
-GQA + RMSNorm + SwiGLU template and adds a structured
-:class:`RopeConfig`-driven rotary position embedding pipeline for
-fine-grained control over context-length extension.
-
-Exposes :class:`Xerxes2Model` (transformer trunk) and the task wrapper
-:class:`Xerxes2ForCausalLM`.
-"""
+"""Xerxes2 model implementation for EasyDeL."""
 
 import functools
 from typing import ClassVar
@@ -34,43 +24,26 @@ from eformer.loggings import get_logger
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Bool, Float, Int
-from spectrax import apply_logical_sharding, common_types, nn
+from spectrax import common_types
 
 from easydel.caching import (
     HybridCache,
     OperationsMetadata,
     RaggedPagesCache,
-    RaggedPagesCacheView,
     RaggedPagesMetadata,
     TransformerCache,
     TransformerCacheConfig,
-    TransformerCacheView,
     TransformerMetadata,
 )
-from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
-from easydel.infra.modeling_outputs import (
-    DecoderLayerOutput,
-    MoeCausalLMOutput,
-    MoeModelOutput,
-)
-from easydel.infra.utils import auto_remat, blockwise_ffn
-from easydel.layers import (
-    BaseMoeModule,
-    ColumnParallelLinear,
-    Embed,
-    MoeLoadBalancingStrategy,
-    MoeRoutingStrategy,
-    RMSNorm,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.modeling_outputs import MoeCausalLMOutput, MoeModelOutput
+from easydel.layers import BaseMoeModule, ColumnParallelLinear, MoeLoadBalancingStrategy, MoeRoutingStrategy
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.moe import GatedMoEExperts
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import yarn_get_mscale
-from easydel.modules._base import BaseCausalLMModule
+from easydel.modules._base import BaseCausalLMModule, BaseDecoderModel, TransformerDecoderLayer
 
 from .xerxes2_configuration import Xerxes2Config as Xerxes2Config
 
@@ -78,19 +51,7 @@ logger = get_logger(__name__)
 
 
 class Xerxes2Attention(UnifiedAttention):
-    """Xerxes2 Multi-head Latent Attention (MLA) layer.
-
-    Implements Multi-head Latent Attention from DeepSeek-V2 architecture with compressed
-    key-value representations using LoRA-style low-rank projections and separate nope/rope
-    dimensions for efficient long-context processing.
-
-    Features:
-        - Compressed KV representation with low-rank LoRA projections
-        - Separate nope (non-positional) and rope (rotary) head dimensions
-        - Optional query LoRA compression for reduced memory footprint
-        - YaRN-based attention scaling for extended context lengths
-        - Grouped-query attention support via shared KV projections
-    """
+    """Xerxes2 Multi-head Latent Attention (MLA) with centered LayerNorms and YaRN scaling."""
 
     projection_mapping: ClassVar[dict[str, str]] = {
         "mla_q_proj": "q_proj",
@@ -113,19 +74,7 @@ class Xerxes2Attention(UnifiedAttention):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Xerxes2 Multi-head Latent Attention layer.
-
-        Args:
-            config (Xerxes2Config): Model configuration with MLA parameters including
-                qk_nope_head_dim, qk_rope_head_dim, vhead_dim, and kv_lora_dim.
-            layer_idx (int): Index of this layer in the model.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        # Set MLA-specific dimensions before calling super().__init__()
-        # so they're available in define_network
+        """Initialize Xerxes2 MLA layer."""
         self.config = config
         self.q_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
         self.qk_nope_head_dim = config.qk_nope_head_dim
@@ -144,8 +93,6 @@ class Xerxes2Attention(UnifiedAttention):
             causal=True,
             use_mla_lora=config.q_lora_dim is not None,
         )
-
-        # Override head_dim for MLA - use value head dimension for output merging
         self.head_dim = self.v_head_dim
 
     def define_network(
@@ -156,24 +103,8 @@ class Xerxes2Attention(UnifiedAttention):
         precision: jax.lax.Precision,
         rngs: spx.Rngs,
     ):
-        """Define MLA-specific network structure for Xerxes2.
-
-        Creates the projection layers for Multi-head Latent Attention, including
-        optional LoRA compression for queries and mandatory LoRA compression for
-        key-value pairs.
-
-        Args:
-            config (Xerxes2Config): Model configuration.
-            dtype (jnp.dtype): Data type for computation.
-            param_dtype (jnp.dtype): Data type for parameters.
-            precision (jax.lax.Precision): Numerical precision for operations.
-            rngs (spx.Rngs): Random number generator state.
-        """
-
+        """Build MLA projections with centered ``LayerNorm`` compression norms."""
         self._build_mla_projections(config, dtype, param_dtype, precision, rngs)
-        # The shared projection layout is identical, but Xerxes2 checkpoints
-        # carry centered LayerNorms (including bias), not RMSNorm scales.
-        # Specialize only those slots without duplicating projection builders.
         if self.use_mla_lora:
             setattr(
                 self,
@@ -187,16 +118,7 @@ class Xerxes2Attention(UnifiedAttention):
         )
 
     def _create_attention_performer(self, config, rngs):
-        """Create attention performer module with YaRN scaling.
-
-        Args:
-            config: Model configuration with rope_scaling parameters.
-            rngs: Random number generator state.
-
-        Returns:
-            FlexibleAttentionModule: Configured attention performer with optional
-                YaRN-based mscale for extended context attention.
-        """
+        """Create attention performer with optional YaRN mscale."""
         softmax_scale = self.q_head_dim**-0.5
         if self.config.rope_scaling is not None:
             mscale_all_dim = self.config.rope_scaling.get("mscale_all_dim", 0)
@@ -212,17 +134,8 @@ class Xerxes2Attention(UnifiedAttention):
         )
 
 
-class Xerxes2MLP(spx.Module):
-    """Multi-Layer Perceptron module for dense Xerxes2 decoder layers.
-
-    Implements a gated feedforward network with SiLU activation using fused gate/up
-    projections for efficient computation. Used in non-MoE decoder layers.
-
-    Features:
-        - Fused gate_up projection for memory efficiency
-        - SiLU (Swish) gating activation
-        - Column/Row parallel linear layers for tensor parallelism
-    """
+class Xerxes2MLP(GatedMLP):
+    """Dense SwiGLU feed-forward block for non-MoE Xerxes2 layers."""
 
     def __init__(
         self,
@@ -233,69 +146,19 @@ class Xerxes2MLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Xerxes2 MLP block.
-
-        Args:
-            config (Xerxes2Config): Model configuration with MLP parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.rngs = rngs
-
-        self.act_fn = jax.nn.silu
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
-            use_bias=False,
+        """Initialize Xerxes2 dense SwiGLU MLP block."""
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
+            act_fn=jax.nn.silu,
         )
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            rngs=rngs,
-        )
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply gated feedforward transformation with fused projections.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim]
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Xerxes2MoeMLPStack(GatedMoEExperts):
-    """Mixture-of-Experts MLP stack using parallel MoE linear layers.
-
-    Thin subclass of :class:`~easydel.layers.moe.GatedMoEExperts` with
-    separate gate/up HF fusion and ``"moe_output"`` checkpoint tagging.
-    """
+    """Parallel MoE experts stack for Xerxes2."""
 
     def __init__(
         self,
@@ -306,17 +169,7 @@ class Xerxes2MoeMLPStack(GatedMoEExperts):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Xerxes2 MoE MLP stack.
-
-        Args:
-            config (Xerxes2Config): Model configuration with MoE parameters including
-                num_experts and moe_intermediate_size.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize Xerxes2 MoE expert stack."""
         super().__init__(
             config=config,
             num_experts=config.num_experts,
@@ -330,26 +183,7 @@ class Xerxes2MoeMLPStack(GatedMoEExperts):
 
 
 class Xerxes2MoeSparseBlock(BaseMoeModule):
-    """Sparse Mixture-of-Experts block for Xerxes2 models.
-
-    Implements a top-k routing mechanism where each token is processed by
-    a subset of expert MLPs, enabling parameter-efficient scaling. Uses
-    configurable routing and load balancing strategies.
-
-    Features:
-        - Top-k expert selection with configurable routing strategy
-        - Optional probability normalization via norm_topk_prob
-        - Standard load balancing for training stability
-        - Efficient parallel expert computation via MLP stack
-
-    Attributes:
-        config (Xerxes2Config): Configuration object for the model.
-        gate (ColumnParallelLinear): Linear layer for the gating/routing network.
-        experts (Xerxes2MoeMLPStack): Parallel expert MLP modules.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision (jax.lax.PrecisionLike): Precision setting for matrix multiplications.
-    """
+    """Sparse top-k Mixture-of-Experts block for Xerxes2."""
 
     def __init__(
         self,
@@ -360,17 +194,7 @@ class Xerxes2MoeSparseBlock(BaseMoeModule):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Xerxes2 Sparse MoE block.
-
-        Args:
-            config (Xerxes2Config): Model configuration with MoE parameters including
-                num_experts and num_experts_per_tok.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize Xerxes2 Sparse MoE block."""
         super().__init__(
             config=config,
             n_routed_experts=config.num_experts,
@@ -395,7 +219,6 @@ class Xerxes2MoeSparseBlock(BaseMoeModule):
             rngs=rngs,
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
         )
-
         self.experts = Xerxes2MoeMLPStack(
             config=config,
             dtype=dtype,
@@ -405,19 +228,7 @@ class Xerxes2MoeSparseBlock(BaseMoeModule):
         )
 
     def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> tuple[Array, Array]:
-        """Apply sparse MoE transformation with top-k expert routing.
-
-        Routes each token to a subset of experts based on gating scores,
-        processes through the selected experts, and combines outputs.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            tuple: A tuple containing:
-                - final_hidden_states: Transformed hidden states [batch, seq_len, hidden_dim]
-                - router_logits: Router logits for load balancing loss [batch, seq_len, num_experts]
-        """
+        """Apply top-k routed sparse MoE."""
         out, router_logits = self.moe_call(
             hidden_state=hidden_states,
             gate_layer=self.gate,
@@ -429,261 +240,49 @@ class Xerxes2MoeSparseBlock(BaseMoeModule):
         return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_logits, "moe_router_logits")
 
 
-class Xerxes2DecoderLayer(spx.Module):
-    """Single decoder layer for Xerxes2 models.
+class Xerxes2DecoderLayer(TransformerDecoderLayer):
+    """Single Xerxes2 4-norm sandwich decoder layer combining MLA with dense MLP or sparse MoE."""
 
-    Combines Multi-head Latent Attention with either dense MLP or sparse MoE
-    feedforward networks. Uses pre-norm architecture with RMS normalization
-    and residual connections.
+    _norm_topology = "sandwich_4norm"
+    _attn_class = Xerxes2Attention
+    _attn_pre_norm_attr = "input_layernorm"
+    _attn_post_norm_attr = "post_attention_layernorm"
+    _mlp_pre_norm_attr = "pre_feedforward_layernorm"
+    _mlp_post_norm_attr = "post_feedforward_layernorm"
+    _apply_norm_sharding = True
+    _checkpoint_residual = False
+    _checkpoint_layer_output = False
 
-    Features:
-        - Multi-head Latent Attention (MLA) with compressed KV
-        - Layer-specific MoE vs dense MLP selection based on decoder_sparse_step
-        - Pre/post normalization for both attention and feedforward blocks
-        - Gradient checkpointing support for memory efficiency
-    """
-
-    def __init__(
-        self,
-        config: Xerxes2Config,
-        layer_idx: int,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: str | jax.lax.Precision | None = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize Xerxes2 decoder layer.
-
-        Args:
-            config (Xerxes2Config): Model configuration.
-            layer_idx (int): Index of this layer in the model, used to determine MoE vs dense.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.rngs = rngs
-
-        self.self_attn = Xerxes2Attention(
-            config=self.config,
-            layer_idx=layer_idx,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
+    def _build_mlp(self, config, layer_idx, dtype, param_dtype, precision, rngs):
+        """Select sparse MoE or dense MLP per ``decoder_sparse_step`` and ``mlp_only_layers``."""
         self.is_moe = (layer_idx not in config.mlp_only_layers) and (
             config.num_experts > 0 and (layer_idx + 1) % config.decoder_sparse_step == 0
         )
-        if self.is_moe:
-            self.mlp = Xerxes2MoeSparseBlock(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-        else:
-            self.mlp = Xerxes2MLP(
-                config=config,
-                dtype=dtype,
-                param_dtype=param_dtype,
-                precision=precision,
-                rngs=rngs,
-            )
-        rms = functools.partial(
-            RMSNorm,
-            dim=self.config.hidden_size,
-            eps=self.config.rms_norm_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-        )
-        self.input_layernorm = rms()
-        self.post_attention_layernorm = rms()
-        self.pre_feedforward_layernorm = rms()
-        self.post_feedforward_layernorm = rms()
+        mlp_cls = Xerxes2MoeSparseBlock if self.is_moe else Xerxes2MLP
+        return mlp_cls(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
 
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        mask_info: MaskInfo,
-        position_ids: Int[Array, "batch seq_len"],
-        frequencies: tuple[Array, Array],
-        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
-        cache_view: TransformerCacheView | RaggedPagesCacheView | None = None,
-        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
-        output_attentions: bool = False,
-        output_router_logits: bool = False,
-    ) -> DecoderLayerOutput:
-        """Forward pass through the decoder layer.
+    def _should_scan_mlp(self) -> bool:
+        """Use ``blockwise_ffn`` only on dense layers."""
+        return bool(self.config.use_scan_mlp and not self.is_moe)
 
-        Applies pre-normalization architecture with MLA attention followed by
-        either dense MLP or sparse MoE feedforward, with residual connections.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, sequence_length, hidden_dim).
-            mask_info (MaskInfo): Attention mask information including causal masks.
-            position_ids (Array): Position indices for tokens, shape (batch_size, sequence_length).
-            frequencies (tuple[Array, Array]): Precomputed RoPE frequencies (cos, sin).
-            mode (RUNTIME_MODE_TYPES): Runtime mode (train, decode, etc.) for optimization.
-            cache_view (TransformerCacheView | RaggedPagesCacheView | None, optional): Cache view
-                for key-value caching during generation. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Cache metadata for cache management. Defaults to None.
-            output_attentions (bool, optional): Whether to return attention weights. Defaults to False.
-            output_router_logits (bool, optional): Whether to return MoE router logits. Defaults to False.
-
-        Returns:
-            DecoderLayerOutput: Contains hidden states, attention weights, router logits, and cache view.
-        """
-        residual = hidden_states
-
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        attn_outputs = self.self_attn(
-            hidden_states,
-            mask_info,
-            position_ids,
-            mode,
-            cache_view,
-            cache_metadata,
-            output_attentions,
-            frequencies,
-            None,
-        )
-        hidden_states = self.post_attention_layernorm(attn_outputs.attention_output)
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
-
-        router_logits = None
-        if self.is_moe:
-            hidden_states, router_logits = self.mlp(hidden_states)
-        elif self.config.use_scan_mlp:
-            hidden_states = blockwise_ffn(
-                self.mlp,
-                hidden_states,
-                self.config.scan_mlp_chunk_size,
-            )
-        else:
-            hidden_states = self.mlp(hidden_states)
-        hidden_states = self.post_feedforward_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return DecoderLayerOutput(
-            hidden_states=hidden_states,
-            attention_weight=attn_outputs.attention_weight,
-            cache_view=attn_outputs.cache_view,
-            router_logits=router_logits if output_router_logits else None,
-        )
+    def _filter_router_logits_by_flag(self) -> bool:
+        """Emit ``router_logits`` only when ``output_router_logits=True``."""
+        return True
 
 
 @register_module(TaskType.BASE_MODULE, config=Xerxes2Config, model_type="xerxes2")
-class Xerxes2Model(EasyDeLBaseModule):
-    """Xerxes2 base model implementation.
+class Xerxes2Model(BaseDecoderModel):
+    """Xerxes2 MLA + hybrid dense/MoE decoder backbone (registered as ``BASE_MODULE``)."""
 
-    Implements the Xerxes2 decoder-only transformer architecture with Multi-head
-    Latent Attention (MLA), hybrid dense/MoE feedforward layers, and RMSNorm.
-    Supports efficient long-context processing via compressed KV representations.
-
-    Features:
-        - Multi-head Latent Attention with LoRA-compressed KV states
-        - Hybrid architecture with configurable dense/MoE layer patterns
-        - YaRN-based rotary position embeddings for extended contexts
-        - Gradient checkpointing for memory-efficient training
-
-    Attributes:
-        config (Xerxes2Config): Configuration for the model.
-        dtype (jnp.dtype): Data type for computations.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: Precision setting for JAX operations.
-    """
-
-    def __init__(
-        self,
-        config: Xerxes2Config,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: str | jax.lax.Precision | None = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize Xerxes2 base model.
-
-        Args:
-            config (Xerxes2Config): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__(
-            config=config,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        with self.assign_layer_stage(0, total_layers=config.num_hidden_layers):
-            self.embed_tokens = Embed(
-                config.vocab_size,
-                config.hidden_size,
-                embedding_init=jax.nn.initializers.normal(stddev=config.initializer_range),
-                dtype=dtype,
-                param_dtype=param_dtype,
-                rngs=rngs,
-            )
-        remat_layer_block = auto_remat(
-            Xerxes2DecoderLayer,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
-        self.layers = nn.ModuleList([])
-        for layer_idx in range(config.num_hidden_layers):
-            with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(
-                    remat_layer_block(
-                        config=config,
-                        layer_idx=layer_idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-        self._init_loop_modules(rngs=rngs)
-        final_layer_idx = max(0, config.num_hidden_layers - 1)
-        with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
-            self.norm = RMSNorm(
-                dim=config.hidden_size,
-                eps=config.rms_norm_eps,
-                dtype=dtype,
-                param_dtype=param_dtype,
-            )
+    _layer_class = Xerxes2DecoderLayer
+    _supports_hybrid_loop_kv = False
+    _output_router_logits_supported = True
+    _checkpoint_embeddings = False
+    _checkpoint_model_output = False
 
     @functools.cached_property
     def frequencies(self) -> jnp.ndarray:
-        """Compute and cache rotary position embedding frequencies.
-
-        Returns:
-            jnp.ndarray: Precomputed RoPE frequencies for the rope head dimension.
-        """
+        """Compute and cache RoPE frequencies for ``qk_rope_head_dim``."""
         return self.config.get_basic_frequencies(self.config.qk_rope_head_dim)  # pyright: ignore[reportReturnType]
 
     def forward(
@@ -701,277 +300,32 @@ class Xerxes2Model(EasyDeLBaseModule):
         output_router_logits: bool | None = None,
         trace: bool = False,
     ) -> MoeModelOutput:
-        """Forward pass through the Xerxes2 base model.
-
-        Processes input tokens through embedding, all decoder layers with MLA attention
-        and hybrid dense/MoE feedforward, and final normalization.
-
-        Args:
-            input_ids (Array | None, optional): Input token IDs of shape (batch_size, sequence_length).
-                Must be provided if inputs_embeds is None.
-            inputs_embeds (Array | None, optional): Pre-computed input embeddings of shape
-                (batch_size, sequence_length, hidden_size). Defaults to None.
-            attention_mask (Array | None, optional): Boolean mask to avoid attention on padding tokens,
-                shape (batch_size, sequence_length). Defaults to None.
-            mask_info (MaskInfo | None, optional): Advanced mask information for attention operations.
-                Defaults to None.
-            position_ids (Array | None, optional): Position indices for each token, shape
-                (batch_size, sequence_length). Defaults to None.
-            mode (RUNTIME_MODE_TYPES | None, optional): Runtime mode (train/decode) for optimizations.
-                Auto-detected if None. Defaults to None.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache | None, optional):
-                Cache with precomputed key-value states for generation. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Metadata for cache management. Defaults to None.
-            output_attentions (bool | None, optional): Whether to return attention weights from all layers.
-                Defaults to None.
-            output_hidden_states (bool | None, optional): Whether to return hidden states from all layers.
-                Defaults to None.
-            output_router_logits (bool | None, optional): Whether to return MoE router logits from all layers.
-                Defaults to None.
-
-        Returns:
-            MoeModelOutput: Contains last_hidden_state, optional all hidden_states, optional attentions,
-                past_key_values, and optional router_logits.
-
-        Raises:
-            ValueError: If both input_ids and inputs_embeds are provided or both are None.
-            AssertionError: If sequence_length exceeds max_position_embeddings.
-        """
-        if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError(
-                "You cannot specify both input_ids and inputs_embeds at the same time, and must specify either one"
-            )
-
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(inputs=input_ids.astype("i4"))
-
-        sequence_length = inputs_embeds.shape[1]
-
-        if output_router_logits is None:
-            output_router_logits = self.config.output_router_logits
-
-        all_attentions = () if output_attentions else None
-        all_hidden_states = () if output_hidden_states else None
-        all_router_logits = () if output_router_logits else None
-        assert sequence_length <= self.config.max_position_embeddings, (
-            f"Maximum Position Embedding Reached ! "
-            f"(Excepted <= {self.config.max_position_embeddings} got {sequence_length})"
-        )
-        mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
+        """Forward pass through Xerxes2 returning ``MoeModelOutput``."""
+        return self._run_decoder(  # pyright: ignore[reportReturnType]
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-        )
-        if position_ids is None:
-            position_ids = mask_info.q_position_ids
-
-        hidden_states = inputs_embeds
-        if mode is None:
-            mode = (
-                common_types.MODE_DECODE
-                if sequence_length == 1 and past_key_values is not None
-                else common_types.MODE_TRAIN
-            )
-        if past_key_values is None:
-            past_key_values = TransformerCache.init_empty(self.config.num_cache_layers)
-
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        views = past_key_values.views if past_key_values is not None else None
-        has_cache_views = views is not None and any(v is not None for v in views)
-        needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
-
-        trace_layers = self._layer_scan_trace(
-            trace,
-            output_hidden_states=output_hidden_states,
-            output_attentions=output_attentions,
-            cache_views=views,
-            extra=output_router_logits or needs_trace_cache or self.config.is_looped,
-        )
-        cache_views = views if trace_layers else None
-        # Materialize the cached property outside the nested scan trace.
-        frequencies = self.frequencies
-
-        if self.config.is_looped:
-
-            def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
-                if shared_global_kv is not None or return_shared_kv:
-                    raise NotImplementedError(
-                        "Xerxes2Model (MLA attention) does not support loop_kv_cache_mode='hybrid_sliding_window'; "
-                        "use loop_kv_cache_mode='separate'."
-                    )
-                return block(
-                    hidden_states=h,
-                    mask_info=mask_info,
-                    position_ids=position_ids,
-                    mode=mode,
-                    cache_view=cache_view,
-                    cache_metadata=cache_metadata,
-                    output_attentions=output_attentions,
-                    output_router_logits=output_router_logits,
-                    frequencies=frequencies,
-                )
-
-            hidden_states, all_hidden_states, all_attentions, all_router_logits = self._run_looped_layers(
-                layers=self.layers,
-                hidden_states=hidden_states,
-                step_fn=_loop_step,
-                mask_info=mask_info,
-                cache_views=cache_views,
-                past_key_values=past_key_values,
-                trace_layers=trace_layers,
-                can_scan=not trace and not needs_trace_cache,
-                scan_scope="text",
-                output_hidden_states=output_hidden_states,
-                output_attentions=output_attentions,
-                output_router_logits=output_router_logits,
-            )
-        else:
-
-            def _run_layer(block, carry):
-                """Apply a single decoder layer inside the layer-stack scan.
-
-                Body of ``self.layers.scan``; runs ``block`` on the current
-                hidden states with the appropriate cache view, optionally
-                accumulating per-layer hidden states, attention weights and
-                router logits, and returns the updated carry tuple.
-                """
-                hs, cv, ah, aa, ar, idx = carry
-                if output_hidden_states:
-                    ah = (*ah, hs)
-                with self._layer_stage_context(idx, layers=self.layers):
-                    layer_outputs = block(
-                        hidden_states=hs,
-                        mask_info=mask_info,
-                        position_ids=position_ids,
-                        mode=mode,
-                        cache_view=self._layer_cache_view_at(cv, idx, enabled=trace_layers, cache=past_key_values),
-                        cache_metadata=cache_metadata,
-                        output_attentions=output_attentions,
-                        output_router_logits=output_router_logits,
-                        frequencies=frequencies,
-                    )
-                hs = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
-                cv = self._layer_cache_view_update(
-                    cv,
-                    idx,
-                    layer_outputs.cache_view,
-                    enabled=trace_layers,
-                    cache=past_key_values,
-                )
-                if output_attentions:
-                    aa = (*aa, layer_outputs.attention_weight)
-                if output_router_logits and layer_outputs.router_logits is not None:
-                    ar = (*ar, layer_outputs.router_logits)
-                return hs, cv, ah, aa, ar, idx + 1
-
-            init_carry = (hidden_states, cache_views, all_hidden_states, all_attentions, all_router_logits, 0)
-            hidden_states, _, all_hidden_states, all_attentions, all_router_logits, _ = self.layers.scan(
-                _run_layer,
-                init_carry,
-                trace=trace_layers,
-                **self._layer_scan_kwargs("text"),
-            )
-        hidden_states = self.norm(hidden_states)
-
-        if output_hidden_states:
-            all_hidden_states += (hidden_states,)
-
-        return MoeModelOutput(
-            last_hidden_state=hidden_states,
-            hidden_states=all_hidden_states,
-            attentions=all_attentions,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
             past_key_values=past_key_values,
-            router_logits=all_router_logits,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            output_router_logits=output_router_logits,
+            trace=trace,
         )
-
-    def get_encoder(self):
-        """
-        Returns the encoder part of the model's graph definition.
-        Decoder-Only models don't have an encoder.
-        """
-        raise NotImplementedError("This is a decoder-only model and does not have an encoder.")
-
-    def get_decoder(self):
-        """
-        Returns the decoder part of the model's graph definition.
-        """
-        return self
-
-    def get_lm_head(self):
-        """
-        Returns the language model head of the module.
-        Base Models don't have a Language Model Head.
-        """
-        raise NotImplementedError("The base model does not have a language model head.")
-
-    def get_embedding(self):
-        """
-        Returns the embedding layer of the module.
-        """
-        return self.embed_tokens
 
 
 @register_module(TaskType.CAUSAL_LM, config=Xerxes2Config, model_type="xerxes2")
 class Xerxes2ForCausalLM(BaseCausalLMModule[Xerxes2Model, Xerxes2Config]):  # type: ignore
-    """Xerxes2 model with a language modeling head for causal language modeling tasks.
-
-    Extends the base Xerxes2Model by adding a linear language modeling head for
-    autoregressive text generation. Supports hybrid dense/MoE architecture with
-    auxiliary load balancing loss for stable MoE training.
-
-    Features:
-        - Multi-head Latent Attention for efficient KV caching
-        - Hybrid dense/MoE feedforward with configurable layer patterns
-        - Auxiliary load balancing loss for MoE expert utilization
-        - YaRN-based position embeddings for extended context support
-
-    Attributes:
-        config (Xerxes2Config): Configuration for the model.
-        dtype (jnp.dtype): Data type for computations (default is jnp.bfloat16).
-        param_dtype (jnp.dtype): Data type for parameters (default is jnp.bfloat16).
-        precision: Precision setting for JAX operations.
-    """
+    """Xerxes2 backbone + MoE causal LM head."""
 
     _task_type = TaskType.CAUSAL_LM
     _model_type = "xerxes2"
     _config_class = Xerxes2Config
-
-    def __init__(
-        self,
-        config: Xerxes2Config,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: str | jax.lax.Precision | None = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize the Xerxes2ForCausalLM model.
-
-        Args:
-            config (Xerxes2Config): The model configuration.
-            dtype (jnp.dtype, optional): The data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): The data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): The precision to use for matrix multiplication.
-                Defaults to None.
-            rngs (spx.Rngs): The random number generators.
-        """
-        super().__init__(
-            config=config,
-            base_model_class=Xerxes2Model,
-            base_model_name="model",
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            lm_head_bias=False,
-            router_aux_loss_coef=getattr(config, "router_aux_loss_coef", None),
-        )
+    _base_model_class = Xerxes2Model
+    _router_aux_loss_coef_attr = "router_aux_loss_coef"
 
     def forward(
         self,
@@ -988,40 +342,7 @@ class Xerxes2ForCausalLM(BaseCausalLMModule[Xerxes2Model, Xerxes2Config]):  # ty
         output_hidden_states: bool | None = None,
         output_router_logits: bool | None = None,
     ) -> MoeCausalLMOutput:
-        """Forward pass through the Xerxes2 causal language model.
-
-        Processes input through the base model and applies the language modeling head
-        with optional MoE auxiliary loss computation.
-
-        Args:
-            input_ids (Array | None, optional): Input token IDs of shape (batch_size, sequence_length).
-                Must be provided if inputs_embeds is None.
-            inputs_embeds (Array | None, optional): Pre-computed input embeddings of shape
-                (batch_size, sequence_length, hidden_size). Defaults to None.
-            attention_mask (Array | None, optional): Boolean mask to avoid attention on padding tokens,
-                shape (batch_size, sequence_length). Defaults to None.
-            mask_info (MaskInfo | None, optional): Advanced mask information for attention operations.
-                Defaults to None.
-            position_ids (Array | None, optional): Position indices for each token, shape
-                (batch_size, sequence_length). Defaults to None.
-            mode (RUNTIME_MODE_TYPES | None, optional): Runtime mode (train/decode) for optimizations.
-                Auto-detected if None. Defaults to None.
-            past_key_values (TransformerCache | RaggedPagesCache | HybridCache | None, optional):
-                Cache with precomputed key-value states for generation. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Metadata for cache management. Defaults to None.
-            apply_lm_head (bool, optional): Whether to apply the language modeling head. Defaults to True.
-            output_attentions (bool | None, optional): Whether to return attention weights from all layers.
-                Defaults to None.
-            output_hidden_states (bool | None, optional): Whether to return hidden states from all layers.
-                Defaults to None.
-            output_router_logits (bool | None, optional): Whether to return MoE router logits from all layers.
-                Defaults to None.
-
-        Returns:
-            MoeCausalLMOutput: Contains logits, hidden_states, last_hidden_state, attentions,
-                past_key_values, router_logits, and auxiliary loss.
-        """
+        """Forward pass delegating to ``forward_moe`` for auxiliary routing loss."""
         return self.forward_moe(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
@@ -1038,20 +359,8 @@ class Xerxes2ForCausalLM(BaseCausalLMModule[Xerxes2Model, Xerxes2Config]):  # ty
         )
 
     def create_transformer_cache_config(self, batch_size: int, max_length: int, **kwargs):
-        """Create cache configuration for MLA-based key-value caching.
-
-        Creates a TransformerCacheConfig with dimensions appropriate for Multi-head
-        Latent Attention, using separate key and value dimensions based on the
-        nope/rope head dimensions.
-
-        Args:
-            batch_size: Number of sequences in the batch.
-            max_length: Maximum sequence length for the cache.
-
-        Returns:
-            TransformerCacheConfig: Configuration for initializing the KV cache
-                with MLA-specific key_dim (qk_rope + qk_nope) and value_dim (vhead_dim).
-        """
+        """Create MLA-shaped ``TransformerCacheConfig``."""
+        del kwargs
         return TransformerCacheConfig.create(
             num_hidden_layers=self.config.num_cache_layers,
             batch_size=batch_size,

@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CLI agent harness RL environments and intercepting Token-in-Token-out (TITO) HTTP gateway.
-
-Enables RL training directly through unmodified external coding/agent harnesses
-(``xerxes``, ``claude_code``, ``codex``, ``hermes``, ``pi``, ``opencode``,
-``aider``, ``goose``, or custom CLIs) with zero extra package dependencies.
-"""
+"""CLI agent harness RL environments and intercepting Token-in-Token-out (TITO) HTTP gateway."""
 
 from __future__ import annotations
 
@@ -26,7 +21,6 @@ import dataclasses
 import http.server
 import ipaddress
 import json
-import posixpath
 import socket
 import threading
 import typing as tp
@@ -35,14 +29,7 @@ import uuid
 
 import numpy as np
 
-from easydel.trainers._online_rl.trajectory import (
-    OnlineRLTrajectory,
-    TrajectorySegment,
-    TrajectorySpan,
-)
-from easydel.trainers._shared.environment import ResetResult, StepResult
-
-from ._base import SandboxEnvironment, register_environment
+from ._base import ResetResult, SandboxEnvironment, StepResult, register_environment
 from .runtime import (
     ContainerConfig,
     ContainerSandboxSession,
@@ -52,61 +39,29 @@ from .runtime import (
     SandboxSession,
 )
 from .swe_repo import (
-    _CLEAN_GIT_ENV,
-    GradingSnapshot,
-    _build_protected_predicate,
-    _list_base_tree,
+    CLEAN_VERIFY_ENV,
+    _capture_base_metadata,
+    _grade_swe_in_fresh_session,
     _parse_python_test_command,
-    _seed_repo_dir_files,
-    apply_bug_patch_cleanly,
-    apply_patch_via_stdin,
-    capture_base_revision,
-    extract_agent_workspace_changes,
-    init_clean_git_repo,
+    _seed_repo_workspace,
     kill_agent_processes,
+    neutralize_workspace_hooks,
     run_verified_test_command,
-    seed_repo_archive_files,
     unscorable_step,
-    verification_resolved,
 )
+
+if tp.TYPE_CHECKING:
+    from easydel.trainers._online_rl.trajectory import OnlineRLTrajectory, TrajectorySpan
 
 ProtocolKind = tp.Literal["openai_chat", "openai_responses", "anthropic_messages"]
 SubagentTrainingMode = tp.Literal["root_only", "all_streams"]
 
 _DEFAULT_MAX_GATEWAY_REQUEST_BYTES = 16 * 1024 * 1024
 _MAX_CHUNK_LINE_BYTES = 4096
-_HARNESS_VERIFY_ENV = {
-    "PYTHONNOUSERSITE": "1",
-    "PYTHONSAFEPATH": "1",
-    "PYTHONPATH": "",
-    "PYTHONSTARTUP": "",
-    "BASH_ENV": "",
-    "ENV": "",
-    "OPENBLAS_NUM_THREADS": "1",
-    "OMP_NUM_THREADS": "1",
-    "MKL_NUM_THREADS": "1",
-    "NUMEXPR_NUM_THREADS": "1",
-}
-_HARNESS_VERIFY_HOOK_BASENAMES = (
-    "sitecustomize.py",
-    "usercustomize.py",
-    "conftest.py",
-    "pytest.ini",
-    ".pytest.ini",
-    "pytest.toml",
-    ".pytest.toml",
-    "pytest.py",
-    "pytest",
-    "_pytest",
-)
-_HARNESS_VERIFY_HOOK_SUFFIXES = (".pth",)
 
 
 def _format_host_for_url(host: str) -> str:
-    """Wrap bare IPv6 literals in ``[...]`` for valid ``http://<host>:<port>`` URLs."""
-    if ":" in host and not (host.startswith("[") and host.endswith("]")):
-        return f"[{host}]"
-    return host
+    return f"[{host}]" if ":" in host and not (host.startswith("[") and host.endswith("]")) else host
 
 
 def _is_ipv6_host(host: str) -> bool:
@@ -119,18 +74,7 @@ def _is_ipv6_host(host: str) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class HarnessPreset:
-    """Invocation and configuration template for an external CLI agent harness.
-
-    Attributes:
-        name: Canonical preset identifier.
-        protocol: Primary wire protocol spoken by the harness.
-        argv_template: Command argv list where ``{prompt}``, ``{model}``,
-            ``{base_url}``, ``{base_url_v1}``, and ``{api_key}`` are interpolated.
-        env_template: Environment variables injected into the harness process.
-        config_files: Optional config files (``rel_path -> template_str``) written
-            into the episode workspace before launching the harness.
-        requires_git: Initialize a clean git repository before launching if absent.
-    """
+    """Invocation and configuration template for an external CLI agent harness."""
 
     name: str
     protocol: ProtocolKind
@@ -149,17 +93,14 @@ class HarnessPreset:
         return {path.format(**vars_): content.format(**vars_) for path, content in self.config_files.items()}
 
 
+_OPENAI_ENV = {"OPENAI_BASE_URL": "{base_url_v1}", "OPENAI_API_KEY": "{api_key}"}
+
 _HARNESS_PRESETS: dict[str, HarnessPreset] = {
     "xerxes": HarnessPreset(
         name="xerxes",
         protocol="openai_chat",
         argv_template=("xerxes", "{prompt}"),
-        env_template={
-            "OPENAI_BASE_URL": "{base_url_v1}",
-            "OPENAI_API_KEY": "{api_key}",
-            "ANTHROPIC_BASE_URL": "{base_url}",
-            "ANTHROPIC_API_KEY": "{api_key}",
-        },
+        env_template={**_OPENAI_ENV, "ANTHROPIC_BASE_URL": "{base_url}", "ANTHROPIC_API_KEY": "{api_key}"},
     ),
     "claude_code": HarnessPreset(
         name="claude_code",
@@ -184,22 +125,14 @@ _HARNESS_PRESETS: dict[str, HarnessPreset] = {
         name="codex",
         protocol="openai_responses",
         argv_template=("codex", "--yolo", "exec", "-m", "{model}", "{prompt}"),
-        env_template={
-            "OPENAI_BASE_URL": "{base_url_v1}",
-            "OPENAI_API_KEY": "{api_key}",
-        },
+        env_template=dict(_OPENAI_ENV),
         requires_git=True,
     ),
     "hermes": HarnessPreset(
         name="hermes",
         protocol="openai_chat",
         argv_template=("hermes", "--provider", "openai", "-m", "{model}", "-z", "{prompt}"),
-        env_template={
-            "OPENAI_BASE_URL": "{base_url_v1}",
-            "OPENAI_API_KEY": "{api_key}",
-            "HERMES_INFERENCE_MODEL": "{model}",
-            "HERMES_QUIET": "1",
-        },
+        env_template={**_OPENAI_ENV, "HERMES_INFERENCE_MODEL": "{model}", "HERMES_QUIET": "1"},
     ),
     "pi": HarnessPreset(
         name="pi",
@@ -217,22 +150,12 @@ _HARNESS_PRESETS: dict[str, HarnessPreset] = {
             "--",
             "{prompt}",
         ),
-        env_template={
-            "OPENAI_API_KEY": "{api_key}",
-            "PI_CODING_AGENT_DIR": ".pi/agent",
-        },
+        env_template={"OPENAI_API_KEY": "{api_key}", "PI_CODING_AGENT_DIR": ".pi/agent"},
         config_files={
             ".pi/agent/models.json": (
-                "{{\n"
-                '  "providers": {{\n'
-                '    "easydel": {{\n'
-                '      "baseUrl": "{base_url_v1}",\n'
-                '      "api": "openai-completions",\n'
-                '      "apiKey": "{api_key}",\n'
-                '      "models": [{{"id": "{model}"}}]\n'
-                "    }}\n"
-                "  }}\n"
-                "}}\n"
+                '{{\n  "providers": {{\n    "easydel": {{\n      "baseUrl": "{base_url_v1}",\n'
+                '      "api": "openai-completions",\n      "apiKey": "{api_key}",\n'
+                '      "models": [{{"id": "{model}"}}]\n    }}\n  }}\n}}\n'
             )
         },
     ),
@@ -240,22 +163,12 @@ _HARNESS_PRESETS: dict[str, HarnessPreset] = {
         name="opencode",
         protocol="openai_chat",
         argv_template=("opencode", "run", "--model", "easydel/{model}", "{prompt}"),
-        env_template={
-            "OPENAI_BASE_URL": "{base_url_v1}",
-            "OPENAI_API_KEY": "{api_key}",
-        },
+        env_template=dict(_OPENAI_ENV),
         config_files={
             "opencode.json": (
-                "{{\n"
-                '  "$schema": "https://opencode.ai/config.json",\n'
-                '  "provider": {{\n'
-                '    "easydel": {{\n'
-                '      "npm": "@ai-sdk/openai-compatible",\n'
-                '      "options": {{"baseURL": "{base_url_v1}", "apiKey": "{api_key}"}},\n'
-                '      "models": {{"{model}": {{"name": "{model}"}}}}\n'
-                "    }}\n"
-                "  }}\n"
-                "}}\n"
+                '{{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {{\n    "easydel": {{\n'
+                '      "npm": "@ai-sdk/openai-compatible",\n      "options": {{"baseURL": "{base_url_v1}", "apiKey": "{api_key}"}},\n'
+                '      "models": {{"{model}": {{"name": "{model}"}}}}\n    }}\n  }}\n}}\n'
             )
         },
     ),
@@ -275,10 +188,7 @@ _HARNESS_PRESETS: dict[str, HarnessPreset] = {
             "--message",
             "{prompt}",
         ),
-        env_template={
-            "OPENAI_API_BASE": "{base_url_v1}",
-            "OPENAI_API_KEY": "{api_key}",
-        },
+        env_template={"OPENAI_API_BASE": "{base_url_v1}", "OPENAI_API_KEY": "{api_key}"},
     ),
     "goose": HarnessPreset(
         name="goose",
@@ -316,19 +226,9 @@ def list_harnesses() -> list[str]:
 
 
 class ContextLengthExceededError(ValueError):
-    """Raised when a harness turn prompt reaches or exceeds the configured context limit.
+    """Raised when a harness turn prompt reaches or exceeds the configured context limit."""
 
-    Caught by :class:`HarnessTITOGateway` and translated into protocol-native HTTP 400
-    context-overflow payloads so agent harnesses (Claude Code, Codex, OpenCode, etc.)
-    trigger automatic context compaction and resume on a fresh TITO segment.
-    """
-
-    def __init__(
-        self,
-        prompt_tokens: int,
-        max_context_tokens: int,
-        message: str | None = None,
-    ) -> None:
+    def __init__(self, prompt_tokens: int, max_context_tokens: int, message: str | None = None) -> None:
         self.prompt_tokens = int(prompt_tokens)
         self.max_context_tokens = int(max_context_tokens)
         super().__init__(
@@ -367,6 +267,26 @@ class _SegmentBuilder:
     spans: list[TrajectorySpan] = dataclasses.field(default_factory=list)
     versions: list[int] = dataclasses.field(default_factory=list)
 
+    def append_span(
+        self, tokens: list[int], kind: str, *, is_action: bool = False, logprobs: list[float] | None = None
+    ) -> None:
+        if not tokens:
+            return
+        start = len(self.token_ids)
+        self.token_ids.extend(tokens)
+        self.action_mask.extend([is_action] * len(tokens))
+        if is_action:
+            if logprobs is not None and len(logprobs) == len(tokens):
+                self.behavior_logps.extend(float(lp) for lp in logprobs)
+            else:
+                self.has_all_logps = False
+                self.behavior_logps.extend([0.0] * len(tokens))
+        else:
+            self.behavior_logps.extend([0.0] * len(tokens))
+        from easydel.trainers._online_rl.trajectory import TrajectorySpan
+
+        self.spans.append(TrajectorySpan(start=start, stop=len(self.token_ids), kind=kind, segment_id=0))
+
 
 class _EpisodeState:
     def __init__(self, episode_id: str, trajectory_id: int):
@@ -382,11 +302,7 @@ class _EpisodeState:
 
     def get_stream_lock(self, stream_id: str) -> threading.Lock:
         with self.lock:
-            lk = self.stream_locks.get(stream_id)
-            if lk is None:
-                lk = threading.Lock()
-                self.stream_locks[stream_id] = lk
-            return lk
+            return self.stream_locks.setdefault(stream_id, threading.Lock())
 
     def alloc_segment(self, stream_id: str, *, is_root: bool) -> _SegmentBuilder:
         seg = _SegmentBuilder(segment_id=self.next_segment_id, stream_id=stream_id, is_root=is_root)
@@ -397,37 +313,39 @@ class _EpisodeState:
 def _canonical_json_args(raw: tp.Any) -> str:
     if isinstance(raw, str):
         try:
-            parsed = json.loads(raw)
+            raw = json.loads(raw)
         except json.JSONDecodeError:
             return raw
-        return json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     try:
         return json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     except TypeError:
         return str(raw)
 
 
-def _finalize_tool_calls(
-    tool_calls: list[dict[str, tp.Any]] | None, *, id_prefix: str
+def _normalize_tool_calls(
+    tool_calls: tp.Any, *, id_prefix: str | None = None, canonical_args: bool = False
 ) -> list[dict[str, tp.Any]] | None:
-    """Return a copy of ``tool_calls`` where every entry has a stable ID and string JSON arguments."""
-    if not tool_calls:
+    if not isinstance(tool_calls, list) or not tool_calls:
         return None
     out: list[dict[str, tp.Any]] = []
     for tc in tool_calls:
-        fn_raw = tc.get("function")
-        fn = dict(fn_raw) if isinstance(fn_raw, dict) else {}
-        args_val = fn.get("arguments", "{}")
-        if not isinstance(args_val, str):
-            args_val = json.dumps(args_val, ensure_ascii=False)
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        args_raw = fn.get("arguments", "{}")
+        if canonical_args:
+            args_str = _canonical_json_args(args_raw)
+        else:
+            args_str = args_raw if isinstance(args_raw, str) else json.dumps(args_raw, ensure_ascii=False)
+        tc_id = str(tc.get("id") or (f"{id_prefix}_{uuid.uuid4().hex[:8]}" if id_prefix else ""))
         out.append(
             {
-                "id": str(tc.get("id") or f"{id_prefix}_{uuid.uuid4().hex[:8]}"),
+                "id": tc_id,
                 "type": str(tc.get("type") or "function"),
-                "function": {"name": str(fn.get("name", "")), "arguments": args_val},
+                "function": {"name": str(fn.get("name", "")), "arguments": args_str},
             }
         )
-    return out
+    return out or None
 
 
 def _normalize_openai_chat_messages(
@@ -442,9 +360,8 @@ def _normalize_openai_responses_input(
     body: dict[str, tp.Any],
 ) -> tuple[list[dict[str, tp.Any]], list[dict[str, tp.Any]] | None]:
     msgs: list[dict[str, tp.Any]] = []
-    instructions = body.get("instructions")
-    if isinstance(instructions, str) and instructions:
-        msgs.append({"role": "system", "content": instructions})
+    if isinstance(inst := body.get("instructions"), str) and inst:
+        msgs.append({"role": "system", "content": inst})
     raw_input = body.get("input", "")
     if isinstance(raw_input, str):
         msgs.append({"role": "user", "content": raw_input})
@@ -455,11 +372,7 @@ def _normalize_openai_responses_input(
             itype = item.get("type")
             if itype == "function_call_output":
                 msgs.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": item.get("call_id", ""),
-                        "content": str(item.get("output", "")),
-                    }
+                    {"role": "tool", "tool_call_id": item.get("call_id", ""), "content": str(item.get("output", ""))}
                 )
             elif itype == "function_call":
                 msgs.append(
@@ -477,20 +390,18 @@ def _normalize_openai_responses_input(
                 )
             elif itype == "reasoning":
                 summary = item.get("summary")
-                if isinstance(summary, list):
-                    parts = [str(s.get("text", "")) for s in summary if isinstance(s, dict)]
-                    rtext = "\n".join(p for p in parts if p)
-                else:
-                    rtext = str(item.get("text", ""))
+                rtext = (
+                    "\n".join(p for s in summary if isinstance(s, dict) and (p := str(s.get("text", ""))))
+                    if isinstance(summary, list)
+                    else str(item.get("text", ""))
+                )
                 if rtext:
                     msgs.append({"role": "assistant", "content": f"<think>{rtext}</think>"})
             else:
-                role = item.get("role", "user")
                 content = item.get("content", "")
                 if isinstance(content, list):
-                    parts = [str(c.get("text", "")) for c in content if isinstance(c, dict)]
-                    content = "\n".join(p for p in parts if p)
-                msgs.append({"role": role, "content": str(content)})
+                    content = "\n".join(p for c in content if isinstance(c, dict) and (p := str(c.get("text", ""))))
+                msgs.append({"role": item.get("role", "user"), "content": str(content)})
     tools = body.get("tools")
     return msgs, (list(tools) if isinstance(tools, list) else None)
 
@@ -499,60 +410,50 @@ def _normalize_anthropic_messages(
     body: dict[str, tp.Any],
 ) -> tuple[list[dict[str, tp.Any]], list[dict[str, tp.Any]] | None]:
     msgs: list[dict[str, tp.Any]] = []
-    system_val = body.get("system")
-    if isinstance(system_val, str) and system_val:
-        msgs.append({"role": "system", "content": system_val})
-    elif isinstance(system_val, list):
-        sys_txt = "\n".join(
-            str(b.get("text", "")) for b in system_val if isinstance(b, dict) and b.get("type") == "text"
-        )
-        if sys_txt:
+    sys_val = body.get("system")
+    if isinstance(sys_val, str) and sys_val:
+        msgs.append({"role": "system", "content": sys_val})
+    elif isinstance(sys_val, list):
+        if sys_txt := "\n".join(
+            str(b.get("text", "")) for b in sys_val if isinstance(b, dict) and b.get("type") == "text"
+        ):
             msgs.append({"role": "system", "content": sys_txt})
 
     for raw in body.get("messages", []):
         if not isinstance(raw, dict):
             continue
-        role = raw.get("role", "user")
-        content = raw.get("content", "")
+        role, content = raw.get("role", "user"), raw.get("content", "")
         if isinstance(content, str):
             msgs.append({"role": role, "content": content})
-            continue
-        if isinstance(content, list):
+        elif isinstance(content, list):
             text_parts: list[str] = []
             tool_calls: list[dict[str, tp.Any]] = []
             tool_results: list[dict[str, tp.Any]] = []
-            for block in content:
-                if not isinstance(block, dict):
+            for blk in content:
+                if not isinstance(blk, dict):
                     continue
-                btype = block.get("type")
+                btype = blk.get("type")
                 if btype == "text":
-                    text_parts.append(str(block.get("text", "")))
+                    text_parts.append(str(blk.get("text", "")))
                 elif btype == "thinking":
-                    text_parts.append(f"<think>{block.get('thinking', '')}</think>")
+                    text_parts.append(f"<think>{blk.get('thinking', '')}</think>")
                 elif btype == "tool_use":
                     tool_calls.append(
                         {
-                            "id": block.get("id", f"toolu_{uuid.uuid4().hex[:8]}"),
+                            "id": blk.get("id", f"toolu_{uuid.uuid4().hex[:8]}"),
                             "type": "function",
                             "function": {
-                                "name": block.get("name", ""),
-                                "arguments": json.dumps(block.get("input", {}), ensure_ascii=False),
+                                "name": blk.get("name", ""),
+                                "arguments": json.dumps(blk.get("input", {}), ensure_ascii=False),
                             },
                         }
                     )
                 elif btype == "tool_result":
-                    tr_content = block.get("content", "")
-                    if isinstance(tr_content, list):
-                        tr_content = "\n".join(str(x.get("text", "")) for x in tr_content if isinstance(x, dict))
-                    tool_results.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": block.get("tool_use_id", ""),
-                            "content": str(tr_content),
-                        }
-                    )
-            if tool_results:
-                msgs.extend(tool_results)
+                    tr = blk.get("content", "")
+                    if isinstance(tr, list):
+                        tr = "\n".join(str(x.get("text", "")) for x in tr if isinstance(x, dict))
+                    tool_results.append({"role": "tool", "tool_call_id": blk.get("tool_use_id", ""), "content": str(tr)})
+            msgs.extend(tool_results)
             if text_parts or tool_calls:
                 entry: dict[str, tp.Any] = {"role": role, "content": "\n".join(text_parts)}
                 if tool_calls:
@@ -562,55 +463,29 @@ def _normalize_anthropic_messages(
     raw_tools = body.get("tools")
     norm_tools: list[dict[str, tp.Any]] | None = None
     if isinstance(raw_tools, list):
-        norm_tools = []
-        for t in raw_tools:
-            if isinstance(t, dict) and "name" in t and "function" not in t:
-                norm_tools.append(
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": t["name"],
-                            "description": t.get("description", ""),
-                            "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
-                        },
-                    }
-                )
-            elif isinstance(t, dict):
-                norm_tools.append(t)
+        norm_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
+                },
+            }
+            if isinstance(t, dict) and "name" in t and "function" not in t
+            else t
+            for t in raw_tools
+            if isinstance(t, dict)
+        ]
     return msgs, norm_tools
 
 
-def _canonical_tool_calls(tool_calls: tp.Any) -> list[dict[str, tp.Any]] | None:
-    if not isinstance(tool_calls, list) or not tool_calls:
-        return None
-    norm: list[dict[str, tp.Any]] = []
-    for tc in tool_calls:
-        if not isinstance(tc, dict):
-            continue
-        fn = tc.get("function")
-        fn_dict = fn if isinstance(fn, dict) else {}
-        norm.append(
-            {
-                "id": str(tc.get("id", "")),
-                "type": str(tc.get("type", "function")),
-                "function": {
-                    "name": str(fn_dict.get("name", "")),
-                    "arguments": _canonical_json_args(fn_dict.get("arguments", "{}")),
-                },
-            }
-        )
-    return norm or None
-
-
 def _canonical_msg(msg: dict[str, tp.Any]) -> str:
-    content = msg.get("content", "")
-    if content is None:
-        content = ""
     return json.dumps(
         {
             "role": msg.get("role", ""),
-            "content": content,
-            "tool_calls": _canonical_tool_calls(msg.get("tool_calls")),
+            "content": "" if msg.get("content") is None else msg.get("content", ""),
+            "tool_calls": _normalize_tool_calls(msg.get("tool_calls"), canonical_args=True),
             "tool_call_id": msg.get("tool_call_id"),
         },
         sort_keys=True,
@@ -619,27 +494,29 @@ def _canonical_msg(msg: dict[str, tp.Any]) -> str:
 
 
 def _is_prefix_messages(prefix: list[dict[str, tp.Any]], full: list[dict[str, tp.Any]]) -> bool:
-    if not prefix or len(prefix) > len(full):
-        return False
-    return all(_canonical_msg(p) == _canonical_msg(f) for p, f in zip(prefix, full[: len(prefix)], strict=True))
+    return (
+        bool(prefix)
+        and len(prefix) <= len(full)
+        and all(_canonical_msg(p) == _canonical_msg(f) for p, f in zip(prefix, full[: len(prefix)], strict=True))
+    )
 
 
 def _build_protocol_response_and_messages(
     protocol: ProtocolKind, out: GatewayTurnOutput
 ) -> tuple[tp.Any, list[dict[str, tp.Any]]]:
-    """Finalize tool IDs and derive protocol wire items + exact normalized assistant messages for TITO stitching."""
+    """Finalize tool IDs and derive wire items + normalized assistant messages for TITO stitching."""
     if protocol == "openai_chat":
-        final_tcs = _finalize_tool_calls(out.tool_calls, id_prefix="call")
+        final_tcs = _normalize_tool_calls(out.tool_calls, id_prefix="call")
         msg: dict[str, tp.Any] = {"role": "assistant", "content": out.text}
         if final_tcs:
             msg["tool_calls"] = final_tcs
         return final_tcs, [msg]
 
     if protocol == "openai_responses":
-        final_tcs = _finalize_tool_calls(out.tool_calls, id_prefix="call")
-        output_items: list[dict[str, tp.Any]] = []
+        final_tcs = _normalize_tool_calls(out.tool_calls, id_prefix="call")
+        items: list[dict[str, tp.Any]] = []
         if out.reasoning_text:
-            output_items.append(
+            items.append(
                 {
                     "type": "reasoning",
                     "id": f"rs_{uuid.uuid4().hex[:8]}",
@@ -647,7 +524,7 @@ def _build_protocol_response_and_messages(
                 }
             )
         if out.text:
-            output_items.append(
+            items.append(
                 {
                     "type": "message",
                     "id": f"msg_{uuid.uuid4().hex[:8]}",
@@ -656,74 +533,57 @@ def _build_protocol_response_and_messages(
                     "content": [{"type": "output_text", "text": out.text, "annotations": []}],
                 }
             )
-        if final_tcs:
-            for tc in final_tcs:
-                fn = tc["function"]
-                output_items.append(
-                    {
-                        "type": "function_call",
-                        "id": f"fc_{uuid.uuid4().hex[:8]}",
-                        "call_id": tc["id"],
-                        "name": fn["name"],
-                        "arguments": fn["arguments"],
-                        "status": "completed",
-                    }
-                )
-        assistant_msgs, _ = _normalize_openai_responses_input({"input": output_items})
-        return output_items, assistant_msgs
+        for tc in final_tcs or ():
+            fn = tc["function"]
+            items.append(
+                {
+                    "type": "function_call",
+                    "id": f"fc_{uuid.uuid4().hex[:8]}",
+                    "call_id": tc["id"],
+                    "name": fn["name"],
+                    "arguments": fn["arguments"],
+                    "status": "completed",
+                }
+            )
+        return items, _normalize_openai_responses_input({"input": items})[0]
 
-    # protocol == "anthropic_messages"
-    final_tcs = _finalize_tool_calls(out.tool_calls, id_prefix="toolu")
+    final_tcs = _normalize_tool_calls(out.tool_calls, id_prefix="toolu")
     blocks: list[dict[str, tp.Any]] = []
     if out.reasoning_text:
         blocks.append({"type": "thinking", "thinking": out.reasoning_text})
     if out.text:
         blocks.append({"type": "text", "text": out.text})
-    if final_tcs:
-        for tc in final_tcs:
-            fn = tc["function"]
-            raw_args = fn["arguments"]
-            try:
-                parsed_inp = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            except json.JSONDecodeError:
-                parsed_inp = {}
-            blocks.append(
-                {
-                    "type": "tool_use",
-                    "id": tc["id"],
-                    "name": fn["name"],
-                    "input": parsed_inp,
-                }
-            )
-    assistant_msgs, _ = _normalize_anthropic_messages({"messages": [{"role": "assistant", "content": blocks}]})
-    return blocks, assistant_msgs
+    for tc in final_tcs or ():
+        fn = tc["function"]
+        try:
+            parsed_inp = json.loads(fn["arguments"]) if isinstance(fn["arguments"], str) else fn["arguments"]
+        except json.JSONDecodeError:
+            parsed_inp = {}
+        blocks.append({"type": "tool_use", "id": tc["id"], "name": fn["name"], "input": parsed_inp})
+    return blocks, _normalize_anthropic_messages({"messages": [{"role": "assistant", "content": blocks}]})[0]
 
 
 class _RequestBodyError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
-        self.status = status
-        self.message = message
+        self.status, self.message = status, message
 
 
 def _read_bounded_request_body(rfile: tp.Any, headers: tp.Any, max_bytes: int) -> bytes:
     """Read an HTTP request body (Content-Length or chunked) enforcing a strict ``max_bytes`` cap."""
-    te = (headers.get("Transfer-Encoding") or "").lower()
-    if "chunked" in te:
+    if "chunked" in (headers.get("Transfer-Encoding") or "").lower():
         out = bytearray()
         while True:
             line = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
             if not line or len(line) > _MAX_CHUNK_LINE_BYTES or not line.endswith(b"\n"):
                 raise _RequestBodyError(400, "Malformed chunked transfer encoding")
-            size_part = line.split(b";", 1)[0].strip()
             try:
-                chunk_len = int(size_part, 16)
+                chunk_len = int(line.split(b";", 1)[0].strip(), 16)
             except ValueError as exc:
                 raise _RequestBodyError(400, "Invalid chunk size") from exc
             if chunk_len < 0:
                 raise _RequestBodyError(400, "Negative chunk size")
             if chunk_len == 0:
-                # Consume trailer headers up to the terminating empty line.
                 for _ in range(64):
                     trailer = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
                     if not trailer or trailer in (b"\r\n", b"\n"):
@@ -731,17 +591,14 @@ def _read_bounded_request_body(rfile: tp.Any, headers: tp.Any, max_bytes: int) -
                 break
             if len(out) + chunk_len > max_bytes:
                 raise _RequestBodyError(413, f"Request body exceeds limit of {max_bytes} bytes")
-            chunk = rfile.read(chunk_len)
-            if len(chunk) < chunk_len:
+            if len(chunk := rfile.read(chunk_len)) < chunk_len:
                 raise _RequestBodyError(400, "Truncated chunked request body")
             out.extend(chunk)
-            crlf = rfile.read(2)
-            if crlf != b"\r\n":
+            if rfile.read(2) != b"\r\n":
                 raise _RequestBodyError(400, "Malformed chunk terminator")
         return bytes(out) if out else b"{}"
 
-    cl_raw = headers.get("Content-Length")
-    if cl_raw is None:
+    if (cl_raw := headers.get("Content-Length")) is None:
         return b"{}"
     try:
         length = int(cl_raw.strip())
@@ -753,26 +610,13 @@ def _read_bounded_request_body(rfile: tp.Any, headers: tp.Any, max_bytes: int) -
         raise _RequestBodyError(413, f"Request body exceeds limit of {max_bytes} bytes")
     if length == 0:
         return b"{}"
-    raw = rfile.read(length)
-    if len(raw) < length:
+    if len(raw := rfile.read(length)) < length:
         raise _RequestBodyError(400, "Incomplete request body")
     return raw
 
 
 class HarnessTITOGateway:
-    """Thread-safe HTTP gateway intercepting CLI harness LLM calls into TITO trajectories.
-
-    Serves:
-    * ``GET /v1/models``
-    * ``POST /v1/chat/completions`` (JSON & SSE)
-    * ``POST /v1/responses`` (JSON & SSE)
-    * ``POST /v1/messages`` (Anthropic JSON & SSE)
-    * ``POST /v1/messages/count_tokens`` (Anthropic exact token count)
-
-    Performs prefix-stitching TITO caching per ``(episode_id, stream_id)`` and
-    automatically splits new :class:`OnlineRLTrajectory` segments whenever a
-    harness compacts or mutates earlier conversation history.
-    """
+    """Thread-safe HTTP gateway intercepting CLI harness LLM calls into TITO trajectories."""
 
     def __init__(
         self,
@@ -787,24 +631,6 @@ class HarnessTITOGateway:
         max_request_bytes: int = _DEFAULT_MAX_GATEWAY_REQUEST_BYTES,
         max_context_tokens: int | None = None,
     ):
-        """Create the gateway.
-
-        Args:
-            generate_fn: Policy turn generator.
-            encode_messages_fn: Chat-message tokenizer used for TITO stitching.
-            model_name: Model id reported to harnesses.
-            host: Interface the HTTP server binds to. Container sandboxes cannot reach ``127.0.0.1`` on the
-                trainer host; bind a reachable interface (e.g. ``"0.0.0.0"`` or the container bridge IP).
-            port: TCP port (``0`` picks a free port).
-            advertise_host: Host name/IP written into harness URLs instead of the bind address
-                (the bound port is kept).
-            public_base_url: Full URL (e.g. ``"http://gateway.internal:8080"``) written into harness URLs;
-                overrides ``advertise_host``.
-            max_request_bytes: Maximum accepted POST body size in bytes (larger bodies return HTTP 413).
-            max_context_tokens: Optional positive context-length limit in tokens. When set and an incoming
-                turn's tokenized prompt reaches or exceeds this limit, the gateway returns a protocol-native
-                HTTP 400 overflow error without mutating the active TITO segment so the harness can compact.
-        """
         if int(max_request_bytes) <= 0:
             raise ValueError(f"max_request_bytes must be positive, got {max_request_bytes}")
         if max_context_tokens is not None and int(max_context_tokens) <= 0:
@@ -812,7 +638,7 @@ class HarnessTITOGateway:
         self._advertise_host = advertise_host
         self._public_base_url = public_base_url.rstrip("/") if public_base_url else None
         self._max_request_bytes = int(max_request_bytes)
-        self._max_context_tokens: int | None = int(max_context_tokens) if max_context_tokens is not None else None
+        self._max_context_tokens = int(max_context_tokens) if max_context_tokens is not None else None
         self._generate = generate_fn
         self._encode_messages = encode_messages_fn
         self.model_name = model_name
@@ -828,13 +654,40 @@ class HarnessTITOGateway:
             def log_message(self, format: str, *args: tp.Any) -> None:  # noqa: A002
                 return
 
+            def _send_bytes(
+                self, status: int, content_type: str, body: bytes, extra_headers: tuple[tuple[str, str], ...] = ()
+            ) -> None:
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    for k, v in extra_headers:
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+            def _send_json(self, status: int, data: dict[str, tp.Any]) -> None:
+                self._send_bytes(status, "application/json", json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+            def _send_sse(self, events: list[tuple[str | None, str]]) -> None:
+                body = b"".join(
+                    (f"event: {ev}\n" if ev is not None else "").encode() + f"data: {data}\n\n".encode()
+                    for ev, data in events
+                )
+                self._send_bytes(200, "text/event-stream", body, (("Cache-Control", "no-cache"),))
+
             def do_GET(self) -> None:
                 if self.path.rstrip("/") in ("/v1/models", "/models"):
-                    payload = {
-                        "object": "list",
-                        "data": [{"id": gateway.model_name, "object": "model", "owned_by": "easydel"}],
-                    }
-                    self._send_json(200, payload)
+                    self._send_json(
+                        200,
+                        {
+                            "object": "list",
+                            "data": [{"id": gateway.model_name, "object": "model", "owned_by": "easydel"}],
+                        },
+                    )
                 elif self.path == "/health":
                     self._send_json(200, {"status": "ok"})
                 else:
@@ -855,8 +708,7 @@ class HarnessTITOGateway:
                     self._send_json(400, {"error": {"message": "Request body must be a JSON object"}})
                     return
 
-                token = gateway._extract_token(dict(self.headers))
-                ep = gateway._lookup_episode(token)
+                ep = gateway._lookup_episode(gateway._extract_token(dict(self.headers)))
                 if ep is None:
                     self._send_json(401, {"error": {"message": "Unknown or closed rollout episode token"}})
                     return
@@ -869,143 +721,109 @@ class HarnessTITOGateway:
                 )
                 clean_path = self.path.split("?", 1)[0].rstrip("/")
                 stream = bool(body.get("stream", False))
-                stream_options = body.get("stream_options")
-                include_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage", False))
+                stream_opts = body.get("stream_options")
+                include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage", False))
 
                 try:
                     if clean_path.endswith("/messages/count_tokens"):
                         msgs, tools = _normalize_anthropic_messages(body)
-                        token_count = gateway._count_context_tokens(ep, stream_id=stream_id, messages=msgs, tools=tools)
-                        self._send_json(200, {"input_tokens": int(token_count)})
-                    elif clean_path.endswith("/chat/completions"):
-                        msgs, tools = _normalize_openai_chat_messages(body)
-                        turn, final_tcs, prompt_tok_count = gateway._step_turn(
-                            ep, stream_id=stream_id, messages=msgs, tools=tools, protocol="openai_chat"
+                        toks = gateway._count_context_tokens(ep, stream_id=stream_id, messages=msgs, tools=tools)
+                        self._send_json(200, {"input_tokens": int(toks)})
+                    elif (
+                        route := next(
+                            (
+                                r
+                                for suffix, r in (
+                                    (
+                                        "/chat/completions",
+                                        (
+                                            _normalize_openai_chat_messages,
+                                            "openai_chat",
+                                            lambda t, it, p: gateway._respond_openai_chat(
+                                                self,
+                                                t,
+                                                tool_calls=it,
+                                                stream=stream,
+                                                prompt_tokens=p,
+                                                include_usage=include_usage,
+                                            ),
+                                        ),
+                                    ),
+                                    (
+                                        "/responses",
+                                        (
+                                            _normalize_openai_responses_input,
+                                            "openai_responses",
+                                            lambda t, it, p: gateway._respond_openai_responses(
+                                                self, t, output_items=it, stream=stream, prompt_tokens=p
+                                            ),
+                                        ),
+                                    ),
+                                    (
+                                        "/messages",
+                                        (
+                                            _normalize_anthropic_messages,
+                                            "anthropic_messages",
+                                            lambda t, it, p: gateway._respond_anthropic_messages(
+                                                self, t, blocks=it, stream=stream, prompt_tokens=p
+                                            ),
+                                        ),
+                                    ),
+                                )
+                                if clean_path.endswith(suffix)
+                            ),
+                            None,
                         )
-                        gateway._respond_openai_chat(
-                            self,
-                            turn,
-                            tool_calls=final_tcs,
-                            stream=stream,
-                            prompt_tokens=prompt_tok_count,
-                            include_usage=include_usage,
+                    ) is not None:
+                        norm_fn, proto, respond_fn = route
+                        msgs, tools = norm_fn(body)
+                        turn, items, ptok = gateway._step_turn(
+                            ep, stream_id=stream_id, messages=msgs, tools=tools, protocol=proto
                         )
-                    elif clean_path.endswith("/responses"):
-                        msgs, tools = _normalize_openai_responses_input(body)
-                        turn, output_items, prompt_tok_count = gateway._step_turn(
-                            ep, stream_id=stream_id, messages=msgs, tools=tools, protocol="openai_responses"
-                        )
-                        gateway._respond_openai_responses(
-                            self,
-                            turn,
-                            output_items=output_items,
-                            stream=stream,
-                            prompt_tokens=prompt_tok_count,
-                        )
-                    elif clean_path.endswith("/messages"):
-                        msgs, tools = _normalize_anthropic_messages(body)
-                        turn, blocks, prompt_tok_count = gateway._step_turn(
-                            ep, stream_id=stream_id, messages=msgs, tools=tools, protocol="anthropic_messages"
-                        )
-                        gateway._respond_anthropic_messages(
-                            self,
-                            turn,
-                            blocks=blocks,
-                            stream=stream,
-                            prompt_tokens=prompt_tok_count,
-                        )
+                        respond_fn(turn, items, ptok)
                     else:
                         self._send_json(404, {"error": {"message": f"Unsupported endpoint {clean_path}"}})
                 except ContextLengthExceededError as exc:
                     if clean_path.endswith("/messages"):
-                        self._send_json(
-                            400,
-                            {
-                                "type": "error",
-                                "error": {
-                                    "type": "invalid_request_error",
-                                    "message": (
-                                        f"prompt is too long: {exc.prompt_tokens} tokens "
-                                        f"> {exc.max_context_tokens} maximum"
-                                    ),
-                                },
+                        err_body: dict[str, tp.Any] = {
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": f"prompt is too long: {exc.prompt_tokens} tokens > {exc.max_context_tokens} maximum",
                             },
-                        )
+                        }
                     else:
-                        self._send_json(
-                            400,
-                            {
-                                "error": {
-                                    "type": "invalid_request_error",
-                                    "code": "context_length_exceeded",
-                                    "message": (
-                                        f"This model's maximum context length is {exc.max_context_tokens} tokens. "
-                                        f"However, your messages resulted in {exc.prompt_tokens} tokens."
-                                    ),
-                                }
-                            },
-                        )
+                        err_body = {
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "context_length_exceeded",
+                                "message": (
+                                    f"This model's maximum context length is {exc.max_context_tokens} tokens. "
+                                    f"However, your messages resulted in {exc.prompt_tokens} tokens."
+                                ),
+                            }
+                        }
+                    self._send_json(400, err_body)
                 except Exception as exc:
                     err_name = type(exc).__name__
+                    reason_map = {"TurnTimeoutError": "turn_timeout", "SessionCutoffError": "straggler_cutoff"}
                     with ep.lock:
-                        if err_name == "TurnTimeoutError":
-                            ep.last_error_reason = "turn_timeout"
-                        elif err_name == "SessionCutoffError":
-                            ep.last_error_reason = "straggler_cutoff"
+                        if err_name in reason_map:
+                            ep.last_error_reason = reason_map[err_name]
                         elif ep.last_error_reason is None:
                             ep.last_error_reason = err_name
                     self._send_json(500, {"error": {"message": f"{err_name}: {exc}"}})
 
-            def _send_json(self, status: int, data: dict[str, tp.Any]) -> None:
-                encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
-                try:
-                    self.send_response(status)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(encoded)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(encoded)
-                except (BrokenPipeError, ConnectionResetError):
-                    return
-
-            def _send_sse(self, events: list[tuple[str | None, str]]) -> None:
-                chunks: list[bytes] = []
-                for ev_name, data_str in events:
-                    if ev_name is not None:
-                        chunks.append(f"event: {ev_name}\n".encode())
-                    chunks.append(f"data: {data_str}\n\n".encode())
-                body = b"".join(chunks)
-                try:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    return
-
         bind_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
-        if _is_ipv6_host(host):
 
-            class _IPv6ThreadingHTTPServer(http.server.ThreadingHTTPServer):
-                address_family = socket.AF_INET6
-                request_queue_size = 512
+        class _Server(http.server.ThreadingHTTPServer):
+            address_family = socket.AF_INET6 if _is_ipv6_host(host) else socket.AF_INET
+            request_queue_size = 512
 
-            server_cls: type[http.server.ThreadingHTTPServer] = _IPv6ThreadingHTTPServer
-        else:
-
-            class _HighBacklogThreadingHTTPServer(http.server.ThreadingHTTPServer):
-                request_queue_size = 512
-
-            server_cls = _HighBacklogThreadingHTTPServer
-
-        self._server = server_cls((bind_host, port), _Handler)
+        self._server = _Server((bind_host, port), _Handler)
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, name="ed-tito-gateway", daemon=True)
-        self._started = False
-        self._closed = False
+        self._started = self._closed = False
 
     def start(self) -> HarnessTITOGateway:
         if self._closed:
@@ -1026,12 +844,10 @@ class HarnessTITOGateway:
 
     @property
     def advertised_base_url(self) -> str:
-        """URL harness processes inside the sandbox should use to reach this gateway."""
         if self._public_base_url:
             return self._public_base_url
         if self._advertise_host:
-            port = self._server.server_address[1]
-            return f"http://{_format_host_for_url(self._advertise_host)}:{port}"
+            return f"http://{_format_host_for_url(self._advertise_host)}:{self._server.server_address[1]}"
         return self.base_url
 
     @property
@@ -1060,11 +876,7 @@ class HarnessTITOGateway:
             return ep_id, api_key
 
     def finalize_episode(
-        self,
-        api_key: str,
-        *,
-        reward: float,
-        subagent_mode: SubagentTrainingMode = "root_only",
+        self, api_key: str, *, reward: float, subagent_mode: SubagentTrainingMode = "root_only"
     ) -> tuple[list[OnlineRLTrajectory], dict[str, int]]:
         """Close ``api_key`` and convert recorded streams/compactions into trajectories."""
         with self._episodes_lock:
@@ -1081,19 +893,18 @@ class HarnessTITOGateway:
         if not kept and subagent_mode == "root_only":
             kept = [s for s in all_segs if any(s.action_mask)]
 
+        from easydel.trainers._online_rl.trajectory import OnlineRLTrajectory, TrajectorySegment
+
         trajectories: list[OnlineRLTrajectory] = []
         all_versions: list[int] = []
         for idx, seg in enumerate(kept):
             is_last = idx == len(kept) - 1
             rewards = np.zeros(len(seg.token_ids), dtype=np.float32)
-            if is_last:
-                last_action_indices = [i for i, m in enumerate(seg.action_mask) if m]
-                if last_action_indices:
-                    rewards[last_action_indices[-1]] = float(reward)
+            if is_last and (act_idxs := [i for i, m in enumerate(seg.action_mask) if m]):
+                rewards[act_idxs[-1]] = float(reward)
             oldest_v = min(seg.versions) if seg.versions else 0
             latest_v = max(seg.versions) if seg.versions else 0
             all_versions.extend(seg.versions)
-
             trajectories.append(
                 OnlineRLTrajectory(
                     input_ids=np.asarray(seg.token_ids, dtype=np.int32),
@@ -1104,11 +915,7 @@ class HarnessTITOGateway:
                     spans=tuple(seg.spans),
                     segments=(
                         TrajectorySegment(
-                            segment_id=0,
-                            start=0,
-                            stop=len(seg.token_ids),
-                            kind="execution",
-                            is_terminal=is_last,
+                            segment_id=0, start=0, stop=len(seg.token_ids), kind="execution", is_terminal=is_last
                         ),
                     ),
                     trajectory_id=ep.trajectory_id,
@@ -1137,9 +944,7 @@ class HarnessTITOGateway:
     def _extract_token(headers: dict[str, str]) -> str:
         lower = {k.lower(): v for k, v in headers.items()}
         auth = lower.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            return auth[7:].strip()
-        return lower.get("x-api-key", "").strip()
+        return auth[7:].strip() if auth.lower().startswith("bearer ") else lower.get("x-api-key", "").strip()
 
     def _lookup_episode(self, token: str) -> _EpisodeState | None:
         with self._episodes_lock:
@@ -1153,17 +958,14 @@ class HarnessTITOGateway:
         messages: list[dict[str, tp.Any]],
         tools: list[dict[str, tp.Any]] | None,
     ) -> int:
-        """Return exact prompt token count for ``messages`` on ``stream_id`` without mutating episode state."""
         with ep.lock:
             seg = ep.active_streams.get(stream_id)
-            is_continuation = seg is not None and _is_prefix_messages(seg.messages, messages)
-            base_token_count = len(seg.token_ids) if (is_continuation and seg is not None) else 0
-            prev_msg_count = len(seg.messages) if (is_continuation and seg is not None) else 0
-
-        if is_continuation:
-            delta_msgs = messages[prev_msg_count:]
-            delta_count = len(self._encode_messages(delta_msgs, None)) if delta_msgs else 0
-            return base_token_count + delta_count
+            is_cont = seg is not None and _is_prefix_messages(seg.messages, messages)
+            base_count = len(seg.token_ids) if (is_cont and seg is not None) else 0
+            prev_n = len(seg.messages) if (is_cont and seg is not None) else 0
+        if is_cont:
+            delta_msgs = messages[prev_n:]
+            return base_count + (len(self._encode_messages(delta_msgs, None)) if delta_msgs else 0)
         return len(self._encode_messages(messages, tools))
 
     def _step_turn(
@@ -1175,38 +977,29 @@ class HarnessTITOGateway:
         tools: list[dict[str, tp.Any]] | None,
         protocol: ProtocolKind = "openai_chat",
     ) -> tuple[GatewayTurnOutput, tp.Any, int]:
-        stream_lock = ep.get_stream_lock(stream_id)
-        with stream_lock:
-            # Snapshot current stream state without mutating it; commit obs + act atomically only after _generate
-            # succeeds so exceptions never leave dangling observation tokens or clobber active streams.
+        with ep.get_stream_lock(stream_id):
             with ep.lock:
                 is_root = (stream_id == "root") and (
                     ("root" in ep.active_streams) or ((not ep.active_streams) and (not ep.sealed_segments))
                 )
                 seg = ep.active_streams.get(stream_id)
-                is_continuation = seg is not None and _is_prefix_messages(seg.messages, messages)
-                base_tokens = list(seg.token_ids) if (is_continuation and seg is not None) else []
-                prev_msg_count = len(seg.messages) if (is_continuation and seg is not None) else 0
+                is_cont = seg is not None and _is_prefix_messages(seg.messages, messages)
+                base_tokens = list(seg.token_ids) if (is_cont and seg is not None) else []
+                prev_n = len(seg.messages) if (is_cont and seg is not None) else 0
 
             obs_tokens: list[int] = []
             prompt_tokens: list[int] = []
-            if is_continuation:
-                delta_msgs = messages[prev_msg_count:]
-                if delta_msgs:
+            if is_cont:
+                if delta_msgs := messages[prev_n:]:
                     obs_tokens = [int(t) for t in self._encode_messages(delta_msgs, None)]
                 context_tokens = [*base_tokens, *obs_tokens]
             else:
-                prompt_tokens = [int(t) for t in self._encode_messages(messages, tools)]
-                if not prompt_tokens:
-                    prompt_tokens = [0]
+                prompt_tokens = [int(t) for t in self._encode_messages(messages, tools)] or [0]
                 context_tokens = list(prompt_tokens)
 
             prompt_token_count = len(context_tokens)
             if self._max_context_tokens is not None and prompt_token_count >= self._max_context_tokens:
-                raise ContextLengthExceededError(
-                    prompt_tokens=prompt_token_count,
-                    max_context_tokens=self._max_context_tokens,
-                )
+                raise ContextLengthExceededError(prompt_token_count, self._max_context_tokens)
 
             out = self._generate(context_tokens, messages, tools)
             wire_items, assistant_msgs = _build_protocol_response_and_messages(protocol, out)
@@ -1215,40 +1008,17 @@ class HarnessTITOGateway:
             with ep.lock:
                 if ep.finalized:
                     return out, wire_items, prompt_token_count
-                if is_continuation and seg is not None:
-                    if obs_tokens:
-                        obs_start = len(seg.token_ids)
-                        seg.token_ids.extend(obs_tokens)
-                        seg.action_mask.extend([False] * len(obs_tokens))
-                        seg.behavior_logps.extend([0.0] * len(obs_tokens))
-                        seg.spans.append(
-                            TrajectorySpan(start=obs_start, stop=len(seg.token_ids), kind="observation", segment_id=0)
-                        )
+                if is_cont and seg is not None:
+                    seg.append_span(obs_tokens, "observation")
                 else:
                     if seg is not None and any(seg.action_mask):
                         ep.sealed_segments.append(seg)
                     seg = ep.alloc_segment(stream_id, is_root=is_root or stream_id == "root")
                     ep.active_streams[stream_id] = seg
-                    seg.token_ids.extend(prompt_tokens)
-                    seg.action_mask.extend([False] * len(prompt_tokens))
-                    seg.behavior_logps.extend([0.0] * len(prompt_tokens))
-                    seg.spans.append(TrajectorySpan(start=0, stop=len(seg.token_ids), kind="prompt", segment_id=0))
-
-                if act_ids:
-                    act_start = len(seg.token_ids)
-                    seg.token_ids.extend(act_ids)
-                    seg.action_mask.extend([True] * len(act_ids))
-                    if out.logprobs is not None and len(out.logprobs) == len(act_ids):
-                        seg.behavior_logps.extend(float(lp) for lp in out.logprobs)
-                    else:
-                        seg.has_all_logps = False
-                        seg.behavior_logps.extend([0.0] * len(act_ids))
-                    seg.spans.append(
-                        TrajectorySpan(start=act_start, stop=len(seg.token_ids), kind="action", segment_id=0)
-                    )
+                    seg.append_span(prompt_tokens, "prompt")
+                seg.append_span(act_ids, "action", is_action=True, logprobs=out.logprobs)
                 seg.versions.append(int(out.policy_version))
                 seg.messages = [*messages, *assistant_msgs]
-
             return out, wire_items, prompt_token_count
 
     def _respond_openai_chat(
@@ -1264,17 +1034,12 @@ class HarnessTITOGateway:
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         effective_tcs = tool_calls if tool_calls is not None else out.tool_calls
         finish = "tool_calls" if effective_tcs else out.finish_reason
-        p_tokens = max(0, int(prompt_tokens))
-        c_tokens = len(out.token_ids)
-        usage_payload = {
-            "prompt_tokens": p_tokens,
-            "completion_tokens": c_tokens,
-            "total_tokens": p_tokens + c_tokens,
-        }
+        p_tokens, c_tokens = max(0, int(prompt_tokens)), len(out.token_ids)
+        usage = {"prompt_tokens": p_tokens, "completion_tokens": c_tokens, "total_tokens": p_tokens + c_tokens}
+        msg: dict[str, tp.Any] = {"role": "assistant", "content": out.text}
+        if out.reasoning_text:
+            msg["reasoning_content"] = out.reasoning_text
         if not stream:
-            msg: dict[str, tp.Any] = {"role": "assistant", "content": out.text}
-            if out.reasoning_text:
-                msg["reasoning_content"] = out.reasoning_text
             if effective_tcs:
                 msg["tool_calls"] = effective_tcs
             handler._send_json(
@@ -1284,50 +1049,21 @@ class HarnessTITOGateway:
                     "object": "chat.completion",
                     "model": self.model_name,
                     "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                    "usage": usage_payload,
+                    "usage": usage,
                 },
             )
             return
-
-        delta: dict[str, tp.Any] = {"role": "assistant", "content": out.text}
-        if out.reasoning_text:
-            delta["reasoning_content"] = out.reasoning_text
         if effective_tcs:
-            delta["tool_calls"] = [{**tc, "index": i} for i, tc in enumerate(effective_tcs)]
-        chunk1 = json.dumps(
-            {
-                "id": cid,
-                "object": "chat.completion.chunk",
-                "model": self.model_name,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-            }
-        )
-        chunk2_obj: dict[str, tp.Any] = {
-            "id": cid,
-            "object": "chat.completion.chunk",
-            "model": self.model_name,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-        }
-        events: list[tuple[str | None, str]] = [(None, chunk1)]
+            msg["tool_calls"] = [{**tc, "index": i} for i, tc in enumerate(effective_tcs)]
+        base = {"id": cid, "object": "chat.completion.chunk", "model": self.model_name}
+        events: list[tuple[str | None, str]] = [
+            (None, json.dumps({**base, "choices": [{"index": 0, "delta": msg, "finish_reason": None}]}))
+        ]
+        chunk2 = {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
         if include_usage:
-            events.append((None, json.dumps(chunk2_obj)))
-            events.append(
-                (
-                    None,
-                    json.dumps(
-                        {
-                            "id": cid,
-                            "object": "chat.completion.chunk",
-                            "model": self.model_name,
-                            "choices": [],
-                            "usage": usage_payload,
-                        }
-                    ),
-                )
-            )
+            events.extend([(None, json.dumps(chunk2)), (None, json.dumps({**base, "choices": [], "usage": usage}))])
         else:
-            chunk2_obj["usage"] = usage_payload
-            events.append((None, json.dumps(chunk2_obj)))
+            events.append((None, json.dumps({**chunk2, "usage": usage})))
         events.append((None, "[DONE]"))
         handler._send_sse(events)
 
@@ -1340,24 +1076,17 @@ class HarnessTITOGateway:
         stream: bool,
         prompt_tokens: int = 0,
     ) -> None:
-        rid = f"resp_{uuid.uuid4().hex[:12]}"
         if output_items is None:
             output_items, _ = _build_protocol_response_and_messages("openai_responses", out)
-        p_tokens = max(0, int(prompt_tokens))
-        c_tokens = len(out.token_ids)
-        usage_payload = {
-            "input_tokens": p_tokens,
-            "output_tokens": c_tokens,
-            "total_tokens": p_tokens + c_tokens,
-        }
+        p_tokens, c_tokens = max(0, int(prompt_tokens)), len(out.token_ids)
         payload = {
-            "id": rid,
+            "id": f"resp_{uuid.uuid4().hex[:12]}",
             "object": "response",
             "status": "completed",
             "model": self.model_name,
             "output": output_items,
             "output_text": out.text,
-            "usage": usage_payload,
+            "usage": {"input_tokens": p_tokens, "output_tokens": c_tokens, "total_tokens": p_tokens + c_tokens},
         }
         if not stream:
             handler._send_json(200, payload)
@@ -1386,15 +1115,14 @@ class HarnessTITOGateway:
         stream: bool,
         prompt_tokens: int = 0,
     ) -> None:
-        mid = f"msg_{uuid.uuid4().hex[:12]}"
         if blocks is None:
             blocks, _ = _build_protocol_response_and_messages("anthropic_messages", out)
-        has_tool_use = any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks)
-        stop_reason = "tool_use" if has_tool_use else "end_turn"
-        p_tokens = max(0, int(prompt_tokens))
-        c_tokens = len(out.token_ids)
+        stop_reason = (
+            "tool_use" if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks) else "end_turn"
+        )
+        p_tokens, c_tokens = max(0, int(prompt_tokens)), len(out.token_ids)
         payload = {
-            "id": mid,
+            "id": f"msg_{uuid.uuid4().hex[:12]}",
             "type": "message",
             "role": "assistant",
             "model": self.model_name,
@@ -1427,19 +1155,21 @@ class HarnessTITOGateway:
                 ("content_block_start", json.dumps({"type": "content_block_start", "index": i, "content_block": blk}))
             )
             events.append(("content_block_stop", json.dumps({"type": "content_block_stop", "index": i})))
-        events.append(
-            (
-                "message_delta",
-                json.dumps(
-                    {
-                        "type": "message_delta",
-                        "delta": {"stop_reason": stop_reason},
-                        "usage": {"input_tokens": p_tokens, "output_tokens": c_tokens},
-                    }
+        events.extend(
+            [
+                (
+                    "message_delta",
+                    json.dumps(
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": stop_reason},
+                            "usage": {"input_tokens": p_tokens, "output_tokens": c_tokens},
+                        }
+                    ),
                 ),
-            )
+                ("message_stop", json.dumps({"type": "message_stop"})),
+            ]
         )
-        events.append(("message_stop", json.dumps({"type": "message_stop"})))
         handler._send_sse(events)
 
     def close(self) -> None:
@@ -1454,11 +1184,7 @@ class HarnessTITOGateway:
 
 @register_environment(["harness", "cli_harness"])
 class HarnessEnvironment(SandboxEnvironment):
-    """RL environment that executes an unmodified CLI agent harness inside a sandbox.
-
-    Supports ``xerxes``, ``claude_code``, ``codex``, ``hermes``, ``pi``,
-    ``opencode``, ``aider``, ``goose``, or any custom :class:`HarnessPreset`.
-    """
+    """RL environment that executes an unmodified CLI agent harness inside a sandbox."""
 
     uses_tito_gateway: tp.ClassVar[bool] = True
 
@@ -1523,8 +1249,7 @@ class HarnessEnvironment(SandboxEnvironment):
         self._last_trajectories: list[OnlineRLTrajectory] = []
         self._reset_seed: int | None = None
         self._base_sha: str | None = None
-        self._grading_snapshot: GradingSnapshot | None = None
-        self._base_tracked_paths: set[str] = set()
+        self._base_tracked_paths: set[str] | None = None
         self._cached_repo_files: dict[str, bytes] | None = None
 
     _infra_failure_step = staticmethod(unscorable_step)
@@ -1534,79 +1259,36 @@ class HarnessEnvironment(SandboxEnvironment):
         """TITO trajectory segments captured during the most recent harness run."""
         return list(self._last_trajectories)
 
-    def _all_test_commands(self) -> list[str]:
-        return [*self._fail_to_pass, *self._pass_to_pass]
-
     def _seed_workspace(self, session: SandboxSession, *, needs_base: bool, capture_metadata: bool) -> str | None:
-        if self._repo_archive is not None or self._repo_dir is not None:
-            if self._cached_repo_files is None:
-                merged_repo: dict[str, bytes] = {}
-                if self._repo_archive is not None:
-                    archived, arch_err = seed_repo_archive_files(
-                        self._repo_archive,
-                        self._base_commit,
-                        repo_subdir=self._repo_subdir,
-                    )
-                    if arch_err is not None or archived is None:
-                        return arch_err or "Failed to seed workspace from repo_archive."
-                    merged_repo.update(archived)
-                if self._repo_dir is not None:
-                    copied, seed_err = _seed_repo_dir_files(self._repo_dir, self._base_commit)
-                    if seed_err is not None or copied is None:
-                        return seed_err or "Failed to seed workspace from repo_dir."
-                    merged_repo.update(copied)
-                self._cached_repo_files = merged_repo
-            if self._cached_repo_files:
-                session.write_files(self._cached_repo_files)
-        if self._initial_files:
-            session.write_files(self._initial_files)
-        if self._bug_patch and self._bug_patch.strip():
-            bug_err = apply_bug_patch_cleanly(session, self._bug_patch, timeout=self._setup_timeout)
-            if bug_err is not None:
-                return bug_err
-        if self._setup_script and self._setup_script.strip():
-            setup_res = session.exec(["/bin/sh", "-c", self._setup_script], timeout=self._setup_timeout)
-            if setup_res.infra_error:
-                return setup_res.infra_error
-            if not setup_res.ok:
-                return f"setup_script failed (rc={setup_res.returncode}): {setup_res.combined_output(512)}"
-        if self._preset.requires_git or needs_base:
-            git_check = session.exec(
-                ["/bin/sh", "-c", 'test "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)"'],
-                env=_CLEAN_GIT_ENV,
-                timeout=5.0,
-            )
-            if git_check.infra_error:
-                return git_check.infra_error
-            if not git_check.ok:
-                init_err = init_clean_git_repo(session, email="rl@easydel.local", name="EasyDeL RL")
-                if init_err is not None:
-                    return init_err
-        if not capture_metadata:
-            return None
-        base_sha, infra_err = capture_base_revision(session)
-        if infra_err:
-            return infra_err
-        if needs_base and base_sha is None:
-            return "Could not record the workspace base revision."
-        if needs_base and base_sha is not None:
-            entries, list_err = _list_base_tree(session, base_sha)
-            if entries is None:
-                return list_err or "Could not record the protected files of the base revision."
-            all_paths = {path for _, _, path in entries}
-            is_protected = _build_protected_predicate(self._test_patch, self._all_test_commands(), all_paths)
-            self._base_tracked_paths = all_paths
-            self._grading_snapshot = {path: (mode, blob_id) for mode, blob_id, path in entries if is_protected(path)}
+        self._cached_repo_files, err = _seed_repo_workspace(
+            session,
+            repo_archive=self._repo_archive,
+            repo_dir=self._repo_dir,
+            repo_subdir=self._repo_subdir,
+            base_commit=self._base_commit,
+            cached_repo_files=self._cached_repo_files,
+            initial_files=self._initial_files,
+            bug_patch=self._bug_patch,
+            setup_script=self._setup_script,
+            setup_timeout=self._setup_timeout,
+            require_git=bool(self._preset.requires_git or needs_base),
+            git_email="rl@easydel.local",
+            git_name="EasyDeL RL",
+        )
+        if err is not None or not capture_metadata:
+            return err
+        base_sha, all_paths, err = _capture_base_metadata(session, needs_base=needs_base)
+        if err is not None:
+            return err
         self._base_sha = base_sha
+        if needs_base:
+            self._base_tracked_paths = all_paths
         return None
 
     def reset(self, seed: int | None = None) -> ResetResult:
         self._reset_seed = seed
         self._last_trajectories = []
-        self._base_sha = None
-        self._grading_snapshot = None
-        self._base_tracked_paths = set()
-        self._cached_repo_files = None
+        self._base_sha = self._base_tracked_paths = self._cached_repo_files = None
         needs_base = bool(self._test_patch or self._fail_to_pass or self._pass_to_pass)
         try:
             session = self._open_session(seed=seed)
@@ -1617,22 +1299,18 @@ class HarnessEnvironment(SandboxEnvironment):
                 raise
             err = self._seed_workspace(session, needs_base=needs_base, capture_metadata=True)
         except SandboxInfraError as exc:
-            self.close()
-            return ResetResult(self._prompt, info={"env_error": True, "env_error_message": str(exc)})
+            err = str(exc)
         if err is not None:
             self.close()
             return ResetResult(self._prompt, info={"env_error": True, "env_error_message": err})
         return ResetResult(self._prompt, info={"harness": self._preset.name, "env_error": False})
 
     def _check_gateway_reachability(self, session: SandboxSession) -> None:
-        """Fail fast when a container sandbox would be handed a loopback-only gateway URL.
-
-        Raises:
-            ValueError: If ``session`` runs in a container and the gateway advertises a loopback address.
-        """
-        if self._gateway is None or not isinstance(session, ContainerSandboxSession):
-            return
-        if self._gateway.advertised_is_loopback:
+        if (
+            self._gateway is not None
+            and isinstance(session, ContainerSandboxSession)
+            and self._gateway.advertised_is_loopback
+        ):
             raise ValueError(
                 "HarnessEnvironment: the TITO gateway advertises "
                 f"{self._gateway.advertised_base_url!r}, which a container sandbox cannot reach. Bind the gateway "
@@ -1642,89 +1320,30 @@ class HarnessEnvironment(SandboxEnvironment):
 
     def _grade_workspace(self) -> tuple[float, dict[str, tp.Any], str | None]:
         agent_session = self.session
-        kill_err = kill_agent_processes(agent_session)
-        if kill_err is not None:
-            return 0.0, {}, kill_err
-
-        uses_swe_grading = bool(self._test_patch or self._fail_to_pass or self._pass_to_pass)
-        if uses_swe_grading:
-            if self._base_sha is None or self._grading_snapshot is None:
-                return 0.0, {}, "Base revision was not recorded at reset; cannot grade safely."
-            safe_patch, untracked_files, tamper_reason, extract_infra = extract_agent_workspace_changes(
-                agent_session,
-                self._base_sha,
-                test_patch=self._test_patch,
-                test_commands=self._all_test_commands(),
-                base_tracked_paths=self._base_tracked_paths,
+        if self._test_patch or self._fail_to_pass or self._pass_to_pass:
+            verify_cb = (
+                (lambda s: self._run_verify_script(s, neutralize_hooks=False))
+                if self._verify_script is not None
+                else None
             )
-            if extract_infra is not None:
-                return 0.0, {}, extract_infra
-            if tamper_reason is not None:
-                return (
-                    0.0,
-                    {"resolved": False, "workspace_tampered": True, "error": tamper_reason},
-                    None,
-                )
-
-            step_count = self._step_count
-            grade_session = self._open_session(seed=self._reset_seed)
-            self._step_count = step_count
-            seed_err = self._seed_workspace(grade_session, needs_base=True, capture_metadata=False)
-            if seed_err is not None:
-                return 0.0, {}, seed_err
-
-            if safe_patch:
-                ap_agent = apply_patch_via_stdin(grade_session, safe_patch, timeout=15.0)
-                if ap_agent.infra_error:
-                    return 0.0, {}, ap_agent.infra_error
-                if not ap_agent.ok:
-                    return 0.0, {"resolved": False, "error": ap_agent.stderr.strip()}, None
-
-            if untracked_files:
-                try:
-                    grade_session.write_files(untracked_files)
-                except (OSError, ValueError) as exc:
-                    return (
-                        0.0,
-                        {
-                            "resolved": False,
-                            "workspace_tampered": True,
-                            "error": f"could not apply untracked files: {exc}",
-                        },
-                        None,
-                    )
-
-            if self._test_patch:
-                ap = apply_patch_via_stdin(grade_session, self._test_patch, timeout=15.0)
-                if ap.infra_error:
-                    return 0.0, {}, ap.infra_error
-                if not ap.ok:
-                    return 0.0, {"resolved": False, "error": ap.stderr.strip()}, None
-
-            if self._verify_script is not None:
-                return self._run_verify_script(grade_session, neutralize_hooks=False)
-
-            f2p: list[bool] = []
-            for cmd in self._fail_to_pass:
-                ok, infra_err = run_verified_test_command(grade_session, cmd, timeout=self._verify_timeout)
-                if infra_err is not None:
-                    return 0.0, {}, infra_err
-                f2p.append(ok)
-
-            p2p: list[bool] = []
-            for cmd in self._pass_to_pass:
-                ok, infra_err = run_verified_test_command(grade_session, cmd, timeout=self._verify_timeout)
-                if infra_err is not None:
-                    return 0.0, {}, infra_err
-                p2p.append(ok)
-
-            ok = verification_resolved(f2p, p2p, has_f2p=bool(self._fail_to_pass), has_p2p=bool(self._pass_to_pass))
-            return (1.0 if ok else 0.0), {"resolved": ok, "f2p_passed": sum(f2p), "p2p_passed": sum(p2p)}, None
-
-        # Pure verify_script mode (no SWE test suite).
+            return _grade_swe_in_fresh_session(
+                self,
+                agent_session,
+                reset_seed=self._reset_seed,
+                base_sha=self._base_sha,
+                base_tracked_paths=self._base_tracked_paths,
+                test_patch=self._test_patch,
+                fail_to_pass=self._fail_to_pass,
+                pass_to_pass=self._pass_to_pass,
+                test_timeout=self._verify_timeout,
+                seed_grade_session=lambda s: self._seed_workspace(s, needs_base=True, capture_metadata=False),
+                verify_fn=verify_cb,
+                include_swe_fields=False,
+            )
+        if (kill_err := kill_agent_processes(agent_session)) is not None:
+            return 0.0, {}, kill_err
         if self._verify_script is not None:
             return self._run_verify_script(agent_session, neutralize_hooks=True)
-
         return 0.0, {"resolved": False, "f2p_passed": 0, "p2p_passed": 0}, None
 
     def _run_verify_script(
@@ -1732,50 +1351,16 @@ class HarnessEnvironment(SandboxEnvironment):
     ) -> tuple[float, dict[str, tp.Any], str | None]:
         assert self._verify_script is not None
         if neutralize_hooks:
-            chmod_res = session.exec(
-                [
-                    "/bin/sh",
-                    "-c",
-                    "chmod u+rwx . 2>/dev/null; find . -maxdepth 6 ! -type l -exec chmod u+rwx -- {} + 2>/dev/null || true",
-                ],
-                timeout=15.0,
-            )
-            if chmod_res.infra_error:
-                return 0.0, {}, chmod_res.infra_error
-            name_tests: list[str] = []
-            for name in [*_HARNESS_VERIFY_HOOK_BASENAMES, *(f"*{s}" for s in _HARNESS_VERIFY_HOOK_SUFFIXES)]:
-                name_tests += [*(["-o"] if name_tests else []), "-name", name]
-            clean_res = session.exec(
-                ["find", ".", "-maxdepth", "6", "(", *name_tests, ")", "-prune", "-exec", "rm", "-rf", "--", "{}", "+"],
-                timeout=15.0,
-            )
-            if clean_res.infra_error:
-                return 0.0, {}, clean_res.infra_error
-            restore: dict[str, bytes | str] = {}
-            for source in (self._cached_repo_files, self._initial_files):
-                if not source:
-                    continue
-                for path, content in source.items():
-                    base = posixpath.basename(path)
-                    if base in _HARNESS_VERIFY_HOOK_BASENAMES or base.endswith(_HARNESS_VERIFY_HOOK_SUFFIXES):
-                        restore[path] = content
-            if restore:
-                try:
-                    session.write_files(restore)
-                except (OSError, ValueError):
-                    pass
-
+            if (
+                hook_err := neutralize_workspace_hooks(
+                    session, restore_sources=(self._cached_repo_files, self._initial_files)
+                )
+            ) is not None:
+                return 0.0, {}, hook_err
         if _parse_python_test_command(self._verify_script) is not None:
             ok, infra_err = run_verified_test_command(session, self._verify_script, timeout=self._verify_timeout)
-            if infra_err is not None:
-                return 0.0, {}, infra_err
-            return (1.0 if ok else 0.0), {"resolved": ok}, None
-
-        vres = session.exec(
-            ["/bin/sh", "-c", self._verify_script],
-            env=_HARNESS_VERIFY_ENV,
-            timeout=self._verify_timeout,
-        )
+            return (0.0, {}, infra_err) if infra_err is not None else (1.0 if ok else 0.0, {"resolved": ok}, None)
+        vres = session.exec(["/bin/sh", "-c", self._verify_script], env=CLEAN_VERIFY_ENV, timeout=self._verify_timeout)
         if vres.infra_error:
             return 0.0, {}, vres.infra_error
         return (1.0 if vres.ok else 0.0), {"resolved": vres.ok, "verify_output": vres.combined_output(2048)}, None
@@ -1785,12 +1370,10 @@ class HarnessEnvironment(SandboxEnvironment):
         if self._gateway is None:
             raise RuntimeError("HarnessEnvironment requires a live `gateway: HarnessTITOGateway`.")
         self._gateway.start()
-        task_text = action.strip() or self._prompt
         _ep_id, api_key = self._gateway.open_episode()
         finalized = False
-
         template_vars = {
-            "prompt": task_text,
+            "prompt": action.strip() or self._prompt,
             "model": self._gateway.model_name,
             "base_url": self._gateway.advertised_base_url,
             "base_url_v1": self._gateway.advertised_base_url_v1,
@@ -1798,13 +1381,13 @@ class HarnessEnvironment(SandboxEnvironment):
         }
         try:
             try:
-                cfg_files = self._preset.render_files(**template_vars)
-                if cfg_files:
+                if cfg_files := self._preset.render_files(**template_vars):
                     self.session.write_files(cfg_files)
-
-                argv = self._preset.render_argv(**template_vars)
-                env_vars = self._preset.render_env(**template_vars)
-                run_res = self.session.exec(argv, env=env_vars, timeout=self._harness_timeout)
+                run_res = self.session.exec(
+                    self._preset.render_argv(**template_vars),
+                    env=self._preset.render_env(**template_vars),
+                    timeout=self._harness_timeout,
+                )
             except SandboxInfraError as exc:
                 return self._infra_failure_step(exc)
             if run_res.infra_error:
@@ -1818,26 +1401,23 @@ class HarnessEnvironment(SandboxEnvironment):
                 return self._infra_failure_step(infra_err)
 
             trajectories, gw_meta = self._gateway.finalize_episode(
-                api_key,
-                reward=reward,
-                subagent_mode=self._subagent_mode,
+                api_key, reward=reward, subagent_mode=self._subagent_mode
             )
             finalized = True
             self._last_trajectories = trajectories
-            info = {
-                **grade_info,
-                **gw_meta,
-                "harness": self._preset.name,
-                "harness_returncode": run_res.returncode,
-                "harness_timed_out": run_res.timed_out,
-                "env_error": False,
-            }
             return StepResult(
                 observation=run_res.combined_output(4096),
                 reward=reward,
                 terminated=not run_res.timed_out,
                 truncated=run_res.timed_out,
-                info=info,
+                info={
+                    **grade_info,
+                    **gw_meta,
+                    "harness": self._preset.name,
+                    "harness_returncode": run_res.returncode,
+                    "harness_timed_out": run_res.timed_out,
+                    "env_error": False,
+                },
             )
         finally:
             if not finalized:

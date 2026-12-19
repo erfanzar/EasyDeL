@@ -12,35 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Support for loading externally quantized checkpoints.
-
-EasyDeL's own quantization path takes full-precision weights and quantizes
-them (:class:`~easydel.layers.quantization.EasyQuantizer`). This package
-handles the other direction: checkpoints that arrive **already** quantized —
-fp8, compressed-tensors, AWQ/GPTQ, MXFP4, NVFP4 — and must be decoded into a
-form the existing kernels run.
-
-The design is one seam and three thin layers above it:
-
-* :class:`CanonicalQuantizedWeight` / :class:`QuantSpec` — the single runtime
-  representation every format is reduced to. It is already what
-  ``ParallelLinearQuantized`` stores, so nothing below the seam changes.
-* :class:`CheckpointQuantAdapter` — one class per checkpoint format, owning
-  every format-specific decision and nothing else.
-* :class:`CheckpointQuantScheme` — path-level resolution of which modules are
-  quantized and how, shared by all formats.
-* :func:`checkpoint_quant_reform_param` — projects a resolved scheme onto the
-  ``reform_param`` rules the existing converter already understands, so no new
-  loading path exists.
-
-Adding a format means adding an adapter. If it needs more than that, the seam
-is wrong and should be fixed rather than bypassed.
-"""
+"""Externally quantized checkpoint decoding seam, adapters, schemes, and reform rules."""
 
 from ._adapter import (
     CHECKPOINT_QUANT_CATEGORY,
     CheckpointQuantAdapter,
     ConfigParse,
+    DeclarativeCheckpointAdapter,
     IgnoreRules,
     available_quant_methods,
     get_adapter,
@@ -69,8 +47,7 @@ from ._decode import (
     unpack_uint32_to_uint4,
 )
 
-# Importing the format adapters registers them; without this the registry is
-# empty and every checkpoint reports "no adapter for quant_method".
+# Importing format adapters registers them under CHECKPOINT_QUANT_CATEGORY.
 from ._formats import (
     AwqAdapter,
     CompressedTensorsAdapter,
@@ -101,6 +78,7 @@ __all__ = (
     "CheckpointQuantScheme",
     "CompressedTensorsAdapter",
     "ConfigParse",
+    "DeclarativeCheckpointAdapter",
     "ExtractField",
     "FromCanonical",
     "GptqAdapter",
