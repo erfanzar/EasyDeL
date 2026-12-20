@@ -106,29 +106,25 @@ export function ReclaimBanner({
       aria-live="off"
       data-testid="reclaim-banner"
     >
-      <div className="reclaim-banner-top">
-        <span className="reclaim-banner-icon" aria-hidden="true">
-          {U.ico(Clock, 15)}
-        </span>
-        <div className="reclaim-banner-copy">
-          <strong className="reclaim-banner-headline">{headline}</strong>
-          <div className="reclaim-banner-meta">
-            {requestedBy && (
-              <span>
-                Requested by <strong className="monospace">{requestedBy}</strong>
-              </span>
-            )}
-            {reason && <span className="reclaim-banner-reason">{reason}</span>}
-            <span>Deadline {formatDateTime(deadlineAt)}</span>
-          </div>
-        </div>
-        {policyText && (
-          <span className={policyCls("reclaim-policy-chip", policy)}>
-            {U.ico(policy === "stop" ? Square : RotateCcw, 11)}
-            {policyText}
+      <span className="reclaim-banner-icon" aria-hidden="true">
+        {U.ico(Clock, 15)}
+      </span>
+      <strong className="reclaim-banner-headline">{headline}</strong>
+      <span className="reclaim-banner-meta">
+        {reason && <span className="reclaim-banner-reason">{reason}</span>}
+        {requestedBy && (
+          <span>
+            Requested by <strong className="monospace">{requestedBy}</strong>
           </span>
         )}
-      </div>
+        <span>Deadline {formatDateTime(deadlineAt)}</span>
+      </span>
+      {policyText && (
+        <span className={policyCls("reclaim-policy-chip", policy)}>
+          {U.ico(policy === "stop" ? Square : RotateCcw, 11)}
+          {policyText}
+        </span>
+      )}
       <div
         className="reclaim-progress-track"
         role="progressbar"

@@ -516,7 +516,7 @@ describe("InferencePage", () => {
     expect(review.matches(":checked")).toBe(false);
   });
 
-  it("renders saved serve workflows, serving specs, live endpoints, and wires Attach Evals", async () => {
+  it("renders saved serve workflows, serving specs, live endpoints, and wires Evaluate", async () => {
     const onAttachEvals = vi.fn();
     const onCreateServeWorkflow = vi.fn();
 
@@ -543,36 +543,73 @@ describe("InferencePage", () => {
     // Shows serving config details from revision
     const card = screen.getByTestId(`inference-card-${SERVE_WORKFLOW.id}`);
     expect(card.textContent).toContain("Qwen/Qwen3-32B");
-    expect(card.textContent).toContain("dp=1 · tp=8");
-    expect(card.textContent).toContain("128K ctx");
+    expect(card.textContent).toContain("dp=1, tp=8");
+    expect(card.textContent).toContain("Context128K");
     expect(card.textContent).toContain("qwen3_coder");
-    expect(card.textContent).toContain("think: qwen3");
+    expect(card.textContent).toContain("Reasoning parserqwen3");
     expect(card.textContent).toContain("main/v5p-16");
 
     // Shows active serving workload with live endpoint URL
     const liveCard = screen.getByTestId(`serving-workload-${ACTIVE_SERVING_WORKLOAD.id}`);
     expect(liveCard.textContent).toContain("http://10.0.0.15:11556/v1");
 
-    // Clicking Attach Evals on live serving workload passes endpointUrl + servedModel
-    const attachButtons = screen.getAllByRole("button", { name: /Attach Evals/i });
+    // Clicking Evaluate on live serving workload passes endpointUrl + servedModel
+    const attachButtons = screen.getAllByRole("button", { name: /^Evaluate$/i });
     fireEvent.click(attachButtons[0]);
     expect(onAttachEvals).toHaveBeenCalledWith({
       endpointUrl: "http://10.0.0.15:11556/v1",
       servedModel: "Qwen/Qwen3-32B",
     });
 
-    // Clicking Attach Evals on saved serve workflow passes inferenceWorkflowId
+    // Clicking Evaluate on saved serve workflow passes inferenceWorkflowId
     fireEvent.click(attachButtons[1]);
     expect(onAttachEvals).toHaveBeenCalledWith({ inferenceWorkflowId: SERVE_WORKFLOW.id });
 
-    // New eSurge Endpoint opens studio on serve mode
-    fireEvent.click(screen.getByRole("button", { name: /New eSurge Endpoint/i }));
+    // New serve workflow opens studio on serve mode
+    fireEvent.click(screen.getByRole("button", { name: /New serve workflow/i }));
     expect(onCreateServeWorkflow).toHaveBeenCalledTimes(1);
 
     fireEvent.change(screen.getByLabelText("Search inference workflows"), { target: { value: "nonexistent-model" } });
     expect(screen.queryByTestId(`inference-card-${SERVE_WORKFLOW.id}`)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
     expect(screen.getByTestId(`inference-card-${SERVE_WORKFLOW.id}`)).toBeTruthy();
+  });
+
+  it("shows one first-run region when no deployments, serving workloads or serve workflows exist", async () => {
+    const onCreateServeWorkflow = vi.fn();
+
+    render(
+      <InferencePage
+        workloads={[]}
+        loadWorkflows={vi.fn().mockResolvedValue({ items: [], total: 0 })}
+        loadWorkflowDetail={vi.fn()}
+        onLaunchWorkflow={vi.fn()}
+        loadShapes={vi.fn().mockResolvedValue(SHAPES)}
+        onCreateServeWorkflow={onCreateServeWorkflow}
+        onEditWorkflow={vi.fn()}
+        onOpenWorkflow={vi.fn()}
+        onOpenWorkload={vi.fn()}
+        onAttachEvals={vi.fn()}
+        loadInferenceDeployments={vi.fn().mockResolvedValue([])}
+        onCreateInferenceDeployment={vi.fn()}
+        canSubmit
+      />,
+    );
+
+    const region = await screen.findByTestId("inference-empty");
+    expect(region.textContent).toContain("No models served yet");
+    expect(screen.getAllByRole("button", { name: "Deploy model" })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /New serve workflow/i })).toBeNull();
+
+    // No stat line, no unified router URL, no other panels
+    expect(screen.queryByText("Active")).toBeNull();
+    expect(screen.queryByText("Managed deployments")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Unified router" })).toBeNull();
+    expect(screen.queryByText(/\/inference\/v1/)).toBeNull();
+    expect(screen.queryByTestId("managed-inference-section")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Or save a serve workflow to launch a single eSurge server" }));
+    expect(onCreateServeWorkflow).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -642,7 +679,7 @@ describe("EvaluationsPage", () => {
     );
     await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
     fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
-    const launch = await screen.findByRole("button", { name: /Kick Off Evaluation \(/ });
+    const launch = await screen.findByRole("button", { name: /Start evaluation \(/ });
     expect(request).toHaveBeenCalledTimes(1);
     const [url, init] = request.mock.calls[0];
     expect(url).toBe("/api/v1/workflows/eval-kickoff/preview");
@@ -682,7 +719,7 @@ describe("EvaluationsPage", () => {
     render(<EvaluationsPage {...props} />);
     await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
     fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
-    await screen.findByRole("button", { name: /Kick Off Evaluation \(/ });
+    await screen.findByRole("button", { name: /Start evaluation \(/ });
     const review = screen.getByRole("region", { name: "Evaluation review" }).textContent;
     expect(review).toContain("Placeable now: Unknown");
     expect(review).toContain("With 12 retries: Unknown");
@@ -718,7 +755,7 @@ describe("EvaluationsPage", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("Could not verify");
     expect(request).toHaveBeenCalledTimes(1);
     expect(document.body.innerHTML).not.toContain("secret://");
-    expect(screen.queryByRole("button", { name: /Kick Off Evaluation \(/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Start evaluation \(/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Edit request" }));
     expect(screen.queryByRole("alert")).toBeNull();
   });
@@ -742,12 +779,12 @@ describe("EvaluationsPage", () => {
     await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
     const review = () => fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
     review();
-    expect(screen.queryByRole("button", { name: /Kick Off Evaluation \(/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Start evaluation \(/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Edit request" }));
     expect(props.onPreviewEvaluation.mock.calls[0][1].aborted).toBe(true);
     review();
     await act(async () => complete[0]());
-    expect(screen.queryByRole("button", { name: /Kick Off Evaluation \(/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Start evaluation \(/ })).toBeNull();
     page.rerender(<EvaluationsPage key="b" {...props} />);
     expect(props.onPreviewEvaluation.mock.calls[1][1].aborted).toBe(true);
     await act(async () => complete[1]());
@@ -784,7 +821,7 @@ describe("EvaluationsPage", () => {
     fireEvent.change(zone, { target: { value: inherited } });
     fireEvent.click(review);
     expect(screen.getByRole("region", { name: "Evaluation review" }).textContent).toContain(inherited);
-    fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Start evaluation \(/ }));
     await screen.findByText("wl_inherited");
     expect(kickoff.mock.calls[0][0]).toMatchObject({ shape: "v6e-8", zone: inherited });
   });
@@ -835,7 +872,7 @@ describe("EvaluationsPage", () => {
     await within(firstSource).findByText("v3");
     expect(hardware()).toEqual(["batch/v6e-8", "4", "us-central1-b"]);
     fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
-    fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Start evaluation \(/ }));
     await screen.findByText("wl_custom_hw");
     expect(kickoff.mock.calls[0][0]).toMatchObject({
       inference_workflow_id: SERVE_WORKFLOW.id,
@@ -852,14 +889,14 @@ describe("EvaluationsPage", () => {
     const page = render(<EvaluationsPage {...props} />);
     await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
     fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
-    await screen.findByRole("button", { name: /Kick Off Evaluation \(/ });
+    await screen.findByRole("button", { name: /Start evaluation \(/ });
     props.loadWorkflowDetail.mockResolvedValue({
       ...SERVE_DETAIL,
       latest_revision: { ...SERVE_DETAIL.latest_revision, version: 3 },
     });
     page.rerender(<EvaluationsPage {...props} refreshRevision={1} />);
     expect((await screen.findByRole("alert")).textContent).toContain("changed");
-    expect(screen.queryByRole("button", { name: /Kick Off Evaluation \(/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Start evaluation \(/ })).toBeNull();
   });
 
   it("replays a lost kickoff response with the reviewed body and key, even after a source refresh", async () => {
@@ -875,7 +912,7 @@ describe("EvaluationsPage", () => {
     const page = render(<EvaluationsPage {...props} />);
     await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
     const review = () => fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
-    const launch = async () => fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(/ }));
+    const launch = async () => fireEvent.click(await screen.findByRole("button", { name: /Start evaluation \(/ }));
     const key = (n: number) => new Headers(request.mock.calls[n][1].headers).get("Idempotency-Key");
     review();
     expect(request).not.toHaveBeenCalled();
@@ -931,7 +968,7 @@ describe("EvaluationsPage", () => {
     await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
     fireEvent.change(screen.getByLabelText("Evaluation workload ID"), { target: { value: "wl_previous" } });
     fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
-    fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Start evaluation \(/ }));
     expect(kickoff.mock.calls[0][2].aborted).toBe(false);
     view.rerender(page("b"));
     await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
@@ -978,12 +1015,12 @@ describe("EvaluationsPage", () => {
     expect(card.textContent).toMatch(/tracker unavailable/i);
     expect(card.textContent).toContain("deep_swe_1_1");
     expect(card.textContent).toContain("v7");
-    fireEvent.click(within(card).getByRole("button", { name: /Live tracker metrics/ }));
+    fireEvent.click(within(card).getByRole("button", { name: /Tracker metrics/ }));
     expect(card.textContent).toContain("eval/aime25/completed");
     expect(card.innerHTML).not.toMatch(/private|https:|secret:/);
     expect(within(card).queryByText("100%")).toBeNull();
     fireEvent.click(within(card).getByRole("button", { name: "Workload" }));
-    fireEvent.click(within(card).getByRole("button", { name: "Tracker Run" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Tracker run" }));
     expect(props.onOpenWorkload).toHaveBeenCalledWith(id);
     expect(props.onOpenRun).toHaveBeenCalledWith(LIVE_EVAL_RUN.tracker_run_id);
     lookup("wl_missing");
@@ -1088,7 +1125,7 @@ describe("EvaluationsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: /Add task/i }));
 
     fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
-    fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(4 benchmarks\)/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Start evaluation \(4 benchmarks\)/i }));
 
     await waitFor(() => {
       expect(onKickoffEvaluation).toHaveBeenCalledTimes(1);
@@ -1162,7 +1199,7 @@ describe("EvaluationsPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
     expect(document.body.innerHTML).not.toMatch(/10\.0\.0\.15|secret:\/\/acme/);
-    fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(3 benchmarks\)/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Start evaluation \(3 benchmarks\)/i }));
 
     await waitFor(() => {
       expect(onKickoffEvaluation).toHaveBeenCalledTimes(1);
@@ -1181,5 +1218,105 @@ describe("EvaluationsPage", () => {
       expect.any(String),
       expect.any(AbortSignal),
     );
+  });
+
+  describe("Max tokens field", () => {
+    const renderEndpointEval = async () => {
+      const onKickoffEvaluation = vi.fn().mockResolvedValue({
+        workload: { id: "wl_tok_1" },
+        workflow: null,
+        launch: null,
+        eval_config: {},
+        benchmarks: ["aime25", "lcb_v6", "gpqa_diamond"],
+      });
+      render(
+        <EvaluationsPage
+          initialEndpointUrl="http://10.0.0.15:11556/v1"
+          initialServedModel="Qwen/Qwen3-32B"
+          loadCatalog={vi.fn().mockResolvedValue(BUILTIN_EASYDEL_CATALOG)}
+          loadWorkflows={vi.fn().mockResolvedValue({ items: [], total: 0 })}
+          loadWorkflowDetail={vi.fn()}
+          loadEvaluations={vi.fn().mockResolvedValue({ items: [], total: 0 })}
+          loadEvaluation={vi.fn()}
+          loadShapes={vi.fn().mockResolvedValue(SHAPES)}
+          onPreviewEvaluation={vi.fn(async (body: EvalKickoffRequest) => report(body))}
+          onKickoffEvaluation={onKickoffEvaluation}
+          onOpenWorkflow={vi.fn()}
+          onOpenWorkload={vi.fn()}
+          canSubmit
+        />,
+      );
+      const launch = () => screen.getByRole("button", { name: "Review evaluation" });
+      await waitFor(() => expect((launch() as HTMLButtonElement).disabled).toBe(false));
+      const field = screen.getByLabelText("Max tokens") as HTMLInputElement;
+      const submit = async () => {
+        fireEvent.click(launch());
+        fireEvent.click(await screen.findByRole("button", { name: /Start evaluation \(3 benchmarks\)/i }));
+        await waitFor(() => expect(onKickoffEvaluation).toHaveBeenCalledTimes(1));
+      };
+      return { onKickoffEvaluation, launch, field, submit };
+    };
+    const sentOptions = (fn: ReturnType<typeof vi.fn>) =>
+      (fn.mock.calls[0][0] as { eval_options?: Record<string, unknown> }).eval_options;
+
+    it.each([
+      ["40000", 40_000],
+      ["32k", 32_768],
+    ])("typing %s sends max_tokens %d", async (raw, expected) => {
+      const { onKickoffEvaluation, field, submit } = await renderEndpointEval();
+      fireEvent.change(field, { target: { value: raw } });
+      fireEvent.blur(field);
+      expect(screen.getByText(`${expected.toLocaleString("en-US")} tokens`)).toBeTruthy();
+      await submit();
+      expect(sentOptions(onKickoffEvaluation)?.max_tokens).toBe(expected);
+    });
+
+    it("sends no max_tokens when the field is empty (Auto)", async () => {
+      const { onKickoffEvaluation, field, submit } = await renderEndpointEval();
+      fireEvent.change(field, { target: { value: "" } });
+      fireEvent.blur(field);
+      expect(screen.getByText("Each benchmark uses its own default")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Auto" }).getAttribute("aria-pressed")).toBe("true");
+      await submit();
+      expect(sentOptions(onKickoffEvaluation)?.max_tokens).toBeUndefined();
+    });
+
+    it("shows the parser error for 3M on blur and disables launch", async () => {
+      const { onKickoffEvaluation, launch, field } = await renderEndpointEval();
+      fireEvent.change(field, { target: { value: "3M" } });
+      expect((launch() as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.blur(field);
+      expect(screen.getByRole("alert").textContent).toBe("Use 2M (2,097,152) tokens or fewer.");
+      expect(field.getAttribute("aria-invalid")).toBe("true");
+      fireEvent.click(launch());
+      expect(onKickoffEvaluation).not.toHaveBeenCalled();
+    });
+
+    it("keeps the hint while typing, swaps it live once the text parses, and keeps the summary until valid", async () => {
+      const { field } = await renderEndpointEval();
+      const summary = () => document.querySelector("#ei-step-3 ~ .ei-step-summary")?.textContent;
+      fireEvent.change(field, { target: { value: "32x" } });
+      expect(screen.getByText("Like 40000, 32k or 1M")).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(summary()).toBe("Max tokens needs a whole number, default effort");
+      fireEvent.change(field, { target: { value: "32k" } });
+      expect(screen.getByText("32,768 tokens")).toBeTruthy();
+      expect(summary()).toBe("Max tokens 32,768, default effort");
+      fireEvent.change(field, { target: { value: "32kk" } });
+      fireEvent.blur(field);
+      expect(screen.getByRole("alert").textContent).toBe("Enter a whole number, like 32768 or 32k.");
+      expect(screen.queryByText("Like 40000, 32k or 1M")).toBeNull();
+      expect(summary()).toBe("Max tokens needs a whole number, default effort");
+    });
+
+    it("fills the exact number when the 128K preset is clicked", async () => {
+      const { onKickoffEvaluation, field, submit } = await renderEndpointEval();
+      fireEvent.click(screen.getByRole("button", { name: "128K" }));
+      expect(field.value).toBe("131072");
+      expect(screen.getByRole("button", { name: "128K" }).getAttribute("aria-pressed")).toBe("true");
+      expect(screen.getByRole("button", { name: "256K" }).getAttribute("aria-pressed")).toBe("false");
+      await submit();
+      expect(sentOptions(onKickoffEvaluation)?.max_tokens).toBe(131_072);
+    });
   });
 });

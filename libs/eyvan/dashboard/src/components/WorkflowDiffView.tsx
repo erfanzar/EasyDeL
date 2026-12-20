@@ -26,7 +26,7 @@ export interface WorkflowDiffViewProps {
   onChangeSelection: (next: LineageSelection) => void;
 }
 
-const fmtVal = (val: unknown) => (val === undefined ? "—" : U.fmtJson(val));
+const fmtVal = (val: unknown) => (val === undefined ? "-" : U.fmtJson(val));
 
 const repoSpec = (rec: Record<string, unknown> | null | undefined, fallback: string) =>
   rec?.repo
@@ -153,7 +153,7 @@ export function WorkflowDiffView({
         <div className="wf-diff-title-wrap">
           <GitCompareArrows size={15} aria-hidden="true" />
           <div>
-            <h2>Semantic &amp; YAML Diff</h2>
+            <h2>What changed</h2>
             <p>
               {diff
                 ? `${diff.left_label} → ${diff.right_label}`
@@ -163,7 +163,7 @@ export function WorkflowDiffView({
         </div>
         <div className="wf-diff-selectors">
           {hasForkParent &&
-            U.btn("Compare vs Fork Parent", () => onChangeSelection({ against: "fork_parent" }), {
+            U.btn("Compare with fork parent", () => onChangeSelection({ against: "fork_parent" }), {
               cls: selection.against === "fork_parent" ? "wf-btn-active" : undefined,
             })}
           {sorted.length > 0 && (
@@ -209,21 +209,21 @@ export function WorkflowDiffView({
       {!loading && !error && diff && (
         <div className="wf-diff-body">
           <div className="wf-diff-semantic-pane">
-            <h3>Semantic Changes ({totalSemantic})</h3>
+            <h3>Semantic changes ({totalSemantic})</h3>
             {totalSemantic === 0 ? (
               <p className="field-hint">
                 No semantic differences between {diff.left_label} and {diff.right_label}.
               </p>
             ) : (
               <>
-                <ChangeGroup title="Custom Repos & Packages" icon="pkg" changes={packageRows} />
-                <ChangeGroup title="Python Imports & Hook Inputs" icon="hook" changes={hookRows} />
-                <ChangeGroup title="Model, Trainer, Sharding & Hardware" icon="cfg" changes={configRows} />
+                <ChangeGroup title="Repos and packages" icon="pkg" changes={packageRows} />
+                <ChangeGroup title="Python imports and hook inputs" icon="hook" changes={hookRows} />
+                <ChangeGroup title="Model, trainer, sharding and hardware" icon="cfg" changes={configRows} />
               </>
             )}
           </div>
           <div className="wf-diff-unified-pane">
-            <h3>Unified YAML Diff</h3>
+            <h3>Unified YAML diff</h3>
             {diff.yaml_unified_diff.trim() ? (
               <pre className="wf-unified-diff" aria-label="Unified YAML diff">
                 {diff.yaml_unified_diff.split("\n").map((line, idx) => (

@@ -56,10 +56,10 @@ const DISTILL_FIELDS = F.fields(`
   n | temperature | Temperature ~ Distillation temperature | | /0.1
   n | alpha       | Alpha (teacher mix) ~ Distillation alpha | | /0.05
 `);
-const DUAL_STEPS = [
-  ["Train epochs", "num_train_epochs", 1, "epochs"],
-  ["Max training steps", "max_training_steps", 0, "max_steps"],
-] as const;
+const STEP_FIELDS = F.fields(`
+  n | num_train_epochs   | Train epochs ~ Train epochs                                   | 1                | 1.. | Passes over the dataset. Sets the step count when max training steps is empty.
+  n | max_training_steps | Max training steps (optional) ~ Max training steps (optional) | Auto from epochs | 1.. | Overrides epochs. Capped at epochs × steps per epoch when the dataset size is known.
+`);
 
 export function EasyDeLTrainerInspector(props: EasyDeLTrainerInspectorProps) {
   const { config, runtime, catalog, loadTrainerSchema, onSetPath, onDeletePath, readOnly = false } = props;
@@ -120,22 +120,6 @@ export function EasyDeLTrainerInspector(props: EasyDeLTrainerInspectorProps) {
     },
   });
   const onType = (e: F.Ch) => onSetPath(["trainer", "trainer_type"], e.target.value);
-  const dualInp = ([aria, key, min, ph]: (typeof DUAL_STEPS)[number]) => {
-    const onCh = (e: F.Ch) => F.setNumericPath(onSetPath, onDeletePath, ["trainer", key], e.target.value);
-    const val = F.numStr(trainer[key]);
-    return (
-      <input
-        key={key}
-        aria-label={aria}
-        type="number"
-        min={min}
-        disabled={readOnly}
-        value={val}
-        placeholder={ph}
-        onChange={onCh}
-      />
-    );
-  };
   const beforeList = (
     <>
       {loading && (
@@ -146,42 +130,36 @@ export function EasyDeLTrainerInspector(props: EasyDeLTrainerInspectorProps) {
       {schemaErr && <div className="form-error">{schemaErr}</div>}
     </>
   );
-  const subCls = "form-grid form-grid-two wf-sub-grid";
-  const drawerTitle = `All Trainer Arguments ${schema ? `(${schema.total_fields})` : "(searchable)"}`;
+  const subCls = "form-col wf-sub-grid";
+  const drawerTitle = `All trainer arguments ${schema ? `(${schema.total_fields})` : "(searchable)"}`;
   const emptyHint = (q: string) => <p className="field-hint">No trainer arguments match &ldquo;{q}&rdquo;.</p>;
 
   return (
     <div className="wf-inspector-stack">
-      <F.Header
-        kind="train"
-        desc={`Focused essentials for ${tType.toUpperCase()}, with full searchable access to all EasyDeL arguments.`}
-      />
-      <F.Card title="Core Training Controls">
-        <div className="form-grid form-grid-two">
+      <F.Header kind="train" desc={`The essentials for ${tType}. Every other EasyDeL argument is searchable below.`} />
+      <F.Card title="Core training settings">
+        <div className="form-col">
           <label className="field">
             <span>Trainer algorithm</span>
             <select aria-label="Trainer algorithm" disabled={readOnly} value={tType} onChange={onType}>
               {byFam.map(([fam, items]) => (
-                <optgroup key={fam} label={fam.replace("_", " ").toUpperCase()}>
-                  {items.map((it) => F.opt(it.id, `${it.id} — ${it.summary.slice(0, 42)}`))}
+                <optgroup key={fam} label={fam.charAt(0).toUpperCase() + fam.slice(1).replaceAll("_", " ")}>
+                  {items.map((it) => F.opt(it.id, `${it.id} - ${it.summary.slice(0, 42)}`))}
                 </optgroup>
               ))}
             </select>
           </label>
           <F.FieldGrid bare specs={[optField, ...CORE_TOP]} bind={bind} readOnly={readOnly} />
-          <label className="field">
-            <span>Epochs / Max steps</span>
-            <div className="wf-dual-input">{DUAL_STEPS.map(dualInp)}</div>
-          </label>
+          <F.FieldGrid bare specs={STEP_FIELDS} bind={bind} readOnly={readOnly} />
           <F.FieldGrid bare specs={CORE_SAVE} bind={bind} readOnly={readOnly} />
         </div>
       </F.Card>
 
       {family === "preference" && (
-        <F.Card title="Preference Alignment Controls" specs={PREF_FIELDS} bind={bind} readOnly={readOnly} />
+        <F.Card title="Preference alignment" specs={PREF_FIELDS} bind={bind} readOnly={readOnly} />
       )}
       {isOnlineRl && (
-        <F.Card title="Online RL / ORL Rollout Controls">
+        <F.Card title="Online RL rollouts">
           {genBatch !== null && totalBatch > 0 && genBatch % totalBatch !== 0 && (
             <F.Alert>
               generation_batch_size ({genBatch}) must be evenly divisible by total_batch_size ({totalBatch}).
@@ -197,7 +175,7 @@ export function EasyDeLTrainerInspector(props: EasyDeLTrainerInspectorProps) {
         </F.Card>
       )}
       {family === "distillation" && (
-        <F.Card title="Distillation Controls" specs={DISTILL_FIELDS} bind={bind} readOnly={readOnly} />
+        <F.Card title="Distillation" specs={DISTILL_FIELDS} bind={bind} readOnly={readOnly} />
       )}
 
       <F.ParamDrawer

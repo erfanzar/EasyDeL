@@ -39,9 +39,9 @@ export function formatCrossRegionBanDetail(reason: string): string {
   return stripped || reason;
 }
 
-/** Compact badge label for a cross-region transfer enforcement mode. */
+/** Label for a cross-region transfer enforcement mode; the same words the policy select uses. */
 export function crossRegionPolicyLabel(policy: CrossRegionTransferPolicy): string {
-  if (policy === "ban") return "Banned";
+  if (policy === "ban") return "Block and kill";
   if (policy === "warn") return "Warn";
-  return "Allowed";
+  return "Allow";
 }

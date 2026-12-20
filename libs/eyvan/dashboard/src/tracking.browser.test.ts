@@ -61,7 +61,8 @@ it("renders real tracking canvases, switches axes/themes, and retains sidebar na
           grid: getComputedStyle(element).backgroundImage,
           font: getComputedStyle(element).fontFamily,
         }));
-        expect(style.bg).toBe("rgb(16, 19, 23)");
+        // Oxide page background (--bg: #181c22).
+        expect(style.bg).toBe("rgb(24, 28, 34)");
         expect(style.grid).toBe("none");
         expect(style.font).toContain("sans-serif");
         await page.getByRole("combobox", { name: "X axis" }).selectOption("env_steps");

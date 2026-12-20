@@ -89,7 +89,7 @@ const BASE_EP_COLS: U.DataColumn<T.RunEpisode>[] = [
   U.col("len", "Length", (e) => fmt(e.length, 0), "numeric"),
   U.col("ok", "Success", (e) => (e.success === null ? "unknown" : e.success ? "yes" : "no")),
   U.col("att", "Attempt / rank", (e) => `a.${e.attempt} / r.${e.rank}`),
-  U.col("rep", "Replay", (e) => (e.replayed ? "replayed" : "—")),
+  U.col("rep", "Replay", (e) => (e.replayed ? "replayed" : "-")),
 ];
 
 const EXTRA_EP_COL = U.col<T.RunEpisode>("extra", "Details", (ep) => {
@@ -240,9 +240,9 @@ export function RunEpisodes(p: EpisodeLoaders & U.RunSubProps & { loadHistograms
       ) : (
         <>
           <div className="run-section-header">
-            <h3>e.0 · episodes</h3>
+            <h3>Episodes</h3>
             <span>
-              {st.env || "All environments"} · {st.kind}
+              {st.env || "All environments"}, {st.kind}
             </span>
           </div>
           <div className="run-chart-grid episode-grid">

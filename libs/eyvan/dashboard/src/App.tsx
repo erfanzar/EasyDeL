@@ -1359,6 +1359,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           <OverviewPage
             overview={data.overview}
             workloads={data.workloads}
+            cells={data.access.fleetInventory ? data.cells : undefined}
             auditEvents={data.auditEvents}
             loadGovernanceSummary={ifFn("getGovernanceSummary", api.loadGovernanceSummary, capabilities.manageFleet)}
             refreshRevision={ui.auxRev}

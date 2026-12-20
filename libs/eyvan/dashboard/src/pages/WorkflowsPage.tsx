@@ -320,7 +320,7 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
             const busy = busyId === wf.id;
             const steps = [
               wf.model_name ? wf.model_name.split("/").pop()! : "Model",
-              (wf.trainer_type || wf.mode).toUpperCase(),
+              wf.trainer_type || wf.mode,
               ...wf.actions.filter((a) => a !== "validate" && a !== "train"),
             ];
             return (
@@ -332,7 +332,7 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
                     <WorkflowVisibilityPill visibility={wf.visibility} />
                     {wf.archived && (
                       <span className="wf-pill">
-                        <Archive size={10} aria-hidden="true" /> archived
+                        <Archive size={10} aria-hidden="true" /> Archived
                       </span>
                     )}
                   </div>
@@ -353,19 +353,30 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
                     </span>
                   )}
                 </div>
-                <div className="wf-card-meta">
-                  <span>
-                    By <strong>{wf.owner}</strong>
-                  </span>
-                  <span>· {U.plural(wf.launch_count, "launch", "launches")}</span>
-                  <span>· {U.plural(wf.fork_count, "fork")}</span>
-                  <span>· updated {formatDateTime(wf.updated_at)}</span>
-                  {wf.tags.map((t) => (
-                    <span key={t} className="wf-pill">
-                      #{t}
-                    </span>
-                  ))}
-                </div>
+                <dl className="wf-card-meta wf-row-facts">
+                  <div>
+                    <dt>Owner</dt>
+                    <dd>{wf.owner}</dd>
+                  </div>
+                  <div>
+                    <dt>Launches</dt>
+                    <dd>{wf.launch_count}</dd>
+                  </div>
+                  <div>
+                    <dt>Forks</dt>
+                    <dd>{wf.fork_count}</dd>
+                  </div>
+                  <div>
+                    <dt>Updated</dt>
+                    <dd>{formatDateTime(wf.updated_at)}</dd>
+                  </div>
+                  {wf.tags.length > 0 && (
+                    <div>
+                      <dt>Tags</dt>
+                      <dd>{wf.tags.map((t) => `#${t}`).join(" ")}</dd>
+                    </div>
+                  )}
+                </dl>
                 {wf.forked_from_id && (
                   <div className="wf-card-lineage">
                     <GitFork size={11} aria-hidden="true" />
@@ -381,7 +392,7 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
                   {canSubmit &&
                     !wf.archived &&
                     U.btn("Rerun", () => openRerun(wf.id), { icon: Play, dis: busy, size: 12 })}
-                  {canSubmit && U.btn("Fork", () => forkWf(wf), { icon: GitFork, dis: busy })}
+                  {canSubmit && U.btn("Fork", () => forkWf(wf), { v: "g", icon: GitFork, dis: busy })}
                   {wf.can_manage &&
                     U.btn(
                       "Edit in Graph",
@@ -391,9 +402,9 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
                           async () => p.onEditWorkflow(await loadWorkflowDetail(wf.id)),
                           "Unable to load workflow editor",
                         ),
-                      { icon: Pencil, dis: busy },
+                      { v: "g", icon: Pencil, dis: busy },
                     )}
-                  {U.btn("Inspect", () => p.onOpenWorkflow(wf.id), { icon: Eye })}
+                  {U.btn("Inspect", () => p.onOpenWorkflow(wf.id), { v: "g", icon: Eye })}
                 </div>
               </article>
             );

@@ -76,28 +76,30 @@ export function ConnectAgentPanel({
         wrap: true,
         onDismiss: action.clearError,
       })}
-      <form className="form-grid form-grid-two panel-form" onSubmit={(e) => void connect(e)}>
-        {S.fieldSel(
-          "Agent",
-          choice,
-          (v) => {
-            const selected = AGENT_CLIENTS.find((c) => c.id === v);
-            if (selected) setChoice(selected.id);
-            setShown(null);
-          },
-          AGENT_CLIENTS.map((c) => [c.id, c.label]),
-          { disabled: action.busy },
-        )}
-        {S.fieldSel(
-          "Expires",
-          expiryVal(days),
-          (v) => {
-            setDays(v === "never" ? null : Number(v));
-            setShown(null);
-          },
-          EXPIRY_CHOICES.map((c) => [expiryVal(c.days), c.label]),
-          { disabled: action.busy },
-        )}
+      <form className="form-stack panel-form" onSubmit={(e) => void connect(e)}>
+        <div className="form-row">
+          {S.fieldSel(
+            "Agent",
+            choice,
+            (v) => {
+              const selected = AGENT_CLIENTS.find((c) => c.id === v);
+              if (selected) setChoice(selected.id);
+              setShown(null);
+            },
+            AGENT_CLIENTS.map((c) => [c.id, c.label]),
+            { disabled: action.busy },
+          )}
+          {S.fieldSel(
+            "Expires",
+            expiryVal(days),
+            (v) => {
+              setDays(v === "never" ? null : Number(v));
+              setShown(null);
+            },
+            EXPIRY_CHOICES.map((c) => [expiryVal(c.days), c.label]),
+            { disabled: action.busy },
+          )}
+        </div>
         {!shown && (
           <>
             <p className="panel-note">
@@ -105,8 +107,8 @@ export function ConnectAgentPanel({
               <code className="monospace">{installCommand(choice, days)}</code>.
               {days === null && " This token stays valid until revoked."}
             </p>
-            <div className="field field-action">
-              <span>Manual setup instead</span>
+            <div className="form-actions">
+              <span className="panel-note">Manual setup instead</span>
               {S.submitBtn(" Create token and show config", action.busy, undefined, { icon: Plug })}
             </div>
           </>
@@ -114,10 +116,17 @@ export function ConnectAgentPanel({
       </form>
       {shown && (
         <>
-          <p className="panel-note">
-            Merge into {shown.config.target}. Keep this file private and out of version control. Token expires:{" "}
-            {days === null ? "never" : `in ${days} days`}.
-          </p>
+          <dl className="connect-agent-facts">
+            <div>
+              <dt>Where</dt>
+              <dd>Merge into {shown.config.target}</dd>
+            </div>
+            <div>
+              <dt>Expires</dt>
+              <dd>Token expires: {days === null ? "never" : `in ${days} days`}</dd>
+            </div>
+          </dl>
+          <p className="panel-note">Keep this file private and out of version control.</p>
           <S.CopyOnce label="Config" value={shown.config.text} block />
           {S.btn("Dismiss config", () => setShown(null))}
           <p className="panel-note">

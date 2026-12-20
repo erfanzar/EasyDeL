@@ -339,7 +339,7 @@ export function RunRollouts(p: RolloutLoaders & U.RunSubProps) {
       ) : (
         <>
           <div className="run-section-header">
-            <h3>r.0 · rollouts</h3>
+            <h3>Rollouts</h3>
             <span>
               Showing {rollouts.length ? st.offset + 1 : 0}–{st.offset + rollouts.length} of {total.toLocaleString()}
             </span>

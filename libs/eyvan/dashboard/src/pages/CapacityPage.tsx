@@ -85,10 +85,7 @@ const BASE_COLS = S.cols<QuotaRow>([
     "gen",
     "Generation",
     ({ entry: e, n, lo, hi }) =>
-      S.resCell(
-        n === 1 ? e.accelerator_type : e.generation,
-        n > 1 ? `${n} slice sizes · ${lo}-${hi} chips` : undefined,
-      ),
+      S.resCell(n === 1 ? e.accelerator_type : e.generation, n > 1 ? `${n} slice sizes, ${lo}-${hi} chips` : undefined),
   ],
   ["class", "Class", ({ entry: e }) => S.badge(e.capacity_class, e.capacity_class, false, false)],
   ["limit", "Limit", ({ entry: e }) => chips(e.limit_chips), "numeric"],
@@ -96,7 +93,22 @@ const BASE_COLS = S.cols<QuotaRow>([
 const MEASURED_COLS = [
   ...BASE_COLS,
   ...S.cols<QuotaRow>([
-    ["inUse", "In use", ({ entry: e }) => chips(e.in_use_chips), "numeric"],
+    [
+      "inUse",
+      "In use",
+      ({ entry: e }) => {
+        const used = e.in_use_chips;
+        const lim = e.limit_chips;
+        const pctUsed = used !== null && lim ? Math.round((used / lim) * 100) : null;
+        return (
+          <span className="quota-usage-cell">
+            {chips(used)}
+            {S.progress(pctUsed, `${e.zone} ${e.generation} quota in use`, (pctUsed ?? 0) > 85 ? "amber" : "accent")}
+          </span>
+        );
+      },
+      "numeric",
+    ],
     [
       "free",
       "Free",
@@ -334,7 +346,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
       >
         {(error || availableProjects.length > 0 || uncfg) && (
           <div className="quota-project-bar" role="group" aria-label="GCP project">
-            <span className="quota-project-label">{S.ico(Icon.FolderKanban, 13)}Project</span>
+            <span className="quota-project-label">Project</span>
             <div className="quota-project-pills">
               {availableProjects.map((name) => {
                 const cur = name === activeProject;

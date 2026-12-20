@@ -210,7 +210,7 @@ export function LogViewer({
           LOG_LEVELS.map((l) => [
             l,
             <>
-              {l === "all" ? "ALL" : l}
+              {l === "all" ? "All" : l}
               {l !== "all" && levelCounts[l] > 0 && <span className="log-level-count">{levelCounts[l]}</span>}
             </>,
           ]),
@@ -290,8 +290,8 @@ export function LogViewer({
       )}
       {following && droppedCount > 0 && (
         <div className="log-notice">
-          Showing the last {bufferLimit.toLocaleString()} lines · {droppedCount.toLocaleString()} earlier lines dropped
-          from this view
+          Showing the last {bufferLimit.toLocaleString()} lines. {droppedCount.toLocaleString()} earlier lines dropped
+          from this view.
         </div>
       )}
 
@@ -336,7 +336,7 @@ export function LogViewer({
                             icon: expanded ? ChevronDown : ChevronRight,
                             size: 10,
                             expanded,
-                            title: `Identical on ${row.ranks.join(", ")} — click to inspect`,
+                            title: `Identical on ${row.ranks.join(", ")} - click to inspect`,
                           })
                         ) : (
                           <span className="log-rank-text">{rankBadge}</span>
@@ -364,12 +364,12 @@ export function LogViewer({
                       row.ranks.length <= 1 &&
                       U.rb(`×${row.count}`, () => toggleExpand(row.id), "log-repeat-pill", {
                         expanded,
-                        title: `Repeated ${row.count} times — click to inspect`,
+                        title: `Repeated ${row.count} times - click to inspect`,
                       })}
                     {row.progressUpdates > 1 &&
                       U.rb(`${row.progressUpdates} updates`, () => toggleExpand(row.id), "log-repeat-pill", {
                         expanded,
-                        title: `${row.progressUpdates} progress updates collapsed — click to inspect`,
+                        title: `${row.progressUpdates} progress updates collapsed - click to inspect`,
                       })}
                     {U.rb(null, () => void copy(formatRowPlainText(row), row.id), "log-copy-row", {
                       icon: copied ? Check : Copy,
@@ -384,7 +384,7 @@ export function LogViewer({
                     {row.mergedEntries.map((sub, i) => (
                       <div className="log-expanded-item" key={`${sub.id}-${i}`}>
                         <time>{formatLogTime(sub.timestamp)}</time>
-                        <span className="log-expanded-rank">{sub.rank ?? "—"}</span>
+                        <span className="log-expanded-rank">{sub.rank ?? "-"}</span>
                         <code>{sub.plainText}</code>
                       </div>
                     ))}
@@ -423,20 +423,19 @@ export function LogViewer({
       </div>
 
       <div className="log-footer">
-        <span>
-          {U.plural(visibleRows.length, "line")} in view
+        <span className="log-footer-counts">
+          <span>{U.plural(visibleRows.length, "line")} in view</span>
           {collapsedCount > 0 && (
-            <>
-              {" "}
-              · <strong className="log-footer-em">{collapsedCount.toLocaleString()}</strong> duplicates/bars folded from{" "}
-              {rankFiltered.length.toLocaleString()} raw
-            </>
+            <span>
+              <strong className="log-footer-em">{collapsedCount.toLocaleString()}</strong> repeats and progress bars
+              folded from {rankFiltered.length.toLocaleString()} raw lines
+            </span>
           )}
         </span>
         {following ? (
           <span>Buffer holds the last {bufferLimit.toLocaleString()} lines of this attempt</span>
         ) : followAvailable ? (
-          <span>Snapshot tail · click Follow for live streaming output</span>
+          <span>Showing the snapshot from page load. Choose Follow to stream live output.</span>
         ) : null}
       </div>
     </section>

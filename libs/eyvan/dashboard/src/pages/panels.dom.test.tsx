@@ -358,7 +358,7 @@ describe("what this run cost", () => {
   it("says why there is no comparison instead of leaving it blank", async () => {
     renderCost(spend({ onDemandHourly: undefined, onDemandSource: "no on-demand pool for v5p-8 declares a price" }));
 
-    expect(await screen.findByText(/Unknown — no on-demand pool for v5p-8 declares a price/)).toBeTruthy();
+    expect(await screen.findByText(/Unknown - no on-demand pool for v5p-8 declares a price/)).toBeTruthy();
   });
 
   it("distinguishes a run that never held a lease from one that cost nothing", async () => {

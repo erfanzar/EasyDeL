@@ -1,0 +1,251 @@
+/* Copyright (C) 2026 Erfan Zare Chavoshi
+ * This file is part of Eyvan.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+/* === Design Tokens (dark "Oxide" default, light "Cleanroom" override) ===
+ *
+ * Two layers:
+ *   1. Role tokens (--surface-1, --text-2, --danger-bg, --space-3, ...). New CSS
+ *      uses only these.
+ *   2. Legacy names (--surface, --text-muted, --red-soft, ...) kept as aliases of
+ *      a role so existing rules follow the system without edits. They are removed
+ *      once no rule references them.
+ *
+ * Surfaces map to the silicon they are named after: Oxide is the page, Die is a
+ * region (panel, table, sidebar), Package is anything raised inside a region
+ * (hover, selection, inputs), Trace is the single border color.
+ */
+:root {
+  color-scheme: dark;
+
+  /* Type: Atkinson Hyperlegible keeps 0/O and 1/l/I apart in IDs like wrk-9f31. */
+  --sans: "Atkinson Hyperlegible Next", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --mono: "Atkinson Hyperlegible Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --fs-1: 12px;
+  --fs-2: 13px;
+  --fs-3: 14px;
+  --fs-4: 16px;
+  --fs-5: 20px;
+  --fs-title: 28px;
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  --lh-tight: 1.25;
+  --lh-body: 1.55;
+
+  /* Spacing: 4px scale. */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+  --space-8: 40px;
+
+  /* Radius follows hierarchy: controls < regions < overlays; chips are pills. */
+  --radius-1: 4px;
+  --radius-2: 6px;
+  --radius-3: 10px;
+  --radius-4: 14px;
+  --radius-pill: 999px;
+  --control-h: 34px;
+  --control-h-sm: 28px;
+  --table-row-h: 34px;
+  --topbar: 60px;
+  --rail-width: 238px;
+  --rail-width-collapsed: 60px;
+  --focus-ring: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
+  --shadow-overlay: 0 18px 48px #05070a80, 0 2px 8px #05070a4d;
+  --motion-fast: 120ms;
+
+  /* Oxide (dark). */
+  --bg: #181c22;
+  --surface-1: #20252d;
+  --surface-2: #2a303a;
+  --surface-3: #323947;
+  --surface-inset: #1c2027;
+  --border-subtle: #2c323c;
+  --border-default: #39414e;
+  --border-strong: #4a5363;
+  --field-border-color: #545e6f;
+  --text-1: #e7eaef;
+  --text-2: #b0b8c4;
+  --text-3: #9aa3b1;
+  --text-on-accent: #11143a;
+
+  /* Indium: the one accent. */
+  --accent: #9ba8ff;
+  --accent-hover: #b1bbff;
+  --accent-bg: #9ba8ff1f;
+  --accent-border: #9ba8ff66;
+
+  /* Status: semantic and quieter than the accent. */
+  --success: #5fc9a0;
+  --success-bg: #5fc9a01c;
+  --success-border: #5fc9a04d;
+  --warning: #e2b25a;
+  --warning-bg: #e2b25a1c;
+  --warning-border: #e2b25a4d;
+  --danger: #ef7a85;
+  --danger-bg: #ef7a851c;
+  --danger-border: #ef7a8552;
+  --danger-fill: #b8323e;
+  --danger-fill-hover: #a02a35;
+  --text-on-danger: #ffffff;
+  --info: #8fb4ee;
+  --info-bg: #8fb4ee1c;
+  --info-border: #8fb4ee4d;
+  --neutral-tone: #b7a2ee;
+  --neutral-tone-bg: #b7a2ee1c;
+
+  --selection-bg: #343b5c;
+  --nav-backdrop: #181c22f2;
+  --scrim: #05070aa6;
+
+  /* Logs keep their own terminal palette. */
+  --log-text: #c8cedb;
+  --log-dim: #8089a0;
+  --ansi-black: #6b7390;
+  --ansi-red: #f7768e;
+  --ansi-green: #9ece6a;
+  --ansi-yellow: #e0af68;
+  --ansi-blue: #7aa2f7;
+  --ansi-magenta: #bb9af7;
+  --ansi-cyan: #7dcfff;
+  --ansi-white: #c0caf5;
+  --ansi-bright-black: #8089a0;
+  --ansi-bright-red: #ff899d;
+  --ansi-bright-green: #b9f27c;
+  --ansi-bright-yellow: #fcd34d;
+  --ansi-bright-blue: #8db0ff;
+  --ansi-bright-magenta: #c7a9ff;
+  --ansi-bright-cyan: #a4daff;
+  --ansi-bright-white: #eef2ff;
+
+  /* --- Legacy aliases (resolve through the role layer) --- */
+  --text-3xs: var(--fs-1);
+  --text-2xs: var(--fs-1);
+  --text-xs: var(--fs-2);
+  --text-sm: var(--fs-3);
+  --text-md: var(--fs-4);
+  --text-lg: var(--fs-4);
+  --text-xl: var(--fs-5);
+  --text-2xl: var(--fs-title);
+  --radius-sm: var(--radius-2);
+  --radius-md: var(--radius-3);
+  --radius-lg: var(--radius-4);
+  --row: var(--table-row-h);
+  --nav-row: 34px;
+  --control: var(--control-h);
+  --surface: var(--surface-1);
+  --surface-muted: var(--surface-2);
+  --surface-sunk: var(--surface-inset);
+  --border: var(--border-default);
+  --hairline: var(--border-subtle);
+  --text: var(--text-1);
+  --text-muted: var(--text-2);
+  --text-soft: var(--text-2);
+  --text-faint: var(--text-3);
+  --sidebar: var(--surface-1);
+  --sidebar-soft: var(--surface-2);
+  --sidebar-text: var(--text-1);
+  --accent-soft: var(--accent-bg);
+  --accent-line: var(--accent-border);
+  --accent-fg: var(--accent);
+  --accent-fill: var(--accent);
+  --accent-fill-hover: var(--accent-hover);
+  --on-accent: var(--text-on-accent);
+  --ok: var(--success);
+  --ok-soft: var(--success-bg);
+  --ok-line: var(--success-border);
+  --on-green: var(--text-on-accent);
+  --blue: var(--info);
+  --blue-soft: var(--info-bg);
+  --blue-line: var(--info-border);
+  --amber: var(--warning);
+  --amber-soft: var(--warning-bg);
+  --amber-line: var(--warning-border);
+  --red: var(--danger);
+  --red-soft: var(--danger-bg);
+  --red-line: var(--danger-border);
+  --violet: var(--neutral-tone);
+  --violet-soft: var(--neutral-tone-bg);
+  --field-border: var(--field-border-color);
+  --selection: var(--selection-bg);
+  --nav-bg: var(--nav-backdrop);
+  --groove: var(--border-subtle);
+  --faint-line: var(--border-strong);
+  --wash: var(--surface-2);
+
+  font-family: var(--sans);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  color: var(--text-1);
+  background: var(--bg);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --shadow-overlay: 0 18px 48px #161a2229, 0 2px 8px #161a2214;
+
+  /* Cleanroom (light). */
+  --bg: #f3f4f6;
+  --surface-1: #ffffff;
+  --surface-2: #eef0f3;
+  --surface-3: #e4e7ec;
+  --surface-inset: #f7f8fa;
+  --border-subtle: #e6e9ee;
+  --border-default: #d8dce3;
+  --border-strong: #bfc5cf;
+  --field-border-color: #9aa2b0;
+  --text-1: #161a22;
+  --text-2: #444e5f;
+  --text-3: #525c6c;
+  --text-on-accent: #ffffff;
+
+  --accent: #3f4ed1;
+  --accent-hover: #3240b4;
+  --accent-bg: #3f4ed114;
+  --accent-border: #3f4ed159;
+
+  --success: #086a50;
+  --success-bg: #086a5014;
+  --success-border: #086a5040;
+  --warning: #9a4c0a;
+  --warning-bg: #9a4c0a14;
+  --warning-border: #9a4c0a47;
+  --danger: #b8232c;
+  --danger-bg: #b8232c12;
+  --danger-border: #b8232c4d;
+  --danger-fill: #b8232c;
+  --danger-fill-hover: #9c1d25;
+  --info: #1d5fbf;
+  --info-bg: #1d5fbf12;
+  --info-border: #1d5fbf47;
+  --neutral-tone: #6a3fc4;
+  --neutral-tone-bg: #6a3fc412;
+
+  --selection-bg: #e1e4fb;
+  --nav-backdrop: #f3f4f6f2;
+  --scrim: #161a2266;
+
+  --log-text: #303646;
+  --log-dim: #5f677a;
+  --ansi-black: #24292f;
+  --ansi-red: #cf222e;
+  --ansi-green: #116329;
+  --ansi-yellow: #9a6700;
+  --ansi-blue: #0969da;
+  --ansi-magenta: #8250df;
+  --ansi-cyan: #0e7490;
+  --ansi-white: #454c5e;
+  --ansi-bright-black: #57606a;
+  --ansi-bright-red: #a40e26;
+  --ansi-bright-green: #1a7f37;
+  --ansi-bright-yellow: #b45309;
+  --ansi-bright-blue: #218bff;
+  --ansi-bright-magenta: #6639ba;
+  --ansi-bright-cyan: #0891b2;
+  --ansi-bright-white: #1f2328;
+}

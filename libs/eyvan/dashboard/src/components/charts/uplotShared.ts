@@ -43,7 +43,7 @@ const TIME_FMT = new Intl.DateTimeFormat(undefined, {
 const TIME_COMPACT_FMT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
 
 export function formatAxisX(value: number | null | undefined, x: string, compact = false): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  if (value === null || value === undefined || !Number.isFinite(value)) return "-";
   if (x === "time") return (compact ? TIME_COMPACT_FMT : TIME_FMT).format(new Date(value * 1000));
   if (x === "step") {
     if (!Number.isInteger(value) && Math.abs(value - Math.round(value)) > 1e-6) return "";

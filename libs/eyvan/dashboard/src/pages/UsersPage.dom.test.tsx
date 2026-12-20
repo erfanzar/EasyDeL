@@ -63,6 +63,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** The rules cell as [label, value] pairs, in display order. */
+const ruleFacts = (el: HTMLElement) =>
+  [...el.querySelectorAll("dt")].map((dt) => [dt.textContent, dt.nextElementSibling?.textContent]);
+
 describe("Settings → Users & tokens", () => {
   it("lets a fleet admin see users and invites, invite someone and copy the link once", async () => {
     const client = mockClient();
@@ -170,7 +174,11 @@ describe("Settings → Users & tokens", () => {
     render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
     const users = await screen.findByRole("region", { name: "Users" });
     await waitFor(() =>
-      expect(within(users).getByTestId("rules-alice").textContent).toBe("max 16 TPU; max 4 CPU; max 0 GPU"),
+      expect(ruleFacts(within(users).getByTestId("rules-alice"))).toEqual([
+        ["Max TPU", "16"],
+        ["Max CPU", "4"],
+        ["Max GPU", "0"],
+      ]),
     );
     fireEvent.click(within(users).getByRole("button", { name: "Rules" }));
     const form = await within(users).findByRole("form", { name: "Rules for alice" });
@@ -277,7 +285,10 @@ describe("Settings → Users & tokens", () => {
 
     const users = await screen.findByRole("region", { name: "Users" });
     await waitFor(() =>
-      expect(within(users).getByTestId("rules-alice").textContent).toBe("fleets: research; approval above 8 TPU"),
+      expect(ruleFacts(within(users).getByTestId("rules-alice"))).toEqual([
+        ["Fleets", "research"],
+        ["Approval above", "8 TPU"],
+      ]),
     );
     fireEvent.click(within(users).getByRole("button", { name: "Rules" }));
     const form = await within(users).findByRole("form", { name: "Rules for alice" });
@@ -302,7 +313,7 @@ describe("Settings → Users & tokens", () => {
     const users = await screen.findByRole("region", { name: "Users" });
     fireEvent.click(await within(users).findByRole("button", { name: "Rules" }));
     const form = await within(users).findByRole("form", { name: "Rules for alice" });
-    expect(within(users).getByTestId("rules-alice").textContent).toBe("no rules");
+    expect(within(users).getByTestId("rules-alice").textContent).toBe("No rules");
     fireEvent.change(within(form).getByLabelText(/Needs approval above/), { target: { value: "lots" } });
     fireEvent.click(within(form).getByRole("button", { name: "Save rules" }));
     await within(form).findByRole("alert");
@@ -425,11 +436,19 @@ describe("Settings → Users & tokens", () => {
     expect(activeReclaims.textContent).toContain("bob");
     expect(activeReclaims.textContent).toContain("Auto-resume elsewhere");
 
-    expect(screen.getByTestId("tier-badge-admin").textContent).toBe("Admin");
+    expect(screen.getByTestId("tier-badge-admin").textContent).toBe("Can borrow");
     expect(screen.getByTestId("tier-badge-admin").getAttribute("title")).toContain("Fleet admin");
-    expect(screen.getByTestId("tier-badge-alice").textContent).toBe("Trusted · can borrow");
+    expect(screen.getByTestId("tier-badge-alice").textContent).toBe("Can borrow");
     expect(screen.getByTestId("tier-badge-alice").getAttribute("title")).toContain("borrow idle TPU");
-    expect(screen.getByTestId("tier-badge-bob").textContent).toBe("User · own quota");
+    expect(screen.getByTestId("tier-badge-bob").textContent).toBe("Own quota only");
+    // The tier itself still shows beside its borrowing badge.
+    for (const [subject, tier] of [
+      ["admin", "Admin"],
+      ["alice", "Trusted"],
+      ["bob", "User"],
+    ]) {
+      expect(screen.getByTestId(`tier-badge-${subject}`).closest(".tier-cell")?.textContent).toContain(tier);
+    }
     expect(screen.getByTestId("tier-badge-bob").getAttribute("title")).toContain("own guaranteed TPU quota");
 
     const aliceUsage = screen.getByTestId("usage-alice");

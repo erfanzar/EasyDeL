@@ -280,8 +280,10 @@ makes no claim that a particular run has passed.
 `EYVAN_DASHBOARD_DIR` names an existing directory, that directory is served;
 otherwise a checkout's `dashboard/dist` is used when it contains `index.html`,
 and then the copy packaged inside the wheel as `eyvan/_dashboard`. The
-selected directory is mounted at `/` with FastAPI `StaticFiles(..., html=True)`,
-which serves the built SPA and its static assets.
+selected directory is served at `/` with FastAPI `StaticFiles(..., html=True)`,
+which serves the built SPA and its static assets. The lookup runs on every
+request, not once at startup: a plane started before `npm run build` serves the
+UI as soon as `dashboard/dist` appears, with no restart.
 
 Release builds put the dashboard in the package: after
 `npm --prefix dashboard run build`, `python3 scripts/stage_dashboard.py` copies
@@ -299,4 +301,4 @@ The static mount is intentionally at `/`; API routes remain under `/api/...`.
 Because the dashboard uses hash routes, deep navigation stays at the same
 served document and does not require history-mode rewrite rules. The control
 plane's missing-bundle response and bundle selection are implemented in
-`dashboard_bundle()` and the final mount block in `eyvan/server/api/app.py`.
+`dashboard_bundle()` and `DashboardRoot` in `eyvan/server/api/app.py`.

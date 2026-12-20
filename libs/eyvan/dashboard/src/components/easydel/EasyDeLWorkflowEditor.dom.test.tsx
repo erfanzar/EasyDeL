@@ -198,8 +198,8 @@ describe("EasyDeLWorkflowEditor visual pipeline & extensions GUI", () => {
     expect(screen.getByTestId("wf-node-hooks").textContent).toContain("ns_steps=5");
     expect(screen.getByTestId("wf-node-hooks").textContent).toContain("run_easydel_workflow.py");
 
-    // 4. Switching to Raw YAML & Python shows the auto-generated launcher preview tab
-    fireEvent.click(screen.getByRole("button", { name: /Raw YAML & Python/i }));
+    // 4. Switching to the YAML view shows the auto-generated launcher preview tab
+    fireEvent.click(screen.getByRole("button", { name: "YAML" }));
     fireEvent.click(screen.getByRole("button", { name: "run_easydel_workflow.py" }));
     expect(screen.getByTestId("wf-raw-pane").textContent).toContain("muon_opt.register");
   });
@@ -207,8 +207,8 @@ describe("EasyDeLWorkflowEditor visual pipeline & extensions GUI", () => {
   it("switches mode presets cleanly and blocks plaintext secrets with inline health alert", () => {
     render(<StatefulEditor />);
 
-    // Switch to AgentFlow preset
-    fireEvent.click(screen.getByRole("button", { name: "AgentFlow" }));
+    // Switch to the AgentFlow template
+    fireEvent.change(screen.getByRole("combobox", { name: "Workflow preset" }), { target: { value: "agent_flow" } });
     expect(screen.getByTestId("wf-node-train").textContent).toContain("agent_flow");
 
     // Open Hardware & Telemetry node and try entering a plaintext HF_TOKEN in Environment
@@ -459,6 +459,61 @@ describe("EasyDeLWorkflowEditor visual pipeline & extensions GUI", () => {
 });
 
 describe("SubmitWorkloadModal EasyDeL tab", () => {
+  it("gives train epochs and max training steps their own labels", () => {
+    const onDraftChange = vi.fn();
+    render(<StatefulEditor onDraftChange={onDraftChange} />);
+    fireEvent.click(screen.getByTestId("wf-node-train"));
+    const epochs = screen.getByLabelText("Train epochs") as HTMLInputElement;
+    const steps = screen.getByLabelText("Max training steps (optional)") as HTMLInputElement;
+    expect(epochs.closest("label")).not.toBe(steps.closest("label"));
+    expect(epochs.closest("label")?.textContent).toContain("Passes over the dataset.");
+    expect(steps.placeholder).toBe("Auto from epochs");
+    expect(steps.min).toBe("1");
+    fireEvent.change(steps, { target: { value: "500" } });
+    const last = onDraftChange.mock.calls.at(-1)?.[0] as EasyDeLWorkflowDraft;
+    expect((last.elargeConfig.trainer as Record<string, unknown>).max_training_steps).toBe(500);
+  });
+
+  it("flags invalid json hook inputs and reports the workflow as invalid", () => {
+    const base = makeDraft();
+    const draft: EasyDeLWorkflowDraft = {
+      ...base,
+      runtime: {
+        ...base.runtime,
+        python_hooks: [
+          {
+            id: "hook_json",
+            label: "Sched",
+            target: "pre_init",
+            entrypoint: "sched:setup",
+            invoke_mode: "call",
+            inputs: { cfg: { lr: 0.001 } },
+            input_schema: [{ name: "cfg", value_type: "json", default: null, required: false, description: "" }],
+            enabled: true,
+          },
+        ],
+      },
+    };
+    const onValidationChange = vi.fn();
+    render(
+      <EasyDeLWorkflowEditor
+        draft={draft}
+        onChangeDraft={() => {}}
+        catalog={BUILTIN_EASYDEL_CATALOG}
+        onValidationChange={onValidationChange}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("wf-node-hooks"));
+    const area = screen.getByLabelText("Sched cfg") as HTMLTextAreaElement;
+    expect(area.value).toBe(JSON.stringify({ lr: 0.001 }, null, 2));
+    fireEvent.change(area, { target: { value: "{lr: 1}" } });
+    expect(area.getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByText(/^Not valid JSON: .+Use double quotes for keys and strings/)).toBeTruthy();
+    expect(onValidationChange).toHaveBeenLastCalledWith(expect.objectContaining({ valid: false }));
+    fireEvent.change(area, { target: { value: '{"lr": 1}' } });
+    expect(onValidationChange).toHaveBeenLastCalledWith(expect.objectContaining({ valid: true }));
+  });
+
   const SHAPES: AvailableShape[] = [
     {
       fleet: "research",

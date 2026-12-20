@@ -9,7 +9,8 @@ import { Fragment, useMemo } from "react";
 import { ReclaimBadge } from "../components/ReclaimBanner";
 import * as S from "../components/ui";
 import { getCrossRegionTransferBanReason } from "../lib/crossRegionPolicy";
-import { formatAcceleratorRequest, formatDateTime, formatMoney, percent, titleCase } from "../lib/format";
+import { formatDateTime, formatMoney, formatRelativeTime, percent, titleCase } from "../lib/format";
+import { routeHash } from "../routing";
 import type { WorkloadStatus, WorkloadSummary } from "../types";
 
 const PRIORITY_RANK: Record<string, number> = { production: 0, interactive: 1, batch: 2 };
@@ -151,24 +152,26 @@ export function WorkloadsPage({
         "Workload",
         (w) => (
           <>
-            <button
-              className="table-primary-link"
-              type="button"
-              aria-label={`${w.name} · ${w.id} · ${w.project} · ${w.user}`}
+            <a
+              className="workload-name-link"
+              href={routeHash({ section: "workloads", workloadId: w.id })}
+              aria-label={`Open ${w.name} (${w.id})`}
               onClick={(event) => {
+                // The row opens the workload too; keep one gesture one navigation.
                 event.stopPropagation();
+                // Modified clicks (new tab/window) keep the browser's default.
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+                event.preventDefault();
                 if (!globalThis.getSelection()?.toString()) onOpenWorkload(w.id);
               }}
             >
-              <strong>
-                {w.name.split(/(?<=[_./-])/).map((part, i) => (
-                  <Fragment key={i}>
-                    {i > 0 && <wbr />}
-                    {part}
-                  </Fragment>
-                ))}
-              </strong>
-            </button>
+              {w.name.split(/(?<=[_./-])/).map((part, i) => (
+                <Fragment key={i}>
+                  {i > 0 && <wbr />}
+                  {part}
+                </Fragment>
+              ))}
+            </a>
             <div className="workload-meta">
               <S.CopyBtn
                 cls="workload-id"
@@ -177,23 +180,21 @@ export function WorkloadsPage({
                 label={w.id.length > 18 ? `${w.id.slice(0, 9)}…${w.id.slice(-5)}` : w.id}
                 text={w.id}
               />
-              <span>
-                {w.project} / {w.user}
-              </span>
             </div>
           </>
         ),
         "A:",
         true,
       ),
-      S.col("status", "State", renderState, "A:", true),
-      S.col("priority", "Priority", (w) => titleCase(w.priority), "A:", true),
-      S.col("shape", "Shape", ({ resources: r }) =>
-        S.resCell(
-          r.accelerator ? formatAcceleratorRequest(r.accelerator, r.acceleratorCount, r.replicas) : `${r.cpu} CPU`,
-          `${r.replicas} ${r.replicas === 1 ? "replica" : "replicas"}${r.memoryGb > 0 ? ` · ${r.memoryGb} GB` : ""}`,
-          true,
-        ),
+      S.col("status", "Status", renderState, "A:", true),
+      S.col("owner", "Owner", (w) => S.resCell(w.user, w.project), "workload-owner"),
+      S.col("shape", "Accelerator", ({ resources: r }) =>
+        r.accelerator
+          ? S.resCell(
+              r.replicas > 1 ? `${r.replicas} x ${r.accelerator}` : r.accelerator,
+              r.acceleratorCount ? S.plural(r.acceleratorCount, "chip") : undefined,
+            )
+          : S.resCell(`${r.cpu} CPU`, r.memoryGb > 0 ? `${r.memoryGb} GB memory` : undefined),
       ),
       ...(hasCell
         ? [
@@ -224,18 +225,19 @@ export function WorkloadsPage({
             ),
           ]
         : []),
-      ...(hasAnyBudget ? [S.col("budget", "Budget", renderBudget)] : []),
+      S.col("priority", "Priority", (w) => titleCase(w.priority), "A:workload-priority", true),
       S.col(
         "submitted",
         "Submitted",
         (w) => (
-          <time dateTime={w.submittedAt} title={w.submittedAt}>
-            {formatDateTime(w.submittedAt)}
+          <time dateTime={w.submittedAt} title={formatDateTime(w.submittedAt)}>
+            {formatRelativeTime(w.submittedAt)}
           </time>
         ),
         undefined,
         true,
       ),
+      ...(hasAnyBudget ? [S.col("budget", "Spend", renderBudget)] : []),
     ],
     [hasAnyBudget, hasCell, hasProgress, onOpenWorkload],
   );

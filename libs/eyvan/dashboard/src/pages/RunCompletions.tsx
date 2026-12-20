@@ -273,7 +273,7 @@ function CompletionDetail({ group }: { group: T.RunCompletion }) {
               setOpen(allExp ? new Set() : new Set(rows.map((r) => r.index))),
             )}
         </div>
-        <span className="completion-safety-note">Parsed safely as text · click any response to inspect</span>
+        <span className="completion-safety-note">Shown as plain text. Click a response to inspect it.</span>
       </div>
 
       {rows.length > 0 ? (
@@ -451,8 +451,8 @@ export function RunCompletions(p: CompletionLoaders & U.RunSubProps) {
   return (
     <div className="page-stack">
       <div className="run-section-header run-section-accordion">
-        {U.accordionBtn(st.charts, () => patch({ charts: !st.charts }), "g.0 · training signal", {
-          count: `Per step · ${U.plural(stats.steps.length, "step")}`,
+        {U.accordionBtn(st.charts, () => patch({ charts: !st.charts }), "Training signal", {
+          count: U.plural(stats.steps.length, "step"),
         })}
       </div>
       {st.charts && (
@@ -495,7 +495,7 @@ export function RunCompletions(p: CompletionLoaders & U.RunSubProps) {
         <span>
           {list.total.toLocaleString()} groups
           {list.groups.length > 0 && list.total > list.groups.length
-            ? ` · showing ${st.offset + 1}–${st.offset + list.groups.length}`
+            ? `, showing ${st.offset + 1}–${st.offset + list.groups.length}`
             : ""}
         </span>
       </div>
@@ -516,34 +516,30 @@ export function RunCompletions(p: CompletionLoaders & U.RunSubProps) {
                 const passPct = g.pass_rate !== null ? Math.max(0, Math.min(100, Math.round(g.pass_rate * 100))) : null;
                 return U.rb(
                   <>
-                    <span className="completion-group-head">
-                      <strong>{g.group}</strong>
-                      <span>
-                        step {g.step ?? "?"} · k={g.k}
-                      </span>
+                    <span className="completion-group-title" title={headline || g.group}>
+                      {headline || g.group}
                     </span>
-                    {headline && (
-                      <small className="completion-group-snippet" title={headline}>
-                        {headline}
-                      </small>
-                    )}
-                    <span className="completion-group-metrics">
-                      <span>r={U.fmtNum(g.mean_reward)}</span>
-                      {passPct !== null && <span className="completion-pass-badge">pass {passPct}%</span>}
-                      {g.mean_tokens !== null && (
-                        <span className="completion-tok-badge">{Math.round(g.mean_tokens).toLocaleString()} tok</span>
-                      )}
-                      {g.zero_variance && <span className="completion-zero-var-badge">σ=0</span>}
-                      {g.truncated > 0 && <span className="truncated-badge">{g.truncated} trunc</span>}
+                    <span className="completion-group-line">
+                      <span>Step {g.step ?? "?"}</span>
+                      <span>k {g.k}</span>
+                      <span>Reward {U.fmtNum(g.mean_reward)}</span>
+                      {passPct !== null && <span>Pass {passPct}%</span>}
+                      {g.mean_tokens !== null && <span>{Math.round(g.mean_tokens).toLocaleString()} tokens</span>}
                     </span>
-                    {passPct !== null && (
-                      <span className="completion-pass-track" aria-hidden="true">
-                        <i style={{ width: `${passPct}%` }} />
+                    {(g.zero_variance || g.truncated > 0) && (
+                      <span className="completion-group-line completion-group-warn">
+                        {g.zero_variance && (
+                          <span title={`All ${g.k} responses got the same reward`}>
+                            <span className="run-status-dot run-dot-warn" aria-hidden="true" />
+                            No learning signal
+                          </span>
+                        )}
+                        {g.truncated > 0 && <span>{g.truncated} truncated</span>}
                       </span>
                     )}
                   </>,
                   () => patch({ sel: g.id }),
-                  undefined,
+                  "completion-group-row",
                   { key: g.id, pressed: g.id === id },
                 );
               })}

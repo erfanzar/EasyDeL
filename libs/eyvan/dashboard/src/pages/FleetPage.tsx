@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { useMemo, useRef, type ReactNode } from "react";
+import { Fragment, useMemo, useRef, type ReactNode } from "react";
 
 import { AddTpuModal, type AttachmentClient } from "../components/AddTpuModal";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -172,7 +172,7 @@ export function FleetPage(p: FleetPageProps) {
         [
           "Active leases",
           String(aLeases.length),
-          `${spotCount} on preemptible capacity${isFleetLeases ? " · all projects" : ""}`,
+          `${spotCount} on preemptible capacity${isFleetLeases ? ", across all projects" : ""}`,
           "accent",
         ],
         ["Lease spend", `${formatMoney(spend)}/h`, "active and activating leases", "accent"],
@@ -316,6 +316,26 @@ export function FleetPage(p: FleetPageProps) {
       S.cols<FleetGroup>([
         ["fleet", "Fleet", (f) => S.resCell(f.name, f.disabled > 0 ? `${f.disabled} pool(s) disabled` : undefined)],
         [
+          "state",
+          "State",
+          (f) =>
+            f.disabled >= f.pools.length
+              ? S.badge("stopped", "maintenance")
+              : f.disabled > 0
+                ? S.badge("partly enabled", "starting")
+                : S.badge("enabled", "healthy"),
+        ],
+        [
+          "ceiling",
+          "Ceiling",
+          (f) =>
+            S.plural(
+              f.pools.reduce((n, pl) => n + (pl.enabled ? pl.maxCells : 0), 0),
+              "cell",
+            ),
+          "nowrap",
+        ],
+        [
           "cred",
           "Project & account",
           (f) =>
@@ -333,7 +353,7 @@ export function FleetPage(p: FleetPageProps) {
         ],
         ["pools", "Pools", (f) => f.pools.length],
         ["shapes", "Shapes", (f) => S.resCell(summarizeShapes(f.shapes))],
-        ["zone", "Zone", (f) => f.zones.join(", ") || "—", "monospace"],
+        ["zone", "Zone", (f) => f.zones.join(", ") || "-", "monospace"],
         (Boolean(p.onStopFleet) || Boolean(initScriptClient)) && [
           "actions",
           S.sr("Actions"),
@@ -352,8 +372,8 @@ export function FleetPage(p: FleetPageProps) {
                   null,
                   ui.stopping === f.name ? "Stopping" : "Stop",
                   () => patchUi({ confirm: { kind: "stop", fleet: f.name } }),
-                  "secondary",
-                  ui.stopping === f.name,
+                  "danger",
+                  { disabled: ui.stopping === f.name, cls: "fleet-quiet-danger" },
                 )}
             </span>
           ),
@@ -494,7 +514,7 @@ export function FleetPage(p: FleetPageProps) {
             <>
               Removes cell <strong>{c.name}</strong> from fleet inventory immediately without waiting for its cell agent
               to confirm release, and discards pending release retries. Use this only when the agent is permanently gone
-              or unreachable — verify no cloud instance remains billed.
+              or unreachable - verify no cloud instance remains billed.
             </>
           ) : (
             <>
@@ -507,136 +527,160 @@ export function FleetPage(p: FleetPageProps) {
     };
   })();
 
-  const renderCellCard = (cell: T.Cell, idx: number) => {
-    const { name, status, state, topology, activeWorkloads, utilization } = cell;
-    const fleetScoped = cell.occupancyScope === "fleet";
+  const showProjects = cells.some((c) => (c.activeProjects?.length ?? 0) > 0);
+  const hasCellActions = Boolean(p.onDrainCell || p.onDeleteCell);
+  const cellColCount = 6 + (showProjects ? 1 : 0) + (hasCellActions ? 1 : 0);
+
+  const renderCellRows = (cell: T.Cell) => {
+    const { name, status, state, activeWorkloads, utilization } = cell;
     const multiHost = (cell.observedHosts ?? 1) > 1;
     const force = state === "deleting";
     const hasHb = Number.isFinite(Date.parse(cell.lastHeartbeat)) && Date.parse(cell.lastHeartbeat) > 0;
-    const subtitle = [
-      cell.backend,
-      cell.providerAccount,
-      cell.zone,
-      [cell.acceleratorType, multiHost && `${cell.observedHosts} hosts`].filter(Boolean).join(" · "),
-    ]
-      .filter(Boolean)
-      .join(" · ");
     const detail = cell.unavailableDetail ?? "";
     const longOrNoisy = detail.length > 160 || detail.includes("\n") || /@type|error_info_id/i.test(detail);
+    const hasIssue = Boolean(cell.unavailableReason || cell.unavailableDetail);
+    const shape = cell.acceleratorType || cell.topology;
     const deletable =
       Boolean(p.onDeleteCell) &&
       status !== "healthy" &&
       status !== "starting" &&
       (status === "maintenance" || status === "degraded" || state === "draining");
     return (
-      <article key={cell.id} className="cell-card">
-        <div className="cell-card-heading">
-          <div>
-            <h3 title={name}>
-              <span className="cell-number" aria-hidden="true">
-                c.{String(idx + 1).padStart(2, "0")}{" "}
-              </span>
+      <Fragment key={cell.id}>
+        <tr className={hasIssue ? "fleet-cell-row fleet-cell-row-issue" : "fleet-cell-row"}>
+          <td className="fleet-cell-name" data-label="Cell">
+            <strong className="monospace" title={name}>
               {name}
-            </h3>
-            <p title={subtitle}>{subtitle}</p>
-          </div>
-          <div className="cell-card-badges">
-            {cell.capacityClass && S.badge(cell.capacityClass, cell.capacityClass, false, false)}
-            {S.badge(status, status)}
-          </div>
-        </div>
-        <div className="cell-stat-row">
-          <span>
-            {S.ico(Ic.Network, 15)}
-            <small>Topology</small>
-            <strong title={topology}>{topology}</strong>
-          </span>
-          <span>
-            {S.ico(Ic.Cpu, 15)}
-            <small>{fleetScoped ? "Fleet workloads" : "Selected-project workloads"}</small>
-            <strong>{activeWorkloads} active</strong>
-          </span>
-        </div>
-        {cell.activeProjects && cell.activeProjects.length > 0 && (
-          <div className="cell-projects-row">
-            <span className="parsed-block-meta">In use by</span>
-            {cell.activeProjects.map((proj) => (
-              <span key={proj} className="cell-project-chip" title={`Active lease from ${proj}`}>
-                {proj}
+            </strong>
+            <span className="fleet-cell-sub">
+              <span>{cell.backend}</span>
+              {cell.providerAccount && <span>{cell.providerAccount}</span>}
+            </span>
+          </td>
+          <td data-label="Shape">
+            <span className="fleet-cell-shape">{shape}</span>
+            <span className="fleet-cell-sub">
+              <span className="monospace" title="Zone">
+                {cell.zone}
               </span>
-            ))}
-          </div>
-        )}
-        <div className="cell-resource-list">
-          {cell.resources.map((res) => {
-            const util = percent(res.used, res.total);
-            return (
-              <div key={res.name}>
-                <div className="resource-row-heading">
-                  <span>
+              {shape !== cell.topology && <span title="Topology">{cell.topology}</span>}
+              {multiHost && <span>{S.plural(cell.observedHosts ?? 1, "host")}</span>}
+            </span>
+          </td>
+          <td data-label="State">
+            {S.badge(status, status)}
+            {cell.capacityClass && (
+              <span className="fleet-cell-sub">
+                <span>{cell.capacityClass.replace("_", "-")}</span>
+              </span>
+            )}
+          </td>
+          <td className="fleet-cell-resources" data-label="Chips and resources">
+            {cell.resources.map((res) => {
+              const util = percent(res.used, res.total);
+              return (
+                <div key={res.name} className="fleet-cell-resource">
+                  <span className="fleet-cell-resource-label">
                     {res.name}
                     {multiHost && (res.name === "CPU" || res.name === "Memory GiB") && (
                       <span className="resource-unit-hint">per host</span>
                     )}
                   </span>
-                  <strong>
-                    {res.used.toLocaleString()} / {res.total.toLocaleString()}
-                  </strong>
+                  <span className="fleet-cell-resource-count">
+                    {res.used.toLocaleString()}/{res.total.toLocaleString()}
+                  </span>
+                  {S.progress(util, `${name} ${res.name} allocated`, util > 85 ? "amber" : "accent")}
                 </div>
-                {S.progress(util, `${name} ${res.name} allocated`, util > 85 ? "amber" : "accent")}
-              </div>
-            );
-          })}
-        </div>
-        {(cell.unavailableReason || cell.unavailableDetail) &&
-          (longOrNoisy ? (
-            S.errCard(detail, "Cell unavailable", {
-              wrapCls: "cell-card-error-wrap",
-              title: cell.unavailableReason ?? "Cell unavailable",
-            })
-          ) : (
-            <p className="cell-card-error" role="alert">
-              {S.ico(Ic.AlertTriangle, 14)}
-              <span>
-                {cell.unavailableReason && <strong>{cell.unavailableReason}</strong>}
-                {cell.unavailableReason && cell.unavailableDetail ? ": " : ""}
-                {cell.unavailableDetail}
-              </span>
-            </p>
-          ))}
-        <div className="cell-card-footer">
-          <span>
-            {fleetScoped ? "Fleet allocation" : "Scoped allocation"} <strong>{utilization}%</strong>
-          </span>
-          <span title={hasHb ? formatDateTime(cell.lastHeartbeat) : undefined}>
-            Heartbeat {hasHb ? formatRelativeTime(cell.lastHeartbeat) : "not received"}
-          </span>
-        </div>
-        {(p.onDrainCell || p.onDeleteCell) && (
-          <div className="cell-card-actions">
-            {p.onDrainCell &&
-              S.uiBtn(
-                Ic.MinusCircle,
-                status !== "maintenance" ? "Drain" : force ? "Releasing" : "Draining",
-                () => openCellConfirm("drain", cell),
-                "secondary",
-                status === "maintenance",
+              );
+            })}
+          </td>
+          <td data-label="Workloads">
+            <span>{activeWorkloads} active</span>
+            <span className="fleet-cell-sub">
+              <span>{utilization}% allocated</span>
+            </span>
+          </td>
+          {showProjects && (
+            <td data-label="In use by">
+              {cell.activeProjects && cell.activeProjects.length > 0 ? (
+                <span className="fleet-cell-projects" title="Projects holding an active lease">
+                  {cell.activeProjects.map((proj) => (
+                    <span key={proj}>{proj}</span>
+                  ))}
+                </span>
+              ) : (
+                S.DASH
               )}
-            {deletable &&
-              S.uiBtn(
-                Ic.Trash2,
-                force ? "Force delete" : "Delete cell",
-                () => openCellConfirm("delete", cell),
-                "secondary",
-                {
-                  aria: `${force ? "Force delete" : "Delete"} cell ${name}`,
-                },
+            </td>
+          )}
+          <td className="nowrap" data-label="Heartbeat" title={hasHb ? formatDateTime(cell.lastHeartbeat) : undefined}>
+            {hasHb ? formatRelativeTime(cell.lastHeartbeat) : <span className="muted">not received</span>}
+          </td>
+          {hasCellActions && (
+            <td className="fleet-cell-actions">
+              {p.onDrainCell &&
+                S.uiBtn(
+                  Ic.MinusCircle,
+                  status !== "maintenance" ? "Drain" : force ? "Releasing" : "Draining",
+                  () => openCellConfirm("drain", cell),
+                  "ghost-sm",
+                  status === "maintenance",
+                )}
+              {deletable &&
+                S.uiBtn(
+                  Ic.Trash2,
+                  force ? "Force delete" : "Delete cell",
+                  () => openCellConfirm("delete", cell),
+                  "danger",
+                  { aria: `${force ? "Force delete" : "Delete"} cell ${name}`, cls: "fleet-quiet-danger" },
+                )}
+            </td>
+          )}
+        </tr>
+        {hasIssue && (
+          <tr className="fleet-cell-issue-row">
+            <td colSpan={cellColCount}>
+              {longOrNoisy ? (
+                S.errCard(detail, "Cell unavailable", {
+                  wrapCls: "cell-card-error-wrap",
+                  title: cell.unavailableReason ?? "Cell unavailable",
+                })
+              ) : (
+                <p className="cell-card-error" role="alert">
+                  {S.ico(Ic.AlertTriangle, 14)}
+                  <span>
+                    {cell.unavailableReason && <strong>{cell.unavailableReason}</strong>}
+                    {cell.unavailableReason && cell.unavailableDetail ? ": " : ""}
+                    {cell.unavailableDetail}
+                  </span>
+                </p>
               )}
-          </div>
+            </td>
+          </tr>
         )}
-      </article>
+      </Fragment>
     );
   };
+
+  const renderCellTable = (list: readonly T.Cell[]) => (
+    <div className="table-scroll fleet-cells-scroll">
+      <table className="data-table fleet-cells-table" aria-label="Scheduling cells">
+        <thead>
+          <tr>
+            <th>Cell</th>
+            <th>Shape</th>
+            <th>State</th>
+            <th>Chips and resources</th>
+            <th>{isFleetOccupancy ? "Fleet workloads" : "Selected-project workloads"}</th>
+            {showProjects && <th>In use by</th>}
+            <th>Heartbeat</th>
+            {hasCellActions && <th>{S.sr("Actions")}</th>}
+          </tr>
+        </thead>
+        <tbody>{list.map(renderCellRows)}</tbody>
+      </table>
+    </div>
+  );
 
   const fmtProjCounts = (list: Array<{ project: string; count: number }>) =>
     list.map((e) => `${e.project} (${e.count})`).join(", ");
@@ -677,7 +721,7 @@ export function FleetPage(p: FleetPageProps) {
       <S.Panel
         className="topology-panel"
         title="Fleet topology"
-        subtitle="Scheduling cells grouped by failure region"
+        subtitle="Cells grouped by failure region. Select a cell to filter the table below."
         actions={
           <div className="attachment-actions">
             {attachmentClient && S.uiBtn(Ic.Plus, "Add TPU", () => patchUi({ attach: null }), "primary")}
@@ -719,7 +763,8 @@ export function FleetPage(p: FleetPageProps) {
                         <span>
                           <strong>{c.name}</strong>
                           <small>
-                            {c.backend} · {c.utilization}% allocated
+                            <span>{c.backend}</span>
+                            <span>{c.utilization}% allocated</span>
                           </small>
                         </span>
                       </>,
@@ -738,6 +783,48 @@ export function FleetPage(p: FleetPageProps) {
         </div>
       </S.Panel>
 
+      {p.loadPools && (
+        <S.RegionPanel
+          ariaLabel="Applied fleets"
+          title="Applied fleets"
+          subtitle="What this project may submit to, whether or not anything is running on it"
+        >
+          {poolsRes.loading && <p className="panel-note">Reading capacity pools…</p>}
+          {!poolsRes.loading && !poolsRes.errorMessage && fleets.length === 0 && (
+            <p className="panel-note">No fleets are applied.</p>
+          )}
+          {poolCredentials.length > 0 && (
+            <div className="pool-credentials-bar" aria-label="Configured GCP projects and accounts">
+              <span className="pool-credentials-label">Cloud projects and accounts</span>
+              <div className="pool-credentials-list">
+                {poolCredentials.map((c) => (
+                  <span className="pool-credential-pill monospace" key={c.key}>
+                    {credLabel(c)}
+                    <span className="pool-credential-count">{S.plural(c.poolCount, "pool")}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {fleets.length > 0 && S.table(fleets, fleetColumns, (f) => f.name)}
+          {S.errCard(poolsRes.errorMessage, "Could not read capacity pools", {
+            wrap: true,
+            retry: poolsRes.reload,
+            retryLabel: "Retry pool listing",
+          })}
+        </S.RegionPanel>
+      )}
+
+      {initScriptClient && ui.initScriptFleet && (
+        <FleetInitScript
+          key={ui.initScriptFleet}
+          fleet={ui.initScriptFleet}
+          client={initScriptClient}
+          onClose={() => patchUi({ initScriptFleet: null })}
+        />
+      )}
+      {S.errCard(stopAct.error, "Could not stop fleet", { compact: true, onDismiss: stopAct.clearError })}
+
       {S.segTabs(
         "Fleet views",
         ui.tab,
@@ -755,7 +842,7 @@ export function FleetPage(p: FleetPageProps) {
           <div className="section-toolbar">
             <div>
               <h2>Scheduling cells</h2>
-              <p>Backend inventory, topology, and committed resources</p>
+              <p>Shape, state, and committed resources for each cell</p>
             </div>
             <div className="filter-group">
               {cells.length > 2 && S.searchBox(filters.q, setF("q"), "Filter cells", "Search cells…")}
@@ -781,9 +868,7 @@ export function FleetPage(p: FleetPageProps) {
             cells.length === 0
               ? "Connect a TPU or GPU machine with `eyvan gcp connect` or Add TPU above."
               : "Adjust the region, status, or search filter to inspect other cells.",
-            (list) => (
-              <div className="cell-grid">{list.map(renderCellCard)}</div>
-            ),
+            renderCellTable,
           )}
         </S.Panel>
       )}
@@ -897,49 +982,6 @@ export function FleetPage(p: FleetPageProps) {
           )}
         </S.RegionPanel>
       )}
-
-      {p.loadPools && (
-        <S.RegionPanel
-          ariaLabel="Applied fleets"
-          title="Applied fleets"
-          subtitle="What this project may submit to, whether or not anything is running on it"
-          actions={S.ico(Ic.Layers, 18)}
-        >
-          {poolsRes.loading && <p className="panel-note">Reading capacity pools…</p>}
-          {!poolsRes.loading && !poolsRes.errorMessage && fleets.length === 0 && (
-            <p className="panel-note">No fleets are applied.</p>
-          )}
-          {poolCredentials.length > 0 && (
-            <div className="pool-credentials-bar" aria-label="Configured GCP projects and accounts">
-              <span className="pool-credentials-label">{S.ico(Ic.Cloud, 13)}Cloud projects &amp; accounts</span>
-              <div className="pool-credentials-list">
-                {poolCredentials.map((c) => (
-                  <span className="pool-credential-pill monospace" key={c.key}>
-                    {credLabel(c)}
-                    <span className="pool-credential-count">{S.plural(c.poolCount, "pool")}</span>
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-          {fleets.length > 0 && S.table(fleets, fleetColumns, (f) => f.name)}
-          {S.errCard(poolsRes.errorMessage, "Could not read capacity pools", {
-            wrap: true,
-            retry: poolsRes.reload,
-            retryLabel: "Retry pool listing",
-          })}
-        </S.RegionPanel>
-      )}
-
-      {initScriptClient && ui.initScriptFleet && (
-        <FleetInitScript
-          key={ui.initScriptFleet}
-          fleet={ui.initScriptFleet}
-          client={initScriptClient}
-          onClose={() => patchUi({ initScriptFleet: null })}
-        />
-      )}
-      {S.errCard(stopAct.error, "Could not stop fleet", { compact: true, onDismiss: stopAct.clearError })}
 
       {poolDefPanel(
         "Warm capacity and cost",

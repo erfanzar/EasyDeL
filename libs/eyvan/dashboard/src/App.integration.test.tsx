@@ -341,7 +341,7 @@ describe("App composes server session authority", () => {
     client.getWorkflow = vi.fn().mockRejectedValue(new Error("No detail"));
     window.history.replaceState(null, "", "/#/inference");
     const { rerender } = render(<App client={client} />);
-    await screen.findByRole("button", { name: "Launch Server" });
+    await screen.findByRole("button", { name: "Launch" });
     fireEvent.click(screen.getByRole("button", { name: "Review MCP approval" }));
     expect(screen.getByText(/Signed in as alice/)).toBeTruthy();
     rerender(<App client={client} identityProvider={() => ({ ...identity(), mode: "development" })} />);
@@ -647,12 +647,12 @@ describe("App scope and authority race guards", () => {
     client.listEvaluations = vi.fn().mockResolvedValue({ items: [], total: 0 });
     client.getEasyDeLCatalog = vi.fn().mockRejectedValue(new Error("Use built-in catalog"));
     renderApp(client);
-    fireEvent.click(await screen.findByRole("button", { name: "Attach Evals" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Evaluate" }));
     expect(await screen.findByLabelText("Live endpoint OpenAI URL")).toHaveProperty("value", serviceEndpoint);
     expect(screen.getByLabelText("Live endpoint served model")).toHaveProperty("value", wl.name);
     expect(window.location.hash).toBe("#/evaluations");
     window.location.hash = "#/inference";
-    await screen.findByRole("button", { name: "Attach Evals" });
+    await screen.findByRole("button", { name: "Evaluate" });
     window.location.hash = "#/evaluations";
     await waitFor(() => expect(client.listEvaluations).toHaveBeenCalledTimes(2));
     expect(screen.queryByDisplayValue(serviceEndpoint)).toBeNull();

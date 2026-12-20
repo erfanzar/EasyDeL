@@ -35,6 +35,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
+from starlette.types import Receive, Scope, Send
+from starlette.websockets import WebSocketClose
 
 from eyvan._internal.client_version import CLIENT_VERSION_HEADER, is_client_supported, stale_client_message
 from eyvan._internal.correlation import canonical_correlation_id
@@ -206,6 +208,35 @@ def dashboard_bundle() -> Path | None:
         ),
         None,
     )
+
+
+class DashboardRoot:
+    """Serve whichever dashboard bundle exists when a request arrives.
+
+    The bundle is looked up per request, not once at startup: a plane started
+    before `npm run build` (or before a head stages its bundle) serves the UI as
+    soon as it appears, and falls back to `NO_DASHBOARD_PAGE` if it goes away,
+    without a restart either way.
+    """
+
+    def __init__(self) -> None:
+        self._static: tuple[Path, StaticFiles] | None = None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (directory := dashboard_bundle()) is not None:
+            if self._static is None or self._static[0] != directory:
+                self._static = (directory, StaticFiles(directory=directory, html=True))
+            await self._static[1](scope, receive, send)
+            return
+        if scope["type"] != "http":
+            await WebSocketClose()(scope, receive, send)
+            return
+        # Same order as StaticFiles, so a plane answers alike with or without a bundle.
+        if scope["method"] not in ("GET", "HEAD"):
+            raise HTTPException(status_code=405)
+        if scope["path"].removeprefix(scope.get("root_path", "")) not in ("", "/"):
+            raise HTTPException(status_code=404)
+        await HTMLResponse(NO_DASHBOARD_PAGE)(scope, receive, send)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2210,16 +2241,9 @@ def create_app(
 
         return sse_response(log_source())
 
-    # ── Dashboard root (keep mount before fallback!) ───────────────────────
+    # ── Dashboard root (keep this mount last: it matches every path) ───────
 
-    if (dashboard_dir := dashboard_bundle()) is not None:
-        app.mount("/", StaticFiles(directory=dashboard_dir, html=True), name="dashboard")
-    else:
-
-        @app.get("/", include_in_schema=False, response_class=HTMLResponse)
-        async def dashboard_absent() -> str:
-            """Serve a self-contained notice when no dashboard bundle is mounted."""
-            return NO_DASHBOARD_PAGE
+    app.mount("/", DashboardRoot(), name="dashboard")
 
     return app
 

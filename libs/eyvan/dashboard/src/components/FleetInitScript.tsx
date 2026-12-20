@@ -179,7 +179,7 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
             </div>
             <div className="fleet-init-meta">
               <span id={counterId} className={overLimit ? "fleet-init-over" : undefined}>
-                {bytes} / {maxBytes} bytes{overLimit ? " — over the limit" : ""}
+                {bytes} / {maxBytes} bytes{overLimit ? " - over the limit" : ""}
               </span>
               {changed && <span>Unsaved changes</span>}
             </div>

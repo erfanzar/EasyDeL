@@ -3,6 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import "../styles/evals-inference.css";
 import * as Ic from "lucide-react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -15,7 +16,7 @@ import * as S from "../components/ui";
 import { formatDateTime } from "../lib/format";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
-import { DEPLOY_TONE, fmtCtx, unwrapElarge } from "./InferencePage";
+import { CopyValue, DEPLOY_TONE, fmtCtx, Pairs, type PairItem, unwrapElarge } from "./InferencePage";
 
 export interface InferenceDetailPageProps {
   deploymentId: string;
@@ -53,6 +54,7 @@ const fmtClock = (iso?: string) => {
     ? dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
     : "";
 };
+/** [title, unit, stroke CSS var, extract, format, ceiling, reference line, stepped] */
 type SparkSpec = [
   string,
   string,
@@ -64,24 +66,28 @@ type SparkSpec = [
   boolean?,
 ];
 const DECISION_COLS = S.cols<T.InferenceDecisionRecord>([
-  ["seq", "#", (d) => d.sequence, "mono"],
+  ["seq", "#", (d) => d.sequence, "numeric"],
   ["time", "Time", (d) => formatDateTime(d.decided_at)],
-  ["kind", "Decision", (d) => <span className="wf-pill wf-pill-flow">{d.kind}</span>],
-  ["reps", "Replicas", (d) => `${d.from_replicas} → ${d.to_replicas}`, "mono"],
+  ["kind", "Decision", (d) => <span className="mono">{d.kind}</span>],
+  ["reps", "Replicas", (d) => `${d.from_replicas} → ${d.to_replicas}`, "tabular"],
   [
     "rep",
     "Replica",
-    (d) => `${d.replica_id ?? "—"}${d.replacement_replica_id ? ` → ${d.replacement_replica_id}` : ""}`,
-    "mono",
+    (d) => (
+      <span className="mono">
+        {d.replica_id ?? "-"}
+        {d.replacement_replica_id ? ` → ${d.replacement_replica_id}` : ""}
+      </span>
+    ),
   ],
   ["reason", "Reason", (d) => d.reason],
 ]);
 const ENV_COLS = S.cols<[string, string]>([
-  ["k", "OS Flag", ([k]) => k, "mono"],
-  ["v", "Value", ([, v]) => v, "mono"],
+  ["k", "Variable", ([k]) => <span className="mono">{k}</span>],
+  ["v", "Value", ([, v]) => <span className="mono">{v}</span>],
 ]);
 
-function TelemetrySparkCard({ spec, points }: { spec: SparkSpec; points: T.InferenceTelemetryPoint[] }) {
+function TelemetryChart({ spec, points }: { spec: SparkSpec; points: T.InferenceTelemetryPoint[] }) {
   const [title, unit, strokeVar, extract, fmt, ceiling, refLine, stepped = false] = spec;
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [pts, peak, xOf, yOf, line, area, refY] = useMemo(() => {
@@ -132,61 +138,55 @@ function TelemetrySparkCard({ spec, points }: { spec: SparkSpec; points: T.Infer
     setHoverIdx(Math.round(Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(r.width, 1))) * (pts.length - 1)));
   };
   return (
-    <div className="inf-chart-cell">
-      <div className="inf-chart-head">
-        <span className="inf-chart-title">{title}</span>
-        <div className="inf-chart-readout tabular">
-          <strong>{active ? `${fmt(active[0])}${suf}` : "—"}</strong>
-          {idx !== null && active && <span className="inf-chart-time">{fmtClock(active[1])}</span>}
-        </div>
+    <figure className="ei-chart">
+      <figcaption className="ei-chart-head">
+        <span className="ei-chart-title">{title}</span>
+        <strong className="ei-chart-value tabular">{active ? `${fmt(active[0])}${suf}` : "-"}</strong>
+        {idx !== null && active && <span className="ei-sub tabular">{fmtClock(active[1])}</span>}
+      </figcaption>
+      {pts.length === 0 ? (
+        <div className="ei-chart-empty">Waiting for the first telemetry sample.</div>
+      ) : (
+        <svg
+          className="ei-chart-svg"
+          viewBox="0 0 360 104"
+          role="img"
+          aria-label={`${title} telemetry history`}
+          preserveAspectRatio="none"
+          onMouseMove={onMove}
+          onMouseLeave={() => setHoverIdx(null)}
+        >
+          {GRID_Y.map((y) => (
+            <line key={y} x1={6} x2={354} y1={y} y2={y} stroke="var(--border-subtle)" strokeWidth={1} {...NS} />
+          ))}
+          {refY !== null && (
+            <line
+              x1={6}
+              x2={354}
+              y1={refY.toFixed(1)}
+              y2={refY.toFixed(1)}
+              stroke="var(--border-strong)"
+              strokeDasharray="4 4"
+              strokeWidth={1}
+              {...NS}
+            />
+          )}
+          {area && <path d={area} fill={`var(${strokeVar})`} fillOpacity={0.1} />}
+          {line && <path d={line} fill="none" stroke={`var(${strokeVar})`} strokeWidth={1.75} {...NS} />}
+          {hx && hy && (
+            <>
+              <line x1={hx} x2={hx} y1={8} y2={96} stroke="var(--border-strong)" strokeWidth={1} {...NS} />
+              <circle cx={hx} cy={hy} r={3} fill={`var(${strokeVar})`} />
+            </>
+          )}
+        </svg>
+      )}
+      <div className="ei-chart-foot ei-sub tabular">
+        <span>{pts.length ? fmtClock(pts[0][1]) : ""}</span>
+        <span>{peak !== null ? `Peak ${fmt(peak)}${suf}` : "No samples"}</span>
+        <span>{pts.length ? fmtClock(pts[pts.length - 1][1]) : ""}</span>
       </div>
-      <div className="inf-chart-plot">
-        {pts.length === 0 ? (
-          <div className="inf-chart-empty">Waiting for scrape samples…</div>
-        ) : (
-          <svg
-            className="inf-chart-svg"
-            viewBox="0 0 360 104"
-            role="img"
-            aria-label={`${title} telemetry history`}
-            preserveAspectRatio="none"
-            onMouseMove={onMove}
-            onMouseLeave={() => setHoverIdx(null)}
-          >
-            {GRID_Y.map((y) => (
-              <line key={y} x1={6} x2={354} y1={y} y2={y} stroke="var(--hairline)" strokeWidth={1} {...NS} />
-            ))}
-            {refY !== null && (
-              <line
-                x1={6}
-                x2={354}
-                y1={refY.toFixed(1)}
-                y2={refY.toFixed(1)}
-                stroke="var(--border-strong)"
-                strokeDasharray="4 4"
-                strokeWidth={1}
-                {...NS}
-              />
-            )}
-            {area && <path d={area} fill={`var(${strokeVar})`} fillOpacity={0.1} />}
-            {line && <path d={line} fill="none" stroke={`var(${strokeVar})`} strokeWidth={1.75} {...NS} />}
-            {hx && hy && (
-              <>
-                <line x1={hx} x2={hx} y1={8} y2={96} stroke="var(--border-strong)" strokeWidth={1} {...NS} />
-                <circle cx={hx} cy={hy} r={3} fill={`var(${strokeVar})`} />
-              </>
-            )}
-          </svg>
-        )}
-      </div>
-      <div className="inf-chart-foot tabular">
-        <span>{pts.length ? fmtClock(pts[0][1]) : "—"}</span>
-        <span>
-          {peak !== null ? `peak ${fmt(peak)}${suf}` : "no samples"} · {pts.length} pts
-        </span>
-        <span>{pts.length ? fmtClock(pts[pts.length - 1][1]) : "—"}</span>
-      </div>
-    </div>
+    </figure>
   );
 }
 
@@ -203,7 +203,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
   if (!detail || detail.deployment.id !== p.deploymentId) {
     return (
       <div className="page-stack">
-        {S.uiBtn(Ic.ArrowLeft, "Back to Inference", p.onBack, "sm")}
+        {S.uiBtn(Ic.ArrowLeft, "Back to inference", p.onBack, "sm")}
         {S.errCard(errorMessage ?? "Deployment not found", "Inference deployment unavailable")}
       </div>
     );
@@ -247,7 +247,7 @@ function DeploymentView(
     modal: null as null | "edit" | "playground" | "rotate" | "delete" | { desired: string; min: string; max: string },
     shapes: [] as T.AvailableShape[],
   });
-  const [copiedId, copy] = S.useCopied(p.onNotify);
+  const [, copy] = S.useCopied(p.onNotify);
   const pageAct = useAsyncAction();
   const confirmAct = useAsyncAction();
   const error = p.loadError ?? pageAct.error;
@@ -265,7 +265,7 @@ function DeploymentView(
   const dims = S.asMap(innerE.sharding).axis_dims;
   const axisDims = Array.isArray(dims) ? (dims as unknown[]) : null;
   const bv = S.asMap(S.asMap(innerE.base_config).values);
-  const kernelMeta = [bv.attn_mechanism, bv.moe_method].filter((v): v is string => typeof v === "string").join(" · ");
+  const kernelMeta = [bv.attn_mechanism, bv.moe_method].filter((v): v is string => typeof v === "string").join(", ");
   const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
   const unifiedUrl = `${origin}${detail.unified_endpoint_path}`;
   const scopedUrl = `${origin}${detail.deployment_endpoint_path}`;
@@ -273,6 +273,7 @@ function DeploymentView(
   const booting = sm.warming_replicas + sm.provisioning_replicas;
   const scaleForm = direct && st.modal && typeof st.modal === "object" ? st.modal : null;
   const isDelete = st.modal === "delete";
+  const capLabel = `${cp.capacity_class === "on_demand" ? "On-demand" : "Spot"}${cp.spot_strict ? ", strict" : ""}`;
   const exec = (key: string, fn: () => Promise<unknown>, ok: string, err: string, reload = true, act = pageAct) => {
     patchSt({ busyKey: key });
     void act
@@ -314,7 +315,7 @@ function DeploymentView(
             patchSt({ modal: null });
             p.onBack();
           },
-          `Deleted inference deployment ${dep.slug}`,
+          `Deleted ${dep.slug}`,
           "Delete failed",
           false,
           confirmAct,
@@ -325,59 +326,27 @@ function DeploymentView(
             const { api_key } = await p.onRotateKey(dep.id);
             if (active.current) patchSt({ revealed: api_key, rotated: api_key, modal: null });
           },
-          "Rotated shared deployment API key",
+          "Rotated the deployment API key",
           "Key rotation failed",
           true,
           confirmAct,
         );
 
-  const kpiRows: S.StatRow[] = [
-    [
-      "Ready Replicas",
-      `${sm.ready_replicas} / ${dep.desired_replicas}`,
-      `min ${ap.min_replicas} · max ${ap.max_replicas} · ${sm.preemption_warn_replicas} warn · ${sm.draining_replicas} drain`,
-      sm.ready_replicas > 0 ? "positive" : "warning",
-      booting > 0 ? `${booting} booting` : "steady",
-      booting > 0 ? "warning" : "positive",
-      "kpi-replicas",
-    ],
-    ["Throughput", `${sm.total_tokens_per_second.toFixed(1)} tok/s`, "aggregate across ready replicas", "accent"],
-    [
-      "Active / Queued",
-      `${sm.total_running_requests} / ${sm.total_waiting_requests}`,
-      "live in-flight requests",
-      sm.total_waiting_requests > 0 ? "warning" : "neutral",
-    ],
-    [
-      "Prefix Cache Hit",
-      S.pct(sm.mean_prefix_hit_rate),
-      "prefix-aware router + engine hit",
-      sm.mean_prefix_hit_rate != null && sm.mean_prefix_hit_rate >= 0.5 ? "positive" : "neutral",
-      sm.mean_ttft_ms != null ? `TTFT ${Math.round(sm.mean_ttft_ms)} ms` : undefined,
-      "neutral",
-    ],
-    [
-      "Mean KV Cache",
-      S.pct(sm.mean_kv_utilization),
-      `soft knee ${S.pct(rp.kv_soft_limit)}`,
-      sm.mean_kv_utilization != null && sm.mean_kv_utilization >= rp.kv_soft_limit ? "warning" : "neutral",
-    ],
-  ];
   const sparkSpecs: SparkSpec[] = [
     ["Throughput", "tok/s", "--accent", (pt) => pt.total_tokens_per_second, (v) => v.toFixed(1)],
-    ["Mean TTFT", "ms", "--violet", (pt) => pt.mean_ttft_ms, fmtInt],
+    ["Mean TTFT", "ms", "--info", (pt) => pt.mean_ttft_ms, fmtInt],
     [
-      "Prefix Cache Hit",
+      "Prefix cache hit",
       "%",
-      "--ok",
+      "--success",
       (pt) => (pt.mean_prefix_hit_rate != null ? pt.mean_prefix_hit_rate * 100 : null),
       fmtInt,
       100,
     ],
     [
-      "Ready Replicas",
+      "Ready replicas",
       `/ ${dep.desired_replicas}`,
-      "--amber",
+      "--warning",
       (pt) => pt.ready_replicas,
       fmtInt,
       Math.max(1, dep.desired_replicas),
@@ -385,41 +354,36 @@ function DeploymentView(
       true,
     ],
   ];
-  const specCells: Array<[string, string, string, string?, string?]> = [
-    ["Model & Engine", ep.model, `${ep.engine} · ${ep.dtype} · port ${ep.port}`],
+  const specItems: PairItem[] = [
+    ["Model", <span className="mono">{ep.model}</span>],
+    ep.served_model_name && ["Served as", <span className="mono">{ep.served_model_name}</span>],
+    ["Engine", `${ep.engine}, ${ep.dtype}, port ${ep.port}`],
+    ["Context", `${fmtCtx(ep.max_model_len)} tokens`],
+    ["Max sequences", String(ep.max_num_seqs ?? "Auto")],
+    ["Batch tokens", String(ep.max_num_batched_tokens ?? "Auto")],
+    ["HBM utilization", S.pct(ep.hbm_utilization)],
+    ["Prefix caching", ep.enable_prefix_caching ? "On" : "Off"],
     [
-      "Context & Concurrency",
-      `${fmtCtx(ep.max_model_len)} ctx · ${ep.max_num_seqs ?? "auto"} seqs`,
-      `batch ${ep.max_num_batched_tokens ?? "auto"} tok · HBM ${S.pct(ep.hbm_utilization)} · prefix ${ep.enable_prefix_caching ? "on" : "off"}`,
+      "Sharding",
+      <span className="mono">{axisDims ? `[${axisDims.join(", ")}]` : `tp=${ep.tensor_parallel_size ?? "auto"}`}</span>,
     ],
+    ["Kernels", kernelMeta || "Default"],
+    ["Reasoning parser", ep.reasoning_parser ?? "None"],
+    ["Tool parser", ep.tool_parser ?? "None"],
+    ["Shape", `${cp.shape}, ${capLabel}`],
+    ["Zones", cp.zones.length > 0 ? cp.zones.join(", ") : "All matching zones"],
+    ["Autoscale", `Min ${ap.min_replicas}, target ${dep.desired_replicas}, max ${ap.max_replicas}`],
     [
-      "Sharding & Kernels",
-      axisDims ? `[${axisDims.join(", ")}]` : `tp=${ep.tensor_parallel_size ?? "auto"}`,
-      kernelMeta || "default kernels",
+      "Spot drain",
+      `${Math.round(dp.soft_overlap_fraction * 100)}% overlap, up to ${dp.max_soft_overlap_s}s, surge +${dp.max_surge_replicas}`,
     ],
-    [
-      "Parsers & Cache URI",
-      `${ep.reasoning_parser ?? "none"} / ${ep.tool_parser ?? "none"}`,
-      ep.compilation_cache_uri ?? "auto compilation cache",
-      "inf-spec-meta monospace inf-truncate",
-      ep.compilation_cache_uri ?? "",
-    ],
-    [
-      "Autoscale & Spot Drain",
-      `min ${ap.min_replicas} → target ${dep.desired_replicas} → max ${ap.max_replicas}`,
-      `overlap ${Math.round(dp.soft_overlap_fraction * 100)}% (max ${dp.max_soft_overlap_s}s) · surge +${dp.max_surge_replicas}`,
-    ],
-    [
-      "Capacity & Zones",
-      `${cp.shape} · ${cp.capacity_class}${cp.spot_strict ? " strict" : ""}`,
-      cp.zones.length > 0 ? cp.zones.join(", ") : "all matching zones",
-      "inf-spec-meta monospace",
-    ],
+    ["Compilation cache", <span className="mono">{ep.compilation_cache_uri ?? "Automatic"}</span>],
+    ["Revision", String(dep.revision)],
   ];
   const tabs: ReadonlyArray<readonly ["replicas" | "decisions" | "config", string]> = [
     ["replicas", `Replicas (${replicas.length - terminatedCount})`],
-    ["decisions", `Audit Decisions (${decisions.length})`],
-    ["config", `eLarge & OS Flags (${envEntries.length})`],
+    ["decisions", `Audit decisions (${decisions.length})`],
+    ["config", `eLarge config and environment (${envEntries.length})`],
   ];
   const replicaCols = S.cols<T.InferenceReplicaRecord>([
     [
@@ -429,57 +393,56 @@ function DeploymentView(
         const id = rep.replica_id;
         const shortId = id.length > 22 ? `${id.slice(0, 12)}…${id.slice(-6)}` : id;
         return (
-          <>
-            {S.uiBtn(null, shortId, () => p.onOpenWorkload(id), "text", { cls: "monospace", title: id })}
-            {rep.is_surge && <span className="inf-surge-tag">surge</span>}
-          </>
+          <span className="ei-cell-stack">
+            {S.uiBtn(null, shortId, () => p.onOpenWorkload(id), "text", { cls: "mono", title: id })}
+            {rep.is_surge && <span className="ei-sub">Surge replica</span>}
+          </span>
         );
       },
     ],
     ["state", "State", (rep) => S.badge(rep.state, REPLICA_META[rep.state][0])],
     [
       "zone",
-      "Zone / Endpoint",
+      "Zone",
       (rep) => (
-        <>
-          <div>{rep.zone ?? "—"}</div>
-          <small className="muted">{rep.endpoint_url ?? "pending endpoint"}</small>
-        </>
+        <span className="ei-cell-stack">
+          <span>{rep.zone ?? "-"}</span>
+          <span className="ei-sub mono">{rep.endpoint_url ?? "No endpoint yet"}</span>
+        </span>
       ),
-      "monospace",
     ],
-    ["active", "Active", ({ telemetry: tm }) => `${tm.running_requests} / ${tm.waiting_requests}`, "monospace tabular"],
+    ["active", "Running / queued", ({ telemetry: tm }) => `${tm.running_requests} / ${tm.waiting_requests}`, "tabular"],
     [
       "cache",
       "Cache",
       ({ telemetry: tm }) => (
-        <>
-          <div>{S.pct(tm.engine_cache_hit_rate)} hit</div>
-          <small className="muted">KV {S.pct(tm.kv_cache_utilization)}</small>
-        </>
+        <span className="ei-cell-stack tabular">
+          <span>{S.pct(tm.engine_cache_hit_rate)} hit</span>
+          <span className="ei-sub">KV {S.pct(tm.kv_cache_utilization)}</span>
+        </span>
       ),
-      "monospace tabular",
     ],
     [
       "tps",
       "Tok/s",
-      ({ telemetry: tm }) => (tm.tokens_per_second != null ? tm.tokens_per_second.toFixed(1) : "—"),
-      "monospace tabular",
+      ({ telemetry: tm }) => (tm.tokens_per_second != null ? tm.tokens_per_second.toFixed(1) : "-"),
+      "numeric",
     ],
     [
       "notice",
-      "Status / Notice",
+      "Notice",
       (rep) => {
         const n = rep.interruption_notice;
         return n ? (
-          <div className="inf-warn-cell">
-            {S.ico(Ic.AlertTriangle)}
+          <span className="ei-cell-stack ei-warn">
             <span>
-              {n.kind}
+              {S.ico(Ic.AlertTriangle)} {n.kind}
               {n.notice_window_s != null ? ` (${n.notice_window_s}s)` : ""}
             </span>
-            {rep.replaced_by_replica_id && <small className="muted monospace">→ {rep.replaced_by_replica_id}</small>}
-          </div>
+            {rep.replaced_by_replica_id && (
+              <span className="ei-sub mono">Replaced by {rep.replaced_by_replica_id}</span>
+            )}
+          </span>
         ) : (
           S.DASH
         );
@@ -487,24 +450,24 @@ function DeploymentView(
     ],
     direct && [
       "action",
-      "Action",
+      <span className="sr-only">Actions</span>,
       (rep) =>
         !["draining", "replacing", "terminated"].includes(rep.state)
           ? S.uiBtn(
               null,
-              "Drain & Replace",
+              "Drain and replace",
               () =>
                 exec(
                   `drain:${rep.replica_id}`,
                   () => p.onDrainReplica(dep.id, rep.replica_id, "operator requested drain & replace from dashboard"),
                   `Draining and replacing replica ${rep.replica_id}`,
-                  "Unable to drain replica",
+                  "Could not drain the replica",
                 ),
-              "secondary",
+              "sm",
               st.busyKey === `drain:${rep.replica_id}`,
             )
           : S.DASH,
-      "nowrap",
+      "ei-col-actions",
     ],
   ]);
   const scaleFld = (k: "desired" | "min" | "max", label: string, min = 0) =>
@@ -513,162 +476,169 @@ function DeploymentView(
       min,
       max: 256,
     });
+  const tableOpts = { cls: "ei-table", rawCls: true, wrapCls: "ei-table-wrap" };
 
   return (
-    <div className="page-stack">
-      <section className="panel inf-detail-header">
-        <div className="inf-detail-title-row">
-          <div className="inf-detail-left">
-            <div className="inf-breadcrumb">
-              {S.uiBtn(Ic.ArrowLeft, "Inference", p.onBack, "text")}
-              <span className="inf-spec-sep" aria-hidden="true">
-                /
-              </span>
-              <span className="monospace">{dep.slug}</span>
-              <span className="inf-spec-sep" aria-hidden="true">
-                ·
-              </span>
-              <span className="monospace">
-                {dep.org_id}/{dep.project_id}
-              </span>
-            </div>
-            <div className="inf-detail-heading">
-              <h2>{dep.name}</h2>
-              {S.badge(dep.state, DEPLOY_TONE[dep.state] ?? "cancelled")}
-            </div>
-            <div className="inf-detail-sub monospace">
-              {ep.model} · {ep.engine} · {cp.shape} {cp.capacity_class}
-              {cp.spot_strict ? " strict" : ""}
-              {cp.zones.length > 0 ? ` · ${cp.zones.join(", ")}` : ""} · rev {dep.revision}
-            </div>
+    <div className="page-stack ei-page">
+      <header className="ei-detail-head">
+        {S.uiBtn(Ic.ArrowLeft, "Inference", p.onBack, "text", { aria: "Back to inference" })}
+        <div className="ei-detail-title">
+          <div className="ei-title-row">
+            <h1>{dep.name}</h1>
+            {S.badge(dep.state, DEPLOY_TONE[dep.state] ?? "cancelled", true)}
           </div>
-          <div className="inf-topbar-actions">
-            {S.uiBtn(Ic.Terminal, "Playground", () => patchSt({ modal: "playground" }), "primary")}
-            {canManage && dep.reviewed_hourly_limit != null && dep.id === p.deploymentId && p.approvalAccess && (
-              <InferenceLifecycleApproval access={p.approvalAccess} detail={detail} />
-            )}
-            {direct && (
-              <>
-                {S.uiBtn(Ic.SlidersHorizontal, "Scale", () =>
-                  patchSt({
-                    modal: {
-                      desired: String(dep.desired_replicas),
-                      min: String(ap.min_replicas),
-                      max: String(ap.max_replicas),
+          <Pairs
+            inline
+            items={[
+              ["Model", <span className="mono">{ep.served_model_name || ep.model}</span>],
+              ["Shape", `${cp.shape}, ${capLabel}`],
+              ["Scope", `${dep.org_id}/${dep.project_id}`],
+              ["Owner", dep.owner],
+            ]}
+          />
+        </div>
+        <div className="ei-actions">
+          {direct && (
+            <>
+              {S.uiBtn(Ic.Trash2, "Delete", () => openConfirm("delete"), "danger")}
+              {S.uiBtn(Ic.Pencil, "Edit", () => {
+                void p
+                  .loadShapes()
+                  .then(setSt("shapes"))
+                  .catch(() => {});
+                patchSt({ modal: "edit" });
+              })}
+              {S.uiBtn(
+                dep.state === "paused" ? Ic.Play : Ic.Pause,
+                dep.state === "paused" ? "Resume" : "Pause",
+                () =>
+                  exec(
+                    "pause",
+                    () => (dep.state === "paused" ? p.onResume(dep.id) : p.onPause(dep.id)),
+                    `${dep.state === "paused" ? "Resumed" : "Paused"} ${dep.slug}`,
+                    "Could not change the pause state",
+                  ),
+                "secondary",
+                st.busyKey === "pause",
+              )}
+              {S.uiBtn(Ic.SlidersHorizontal, "Scale", () =>
+                patchSt({
+                  modal: {
+                    desired: String(dep.desired_replicas),
+                    min: String(ap.min_replicas),
+                    max: String(ap.max_replicas),
+                  },
+                }),
+              )}
+            </>
+          )}
+          {canManage && dep.reviewed_hourly_limit != null && dep.id === p.deploymentId && p.approvalAccess && (
+            <InferenceLifecycleApproval access={p.approvalAccess} detail={detail} />
+          )}
+          {S.uiBtn(Ic.Terminal, "Open playground", () => patchSt({ modal: "playground" }), "primary")}
+        </div>
+      </header>
+      {S.errCard(error, "Inference deployment error")}
+      {st.rotated && <S.CopyOnce label="New API key" value={st.rotated} />}
+
+      <section className="panel ei-panel ei-access" aria-label="Endpoints and API key">
+        <div className="ei-access-row">
+          <span className="ei-k">Unified router</span>
+          <CopyValue
+            value={unifiedUrl}
+            notify="Copied the unified router URL"
+            onNotify={p.onNotify}
+            testId="unified-endpoint-url"
+          />
+          <span className="ei-sub">OpenAI and Anthropic compatible</span>
+        </div>
+        <div className="ei-access-row">
+          <span className="ei-k">This deployment</span>
+          <CopyValue value={scopedUrl} notify="Copied the deployment URL" onNotify={p.onNotify} />
+        </div>
+        <div className="ei-access-row">
+          <span className="ei-k">API key</span>
+          <code className="mono" data-testid="api-key-display">
+            {st.revealed ?? dep.api_key_prefix}
+          </code>
+          {canManage && (
+            <span className="ei-actions">
+              {S.uiBtn(
+                Ic.Eye,
+                st.revealed ? "Refresh" : "Reveal",
+                () =>
+                  exec(
+                    "reveal",
+                    async () => {
+                      const { api_key } = await p.onRevealKey(dep.id);
+                      if (active.current) patchSt({ revealed: api_key });
                     },
-                  }),
-                )}
-                {S.uiBtn(
-                  dep.state === "paused" ? Ic.Play : Ic.Pause,
-                  dep.state === "paused" ? "Resume" : "Pause",
-                  () =>
-                    exec(
-                      "pause",
-                      () => (dep.state === "paused" ? p.onResume(dep.id) : p.onPause(dep.id)),
-                      `${dep.state === "paused" ? "Resumed" : "Paused"} ${dep.slug}`,
-                      "Unable to toggle pause state",
-                    ),
-                  "secondary",
-                  st.busyKey === "pause",
-                )}
-                {S.uiBtn(Ic.Pencil, "Edit", () => {
-                  void p
-                    .loadShapes()
-                    .then(setSt("shapes"))
-                    .catch(() => {});
-                  patchSt({ modal: "edit" });
-                })}
-                {S.uiBtn(Ic.Trash2, "Delete", () => openConfirm("delete"), "danger")}
-              </>
-            )}
-          </div>
+                    "API key revealed. The reveal is recorded in the audit log.",
+                    "Could not reveal the API key",
+                    false,
+                  ),
+                "text",
+                st.busyKey === "reveal",
+              )}
+              {st.revealed && S.uiBtn(Ic.Copy, "Copy", () => copy("apikey", st.revealed!, "Copied API key"), "text")}
+              {S.uiBtn(Ic.RefreshCw, "Rotate", () => openConfirm("rotate"), "text")}
+            </span>
+          )}
+          <span className="ei-sub">Rotated {formatDateTime(dep.api_key_rotated_at)}</span>
         </div>
       </section>
-      {S.errCard(error, "Inference fleet error")}
-      {st.rotated && <S.CopyOnce label="New Shared API Key" value={st.rotated} />}
-      <section className="panel inf-endpoint-banner">
-        <div className="inf-endpoint-col">
-          <div className="inf-field-label">Unified Router (OpenAI &amp; Anthropic)</div>
-          <div className="inf-copy-row">
-            <code className="monospace" data-testid="unified-endpoint-url">
-              {unifiedUrl}
-            </code>
-            {S.uiBtn(
-              Ic.Copy,
-              copiedId === "unified" ? "Copied" : "Copy",
-              () => copy("unified", unifiedUrl, "Copied unified endpoint"),
-              "text",
-            )}
-          </div>
-          <div className="inf-copy-row inf-copy-sub">
-            <span className="monospace">Scoped: {scopedUrl}</span>
-            {S.uiBtn(Ic.Copy, "Copy", () => copy("scoped", scopedUrl, "Copied scoped endpoint"), "text")}
-          </div>
-        </div>
-        <div className="inf-endpoint-col">
-          <div className="inf-field-label">{S.ico(Ic.KeyRound, 11)} Shared Fleet API Key</div>
-          <div className="inf-copy-row">
-            <code className="monospace" data-testid="api-key-display">
-              {st.revealed ?? dep.api_key_prefix}
-            </code>
-            {canManage && (
-              <>
-                {S.uiBtn(
-                  Ic.Eye,
-                  st.revealed ? "Refresh" : "Reveal",
-                  () =>
-                    exec(
-                      "reveal",
-                      async () => {
-                        const { api_key } = await p.onRevealKey(dep.id);
-                        if (active.current) patchSt({ revealed: api_key });
-                      },
-                      "API key revealed (logged in audit trail)",
-                      "Unable to reveal deployment API key",
-                      false,
-                    ),
-                  "text",
-                  st.busyKey === "reveal",
-                )}
-                {st.revealed && S.uiBtn(Ic.Copy, "Copy", () => copy("apikey", st.revealed!, "Copied API key"), "text")}
-                {S.uiBtn(Ic.RefreshCw, "Rotate", () => openConfirm("rotate"), "text")}
-              </>
-            )}
-          </div>
-          <div className="inf-copy-sub">Rotated {formatDateTime(dep.api_key_rotated_at)}</div>
-        </div>
-      </section>
-      {S.statGrid(kpiRows, "metric-grid", "Deployment telemetry summary")}
-      <S.RegionPanel
-        testId="inference-telemetry-history"
-        title="Live Telemetry History"
-        subtitle={`Hover any chart for exact timestamped values (${telemetry.length} rolling samples · 5s refresh)`}
-      >
-        <div className="inf-charts-grid">
-          {sparkSpecs.map((spec) => (
-            <TelemetrySparkCard key={spec[0]} spec={spec} points={telemetry} />
-          ))}
-        </div>
-      </S.RegionPanel>
-      <S.RegionPanel
-        testId="inference-specs-section"
-        title="Deployment Specs & Policies"
-        subtitle={`${dep.org_id}/${dep.project_id} · rev ${dep.revision}`}
-      >
-        <dl className="inf-specs-grid">
-          {specCells.map(([label, val, meta, metaCls, metaTitle]) => (
-            <div key={label} className="inf-spec-cell">
-              <dt>{label}</dt>
-              <dd className="monospace">{val}</dd>
-              <span className={metaCls ?? "inf-spec-meta"} title={metaTitle}>
-                {meta}
-              </span>
-            </div>
-          ))}
-        </dl>
-      </S.RegionPanel>
+
       <S.Panel
-        className="data-panel"
+        className="ei-panel"
+        testId="inference-telemetry-history"
+        title="Live telemetry"
+        subtitle={`${S.plural(telemetry.length, "sample")}, refreshed every 5 seconds. Hover a chart for exact values.`}
+      >
+        <div className="ei-panel-strip ei-kpis" aria-label="Deployment telemetry summary">
+          <div data-testid="kpi-replicas">
+            <Pairs
+              inline
+              items={[
+                ["Ready replicas", `${sm.ready_replicas} / ${dep.desired_replicas}`],
+                ["Range", `min ${ap.min_replicas}, max ${ap.max_replicas}`],
+                booting > 0 && ["Starting", String(booting)],
+                sm.preemption_warn_replicas > 0 && [
+                  "Preemption warnings",
+                  <span className="ei-warn">{sm.preemption_warn_replicas}</span>,
+                ],
+                sm.draining_replicas > 0 && ["Draining", String(sm.draining_replicas)],
+              ]}
+            />
+          </div>
+          <Pairs
+            inline
+            items={[
+              ["Throughput", `${sm.total_tokens_per_second.toFixed(1)} tok/s`],
+              ["Running / queued", `${sm.total_running_requests} / ${sm.total_waiting_requests}`],
+              ["Prefix cache hit", S.pct(sm.mean_prefix_hit_rate)],
+              sm.mean_ttft_ms != null && ["Mean TTFT", `${Math.round(sm.mean_ttft_ms)} ms`],
+              [
+                "Mean KV cache",
+                <span
+                  className={
+                    sm.mean_kv_utilization != null && sm.mean_kv_utilization >= rp.kv_soft_limit ? "ei-warn" : undefined
+                  }
+                >
+                  {S.pct(sm.mean_kv_utilization)} of {S.pct(rp.kv_soft_limit)} soft limit
+                </span>,
+              ],
+            ]}
+          />
+        </div>
+        <div className="ei-charts">
+          {sparkSpecs.map((spec) => (
+            <TelemetryChart key={spec[0]} spec={spec} points={telemetry} />
+          ))}
+        </div>
+      </S.Panel>
+
+      <S.Panel
+        className="ei-panel ei-tabs-panel"
         title={S.segmented("Deployment sections", st.tab, setSt("tab"), tabs)}
         actions={
           st.tab === "replicas" &&
@@ -682,59 +652,59 @@ function DeploymentView(
         }
       >
         {st.tab === "replicas" ? (
-          S.table(
-            visibleReplicas,
-            replicaCols,
-            (rep) => rep.replica_id,
-            "No active replicas provisioned yet",
-            dep.state === "scaled_to_zero"
-              ? "This fleet is scaled to zero and will wake automatically on the first request."
-              : "Eyvan's inference controller is provisioning Spot replicas across your configured zones.",
-            "data-table",
-            (rep) => `replica-row-${rep.replica_id}`,
-          )
+          S.tbl(visibleReplicas, replicaCols, (rep) => rep.replica_id, {
+            ...tableOpts,
+            rowTestId: (rep) => `replica-row-${rep.replica_id}`,
+            empty: [
+              "No replicas yet",
+              dep.state === "scaled_to_zero"
+                ? "This deployment is scaled to zero. It starts a replica on the first request."
+                : "Eyvan is provisioning replicas across the configured zones.",
+            ],
+          })
         ) : st.tab === "decisions" ? (
-          S.table(
-            decisions,
-            DECISION_COLS,
-            (d) => String(d.sequence),
-            "No scaling or preemption decisions yet",
-            "Every scale-out, scale-in, scale-to-zero, proactive preemption replacement, and drain decision is recorded here.",
-          )
+          S.tbl(decisions, DECISION_COLS, (d) => String(d.sequence), {
+            ...tableOpts,
+            empty: [
+              "No scaling or preemption decisions yet",
+              "Scale-outs, scale-ins, preemption replacements and drains are recorded here.",
+            ],
+          })
         ) : (
-          <div className="page-stack">
-            <div className="inf-fieldset">
-              <div className="inf-field-label">Compilation Cache &amp; OS Environment Flags</div>
-              <small className="muted">
-                Compilation Cache URI:{" "}
-                <code className="mono">{ep.compilation_cache_uri ?? "(none — uses env or EasyDeL auto-cache)"}</code>
-                {ep.workflow_id && (
-                  <>
-                    {" · Linked Workflow: "}
-                    <code className="mono">
-                      {ep.workflow_id}
-                      {ep.workflow_version ? `@v${ep.workflow_version}` : ""}
-                    </code>
-                  </>
-                )}
-              </small>
-              {envEntries.length === 0 ? (
-                <p className="muted">
-                  No custom OS environment flags configured. Click Edit to add JAX/eJKernel CC or XLA flags.
-                </p>
-              ) : (
-                S.table(envEntries, ENV_COLS, ([k]) => k)
-              )}
-            </div>
+          <div className="ei-config">
+            <Pairs
+              inline
+              items={[
+                ["Compilation cache", <span className="mono">{ep.compilation_cache_uri ?? "Automatic"}</span>],
+                ep.workflow_id && [
+                  "Linked workflow",
+                  <span className="mono">
+                    {ep.workflow_id}
+                    {ep.workflow_version ? `@v${ep.workflow_version}` : ""}
+                  </span>,
+                ],
+              ]}
+            />
+            <h3 className="ei-subhead">Environment variables</h3>
+            {envEntries.length === 0 ? (
+              <p className="ei-note">No environment variables set. Use Edit to add JAX, eJKernel or XLA flags.</p>
+            ) : (
+              S.tbl(envEntries, ENV_COLS, ([k]) => k, tableOpts)
+            )}
             {ep.elarge_config && (
-              <div className="inf-fieldset">
-                <div className="inf-field-label">EasyDeL eLarge Config (YAML)</div>
-                <pre className="inf-code-block">{serializeYaml(ep.elarge_config)}</pre>
-              </div>
+              <>
+                <h3 className="ei-subhead">EasyDeL eLarge config (YAML)</h3>
+                <pre className="ei-code mono">{serializeYaml(ep.elarge_config)}</pre>
+              </>
             )}
           </div>
         )}
       </S.Panel>
+
+      <S.Panel className="ei-panel" testId="inference-specs-section" title="Deployment specs">
+        <Pairs cls="ei-spec-grid" items={specItems} />
+      </S.Panel>
+
       <S.ModalShell
         open={scaleForm !== null}
         title={`Scale ${dep.slug}`}
@@ -745,22 +715,22 @@ function DeploymentView(
         footer={
           <>
             {S.uiBtn(null, "Cancel", () => patchSt({ modal: null }))}
-            {S.uiBtn(null, "Apply Scale", submitScale, "primary", st.busyKey === "scale")}
+            {S.uiBtn(null, "Apply scale", submitScale, "primary", st.busyKey === "scale")}
           </>
         }
       >
         {scaleForm && (
           <form
-            className="inf-form"
+            className="ei-form"
             onSubmit={(e) => {
               e.preventDefault();
               submitScale();
             }}
           >
-            {scaleFld("desired", "Desired Replicas")}
-            <div className="inf-grid-2">
-              {scaleFld("min", "Min Replicas")}
-              {scaleFld("max", "Max Replicas", 1)}
+            {scaleFld("desired", "Desired replicas")}
+            <div className="ei-pair-row">
+              {scaleFld("min", "Minimum replicas")}
+              {scaleFld("max", "Maximum replicas", 1)}
             </div>
           </form>
         )}
@@ -788,10 +758,10 @@ function DeploymentView(
         title={isDelete ? `Delete ${dep.slug}` : `Rotate API key for ${dep.slug}`}
         consequence={
           isDelete
-            ? `This cancels all active replicas and permanently deletes managed inference deployment "${dep.slug}".`
-            : "The previous shared API key stops authenticating immediately at /inference/v1. New replicas receive the rotated key automatically."
+            ? `This stops every replica and permanently deletes the deployment "${dep.slug}".`
+            : "The current key stops working at /inference/v1 immediately. New replicas get the new key automatically."
         }
-        confirmLabel={isDelete ? "Delete Fleet" : "Rotate Shared Key"}
+        confirmLabel={isDelete ? "Delete deployment" : "Rotate key"}
         confirmPhrase={isDelete ? dep.slug : undefined}
         busy={st.busyKey === st.modal}
         error={confirmAct.error}

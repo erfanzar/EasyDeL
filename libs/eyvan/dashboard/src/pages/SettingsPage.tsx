@@ -85,7 +85,11 @@ export function SettingsPage(p: SettingsPageProps) {
         />,
       ],
       canManageFleet &&
-        client.getStorageStatus && ["settings-storage", "Storage & tracking", <StorageTrackingSettings {...shared} />],
+        client.getStorageStatus && [
+          "settings-storage",
+          "Storage and tracking",
+          <StorageTrackingSettings {...shared} />,
+        ],
       canManageFleet && [
         "settings-assistant",
         "Assistant providers",
@@ -94,53 +98,58 @@ export function SettingsPage(p: SettingsPageProps) {
       canManageFleet &&
         (client.listWebhooks || client.listProjects || client.listRoleGrants) && [
           "settings-governance",
-          "Governance & webhooks",
+          "Governance and webhooks",
           <GovernanceSettingsCard {...shared} />,
         ],
-      teamMode && ["settings-team", "Team & tokens", <UsersPage {...shared} canAdminister={canManageFleet} />],
+      teamMode && ["settings-team", "Team and tokens", <UsersPage {...shared} canAdminister={canManageFleet} />],
     ] as Array<false | undefined | [string, string, ReactNode]>
   ).filter((x): x is [string, string, ReactNode] => Boolean(x));
 
   const clear = () => setNotice(null);
 
   return (
-    <div className="page-stack">
+    <div className={S.cx("settings-layout", sections.length > 1 && "settings-layout-nav")}>
       {sections.length > 1 && (
-        <nav className="settings-jump-nav" aria-label="Settings sections">
+        <nav className="settings-nav" aria-label="Settings sections">
           {sections.map(([id, label]) =>
             S.uiBtn(
               null,
               label,
               () => document.getElementById(id)?.scrollIntoView?.({ behavior: "smooth", block: "start" }),
               "ghost",
-              { key: id },
+              { key: id, cls: "settings-nav-item" },
             ),
           )}
         </nav>
       )}
-      {notice &&
-        (notice.tone === "ok" ? (
-          <div className="inline-notice" role="status">
-            {S.ico(Ic.CheckCircle2, 15)}
-            <span>{notice.text}</span>
-            {S.uiBtn(Ic.X, null, clear, "icon-sm", { aria: "Dismiss notice" })}
+      <div className="settings-main">
+        {notice &&
+          (notice.tone === "ok" ? (
+            <div className="inline-notice" role="status">
+              {S.ico(Ic.CheckCircle2, 15)}
+              <span>{notice.text}</span>
+              {S.uiBtn(Ic.X, null, clear, "icon-sm", { aria: "Dismiss notice" })}
+            </div>
+          ) : (
+            <ErrorCard
+              compact
+              title="Provider sign-in failed"
+              error={notice.text}
+              summary={notice.text}
+              onDismiss={clear}
+              onCopied={onNotify}
+            />
+          ))}
+        {sections.map(([id, label, node]) => (
+          <div key={id} id={id} className="settings-section settings-section-anchor">
+            {id !== "settings-assistant" && <h2 className="settings-section-title">{label}</h2>}
+            {node}
           </div>
-        ) : (
-          <ErrorCard
-            compact
-            title="Provider sign-in failed"
-            error={notice.text}
-            summary={notice.text}
-            onDismiss={clear}
-            onCopied={onNotify}
-          />
         ))}
-      {sections.map(([id, , node]) => (
-        <div key={id} id={id} className="settings-section-anchor">
-          {node}
-        </div>
-      ))}
-      {!sections.length && <p className="panel-note">Nothing here is configurable with your role.</p>}
+        {!sections.length && (
+          <p className="panel-note">Nothing here is configurable with your role. Ask a fleet admin for access.</p>
+        )}
+      </div>
     </div>
   );
 }

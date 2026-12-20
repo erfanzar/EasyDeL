@@ -66,11 +66,11 @@ export interface AssistantDockProps {
 
 export const ACTIVE_CONVERSATION_KEY = "eyvan.assistant.active-conversation";
 export const SELECTION_KEY = "eyvan.assistant.selection";
-export const STARTERS = [
-  "How much TPU do I need to SFT an 8B model?",
-  "Why is my job pending?",
-  "What's my quota?",
-  "Which fleets can I use right now?",
+export const STARTERS = ["Why is my job pending?", "What's my quota?", "How much TPU do I need to SFT an 8B model?"];
+const CAPABILITIES: Array<[Ic.LucideIcon, string]> = [
+  [Ic.Hourglass, "Explains why a job is pending, slow or failed"],
+  [Ic.Gauge, "Checks quota, budgets and free capacity across fleets"],
+  [Ic.SquarePen, "Drafts workloads that run only after you confirm them"],
 ];
 
 type DraftStatus = "pending" | "confirming" | "submitting" | "submitted" | "dismissed";
@@ -229,9 +229,6 @@ function ModelPicker({
         }
       >
         <span className="dock-picker-provider">{current.provider.name}</span>
-        <span className="dock-picker-sep" aria-hidden="true">
-          ·
-        </span>
         <span className="dock-picker-model">{current.model}</span>
         {U.ico(Ic.ChevronDown, 12)}
       </button>
@@ -308,7 +305,11 @@ function DraftCard({
     >
       <div className="dock-card-title">
         <strong>{draft.spec.name}</strong>
-        <span className="dock-card-meta">draft · {where}</span>
+        <span className="dock-card-meta">
+          <span>
+            Draft for <code>{where}</code>
+          </span>
+        </span>
       </div>
       <details className="dock-card-spec">
         <summary>Specification</summary>
@@ -393,8 +394,15 @@ function RequestsPanel({
             <span className={`dock-state dock-state-${item.state}`}>{item.state}</span>
           </div>
           <span className="dock-card-meta">
-            {item.kind} · from {item.subject}
-            {typeof item.details?.held_workload_id === "string" ? ` · workload ${item.details.held_workload_id}` : ""}
+            <span>{item.kind}</span>
+            <span>
+              From <code>{item.subject}</code>
+            </span>
+            {typeof item.details?.held_workload_id === "string" && (
+              <span>
+                Workload <code>{item.details.held_workload_id}</code>
+              </span>
+            )}
           </span>
           {item.state === "open" && typeof item.details?.held_workload_id === "string" && (
             <p className="dock-hint">Declining or withdrawing this request cancels the held workload.</p>
@@ -447,7 +455,9 @@ export function AssistantDock({
     input: "",
     busy: false,
     error: null as string | null,
+    title: null as string | null,
   });
+  const hintId = useId();
 
   const abortRef = useRef<AbortController | null>(null),
     answerRef = useRef<string | null>(null),
@@ -497,6 +507,7 @@ export function AssistantDock({
         const conv = await client.getAssistantConversation(id, ctrl.signal);
         if (ctrl.signal.aborted) return;
         setItems(itemsFromConversation(conv));
+        patch({ title: conv.title || null });
         chooseConversation(conv.id);
       } catch (err) {
         if (ctrl.signal.aborted) return;
@@ -587,6 +598,7 @@ export function AssistantDock({
       if (ctrl.signal.aborted) return;
       if (ev.type === "start") {
         if (ev.conversation_id) chooseConversation(ev.conversation_id);
+        if (ev.title) patch({ title: ev.title });
         return updateAnswer((a) => applyStreamEvent(a, ev));
       }
       if (ev.type === "draft") {
@@ -669,7 +681,7 @@ export function AssistantDock({
     loadRef.current = null;
     setItems([]);
     chooseConversation(null);
-    patch({ restoring: false, error: null });
+    patch({ restoring: false, error: null, title: null });
   };
 
   const updateDraft = (id: string, dp: Partial<Extract<ChatItem, { kind: "draft" }>>) =>
@@ -708,7 +720,8 @@ export function AssistantDock({
 
   const loading = providers === null,
     unconfigured = !loading && available.length === 0,
-    showingHistory = st.view === "history" && st.tab === "chat";
+    showingHistory = st.view === "history" && st.tab === "chat",
+    chatTitle = st.title?.trim() || (items.length ? "Untitled chat" : "New conversation");
 
   return (
     <aside
@@ -743,40 +756,45 @@ export function AssistantDock({
         }}
       />
       <header className="dock-header">
-        <span className="dock-title">
-          {U.ico(Ic.Sparkles, 14)}
-          <span>Assistant</span>
-        </span>
-        {current && (
-          <ModelPicker
-            providers={available}
-            current={current}
-            onChoose={(c) => {
-              setSelection(c);
-              safeStore(() => globalThis.localStorage?.setItem(SELECTION_KEY, JSON.stringify(c)), undefined);
-            }}
-          />
-        )}
-        <span className="dock-header-actions">
-          {U.btn(null, () => patch({ tab: "chat", view: showingHistory ? "chat" : "history" }), {
-            v: "i",
-            cls: showingHistory ? "icon-button-active" : undefined,
-            icon: Ic.History,
-            size: 15,
-            tip: "Chat history",
-            pressed: showingHistory,
-          })}
-          {U.btn(
-            null,
-            () => {
-              resetConversation();
-              patch({ input: "", tab: "chat", view: "chat" });
-              textareaRef.current?.focus();
-            },
-            { v: "i", icon: Ic.MessageSquarePlus, size: 15, tip: "New chat" },
+        <div className="dock-header-row">
+          <h2 className="dock-title">Assistant</h2>
+          <span className="dock-header-actions">
+            {U.btn(
+              "New chat",
+              () => {
+                resetConversation();
+                patch({ input: "", tab: "chat", view: "chat" });
+                textareaRef.current?.focus();
+              },
+              { v: "g", cls: "dock-action", icon: Ic.SquarePen, size: 14, title: "Start a new chat" },
+            )}
+            {U.btn(null, close, { v: "i", icon: Ic.X, size: 16, aria: "Close assistant", title: "Close (Esc)" })}
+          </span>
+        </div>
+        <div className="dock-header-row dock-header-tools">
+          <button
+            type="button"
+            className="dock-conv-button"
+            aria-label="Chat history"
+            aria-pressed={showingHistory}
+            title={showingHistory ? "Back to the conversation" : `${chatTitle}: open saved chats`}
+            onClick={() => patch({ tab: "chat", view: showingHistory ? "chat" : "history" })}
+          >
+            {U.ico(Ic.History, 14)}
+            <span className="dock-conv-title">{showingHistory ? "Saved chats" : chatTitle}</span>
+            {U.ico(showingHistory ? Ic.ChevronUp : Ic.ChevronDown, 12)}
+          </button>
+          {current && (
+            <ModelPicker
+              providers={available}
+              current={current}
+              onChoose={(c) => {
+                setSelection(c);
+                safeStore(() => globalThis.localStorage?.setItem(SELECTION_KEY, JSON.stringify(c)), undefined);
+              }}
+            />
           )}
-          {U.btn(null, close, { v: "i", icon: Ic.X, size: 15, aria: "Close assistant", title: "Close (Esc)" })}
-        </span>
+        </div>
       </header>
       {teamMode &&
         U.segTabs("Assistant views", st.tab, (tab) => patch({ tab }), DOCK_TABS, "tabs dock-tabs", "tab-active")}
@@ -794,34 +812,58 @@ export function AssistantDock({
             void openConversation(id);
           }}
           onDeleted={(id) => id === conversationRef.current && resetConversation()}
+          onRenamed={(id, title) => id === conversationRef.current && patch({ title })}
         />
       ) : (
         <>
           <div className="dock-log" role="log" aria-label="Conversation" ref={logRef}>
             {loading && <p className="dock-hint">Checking whether this plane runs an assistant…</p>}
             {unconfigured && (
-              <div className="dock-empty dock-empty-setup">
-                {U.ico(Ic.Sparkles, 20)}
-                <strong>No assistant provider is configured yet.</strong>
-                {providersError && <span className="dock-hint">{providersError}</span>}
-                {canAdminister ? (
-                  onOpenSettings && U.pb("Set up a provider", onOpenSettings)
-                ) : (
-                  <span>Ask a fleet admin to add one.</span>
-                )}
+              <div className="dock-intro">
+                <h3 className="dock-intro-title">No assistant provider is configured yet.</h3>
+                <p className="dock-intro-text">
+                  Once a model provider is connected, the assistant answers questions about this fleet from live plane
+                  data, using your permissions.
+                </p>
+                <ul className="dock-capabilities">
+                  {CAPABILITIES.map(([icon, text]) => (
+                    <li key={text}>
+                      {U.ico(icon, 14)}
+                      <span>{text}</span>
+                    </li>
+                  ))}
+                </ul>
+                {providersError && <p className="dock-hint">{providersError}</p>}
+                <div className="dock-intro-next">
+                  {canAdminister ? (
+                    onOpenSettings && U.pb("Set up a provider", onOpenSettings, { icon: Ic.Settings })
+                  ) : (
+                    <p className="dock-intro-text">Ask a fleet admin to add one.</p>
+                  )}
+                </div>
               </div>
             )}
             {st.restoring && <p className="dock-hint">Opening chat…</p>}
             {current && items.length === 0 && !st.restoring && (
-              <div className="dock-welcome">
-                {U.ico(Ic.Sparkles, 20)}
-                <strong>Ask about this plane</strong>
-                <span className="dock-hint">
-                  Answers come from this plane&apos;s data with your permissions. It drafts jobs; nothing runs until you
-                  confirm.
-                </span>
+              <div className="dock-intro">
+                <h3 className="dock-intro-title">Ask about this plane</h3>
+                <p className="dock-intro-text">
+                  Answers come from this plane&apos;s live data with your permissions. The assistant can draft jobs, but
+                  nothing runs until you confirm.
+                </p>
+                <span className="dock-intro-label">Try asking</span>
                 <div className="dock-starters" role="group" aria-label="Suggestions">
-                  {STARTERS.map((s) => U.rb(s, () => void send(s), "dock-starter", { key: s }))}
+                  {STARTERS.map((s) =>
+                    U.rb(
+                      <>
+                        <span>{s}</span>
+                        {U.ico(Ic.CornerDownLeft, 14)}
+                      </>,
+                      () => void send(s),
+                      "dock-starter",
+                      { key: s },
+                    ),
+                  )}
                 </div>
               </div>
             )}
@@ -829,7 +871,8 @@ export function AssistantDock({
               if (item.kind === "user") {
                 return (
                   <div key={item.id} className="dock-message dock-message-user">
-                    <div className="dock-bubble">{item.content}</div>
+                    <span className="dock-role">You</span>
+                    <div className="dock-user-text">{item.content}</div>
                   </div>
                 );
               }
@@ -892,8 +935,9 @@ export function AssistantDock({
               <textarea
                 ref={textareaRef}
                 aria-label="Message the assistant"
+                aria-describedby={hintId}
                 rows={1}
-                placeholder="Ask about fleets, quota, sizing…"
+                placeholder="Ask about jobs, quota or capacity"
                 value={st.input}
                 onChange={(e) => patch({ input: e.target.value })}
                 onKeyDown={(e) => {
@@ -903,23 +947,28 @@ export function AssistantDock({
                   }
                 }}
               />
-              {st.busy
-                ? U.rb(null, stop, "dock-send dock-stop", {
-                    icon: Ic.CircleStop,
-                    size: 15,
-                    aria: "Stop generating",
-                    title: "Stop",
-                  })
-                : U.btn(null, undefined, {
-                    v: "r",
-                    type: "submit",
-                    cls: "dock-send",
-                    icon: Ic.ArrowUp,
-                    size: 15,
-                    aria: "Send message",
-                    title: "Send (Enter)",
-                    dis: !st.input.trim(),
-                  })}
+              <div className="dock-composer-bar">
+                <span className="dock-composer-hint" id={hintId}>
+                  <kbd>Enter</kbd> to send, <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line
+                </span>
+                {st.busy
+                  ? U.rb("Stop", stop, "dock-send dock-stop", {
+                      icon: Ic.CircleStop,
+                      size: 14,
+                      aria: "Stop generating",
+                      title: "Stop generating",
+                    })
+                  : U.btn("Send", undefined, {
+                      v: "r",
+                      type: "submit",
+                      cls: "dock-send",
+                      icon: Ic.ArrowUp,
+                      size: 14,
+                      aria: "Send message",
+                      title: "Send (Enter)",
+                      dis: !st.input.trim(),
+                    })}
+              </div>
             </form>
           )}
         </>

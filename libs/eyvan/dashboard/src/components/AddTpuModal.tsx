@@ -221,33 +221,29 @@ export function AddTpuModal({
       </p>
       <U.FormError error={error} />
       {!job && (
-        <>
-          <div className="form-grid form-grid-two">
-            {U.inp(f.advanced ? "TPU name" : "SSH host or IP", f.target, (v) => setField("target", v), {
-              cls: "field field-wide",
-              ph: f.advanced ? "existing-tpu-vm" : "user@203.0.113.20 or 203.0.113.20",
-              required: true,
-              disabled: busy,
-              autoComplete: "off",
-              spellCheck: false,
-            })}
-            {U.inp("Fleet name (optional)", f.fleet, (v) => setField("fleet", v), {
-              cls: "field field-wide",
-              ph: "Chosen automatically when empty",
-              disabled: busy,
-            })}
-          </div>
+        <div className="form-stack">
+          {U.inp(f.advanced ? "TPU name" : "SSH host or IP", f.target, (v) => setField("target", v), {
+            ph: f.advanced ? "existing-tpu-vm" : "user@203.0.113.20 or 203.0.113.20",
+            required: true,
+            disabled: busy,
+            autoComplete: "off",
+            spellCheck: false,
+          })}
+          {U.inp("Fleet name (optional)", f.fleet, (v) => setField("fleet", v), {
+            ph: "Chosen automatically when empty",
+            disabled: busy,
+          })}
           {U.check("Advanced: TPU name + project + zone", f.advanced, (v) => setField("advanced", v), {
             cls: "attachment-advanced",
             disabled: busy,
           })}
           {f.advanced && (
-            <div className="form-grid form-grid-two">
+            <>
               {U.inp("GCP project", f.project, (v) => setField("project", v), { disabled: busy })}
               {U.inp("Zone", f.zone, (v) => setField("zone", v), { ph: "us-east5-a", disabled: busy })}
-            </div>
+            </>
           )}
-        </>
+        </div>
       )}
       {plan && !job && (
         <section className="attachment-preview" aria-label="Attachment preview">

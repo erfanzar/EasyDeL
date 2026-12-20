@@ -1,0 +1,1248 @@
+/* Evaluations and Inference (EvaluationsPage, InferencePage, InferenceDetailPage, inference drawers).
+   Loaded after the shared sheets; every rule here uses ei-* classes or raises specificity with them. */
+
+.ei-page {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Page heading */
+.ei-head,
+.ei-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-5);
+  margin: 0;
+}
+.ei-head-title,
+.ei-detail-title {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.ei-head-sub {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-3);
+}
+.ei-detail-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+}
+.ei-detail-head > .text-button {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+.ei-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+.ei-title-row h1 {
+  margin: 0;
+  font-size: var(--fs-title);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-tight);
+  overflow-wrap: anywhere;
+}
+.ei-access-row code,
+.ei-copy-cell code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-1);
+  font-size: var(--fs-2);
+}
+
+/* Copyable value (D5): mono on a quiet fill, no border, ghost icon-only copy button */
+.ei-copy-value {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+}
+.ei-copy-value > code {
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-1);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-size: var(--fs-2);
+  overflow-wrap: anywhere;
+}
+.ei-copy-value > .ei-copy-icon {
+  flex: none;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+}
+.ei-copy-value > .ei-copy-icon:hover {
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+.panel.ei-copy-list {
+  display: grid;
+}
+.ei-copy-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-5);
+  padding: var(--space-3) var(--space-4);
+  min-width: 0;
+}
+.ei-copy-row + .ei-copy-row {
+  border-top: 1px solid var(--border-subtle);
+}
+.ei-copy-text {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.ei-copy-text h2 {
+  margin: 0;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+.ei-copy-text p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+
+/* Inference first-run region */
+.panel.ei-start {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-3);
+  padding: var(--space-6);
+}
+.panel.ei-start > * {
+  margin: 0;
+}
+.ei-start h2 {
+  font-size: var(--fs-5);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+.ei-start p {
+  max-width: 60ch;
+  color: var(--text-2);
+  font-size: var(--fs-3);
+}
+.ei-start-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-5);
+  min-width: 0;
+}
+.ei-text-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--fs-2);
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.ei-text-link:hover {
+  color: var(--accent-hover);
+}
+
+/* Shared layout helpers */
+.ei-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.ei-k {
+  color: var(--text-2);
+  font-size: var(--fs-2);
+  font-weight: var(--fw-regular);
+}
+.ei-v {
+  margin: 0;
+  color: var(--text-1);
+  font-size: var(--fs-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ei-sub {
+  color: var(--text-2);
+  font-size: var(--fs-1);
+  overflow-wrap: anywhere;
+}
+.ei-note {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+.ei-warn,
+.ei-warn .ei-k {
+  color: var(--warning);
+}
+.ei-title-count {
+  margin-left: var(--space-1);
+  color: var(--text-2);
+  font-weight: var(--fw-regular);
+}
+.ei-subhead {
+  margin: 0;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+.ei-cell-stack {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ei-cell-stack strong {
+  font-weight: var(--fw-medium);
+  color: var(--text-1);
+}
+
+/* Label/value pairs */
+.ei-pairs {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
+  gap: var(--space-3) var(--space-5);
+}
+.ei-pairs .ei-pair {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ei-pairs-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-5);
+}
+.ei-pairs-inline .ei-pair {
+  flex-direction: row;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+.ei-pairs-tight {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-4);
+  font-size: var(--fs-1);
+}
+.ei-pairs-tight .ei-k {
+  font-size: var(--fs-1);
+}
+span.ei-pair {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-1);
+  font-size: var(--fs-2);
+}
+.ei-spec {
+  gap: 2px var(--space-4);
+}
+.ei-spec .ei-k,
+.ei-spec .ei-v {
+  font-size: var(--fs-1);
+}
+
+/* Regions: one border per panel, nothing bordered inside */
+.panel.ei-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--surface-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-3);
+  box-shadow: none;
+  overflow: hidden;
+}
+.panel.ei-panel > .panel-header {
+  border-bottom: 1px solid var(--border-subtle);
+}
+.panel.ei-panel > .panel-header h2 {
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  text-transform: none;
+  letter-spacing: normal;
+}
+.panel.ei-panel > .panel-header p {
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+.panel.ei-panel > .panel-header > .ei-actions {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.panel.ei-panel
+  > :not(.panel-header):not(.ei-table-wrap):not(.ei-step):not(.ei-panel-strip):not(.ei-access-row):not(
+    .ei-copy-row
+  ):not(.ei-tracking):not(.ei-launch) {
+  margin: var(--space-4);
+}
+.panel.ei-panel > .ei-table-wrap:last-child {
+  border-bottom: 0;
+}
+.ei-panel-strip {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ei-inset {
+  margin: 0 var(--space-4) var(--space-4) !important;
+}
+
+/* Tables */
+.ei-table-wrap {
+  overflow-x: auto;
+  min-width: 0;
+}
+.ei-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-2);
+}
+.ei-table th {
+  padding: var(--space-2) var(--space-4);
+  text-align: left;
+  font-size: var(--fs-1);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+  text-transform: none;
+  letter-spacing: normal;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
+}
+.ei-table td {
+  padding: var(--space-3) var(--space-4);
+  vertical-align: top;
+  color: var(--text-1);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ei-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.ei-table .numeric {
+  text-align: right;
+}
+.ei-table tbody tr.clickable-row {
+  cursor: pointer;
+}
+.ei-table tbody tr:hover td {
+  background: var(--surface-2);
+}
+.ei-table tbody tr.ei-row-selected td {
+  background: var(--accent-bg);
+}
+.ei-col-check {
+  width: 1%;
+}
+.ei-col-actions {
+  width: 1%;
+  white-space: nowrap;
+}
+.ei-row-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+.ei-copy-cell {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.ei-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-1);
+  font: inherit;
+  font-weight: var(--fw-medium);
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.ei-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+/* Progress */
+.ei-progress-cell {
+  min-width: 120px;
+}
+.ei-bar {
+  display: block;
+  height: 4px;
+  width: 100%;
+  max-width: 180px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-3);
+  overflow: hidden;
+}
+.ei-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.ei-bar-done > span {
+  background: var(--success);
+}
+.ei-score {
+  font-size: var(--fs-4);
+}
+
+/* Evaluation setup flow */
+.ei-step {
+  container-type: inline-size;
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+.ei-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+.ei-step-head h3 {
+  margin: 0;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+}
+.ei-step-summary {
+  flex: 1 1 160px;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-2);
+  overflow-wrap: anywhere;
+}
+.ei-step-num {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border-radius: var(--radius-pill);
+  background: var(--surface-3);
+  color: var(--text-1);
+  font-size: var(--fs-1);
+  font-weight: var(--fw-semibold);
+}
+.ei-step-num-done {
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+.ei-step-body {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  padding-left: calc(22px + var(--space-3));
+}
+.ei-page .field > label > span,
+.ei-form .field > label > span,
+.ei-form .field > span {
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+/* Source choice list (one quiet list, no cards) */
+.ei-choice-list {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.ei-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-1) var(--space-3);
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-2);
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ei-choice:hover {
+  background: var(--surface-2);
+}
+.ei-choice-on,
+.ei-choice-on:hover {
+  background: var(--accent-bg);
+}
+.ei-choice > .ei-spec {
+  grid-column: 2;
+}
+.ei-choice-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  min-width: 0;
+}
+.ei-radio {
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+}
+.ei-choice-on .ei-radio {
+  border: 4px solid var(--accent);
+}
+
+/* Suites, options, chips */
+.ei-selected,
+.ei-option-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+/* Pill groups follow the form rule: label above, pills at natural width. */
+.ei-suites,
+.ei-option-group {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.ei-option-label {
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+.ei-selected > .ei-option-label {
+  margin-right: var(--space-1);
+}
+.ei-suite,
+.ei-option {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 28px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  font-size: var(--fs-2);
+  cursor: pointer;
+}
+.ei-suite:hover,
+.ei-option:hover {
+  background: var(--surface-2);
+}
+.ei-suite[aria-pressed="true"],
+.ei-option-on {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+  color: var(--text-1);
+}
+.ei-suite-count,
+.ei-tab-count {
+  color: var(--text-2);
+  font-size: var(--fs-1);
+}
+.ei-tab-count {
+  margin-left: var(--space-1);
+}
+.ei-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 24px;
+  padding: 0 var(--space-1) 0 var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-size: var(--fs-1);
+}
+.ei-chip-x {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.ei-chip-x:hover {
+  background: var(--surface-3);
+  color: var(--text-1);
+}
+
+/* Benchmark catalog */
+.ei-bench-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+.ei-cat-tabs {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.ei-cat-tabs button {
+  text-transform: none;
+  letter-spacing: normal;
+}
+.ei-search {
+  flex: 0 1 260px;
+  min-width: 0;
+}
+.ei-bench-scroll {
+  max-height: 360px;
+  overflow: auto;
+  border-radius: var(--radius-2);
+  background: var(--surface-inset);
+  container-type: inline-size;
+}
+/* Optional catalog columns drop out when the catalog itself is narrow (Assistant dock, small screens). */
+@container (max-width: 640px) {
+  .ei-bench-table .ei-col-opt {
+    display: none;
+  }
+}
+@container (max-width: 400px) {
+  .ei-bench-table .ei-col-narrow {
+    display: none;
+  }
+  .ei-bench-table th,
+  .ei-bench-table td {
+    padding-inline: var(--space-2);
+  }
+}
+.ei-bench-scroll .ei-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-inset);
+}
+.ei-bench-scroll .ei-table td {
+  padding-block: var(--space-2);
+}
+.ei-add-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.ei-add-row > .ei-input {
+  flex: 0 1 420px;
+}
+.ei-input {
+  flex: 1 1 240px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-2);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font: inherit;
+  font-size: var(--fs-2);
+}
+.ei-select {
+  flex: 0 0 auto;
+}
+.ei-empty-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-2);
+  background: var(--surface-2);
+}
+.ei-empty-inline p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+
+/* Settings forms (D19): labels above controls, one column up to 640px on the body's left edge,
+   widths by control type, 16px between fields and 24px between groups. */
+.ei-settings {
+  display: grid;
+  gap: var(--space-6);
+  min-width: 0;
+  container-type: inline-size;
+}
+.ei-fields {
+  display: grid;
+  gap: var(--space-4);
+  max-width: 640px;
+  min-width: 0;
+}
+.ei-fields > * {
+  min-width: 0;
+}
+/* Related short fields side by side at natural width, left-aligned; stacked when narrow. */
+.ei-pair-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.ei-pair-row > * {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+@container (max-width: 480px) {
+  .ei-pair-row {
+    flex-direction: column;
+  }
+}
+.ei-page .field,
+.ei-page .field > label,
+.ei-form .field,
+.ei-form .field > label {
+  gap: var(--space-2);
+}
+/* Free text: full column width. Numbers 160px. Selects 240px unless marked long. */
+.ei-page .field input,
+.ei-page .field select,
+.ei-form .field input,
+.ei-form .field select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+.ei-page .field input[type="number"],
+.ei-form .field input[type="number"] {
+  width: 160px;
+}
+.ei-page .field select,
+.ei-form .field select {
+  width: 240px;
+}
+.ei-page .field.ei-w-long select,
+.ei-form .field.ei-w-long select {
+  width: 100%;
+}
+
+/* Max tokens: one 200px field, preset chips on the same row, resolved value under it. */
+.ei-tokens-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+.ei-page .field.ei-tokens input {
+  flex: none;
+  width: 200px;
+}
+.ei-page .field.ei-tokens input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.ei-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+.ei-preset {
+  display: inline-flex;
+  align-items: center;
+  height: var(--row);
+  padding: 0 var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-2);
+  cursor: pointer;
+}
+.ei-preset:hover {
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+.ei-preset-on,
+.ei-preset-on:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+  color: var(--text-1);
+}
+.ei-field-error {
+  color: var(--danger);
+  font-size: var(--fs-1);
+  line-height: 1.4;
+}
+.ei-disclosure-block {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.ei-disclosure-block > .ei-fields {
+  justify-self: stretch;
+}
+
+/* Tracking (optional) disclosure, just above the launch bar. Its chevron and fields sit on the
+   step body's left edge (step padding + number badge + gap). */
+.ei-tracking {
+  display: grid;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-4) var(--space-4) calc(var(--space-4) + 22px + var(--space-3));
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+  container-type: inline-size;
+}
+.ei-tracking-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+.ei-disclosure.ei-disclosure-strong {
+  color: var(--text-1);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+}
+.ei-callout {
+  display: grid;
+  gap: var(--space-4);
+  max-width: 640px;
+  padding: var(--space-3);
+  border-radius: var(--radius-2);
+  background: var(--surface-2);
+}
+.ei-callout h4 {
+  margin: 0 0 2px;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+}
+
+/* Launch bar */
+.ei-launch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  background: var(--surface-2);
+}
+.ei-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--fs-2);
+  color: var(--text-1);
+}
+.ei-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-2);
+  background: var(--success-bg);
+  color: var(--text-1);
+  font-size: var(--fs-2);
+}
+.ei-notice svg {
+  color: var(--success);
+  vertical-align: -2px;
+}
+
+/* Evaluation runs */
+.panel.ei-panel > .ei-runs {
+  margin: 0;
+}
+.ei-runs {
+  display: grid;
+}
+.ei-run {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4) 0;
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+.ei-run:last-child {
+  border-bottom: 0;
+}
+.ei-run > .ei-run-head,
+.ei-run > .ei-pairs,
+.ei-run > .ei-raw-wrap {
+  padding: 0 var(--space-4);
+}
+.ei-run > .ei-table-wrap {
+  margin: 0 var(--space-4);
+  border-radius: var(--radius-2);
+  background: var(--surface-inset);
+}
+.ei-run-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+}
+.ei-run-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+.ei-run-title .ei-link {
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+}
+.ei-run-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+}
+.ei-disclosure {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-2);
+  cursor: pointer;
+}
+.ei-disclosure:hover {
+  color: var(--text-1);
+}
+.ei-raw {
+  margin-top: var(--space-2);
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
+}
+.ei-raw .ei-pair {
+  flex-direction: row;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.ei-run-check {
+  margin: 0;
+}
+.ei-run > .ei-run-note {
+  padding: 0 var(--space-4);
+}
+
+/* Exact workload lookup above the runs list */
+.panel.ei-panel > .ei-lookup {
+  max-width: 640px;
+}
+
+/* Inline alerts (preflight failures, stale review, lookup errors) */
+.ei-alert {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--fs-2);
+}
+
+/* Evaluation review (server preflight) */
+.ei-eval-review > .ei-pairs {
+  max-width: 640px;
+}
+.ei-review-report {
+  display: grid;
+  gap: var(--space-2);
+  max-width: 640px;
+  min-width: 0;
+}
+.ei-review-report h3 {
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+.ei-review-report p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+.ei-review-facts {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+
+/* Inference detail: endpoints and key */
+.panel.ei-access {
+  display: grid;
+  padding: var(--space-2) 0;
+}
+.ei-access-row {
+  display: grid;
+  grid-template-columns: 140px minmax(0, auto) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-4);
+}
+.ei-access-row > .ei-sub {
+  justify-self: end;
+  text-align: right;
+}
+.ei-kpis {
+  gap: var(--space-2);
+}
+
+/* Charts */
+.ei-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+  gap: var(--space-5) var(--space-6);
+}
+.ei-chart {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  min-width: 0;
+}
+.ei-chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2) var(--space-3);
+}
+.ei-chart-title {
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+.ei-chart-value {
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+.ei-chart-svg {
+  display: block;
+  width: 100%;
+  height: 104px;
+  overflow: visible;
+}
+.ei-chart-empty {
+  display: grid;
+  place-items: center;
+  height: 104px;
+  border-radius: var(--radius-2);
+  background: var(--surface-inset);
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+.ei-chart-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+/* Detail tabs and config */
+.ei-tabs-panel > .panel-header .segmented button {
+  text-transform: none;
+  letter-spacing: normal;
+}
+.ei-tabs-panel > .panel-header .segmented {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.ei-config {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.ei-config > .ei-table-wrap {
+  border-radius: var(--radius-2);
+  background: var(--surface-inset);
+}
+.ei-code {
+  margin: 0;
+  padding: var(--space-3);
+  max-height: 420px;
+  overflow: auto;
+  border: 0;
+  border-radius: var(--radius-2);
+  background: var(--surface-inset);
+  color: var(--text-1);
+  font-size: var(--fs-1);
+  line-height: var(--lh-body);
+  white-space: pre;
+}
+.ei-spec-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
+}
+
+/* Drawers: the modal is the only border; sections are separated by space and a hairline */
+.ei-drawer .ei-form {
+  gap: var(--space-5);
+}
+.ei-drawer .ei-form .inf-fieldset > :not(legend) {
+  max-width: 640px;
+}
+/* Short free-text pair (Reasoning parser + Tool call parser): 240px each, stacked below 480px. */
+.ei-form .ei-pair-short > .field input {
+  width: 240px;
+}
+@media (max-width: 480px) {
+  .ei-form .ei-pair-short {
+    flex-direction: column;
+  }
+  .ei-form .ei-pair-short > .field,
+  .ei-form .ei-pair-short > .field input {
+    width: 100%;
+  }
+}
+/* Field rows: numbers and selects at natural width side by side; free text takes a full row. */
+.ei-drawer .ei-form :is(.inf-grid-2, .inf-grid-3, .inf-grid-4) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-4);
+}
+.ei-drawer .ei-form :is(.inf-grid-2, .inf-grid-3, .inf-grid-4) > * {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.ei-drawer
+  .ei-form
+  :is(.inf-grid-2, .inf-grid-3, .inf-grid-4)
+  > :is(.field:has(input[type="number"]), .field:has(select)) {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+.ei-drawer .ei-form .inf-fieldset {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.ei-drawer .ei-form .inf-fieldset + .inf-fieldset {
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--border-subtle);
+}
+.ei-drawer .ei-form .inf-fieldset legend {
+  float: left;
+  width: 100%;
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  color: var(--text-1);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  text-transform: none;
+  letter-spacing: normal;
+}
+.ei-drawer .ei-form .inf-fieldset legend + * {
+  clear: both;
+}
+.ei-drawer .ei-form .ei-output {
+  min-height: 120px;
+  white-space: pre-wrap;
+}
+.ei-snippets {
+  display: grid;
+  gap: var(--space-4);
+}
+.ei-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+.ei-playground-actions {
+  gap: var(--space-2) var(--space-4);
+}
+.ei-form {
+  display: grid;
+  gap: var(--space-3);
+}
+
+/* Focus */
+.ei-page :is(button, input, select, [tabindex]):focus-visible,
+.ei-drawer :is(button, input, select, textarea):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Narrow screens */
+@media (max-width: 760px) {
+  .ei-col-opt {
+    display: none;
+  }
+  .ei-step-body {
+    padding-left: 0;
+  }
+  .ei-tracking {
+    padding-left: var(--space-4);
+  }
+  .ei-detail-head {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ei-access-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .ei-access-row > .ei-k,
+  .ei-access-row > .ei-sub {
+    grid-column: 1 / -1;
+    justify-self: start;
+    text-align: left;
+  }
+  .ei-table th,
+  .ei-table td {
+    padding-inline: var(--space-3);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ei-page *,
+  .ei-drawer * {
+    transition: none !important;
+  }
+}

@@ -16,6 +16,8 @@
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\" \"e2e/**/*.mjs\" \"*.html\" \"*.json\""
   },
   "dependencies": {
+    "@fontsource/atkinson-hyperlegible-mono": "^5.3.1",
+    "@fontsource/atkinson-hyperlegible-next": "^5.3.1",
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

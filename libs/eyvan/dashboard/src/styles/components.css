@@ -1,0 +1,1586 @@
+/* Copyright (C) 2026 Erfan Zare Chavoshi
+ * This file is part of Eyvan.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+/* Shared components (buttons, fields, panels, tables, badges, modals, states) */
+.error-card-command-label,
+.error-card-copy,
+.error-card-icon {
+  flex: none;
+}
+.metric-delta,
+.modal-footer,
+.modal-header {
+  flex: none;
+}
+.search-clear {
+  flex: none;
+}
+.table-count {
+  flex: none;
+}
+.table-progress small,
+:is(.search-field, .select-field) > svg,
+:is(.button, .dock-note, .dock-tool-head, .form-error, .log-notice, .nav-item, .policy-callout) > svg {
+  flex: none;
+}
+.dock-picker-option[aria-selected="true"] > svg {
+  flex: none;
+}
+.error-card-details-bar {
+  justify-content: space-between;
+}
+.resource-row-detail,
+.resource-row-heading {
+  justify-content: space-between;
+}
+.table-toolbar {
+  justify-content: space-between;
+}
+.confirm-consequence {
+  line-height: 1.5;
+}
+.error-card {
+  line-height: 1.5;
+}
+.form-note {
+  line-height: 1.5;
+}
+.panel-note {
+  line-height: 1.5;
+}
+.resource-row-detail {
+  line-height: 1.5;
+}
+.md-code pre {
+  line-height: 1.5;
+}
+.error-card-badge {
+  line-height: 1.4;
+}
+.field-hint,
+.metric-detail {
+  line-height: 1.4;
+}
+.code-block {
+  position: relative;
+}
+.dual-progress {
+  position: relative;
+}
+.line-chart-wrap {
+  position: relative;
+}
+.metric-card {
+  position: relative;
+}
+.progress-track {
+  position: relative;
+}
+.search-field,
+.select-field {
+  position: relative;
+}
+.switch-control {
+  position: relative;
+}
+.tabs button {
+  position: relative;
+}
+.code-copy {
+  position: absolute;
+}
+.modal-scrim,
+.progress-fill {
+  position: absolute;
+}
+.switch-control input {
+  position: absolute;
+}
+.bar-values {
+  gap: 4px;
+}
+.table-progress .progress-wrap {
+  flex: 1;
+}
+.field-inline {
+  gap: 6px;
+}
+.budget-cell > .budget-figure {
+  gap: 6px;
+}
+.bar-values,
+.button,
+.empty-state,
+.error-boundary-shell {
+  justify-content: center;
+}
+.text-button {
+  justify-content: center;
+}
+.compact-workload {
+  align-items: center;
+}
+.empty-state,
+.error-boundary-shell {
+  align-items: center;
+}
+.mini-progress {
+  align-items: center;
+}
+.table-footer,
+.table-progress {
+  align-items: center;
+}
+.detail-title-row {
+  gap: 12px;
+}
+.detail-heading,
+.detail-title-row {
+  align-items: flex-start;
+}
+.field-action {
+  align-items: flex-start;
+}
+.inline-meta-row {
+  flex-wrap: wrap;
+}
+.field-action {
+  justify-content: flex-end;
+}
+.modal-footer {
+  justify-content: flex-end;
+}
+.section-toolbar .filter-group {
+  justify-content: flex-end;
+}
+.bar-values {
+  align-items: flex-end;
+}
+.error-card-compact {
+  gap: 8px;
+}
+.resource-cell {
+  gap: 1px;
+}
+.table-primary-link {
+  gap: 1px;
+}
+.action-legend {
+  gap: 16px;
+}
+.modal-header {
+  gap: 16px;
+}
+.metric-detail {
+  margin-top: 8px;
+}
+.truncated-badge {
+  color: var(--red);
+}
+.log-error code,
+.alert-critical .alert-icon {
+  color: var(--red);
+}
+.text-positive {
+  color: var(--ok);
+}
+.toast > svg {
+  color: var(--ok);
+}
+.panel-header-warning {
+  color: var(--amber);
+}
+.unknown-value {
+  color: var(--amber);
+}
+:is(.log-warn, .tracker-empty) code,
+.detail-wait-banner > .detail-wait-age {
+  color: var(--amber);
+}
+.alert-count,
+.alert-icon,
+.metric-group-chevron {
+  color: var(--amber);
+  flex: none;
+}
+.cell-card-error svg,
+:is(.detail-wait-banner, .histogram-group-toggle) > svg {
+  color: var(--amber);
+  flex: none;
+}
+.metric-group-hint,
+.panel-header-count {
+  margin-left: auto;
+}
+.alert-count {
+  background: var(--amber-soft);
+}
+.detail-wait-banner {
+  background: var(--amber-soft);
+}
+[aria-label="Why cost is not reported"] .panel-header {
+  background: var(--amber-soft);
+}
+.alert-icon {
+  margin-top: 1px;
+}
+.cell-card-error svg,
+.form-error > svg {
+  margin-top: 1px;
+}
+.detail-title-row > .icon-button {
+  margin-top: 1px;
+}
+:is(.dock-card-spec, .provider-advanced) summary,
+.data-table tbody tr.row-clickable {
+  cursor: pointer;
+}
+.section-toolbar .filter-group {
+  flex: 0 1 auto;
+}
+.error-card-command-icon {
+  color: var(--text-faint);
+  flex: none;
+}
+:is(.page-title, .panel-header, .profile-button) > svg {
+  color: var(--text-faint);
+  flex: none;
+}
+.inf-detail-heading h2,
+.inf-topbar-title h2,
+:is(.budget-amount-row, .large-budget-value) strong {
+  letter-spacing: -0.02em;
+}
+.tracking-item-list button {
+  gap: 4px 12px;
+}
+.resource-row-heading {
+  margin-bottom: 6px;
+}
+.resource-unit-hint {
+  margin-left: 6px;
+}
+.confirm-phrase {
+  margin-top: 6px;
+}
+.resource-row-detail {
+  margin-top: 6px;
+}
+.dock-card-spec pre {
+  margin-top: 6px;
+}
+.metric-positive .metric-dot {
+  background: var(--ok);
+}
+.metric-dot,
+.status-dot {
+  flex: 0 0 6px;
+}
+.line-chart-hover {
+  pointer-events: none;
+  position: absolute;
+}
+.bar-admitted,
+.legend-admitted,
+.metric-dot {
+  background: var(--text-soft);
+}
+:is(.advantage-bar, .log-follow-state, .timeline-rail, .tracking-live-state)::before {
+  content: "";
+}
+:is(.advantage-bar, .timeline-rail)::before {
+  background: var(--border-strong);
+}
+.modal-layer,
+.modal-scrim {
+  inset: 0;
+}
+.switch-control > span:nth-child(2) {
+  inset: 0;
+}
+.modal-scrim {
+  background: rgba(18, 22, 19, 0.56);
+}
+.bar-queued,
+.legend-queued,
+.progress-accent,
+.progress-fill {
+  background: var(--accent);
+}
+.metric-accent .metric-dot {
+  background: var(--accent);
+}
+.progress-fill {
+  inset: 0 auto 0 0;
+}
+.data-table td {
+  vertical-align: middle;
+}
+.project-custom-form input {
+  background: var(--bg);
+}
+.field-action > .button {
+  align-self: flex-start;
+}
+.mini-progress {
+  flex-direction: column;
+}
+.completion-groups button {
+  flex-direction: column;
+}
+.md-code pre,
+:is(.claude-code-card, .provider-form) .inline-error {
+  margin: 0;
+}
+.error-card-details summary {
+  list-style: none;
+}
+.sortable-th-btn {
+  color: inherit;
+}
+.inline-error,
+.inline-status {
+  margin: 0 14px 12px;
+}
+.error-card-info {
+  --tone: var(--blue);
+}
+.error-card-danger {
+  --tone: var(--red);
+}
+.error-card :is(.error-card-icon, .error-card-title) {
+  color: var(--tone);
+}
+:is(.discovered-projects-details, .error-card-details) summary {
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.error-card-details[open] .error-card-caret {
+  transform: rotate(90deg);
+}
+.segmented-mono button {
+  letter-spacing: 0.03em;
+}
+.metric-heading {
+  margin-bottom: 8px;
+}
+.segmented .segment-active {
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+}
+.segmented .segment-active:hover {
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+}
+.inline-notice {
+  margin-bottom: 12px;
+}
+.switch-control input {
+  opacity: 0;
+}
+.segmented,
+.tabs {
+  gap: 2px;
+}
+.assistant-dock,
+.model-filter,
+.field :is(select, textarea) {
+  outline: 0;
+}
+.status-badge,
+.run-heading h2 {
+  line-height: 1.25;
+}
+:is(.panel-header, .section-toolbar) > .filter-group {
+  flex-wrap: nowrap;
+}
+:is(.environment-switcher, .field, .select-field, .tier-cell, .tracking-toolbar) select {
+  appearance: none;
+}
+.status-activating,
+.status-borrowed,
+.status-checkpointing,
+.status-degraded,
+.status-provisioning,
+.status-queued,
+.status-soft,
+.status-spot,
+.status-starting,
+.status-warning {
+  --status-soft: var(--amber-soft);
+}
+.status-chip-dot {
+  background: currentColor;
+}
+.status-active,
+.status-completed,
+.status-finished,
+.status-healthy,
+.status-ready,
+.status-running,
+.status-succeeded,
+.status-success {
+  --status-soft: var(--ok-soft);
+}
+.status-crashed,
+.status-critical,
+.status-expired,
+.status-failed,
+.status-hard,
+.status-killed,
+.status-production {
+  --status-soft: var(--red-soft);
+}
+.status-cancelled,
+.status-info,
+.status-interactive,
+.status-planning,
+.status-reserved {
+  --status-soft: var(--blue-soft);
+}
+.status-batch,
+.status-draining,
+.status-maintenance,
+.status-preempting,
+.status-revoking,
+.status-warm {
+  --status-soft: var(--violet-soft);
+}
+.stage-now strong {
+  letter-spacing: -0.01em;
+}
+.stage-notable > span:first-child {
+  transform: translateY(-1px);
+}
+:is(.actor-tile, .histogram-heatmap):focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: -2px;
+}
+.switch-control input:checked + span::after {
+  transform: translateX(11px);
+}
+.switch-control input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.detail-overview-grid {
+  align-items: stretch;
+}
+.button-danger {
+  color: var(--text-on-danger);
+}
+.button-danger:hover {
+  background: var(--danger-fill-hover);
+}
+.code-copy {
+  right: 5px;
+  top: 5px;
+}
+.detail-title-row h2 {
+  letter-spacing: -0.015em;
+}
+.dock-picker-popover {
+  inset-inline: 10px;
+  top: calc(100% + 4px);
+  z-index: 5;
+}
+.error-card-title {
+  letter-spacing: 0.01em;
+}
+.error-card-warning {
+  --tone: var(--amber);
+}
+.field input:read-only {
+  cursor: default;
+}
+.metric-value {
+  font-size: var(--text-2xl);
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+.modal fieldset {
+  margin: 16px 0 0;
+}
+.nav-item > svg {
+  opacity: 0.92;
+}
+.panel-header > svg:first-child {
+  order: -1;
+}
+.sidebar-nav > div {
+  flex: none;
+}
+.sidebar-nav .nav-item > svg {
+  color: var(--text-3);
+  opacity: 1;
+}
+.sidebar-nav .nav-item-active > svg {
+  color: var(--accent);
+}
+.timeline-list p {
+  margin-top: 3px;
+}
+.dock-toggle-active {
+  background: var(--accent-soft);
+}
+.icon-button-active {
+  background: var(--accent-soft);
+}
+.metric-subgroup-pill-active {
+  background: var(--accent-soft);
+}
+.run-name,
+.status-badge-chip {
+  font-weight: 600;
+}
+.run-name {
+  color: var(--text);
+}
+.md,
+.status-badge-chip,
+.audit-detail p {
+  font-size: var(--text-sm);
+}
+.icon-button {
+  color: var(--text-soft);
+}
+.detail-title-row p .monospace {
+  color: var(--text-soft);
+}
+.error-card-warning {
+  background: var(--amber-soft);
+}
+.metric-delta-warning,
+.status-activating,
+.status-borrowed,
+.status-checkpointing,
+.status-degraded,
+.status-provisioning,
+.status-queued,
+.status-soft,
+.status-spot,
+.status-starting,
+.status-unknown,
+.status-warning {
+  color: var(--amber);
+}
+.tracking-item-list button {
+  font: inherit;
+}
+.md-quote,
+.md-table-wrap {
+  margin: 8px 0;
+}
+.topbar-actions > .icon-button {
+  background: var(--surface-sunk);
+}
+.toast .icon-button,
+.topbar-actions > .icon-button {
+  color: var(--text-muted);
+}
+.error-card-command code {
+  flex: 1 1 200px;
+}
+.completion-groups button {
+  align-items: stretch;
+}
+.completion-groups button {
+  gap: 6px;
+}
+.error-card-info,
+.inline-status {
+  background: var(--blue-soft);
+}
+.inline-status,
+.status-cancelled,
+.status-info,
+.status-interactive,
+.status-planning,
+.status-reserved {
+  color: var(--blue);
+}
+.detail-wait-banner-bad,
+.error-card-danger {
+  background: var(--red-soft);
+}
+.policy-select-field select,
+.provider-advanced summary {
+  font-size: var(--text-xs);
+}
+:is(.environment-switcher, .policy-select-field, .select-field, .tier-cell) select {
+  background-position:
+    calc(100% - 13px) 50%,
+    calc(100% - 9px) 50%;
+}
+.select-field select {
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--text-faint) 50%),
+    linear-gradient(135deg, var(--text-faint) 50%, transparent 50%);
+  background-repeat: no-repeat;
+  background-size:
+    4px 4px,
+    4px 4px;
+}
+.badge-tag-ok {
+  color: var(--ok);
+}
+.metric-delta-positive {
+  color: var(--ok);
+}
+.status-active,
+.status-completed,
+.status-finished,
+.status-healthy,
+.status-ready,
+.status-running,
+.status-succeeded,
+.status-success {
+  color: var(--ok);
+}
+.progress-green,
+:is(.log-follow-live, .tracking-live-active)::before {
+  background: var(--ok);
+}
+.segmented-mono button {
+  font-size: var(--text-3xs);
+}
+.md-heading-1,
+.md-heading-2 {
+  font-weight: 700;
+}
+.eval-studio-header h2,
+.run-heading h2 {
+  font-weight: 700;
+}
+.modal-header h2,
+:is(.detail-title-row, .eval-studio-header, .exp-detail-title-row, .inf-detail-heading, .inf-topbar-title) h2 {
+  font-size: var(--text-lg);
+}
+.md-heading-1 {
+  margin: 10px 0 6px;
+}
+.md-heading-2 {
+  margin: 10px 0 4px;
+}
+.confirm-consequence {
+  font-size: var(--text-md);
+}
+.md-heading-1 {
+  font-size: var(--text-md);
+}
+.auth-panel p {
+  font-size: var(--text-md);
+}
+.run-heading h2 {
+  font-size: var(--text-xl);
+}
+.md-heading-3 {
+  margin: 8px 0 4px;
+}
+.field input,
+.field input:disabled {
+  background: var(--surface);
+}
+.field-inline .button {
+  height: var(--row);
+}
+.data-table th[aria-sort="ascending"],
+.data-table th[aria-sort="descending"] {
+  color: var(--text);
+}
+.data-table th[aria-sort="none"] .sortable-th-btn svg {
+  color: var(--text-faint);
+}
+.data-table .sortable-th-btn:focus-visible {
+  outline-offset: -1px;
+}
+.data-table .sortable-th-btn svg {
+  flex: none;
+}
+.select-field:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+:is(.parsed-tool-resp-toggle, .profile-static):hover {
+  background: transparent;
+}
+.form-grid-inline-action {
+  gap: 8px;
+}
+.progress-amber {
+  background: var(--amber);
+}
+.metric-warning .metric-dot {
+  background: var(--amber);
+}
+.progress-blue {
+  background: var(--blue);
+}
+.button-danger {
+  background: var(--danger-fill);
+}
+.status-batch,
+.status-draining,
+.status-maintenance,
+.status-preempting,
+.status-revoking,
+.status-warm {
+  color: var(--violet);
+}
+.panel-header p,
+.section-toolbar p,
+.sidebar-footer small {
+  color: var(--text-faint);
+}
+.button-primary {
+  color: var(--on-accent);
+}
+.button-primary:hover {
+  color: var(--on-accent);
+}
+.md-hr {
+  margin: 12px 0;
+}
+.workloads-page .index-heading {
+  margin-bottom: 4px;
+}
+.status-chip-active .status-chip-count {
+  color: inherit;
+}
+.workload-results .filter-group {
+  flex: 1 1 420px;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.workload-results .table-count {
+  font-size: var(--text-xs);
+}
+.workloads-table .budget-figure {
+  gap: 2px 6px;
+}
+@container (max-width: 980px) {
+  .runs-table .run-name {
+    font-size: var(--text-sm);
+  }
+  .responsive-table :is(tbody, tfoot) td[data-label]:not(:first-child)::before {
+    content: attr(data-label);
+    display: block;
+    font: 500 var(--text-2xs) / 1.5 var(--sans);
+    color: var(--text-faint);
+    margin-bottom: 2px;
+  }
+}
+@container (max-width: 600px) {
+  .workload-results .filter-group {
+    flex: auto;
+    align-items: center;
+  }
+  .workload-results .search-field {
+    flex: 1 0 100%;
+    max-width: none;
+  }
+  .workload-results .filter-group > .select-field {
+    flex: 1 1 98px;
+    min-width: 0;
+  }
+  .compact-sort {
+    flex: 1 1 132px;
+  }
+  .compact-sort .select-field {
+    flex: 1;
+  }
+  .workloads-table tbody td:nth-child(2) {
+    grid-column: 1/-1;
+  }
+}
+.md code {
+  font-size: 0.92em;
+}
+.chart-latest-value,
+.chart-readout,
+.tracking-meta-literal {
+  text-transform: none;
+}
+.histogram-layout-split {
+  grid-template-columns: minmax(240px, 300px) minmax(0, 1fr);
+}
+.md-table th {
+  background: var(--wash);
+}
+.quota-toolbar .filter-group {
+  flex-wrap: wrap;
+}
+.research-table .run-name {
+  display: block;
+  text-align: left;
+  color: var(--text);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.research-table :is(td, th):last-child {
+  text-align: right;
+}
+.tracking-toolbar input[type="range"] {
+  width: 100px;
+}
+.button-danger-outline {
+  color: var(--red);
+}
+.metric-delta-critical {
+  color: var(--red);
+}
+.status-crashed,
+.status-critical,
+.status-expired,
+.status-failed,
+.status-hard,
+.status-killed,
+.status-production {
+  color: var(--red);
+}
+.detail-wait-banner-bad .detail-wait-age {
+  color: var(--red);
+}
+.policy-select-field.policy-select-warn,
+.reclaim-policy-inline.reclaim-policy-stop {
+  border-color: var(--amber-line);
+}
+.error-card-raw {
+  font-size: var(--text-2xs);
+}
+.error-card-details summary,
+.log-rank-select select {
+  font-size: var(--text-2xs);
+}
+.wf-node-footer,
+.policy-ban-banner-tip code {
+  padding: 2px 6px;
+}
+.tabs button:hover,
+:is(.discovered-projects-details summary, .dock-thinking > button, .error-card-details summary):hover {
+  color: var(--text);
+}
+.progress-red {
+  background: var(--red);
+}
+.metric-critical .metric-dot {
+  background: var(--red);
+}
+.error-card-dismiss,
+.modal-header p,
+:is(.eval-flow-node, .eval-preset-card, .reclaim-strip-identity) small {
+  color: var(--text-muted);
+}
+.project-pill-custom,
+.wf-node-inactive {
+  border-style: dashed;
+}
+.histogram-key-item-active,
+.icon-button-active,
+.nav-item-active,
+:is(.histogram-key-item-active, .inf-fleet-title, .nav-item-active):hover {
+  color: var(--accent-fg);
+}
+.project-pill-active:hover:not(:disabled) {
+  color: var(--accent-fg);
+}
+.badge-tag-accent,
+.dock-toggle-active,
+.inf-attach-eval-btn,
+.log-toggle-chip-active,
+.metric-subgroup-pill-active,
+.parsed-role-badge-user,
+.project-pill-active,
+.status-chip-active,
+.step-picker-chip-active,
+.step-picker-mode-active,
+.step-picker-quick-active,
+.wf-btn-active,
+.wf-modal-tab-active,
+.wf-mode-pill-active,
+:is(.log-toggle-chip-active, .metric-subgroup-pill-active):hover {
+  border-color: var(--accent-line);
+  color: var(--accent-fg);
+}
+.icon-button-small {
+  width: 22px;
+}
+.search-clear {
+  width: 22px;
+}
+.icon-button-small {
+  flex-basis: 22px;
+}
+.collab-researcher-chip-active,
+.eval-preset-card-active,
+.eval-source-card-active,
+.field input:focus {
+  border-color: var(--accent-line);
+}
+.status-badge-chip,
+.field :is(input, select),
+.inf-fieldset legend,
+.tracking-toolbar > button {
+  padding: 0 8px;
+}
+.tracking-toolbar select,
+.field input:read-only {
+  background: var(--surface-sunk);
+}
+:is(.tier-cell, .tracking-toolbar) select {
+  padding: 0 24px 0 9px;
+}
+.field select {
+  background: var(--surface);
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+.progress-violet {
+  background: var(--violet);
+}
+.dock-card-plan-approved,
+.dock-card-plan-running,
+.dock-card-submitted,
+.collab-live-run-card:hover {
+  border-left-color: var(--ok);
+}
+.dock-card-dismissed,
+.dock-card-plan-settled {
+  border-left-color: var(--border-strong);
+}
+.dock-card-plan-stopping,
+.parsed-thinking-truncated {
+  border-left-color: var(--amber);
+}
+.alert-item p,
+.timeline-list p {
+  color: var(--text-soft);
+}
+.dock-answer-streaming > .md > p:last-child::after {
+  display: inline-block;
+}
+.runs-table :is(td, th) {
+  padding-inline: 9px;
+}
+:is(.histogram-browser-search, .run-kv-filter) .search-field {
+  width: 100%;
+}
+.button-primary {
+  background: var(--accent-fill);
+}
+.checkbox-field input {
+  height: 16px;
+  margin: 2px 0 0;
+  width: 16px;
+}
+.detail-title-row p {
+  font-size: var(--text-xs);
+}
+.modal-header p,
+.timeline-list p {
+  font-size: var(--text-xs);
+}
+:is(.collab-compact-select, .tracking-toolbar) select {
+  font-size: var(--text-xs);
+}
+:is(.field, .tracking-toolbar) select {
+  background-position:
+    calc(100% - 13px) 50%,
+    calc(100% - 9px) 50%;
+}
+:is(.environment-switcher, .field, .tier-cell, .tracking-toolbar) select:not(:disabled) {
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--text-faint) 50%),
+    linear-gradient(135deg, var(--text-faint) 50%, transparent 50%);
+  background-repeat: no-repeat;
+  background-size:
+    4px 4px,
+    4px 4px;
+}
+.field select {
+  padding-right: 28px;
+}
+.wf-lineage-node-selected,
+.log-dedupe-pill:hover {
+  border-color: var(--accent);
+}
+.error-card-dismiss {
+  flex: none;
+}
+.detail-wait-banner > .detail-wait-age,
+:is(.panel-header, .section-toolbar) > .filter-group {
+  flex: none;
+}
+.table-scroll {
+  position: relative;
+}
+.panel-header,
+.section-toolbar {
+  height: auto;
+  min-height: 48px;
+  padding: var(--space-3) var(--space-4);
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+:is(.panel-header, .section-toolbar) > div:has(> h2) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  flex: 1 1 220px;
+  gap: 4px;
+  min-width: 0;
+}
+:is(.panel-header, .section-toolbar) h2 {
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  line-height: 1.4;
+  white-space: normal;
+}
+:is(.panel-header, .section-toolbar) p {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+:is(.panel-header, .section-toolbar) > .filter-group {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.table-toolbar .search-field,
+.filter-group .select-field,
+.filter-group select {
+  max-width: 100%;
+  min-width: 0;
+}
+.table-count {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+.data-table .action-name {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.tracking-meta {
+  align-items: center;
+  border: 0;
+  background: transparent;
+  font-size: var(--text-xs);
+  text-transform: none;
+  letter-spacing: normal;
+  gap: 6px 14px;
+}
+.tracking-meta > span {
+  border: 0;
+  padding: 0;
+  min-height: 24px;
+}
+.run-tab-panel:not([hidden]) {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+.run-tabs button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.metric-group-body > .run-chart-grid > :only-child {
+  grid-column: 1/-1;
+}
+:is(
+  .run-heading,
+  .run-stats,
+  .tracking-toolbar,
+  .chart-cell,
+  .metric-group,
+  .step-picker-popover,
+  .budget-card,
+  .metric-card,
+  .experiment-card,
+  .collab-live-run-card,
+  .settings-jump-nav,
+  .tracking-row-dialog,
+  .auth-panel,
+  .attachment-snippet,
+  .log-viewer,
+  .dock-card,
+  .reclaim-banner,
+  .stage-node,
+  .topology-node,
+  .priority-band,
+  .policy-callout,
+  .collab-compare-bar,
+  .collab-sharing-bar,
+  .compare-run-chip
+) {
+  border-radius: var(--radius-md);
+}
+:is(
+  .run-tag,
+  .collab-owner-pill,
+  .collab-researcher-chip,
+  .run-visibility,
+  .segmented button,
+  .tag,
+  .project-pill,
+  .tracking-meta-action,
+  .storage-command-code,
+  .step-picker-control,
+  .step-picker-grid button
+) {
+  border-radius: var(--radius-sm);
+}
+.metric-grid {
+  background: transparent;
+  gap: 12px;
+  border: 0;
+}
+.metric-grid .metric-card {
+  background: var(--surface);
+  padding: 16px;
+  border: 1px solid var(--border);
+}
+.metric-grid .metric-detail {
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+}
+.metric-grid .metric-card strong {
+  letter-spacing: -0.03em;
+}
+.modal-header,
+.modal-footer {
+  flex-shrink: 0;
+  gap: 12px;
+  padding: 14px 18px;
+}
+.modal-header > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.modal-header h2 {
+  font-size: var(--text-lg);
+  line-height: 1.35;
+}
+.modal-body {
+  overscroll-behavior: contain;
+}
+.modal fieldset,
+.field {
+  min-width: 0;
+}
+.modal .field-hint {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.modal .modal-footer {
+  flex-wrap: wrap;
+}
+.modal .modal-header .icon-button {
+  flex-shrink: 0;
+}
+.dock-header .dock-picker-popover {
+  inset-inline: 12px;
+  width: auto;
+  border-radius: var(--radius-md);
+}
+.detail-actions {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.header-description {
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.tabs button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.tabs {
+  overflow-x: auto;
+}
+.collab-sharing-item select {
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  min-height: 32px;
+  border: 1px solid var(--field-border);
+  background: var(--surface-sunk);
+  font: inherit;
+  color: var(--text);
+  max-width: 100%;
+}
+.auth-screen .team-auth-form {
+  padding: clamp(20px, 5vw, 36px);
+  align-items: stretch;
+  justify-items: stretch;
+  text-align: left;
+  gap: 16px;
+}
+.team-auth-form .brand-mark {
+  width: fit-content;
+}
+.team-auth-form .button {
+  width: 100%;
+  min-height: 40px;
+}
+.confirm-consequence {
+  overflow-wrap: anywhere;
+}
+.confirm-consequence p {
+  margin: 8px 0;
+}
+.button,
+.icon-button,
+.field :is(input, textarea, select),
+.search-field,
+.select-field,
+.select-field select,
+.status-chip,
+.segmented,
+.tracking-toolbar select,
+.profile-button {
+  border-radius: var(--radius-sm);
+}
+.panel,
+.error-card,
+.toast,
+.preset-card {
+  border-radius: var(--radius-md);
+}
+.modal {
+  border-radius: var(--radius-lg);
+}
+.status-badge,
+.wf-pill,
+.eval-flow-num {
+  border-radius: 4px;
+}
+.search-field,
+.select-field,
+.select-field select,
+.field :is(input, textarea, select):not([type="checkbox"], [type="radio"]),
+.button-secondary {
+  border-color: var(--field-border);
+}
+.search-field:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.search-field input::placeholder {
+  color: var(--text-faint);
+}
+:is(.log-toolbar, .data-table, .wf-studio-body, .tracking-toolbar, .step-picker, .assistant-dock) {
+  --control: 28px;
+}
+.topbar-actions .button:not(.submit-workload),
+.topbar-actions .icon-button {
+  background: transparent;
+  color: var(--text-muted);
+  border-color: transparent;
+}
+.topbar-actions :is(.button, .icon-button):hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+.topbar-actions .button.dock-toggle-active {
+  color: var(--accent-fg);
+  background: var(--selection);
+}
+.topbar-actions .button,
+.index-heading .button {
+  font-size: var(--text-sm);
+  padding-inline: 12px;
+}
+@media (max-width: 1100px) {
+  .topbar-actions .button-label {
+    display: none;
+  }
+  .topbar-actions .button {
+    width: var(--control);
+    padding: 0;
+  }
+}
+@media (max-width: 1280px) {
+  .allocation-grid,
+  .metric-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .metric-grid-four,
+  .stage-pipeline {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (max-width: 1240px) {
+  .episode-grid,
+  .run-chart-grid-dense {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .actor-tiles {
+    grid-template-columns: repeat(auto-fill, minmax(36px, 1fr));
+  }
+}
+@media (max-width: 1100px) {
+  .allocation-section,
+  .runtime-section {
+    grid-column: auto;
+  }
+  .completion-workspace,
+  .detail-overview-grid,
+  .experiments-hub-layout,
+  .topology-regions {
+    grid-template-columns: 1fr;
+  }
+  .completion-workspace .completion-groups {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
+    max-height: 260px;
+  }
+  .metric-grid-four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 900px) {
+  :is(.panel-header, .section-toolbar) > .filter-group {
+    flex-wrap: wrap;
+  }
+  .completion-signal,
+  .histogram-layout-split,
+  .rollout-layout,
+  .run-chart-grid,
+  .run-chart-grid-dense,
+  .run-panels {
+    grid-template-columns: 1fr;
+  }
+  .allocation-grid,
+  .completion-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .episode-return {
+    grid-column: auto;
+  }
+  .run-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 820px) {
+  :is(.panel-header, .section-toolbar) > div {
+    align-items: flex-start;
+  }
+  .storage-grid,
+  .storage-kv > div {
+    grid-template-columns: 1fr;
+  }
+  .panel-header p,
+  .section-toolbar p {
+    white-space: normal;
+  }
+  :is(.panel-header, .section-toolbar) > div {
+    flex-direction: column;
+    gap: 2px;
+  }
+  .panel-header,
+  .section-toolbar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: var(--topbar);
+    padding: 8px 10px;
+  }
+  .storage-kv > div {
+    gap: 2px;
+  }
+}
+@media (max-width: 700px) {
+  .log-line {
+    grid-template-columns: 84px 46px minmax(0, 1fr);
+  }
+  .log-line .log-message-cell {
+    grid-column: 1/-1;
+    min-width: 0;
+  }
+  .metric-grid {
+    gap: 8px;
+  }
+  .metric-grid .metric-card {
+    padding: 12px;
+  }
+  .modal-layer .modal-header,
+  .modal-layer .modal-footer {
+    padding: 12px;
+    gap: 8px;
+  }
+  .modal-layer .modal-body {
+    padding-inline: 12px;
+  }
+  .modal-layer .modal-footer .button {
+    white-space: normal;
+    min-height: 36px;
+    height: auto;
+    padding-block: 6px;
+  }
+  .modal-layer .modal:not(.modal-narrow) {
+    border-radius: 0;
+  }
+  .tabs.run-tabs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));
+    gap: 4px;
+    height: auto;
+  }
+  .detail-heading .detail-actions {
+    justify-content: flex-start;
+  }
+  .detail-actions .button {
+    min-width: 0;
+  }
+  .filter-group,
+  .table-toolbar {
+    align-items: stretch;
+  }
+  .metric-grid,
+  .metric-grid-four,
+  .table-toolbar {
+    gap: 8px;
+  }
+  .allocation-grid,
+  .audit-detail,
+  .budget-card-list,
+  .cell-grid,
+  .collab-form-row,
+  .collab-form-row-three,
+  .form-grid-inline-action {
+    grid-template-columns: 1fr;
+  }
+  .metric-grid,
+  .metric-grid-four,
+  .stage-pipeline {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .detail-actions,
+  .search-field {
+    width: 100%;
+  }
+  .research-notes li,
+  :is(.definition-grid, .runtime-list) > div {
+    gap: 4px;
+    grid-template-columns: 1fr;
+  }
+  .detail-actions {
+    justify-content: flex-end;
+  }
+  .detail-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .metric-value {
+    font-size: var(--text-xl);
+  }
+  .table-toolbar {
+    flex-direction: column;
+  }
+  .timeline-list li {
+    grid-template-columns: 88px 22px minmax(0, 1fr);
+  }
+}
+@media (max-width: 480px) {
+  .button-label,
+  .modal-header p {
+    display: none;
+  }
+  .bar-chart,
+  .detail-title-with-status {
+    gap: 6px;
+  }
+  .cell-stat-row,
+  .form-grid-two {
+    grid-template-columns: 1fr;
+  }
+  .modal-layer {
+    padding: 0;
+  }
+  .detail-title-with-status {
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .detail-title-with-status h2 {
+    flex-basis: 100%;
+  }
+  .metric-grid > :last-child:nth-child(odd) {
+    grid-column: 1/-1;
+  }
+  .metric-grid .metric-figure {
+    flex-wrap: wrap;
+  }
+  .metric-grid .metric-heading {
+    white-space: normal;
+    line-height: 1.35;
+  }
+  .metric-grid .metric-card {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .metric-grid .metric-detail {
+    line-height: 1.4;
+  }
+  .metric-grid .metric-value {
+    font-size: var(--text-lg);
+  }
+  .modal {
+    border: 0;
+    max-height: 100dvh;
+    width: 100%;
+  }
+  .modal-footer .button {
+    flex: 1;
+  }
+  .tabs {
+    gap: 2px;
+    overflow-x: auto;
+  }
+  .toast {
+    bottom: 12px;
+    inset-inline: 12px;
+    max-width: none;
+  }
+}
+
+/* A failure inside one section reads as a quiet line in that section, not a box inside a box.
+   The full error card stays for failures that block the whole page. */
+.panel-alert-wrap {
+  border: 0;
+  background: transparent;
+}
+.error-card.error-card-compact {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+}
+.error-card-compact :is(.error-card-remediation, .error-card-details-body, .error-card-command) {
+  border: 0;
+  background: transparent;
+  padding-inline: 0;
+}
+.error-card-compact .error-card-raw {
+  background: var(--surface-sunk);
+}
+
+/* Target size (WCAG 2.2 2.5.8): small controls need 24px of room. These fix the places where two
+   undersized targets sat closer than that; layout elsewhere is unchanged. */
+.run-name-cell .run-sub-meta {
+  margin-top: var(--space-1);
+}
+.ei-tracking-head .ei-disclosure,
+.ei-step-head .text-button {
+  min-height: 24px;
+}
+.step-picker-combo .step-picker-toggle {
+  width: 24px;
+}

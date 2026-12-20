@@ -7,13 +7,12 @@ import { GitCompareArrows, Star } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { ApiError } from "../api/client";
+import { RunStatus, runStatusLabel, VisIcon } from "../components/TrackingMeta";
 import * as U from "../components/ui";
-import { formatDateTime } from "../lib/format";
+import { formatDateTime, formatRelativeTime } from "../lib/format";
 import { formatChartValue } from "../lib/metricGrouping";
 import { navigate } from "../routing";
 import type * as T from "../types";
-
-export { RunStatusBadge, RunVisibilityBadge } from "../components/ui";
 
 interface RunsPageProps {
   loadRuns: (signal: AbortSignal) => Promise<T.RunSummary[]>;
@@ -33,10 +32,10 @@ const PRIO_TOKENS =
 const NOISY_PFX = ["grad_norm/parameters/", "parameters/", "weights/", "activations/"];
 
 const fin = (v: number | null | undefined, fb: number) => (typeof v === "number" && Number.isFinite(v) ? v : fb);
-const fmtUpdated = (t: number) => {
+const updatedIso = (t: number) => {
   if (!Number.isFinite(t) || t <= 0) return null;
   const d = new Date(t * 1000);
-  return Number.isNaN(d.getTime()) ? null : formatDateTime(d.toISOString());
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
 };
 function numericMetrics(run: T.RunSummary): Record<string, number> {
   const out: Record<string, number> = {};
@@ -74,7 +73,7 @@ function pickTopMetrics(runs: T.RunSummary[], byRun: Map<string, Record<string, 
         hb = pb < PRIO_TOKENS.length;
       return ha !== hb ? (ha ? -1 : 1) : cb - ca || pa - pb || a.localeCompare(b);
     })
-    .slice(0, 3)
+    .slice(0, 2)
     .map(([k]) => k);
 }
 const topMetric = (run: T.RunSummary): [string, number] | null => {
@@ -105,7 +104,6 @@ export function RunsPage(p: RunsPageProps) {
       groups = new Set<string>();
     let unassigned = false,
       hasOwner = false,
-      hasGroup = false,
       running = 0;
     for (const r of sorted) {
       byRun.set(r.run_id, numericMetrics(r));
@@ -115,10 +113,7 @@ export function RunsPage(p: RunsPageProps) {
         hasOwner = true;
       } else unassigned = true;
       if (r.experiment) groups.add(r.experiment);
-      if (r.group) {
-        groups.add(r.group);
-        hasGroup = true;
-      }
+      if (r.group) groups.add(r.group);
       if (r.status === "running") running += 1;
     }
     const ownerOpts = [...owners].sort((a, b) => a.localeCompare(b));
@@ -126,11 +121,10 @@ export function RunsPage(p: RunsPageProps) {
     return {
       sorted,
       byRun,
-      statusOpts: [...statuses],
+      statusOpts: [...statuses].map((s) => [s, runStatusLabel(s)] as const),
       ownerOpts,
       groupOpts: [...groups].sort((a, b) => a.localeCompare(b)),
       hasOwner,
-      hasGroup,
       running,
     };
   }, [runs]);
@@ -155,7 +149,6 @@ export function RunsPage(p: RunsPageProps) {
       if (sort.key === "status") return a.status.localeCompare(b.status) * dir;
       if (sort.key === "name") return a.name.localeCompare(b.name) * dir;
       if (sort.key === "last_step") return ((a.last_step ?? -Infinity) - (b.last_step ?? -Infinity)) * dir;
-      if (sort.key === "duration") return (fin(a.duration_s, -Infinity) - fin(b.duration_s, -Infinity)) * dir;
       if (sort.key.startsWith("metric:")) {
         const k = sort.key.slice(7),
           av = meta.byRun.get(a.run_id)?.[k],
@@ -194,10 +187,10 @@ export function RunsPage(p: RunsPageProps) {
           ),
         "H:runs-select-col",
       ),
-      U.col("status", "Status", (r) => <U.RunStatusBadge status={r.status} />, "A:", true),
+      U.col("status", "Status", (r) => <RunStatus status={r.status} />, "A:run-status-cell", true),
       U.col(
         "name",
-        "Name",
+        "Run",
         (r) => (
           <>
             <div className="run-name-row">
@@ -207,46 +200,65 @@ export function RunsPage(p: RunsPageProps) {
                 </span>
               )}
               {U.tb(r.name, () => onOpenRun(r.run_id), "run-name", { title: r.name })}
+              <VisIcon visibility={r.visibility} sharedWith={r.shared_with} />
             </div>
             <div className="run-sub-meta">
-              <small className="run-id" title={r.run_id}>
-                {r.run_id}
-              </small>
               {r.experiment &&
                 (r.experiment_id && onOpenExperiment ? (
-                  U.rb(r.experiment, () => onOpenExperiment(r.experiment_id!), "collab-exp-chip")
+                  U.tb(r.experiment, () => onOpenExperiment(r.experiment_id!), "run-sub-link")
                 ) : (
-                  <span className="collab-exp-chip">{r.experiment}</span>
+                  <span>{r.experiment}</span>
                 ))}
+              {r.group && r.group !== r.experiment && <span>{r.group}</span>}
+              {r.attempts > 1 && <span>{r.attempts} attempts</span>}
+              <span className="run-id monospace">{r.run_id}</span>
             </div>
           </>
         ),
         "A:run-name-cell",
         true,
       ),
-      ...(meta.hasOwner ? [U.col<T.RunSummary>("owner", "Researcher", (r) => U.ownerPill(r.owner))] : []),
-      U.col("vis", "Visibility", (r) => <U.RunVisibilityBadge visibility={r.visibility} sharedWith={r.shared_with} />),
-      U.col("last_step", "Last step", (r) => r.last_step?.toLocaleString() ?? U.UNK, "R:numeric", true),
-      U.col("duration", "Duration", (r) => U.fmtDur(r.duration_s), "R:numeric nowrap", true),
+      ...(meta.hasOwner
+        ? [
+            U.col<T.RunSummary>(
+              "owner",
+              "Researcher",
+              (r) => (r.owner ? (currentSubject && r.owner === currentSubject ? "You" : r.owner) : U.DASH),
+              "run-owner-cell",
+            ),
+          ]
+        : []),
+      U.col("last_step", "Step", (r) => r.last_step?.toLocaleString() ?? U.DASH, "R:numeric", true),
       ...topMetrics.map((k) =>
         U.col<T.RunSummary>(
           `metric:${k}`,
-          compactKey(k),
+          k,
           (r) => {
             const v = meta.byRun.get(r.run_id)?.[k];
             return v !== undefined ? <span title={`${k}: ${v}`}>{formatChartValue(v, true)}</span> : U.DASH;
           },
-          "R:numeric monospace",
+          "R:numeric runs-metric-col",
           true,
         ),
       ),
-      ...(meta.hasGroup ? [U.col<T.RunSummary>("grp", "Group", (r) => r.group ?? "—", "run-group-cell")] : []),
-      U.col("att", "Attempts", (r) => r.attempts, "H:numeric"),
-      U.col("keys", "Keys", (r) => r.keys_count.toLocaleString(), "H:numeric"),
-      U.col("updated", "Updated", (r) => fmtUpdated(r.updated_at) ?? U.UNK, "nowrap", true),
-      U.col("tags", "Tags", (r) => U.tagList(r.tags, 2), "run-tags-cell"),
+      U.col(
+        "updated",
+        "Updated",
+        (r) => {
+          const iso = updatedIso(r.updated_at);
+          if (!iso) return U.DASH;
+          const dur = U.fmtDur(r.duration_s);
+          return (
+            <time dateTime={iso} title={`${formatDateTime(iso)}${dur !== "-" ? `, ran for ${dur}` : ""}`}>
+              {formatRelativeTime(iso)}
+            </time>
+          );
+        },
+        "nowrap run-updated-cell",
+        true,
+      ),
     ];
-  }, [allSelected, selectedSet, meta, topMetrics, onOpenRun, onOpenExperiment, visible]);
+  }, [allSelected, selectedSet, meta, topMetrics, onOpenRun, onOpenExperiment, visible, currentSubject]);
 
   const err = runsRes.error;
   if (err && (!runs || (err instanceof ApiError && err.status !== undefined && [401, 403, 503].includes(err.status))))
@@ -268,7 +280,7 @@ export function RunsPage(p: RunsPageProps) {
         description={
           <>
             Select two or more runs to compare.{" "}
-            {meta.running > 0 && <span className="live-summary">{meta.running} running · Updates every 10s</span>}
+            {meta.running > 0 && <span className="live-summary">{meta.running} running, updates every 10s</span>}
           </>
         }
       />
@@ -308,11 +320,11 @@ export function RunsPage(p: RunsPageProps) {
                         <strong>{live.name}</strong>
                       </span>
                       <span className="collab-live-run-meta">
-                        {live.owner && <span className="collab-owner-pill">{live.owner}</span>}
-                        {live.last_step !== null && <span>step {live.last_step.toLocaleString()}</span>}
+                        {live.owner && <span>{live.owner}</span>}
+                        {live.last_step !== null && <span>Step {live.last_step.toLocaleString()}</span>}
                         {top && (
-                          <span className="monospace collab-live-metric" title={`${top[0]}=${top[1]}`}>
-                            {compactKey(top[0])}={formatChartValue(top[1], true)}
+                          <span className="collab-live-metric" title={`${top[0]}: ${top[1]}`}>
+                            {compactKey(top[0])} {formatChartValue(top[1], true)}
                           </span>
                         )}
                       </span>

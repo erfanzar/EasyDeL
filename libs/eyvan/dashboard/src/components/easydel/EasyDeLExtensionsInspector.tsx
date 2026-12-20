@@ -4,10 +4,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { type LucideIcon, PackagePlus, Plus, Sparkles } from "lucide-react";
-import { type ChangeEvent, type ReactNode, useState } from "react";
+import { type ChangeEvent, type ReactNode, useEffect, useState } from "react";
 
 import type * as T from "../../types";
 import * as U from "../ui";
+import { formatHookJson, JsonTextarea, parseHookJson } from "./hookJson";
 import * as F from "./inspectorFields";
 
 export interface EasyDeLExtensionsInspectorProps {
@@ -20,26 +21,28 @@ export interface EasyDeLExtensionsInspectorProps {
   readOnly?: boolean;
   startAddPackage?: boolean;
   startAddHook?: boolean;
+  /** Reports whether any `json` hook input currently holds text that does not parse. */
+  onJsonInvalidChange?: (invalid: boolean) => void;
 }
 
-const HOOK_TARGETS = F.rows(`register_optimizer|Register Optimizer|Registers or returns a custom Optax/eFormer optimizer
-reward_func|Reward Function|Binds custom reward callable(s) into GRPO/GSPO/PPO/ORL
-env_factory|Env Factory|Returns a custom AgentFlow / RL environment instance
-data_transform|Data Transform|Binds a custom format_callback / dataset transform
-pre_init|Pre-Init Hook|Runs fn(**inputs) before eLargeModel loads
-pre_action|Pre-Action Hook|Runs fn(elm, **inputs) after model build, before actions
-post_action|Post-Action Hook|Runs fn(elm, results, **inputs) after actions finish
-custom_step|Custom Pipeline Step|Standalone Python stage executed in the workflow pipeline`) as Array<
+const HOOK_TARGETS = F.rows(`register_optimizer|Register optimizer|Registers or returns a custom Optax/eFormer optimizer
+reward_func|Reward function|Binds custom reward callable(s) into GRPO/GSPO/PPO/ORL
+env_factory|Environment factory|Returns a custom AgentFlow / RL environment instance
+data_transform|Data transform|Binds a custom format_callback / dataset transform
+pre_init|Before init|Runs fn(**inputs) before eLargeModel loads
+pre_action|Before actions|Runs fn(elm, **inputs) after model build, before actions
+post_action|After actions|Runs fn(elm, results, **inputs) after actions finish
+custom_step|Custom pipeline step|Standalone Python stage executed in the workflow pipeline`) as Array<
   [T.WorkflowHookTarget, string, string]
 >;
 const HOOK_VAL_TYPES: T.HookInputValueType[] = ["str", "int", "float", "bool", "json"];
-const PKG_KINDS = F.pairs("git=Git Repo @ Hash|pypi=PyPI Package") as ReadonlyArray<readonly ["git" | "pypi", string]>;
+const PKG_KINDS = F.pairs("git=Git repo|pypi=PyPI package") as ReadonlyArray<readonly ["git" | "pypi", string]>;
 const ENTRYPOINT_RE =
   /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 const MODULE_RE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 
 const RT_TABLE = `
-  s | install_mode        | Install mode                        | | | easydel_setup=easydel_setup.sh (cached venv);preinstalled=Preinstalled Python env;custom_setup=Custom bash setup script
+  s | install_mode        | Install mode                        | | wide | easydel_setup=easydel_setup.sh (cached venv);preinstalled=Preinstalled Python env;custom_setup=Custom bash setup script
   s | accelerator         | Accelerator ~ Runtime accelerator   | | | auto=Auto-detect from shape;tpu=TPU (JAX TPU + torch CPU);cuda=NVIDIA CUDA GPU;cpu=CPU
   t | repo                | EasyDeL repo                        | erfanzar/EasyDeL | when:setup
   t | ref                 | Branch / Tag / Commit hash ~ EasyDeL ref | main or 40-char SHA | when:setup
@@ -61,7 +64,7 @@ const HOOK_TABLE = `
   t | label       | Display label ~ Hook label                                 | Muon Optimizer
   s | target      | Workflow slot ~ Hook slot                                  | | | ${HOOK_TARGETS.map(([v, l]) => `${v}=${l}`).join(";")}
   t | entrypoint  | Python entrypoint (module.path:function_name) ~ Hook entrypoint | my_muon_opt.register:register_muon | wide
-  s | invokeMode  | Invoke mode ~ Hook invoke mode                             | | | call=Call fn(**inputs);factory=Factory (returns callable / object);pass_ref=Pass reference (partial)
+  s | invokeMode  | Invoke mode ~ Hook invoke mode                             | | wide | call=Call fn(**inputs);factory=Factory (returns callable / object);pass_ref=Pass reference (partial)
   s | sourcePkgId | Source library (optional) ~ Hook source package
 `;
 
@@ -97,13 +100,7 @@ function coerceVal(raw: string, type: T.HookInputValueType): unknown {
     const n = type === "int" ? Number.parseInt(raw, 10) : Number.parseFloat(raw);
     return Number.isFinite(n) ? n : 0;
   }
-  if (type === "json") {
-    try {
-      return JSON.parse(raw);
-    } catch {
-      return raw;
-    }
-  }
+  if (type === "json") return parseHookJson(raw).value;
   return raw;
 }
 
@@ -199,9 +196,9 @@ function renderSchemaRow(
   );
 }
 
-function hookInputRow(key: string, input: ReactNode, sub?: string) {
+function hookInputRow(key: string, input: ReactNode, sub?: string, cls?: string) {
   return (
-    <label key={key} className="wf-hook-input-row">
+    <label key={key} className={U.cx("wf-hook-input-row", cls)}>
       <span>
         <code>{key}</code>
         {sub && <small>{sub}</small>}
@@ -214,7 +211,7 @@ function hookInputRow(key: string, input: ReactNode, sub?: string) {
 function renderHookInput(f: T.HookInputField, val: unknown, readOnly: boolean, onVal: (raw: string) => void) {
   const vt = f.value_type;
   const isBool = vt === "bool";
-  const txtVal = vt === "json" && typeof val !== "string" ? JSON.stringify(val) : String(val ?? "");
+  const txtVal = String(val ?? "");
   const attrs = isBool ? { checked: Boolean(val) } : { value: txtVal, step: vt === "float" ? "any" : undefined };
   const onCh = (e: ChangeEvent<HTMLInputElement>) => onVal(isBool ? String(e.target.checked) : e.target.value);
   const type = isBool ? "checkbox" : vt === "int" || vt === "float" ? "number" : "text";
@@ -295,7 +292,7 @@ function CodeSection(p: EasyDeLExtensionsInspectorProps) {
     ] as const;
     const meta = it.auth_secret_mount ? `Private auth via secret mount: ${it.auth_secret_mount}` : null;
     const rm = !readOnly && <F.RemoveBtn label={`Remove package ${name}`} onClick={() => rmPkg(it.id)} />;
-    const head = [it.kind === "git" ? "GIT" : "PyPI", "wf-pill-code", name, sub] as const;
+    const head = [it.kind === "git" ? "Git" : "PyPI", "wf-pill-code", name, sub] as const;
     const gitRow = ([k, val, ph]: (typeof gitRows)[number]) => {
       const onCh = (e: F.Ch) => updPkg(it.id, k, e.target.value);
       return hookInputRow(
@@ -320,9 +317,9 @@ function CodeSection(p: EasyDeLExtensionsInspectorProps) {
 
   return (
     <>
-      <F.Card title="EasyDeL Base Runtime" bind={rtBind} readOnly={readOnly} specs={rtSpecs} />
+      <F.Card title="EasyDeL runtime" bind={rtBind} readOnly={readOnly} specs={rtSpecs} />
       <ListCard
-        title={`Custom Repos & Libraries (${rt.extra_packages.length})`}
+        title={`Extra repos and libraries (${rt.extra_packages.length})`}
         hint={pkgHint}
         readOnly={readOnly}
         startAdd={p.startAddPackage}
@@ -339,6 +336,18 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
   const { runtime: rt, onChangeRuntime: setRt, onSelectCustomOptimizerName: pickOpt, readOnly = false } = p;
   const [importErr, setImportErr] = useState<string | null>(null);
   const [hook, setHook] = useState<HookDraft>(INIT_HOOK);
+  // Raw text of json hook inputs, keyed `${hookId}.${name}`; only parsed values reach the runtime.
+  const [jsonRaw, setJsonRaw] = useState<Record<string, string>>({});
+  const jsonBad = rt.python_hooks.some((h) =>
+    h.input_schema.some(
+      (f) => f.value_type === "json" && Boolean(parseHookJson(jsonRaw[`${h.id}.${f.name}`] ?? "").error),
+    ),
+  );
+  const onJsonBad = p.onJsonInvalidChange;
+  useEffect(() => {
+    onJsonBad?.(jsonBad);
+    return () => onJsonBad?.(false);
+  }, [jsonBad, onJsonBad]);
   const patchHook = (u: Partial<HookDraft>) => setHook((c) => ({ ...c, ...u }));
   const patchField = (idx: number, u: Partial<HookDraftField>) =>
     setHook((c) => ({ ...c, fields: c.fields.map((f, i) => (i === idx ? { ...f, ...u } : f)) }));
@@ -368,12 +377,14 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
       const name = f.name.trim();
       if (!name) continue;
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return `Input name '${name}' must be a valid Python identifier.`;
+      const jsonErr = f.value_type === "json" ? parseHookJson(f.rawValue).error : undefined;
+      if (jsonErr) return `Input '${name}': ${jsonErr}`;
       const val = coerceVal(f.rawValue, f.value_type);
-      inputs[name] = val;
+      if (val !== undefined) inputs[name] = val;
       schema.push({
         name,
         value_type: f.value_type,
-        default: val,
+        default: val ?? null,
         required: f.required,
         description: f.description.trim(),
       });
@@ -406,6 +417,35 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
     setHooks((hs) =>
       hs.map((h) => (h.id === hId ? { ...h, inputs: { ...h.inputs, [f.name]: coerceVal(raw, f.value_type) } } : h)),
     );
+  const updJson = (hId: string, f: T.HookInputField, raw: string) => {
+    setJsonRaw((c) => ({ ...c, [`${hId}.${f.name}`]: raw }));
+    const parsed = parseHookJson(raw);
+    if (parsed.error) return;
+    setHooks((hs) =>
+      hs.map((h) => {
+        if (h.id !== hId) return h;
+        const inputs = { ...h.inputs };
+        if ("value" in parsed) inputs[f.name] = parsed.value;
+        else delete inputs[f.name]; // empty = use the default
+        return { ...h, inputs };
+      }),
+    );
+  };
+  const hookInput = (it: T.WorkflowCallableHook, f: T.HookInputField) => {
+    if (f.value_type !== "json")
+      return renderHookInput(f, it.inputs[f.name] ?? f.default ?? "", readOnly, (raw) => updInput(it.id, f, raw));
+    const raw = jsonRaw[`${it.id}.${f.name}`] ?? formatHookJson(it.inputs[f.name] ?? f.default);
+    const input = (
+      <JsonTextarea
+        label={`${it.label} ${f.name}`}
+        value={raw}
+        disabled={readOnly}
+        error={parseHookJson(raw).error}
+        onChange={(r) => updJson(it.id, f, r)}
+      />
+    );
+    return hookInputRow(f.name, input, "json", "wf-hook-input-json");
+  };
   const addField = () => patchHook({ fields: [...hook.fields, { ...EMPTY_FIELD }] });
   const rmField = (idx: number) => patchHook({ fields: hook.fields.filter((_, i) => i !== idx) });
   const rmImp = (m: string) => () => setRt({ ...rt, python_imports: rt.python_imports.filter((x) => x !== m) });
@@ -429,11 +469,7 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
     return (
       <ItemCard key={it.id} dim={!it.enabled} head={head} pills={pills} meta={meta} right={right}>
         {it.input_schema.length > 0 && (
-          <div className="wf-hook-inputs-grid">
-            {it.input_schema.map((f) =>
-              renderHookInput(f, it.inputs[f.name] ?? f.default ?? "", readOnly, (raw) => updInput(it.id, f, raw)),
-            )}
-          </div>
+          <div className="wf-hook-inputs-grid">{it.input_schema.map((f) => hookInput(it, f))}</div>
         )}
         {it.target === "register_optimizer" &&
           pickOpt &&
@@ -448,7 +484,7 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
       <F.FieldGrid specs={hookSpecs} bind={F.objBinding(hook, patchHook)} />
       <div className="wf-schema-builder">
         <div className="wf-section-head-row">
-          <span className="wf-section-title">Function Inputs (Typed GUI Schema)</span>
+          <span className="wf-section-title">Function inputs</span>
           <F.Btn icon={Plus} size={12} v="mini" onClick={addField} label="Add input" />
         </div>
         {hook.fields.map((f, i) => renderSchemaRow(f, i, patchField, rmField))}
@@ -457,7 +493,7 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
   );
   const impHint = (
     <>
-      Imported before EasyDeL runs — ideal for <code>@register_optimizer</code>, <code>@register_module</code>, or
+      Imported before EasyDeL runs - ideal for <code>@register_optimizer</code>, <code>@register_module</code>, or
       custom parsers.
     </>
   );
@@ -465,7 +501,7 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
 
   return (
     <>
-      <F.Card title={`Side-Effect Python Imports (${rt.python_imports.length})`} hint={impHint}>
+      <F.Card title={`Python imports (${rt.python_imports.length})`} hint={impHint}>
         {importItems.length > 0 && (
           <F.ChipList pillClass="wf-pill-hook monospace" readOnly={readOnly} items={importItems} />
         )}
@@ -475,7 +511,7 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
         {importErr && <F.Alert icon={false}>{importErr}</F.Alert>}
       </F.Card>
       <ListCard
-        title={`Python Function Hooks (${rt.python_hooks.length})`}
+        title={`Python function hooks (${rt.python_hooks.length})`}
         hint={hookHint}
         readOnly={readOnly}
         startAdd={p.startAddHook}

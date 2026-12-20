@@ -167,7 +167,7 @@ export const sr = (text: string) => (
 export const asMap = (v: unknown) =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 export const UNK = <span className="unknown-value">unknown</span>;
-export const DASH = <span className="muted">—</span>;
+export const DASH = <span className="muted">-</span>;
 export const csv = (v: unknown) => parseCsv(String(v ?? ""));
 
 export function PageHeading({
@@ -576,17 +576,17 @@ export const cols = <R,>(defs: ColDef<R>[]): DataColumn<R>[] =>
     d ? [{ ...col(d[0], d[1], d[2], d[3] === "numeric" ? "H:numeric" : d[3]), ...(d[4] ? { title: d[4] } : {}) }] : [],
   );
 
-export const fmtNum = (v: unknown, d = 3, fb = "—") =>
+export const fmtNum = (v: unknown, d = 3, fb = "-") =>
   typeof v === "number" && Number.isFinite(v)
     ? v.toLocaleString(undefined, { maximumFractionDigits: d })
     : v == null
       ? fb
       : String(v);
-export const fmtPct = (v: number | null, d = 1, fb = "—") => (v === null ? fb : `${fmtNum(v * 100, d, fb)}%`);
+export const fmtPct = (v: number | null, d = 1, fb = "-") => (v === null ? fb : `${fmtNum(v * 100, d, fb)}%`);
 export const pct = (v?: number | null, suf = "%") =>
-  v != null && Number.isFinite(v) ? `${Math.round(v * 100)}${suf}` : "—";
+  v != null && Number.isFinite(v) ? `${Math.round(v * 100)}${suf}` : "-";
 export const fmtDur = (s: number | null | undefined) =>
-  typeof s === "number" && Number.isFinite(s) && s >= 0 ? formatDurationSeconds(s) : "—";
+  typeof s === "number" && Number.isFinite(s) && s >= 0 ? formatDurationSeconds(s) : "-";
 export const fmtJson = (v: unknown, fb = "null"): string => {
   if (typeof v === "string") return v;
   if (v == null) return fb;
@@ -910,29 +910,6 @@ export const emaRange = (val: number, on: (n: number) => void, aria = "EMA smoot
 export const checkBox = (aria: string, checked: boolean, on: () => void) => (
   <input type="checkbox" aria-label={aria} checked={checked} onChange={on} />
 );
-export const ownerPill = (owner?: string | null) => (owner ? <span className="collab-owner-pill">{owner}</span> : DASH);
-export const RunStatusBadge = ({ status }: { status: string }) => statusPill(status);
-export function RunVisibilityBadge({
-  visibility = "team",
-  sharedWith,
-}: {
-  visibility?: T.RunVisibility;
-  sharedWith?: string[];
-}) {
-  const n = sharedWith?.length ?? 0;
-  const [Icon, lbl, title] =
-    visibility === "private"
-      ? [Ic.Lock, "Private", "Private to owner and project admins"]
-      : visibility === "shared"
-        ? [Ic.Users, `Shared (${n})`, n ? `Shared with: ${sharedWith!.join(", ")}` : "Shared selectively"]
-        : [Ic.Globe, "Team", "Visible to project team"];
-  return (
-    <span className={`collab-vis-badge collab-vis-${visibility}`} title={title}>
-      {ico(Icon, 10)}
-      {lbl}
-    </span>
-  );
-}
 export const refreshBtn = (aria: string, on: () => void, title?: string) =>
   rb("Refresh", on, "tracking-meta-action", { icon: Ic.RefreshCw, size: 11, aria, title });
 export const empty = (title: string, detail: string, Icon: Ic.LucideIcon = Ic.SearchX) => (

@@ -136,7 +136,8 @@ describe("Collaborative Runs, Experiments & Speedruns Hub", () => {
     );
 
     expect(await screen.findByText("Atari Pong Speedrun")).toBeDefined();
-    expect(screen.getByRole("complementary", { name: "Live team feed" })).toBeDefined();
+    const recentNotes = await screen.findByRole("region", { name: "Recent notes" });
+    expect(within(recentNotes).getByText(mockNotes[0].body)).toBeDefined();
 
     // Filter to speedruns only hides regular experiments.
     fireEvent.click(screen.getByRole("button", { name: "Speedruns" }));
@@ -215,7 +216,7 @@ describe("Collaborative Runs, Experiments & Speedruns Hub", () => {
     );
 
     const table = await screen.findByRole("table");
-    expect(within(table).getByText("#1")).toBeDefined();
+    expect(within(table).getByRole("img", { name: "Record" }).parentElement!.textContent).toBe("1");
     expect(within(table).getByText("muon-fp8-v2")).toBeDefined();
     expect(within(table).getByText("-0.07")).toBeDefined();
     expect(within(table).getByText(/Reached in 412s \/ 1,800 steps/)).toBeDefined();

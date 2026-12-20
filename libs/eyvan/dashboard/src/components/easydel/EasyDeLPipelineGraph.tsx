@@ -4,10 +4,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertCircle, AlertTriangle, CheckCircle2, Layers, Plus, Sparkles } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import type * as T from "../../types";
-import { asObj, Btn, NODE_ICONS, pairs, plural, rows } from "./inspectorFields";
+import * as U from "../ui";
+import { asObj, NODE_ICONS, plural, rows } from "./inspectorFields";
 
 export type WorkflowNodeId = "code" | "hooks" | "model" | "data" | "train" | "stage2" | "infra";
 
@@ -48,64 +49,102 @@ const shortRef = (ref?: string | null, res?: string | null) =>
 const sv = (v: unknown, fb = "") => String(v ?? fb);
 
 function formatAxisDims(dims: unknown) {
-  if (!Array.isArray(dims) || !dims.length) return "auto mesh";
-  const parts = dims.slice(0, 6).flatMap((v, i) => (String(v).endsWith("1") ? [] : [`${AXES[i]}${v}`]));
-  return parts.length ? parts.join(" · ") : "1× single";
+  if (!Array.isArray(dims) || !dims.length) return "Auto";
+  const parts = dims.slice(0, 6).flatMap((v, i) => (String(v).endsWith("1") ? [] : [`${AXES[i]}=${v}`]));
+  return parts.length ? parts.join(", ") : "Single device";
 }
 
-const CANVAS_W = 1080;
-const CANVAS_H = 406;
-const NODE_W = 232;
-const NODE_H = 152;
-const NODES = rows(`code|18|26|Code & Libraries|wf-node-code
-hooks|18|224|Imports & Python Hooks|wf-node-hook
-model|288|26|Model & Sharding|wf-node-model
-data|288|224|Data & Environments|wf-node-hook
-train|558|26|Stage 1 · Train / ORL|wf-node-flow
-stage2|558|224|Stage 2 · Eval / Serve / Step|wf-node-flow
-infra|828|125|Hardware & Telemetry|wf-node-infra`).map(
-  ([id, x, y, eb, acc]) => [id as WorkflowNodeId, +x, +y, eb, acc] as const,
-);
-const COORDS = Object.fromEntries(NODES.map(([id, x, y]) => [id, [x, y]])) as Record<WorkflowNodeId, [number, number]>;
-const LEGEND = pairs("code=Code & repos|hook=Imports, hooks & data|model=Model & mesh|flow=Stage flow");
-const STAGE_MENU = pairs(
-  "eval=Benchmark Eval (lm-eval)|serve=eSurge OpenAI Server|custom_step=Custom Python Step Hook",
-) as Array<["eval" | "serve" | "custom_step", string]>;
+/**
+ * id | sentence-case title | edge colour family. Placement lives in CSS
+ * (grid-template-areas on .wf-graph-canvas, keyed by data-node), so nodes size
+ * to their content and edges are drawn from the measured node boxes.
+ */
+const NODES = rows(`code|Code and libraries|wf-node-code
+hooks|Imports and hooks|wf-node-hook
+model|Model and sharding|wf-node-model
+data|Data and environments|wf-node-hook
+train|Training|wf-node-flow
+stage2|Evaluation and serving|wf-node-flow
+infra|Hardware and tracking|wf-node-infra`).map(([id, title, acc]) => [id as WorkflowNodeId, title, acc] as const);
+const LEGEND = [
+  ["code", "Dashed cyan: code and installed repos"],
+  ["hook", "Green: imports, hooks and data"],
+  ["model", "Violet: model weights and mesh"],
+  ["flow", "Amber: stage order"],
+] as const;
+const STAGE_MENU = [
+  ["eval", "Benchmark eval (lm-eval)"],
+  ["serve", "eSurge OpenAI server"],
+  ["custom_step", "Custom Python step"],
+] as const;
 const EDGE_KINDS = ["code", "hook", "model", "flow"] as const;
 const MARKER_ATTRS = { viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 6, markerHeight: 6 };
-const SVG_ATTRS = {
-  className: "wf-graph-edges",
-  viewBox: `0 0 ${CANVAS_W} ${CANVAS_H}`,
-  width: "100%",
-  preserveAspectRatio: "none",
-  height: CANVAS_H,
-};
 
 type EdgeKind = (typeof EDGE_KINDS)[number];
 type EdgeRow = [string, WorkflowNodeId, WorkflowNodeId, EdgeKind, string];
 type NodeRow = (typeof NODES)[number];
-type CardLine = { label?: string; text: string; hl?: EdgeKind };
-type CardData = [title: string, lines: CardLine[], footer?: string, inactive?: boolean];
-const ln = (text: string, hl?: EdgeKind, label?: string): CardLine => ({ text, hl, label });
+/** A node's box in canvas pixels, measured from the DOM. */
+type Box = { x: number; y: number; w: number; h: number };
+type CanvasLayout = { w: number; h: number; boxes: Partial<Record<WorkflowNodeId, Box>> };
+/** A label/value pair shown on a node; `hl` tints the value with the edge colour it feeds. */
+type Fact = [label: string, value: string, hl?: EdgeKind];
+type CardData = { facts: Fact[]; empty?: string; inactive?: boolean };
 
-function bezierPath(fromId: WorkflowNodeId, toId: WorkflowNodeId) {
-  const [fx, fy] = COORDS[fromId];
-  const [tx, ty] = COORDS[toId];
-  if (fx === tx) {
-    const x = fx + NODE_W / 2;
-    const y1 = fy + NODE_H;
-    const cy = (fy + NODE_H + ty) / 2;
-    return { d: `M ${x} ${y1} C ${x} ${cy}, ${x} ${cy}, ${x} ${ty}`, midX: x, midY: cy };
+/**
+ * Bezier between two measured boxes: bottom to top when the target sits below the source (labelled when
+ * they share a column), otherwise right edge to left edge.
+ */
+function bezierPath(a: Box, b: Box) {
+  if (b.y >= a.y + a.h - 1) {
+    const x1 = a.x + a.w / 2;
+    const x2 = x1 >= b.x && x1 <= b.x + b.w ? x1 : b.x + b.w / 2;
+    const y1 = a.y + a.h;
+    const cy = (y1 + b.y) / 2;
+    return {
+      d: `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${b.y}`,
+      midX: x1,
+      midY: cy + 4,
+      vertical: Math.abs(a.x - b.x) < 1 && Math.abs(a.w - b.w) < 1,
+    };
   }
-  const x1 = fx + NODE_W;
-  const y1 = fy + NODE_H / 2;
-  const y2 = ty + NODE_H / 2;
-  const dx = Math.max(40, (tx - x1) * 0.48);
+  const x1 = a.x + a.w;
+  const y1 = a.y + a.h / 2;
+  const y2 = b.y + b.h / 2;
+  const dx = Math.max(24, (b.x - x1) * 0.48);
   return {
-    d: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${tx - dx} ${y2}, ${tx} ${y2}`,
-    midX: (x1 + tx) / 2,
+    d: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${b.x - dx} ${y2}, ${b.x} ${y2}`,
+    midX: (x1 + b.x) / 2,
     midY: (y1 + y2) / 2 - 7,
+    vertical: false,
   };
+}
+
+/** Measures node boxes relative to the canvas and re-measures whenever the canvas or a node resizes. */
+function useCanvasLayout() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState<CanvasLayout | null>(null);
+  useLayoutEffect(() => {
+    const canvas = ref.current;
+    if (!canvas || typeof ResizeObserver === "undefined") return;
+    const nodes = Array.from(canvas.querySelectorAll<HTMLElement>("[data-node]"));
+    const measure = () => {
+      const boxes: CanvasLayout["boxes"] = {};
+      for (const el of nodes)
+        boxes[el.dataset.node as WorkflowNodeId] = {
+          x: el.offsetLeft,
+          y: el.offsetTop,
+          w: el.offsetWidth,
+          h: el.offsetHeight,
+        };
+      const next = { w: canvas.clientWidth, h: canvas.clientHeight, boxes };
+      setLayout((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(canvas);
+    for (const el of nodes) observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return [ref, layout] as const;
 }
 
 function buildGraphModel(p: EasyDeLPipelineGraphProps) {
@@ -129,181 +168,193 @@ function buildGraphModel(p: EasyDeLPipelineGraphProps) {
   const imps = rt.python_imports;
   const primary: WorkflowNodeId = hasTrain ? "train" : "stage2";
 
-  const tailEdge: EdgeRow = hasTrain
-    ? ["train-infra", "train", "infra", "flow", "telemetry"]
-    : ["stage2-infra", "stage2", "infra", "flow", "serve / eval"];
   const edgeRows: EdgeRow[] = [
     ["code-hooks", "code", "hooks", "code", "installs"],
     ["code-stage", "code", primary, "code", "runtime"],
-    ["model-stage", "model", primary, "model", "weights + mesh"],
+    ["model-stage", "model", primary, "model", "weights and mesh"],
   ];
   if (imps.length || hooks.length)
-    edgeRows.push(["hooks-stage", "hooks", primary, "hook", optHook ? "opt + hooks" : "binds fn"]);
-  if (hasTrain) edgeRows.push(["data-train", "data", "train", "hook", "batches / env"]);
+    edgeRows.push(["hooks-stage", "hooks", primary, "hook", optHook ? "optimizer and hooks" : "binds functions"]);
+  if (hasTrain) edgeRows.push(["data-train", "data", "train", "hook", "batches"]);
   if (hasTrain && hasStage2)
     edgeRows.push(
       ["train-stage2", "train", "stage2", "flow", "checkpoint"],
       ["stage2-infra", "stage2", "infra", "flow", "metrics"],
     );
-  else edgeRows.push(tailEdge);
-  const edges = edgeRows.map(([id, from, to, kind, label]) => ({ id, from, to, kind, label, ...bezierPath(from, to) }));
+  else
+    edgeRows.push(
+      hasTrain
+        ? ["train-infra", "train", "infra", "flow", "telemetry"]
+        : ["stage2-infra", "stage2", "infra", "flow", "serve or eval"],
+    );
+  const edges = edgeRows.map(([id, from, to, kind, label]) => ({ id, from, to, kind, label }));
 
-  const aux = ["reference_model", "reward_model", "teacher_model", "target_model"]
-    .filter((k) => Boolean(asObj(cfg[k]).name_or_path))
-    .map((k) => k.replace("_model", ""));
   const informs = Array.isArray(mixture.informs) ? mixture.informs : [];
   const inf0 = asObj(informs[0]);
-  const tType = sv(tr.trainer_type, hasTrain ? "sft" : "—");
+  const tType = sv(tr.trainer_type, "sft");
   const optName = sv(tr.optimizer, optHook ? optHook.label : "adamw");
   const customOpt =
     Boolean(optHook || imps.length) &&
     !["adamw", "lion", "rmsprop", "adafactor", "muon"].includes(optName.toLowerCase());
+  const more = (n: number) => (n > 0 ? `, +${n} more` : "");
 
   const pText = (x: T.WorkflowPackageSpec) =>
-    x.kind === "git"
-      ? `+ ${x.label || x.repo} ${shortRef(x.ref, x.resolved_commit)}`
-      : `+ ${x.package_spec || x.label}`;
-  const pkgLines = pkgs.length
-    ? pkgs.slice(0, 2).map((x) => ln(pText(x), "code"))
-    : [ln("No custom repos yet — click to add")];
-  const pkgFoot = !pkgs.length
-    ? rt.pin_ref
-      ? "commit-pinned"
-      : "floating ref"
-    : pkgs.length > 2
-      ? `+${pkgs.length - 2} more libraries`
-      : `${pkgs.length} extra ${pkgs.length === 1 ? "library" : "libraries"}`;
-
-  const hookLines = [
-    ...imps.slice(0, 1).map((m) => ln(m, "hook", "import")),
-    ...hooks.slice(0, 2).map((h) => {
-      const inp = Object.entries(h.inputs)
-        .slice(0, 2)
-        .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
-        .join(", ");
-      return ln(`${h.label}${inp ? ` (${inp})` : ""}`, "hook", h.target.replace("_", " "));
-    }),
-  ];
-  if (!hookLines.length) hookLines.push(ln("Add custom optimizer, reward fn, or step"));
-
-  const d0 =
-    (informs.length && `${plural(informs.length, "source")}${mixture.pack_tokens ? " · packed" : ""}`) ||
-    (hasTrain ? "Configure mixture or RL environment" : "Not used for eval/serve-only runs");
-  const dataLines = [ln(d0)];
-  if (tr.environment || tr.prime_hub_envs) {
-    const tStr = tr.max_turns ? ` · ${sv(tr.max_turns)} turns` : "";
-    dataLines.push(ln(`RL env: ${sv(tr.environment, "PrimeHub")}${tStr}`, "hook"));
-  } else if (rewardHooks.length) dataLines.push(ln(`Bound ${rewardHooks.map((h) => h.target).join(", ")}`, "hook"));
-
-  const seq = `${sv(tr.max_length ?? tr.max_completion_length, "4096")}${tr.esurge_importance_sampling_mode ? ` · ${sv(tr.esurge_importance_sampling_mode)}` : ""}`;
-  const optLine = `opt: ${optName}${customOpt || optHook ? " (custom)" : ""} · lr ${sv(tr.learning_rate, "auto")}`;
-  const s2Lines: CardLine[] = [];
-  if (serveAct) {
-    const sTxt = `port ${sv(serveAct.params?.port, "11556")} · max_seqs ${sv(asObj(esurge.runtime).max_num_seqs, "128")}`;
-    s2Lines.push(ln(sTxt, "flow"));
-  }
-  if (evalAct) {
-    const ts = Array.isArray(evalAct.params?.tasks) ? evalAct.params.tasks.join(", ") : "gsm8k";
-    s2Lines.push(ln(`tasks: ${ts}`, "flow"));
-  }
-  if (customSteps.length) s2Lines.push(ln(`custom step: ${customSteps.map((h) => h.entrypoint).join(", ")}`, "hook"));
-  if (!hasStage2) s2Lines.push(ln("Add eval, eSurge serve, or custom Python step"));
-
-  const mSub =
-    (aux.length && `Aux roles: ${aux.join(", ")}`) ||
-    (Boolean(quant.apply_quantization || quant.method || quant.model || quant.kv_cache || quant.training) &&
-      "Quantization requested") ||
-    sv(model.task, "causal-language-model");
-  const dTitle =
-    (informs.length && sv(inf0.data_files ?? inf0.type, "Dataset mixture")) ||
-    (Boolean(tr.environment) && `Env: ${sv(tr.environment)}`) ||
-    (rewardHooks[0] && `Hook: ${rewardHooks[0].label}`) ||
-    "No dataset attached";
-  const dFoot =
-    (Boolean(tr.environment_backend) && `backend: ${sv(tr.environment_backend)}`) ||
-    (informs.length ? sv(inf0.split, "train") : undefined);
-  const tTitle = !hasTrain
-    ? "Skipped (No train stage)"
-    : tr.base_trainer_type
-      ? `${tType} (${sv(tr.base_trainer_type)})`
-      : tType.toUpperCase();
-  const s2Title =
-    (serveAct && "eSurge OpenAI Server") ||
-    (evalAct && "Benchmark Eval") ||
-    customSteps[0]?.label ||
-    "Optional Post-Stage";
-  const hTitle =
-    (hooks.length && plural(hooks.length, "Python hook")) ||
-    (imps.length && plural(imps.length, "auto-import")) ||
-    "Standard eLarge";
-  const trackText = `${tracking.auto_link_eyvan_track ? "Eyvan Runs linked" : "Tracking off"} · ${plural(Object.keys(secretMounts).length, "secret mount")}`;
-  const trainLines = hasTrain
-    ? [ln(optLine, optHook ? "hook" : "flow"), ln(`batch ${sv(tr.total_batch_size, "32")} · seq ${seq}`)]
-    : [ln("Click to add a training stage")];
-  const hwLine = `${plural(hw.pods, "pod")} · ${hw.priority_band}${hw.zone ? ` · ${hw.zone}` : ""}`;
-  const cTitle =
-    rt.install_mode === "preinstalled" ? "Preinstalled env" : `EasyDeL ${shortRef(rt.ref, rt.resolved_commit)}`;
-  const mLine = `${sv(loader.dtype, "bf16")} · ${formatAxisDims(sharding.axis_dims)}`;
-  const attnFoot = sv(asObj(asObj(cfg.base_config).values).attn_mechanism, "attn: auto");
-  const tFoot = hasTrain ? `save: ${sv(tr.save_directory, "EasyDeL-Checkpoints")}` : undefined;
-  const hwFoot = hw.checkpointable
-    ? "spot checkpointing on"
-    : `${Math.round(hw.estimated_duration_seconds / 3600)}h est.`;
+    x.kind === "git" ? `${x.label || x.repo} ${shortRef(x.ref, x.resolved_commit)}` : (x.package_spec ?? x.label);
+  const hookText = (h: T.WorkflowCallableHook) => {
+    const inp = Object.entries(h.inputs)
+      .slice(0, 2)
+      .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+      .join(", ");
+    return `${h.label}${inp ? ` (${inp})` : ""}`;
+  };
 
   const cards: Record<WorkflowNodeId, CardData> = {
-    code: [cTitle, [ln(rt.repo || "erfanzar/EasyDeL"), ...pkgLines], pkgFoot],
-    hooks: [hTitle, hookLines, imps.length || hooks.length ? "emits run_easydel_workflow.py" : "direct elarge CLI"],
-    model: [sv(model.name_or_path, "Unset model"), [ln(mLine, "model"), ln(mSub)], attnFoot],
-    data: [dTitle, dataLines, dFoot, !hasTrain],
-    train: [tTitle, trainLines, tFoot, !hasTrain],
-    stage2: [s2Title, s2Lines, hasStage2 ? plural(actions.length, "pipeline action") : "click + Add Stage", !hasStage2],
-    infra: [hw.fleet && hw.shape ? `${hw.fleet}/${hw.shape}` : "Choose hardware", [ln(hwLine), ln(trackText)], hwFoot],
+    code: {
+      facts: [
+        ["EasyDeL", rt.install_mode === "preinstalled" ? "Preinstalled" : shortRef(rt.ref, rt.resolved_commit)],
+        ["Repo", rt.repo || "erfanzar/EasyDeL"],
+        [
+          "Libraries",
+          pkgs.length ? `${pText(pkgs[0])}${more(pkgs.length - 1)}` : "None",
+          pkgs.length ? "code" : undefined,
+        ],
+        ["Ref", rt.pin_ref ? "Pinned on save" : "Floating"],
+      ],
+    },
+    hooks: {
+      facts: [
+        ["Imports", imps.length ? `${imps[0]}${more(imps.length - 1)}` : "None", imps.length ? "hook" : undefined],
+        [
+          "Hooks",
+          hooks.length ? `${hookText(hooks[0])}${more(hooks.length - 1)}` : "None",
+          hooks.length ? "hook" : undefined,
+        ],
+        ["Launcher", imps.length || hooks.length ? "run_easydel_workflow.py" : "elarge CLI"],
+      ],
+    },
+    model: {
+      facts: [
+        ["Model", sv(model.name_or_path, "Not set"), "model"],
+        ["Dtype", sv(loader.dtype, "bf16")],
+        ["Mesh", formatAxisDims(sharding.axis_dims)],
+        ["Attention", sv(asObj(asObj(cfg.base_config).values).attn_mechanism, "Auto")],
+        ...(quant.apply_quantization || quant.method || quant.model || quant.kv_cache || quant.training
+          ? ([["Quantization", "Requested", "model"]] as Fact[])
+          : []),
+      ],
+    },
+    data: {
+      inactive: !hasTrain,
+      empty: hasTrain ? "No dataset yet. Select to add one." : "Not used by eval or serve runs.",
+      facts: [
+        ...(informs.length
+          ? ([
+              ["Dataset", sv(inf0.data_files ?? inf0.type, "Mixture")],
+              ["Sources", `${informs.length}${mixture.pack_tokens ? ", packed" : ""}`],
+            ] as Fact[])
+          : []),
+        ...(tr.environment || tr.prime_hub_envs
+          ? ([
+              [
+                "Environment",
+                `${sv(tr.environment, "PrimeHub")}${tr.max_turns ? `, ${sv(tr.max_turns)} turns` : ""}`,
+                "hook",
+              ],
+            ] as Fact[])
+          : rewardHooks.length
+            ? ([["Bound", rewardHooks.map((h) => h.label).join(", "), "hook"]] as Fact[])
+            : []),
+      ],
+    },
+    train: {
+      inactive: !hasTrain,
+      empty: "No training stage. Select to add one.",
+      facts: hasTrain
+        ? [
+            ["Trainer", tr.base_trainer_type ? `${tType} (${sv(tr.base_trainer_type)})` : tType, "flow"],
+            ["Optimizer", `${optName}${customOpt || optHook ? " (custom)" : ""}`, optHook ? "hook" : undefined],
+            ["Learning rate", sv(tr.learning_rate, "Auto")],
+            ["Batch size", sv(tr.total_batch_size, "32")],
+          ]
+        : [],
+    },
+    stage2: {
+      inactive: !hasStage2,
+      empty: "Optional. Add an eval, a server or a custom step.",
+      facts: [
+        ...(serveAct
+          ? ([
+              ["Serve port", sv(serveAct.params?.port, "11556"), "flow"],
+              ["Max sequences", sv(asObj(esurge.runtime).max_num_seqs, "128")],
+            ] as Fact[])
+          : []),
+        ...(evalAct
+          ? ([
+              ["Eval tasks", Array.isArray(evalAct.params?.tasks) ? evalAct.params.tasks.join(", ") : "gsm8k", "flow"],
+            ] as Fact[])
+          : []),
+        ...(customSteps.length
+          ? ([["Custom step", customSteps.map((h) => h.entrypoint).join(", "), "hook"]] as Fact[])
+          : []),
+      ],
+    },
+    infra: {
+      facts: [
+        ["Hardware", hw.fleet && hw.shape ? `${hw.fleet}/${hw.shape}` : "Not chosen"],
+        ["Pods", String(hw.pods)],
+        ["Priority", hw.priority_band],
+        [
+          "Tracking",
+          `${tracking.auto_link_eyvan_track ? "Linked" : "Off"}, ${plural(Object.keys(secretMounts).length, "secret")}`,
+        ],
+      ],
+    },
   };
   return { cards, edges };
 }
 
 function renderNode(node: NodeRow, data: CardData, health: [number, number], selected: boolean, onSelect: () => void) {
-  const [id, x, y, eyebrow, accent] = node;
-  const [title, lines, footer, inactive] = data;
+  const [id, title, accent] = node;
   const [e, w] = health;
   const Icon = NODE_ICONS[id];
-  const [hCls, hTitle, HIcon, hCount] = e
-    ? ["error", `${e} error(s)`, AlertCircle, e]
+  const [hCls, hText, HIcon, hCount] = e
+    ? ["error", plural(e, "error"), AlertCircle, e]
     : w
-      ? ["warn", `${w} warning(s)`, AlertTriangle, w]
+      ? ["warn", plural(w, "warning"), AlertTriangle, w]
       : ["ok", "Ready", CheckCircle2, null];
-  const className = `wf-node-card ${accent}${selected ? " wf-node-selected" : ""}${inactive ? " wf-node-inactive" : ""}`;
-  const style = {
-    left: `${(x / CANVAS_W) * 100}%`,
-    top: `${y}px`,
-    width: `${(NODE_W / CANVAS_W) * 100}%`,
-    height: `${NODE_H}px`,
+  const className = U.cx("wf-node-card", accent, selected && "wf-node-selected", data.inactive && "wf-node-inactive");
+  const bp = {
+    "data-testid": `wf-node-${id}`,
+    "data-node": id,
+    "aria-pressed": selected,
+    className,
+    onClick: onSelect,
   };
-  const bp = { "data-testid": `wf-node-${id}`, "aria-pressed": selected, className, style, onClick: onSelect };
   return (
     <button key={id} type="button" {...bp}>
-      <div className="wf-node-top">
-        <span className="wf-node-eyebrow">
-          <Icon size={12} aria-hidden="true" />
-          {eyebrow}
-        </span>
-        <span className={`wf-node-health wf-health-${hCls}`} title={hTitle}>
-          <HIcon size={12} aria-hidden="true" />
+      <span className="wf-node-head">
+        <Icon size={14} aria-hidden="true" className="wf-node-icon" />
+        <strong className="wf-node-title">{title}</strong>
+        <span className={`wf-node-health wf-health-${hCls}`} title={hText}>
+          <HIcon size={13} aria-hidden="true" />
           {hCount}
+          <span className="sr-only">{hText}</span>
         </span>
-      </div>
-      <strong className="wf-node-title" title={title}>
-        {title}
-      </strong>
-      <div className="wf-node-lines">
-        {lines.slice(0, 2).map((l, i) => (
-          <span key={i} className={`wf-node-line${l.hl ? ` wf-line-${l.hl}` : ""}`} title={l.text}>
-            {l.label && <em>{l.label}: </em>}
-            {l.text}
-          </span>
-        ))}
-      </div>
-      {footer && <span className="wf-node-footer">{footer}</span>}
+      </span>
+      {data.facts.length ? (
+        <span className="wf-node-facts">
+          {data.facts.slice(0, 5).map(([label, value, hl]) => (
+            <span key={label} className="wf-node-fact">
+              <span className="wf-node-label">{label}</span>
+              <span className={U.cx("wf-node-value", hl && `wf-line-${hl}`)} title={value}>
+                {value}
+              </span>
+            </span>
+          ))}
+        </span>
+      ) : (
+        <span className="wf-node-empty">{data.empty}</span>
+      )}
     </button>
   );
 }
@@ -312,6 +363,7 @@ export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
   const { selectedNode, onSelectNode, errors = [], warnings = [], readOnly = false } = props;
   const [stageMenuOpen, setStageMenuOpen] = useState(false);
   const { cards, edges } = useMemo(() => buildGraphModel(props), [props]);
+  const [canvasRef, layout] = useCanvasLayout();
 
   const healthByNode = useMemo(() => {
     const map = Object.fromEntries(NODES.map(([k]) => [k, [0, 0]])) as Record<WorkflowNodeId, [number, number]>;
@@ -324,7 +376,6 @@ export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
     setStageMenuOpen(false);
     props.onQuickAddStage?.(kind);
   };
-  const toggleMenu = () => setStageMenuOpen((o) => !o);
   const menuRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!stageMenuOpen) return;
@@ -335,71 +386,75 @@ export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
     document.addEventListener("pointerdown", dismiss);
     return () => document.removeEventListener("pointerdown", dismiss);
   }, [stageMenuOpen]);
+  const ghost = { v: "g" as const, cls: "wf-quick-btn", size: 14 };
 
   return (
     <div className="wf-graph-shell" data-testid="easydel-pipeline-graph">
-      <div className="wf-graph-toolbar">
-        <div className="wf-graph-legend" aria-label="Graph connector legend">
-          {LEGEND.map(([k, label]) => (
-            <span key={k} className="wf-legend-item">
-              <span className={`wf-legend-swatch wf-swatch-${k}`} /> {label}
-            </span>
-          ))}
+      <ul className="sr-only" aria-label="Graph connector legend">
+        {LEGEND.map(([k, label]) => (
+          <li key={k}>{label}</li>
+        ))}
+      </ul>
+      {!readOnly && (props.onQuickAddPackage || props.onQuickAddHook || props.onQuickAddStage) && (
+        <div className="wf-graph-toolbar">
+          {props.onQuickAddPackage && U.btn("Add repo / library", props.onQuickAddPackage, { ...ghost, icon: Plus })}
+          {props.onQuickAddHook &&
+            U.btn("Add Python import or function", props.onQuickAddHook, { ...ghost, icon: Sparkles })}
+          {props.onQuickAddStage && (
+            <div
+              className="wf-stage-menu-wrap"
+              ref={menuRef}
+              onBlur={(event) => {
+                if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setStageMenuOpen(false);
+              }}
+              onKeyDown={(event) => {
+                if (!stageMenuOpen) return;
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setStageMenuOpen(false);
+                  menuRef.current?.querySelector("button")?.focus();
+                }
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault();
+                  const items = Array.from(
+                    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+                  );
+                  const index = items.indexOf(event.target as HTMLButtonElement);
+                  const next = event.key === "ArrowDown" ? index + 1 : Math.max(index, 0) - 1;
+                  items[(next + items.length) % items.length]?.focus();
+                }
+              }}
+            >
+              {U.btn("Add stage", () => setStageMenuOpen((o) => !o), {
+                ...ghost,
+                icon: Layers,
+                aria: "Add Stage",
+                expanded: stageMenuOpen,
+              })}
+              {stageMenuOpen && (
+                <div className="wf-stage-popover" role="menu">
+                  {STAGE_MENU.map(([kind, label]) => (
+                    <button key={kind} type="button" role="menuitem" onClick={() => pickStage(kind)}>
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
-        {!readOnly && (
-          <div className="wf-graph-quick-actions">
-            {props.onQuickAddPackage && (
-              <Btn v="quick" icon={Plus} onClick={props.onQuickAddPackage} label="Add Repo / Library" />
-            )}
-            {props.onQuickAddHook && (
-              <Btn v="quick" icon={Sparkles} onClick={props.onQuickAddHook} label="Add Python Import or Function" />
-            )}
-            {props.onQuickAddStage && (
-              <div
-                className="wf-stage-menu-wrap"
-                ref={menuRef}
-                onBlur={(event) => {
-                  if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget))
-                    setStageMenuOpen(false);
-                }}
-                onKeyDown={(event) => {
-                  if (!stageMenuOpen) return;
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    setStageMenuOpen(false);
-                    menuRef.current?.querySelector("button")?.focus();
-                  }
-                  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                    event.preventDefault();
-                    const items = Array.from(
-                      event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
-                    );
-                    const index = items.indexOf(event.target as HTMLButtonElement);
-                    const next = event.key === "ArrowDown" ? index + 1 : Math.max(index, 0) - 1;
-                    items[(next + items.length) % items.length]?.focus();
-                  }
-                }}
-              >
-                <Btn v="quick" icon={Layers} expanded={stageMenuOpen} onClick={toggleMenu} label="Add Stage" />
-                {stageMenuOpen && (
-                  <div className="wf-stage-popover" role="menu">
-                    {STAGE_MENU.map(([kind, label]) => (
-                      <button key={kind} type="button" role="menuitem" onClick={() => pickStage(kind)}>
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      )}
 
       <div className="wf-graph-scroll">
-        <div className="wf-graph-canvas" style={{ maxWidth: CANVAS_W, height: CANVAS_H }}>
-          <svg {...SVG_ATTRS} aria-hidden="true">
+        <div className="wf-graph-canvas" ref={canvasRef}>
+          <svg
+            className="wf-graph-edges"
+            width={layout?.w ?? 0}
+            height={layout?.h ?? 0}
+            viewBox={`0 0 ${layout?.w ?? 0} ${layout?.h ?? 0}`}
+            aria-hidden="true"
+          >
             <defs>
               {EDGE_KINDS.map((k) => (
                 <marker key={k} id={`wf-arrow-${k}`} {...MARKER_ATTRS} orient="auto-start-reverse">
@@ -408,13 +463,17 @@ export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
               ))}
             </defs>
             {edges.map((e) => {
+              const a = layout?.boxes[e.from];
+              const b = layout?.boxes[e.to];
+              if (!a || !b || !a.w || !b.w) return null;
+              const path = bezierPath(a, b);
               const act = e.from === selectedNode || e.to === selectedNode ? " wf-edge-active" : "";
               return (
                 <g key={e.id} className={`wf-edge wf-edge-${e.kind}${act}`}>
-                  <path d={e.d} fill="none" markerEnd={`url(#wf-arrow-${e.kind})`} />
+                  <path d={path.d} fill="none" markerEnd={`url(#wf-arrow-${e.kind})`} />
                   <title>{e.label}</title>
-                  {COORDS[e.from][0] === COORDS[e.to][0] && (
-                    <text x={e.midX} y={e.midY} textAnchor="middle" className="wf-edge-label">
+                  {path.vertical && (
+                    <text x={path.midX} y={path.midY} textAnchor="middle" className="wf-edge-label">
                       {e.label}
                     </text>
                   )}

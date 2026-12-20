@@ -80,7 +80,7 @@ export function WorkflowLineageGraph({
     <div className="wf-lineage-shell" data-testid="workflow-lineage-graph">
       <div className="wf-lineage-header">
         <div>
-          <h3>Revision &amp; Fork Lineage</h3>
+          <h3>Revisions and forks</h3>
           <p>Select a revision or the parent workflow to compare changes below.</p>
         </div>
         <div className="wf-lineage-selection-pill">
@@ -150,7 +150,7 @@ export function WorkflowLineageGraph({
             >
               <div className="wf-lineage-node-top">
                 <span className="wf-pill wf-pill-model">
-                  <GitFork size={11} aria-hidden="true" /> Parent @v
+                  <GitFork size={11} aria-hidden="true" /> Parent, v
                   {workflow.forked_from_version ?? forkParent.version ?? 1}
                 </span>
               </div>
@@ -158,7 +158,7 @@ export function WorkflowLineageGraph({
                 {forkParent.viewable && forkParent.name ? forkParent.name : `Private parent (${forkParent.id})`}
               </strong>
               <small className="wf-lineage-node-sub">
-                {forkParent.viewable && forkParent.owner ? `owner: ${forkParent.owner}` : "Access restricted"}
+                {forkParent.viewable && forkParent.owner ? `Owned by ${forkParent.owner}` : "Access restricted"}
               </small>
               <div className="wf-lineage-node-actions">
                 {forkParent.viewable && U.tb("Diff vs parent", () => onSelectComparison({ against: "fork_parent" }))}
@@ -191,7 +191,7 @@ export function WorkflowLineageGraph({
                   <>
                     <strong>{note}</strong>
                     <small>
-                      {rev.author} · {formatDateTime(rev.created_at)}
+                      <span>{rev.author}</span> <span>{formatDateTime(rev.created_at)}</span>
                     </small>
                   </>,
                   () => handleRevisionClick(rev.version),
@@ -221,7 +221,7 @@ export function WorkflowLineageGraph({
             >
               <div className="wf-lineage-node-top">
                 <span className="wf-pill wf-pill-code">
-                  <GitBranch size={11} aria-hidden="true" /> Fork · v{child.latest_version}
+                  <GitBranch size={11} aria-hidden="true" /> Fork, v{child.latest_version}
                 </span>
               </div>
               {U.rb(

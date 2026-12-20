@@ -1297,6 +1297,8 @@ export class EyvanApiClient {
     return d;
   }
   explainWorkload = (id: string, s = this.cur, sig?: Sig) => {
+    if (this.forceDemo)
+      return this.demoOr(`Workload ${id} was not found`, (m) => m.getMockWorkloadExplanation(id), true);
     this.snap(s);
     return this.get<T.WorkloadExplanation>(`/workloads/${enc(id)}/explain`, sig);
   };
@@ -1336,6 +1338,7 @@ export class EyvanApiClient {
     return page;
   };
   async getWorkloadCost(id: string, s = this.cur, sig?: Sig): Promise<T.WorkloadSpend> {
+    if (this.forceDemo) return this.demoOr(`Workload ${id} was not found`, (m) => m.getMockWorkloadSpend(id), true);
     this.snap(s);
     const r = await this.get<Dict>(`/workloads/${enc(id)}/cost`, sig);
     return {

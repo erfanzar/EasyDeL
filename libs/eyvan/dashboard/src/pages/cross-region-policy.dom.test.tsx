@@ -100,26 +100,30 @@ describe("cross-region GCS transfer policy UI and client", () => {
       />,
     );
 
-    const rows = screen.getAllByRole("row").slice(1);
+    // The budgets table above is its own table; count only the policy rows.
+    const rows = within(screen.getByRole("region", { name: "Scheduling policies" }))
+      .getAllByRole("row")
+      .slice(1);
     expect(rows).toHaveLength(3);
 
-    expect(within(rows[0]).getByText("Banned")).toBeDefined();
-    expect(within(rows[0]).getByText("2 allowlisted buckets")).toBeDefined();
-    expect(within(rows[0]).getByText("Multi-region blocked")).toBeDefined();
+    expect(within(rows[0]).getByText("Block and kill")).toBeDefined();
+    expect(within(rows[0]).getByText("Except example-us-bucket and example-eu-bucket")).toBeDefined();
+    expect(within(rows[0]).getByText("Multi-region buckets blocked")).toBeDefined();
 
     expect(within(rows[1]).getByText("Warn")).toBeDefined();
-    expect(within(rows[1]).getByText("1 allowlisted bucket")).toBeDefined();
+    expect(within(rows[1]).getByText("Except example-eu-bucket")).toBeDefined();
 
-    expect(within(rows[2]).getByText("Allowed")).toBeDefined();
-    expect(within(rows[2]).queryByText(/allowlisted bucket/)).toBeNull();
+    expect(within(rows[2]).getByText("Allow")).toBeDefined();
+    expect(within(rows[2]).queryByText(/^Except/)).toBeNull();
 
     // Non-admin sees read-only badges with no select or checkbox edit controls.
     expect(screen.queryByRole("combobox")).toBeNull();
     expect(screen.queryByRole("checkbox")).toBeNull();
 
     // Side-panel callout explains enforcement semantics.
-    expect(screen.getByText("Cross-region transfer: Ban")).toBeDefined();
-    expect(screen.getByText(/exit 95, non-retryable/i)).toBeDefined();
+    const rules = within(screen.getByRole("region", { name: "How admission works" }));
+    expect(rules.getByText("Cross-region transfer: Block and kill")).toBeDefined();
+    expect(rules.getByText(/exit 95, non-retryable/i)).toBeDefined();
   });
 
   it("lets an admin change cross-region transfer policy from allow to ban and preserves all existing policy fields in PUT", async () => {
@@ -225,8 +229,9 @@ describe("cross-region GCS transfer policy UI and client", () => {
         canManageProject
       />,
     );
-    expect(screen.getByText("Banned")).toBeDefined();
-    expect((screen.getByRole("combobox") as HTMLSelectElement).value).toBe("ban");
+    const updatedSelect = screen.getByRole("combobox") as HTMLSelectElement;
+    expect(updatedSelect.value).toBe("ban");
+    expect(updatedSelect.selectedOptions[0].textContent).toBe("Block and kill");
   });
 
   it("shows an ErrorCard when updating cross-region transfer policy fails", async () => {

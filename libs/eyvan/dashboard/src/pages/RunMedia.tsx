@@ -29,7 +29,7 @@ const isScalar = (v: T.TableCell) =>
   typeof v === "number" ||
   typeof v === "boolean" ||
   (!isBlob(v) && typeof v !== "object" && !/[\r\n]/.test(v) && v.length <= 60);
-const rawOf = (c: T.TableCell) => (c == null ? "—" : typeof c === "object" ? JSON.stringify(c, null, 2) : String(c));
+const rawOf = (c: T.TableCell) => (c == null ? "-" : typeof c === "object" ? JSON.stringify(c, null, 2) : String(c));
 const searchOf = (c: T.TableCell) =>
   c == null
     ? ""
@@ -180,7 +180,7 @@ function RowInspectorDialog(p: {
       rec[name] = cell;
       if (isBlob(cell) || isLong(cell) || (typeof cell === "string" && prettyJson(cell).isJson) || !isScalar(cell))
         r.push({ name, cell, idx: j });
-      else s.push([name, cell === null ? "—" : String(cell)]);
+      else s.push([name, cell === null ? "-" : String(cell)]);
     }
     return { scalars: s, rich: r, rowJson: JSON.stringify(rec, null, 2) };
   }, [table.columns, entry.cells]);
@@ -364,7 +364,7 @@ export function RunMedia(p: MediaLoaders & U.RunSubProps) {
     if (cell == null)
       return (
         <td key={j} className="tracking-cell-scalar tracking-cell-null">
-          —
+          -
         </td>
       );
     if (isLong(cell)) {
@@ -397,7 +397,7 @@ export function RunMedia(p: MediaLoaders & U.RunSubProps) {
   return (
     <div className="page-stack">
       <div className="run-section-header">
-        <h3>m.0 · tables</h3>
+        <h3>Tables</h3>
         <span>Latest immutable snapshot</span>
       </div>
       {key ? (
@@ -514,8 +514,8 @@ export function RunMedia(p: MediaLoaders & U.RunSubProps) {
       )}
 
       <div className="run-section-header">
-        <h3>m.1 · media</h3>
-        <span>{media.total} items · authenticated blob reads</span>
+        <h3>Media</h3>
+        <span>{U.plural(media.total, "item")}</span>
       </div>
       {!media.total ? (
         U.empty("No media yet", "Log images, video or audio with run.media().")

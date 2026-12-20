@@ -208,7 +208,7 @@ describe("Assistant providers settings", () => {
         expect.any(AbortSignal),
       ),
     );
-    await screen.findByText(/Showing suggested models — connection refused/);
+    await screen.findByText(/Showing suggested models - connection refused/);
     expect(checkedModels()).toEqual(["llama3"]);
   });
 
@@ -250,9 +250,10 @@ describe("Assistant providers settings", () => {
     const client = mockClient([STORED]);
     render(<AssistantProvidersSettings client={client} />);
     const row = await screen.findByRole("listitem", { name: "Team OpenAI" });
-    expect(within(row).getByText("key set")).toBeTruthy();
+    expect(within(row).getByText("Key set")).toBeTruthy();
     expect(within(row).getByText("OpenAI")).toBeTruthy();
-    expect(within(row).getByText(/1 model · default gpt-a/)).toBeTruthy();
+    expect(within(row).getByText("1 model")).toBeTruthy();
+    expect(within(row).getByText("Default gpt-a")).toBeTruthy();
     fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
     const form = screen.getByRole("form", { name: "Edit Team OpenAI" });
     const key = within(form).getByLabelText("API key") as HTMLInputElement;
@@ -325,7 +326,7 @@ describe("Assistant providers settings", () => {
   });
 
   it("words the Claude Code status and badges the preset Sign in", () => {
-    expect(claudeCodeStatusText(SIGNED_IN)).toBe("Signed in · Claude Max via claude.ai");
+    expect(claudeCodeStatusText(SIGNED_IN)).toBe("Signed in with Claude Max via claude.ai");
     expect(claudeCodeStatusText(SIGNED_OUT)).toBe("Not signed in");
     expect(claudeCodeStatusText({ ...SIGNED_OUT, installed: false })).toBe(
       "Claude Code isn't installed on the plane host",
@@ -384,7 +385,7 @@ describe("Assistant providers settings", () => {
     expect(within(card).getByText(/completes on the plane host/)).toBeTruthy();
     expect(client.startClaudeCodeLogin).toHaveBeenCalledTimes(1);
 
-    await within(card).findByText("Signed in · Claude Max via claude.ai", undefined, { timeout: 2000 });
+    await within(card).findByText("Signed in with Claude Max via claude.ai", undefined, { timeout: 2000 });
     expect(client.getClaudeCodeStatus.mock.calls.length).toBeGreaterThanOrEqual(3);
     await waitFor(() =>
       expect(client.discoverAssistantModels).toHaveBeenCalledWith({ preset: "claude-code" }, expect.any(AbortSignal)),
@@ -416,7 +417,7 @@ describe("Assistant providers settings", () => {
     expect(within(card).queryByRole("alert")).toBeNull();
     client.getClaudeCodeStatus.mockResolvedValue(SIGNED_IN);
     fireEvent.click(within(card).getByRole("button", { name: "Check again" }));
-    await within(card).findByText("Signed in · Claude Max via claude.ai");
+    await within(card).findByText("Signed in with Claude Max via claude.ai");
   });
 
   it("works through the real API client class without detaching its methods", async () => {

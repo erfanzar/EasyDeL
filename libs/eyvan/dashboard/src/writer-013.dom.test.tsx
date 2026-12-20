@@ -9,14 +9,8 @@ import type { Browser, Page } from "playwright";
 import { afterAll, beforeAll, describe, expect, it, type TestContext } from "vitest";
 
 import { buildBrowserFixture, launchTestBrowser, withFixturePage } from "./test/browserFixture";
+import { blocksFor, stylesheet } from "./test/stylesheet";
 
-// Keep Node-only fixture helpers local without adding Node typings to the
-// dashboard's browser-only type configuration or changing its dependencies.
-const fsModule = "node:fs";
-const { readFileSync }: { readFileSync: (path: URL, encoding: "utf8") => string } = await import(
-  /* @vite-ignore */ fsModule
-);
-const stylesheet = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
 const fixture = `
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -219,10 +213,7 @@ describe("writer-013 responsive layout contracts", () => {
   });
 
   it("restores collapsed mobile descendants with matching specificity", () => {
-    const mobile = stylesheet.slice(
-      stylesheet.indexOf("@media (max-width: 900px)"),
-      stylesheet.indexOf("@media (max-width: 700px)"),
-    );
+    const mobile = blocksFor("@media (max-width: 900px)");
     expect(mobile.includes(".sidebar.sidebar-collapsed .rail-label")).toBe(true);
     expect(/\.sidebar\.sidebar-collapsed \.environment-switcher,[\s\S]*?display:\s*block;/.test(mobile)).toBe(true);
   });

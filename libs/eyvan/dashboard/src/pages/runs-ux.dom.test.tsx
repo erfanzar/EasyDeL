@@ -193,7 +193,7 @@ describe("RunDetailPage grouped lazy charts & lifecycle", () => {
       await Promise.resolve();
     });
     expect(screen.getByRole("img", { name: "train/rl/icepop_ratio_mean chart" })).toBeDefined();
-    expect(screen.getByText(/Completed · finished/)).toBeDefined();
+    expect(screen.getByText(/Not refreshing: run is finished/)).toBeDefined();
 
     // Advance 15 seconds: terminal run MUST NOT auto-poll!
     const callsBefore = loadRun.mock.calls.length;
@@ -326,7 +326,7 @@ describe("Audited RunsPage, RunCompletions, and RunRollouts edge cases", () => {
 
     // Empty reward components renders a clean placeholder instead of blank cell.
     const table = screen.getByRole("table");
-    expect(within(table).getAllByText("—").length).toBeGreaterThan(0);
+    expect(within(table).getAllByText("-").length).toBeGreaterThan(0);
 
     // Expand all responses opens every response row.
     fireEvent.click(screen.getByRole("button", { name: "Expand all responses" }));

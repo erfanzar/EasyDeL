@@ -145,68 +145,78 @@ export function InferencePlaygroundDrawer({
     <U.ModalShell
       open={open}
       onClose={onClose}
-      className="modal inf-drawer"
-      bodyClassName="modal-body inf-form"
+      className="modal inf-drawer ei-drawer"
+      bodyClassName="modal-body inf-form ei-form"
       ariaLabel="Live Inference Playground"
       scrimLabel="Close playground"
       closeLabel="Close"
       title={
         <>
-          {U.ico(Terminal, 16)} Live Router Playground — {deployment.slug}
+          {U.ico(Terminal, 16)} Playground for {deployment.slug}
         </>
       }
-      subtitle={
-        <p className="muted">
-          Send requests directly through Eyvan&apos;s prefix-cache &amp; load-aware router and inspect routed replica
-          headers.
-        </p>
-      }
+      subtitle={<p className="muted">Send a request through the router and see which replica answered it.</p>}
     >
-      <div className="inf-grid-3">
-        {U.fieldSel("Protocol", st.apiMode, (v) => patch({ apiMode: v as "openai" | "anthropic" }), PROTOCOLS)}
-        {U.inp("Max Tokens", st.maxTokens, (maxTokens) => patch({ maxTokens }), { type: "number", min: 1, max: 32768 })}
-        {U.inp("API Key (blank uses session)", st.apiKeyInput, (apiKeyInput) => patch({ apiKeyInput }), {
+      <div className="ei-fields">
+        <div className="ei-pair-row">
+          {U.fieldSel("Protocol", st.apiMode, (v) => patch({ apiMode: v as "openai" | "anthropic" }), PROTOCOLS)}
+          {U.inp("Max tokens", st.maxTokens, (maxTokens) => patch({ maxTokens }), {
+            type: "number",
+            min: 1,
+            max: 32768,
+          })}
+        </div>
+        {U.inp("API key (optional)", st.apiKeyInput, (apiKeyInput) => patch({ apiKeyInput }), {
           type: "password",
-          ph: revealedApiKey ? "Using revealed key" : "Optional Bearer key",
+          ph: revealedApiKey ? "Using the revealed key" : "Bearer key",
         })}
       </div>
-      <U.Field label="System Prompt (prefix-cached across turns)">
+      <U.Field label="System prompt (prefix-cached across turns)">
         <textarea rows={2} value={st.systemPrompt} onChange={(e) => patch({ systemPrompt: e.target.value })} />
       </U.Field>
-      <U.Field label="User Prompt">
+      <U.Field label="User prompt">
         <textarea rows={3} value={st.userPrompt} onChange={(e) => patch({ userPrompt: e.target.value })} />
       </U.Field>
-      <div className="inf-playground-actions">
+      <div className="ei-actions ei-playground-actions">
         {st.running
           ? U.btn("Stop", () => abortRef.current?.abort(), { icon: Square, size: 13 })
-          : U.pb("Send Request", () => void handleRun(), { icon: Play, size: 13 })}
+          : U.pb("Send request", () => void handleRun(), { icon: Play, size: 13 })}
         {st.replica && (
-          <span className="wf-pill wf-pill-model mono" data-testid="routed-replica-badge">
-            Replica: {st.replica}
+          <span className="ei-pair" data-testid="routed-replica-badge">
+            <span className="ei-k">Replica</span> <span className="mono">{st.replica}</span>
           </span>
         )}
         {st.prefixHit !== null && (
-          <span className="wf-pill wf-pill-hook mono" data-testid="prefix-hit-badge">
-            Prefix Hit: {Math.round(Number(st.prefixHit) * 100)}%
+          <span className="ei-pair" data-testid="prefix-hit-badge">
+            <span className="ei-k">Prefix hit</span>{" "}
+            <span className="tabular">{Math.round(Number(st.prefixHit) * 100)}%</span>
           </span>
         )}
-        {st.ttftMs !== null && <span className="wf-pill mono">TTFT: {st.ttftMs} ms</span>}
+        {st.ttftMs !== null && (
+          <span className="ei-pair">
+            <span className="ei-k">TTFT</span> <span className="tabular">{st.ttftMs} ms</span>
+          </span>
+        )}
       </div>
-      {st.error && <div className="panel-note inf-error-note">{st.error}</div>}
-      <div className="inf-output-box">
-        <pre className="monospace">{st.output || (st.running ? "Streaming…" : "Response will appear here.")}</pre>
-      </div>
-      <div className="inf-snippets">
+      {st.error && (
+        <div className="form-error" role="alert">
+          {st.error}
+        </div>
+      )}
+      <pre className="ei-code mono ei-output">
+        {st.output || (st.running ? "Streaming…" : "Send a request to see the response here.")}
+      </pre>
+      <div className="ei-snippets">
         {[
           { id: "curl", title: "cURL", btn: "Copy cURL", code: curlSnippet },
           { id: "python", title: "Python (OpenAI SDK)", btn: "Copy Python", code: pythonSnippet },
         ].map((s) => (
           <div key={s.id}>
-            <div className="inf-snippet-head">
-              <strong>{s.title}</strong>
-              <U.CopyBtn text={s.code} label={s.btn} cls="button button-secondary button-small" size={12} />
+            <div className="ei-snippet-head">
+              <h3 className="ei-subhead">{s.title}</h3>
+              <U.CopyBtn text={s.code} label={s.btn} cls="text-button" size={12} />
             </div>
-            <pre className="monospace inf-code-block">{s.code}</pre>
+            <pre className="ei-code mono">{s.code}</pre>
           </div>
         ))}
       </div>

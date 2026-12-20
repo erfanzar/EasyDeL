@@ -3,16 +3,17 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { ArrowLeft, Edit3, GitCompareArrows, Star, Trash2, Trophy } from "lucide-react";
+import { ArrowLeft, Edit3, GitCompareArrows, Star, StarOff, Trash2, Trophy } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { TeamNotesPanel } from "../components/TeamNotesPanel";
+import { MetaItem, RunAlertDot, VisIcon } from "../components/TrackingMeta";
 import * as U from "../components/ui";
 import { formatDurationSeconds } from "../lib/format";
 import { formatChartValue, isTerminalRunStatus } from "../lib/metricGrouping";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
-import { ExperimentFormModal, kindBadge } from "./ExperimentsPage";
+import { ExperimentFormModal } from "./ExperimentsPage";
 
 export interface ExperimentDetailPageProps {
   experimentId: string;
@@ -121,39 +122,59 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
           ),
         "H:runs-select-col",
       ),
-      U.col("rank", "Rank", (e) => (
-        <span className={`leaderboard-rank${e.is_record ? " leaderboard-rank-gold" : ""}`}>
-          {e.is_record && <Trophy size={11} aria-hidden="true" />}#{e.rank}
-        </span>
-      )),
+      U.col(
+        "rank",
+        "Rank",
+        (e) => (
+          <span className="leaderboard-rank-num" title={e.is_record ? "Record" : undefined}>
+            {e.is_record && (
+              <span className="leaderboard-record-icon" role="img" aria-label="Record">
+                <Trophy size={12} aria-hidden="true" />
+              </span>
+            )}
+            {e.rank}
+          </span>
+        ),
+        "R:numeric",
+      ),
       U.col(
         "run",
         "Run",
-        (e) => (
-          <>
+        (e) => {
+          const base = Boolean(e.is_baseline || e.run_id === board.baseline_run_id);
+          return (
             <div className="run-name-row">
-              {U.tb(e.name, () => p.onOpenRun(e.run_id), "run-name")}
-              {(e.is_baseline || e.run_id === board.baseline_run_id) && (
-                <span className="compare-baseline-tag">baseline</span>
+              <RunAlertDot status={e.status} />
+              {U.tb(e.name, () => p.onOpenRun(e.run_id), "run-name", { title: `${e.name} (${e.run_id})` })}
+              {base && (
+                <span className="leaderboard-baseline">
+                  <Star size={12} fill="currentColor" aria-hidden="true" />
+                  Baseline
+                </span>
               )}
             </div>
-            <small className="run-id">{e.run_id}</small>
-          </>
-        ),
+          );
+        },
         "run-name-cell",
       ),
-      U.col("owner", "Researcher", (e) => U.ownerPill(e.owner)),
-      U.col("status", "Status", (e) => <U.RunStatusBadge status={e.status} />),
-      U.col("best", "Best", (e) => <strong>{formatChartValue(e.best_value)}</strong>, "H:numeric monospace"),
-      U.col("latest", "Latest", (e) => formatChartValue(e.latest_value), "H:numeric monospace"),
+      U.col("owner", "Researcher", (e) => e.owner || U.DASH),
+      U.col("best", "Best", (e) => <strong>{formatChartValue(e.best_value)}</strong>, "R:numeric leaderboard-best"),
       U.col(
         "delta",
-        "Δ vs baseline",
-        (e) => (e.delta_vs_baseline === null ? U.DASH : U.deltaBadge(e.delta_vs_baseline, board.goal === "min")),
-        "H:numeric monospace",
+        "Vs baseline",
+        (e) => {
+          const d = e.delta_vs_baseline;
+          if (d === null) return U.DASH;
+          const good = board.goal === "min" ? d < 0 : d > 0;
+          return (
+            <span className={d === 0 ? undefined : good ? "compare-delta-good" : "compare-delta-bad"}>
+              {`${d > 0 ? "+" : ""}${formatChartValue(d, true)}`}
+            </span>
+          );
+        },
+        "R:numeric",
       ),
-      U.col("target", "Target progress", targetCell),
-      U.col("dur", "Duration", (e) => U.fmtDur(e.duration_s), "H:numeric nowrap"),
+      U.col("target", "Reached in", targetCell),
       ...(canEdit
         ? [
             U.col<T.ExperimentLeaderboardEntry>(
@@ -161,21 +182,17 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
               <span className="sr-only">Baseline</span>,
               (e) => {
                 const base = Boolean(e.is_baseline || e.run_id === board.baseline_run_id);
-                return U.btn(
-                  <>
-                    <Star size={12} fill={base ? "currentColor" : "none"} aria-hidden="true" />
-                    {base ? "Baseline" : "Pin"}
-                  </>,
-                  () => void pinBaseline(e.run_id),
-                  {
-                    v: "g",
-                    cls: base ? "collab-pin-active" : undefined,
-                    aria: base ? `Unpin ${e.name} as baseline` : `Pin ${e.name} as baseline`,
-                    dis: ui.pinningId === e.run_id,
-                  },
-                );
+                return U.btn(null, () => void pinBaseline(e.run_id), {
+                  v: "i",
+                  cls: "leaderboard-pin",
+                  icon: base ? StarOff : Star,
+                  size: 14,
+                  aria: base ? `Unpin ${e.name} as baseline` : `Pin ${e.name} as baseline`,
+                  title: base ? "Unpin baseline" : "Pin as baseline",
+                  dis: ui.pinningId === e.run_id,
+                });
               },
-              "numeric",
+              "R:leaderboard-pin-cell",
             ),
           ]
         : []),
@@ -199,31 +216,41 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
   return (
     <div className="page-stack">
       <div className="tracking-meta">
-        <span>{exp.kind === "speedrun" ? "Speedrun" : "Experiment"}</span>
-        <span className="tracking-meta-literal">{exp.id}</span>
+        {U.tb("All experiments", p.onBack, "tracking-back", { icon: ArrowLeft })}
+        <MetaItem label="ID" mono>
+          {exp.id}
+        </MetaItem>
         {board.metric_key && (
-          <span className="tracking-meta-literal">
-            Metric · {board.metric_key} ({board.goal}
-            {board.target_value !== null ? ` ${goalOp} ${board.target_value}` : ""})
-          </span>
+          <MetaItem label="Metric" mono>
+            {board.metric_key}
+            {board.target_value !== null
+              ? ` ${goalOp} ${board.target_value}`
+              : board.goal === "min"
+                ? " (lower is better)"
+                : " (higher is better)"}
+          </MetaItem>
         )}
-        <span>{U.plural(board.entries.length, "run")}</span>
+        <MetaItem label="Runs">{board.entries.length.toLocaleString()}</MetaItem>
         {U.refreshBtn("Refresh leaderboard", reload)}
       </div>
 
       <U.Panel className="exp-detail-header">
         <div className="exp-detail-header-top">
           <div className="exp-detail-title-block">
-            {U.tb("All experiments", p.onBack, undefined, { icon: ArrowLeft })}
             <div className="exp-detail-title-row">
-              {kindBadge(exp.kind, 12)}
               <h2>{exp.name}</h2>
-              {exp.subject && <span className="experiment-subject-pill">{exp.subject}</span>}
+              <VisIcon visibility={exp.visibility} sharedWith={exp.shared_with} />
             </div>
             {exp.description && <p className="exp-detail-desc">{exp.description}</p>}
             <div className="exp-detail-meta-row">
+              {exp.kind === "speedrun" && <span>Speedrun</span>}
+              {exp.subject && (
+                <span>
+                  Track <strong>{exp.subject}</strong>
+                </span>
+              )}
               <span>
-                Owner <strong className="collab-owner-pill">{exp.owner}</strong>
+                Owner <strong>{exp.owner}</strong>
               </span>
               {exp.group_filter && (
                 <span>
@@ -240,27 +267,25 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
             </div>
           </div>
           <div className="exp-detail-actions">
-            {canEdit ? (
-              U.srSel(
-                "Experiment visibility",
-                exp.visibility,
-                (v) => {
-                  const tid = exp.id;
-                  void act.run(async () => {
-                    const updated = await onUpdateExperiment(tid, { visibility: v as T.RunVisibility });
-                    if (expIdRef.current !== tid) return;
-                    res.setData((prev) =>
-                      prev && prev.experiment.id === tid ? { ...prev, experiment: updated } : prev,
-                    );
-                    p.onNotify?.(`Experiment visibility set to ${updated.visibility}`);
-                  }, "Unable to update visibility");
-                },
-                U.VIS_OPTS,
-                { cls: "collab-compact-select", disabled: act.busy },
-              )
-            ) : (
-              <U.RunVisibilityBadge visibility={exp.visibility} sharedWith={exp.shared_with} />
-            )}
+            {canEdit
+              ? U.srSel(
+                  "Experiment visibility",
+                  exp.visibility,
+                  (v) => {
+                    const tid = exp.id;
+                    void act.run(async () => {
+                      const updated = await onUpdateExperiment(tid, { visibility: v as T.RunVisibility });
+                      if (expIdRef.current !== tid) return;
+                      res.setData((prev) =>
+                        prev && prev.experiment.id === tid ? { ...prev, experiment: updated } : prev,
+                      );
+                      p.onNotify?.(`Experiment visibility set to ${updated.visibility}`);
+                    }, "Unable to update visibility");
+                  },
+                  U.VIS_OPTS,
+                  { cls: "collab-compact-select", disabled: act.busy },
+                )
+              : null}
             {topIds.length >= 2 &&
               U.pb("Compare top runs", () => p.onCompareRuns(topIds), { icon: GitCompareArrows, size: 13 })}
             {canEdit && (
@@ -293,32 +318,26 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
         U.region(
           { aria: "Researcher breakdown", cls: "exp-researchers-strip" },
           <>
-            <div className="storage-subhead">
-              <span>Researcher breakdown ({board.researcher_breakdown.length})</span>
-            </div>
-            <div className="exp-researcher-grid">
+            <h3 className="exp-researchers-title">Researchers</h3>
+            <ul className="exp-researcher-list">
               {board.researcher_breakdown.map((i) => (
-                <div key={i.owner} className="exp-researcher-card">
-                  <div className="exp-researcher-card-head">
-                    <span className="collab-owner-pill">{i.owner}</span>
-                    {i.running_count > 0 && <span className="collab-researcher-live">{i.running_count} live</span>}
-                  </div>
-                  <div className="exp-researcher-stats">
+                <li key={i.owner} className="exp-researcher-row">
+                  <strong>{i.owner}</strong>
+                  <span>
+                    <strong>{i.run_count}</strong> {i.run_count === 1 ? "run" : "runs"}
+                  </span>
+                  {i.running_count > 0 && <span className="collab-researcher-live">{i.running_count} live</span>}
+                  <span>
+                    Best <strong className="monospace">{formatChartValue(i.best_value)}</strong>
+                  </span>
+                  {board.target_value !== null && (
                     <span>
-                      <strong>{i.run_count}</strong> {i.run_count === 1 ? "run" : "runs"}
+                      <strong>{i.reached_target_count}</strong> hit target
                     </span>
-                    <span>
-                      Best <strong className="monospace">{formatChartValue(i.best_value)}</strong>
-                    </span>
-                    {board.target_value !== null && (
-                      <span>
-                        <strong>{i.reached_target_count}</strong> hit target
-                      </span>
-                    )}
-                  </div>
-                </div>
+                  )}
+                </li>
               ))}
-            </div>
+            </ul>
           </>,
         )}
 
