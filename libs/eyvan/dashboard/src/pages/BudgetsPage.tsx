@@ -4,11 +4,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { useId, useMemo, useState, type FormEvent } from "react";
+import { Fragment, useId, useMemo, useState, type FormEvent } from "react";
 
 import * as S from "../components/ui";
-import { crossRegionPolicyLabel, normalizeCrossRegionTransferPolicy } from "../lib/crossRegionPolicy";
-import { formatDateTime, formatMoney, percent } from "../lib/format";
+import { normalizeCrossRegionTransferPolicy } from "../lib/crossRegionPolicy";
+import { formatDateTime, formatMoney, percent, titleCase } from "../lib/format";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 
@@ -30,38 +30,38 @@ interface BudgetsPageProps {
 type FormDict = Record<string, string | boolean>;
 type OptList = ReadonlyArray<readonly [string, string]>;
 type NumOpts = { min?: number; max?: number; step?: string; required?: boolean };
-type FieldRow = readonly [
-  string,
-  string,
-  "text" | "number" | "select" | "check",
-  string | boolean,
-  (string | NumOpts | OptList)?,
-  number?,
-];
+/** Widths come from the control type via .form-stack (D19): number 160px, select 240px, text up to 640px. */
+type FieldSpec = {
+  k: string;
+  label: string;
+  kind: "text" | "number" | "select" | "check";
+  init: string | boolean;
+  extra?: string | NumOpts | OptList;
+};
+/** A form group is a list of fields; a nested array is a row of related short fields side by side. */
+type FieldGroup = ReadonlyArray<FieldSpec | readonly FieldSpec[]>;
 type ModalState = { kind: "budget"; target: T.Budget | null } | { kind: "policy"; target: T.SchedulingPolicy | null };
 
 const BANDS = [
-  ["1", "production", "critical", "Production workloads and urgent operational jobs", "Highest priority"],
-  ["2", "interactive", "interactive", "User-facing evals and short experiments", "Middle priority"],
-  ["3", "batch", "batch", "Training, backfill, and scheduled pipelines", "Base priority"],
+  ["1", "Production", "Production workloads and urgent operational jobs", "Highest priority"],
+  ["2", "Interactive", "User-facing evals and short experiments", "Middle priority"],
+  ["3", "Batch", "Training, backfill, and scheduled pipelines", "Base priority"],
 ] as const;
-const CR_TONE = { ban: "critical", warn: "warning", allow: "standard" } as const;
-const CR_OPTS: OptList = [
-  ["allow", "Allow"],
-  ["warn", "Warn"],
-  ["ban", "Ban & kill"],
-];
+/** One vocabulary for the mode everywhere: select options, read-only text and the callout title. */
+const CR_LABEL: Record<T.CrossRegionTransferPolicy, string> = { allow: "Allow", warn: "Warn", ban: "Block and kill" };
+const CR_MODES: readonly T.CrossRegionTransferPolicy[] = ["allow", "warn", "ban"];
+const CR_OPTS: OptList = CR_MODES.map((m) => [m, CR_LABEL[m]] as const);
 const PERIOD_OPTS: OptList = [
   ["monthly", "Monthly"],
   ["weekly", "Weekly"],
   ["daily", "Daily"],
 ];
-const CR_LABEL = { ban: "Ban", warn: "Warn", allow: "Allow" } as const;
 const CR_DESC: Record<T.CrossRegionTransferPolicy, string> = {
   ban: "Refuses cross-region GCS URIs at dispatch and immediately kills running workloads (exit 95, non-retryable) if they read or write a bucket outside their TPU's region.",
   warn: "Logs a warning when a workload reads or writes a GCS bucket outside its TPU's region without blocking execution.",
-  allow: "Cross-region GCS reads and writes are currently permitted for this scope. Set a policy below to Warn or Ban.",
+  allow: "Workloads may read and write GCS buckets in any region.",
 };
+const CR_ALLOW_NEXT = "Set a policy above to Warn or Block and kill to keep data next to its TPUs.";
 
 const join = (a?: string[]) => (a ?? []).join(", ");
 const fmtHours = (m?: Record<string, number>) =>
@@ -73,6 +73,24 @@ const hint = (cls: string, text: string, extra?: Record<string, string>) => (
     {text}
   </small>
 );
+
+/** "Except a", "Except a and b", or "Except 3 buckets" (the list sits behind a Show disclosure). */
+function exceptBuckets(buckets: string[]) {
+  if (buckets.length <= 2) return <div className="cr-note">{`Except ${buckets.join(" and ")}`}</div>;
+  return (
+    <div className="cr-note cr-note-buckets">
+      <span>{`Except ${buckets.length} buckets`}</span>
+      <details className="cr-buckets">
+        <summary>Show</summary>
+        <ul>
+          {buckets.map((b) => (
+            <li key={b}>{b}</li>
+          ))}
+        </ul>
+      </details>
+    </div>
+  );
+}
 
 function parseBudget(orgId: string, projectId: string, f: FormDict): T.BudgetPutInput | string {
   const limit = Number(f.limit);
@@ -130,32 +148,44 @@ function parsePolicy(orgId: string, projectId: string, target: T.SchedulingPolic
   return [resolved, { ...cfg, ...cr }] as [T.SchedulingPolicy, T.PolicyUpdatePatch];
 }
 
-function modalFields(modal: ModalState): readonly FieldRow[] {
+function modalFields(modal: ModalState): readonly FieldGroup[] {
   if (modal.kind === "budget") {
     const t = modal.target;
     const period = t && PERIOD_OPTS.some(([k]) => k === t.period) ? t.period : "monthly";
     return [
-      ["limit", "Limit (USD)", "number", t ? String(t.limit) : "10000", { min: 0, step: "any", required: true }, 1],
-      ["period", "Period", "select", period, PERIOD_OPTS, 1],
       [
-        "hardLimit",
-        "Hard limit (reject new workload admission when budget is exhausted)",
-        "check",
-        t ? t.enforcement === "hard" : true,
+        [
+          {
+            k: "limit",
+            label: "Limit (USD)",
+            kind: "number",
+            init: t ? String(t.limit) : "10000",
+            extra: { min: 0, step: "any", required: true },
+          },
+          { k: "period", label: "Period", kind: "select", init: period, extra: PERIOD_OPTS },
+        ],
+        {
+          k: "hardLimit",
+          label: "Hard limit (reject new workload admission when budget is exhausted)",
+          kind: "check",
+          init: t ? t.enforcement === "hard" : true,
+        },
       ],
       [
-        "thresholds",
-        "Alert thresholds (0–1, comma-separated)",
-        "text",
-        t?.alertThresholds?.length ? t.alertThresholds.join(", ") : "0.5, 0.8, 0.95",
-        "0.5, 0.8, 0.95",
-      ],
-      [
-        "hourLimits",
-        "Accelerator hour limits (optional key=hours)",
-        "text",
-        fmtHours(t?.acceleratorHourLimits),
-        "tpu=500, gpu=120",
+        {
+          k: "thresholds",
+          label: "Alert thresholds (0–1, comma-separated)",
+          kind: "text",
+          init: t?.alertThresholds?.length ? t.alertThresholds.join(", ") : "0.5, 0.8, 0.95",
+          extra: "0.5, 0.8, 0.95",
+        },
+        {
+          k: "hourLimits",
+          label: "Accelerator hour limits (optional key=hours)",
+          kind: "text",
+          init: fmtHours(t?.acceleratorHourLimits),
+          extra: "tpu=500, gpu=120",
+        },
       ],
     ];
   }
@@ -163,38 +193,69 @@ function modalFields(modal: ModalState): readonly FieldRow[] {
   const c = t?.configuration;
   return [
     [
-      "regions",
-      "Allowed regions (comma-separated)",
-      "text",
-      join(c?.allowedRegions),
-      "e.g. europe-west4, us-central2",
-      1,
+      {
+        k: "regions",
+        label: "Allowed regions (comma-separated)",
+        kind: "text",
+        init: join(c?.allowedRegions),
+        extra: "e.g. europe-west4, us-central2",
+      },
+      {
+        k: "providers",
+        label: "Allowed providers (comma-separated)",
+        kind: "text",
+        init: join(c?.allowedProviders),
+        extra: "e.g. gcp",
+      },
+      {
+        k: "classes",
+        label: "Allowed capacity classes",
+        kind: "text",
+        init: join(c?.allowedCapacityClasses),
+        extra: "spot, on_demand, reserved",
+      },
+      {
+        k: "denied",
+        label: "Denied accelerator types",
+        kind: "text",
+        init: join(c?.deniedAcceleratorTypes),
+        extra: "e.g. v4",
+      },
+      {
+        k: "maxPriority",
+        label: "Max priority",
+        kind: "number",
+        init: String(c?.maxPriority ?? 1000),
+        extra: { min: 0, max: 1000, required: true },
+      },
+      {
+        k: "preemption",
+        label: "Preemption enabled for workloads in this project",
+        kind: "check",
+        init: t?.preemptionEnabled ?? true,
+      },
     ],
-    ["providers", "Allowed providers (comma-separated)", "text", join(c?.allowedProviders), "e.g. gcp", 1],
-    ["classes", "Allowed capacity classes", "text", join(c?.allowedCapacityClasses), "spot, on_demand, reserved", 2],
-    ["denied", "Denied accelerator types", "text", join(c?.deniedAcceleratorTypes), "e.g. v4", 2],
-    ["maxPriority", "Max priority", "number", String(c?.maxPriority ?? 1000), { min: 0, max: 1000, required: true }, 3],
     [
-      "crPolicy",
-      "Cross-region transfer policy",
-      "select",
-      normalizeCrossRegionTransferPolicy(t?.crossRegionTransferPolicy),
-      CR_OPTS,
-      3,
-    ],
-    [
-      "buckets",
-      "Cross-region allowlisted buckets (comma-separated)",
-      "text",
-      join(t?.crossRegionAllowedBuckets),
-      "example-monitoring-bucket, example-shared-bucket",
-    ],
-    ["preemption", "Preemption enabled for workloads in this project", "check", t?.preemptionEnabled ?? true],
-    [
-      "multiregion",
-      "Allow continental multi-region buckets (uncheck for strict same-region)",
-      "check",
-      t?.crossRegionAllowMultiregion ?? true,
+      {
+        k: "crPolicy",
+        label: "Cross-region transfer policy",
+        kind: "select",
+        init: normalizeCrossRegionTransferPolicy(t?.crossRegionTransferPolicy),
+        extra: CR_OPTS,
+      },
+      {
+        k: "buckets",
+        label: "Cross-region allowlisted buckets (comma-separated)",
+        kind: "text",
+        init: join(t?.crossRegionAllowedBuckets),
+        extra: "example-monitoring-bucket, example-shared-bucket",
+      },
+      {
+        k: "multiregion",
+        label: "Allow continental multi-region buckets (uncheck for strict same-region)",
+        kind: "check",
+        init: t?.crossRegionAllowMultiregion ?? true,
+      },
     ],
   ];
 }
@@ -203,8 +264,8 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
   const { orgId = "default", projectId = "default", onSaveBudget, onPolicyUpdate } = p.page;
   const formId = useId();
   const op = useAsyncAction();
-  const fields = useMemo(() => modalFields(p.modal), [p.modal]);
-  const [f, setF] = useState<FormDict>(() => Object.fromEntries(fields.map((s) => [s[0], s[3]])));
+  const groups = useMemo(() => modalFields(p.modal), [p.modal]);
+  const [f, setF] = useState<FormDict>(() => Object.fromEntries(groups.flat(2).map((s) => [s.k, s.init] as const)));
   const set = (k: string, v: string | boolean) => setF((s) => ({ ...s, [k]: v }));
   const isB = p.modal.kind === "budget";
   const busy = op.busy;
@@ -222,11 +283,13 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
     if (await op.run(save, isB ? "Unable to save budget" : "Unable to save scheduling policy")) p.onClose();
   };
 
-  const renderField = ([k, label, kind, , extra]: FieldRow) =>
+  const renderField = ({ k, label, kind, extra }: FieldSpec) =>
     kind === "check" ? (
-      <span key={k}>{S.check(label, Boolean(f[k]), (v) => set(k, v), { disabled: busy })}</span>
+      <Fragment key={k}>{S.check(label, Boolean(f[k]), (v) => set(k, v), { disabled: busy })}</Fragment>
     ) : kind === "select" ? (
-      <span key={k}>{S.fieldSel(label, String(f[k]), (v) => set(k, v), extra as OptList, { disabled: busy })}</span>
+      <Fragment key={k}>
+        {S.fieldSel(label, String(f[k]), (v) => set(k, v), extra as OptList, { disabled: busy })}
+      </Fragment>
     ) : (
       S.inp(label, String(f[k]), (v) => set(k, v), {
         type: kind,
@@ -235,12 +298,6 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
       })
     );
 
-  const rows: FieldRow[][] = [];
-  for (const s of fields) {
-    const last = rows[rows.length - 1];
-    if (s[5] && last?.[0]?.[5] === s[5]) last.push(s);
-    else rows.push([s]);
-  }
   const title =
     p.modal.kind === "budget"
       ? p.modal.target
@@ -270,77 +327,104 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
         </>
       }
     >
-      <form id={formId} className="collab-form-grid" onSubmit={(e) => void handleSubmit(e)}>
+      <form id={formId} className="form-groups" onSubmit={(e) => void handleSubmit(e)}>
         <S.FormError error={op.error} />
-        {rows.map((g, i) =>
-          g.length > 1 ? (
-            <div className="collab-form-row" key={i}>
-              {g.map(renderField)}
-            </div>
-          ) : (
-            renderField(g[0])
-          ),
-        )}
+        {groups.map((g, gi) => (
+          <div className="form-stack" key={gi}>
+            {g.map((item, i) =>
+              Array.isArray(item) ? (
+                <div className="form-row" key={i}>
+                  {(item as readonly FieldSpec[]).map(renderField)}
+                </div>
+              ) : (
+                renderField(item as FieldSpec)
+              ),
+            )}
+          </div>
+        ))}
       </form>
     </S.ModalShell>
   );
 }
 
-function renderBudgetCard(b: T.Budget, canEdit: boolean, onEdit: () => void) {
+type BudgetState = readonly [string, "ok" | "warning" | "critical"];
+function budgetState(b: T.Budget, rawPct: number): BudgetState {
+  if (rawPct >= 100) return ["Over limit", "critical"];
+  if (b.forecast !== undefined && b.forecast > b.limit) return ["Forecast over limit", "warning"];
+  if (rawPct >= 80) return ["Near limit", "warning"];
+  return ["On track", "ok"];
+}
+
+/** "Project, monthly, hard limit": recurring periods read lower-case, named periods ("July 2026") stay as given. */
+function budgetSummary(b: T.Budget) {
+  const period = b.period && /^(monthly|weekly|daily)$/i.test(b.period) ? b.period.toLowerCase() : b.period;
+  return [titleCase(b.scope), period, b.enforcement === "hard" ? "hard limit" : "soft limit"]
+    .filter(Boolean)
+    .join(", ");
+}
+
+/** "TPU 500 h, GPU 100 h": live admission caps, shown on the row only when set. */
+function hourLimitsText(m?: Record<string, number>) {
+  return Object.entries(m ?? {})
+    .map(([k, v]) => `${/^(tpu|gpu|cpu)$/i.test(k) ? k.toUpperCase() : k} ${v.toLocaleString()} h`)
+    .join(", ");
+}
+
+function renderBudgetRow(b: T.Budget, canEdit: boolean, onEdit: () => void) {
   const rawPct = b.limit > 0 ? Math.round((b.spent / b.limit) * 100) : 0;
   const fPct = b.forecast === undefined ? undefined : percent(b.forecast, b.limit);
-  const hours = fmtHours(b.acceleratorHourLimits);
+  const hours = hourLimitsText(b.acceleratorHourLimits);
   const label = canEdit ? `Edit ${b.owner} budget` : `Editing ${b.owner} budget is unavailable`;
-  const alerts = b.alertThresholds?.length ? b.alertThresholds.map((t) => `${Math.round(t * 100)}%`).join(", ") : "";
+  const overForecast = b.forecast !== undefined && b.forecast > b.limit;
+  const [stateText, stateTone] = budgetState(b, rawPct);
   return (
-    <article className="budget-card" key={b.id}>
-      <div className="budget-card-heading">
-        <span className="budget-scope">{b.period ? `${b.scope} · ${b.period}` : b.scope}</span>
-        {S.badge(b.enforcement, b.enforcement, true, false)}
-        <span title={canEdit ? undefined : "Project admin role required to edit budgets"}>
-          {S.uiBtn(
-            Ic.Edit3,
-            null,
-            () => {
-              if (canEdit) onEdit();
-            },
-            "icon-sm",
-            {
-              disabled: !canEdit,
-              aria: label,
-              title: canEdit ? label : undefined,
-            },
+    <tr className="budget-row" key={b.id}>
+      <td className="budget-cell-who" data-label="Budget">
+        <strong>{b.owner}</strong>
+        <span className="budget-row-meta">{budgetSummary(b)}</span>
+        {hours && <span className="budget-row-meta">{`Hour limits: ${hours}`}</span>}
+      </td>
+      <td className="budget-cell-spend" data-label="Spent">
+        <span className="budget-row-figures">
+          <strong>{formatMoney(b.spent)}</strong>
+          <span>of {formatMoney(b.limit)}</span>
+        </span>
+        <div className="dual-progress" title={`${rawPct}% of the limit used`}>
+          {S.progress(
+            percent(b.spent, b.limit),
+            `${b.owner} current budget usage`,
+            rawPct > 90 ? "red" : rawPct > 75 ? "amber" : "accent",
           )}
-        </span>
-      </div>
-      <div className="budget-owner">{b.owner}</div>
-      <div className="budget-amount-row">
-        <strong>{formatMoney(b.spent)}</strong>
-        <span>of {formatMoney(b.limit)}</span>
-      </div>
-      <div className="dual-progress">
-        {S.progress(
-          percent(b.spent, b.limit),
-          `${b.owner} current budget usage`,
-          rawPct > 90 ? "red" : rawPct > 75 ? "amber" : "accent",
-        )}
-        {fPct !== undefined && (
-          <span className="forecast-marker" style={{ left: `${Math.min(fPct, 100)}%` }} title={`Forecast ${fPct}%`} />
-        )}
-      </div>
-      <div className="budget-card-footer">
-        <span className={rawPct > 100 ? "text-critical" : ""}>{rawPct}% spent</span>
-        <span className={b.forecast !== undefined && b.forecast > b.limit ? "text-critical" : ""}>
-          {b.forecast === undefined ? "forecast unavailable" : `forecast ${formatMoney(b.forecast)}`}
-        </span>
-      </div>
-      {(alerts || hours) && (
-        <div className="budget-card-meta">
-          {alerts && <span>Alerts at {alerts}</span>}
-          {hours && <span className="monospace">Hours: {hours}</span>}
+          {fPct !== undefined && (
+            <span className="forecast-marker" style={{ left: `${Math.min(fPct, 100)}%` }} title={`Forecast ${fPct}%`} />
+          )}
         </div>
-      )}
-    </article>
+      </td>
+      <td className={S.cx("budget-cell-forecast", overForecast && "text-critical")} data-label="Forecast">
+        {b.forecast === undefined ? <span className="muted">Unavailable</span> : formatMoney(b.forecast)}
+      </td>
+      <td className="budget-cell-state" data-label="State">
+        <span className={`budget-state budget-state-${stateTone}`}>
+          <span className="budget-state-dot" aria-hidden="true" />
+          {stateText}
+        </span>
+      </td>
+      <td className="budget-row-action" title={canEdit ? undefined : "Project admin role required to edit budgets"}>
+        {S.uiBtn(
+          Ic.Edit3,
+          null,
+          () => {
+            if (canEdit) onEdit();
+          },
+          "icon-sm",
+          {
+            disabled: !canEdit,
+            aria: label,
+            title: canEdit ? label : undefined,
+          },
+        )}
+      </td>
+    </tr>
   );
 }
 
@@ -363,33 +447,6 @@ export function BudgetsPage(props: BudgetsPageProps) {
     }
   };
 
-  const statRows = useMemo<S.StatRow[]>(() => {
-    const org = budgets.find((b) => b.scope === "organization") ?? budgets[0];
-    const hard = budgets.filter((b) => b.enforcement === "hard").length;
-    const over = budgets.filter((b) => b.forecast !== undefined && b.forecast > b.limit).length;
-    const pct = (v?: number) =>
-      org && v !== undefined && org.limit > 0 ? Math.round((v / org.limit) * 100) : undefined;
-    const sPct = pct(org?.spent) ?? 0;
-    const fPct = pct(org?.forecast);
-    const hasFc = org?.forecast !== undefined;
-    return [
-      [
-        "Scoped spend",
-        org ? formatMoney(org.spent, true) : "Not set",
-        org ? `of ${formatMoney(org.limit, true)} for ${org.owner}` : "No budget returned for this scope",
-        !org ? "neutral" : sPct >= 95 ? "critical" : sPct >= 80 ? "warning" : "accent",
-      ],
-      [
-        "Current forecast",
-        hasFc ? formatMoney(org.forecast!, true) : "Unavailable",
-        hasFc ? `${fPct ?? 0}% of ${org.owner} limit` : "Not reported by the control plane",
-        fPct === undefined ? "neutral" : fPct > 100 ? "critical" : fPct >= 85 ? "warning" : "positive",
-      ],
-      ["Hard budgets", String(hard), "reject admission at limit"],
-      ["Forecast alerts", String(over), "scopes projected above limit", over ? "critical" : "positive"],
-    ];
-  }, [budgets]);
-
   const effectiveCr = useMemo<T.CrossRegionTransferPolicy>(() => {
     const modes = policies.map((p) => normalizeCrossRegionTransferPolicy(p.crossRegionTransferPolicy));
     return modes.includes("ban") ? "ban" : modes.includes("warn") ? "warn" : "allow";
@@ -397,12 +454,27 @@ export function BudgetsPage(props: BudgetsPageProps) {
 
   const policyCols = S.cols<T.SchedulingPolicy>([
     ["policy", "Policy", (p) => S.resCell(p.name, <small className="monospace">{p.id}</small>)],
-    ["type", "Type", (p) => S.badge(p.type, undefined, false, false)],
+    ["type", "Type", (p) => titleCase(p.type)],
     ["scope", "Scope", (p) => p.scope],
     ["behavior", "Behavior", (p) => p.summary],
     [
       "crossRegion",
-      "Cross-region transfer",
+      <span className="cr-head" key="cr-head">
+        Cross-region transfer
+        <details className="cr-head-info">
+          <summary aria-label="What each cross-region transfer mode does">
+            <Ic.Info size={14} aria-hidden="true" />
+          </summary>
+          <dl className="cr-head-modes">
+            {CR_MODES.map((m) => (
+              <div key={m}>
+                <dt>{CR_LABEL[m]}</dt>
+                <dd>{CR_DESC[m]}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      </span>,
       (p) => {
         const mode = normalizeCrossRegionTransferPolicy(p.crossRegionTransferPolicy);
         const buckets = p.crossRegionAllowedBuckets ?? [];
@@ -410,9 +482,9 @@ export function BudgetsPage(props: BudgetsPageProps) {
         const aria = `Cross-region transfer policy for ${p.name}`;
         return (
           <div className="cross-region-policy-cell">
-            <div className="cross-region-policy-row">
-              {S.badge(crossRegionPolicyLabel(mode), CR_TONE[mode])}
-              {canEditCr &&
+            <div className={`cr-mode cr-mode-${mode}`}>
+              <span className="cr-mode-dot" aria-hidden="true" />
+              {canEditCr ? (
                 S.srSel(
                   aria,
                   mode,
@@ -424,17 +496,17 @@ export function BudgetsPage(props: BudgetsPageProps) {
                       );
                   },
                   CR_OPTS,
-                  { aria, disabled: busy, cls: `policy-select-field policy-select-${mode}` },
-                )}
+                  { aria, disabled: busy, cls: "cr-select" },
+                )
+              ) : (
+                <span>{CR_LABEL[mode]}</span>
+              )}
             </div>
             {busy && hint("policy-pending-hint", "Saving…", { role: "status" })}
-            {buckets.length > 0 &&
-              hint("policy-bucket-hint", `${buckets.length} allowlisted bucket${buckets.length === 1 ? "" : "s"}`, {
-                title: `Allowlisted buckets: ${join(buckets)}`,
-              })}
-            {mode !== "allow" &&
-              p.crossRegionAllowMultiregion === false &&
-              hint("policy-bucket-hint", "Multi-region blocked")}
+            {mode !== "allow" && buckets.length > 0 && exceptBuckets(buckets)}
+            {mode !== "allow" && p.crossRegionAllowMultiregion === false && (
+              <div className="cr-note">Multi-region buckets blocked</div>
+            )}
           </div>
         );
       },
@@ -474,19 +546,13 @@ export function BudgetsPage(props: BudgetsPageProps) {
   const cfgBtn = (has: boolean, noun: string, style: "primary" | "secondary", onClick: () => void) =>
     S.uiBtn(has ? Ic.Edit3 : Ic.Plus, has ? `Edit ${noun}` : `Configure ${noun}`, onClick, style);
   const modalOpen = modal && (modal.kind === "budget" ? canEditBudget : canEditFull) ? modal : null;
-  const callouts = [
-    ["Whole-gang preemption", "When enabled, victims checkpoint together before capacity is reassigned.", false],
-    [`Cross-region transfer: ${CR_LABEL[effectiveCr]}`, CR_DESC[effectiveCr], effectiveCr === "ban"],
-  ] as const;
 
   return (
     <div className="page-stack">
-      {S.statGrid(statRows, "metric-grid metric-grid-four", "Budget metrics")}
-
       <S.Panel
         className="budget-list-section"
-        title="Budget scopes"
-        subtitle="Current spend, forecast, and admission enforcement"
+        title="Budgets"
+        subtitle="Spend against each limit this period. A hard limit stops new work from being admitted once it is reached."
         actions={
           canEditBudget &&
           cfgBtn(budgets.length > 0, "budget", "primary", () =>
@@ -497,17 +563,33 @@ export function BudgetsPage(props: BudgetsPageProps) {
         {budgets.length === 0 ? (
           S.empty(
             "No budgets configured for this scope",
-            "Define project or organization budgets to enforce spend limits and alert thresholds.",
+            canEditBudget
+              ? "Configure a budget to cap spend and get alerts before the limit."
+              : "Ask a project admin to configure a budget for this project.",
           )
         ) : (
-          <div className="budget-card-list">
-            {budgets.map((b) => renderBudgetCard(b, canEditBudget, () => setModal({ kind: "budget", target: b })))}
+          <div className="budgets-table-wrap">
+            <table className="data-table budgets-table" aria-label="Budgets">
+              <thead>
+                <tr>
+                  <th scope="col">Budget</th>
+                  <th scope="col">Spent</th>
+                  <th scope="col">Forecast</th>
+                  <th scope="col">State</th>
+                  <th scope="col">{S.sr("Edit")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {budgets.map((b) => renderBudgetRow(b, canEditBudget, () => setModal({ kind: "budget", target: b })))}
+              </tbody>
+            </table>
           </div>
         )}
       </S.Panel>
       <S.Panel
         className="data-panel"
         title="Scheduling policies"
+        ariaLabel="Scheduling policies"
         subtitle="Versioned rules applied by admission and placement"
         actions={
           canEditFull &&
@@ -527,33 +609,30 @@ export function BudgetsPage(props: BudgetsPageProps) {
         )}
       </S.Panel>
 
-      <S.Panel className="priority-policy-panel" title="Priority bands" subtitle="Admission and preemption order">
-        <div className="policy-guide">
-          <ol className="priority-band-list">
-            {BANDS.map(([rank, val, tone, desc, label]) => (
-              <li key={val}>
-                <span className="band-rank">{rank}</span>
-                <span>
-                  {S.badge(val, tone, false, false)}
-                  <small>{desc}</small>
-                </span>
-                <strong>{label}</strong>
+      <section className="policy-rules" aria-label="How admission works">
+        <div className="policy-rule">
+          <h2>Priority bands</h2>
+          <p>Admission and preemption follow these bands, highest first.</p>
+          <ol className="band-list">
+            {BANDS.map(([rank, name, desc, label]) => (
+              <li key={name}>
+                <span className="band-list-rank">{rank}</span>
+                <span className="band-list-name">{name}</span>
+                <span className="band-list-desc">{desc}</span>
+                <span className="band-list-label">{label}</span>
               </li>
             ))}
           </ol>
-          <div className="policy-notes">
-            {callouts.map(([title, desc, critical]) => (
-              <div key={title} className={S.cx("policy-callout", critical && "policy-callout-critical")}>
-                {S.ico(critical ? Ic.ShieldAlert : Ic.Shield, 17)}
-                <span>
-                  <strong>{title}</strong>
-                  <small>{desc}</small>
-                </span>
-              </div>
-            ))}
-          </div>
         </div>
-      </S.Panel>
+        <div className="policy-rule">
+          <h2>Whole-gang preemption</h2>
+          <p>When enabled, victims checkpoint together before capacity is reassigned.</p>
+        </div>
+        <div className={S.cx("policy-rule", effectiveCr === "ban" && "policy-rule-critical")}>
+          <h2>{`Cross-region transfer: ${CR_LABEL[effectiveCr]}`}</h2>
+          <p>{effectiveCr === "allow" ? `${CR_DESC.allow} ${CR_ALLOW_NEXT}` : CR_DESC[effectiveCr]}</p>
+        </div>
+      </section>
       {modalOpen && (
         <ConfigModal
           key={`${modalOpen.kind}-${modalOpen.target?.id ?? "new"}`}

@@ -1,0 +1,712 @@
+/* Copyright (C) 2026 Erfan Zare Chavoshi
+ * This file is part of Eyvan.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+/* Fleet, capacity, quota, reclaim and storage */
+.cell-index {
+  flex: none;
+}
+.pool-credentials-label,
+.quota-project-label,
+.reclaim-policy-chip {
+  flex: none;
+}
+.storage-card-head {
+  justify-content: space-between;
+}
+.discovered-projects-list {
+  line-height: 1.5;
+}
+.pool-credential-pill {
+  line-height: 1.5;
+}
+.pool-credential-line,
+.reclaim-badge {
+  line-height: 1.4;
+}
+.reclaim-progress-track {
+  position: relative;
+}
+.usage-bar-track {
+  position: relative;
+}
+.forecast-marker {
+  position: absolute;
+}
+.reclaim-progress-fill {
+  position: absolute;
+}
+.lag-bars {
+  gap: 4px;
+}
+.usage-bar-numbers {
+  align-items: baseline;
+}
+.lag-column {
+  align-items: center;
+}
+.topology-node {
+  align-items: center;
+}
+.priority-band-list li {
+  align-items: center;
+}
+.quota-toolbar,
+.reclaim-badge-group,
+.reclaim-banner-top {
+  flex-wrap: wrap;
+}
+.fleet-init-actions {
+  justify-content: flex-end;
+}
+.lag-column {
+  justify-content: flex-end;
+}
+.lag-bars {
+  align-items: flex-end;
+}
+.storage-checker-form {
+  align-items: flex-end;
+}
+.storage-checker-form {
+  gap: 8px;
+}
+.allocation-grid {
+  gap: 1px;
+}
+.topology-regions {
+  gap: 1px;
+}
+.run-stats dd {
+  margin-top: 8px;
+}
+.fleet-init-over {
+  color: var(--red);
+}
+.quota-cooldown-badge,
+.reclaim-policy-stop {
+  color: var(--amber);
+}
+.usage-borrowed-tag {
+  color: var(--amber);
+}
+.fleet-init-warning {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.reclaim-banner-icon {
+  color: var(--amber);
+  flex: none;
+}
+.topology-region-label span,
+.panel-header > .attachment-actions {
+  margin-left: auto;
+}
+.cell-card-error {
+  background: var(--amber-soft);
+}
+.reclaim-banner-meta {
+  gap: 4px 12px;
+}
+.allocation-state {
+  margin-top: 6px;
+}
+.discovered-projects-list,
+.fleet-init-meta {
+  margin-top: 6px;
+}
+.topology-node-state,
+.usage-bar-own,
+.completion-pass-track > i {
+  background: var(--ok);
+}
+.usage-bar-borrowed,
+.usage-bar-own {
+  inset-block: 0;
+  position: absolute;
+}
+.usage-bar-own {
+  left: 0;
+}
+.usage-bar-track {
+  background: var(--groove);
+}
+.reclaim-progress-fill {
+  inset: 0 auto 0 0;
+}
+.forecast-marker {
+  z-index: 2;
+}
+.reclaim-overview-row,
+.reclaim-strip-row,
+.storage-command-row {
+  gap: 10px 14px;
+}
+.reclaim-banner-copy,
+.storage-command-meta {
+  flex: 1 1 240px;
+}
+.reclaim-strip-row {
+  color: inherit;
+}
+.storage-check-verdict {
+  margin: 0 14px 12px;
+}
+.reclaim-banner-waiting {
+  --tone: var(--blue);
+}
+.reclaim-banner-urgent {
+  --tone: var(--red);
+}
+:is(.reclaim-banner-ready, .reclaim-banner-urgent, .reclaim-banner-waiting) .reclaim-banner-icon {
+  color: var(--tone);
+}
+.lag-column > i {
+  opacity: 0.85;
+}
+.pool-credential-stack {
+  gap: 2px;
+}
+.submission-acknowledgement > span {
+  gap: 2px;
+}
+.pool-credential-count {
+  margin-left: 5px;
+}
+.cell-policy-ban,
+.cell-reclaim {
+  margin-top: 4px;
+}
+.attachment-facts dd {
+  margin-top: 4px;
+}
+.storage-check-allowed {
+  background: var(--ok-soft);
+}
+.quota-project-bar {
+  gap: 8px 10px;
+}
+.pool-credentials-bar {
+  gap: 8px 12px;
+}
+.cell-card-error {
+  margin: 0 14px 10px;
+}
+.allocation-starting {
+  background: var(--amber);
+}
+.attachment-advanced {
+  margin: 14px 0;
+}
+.fleet-init-editor:disabled {
+  cursor: not-allowed;
+}
+.fleet-init-body .inline-notice {
+  margin: 12px 0 0;
+}
+.quota-source-meta {
+  gap: 8px 14px;
+}
+.reclaim-banner-ready {
+  --tone: var(--ok);
+}
+.reclaim-progress-fill.reclaim-progress-urgent {
+  background: var(--red);
+}
+.reclaim-strip-identity {
+  flex: 1 1 220px;
+}
+.storage-checker-region {
+  flex: 1 1 160px;
+}
+.storage-checker-uri {
+  flex: 2 1 240px;
+}
+.usage-bar-numbers {
+  gap: 4px 7px;
+}
+.usage-bar-guarantee-mark {
+  background: var(--text);
+  opacity: 0.75;
+}
+.reclaim-policy-inline.reclaim-policy-stop {
+  color: var(--amber);
+}
+.quota-honesty-note {
+  color: var(--text-muted);
+}
+.fleet-init-body .field label span {
+  gap: 6px;
+}
+.reclaim-badge-urgent,
+.storage-check-blocked {
+  background: var(--red-soft);
+}
+.quota-free-positive,
+.reclaim-badge-ready {
+  color: var(--ok);
+}
+.allocation-state {
+  background: var(--ok);
+}
+:is(.reclaim-banner-ready, .reclaim-banner-waiting) .reclaim-progress-fill {
+  background: var(--tone);
+}
+.reclaim-progress-fill {
+  background: var(--amber);
+}
+.topology-starting,
+.usage-bar-borrowed,
+.lag-column > i {
+  background: var(--amber);
+}
+.eval-progress i {
+  background: var(--blue);
+}
+.forecast-marker {
+  background: var(--text-muted);
+}
+.forecast-marker {
+  top: -3px;
+}
+.reclaim-badge-urgent {
+  color: var(--red);
+}
+:is(.error-card-command, .storage-command-code) code {
+  font-size: var(--text-2xs);
+  white-space: nowrap;
+}
+.topology-degraded {
+  background: var(--red);
+}
+.lag-column > i.lag-warning {
+  background: var(--red);
+}
+.allocation-draining {
+  background: var(--violet);
+}
+.topology-maintenance {
+  background: var(--violet);
+}
+.data-table td.cell-ellipsis {
+  max-width: 260px;
+}
+.quota-honesty-note {
+  font-size: var(--text-xs);
+}
+@media (max-width: 820px) {
+  .reclaim-overview-row,
+  .reclaim-strip-row {
+    align-items: flex-start;
+  }
+  .pool-credentials-bar,
+  .quota-project-bar {
+    padding: 10px 12px;
+  }
+  .storage-card + .storage-card {
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+  .storage-command-code {
+    justify-content: space-between;
+    width: 100%;
+  }
+}
+
+/* ---- Redesign: fleet summary, cells table, quiet actions ---- */
+.fleet-cells-section > .section-toolbar h2 {
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+}
+.fleet-cells-scroll {
+  container-type: inline-size;
+}
+.data-table.fleet-cells-table {
+  width: 100%;
+  min-width: 0;
+}
+.fleet-cells-table th {
+  font-size: var(--fs-1);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+  text-transform: none;
+  letter-spacing: normal;
+  white-space: nowrap;
+}
+.fleet-cells-table td {
+  vertical-align: top;
+  font-size: var(--fs-2);
+  color: var(--text-1);
+}
+.fleet-cell-name strong {
+  display: block;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--fw-medium);
+}
+.fleet-cell-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-2);
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: var(--fs-1);
+}
+.fleet-cell-resources {
+  min-width: 160px;
+}
+.fleet-cell-resource {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px var(--space-2);
+  align-items: baseline;
+}
+.fleet-cell-resource + .fleet-cell-resource {
+  margin-top: var(--space-1);
+}
+.fleet-cell-resource .progress-wrap {
+  grid-column: 1 / -1;
+}
+.fleet-cell-resource-label {
+  color: var(--text-2);
+  font-size: var(--fs-1);
+}
+.fleet-cell-resource-count {
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-1);
+}
+.fleet-cell-projects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-2);
+  color: var(--text-2);
+}
+.fleet-cells-table .progress-wrap,
+.fleet-cells-table .progress-track {
+  min-width: 0;
+  max-width: 100%;
+}
+.fleet-cells-table .progress-track {
+  overflow: hidden;
+}
+/* Narrow containers: each cell becomes a stacked block instead of a wide row. */
+@container (max-width: 900px) {
+  .data-table.fleet-cells-table,
+  .fleet-cells-table tbody {
+    display: block;
+  }
+  .fleet-cells-table thead {
+    display: none;
+  }
+  .fleet-cells-table tr.fleet-cell-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+    gap: var(--space-2) var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    border-top: 1px solid var(--border-subtle);
+  }
+  .fleet-cells-table tr.fleet-cell-issue-row {
+    display: block;
+    padding: 0 var(--space-4) var(--space-3);
+  }
+  .fleet-cells-table tr td {
+    display: block;
+    min-width: 0;
+    max-width: none;
+    width: auto;
+    padding: 0;
+    border: 0;
+    white-space: normal;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .fleet-cells-table td.fleet-cell-name,
+  .fleet-cells-table td.fleet-cell-resources,
+  .fleet-cells-table td.fleet-cell-actions {
+    grid-column: 1 / -1;
+  }
+  .fleet-cell-name strong {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .fleet-cells-table td.fleet-cell-actions {
+    text-align: left;
+  }
+}
+.fleet-cell-actions {
+  text-align: right;
+  white-space: nowrap;
+}
+.fleet-cell-actions .button + .button {
+  margin-left: var(--space-1);
+}
+.fleet-cell-row-issue td {
+  border-bottom: 0;
+}
+.fleet-cell-issue-row td {
+  padding-top: 0;
+}
+.fleet-cell-issue-row .cell-card-error {
+  margin: 0;
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-2);
+  background: var(--warning-bg);
+  color: var(--text-1);
+  font-size: var(--fs-2);
+}
+.fleet-cell-issue-row .cell-card-error svg {
+  color: var(--warning);
+  flex: none;
+  margin-top: 2px;
+}
+.button.fleet-quiet-danger {
+  background: transparent;
+  border-color: transparent;
+  color: var(--danger);
+}
+.button.fleet-quiet-danger:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+.topology-node small {
+  display: flex;
+  gap: var(--space-2);
+}
+.pool-credentials-bar {
+  background: transparent;
+  border-bottom: 0;
+}
+.pool-credentials-label {
+  color: var(--text-2);
+  font-size: var(--fs-1);
+  text-transform: none;
+  letter-spacing: normal;
+}
+.pool-credential-pill {
+  border-radius: var(--radius-pill);
+}
+
+/* ---- Reclaim banner: one line, one region ---- */
+.reclaim-banner {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-3) calc(var(--space-2) + 3px);
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-3);
+  background: var(--warning-bg);
+  font-size: var(--fs-2);
+  color: var(--text-1);
+  overflow: hidden;
+}
+.reclaim-banner-waiting {
+  border-color: var(--info-border);
+  background: var(--info-bg);
+  --tone: var(--info);
+}
+.reclaim-banner-ready {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  --tone: var(--success);
+}
+.reclaim-banner-urgent {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  --tone: var(--danger);
+}
+.reclaim-banner-icon {
+  color: var(--tone, var(--warning));
+  display: inline-flex;
+}
+.reclaim-banner-headline {
+  font-weight: var(--fw-semibold);
+  font-size: var(--fs-2);
+}
+.reclaim-banner-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  border: 0;
+  padding: 0;
+  color: var(--text-2);
+  font-size: var(--fs-1);
+}
+.reclaim-banner-meta strong {
+  font-weight: var(--fw-medium);
+  color: var(--text-1);
+}
+.reclaim-banner-reason {
+  color: var(--text-1);
+}
+.reclaim-banner .reclaim-policy-chip {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-1);
+  font-size: var(--fs-1);
+  font-weight: var(--fw-medium);
+}
+.reclaim-banner .reclaim-policy-chip.reclaim-policy-stop {
+  color: var(--warning);
+}
+.reclaim-banner .reclaim-progress-track {
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 3px;
+  width: auto;
+  background: transparent;
+  border-radius: 0;
+}
+.reclaim-banner .reclaim-progress-fill {
+  background: var(--tone, var(--warning));
+}
+
+/* ---- Capacity: quota usage bar and project switcher ---- */
+.quota-usage-cell {
+  display: grid;
+  gap: 4px;
+  justify-items: end;
+  min-width: 72px;
+}
+.quota-usage-cell .progress-wrap {
+  width: 72px;
+}
+.quota-project-bar {
+  background: transparent;
+  border-bottom: 0;
+}
+.quota-project-label {
+  color: var(--text-2);
+  font-size: var(--fs-1);
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+/* ---- Storage settings: plain form sections ---- */
+.storage-grid {
+  border-bottom: 0;
+  gap: var(--space-6);
+  padding: var(--space-4);
+}
+.storage-card,
+.storage-card + .storage-card {
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+.storage-card-head h3,
+.storage-section-title {
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+  text-transform: none;
+  letter-spacing: normal;
+  margin: 0;
+}
+.storage-subhead {
+  background: transparent;
+  border-bottom: 0;
+  padding: var(--space-4) var(--space-4) var(--space-2);
+  color: var(--text-1);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  text-transform: none;
+  letter-spacing: normal;
+}
+.storage-subhead svg {
+  color: var(--text-3);
+}
+.storage-regional,
+.storage-region-checker,
+.storage-artifacts-section,
+.storage-commands {
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 0;
+}
+.storage-command-row {
+  border-bottom: 0;
+  padding: var(--space-2) var(--space-4);
+}
+.storage-command-meta strong {
+  font-weight: var(--fw-medium);
+  font-size: var(--fs-2);
+}
+.storage-command-meta small {
+  color: var(--text-2);
+  font-size: var(--fs-1);
+}
+.storage-check-verdict {
+  border: 0;
+  border-radius: var(--radius-2);
+}
+/* Copyable command or URI: mono text on a surface-2 fill, no border, ghost icon copy button. */
+.storage-copy-value {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  min-width: 0;
+}
+.storage-copy-value code {
+  min-width: 0;
+  padding: 2px var(--space-2);
+  border: 0;
+  border-radius: var(--radius-1);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-family: var(--mono);
+  font-size: var(--fs-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow: visible;
+  text-overflow: clip;
+}
+.storage-copy-value .storage-copy-btn {
+  flex: none;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+}
+.storage-copy-value .storage-copy-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+.storage-copy-value .storage-copy-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.storage-command-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+.storage-command-value {
+  flex: 0 1 auto;
+}
+@media (max-width: 820px) {
+  .storage-grid {
+    grid-template-columns: 1fr;
+    gap: var(--space-4);
+  }
+  .reclaim-banner .reclaim-policy-chip {
+    margin-left: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .reclaim-banner .reclaim-progress-fill {
+    transition: none;
+  }
+}

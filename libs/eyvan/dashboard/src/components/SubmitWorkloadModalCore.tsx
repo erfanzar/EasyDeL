@@ -216,7 +216,7 @@ export function SubmitWorkloadModalCore({
             )}
             <fieldset>
               <legend>Hardware</legend>
-              <div className="form-grid form-grid-two">
+              <div className="form-col">
                 {U.fieldSel(
                   "Shape",
                   st.selected,
@@ -226,13 +226,14 @@ export function SubmitWorkloadModalCore({
                   },
                   offers.map(([key, pools]) => [key, `${key} · ${U.plural(pools.length, "pool")}`]),
                   {
-                    cls: "field field-wide",
+                    cls: "field",
                     disabled: loadingShapes,
                     required: true,
                     empty: loadingShapes ? "Reading the fleet…" : "Choose hardware",
                   },
                 )}
                 {U.inp("Pods", form.pods, (v) => patchF({ pods: Number(v) }), {
+                  cls: "field field-short",
                   type: "number",
                   min: 1,
                   hint: "Whole cells allocated together, atomically.",
@@ -243,6 +244,7 @@ export function SubmitWorkloadModalCore({
                   setF("zone"),
                   zones.map((z) => [z, `Pin to ${z}`]),
                   {
+                    cls: "field field-short",
                     empty: "Wherever there is capacity",
                   },
                 )}
@@ -259,8 +261,8 @@ export function SubmitWorkloadModalCore({
 
             <fieldset>
               <legend>Job</legend>
-              <div className="form-grid form-grid-two">
-                <U.Field label="Command" className="field field-wide">
+              <div className="form-col">
+                <U.Field label="Command">
                   <textarea
                     rows={3}
                     value={form.command}
@@ -279,12 +281,14 @@ export function SubmitWorkloadModalCore({
                   form.priority,
                   (v) => patchF({ priority: v as T.PriorityBand }),
                   PRIORITIES,
+                  { cls: "field field-short" },
                 )}
                 {U.inp(
                   "Estimated duration (hours)",
                   form.estimatedDurationHours,
                   (v) => patchF({ estimatedDurationHours: Number(v) }),
                   {
+                    cls: "field field-short",
                     type: "number",
                     min: 0.25,
                     step: 0.25,
@@ -300,8 +304,8 @@ export function SubmitWorkloadModalCore({
 
             <fieldset>
               <legend>Surviving a reclamation</legend>
-              <div className="form-grid form-grid-two">
-                <label className="checkbox-field field-wide">
+              <div className="form-col">
+                <label className="checkbox-field">
                   <input
                     type="checkbox"
                     checked={form.checkpointable}
@@ -318,12 +322,10 @@ export function SubmitWorkloadModalCore({
                 {form.checkpointable && (
                   <>
                     {U.inp("Checkpoint hook", form.checkpointHook, setF("checkpointHook"), {
-                      cls: "field field-wide",
                       ph: "python scripts/checkpoint.py",
                       required: true,
                     })}
                     {U.inp("Checkpoint output", form.checkpointUri, setF("checkpointUri"), {
-                      cls: "field field-wide",
                       ph: "a durable URI the hook writes to",
                       required: true,
                     })}

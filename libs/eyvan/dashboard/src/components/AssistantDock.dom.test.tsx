@@ -331,7 +331,7 @@ describe("AssistantDock", () => {
       { type: "text", delta: "You have " },
     );
     const succeeded = within(log()).getByRole("button", { name: "Tool get_quota: succeeded" });
-    expect(succeeded.textContent).toContain("✓");
+    expect(succeeded.querySelector(".dock-tool-status .lucide-circle-check")).not.toBeNull();
     expect(succeeded.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(succeeded);
     expect(succeeded.getAttribute("aria-expanded")).toBe("true");
@@ -365,7 +365,7 @@ describe("AssistantDock", () => {
     await screen.findByRole("button", { name: "Send message" });
   });
 
-  it("marks a failed tool with ✗", async () => {
+  it("marks a failed tool with the failed status icon", async () => {
     const client = mockClient(
       answer("Could not read it.", [
         { type: "tool_call", id: "c1", name: "get_quota", arguments: null },
@@ -376,7 +376,7 @@ describe("AssistantDock", () => {
     await ask("quota?");
     fireEvent.click(await within(log()).findByRole("button", { name: "Used 1 tool · 1 step" }));
     const row = within(log()).getByRole("button", { name: "Tool get_quota: failed" });
-    expect(row.textContent).toContain("✗");
+    expect(row.querySelector(".dock-tool-status .lucide-circle-x")).not.toBeNull();
   });
 
   it("stops by aborting the stream and marks the answer stopped", async () => {
@@ -469,7 +469,7 @@ describe("AssistantDock", () => {
     expect(card.textContent).toContain("2 jobs");
     expect(within(card).getByTestId("plan-budget").textContent).toBe("2 jobs · 1 chip-hour · 10 min · 3 rounds");
     expect(within(card).getByTestId("research-state").textContent).toBe("proposed");
-    expect(card.textContent).toContain("yes — may plan further rounds");
+    expect(card.textContent).toContain("yes - may plan further rounds");
     expect(card.textContent).toContain("Nothing runs until you approve.");
     expect(within(card).getByRole("link", { name: "Open in Research" }).getAttribute("href")).toBe(
       "#/research/rp_0123456789abcdef",

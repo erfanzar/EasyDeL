@@ -28,7 +28,6 @@ export interface MetricGroupSectionProps {
   x: string;
   smoothing: number;
   density: 2 | 3;
-  startIndex: number;
 }
 
 function latestFiniteValue(series: RunSeries | undefined): number | null {
@@ -72,7 +71,6 @@ export function MetricGroupSection({
   x,
   smoothing,
   density,
-  startIndex,
 }: MetricGroupSectionProps) {
   const { filteredKeys, visibleKeys, resolvedSubgroup } = resolveVisibleGroupKeys(group, activeSubgroup, visibleLimit);
   const remaining = Math.max(0, filteredKeys.length - visibleKeys.length);
@@ -129,7 +127,7 @@ export function MetricGroupSection({
             <U.LoadingState label="Loading metric series" />
           ) : (
             <div className={`run-chart-grid${density === 3 ? " run-chart-grid-dense" : ""}`}>
-              {visibleKeys.map((key, idx) => {
+              {visibleKeys.map((key) => {
                 const data = seriesByKey.get(key),
                   isPending = !data && (loadingKeys.has(key) || !fetchedKeys.has(key)),
                   latest = latestFiniteValue(data),
@@ -137,9 +135,6 @@ export function MetricGroupSection({
                 return (
                   <article className="run-chart-cell" key={key}>
                     <div className="chart-cell-heading">
-                      <span className="cell-index" aria-hidden="true">
-                        c.{String(startIndex + idx + 1).padStart(2, "0")}
-                      </span>
                       <h4 title={key}>
                         {prefix && <span className="chart-key-prefix">{prefix}</span>}
                         <span className="chart-key-leaf">{leaf}</span>

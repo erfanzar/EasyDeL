@@ -1,0 +1,449 @@
+/* Copyright (C) 2026 Erfan Zare Chavoshi
+ * This file is part of Eyvan.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+/* Workflow studio, evaluations and inference */
+.eval-check-dot,
+.eval-flow-num,
+.eval-step-badge {
+  flex: none;
+}
+.wf-inspector-icon {
+  flex: none;
+}
+.eval-bench-card-top,
+.eval-bench-toolbar,
+.eval-empty-inline,
+.eval-kickoff-banner,
+.eval-kickoff-footer,
+.eval-metric-head,
+.eval-raw-row,
+.eval-run-top,
+.eval-source-card-top,
+.eval-step-head {
+  justify-content: space-between;
+}
+.inf-chart-head,
+.inf-fleet-metric-top,
+.inf-fleet-row-head,
+.inf-quiet-empty,
+.inf-section-toolbar {
+  justify-content: space-between;
+}
+.wf-card-top,
+.wf-hook-input-row,
+.wf-lineage-header,
+.wf-lineage-node-actions,
+.wf-node-top,
+.wf-origin-banner,
+.wf-raw-pane-header,
+.wf-section-head-row,
+.wf-studio-topbar {
+  justify-content: space-between;
+}
+.wf-graph-canvas,
+.wf-lineage-canvas,
+.wf-stage-menu-wrap {
+  position: relative;
+}
+.wf-lineage-node,
+.wf-stage-popover {
+  position: absolute;
+}
+.wf-item-card-actions,
+.wf-lineage-node-top {
+  gap: 4px;
+}
+.pipeline-caption {
+  flex: 1;
+}
+.eval-preset-top strong {
+  flex: 1;
+}
+.wf-node-card {
+  gap: 6px;
+}
+.inf-chart-readout {
+  align-items: baseline;
+}
+.inf-chart-empty {
+  justify-content: center;
+}
+.inf-env-row {
+  align-items: center;
+}
+.wf-empty-wrap,
+.wf-kv-row,
+.wf-param-row,
+.wf-schema-row {
+  align-items: center;
+}
+.eval-empty-inline,
+.eval-kickoff-footer {
+  gap: 12px;
+}
+.wf-graph-legend,
+.wf-lineage-header {
+  gap: 12px;
+}
+.inf-detail-title-row,
+.inf-section-head {
+  align-items: flex-start;
+}
+.eval-run-top,
+.eval-step-head {
+  flex-wrap: wrap;
+}
+.inf-detail-title-row,
+.inf-section-head {
+  flex-wrap: wrap;
+}
+.wf-modal-footer {
+  flex-wrap: wrap;
+}
+.wf-diff-values {
+  flex-wrap: wrap;
+}
+.wf-inline-actions {
+  justify-content: flex-end;
+}
+.inf-chart-readout {
+  gap: 8px;
+}
+.eval-studio {
+  gap: 16px;
+}
+.wf-rerun-hook-box {
+  margin-top: 8px;
+}
+.eval-kickoff-banner,
+.inf-endpoint-url {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.submission-acknowledgement,
+.wf-health-pill-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.inf-button-danger-quiet {
+  color: var(--red);
+}
+.wf-health-error,
+.wf-health-pill-error,
+.wf-issue-error,
+.wf-udiff-del,
+.wf-val-before {
+  color: var(--red);
+}
+.wf-health-pill-error {
+  background: var(--red-soft);
+}
+.wf-health-ok,
+.wf-udiff-add,
+.wf-val-after {
+  color: var(--ok);
+}
+.eval-star {
+  color: var(--amber);
+}
+.inf-warn-cell {
+  color: var(--amber);
+}
+.wf-health-warn,
+.wf-issue-warn {
+  color: var(--amber);
+}
+.wf-health-pill-warn {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.eval-bench-id {
+  margin-top: 1px;
+}
+.wf-pill-clickable {
+  cursor: pointer;
+}
+.eval-flow-arrow {
+  color: var(--text-faint);
+  flex: none;
+}
+.eval-metric-score {
+  letter-spacing: -0.02em;
+}
+.eval-raw-grid {
+  gap: 4px 12px;
+}
+.inf-surge-tag {
+  margin-left: 6px;
+}
+.wf-param-type {
+  margin-left: 6px;
+}
+.wf-hook-inputs-grid {
+  margin-top: 6px;
+}
+.eval-progress-fill {
+  background: var(--ok);
+}
+.eval-flow-node-ready .eval-flow-num {
+  background: var(--ok);
+}
+.wf-graph-edges,
+.wf-lineage-svg {
+  pointer-events: none;
+  position: absolute;
+}
+.eval-progress {
+  background: var(--groove);
+}
+.wf-graph-edges,
+.wf-lineage-svg {
+  inset: 0;
+}
+.wf-node-footer,
+.wf-use-opt-btn {
+  align-self: flex-start;
+}
+.wf-node-card {
+  flex-direction: column;
+}
+.inf-fieldset {
+  margin: 0;
+}
+.wf-item-card-sub {
+  word-break: break-all;
+}
+.eval-bench-meta {
+  margin-top: auto;
+}
+.wf-card-actions {
+  margin-top: auto;
+}
+.wf-diff-semantic-pane h3,
+.wf-diff-unified-pane h3 {
+  margin-bottom: 8px;
+}
+.wf-diff-tag-right {
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+}
+.submission-acknowledgement,
+.wf-diff-group {
+  margin-bottom: 12px;
+}
+.eval-cat-count {
+  margin-left: 5px;
+}
+.eval-compare-check,
+.wf-use-opt-btn {
+  margin-top: 4px;
+}
+:is(.checkbox-field, .model-check, .toggle-field) input {
+  accent-color: var(--ok);
+}
+.inf-chart-svg {
+  cursor: crosshair;
+}
+.wf-modal-studio-wrap {
+  flex: 1 1 auto;
+}
+.wf-graph-canvas {
+  margin: 0 auto;
+}
+.detail-facts .definition-grid dt {
+  color: var(--text-faint);
+}
+.model-checklist {
+  gap: 2px 12px;
+}
+.eval-preset-card-active,
+.eval-source-card-active {
+  background: var(--accent-soft);
+}
+.wf-btn-active,
+.wf-modal-tab-active,
+.wf-mode-pill-active {
+  background: var(--accent-soft);
+}
+.inf-fleet-title {
+  font-weight: 600;
+}
+.wf-vis-private {
+  color: var(--text-soft);
+}
+.inf-endpoint-banner {
+  background: var(--surface-sunk);
+}
+.wf-diff-tag-left,
+.wf-icon-infra {
+  background: var(--blue-soft);
+}
+.eval-legend,
+.eval-success {
+  color: var(--blue);
+}
+.wf-diff-tag-left,
+.wf-icon-infra,
+.wf-udiff-hunk {
+  color: var(--blue);
+}
+.inf-button-danger-quiet {
+  background: var(--red-soft);
+}
+.wf-vis-team {
+  color: var(--ok);
+}
+.eval-check-dot-active {
+  background: var(--ok);
+}
+.wf-code-preview {
+  color: var(--log-text);
+}
+.wf-mini-btn,
+.wf-node-health {
+  font-size: var(--text-3xs);
+}
+.wf-node-health {
+  font-weight: 700;
+}
+.inf-fleet-title {
+  font-size: var(--text-md);
+}
+.wf-card-title-btn {
+  font-size: var(--text-md);
+}
+.eval-metric-score {
+  font-size: var(--text-xl);
+}
+.wf-node-card {
+  background: var(--surface);
+}
+.inf-copy-sub {
+  color: var(--text-faint);
+}
+.eval-table {
+  min-width: 760px;
+}
+.inf-copy-sub {
+  font-size: var(--text-2xs);
+}
+.wf-use-opt-btn {
+  font-size: var(--text-2xs);
+}
+.wf-stage-popover button:hover {
+  color: var(--accent-fg);
+}
+.eval-step-badge {
+  width: 22px;
+}
+:is(.mini-progress, .wf-lineage-node-btn) small {
+  color: var(--text-soft);
+}
+.inf-fieldset legend {
+  font-size: var(--text-xs);
+}
+.wf-stage-popover button {
+  font-size: var(--text-xs);
+}
+.wf-hook-input-row input:not([type="checkbox"]) {
+  font-size: var(--text-xs);
+}
+@media (max-width: 700px) {
+  .pipeline-panel .panel-header > .segmented button {
+    flex: auto;
+    padding-inline: 6px;
+  }
+  .pipeline-panel .panel-header > .segmented {
+    min-width: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
+    flex: 1 1 100%;
+    flex-direction: row;
+    align-items: center;
+  }
+}
+
+/* D19 settings form rule: one column up to 640px, labels above (8px), widths by control type.
+   .field-short = numbers and short selects; they keep natural width and sit side by side (16px gap). */
+.form-col {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-4);
+  max-width: 640px;
+  min-width: 0;
+}
+.form-col > :is(.field, .checkbox-field, .form-error, .form-note) {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.form-col > .field-short {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+.form-col :is(label.field, div.field, .field > label) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.form-col .field :is(input, select, textarea) {
+  width: 100%;
+}
+.form-col .field :is(input, select) {
+  height: var(--control-h);
+}
+/* Fixed widths (not percentages): a % width inside an auto-width flex item collapses to content. */
+.form-col .field :is(input[type="number"], input[inputmode="decimal"], input[inputmode="numeric"]) {
+  width: 160px;
+  max-width: 100%;
+}
+.form-col .field-short select {
+  width: 240px;
+  max-width: 100%;
+}
+.form-col .wf-dual-input {
+  display: flex;
+  gap: var(--space-2);
+}
+.modal fieldset:has(> .form-col) + fieldset {
+  margin-top: var(--space-6);
+}
+/* Row editors inside the inspector: input and its button share one height. */
+.wf-studio-inspector :is(.wf-inline-add-row, .wf-kv-row) :is(input, .button),
+.wf-studio-inspector .wf-param-row :is(input:not([type="checkbox"]), select),
+.wf-studio-inspector .wf-drawer-search,
+.wf-studio-inspector .wf-axis-cell input {
+  height: var(--control-h);
+}
+.wf-studio-inspector .wf-axis-cell {
+  gap: var(--space-2);
+}
+/* json hook inputs: full-width mono textarea, vertical resize, error under it. */
+.wf-json-input {
+  display: block;
+  width: 100%;
+  max-width: 640px;
+  min-height: calc(4 * var(--lh-body) * var(--fs-2));
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: var(--fs-2);
+}
+.wf-json-input[aria-invalid="true"] {
+  border-color: var(--danger-border);
+}
+.wf-json-error {
+  color: var(--danger);
+  font-size: var(--fs-1);
+}
+.wf-hook-input-row.wf-hook-input-json {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+@media (max-width: 480px) {
+  .form-col > .field-short {
+    flex-basis: 100%;
+  }
+}

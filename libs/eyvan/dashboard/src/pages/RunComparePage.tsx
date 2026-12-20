@@ -6,6 +6,7 @@
 import { ArrowLeft, Eye, EyeOff, GitCompareArrows, Plus, X } from "lucide-react";
 import { lazy, Suspense, useMemo, useState } from "react";
 import type { CompareChartRun } from "../components/CompareLineChart";
+import { MetaItem, RunStatus } from "../components/TrackingMeta";
 import * as U from "../components/ui";
 import { compareRunColor, formatChartValue, groupMetricKeys, splitMetricKey } from "../lib/metricGrouping";
 import { useThemeMode } from "../lib/useThemeMode";
@@ -172,7 +173,7 @@ export function RunComparePage(p: RunComparePageProps) {
         U.col<T.RunCompareResponse["config_diff"][number]>(
           r.run_id,
           r.name,
-          (row) => U.fmtJson(row.values[r.run_id], "—"),
+          (row) => U.fmtJson(row.values[r.run_id], "-"),
           "monospace",
         ),
       ),
@@ -185,21 +186,21 @@ export function RunComparePage(p: RunComparePageProps) {
   return (
     <div className="page-stack">
       <div className="tracking-meta">
+        {U.tb("All runs", onBack, "tracking-back", { icon: ArrowLeft })}
         <span>
-          <GitCompareArrows size={12} aria-hidden="true" /> Multi-run comparison
+          <GitCompareArrows size={12} aria-hidden="true" /> Comparing {U.plural(runIds.length, "run")}
         </span>
-        <span>{runIds.length} selected</span>
         {data && (
-          <span>
-            {data.common_keys.length} common / {data.all_keys.length} total keys
-          </span>
+          <MetaItem label="Shared keys">
+            {data.common_keys.length} of {data.all_keys.length}
+          </MetaItem>
         )}
         {U.refreshBtn("Refresh comparison", cmpRes.reload)}
       </div>
 
       <U.Panel className="compare-header-panel">
         <div className="compare-top-row">
-          {U.tb("All runs", onBack, undefined, { icon: ArrowLeft })}
+          <h2 className="compare-legend-title">Runs in this comparison</h2>
           <div className="compare-add-run">
             {U.srSel(
               "Add run to comparison",
@@ -211,7 +212,7 @@ export function RunComparePage(p: RunComparePageProps) {
                 }
               },
               [
-                ["", addable.length ? "+ Add run…" : "No other runs available"],
+                ["", addable.length ? "Add a run…" : "No other runs to add"],
                 ...addable.map((r) => [r.run_id, `${r.name}${r.owner ? ` (${r.owner})` : ""}`] as const),
               ],
               !addable.length,
@@ -234,8 +235,8 @@ export function RunComparePage(p: RunComparePageProps) {
                 />
                 {U.tb(run.name, () => onOpenRun(run.run_id), "compare-run-link", { title: `Open ${run.name}` })}
                 {idx === 0 && <span className="compare-baseline-tag">baseline</span>}
-                {run.owner && <span className="collab-owner-pill">{run.owner}</span>}
-                <U.RunStatusBadge status={run.status} />
+                {run.owner && <span className="compare-run-owner">{run.owner}</span>}
+                <RunStatus status={run.status} />
                 {U.btn(null, () => setHidden((s) => U.toggleSet(s, run.run_id)), {
                   v: "i",
                   cls: "icon-button-small",
@@ -374,8 +375,8 @@ export function RunComparePage(p: RunComparePageProps) {
               {
                 aria: "Metrics breakdown and delta",
                 cls: "data-panel",
-                title: "Metrics breakdown & delta",
-                sub: `Latest, min, and max values compared against ${comparedRuns[0]?.name ?? "baseline"}`,
+                title: "Metrics breakdown and delta",
+                sub: `Latest value, with min and max, compared against ${comparedRuns[0]?.name ?? "the baseline"}`,
               },
               U.tbl(summaryRows, summaryCols, ({ row }) => row.key, {
                 cls: "compare-summary-table",
@@ -387,8 +388,8 @@ export function RunComparePage(p: RunComparePageProps) {
               {
                 aria: "Hyperparameter and config diff",
                 cls: "data-panel",
-                title: "Hyperparameter & config diff",
-                sub: "Flattened configuration keys side-by-side across compared runs",
+                title: "Config differences",
+                sub: "Flattened config keys side by side for each run",
                 actions: (
                   <label className="compare-diff-toggle">
                     <input

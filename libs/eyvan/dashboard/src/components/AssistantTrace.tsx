@@ -16,7 +16,11 @@ const STATUS_WORD: Record<ToolStatus, string> = {
   failed: "failed",
   interrupted: "interrupted",
 };
-const STATUS_MARK: Record<Exclude<ToolStatus, "running">, string> = { ok: "✓", failed: "✗", interrupted: "–" };
+const STATUS_ICON: Record<Exclude<ToolStatus, "running">, Ic.LucideIcon> = {
+  ok: Ic.CircleCheck,
+  failed: Ic.CircleX,
+  interrupted: Ic.CircleMinus,
+};
 
 function ToolRow({ entry }: { entry: Extract<TraceEntry, { kind: "tool" }> }) {
   const [open, setOpen] = useState(false);
@@ -31,21 +35,24 @@ function ToolRow({ entry }: { entry: Extract<TraceEntry, { kind: "tool" }> }) {
         title={args || entry.name}
         onClick={() => setOpen((v) => !v)}
       >
-        {U.ico(Ic.ChevronRight, 11, "dock-tool-chevron")}
-        {U.ico(Ic.Wrench, 11)}
-        <span className="dock-tool-name">{entry.name}</span>
-        {args && <span className="dock-tool-args">{args}</span>}
         <span className="dock-tool-status" aria-hidden="true">
-          {entry.status === "running" ? <Ic.LoaderCircle className="spin" size={11} /> : STATUS_MARK[entry.status]}
+          {entry.status === "running" ? U.ico(Ic.LoaderCircle, 14, "spin") : U.ico(STATUS_ICON[entry.status], 14)}
         </span>
+        <code className="dock-tool-name">{entry.name}</code>
+        {args && <span className="dock-tool-args">{args}</span>}
+        {U.ico(Ic.ChevronRight, 12, "dock-tool-chevron")}
       </button>
       {open && (
-        <div className="dock-tool-detail">
-          <span className="dock-tool-detail-label">Arguments</span>
-          <pre>{entry.arguments ? JSON.stringify(entry.arguments, null, 2) : "none"}</pre>
-          <span className="dock-tool-detail-label">Result</span>
-          <p>{entry.summary || (entry.status === "running" ? "Running…" : "No result was reported.")}</p>
-        </div>
+        <dl className="dock-tool-detail">
+          <dt className="dock-tool-detail-label">Arguments</dt>
+          <dd>
+            <pre>{entry.arguments ? JSON.stringify(entry.arguments, null, 2) : "none"}</pre>
+          </dd>
+          <dt className="dock-tool-detail-label">Result</dt>
+          <dd>
+            <p>{entry.summary || (entry.status === "running" ? "Running…" : "No result was reported.")}</p>
+          </dd>
+        </dl>
       )}
     </li>
   );
@@ -56,9 +63,11 @@ function ThinkingBlock({ text }: { text: string }) {
   return (
     <li className="dock-thinking">
       <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        {U.ico(Ic.ChevronRight, 11, "dock-tool-chevron")}
-        {U.ico(Ic.Brain, 11)}
-        Thinking
+        <span className="dock-tool-status" aria-hidden="true">
+          {U.ico(Ic.Brain, 14)}
+        </span>
+        <span className="dock-thinking-label">Thinking</span>
+        {U.ico(Ic.ChevronRight, 12, "dock-tool-chevron")}
       </button>
       {open && <p>{text}</p>}
     </li>
@@ -91,9 +100,10 @@ export function AnswerView({ answer }: { answer: AssistantAnswer }) {
       data-testid="assistant-answer"
       aria-busy={streaming}
     >
+      <span className="dock-role">Assistant</span>
       {streaming && (
         <div className="dock-step" role="status">
-          {U.ico(Ic.LoaderCircle, 11, "spin")}
+          {U.ico(Ic.LoaderCircle, 12, "spin")}
           <span>{answer.step ? `Step ${answer.step}/${answer.maxSteps ?? "?"}` : "Working…"}</span>
         </div>
       )}
@@ -108,7 +118,7 @@ export function AnswerView({ answer }: { answer: AssistantAnswer }) {
               aria-expanded={expanded}
               onClick={() => setExpanded((v) => !v)}
             >
-              {U.ico(Ic.ChevronRight, 11, "dock-tool-chevron")}
+              {U.ico(Ic.ChevronRight, 12, "dock-tool-chevron")}
               {traceLabel(answer)}
             </button>
             {expanded && <TraceList answer={answer} />}
@@ -118,7 +128,7 @@ export function AnswerView({ answer }: { answer: AssistantAnswer }) {
       {answer.status === "stopped" && <span className="dock-answer-note">Stopped</span>}
       {answer.status === "error" && (
         <div className="dock-inline-error" role="alert">
-          {U.ico(Ic.AlertTriangle, 13)}
+          {U.ico(Ic.AlertTriangle, 14)}
           <span>{answer.error}</span>
         </div>
       )}

@@ -195,22 +195,22 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
       U.col("rev", "Revision", ({ launch }) => (
         <span className="wf-pill wf-pill-flow">v{launch.workflow_version}</span>
       )),
-      U.col("by", "Launched By", ({ launch }) => launch.launched_by),
+      U.col("by", "Launched by", ({ launch }) => launch.launched_by),
       U.col("hw", "Hardware", ({ launch }) => `${launch.fleet}/${launch.shape} × ${launch.pods}`, "monospace"),
-      U.col("sha", "Commit", ({ launch }) => launch.resolved_commit?.slice(0, 8) ?? "—", "monospace"),
+      U.col("sha", "Commit", ({ launch }) => launch.resolved_commit?.slice(0, 8) ?? "-", "monospace"),
       U.col("wl", "Workload", (i) => (
         <>
           {U.tb(i.launch.workload_id, () => p.onOpenWorkload(i.launch.workload_id), "monospace")}
           {i.workload_state && U.badge(i.workload_state, workloadStatus(i.workload_state), true)}
         </>
       )),
-      U.col("run", "Tracked Run", (i) =>
+      U.col("run", "Tracked run", (i) =>
         i.tracker_run_id && p.onOpenRun
           ? U.tb(` ${i.tracker_run_id}`, () => p.onOpenRun!(i.tracker_run_id!), undefined, { icon: LineChart })
           : U.DASH,
       ),
       U.col("spend", "Spend", (i) =>
-        typeof i.workload_spend_usd === "number" ? formatMoney(i.workload_spend_usd) : "—",
+        typeof i.workload_spend_usd === "number" ? formatMoney(i.workload_spend_usd) : "-",
       ),
       U.col("when", "When", ({ launch }) => formatDateTime(launch.created_at)),
     ],
@@ -254,12 +254,26 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
               {wf.trainer_type && <span className="wf-pill">{wf.trainer_type}</span>}
               <WorkflowVisibilityPill visibility={wf.visibility} />
             </div>
-            <p className="inline-meta-row">
-              <span className="monospace">{wf.id}</span>
-              <span>· owner: {wf.owner}</span>
-              {wf.model_name && <span>· {wf.model_name}</span>}
-              <span>· {wf.launch_count} launches</span>
-            </p>
+            <dl className="wf-row-facts wf-detail-facts">
+              <div>
+                <dt>ID</dt>
+                <dd className="monospace">{wf.id}</dd>
+              </div>
+              <div>
+                <dt>Owner</dt>
+                <dd>{wf.owner}</dd>
+              </div>
+              {wf.model_name && (
+                <div>
+                  <dt>Model</dt>
+                  <dd>{wf.model_name}</dd>
+                </div>
+              )}
+              <div>
+                <dt>Launches</dt>
+                <dd>{wf.launch_count}</dd>
+              </div>
+            </dl>
             {forkParent && (
               <div className="wf-card-lineage">
                 <GitFork size={12} aria-hidden="true" />
@@ -276,7 +290,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
                   )}
                 </span>
                 {forkParent.viewable &&
-                  U.tb("Diff vs parent →", () => {
+                  U.tb("Compare with parent", () => {
                     setDiffSel({ against: "fork_parent" });
                     p.onTabChange("diff", { against: "fork_parent" });
                   })}
@@ -296,7 +310,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
                 ),
               { icon: Play, dis: act.busy },
             )}
-          {canManage && U.btn("Edit Graph", () => p.onEditInGraph(detail), { icon: Pencil, size: 14 })}
+          {canManage && U.btn("Edit in graph", () => p.onEditInGraph(detail), { icon: Pencil, size: 14 })}
           {p.canSubmit &&
             U.btn(
               "Fork",
@@ -306,9 +320,9 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
                   p.onNotify?.(`Forked to ${r.workflow.name}`);
                   p.onOpenWorkflow(r.workflow.id);
                 }, "Unable to fork workflow"),
-              { icon: GitFork, dis: act.busy, size: 14 },
+              { v: "g", icon: GitFork, dis: act.busy, size: 14 },
             )}
-          {U.btn("YAML", downloadYaml, { icon: Download, size: 14 })}
+          {U.btn("Download YAML", downloadYaml, { v: "g", icon: Download, size: 14 })}
           {canManage &&
             !wf.archived &&
             U.btn(
@@ -368,10 +382,10 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
         activeTab,
         p.onTabChange,
         [
-          { id: "graph", label: "Visual Graph" },
-          { id: "launches", label: `Launches & Runs (${launches.length})` },
-          { id: "lineage", label: `Lineage & Diff (${revisions.length} rev${revisions.length === 1 ? "" : "s"})` },
-          { id: "config", label: "Config & Script" },
+          { id: "graph", label: "Graph" },
+          { id: "launches", label: `Launches and runs (${launches.length})` },
+          { id: "lineage", label: `Lineage and diff (${U.plural(revisions.length, "revision")})` },
+          { id: "config", label: "Config and script" },
         ],
         "tabs",
         "tab-active",
@@ -433,12 +447,12 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
       {activeTab === "launches" &&
         U.region(
           {
-            title: "Launch History & Linked Runs",
+            title: "Launch history and linked runs",
             sub: "Every launch records the exact revision, resolved commit SHA, workload, and tracked metrics run.",
             actions:
               p.onCompareRuns &&
               selectedRuns.length >= 2 &&
-              U.pb(`Compare ${selectedRuns.length} Runs`, () => p.onCompareRuns!(selectedRuns), {
+              U.pb(`Compare ${selectedRuns.length} runs`, () => p.onCompareRuns!(selectedRuns), {
                 icon: GitCompareArrows,
               }),
             testId: "workflow-launches-panel",
@@ -514,8 +528,8 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
             </U.Panel>
           )}
           <U.Panel
-            title="Runtime Setup & Secret Mounts"
-            subtitle="Secret mount references only — secret values are never persisted or displayed."
+            title="Runtime setup and secret mounts"
+            subtitle="Secret mount references only - secret values are never persisted or displayed."
           >
             {U.kvGrid("definition-grid wf-pad-dl", [
               [
@@ -523,8 +537,8 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
                 `${rev.runtime.repo}@${rev.runtime.resolved_commit?.slice(0, 10) || rev.runtime.ref}`,
                 "monospace",
               ],
-              ["Extra Packages", rev.runtime.extra_packages.length || "None"],
-              ["Secret Mounts", Object.keys(rev.secret_mounts).join(", ") || "None", "monospace"],
+              ["Extra packages", rev.runtime.extra_packages.length || "None"],
+              ["Secret mounts", Object.keys(rev.secret_mounts).join(", ") || "None", "monospace"],
               ["Content SHA-256", rev.content_sha256.slice(0, 16), "monospace"],
             ])}
           </U.Panel>

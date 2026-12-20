@@ -16,6 +16,7 @@ import {
   useLivePlan,
 } from "../components/ResearchPlanCard";
 import { ResearchPlanReview } from "../components/ResearchPlanReview";
+import { MetaItem } from "../components/TrackingMeta";
 import * as U from "../components/ui";
 import { formatDateTime } from "../lib/format";
 import { usePolledResource } from "../lib/usePolledResource";
@@ -46,7 +47,7 @@ const jobTone = (s: string) =>
             : /^(pending|admitted|leased|dispatching)$/.test(s)
               ? "queued"
               : "unknown";
-const when = (v: string | null | undefined) => (v ? formatDateTime(v) : "—");
+const when = (v: string | null | undefined) => (v ? formatDateTime(v) : "-");
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const recordedScore = (job: T.ResearchPlanJob) =>
   job.workload_id && job.score?.job_index === job.index && finite(job.score.value) ? job.score : null;
@@ -210,8 +211,11 @@ export function ResearchPage({
             {p.title}
           </button>
           <small className="run-id">
-            {p.id} · {p.org_id}/{p.project_id}
-            {p.iterate ? " · iterates" : ""}
+            <span className="monospace">{p.id}</span>
+            <span>
+              {p.org_id}/{p.project_id}
+            </span>
+            {p.iterate && <span>Iterates</span>}
           </small>
         </>
       )),
@@ -260,7 +264,7 @@ export function ResearchPage({
                   ? U.plural(ordered.length, "plan")
                   : `${filtered.length} of ${U.plural(ordered.length, "plan")}`}
               </span>
-              {st.active && ` · Updates every ${ACTIVE_PLAN_REFRESH_MS / 1000}s`}
+              {st.active && `, updates every ${ACTIVE_PLAN_REFRESH_MS / 1000}s`}
             </span>
           </U.FilterBar>
         )}
@@ -432,7 +436,7 @@ export function ResearchPlanPage(
   const reference = baseline && visibleRun(baseline);
   function links(job: T.ResearchPlanJob) {
     const id = job.workload_id;
-    if (!id) return "—";
+    if (!id) return "-";
     const run = visibleRun(job);
     const { onOpenRun, onCompareRuns, onOpenEvaluation } = p;
     return (
@@ -475,12 +479,19 @@ export function ResearchPlanPage(
   return (
     <div className="page-stack">
       <div className="tracking-meta">
-        <span className="tracking-meta-literal">Research plan · {plan.id}</span>
-        <span className="tracking-meta-literal">
-          {plan.org_id} / {plan.project_id}
-        </span>
-        <span className="tracking-meta-literal">Owner · {plan.subject}</span>
-        {active && <span>Refresh · {ACTIVE_PLAN_REFRESH_MS / 1000}s</span>}
+        {U.tb("All plans", p.onBack, "tracking-back", { icon: ArrowLeft })}
+        <MetaItem label="Plan ID" mono>
+          {plan.id}
+        </MetaItem>
+        <MetaItem label="Project" mono>
+          {plan.org_id}/{plan.project_id}
+        </MetaItem>
+        <MetaItem label="Owner">{plan.subject}</MetaItem>
+        {active && (
+          <span className="tracking-live-state tracking-live-active">
+            Live, refreshes every {ACTIVE_PLAN_REFRESH_MS / 1000}s
+          </span>
+        )}
       </div>
       {error &&
         U.refreshWarn(`Refresh failed; showing the last reading. ${error.message}`, error, reload, {
@@ -489,12 +500,13 @@ export function ResearchPlanPage(
 
       <section className="run-heading research-heading">
         <div>
-          {U.tb("All plans", p.onBack, undefined, { icon: ArrowLeft })}
           <h2>
             {plan.title} <ResearchStateBadge state={plan.state} />
           </h2>
           {plan.goal && <p className="research-goal">{plan.goal}</p>}
-          <p className="research-budget-line">Budget · {budgetSummary(plan.budget)}</p>
+          <p className="research-budget-line">
+            <span className="tracking-meta-label">Budget</span> {budgetSummary(plan.budget)}
+          </p>
           <p className="research-budget-line">
             Workloads: {plan.payer === "project_workload_budget" ? "project workload budget" : "payer not recorded"}
             {plan.iterate &&
@@ -578,7 +590,7 @@ export function ResearchPlanPage(
           aria: "Jobs",
           cls: "data-panel",
           title: "Jobs",
-          sub: `${plan.jobs.length} planned · ${plan.workload_ids.length} submitted · ${plan.remaining.jobs} more allowed · ${U.plural(scored, "scored trial")}. Dataset versions are declared in the plan, not verified at runtime. Review and deployment are not automatic.`,
+          sub: `${plan.jobs.length} planned, ${plan.workload_ids.length} submitted, ${plan.remaining.jobs} more allowed, ${U.plural(scored, "scored trial")}. Dataset versions are declared in the plan, not verified at runtime. Review and deployment are not automatic.`,
         },
         <div className="table-scroll">
           {tracking &&

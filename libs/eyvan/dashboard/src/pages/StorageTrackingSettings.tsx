@@ -21,7 +21,7 @@ export interface StorageSettingsClient {
 }
 
 function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  if (!Number.isFinite(bytes) || bytes < 0) return "-";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let v = bytes;
   let i = 0;
@@ -67,9 +67,9 @@ const TRACKER_BADGES = {
 
 const TRACKER_TEXT: Record<"ok" | "unconfigured" | "checking" | "idle", string> = {
   ok: "Connected and serving run streams",
-  unconfigured: "Not configured (HTTP 503) — start with eyvan track up --local",
+  unconfigured: "Not configured (HTTP 503) - start with eyvan track up --local",
   checking: "Checking tracker health…",
-  idle: "—",
+  idle: "-",
 };
 
 const ARTIFACT_COLUMNS = S.cols<T.ManagedArtifact>([
@@ -111,7 +111,7 @@ export function StorageTrackingSettings({
   onNotify?: (message: string) => void;
 }) {
   const [revision, setRevision] = useState(0);
-  const [copiedId, copy] = S.useCopied(onNotify, 1800);
+  const [copiedId, copy] = S.useCopied(onNotify, 2000);
   const [check, patchCheckState] = S.useForm({ uri: "", region: "", strict: false });
   const [checkResult, setCheckResult] = useState<T.StorageRegionCheckResult | null>(null);
   const checkAction = useAsyncAction();
@@ -147,24 +147,15 @@ export function StorageTrackingSettings({
     setRevision((v) => v + 1);
   }, [mainRes]);
 
+  /** Ghost icon-only copy button; the icon turns into a check for 2s after copying. */
   const copyBtn = useCallback(
-    (
-      id: string,
-      val: string,
-      msg: string,
-      aria: string,
-      style: "ghost-sm" | "icon-sm" | "secondary",
-      showText = false,
-      title?: string,
-    ) => {
+    (id: string, val: string, msg: string, aria: string) => {
       const copied = copiedId === id;
-      return S.uiBtn(
-        copied ? Ic.Check : Ic.Copy,
-        showText ? (copied ? "Copied" : "Copy") : null,
-        () => copy(id, val, msg),
-        style,
-        { aria, title },
-      );
+      return S.uiBtn(copied ? Ic.Check : Ic.Copy, null, () => copy(id, val, msg), "icon-sm", {
+        aria,
+        title: copied ? "Copied" : "Copy",
+        cls: "storage-copy-btn",
+      });
     },
     [copiedId, copy],
   );
@@ -209,12 +200,15 @@ export function StorageTrackingSettings({
       S.cols<[string, { bucket: string; uri: string }]>([
         ["region", "Region", ([r]) => r, "monospace"],
         ["bucket", "Bucket", ([, e]) => e.bucket, "monospace"],
-        ["uri", "URI", ([, e]) => e.uri, "monospace"],
         [
-          "copy",
-          S.sr("Copy"),
-          ([r, e]) => copyBtn(`reg-${r}`, e.uri, `Copied ${e.uri}`, `Copy ${r} bucket URI`, "ghost-sm", true),
-          "numeric",
+          "uri",
+          "URI",
+          ([r, e]) => (
+            <span className="storage-copy-value">
+              <code className="monospace">{e.uri}</code>
+              {copyBtn(`reg-${r}`, e.uri, `Copied ${e.uri}`, `Copy ${r} bucket URI`)}
+            </span>
+          ),
         ],
       ]),
     [copyBtn],
@@ -224,7 +218,7 @@ export function StorageTrackingSettings({
     <S.RegionPanel
       ariaLabel="Storage and experiment tracking"
       icon={S.ico(Ic.Database, 16)}
-      title="Storage & experiment tracking"
+      title="Storage and experiment tracking"
       subtitle="Regional GCS buckets (eyvan_<region>), monitoring store, and local tracker status"
       actions={S.spinBtn("Refresh", mainRes.loading, "Checking", reloadAll)}
     >
@@ -250,7 +244,7 @@ export function StorageTrackingSettings({
           <div className="storage-grid">
             <div className="storage-card">
               <div className="storage-card-head">
-                <h3>GCS storage config</h3>
+                <h3>GCS storage</h3>
                 {S.badge(
                   status.configured ? "configured" : "uninitialized",
                   status.configured ? "healthy" : "warning",
@@ -262,17 +256,17 @@ export function StorageTrackingSettings({
                 ["Default project", status.project ?? status.context.project ?? "Not detected", true],
                 [
                   "Detected region",
-                  `${status.context.region ?? "—"}${status.context.zone ? ` (${status.context.zone})` : ""}`,
+                  `${status.context.region ?? "-"}${status.context.zone ? ` (${status.context.zone})` : ""}`,
                   true,
                 ],
-                ["Context source", `${status.context.source}${status.context.on_gcp ? " · on GCP" : ""}`, true],
+                ["Context source", `${status.context.source}${status.context.on_gcp ? ", running on GCP" : ""}`, true],
                 ["Auto-create", status.auto_create ? "Enabled" : "Disabled (explicit init)"],
               ])}
             </div>
 
             <div className="storage-card">
               <div className="storage-card-head">
-                <h3>Monitoring &amp; tracker</h3>
+                <h3>Monitoring and tracker</h3>
                 {tracker.state !== "idle" &&
                   S.badge(TRACKER_BADGES[tracker.state][0], TRACKER_BADGES[tracker.state][1], true)}
               </div>
@@ -280,29 +274,21 @@ export function StorageTrackingSettings({
                 [
                   "Monitoring bucket",
                   status.monitoring ? (
-                    <span className="storage-uri-row">
-                      <code className="monospace" title={status.monitoring.uri}>
-                        {status.monitoring.uri}
-                      </code>
+                    <span className="storage-copy-value">
+                      <code className="monospace">{status.monitoring.uri}</code>
                       {copyBtn(
                         "mon-uri",
                         status.monitoring.uri,
                         "Monitoring URI copied to clipboard",
                         "Copy monitoring bucket URI",
-                        "icon-sm",
-                        false,
-                        "Copy URI",
                       )}
                     </span>
                   ) : (
-                    <span className="muted">Not configured — run eyvan storage init</span>
+                    <span className="muted">Not configured - run eyvan storage init</span>
                   ),
                 ],
-                status.monitoring && [
-                  "Location / prefix",
-                  `${status.monitoring.location} · /${(status.monitoring.prefix || "").replace(/^\/+/, "")}`,
-                  true,
-                ],
+                status.monitoring && ["Location", status.monitoring.location, true],
+                status.monitoring && ["Prefix", `/${(status.monitoring.prefix || "").replace(/^\/+/, "")}`, true],
                 ["Experiment tracker", tracker.state === "error" ? tracker.detail : TRACKER_TEXT[tracker.state]],
               ])}
             </div>
@@ -325,7 +311,7 @@ export function StorageTrackingSettings({
       {client.checkStorageRegion && (
         <div className="storage-region-checker" aria-label="Cross-region URI checker">
           {S.subhead(Ic.ShieldCheck, "Cross-region URI checker")}
-          <form className="storage-checker-form" onSubmit={(e) => void handleCheckRegion(e)}>
+          <form className="storage-checker-form form-stack" onSubmit={(e) => void handleCheckRegion(e)}>
             {S.inp("GCS URI", check.uri, (uri) => patchCheck({ uri }), {
               type: "text",
               aria: "GCS URI to check",
@@ -344,7 +330,7 @@ export function StorageTrackingSettings({
               cls: "collab-checkbox-field storage-checker-strict",
               disabled: checkAction.busy,
             })}
-            {S.submitBtn("Check region", checkAction.busy, "Checking…")}
+            <div className="form-actions">{S.submitBtn("Check region", checkAction.busy, "Checking…")}</div>
           </form>
           <S.FormError error={checkAction.error} pad />
           {checkResult && (
@@ -364,7 +350,7 @@ export function StorageTrackingSettings({
                 {checkResult.allowlisted && S.badge("Allowlisted", "info", true, false)}
                 <span className="monospace">
                   {checkResult.bucket} ({checkResult.bucket_location ?? "unknown"}
-                  {checkResult.location_type ? ` · ${checkResult.location_type}` : ""}) → {checkResult.host_region}
+                  {checkResult.location_type ? `, ${checkResult.location_type}` : ""}) → {checkResult.host_region}
                 </span>
               </div>
               <p>{checkResult.reason}</p>
@@ -410,7 +396,7 @@ export function StorageTrackingSettings({
       )}
 
       <div className="storage-commands">
-        {S.subhead(Ic.Terminal, "CLI quick commands")}
+        {S.subhead(Ic.Terminal, "CLI commands")}
         <div className="storage-command-list">
           {CLI_COMMANDS.map(([id, label, desc, cmd]) => (
             <div className="storage-command-row" key={id}>
@@ -418,10 +404,10 @@ export function StorageTrackingSettings({
                 <strong>{label}</strong>
                 <small>{desc}</small>
               </div>
-              <div className="storage-command-code">
+              <span className="storage-copy-value storage-command-value">
                 <code className="monospace">{cmd}</code>
-                {copyBtn(id, cmd, `Copied "${cmd}"`, `Copy ${cmd}`, "secondary", true)}
-              </div>
+                {copyBtn(id, cmd, `Copied "${cmd}"`, `Copy ${cmd}`)}
+              </span>
             </div>
           ))}
         </div>

@@ -158,7 +158,7 @@ function StageBar({ stages }: { stages: StageReading[] }) {
           return (
             <span
               key={s.key}
-              title={`${s.label} — ${isM ? `${fmt(s.duration ?? 0)} (${Math.round(((s.duration ?? 0) / total) * 1000) / 10}%)` : s.done ? "unmeasured" : "not reached"}`}
+              title={`${s.label} - ${isM ? `${fmt(s.duration ?? 0)} (${Math.round(((s.duration ?? 0) / total) * 1000) / 10}%)` : s.done ? "unmeasured" : "not reached"}`}
               style={{ flexGrow: isM ? Math.max(s.duration ?? 0, total * 0.006) : 0, ...toneStyle(s, isM, isHeavy(s)) }}
             />
           );
@@ -179,7 +179,7 @@ function StageBar({ stages }: { stages: StageReading[] }) {
                 {s.label}
               </span>
               <span className="stage-bar-duration">
-                {!reached ? "pending" : s.duration === undefined ? "—" : s.duration > 0 ? fmt(s.duration) : "<1s"}
+                {!reached ? "pending" : s.duration === undefined ? "-" : s.duration > 0 ? fmt(s.duration) : "<1s"}
               </span>
             </span>
           );
@@ -228,15 +228,15 @@ export function StagePipeline({
           <strong>{now.label}</strong>
           <span>
             stage {terminal ? stages.length : activeIdx + 1} of {stages.length}
-            {now.duration !== undefined ? ` · for ${fmt(now.duration)}` : ""}
           </span>
+          {now.duration !== undefined && <span>for {fmt(now.duration)}</span>}
         </div>
         <div className="stage-notables">
           {notable.length === 0 ? (
             <div className="stage-notable">
               <span aria-hidden />
               <span>No stage held this run longer than a minute</span>
-              <span>—</span>
+              <span>-</span>
             </div>
           ) : (
             notable.map((s) => (
@@ -285,7 +285,7 @@ export function StagePipeline({
 }
 
 export function pipelineCaption(status: string, phase?: string): string {
-  if (STATE_TO_STAGE[status] === "settled") return `Terminal · ${PIPELINE_STAGES.length} stages recorded`;
+  if (STATE_TO_STAGE[status] === "settled") return `Finished, all ${PIPELINE_STAGES.length} stages recorded`;
   const { active, activeLabel } = pipelinePosition(status, phase);
-  return `Stage ${active + 1} of ${PIPELINE_STAGES.length} · ${activeLabel}`;
+  return `Stage ${active + 1} of ${PIPELINE_STAGES.length}: ${activeLabel}`;
 }

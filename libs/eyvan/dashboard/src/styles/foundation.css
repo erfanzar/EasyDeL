@@ -1,0 +1,5338 @@
+/* Copyright (C) 2026 Erfan Zare Chavoshi
+ * This file is part of Eyvan.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+/* Base elements, utilities and keyframes */
+* {
+  box-sizing: border-box;
+  letter-spacing: 0;
+}
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+}
+html {
+  scroll-padding-top: 108px;
+}
+body {
+  min-width: 320px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  text-wrap: pretty;
+  font-variant-numeric: tabular-nums;
+}
+body.modal-open {
+  overflow: hidden;
+}
+button,
+input,
+select,
+textarea {
+  color: inherit;
+  font: inherit;
+}
+button {
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+}
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+h1,
+h2,
+h3,
+h4,
+p,
+pre,
+dd,
+dl {
+  margin: 0;
+}
+h2,
+h3 {
+  font-size: var(--text-md);
+}
+h2 {
+  line-height: 1.35;
+}
+small {
+  font-size: var(--text-sm);
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.nowrap {
+  white-space: nowrap;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+::-webkit-scrollbar {
+  width: 11px;
+  height: 11px;
+}
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 7px;
+  background: var(--border-strong);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--faint-line);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::selection {
+  background: var(--accent-line);
+}
+code,
+pre,
+.mono,
+.monospace,
+.log-stream,
+.log-line,
+textarea {
+  font-family: var(--mono);
+}
+.muted {
+  color: var(--text-muted);
+}
+.text-critical {
+  color: var(--red);
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes blip {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.28;
+  }
+}
+.cell-card-badges {
+  flex: none;
+}
+.environment-switcher {
+  flex: none;
+}
+.log-footer {
+  flex: none;
+}
+.run-heading-meta {
+  flex: none;
+}
+.segmented {
+  flex: none;
+}
+.tracking-row-dialog-header {
+  flex: none;
+}
+.wf-modal-tabbar,
+.completion-group-head span,
+.model-check input {
+  flex: none;
+}
+.panel-header h2,
+.section-toolbar h2 {
+  flex: none;
+}
+.panel-header > .attachment-actions {
+  flex: none;
+}
+.stage-notable > span:first-child {
+  flex: none;
+}
+.topbar,
+.brand-row,
+.discovered-scope-wrap,
+.dock-header,
+.dock-picker-search,
+.environment-switcher,
+.histogram-browser-search,
+.histogram-group,
+.log-notice,
+.md-code-bar,
+.metric-subgroup-bar,
+.modal-header,
+.panel-header,
+.run-kv-filter,
+.run-tabs,
+.section-toolbar,
+.storage-artifacts-section,
+.storage-grid,
+.storage-region-checker,
+.storage-regional,
+.table-toolbar,
+.tabs,
+.tracking-row-dialog-header,
+.wf-diff-group-title,
+.wf-graph-toolbar,
+.wf-inspector-header,
+.wf-lineage-header,
+.wf-modal-tabbar,
+.attachment-steps li,
+.modal legend,
+.metric-group-toggle[aria-expanded="true"],
+.data-table.tracking-table thead th {
+  border-bottom: 1px solid var(--border);
+}
+.attachment-actions,
+.attachment-advanced,
+.brand-row,
+.budget-card-heading,
+.chart-cell-heading,
+.collab-notes-heading,
+.detail-wait-banner,
+.dock-alert,
+.dock-header,
+.dock-picker-option,
+.error-card-details-bar,
+.eval-flow-node,
+.eval-raw-row,
+.eval-success,
+.experiment-card-footer,
+.inf-checkbox,
+.inf-fleet-actions,
+.inline-error,
+.inline-notice,
+.inline-status,
+.log-notice,
+.metric-group-toggle,
+.metric-heading,
+.modal-footer,
+.model-check,
+.nav-item,
+.panel-header,
+.parsed-answer-head,
+.parsed-tool-head,
+.parsed-tool-param-bar,
+.preset-card,
+.profile-button,
+.provider-form-head,
+.replayed-toggle,
+.storage-card-head,
+.storage-subhead,
+.table-toolbar,
+.toast,
+.topology-region-label,
+.wf-diff-title-wrap,
+.wf-hook-input-row,
+.wf-inline-add-row,
+.wf-issue-row,
+.stage-bar-legend > span {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+}
+.attachment-snippet,
+.chart-readout,
+.claude-code-login,
+.claude-code-status,
+.collab-compare-bar,
+.collab-note-form-footer,
+.collab-note-meta,
+.collab-note-refs,
+.compare-top-row,
+.completion-card-head,
+.completion-prompt-head,
+.cross-region-policy-row,
+.detail-title-with-status,
+.episode-list-footer,
+.error-card-command,
+.eval-bench-toolbar,
+.eval-flow-strip,
+.eval-harbor-head,
+.eval-kickoff-banner,
+.eval-live-title,
+.eval-save-toggle,
+.eval-settings-group,
+.exp-detail-actions,
+.exp-detail-title-row,
+.inf-copy-row,
+.inf-detail-heading,
+.inf-fleet-identity,
+.inf-fleet-row-head,
+.inf-playground-actions,
+.inf-quiet-empty,
+.inf-section-toolbar,
+.inf-topbar-endpoint,
+.log-footer,
+.metric-group-pagination,
+.model-toolbar,
+.policy-ban-banner-header,
+.provider-row,
+.provider-signin,
+.research-job-cell,
+.section-toolbar,
+.storage-check-verdict-head,
+.tracking-row-field-blob,
+.wf-diff-selectors,
+.wf-diff-semantic-row,
+.wf-filter-inputs,
+.wf-graph-toolbar,
+.wf-modal-footer-left,
+.wf-modal-footer-right,
+.wf-modal-tabbar,
+.wf-origin-banner,
+.wf-raw-pane-header,
+.wf-section-head-row,
+.wf-studio-controls,
+.wf-studio-topbar,
+.action-legend span,
+.tracking-toolbar label {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.charts-toolbar,
+.completion-card-head,
+.dock-header,
+.dock-tool-row,
+.histogram-browser-search,
+.histogram-show-more,
+.log-expanded-group,
+.metric-group-pagination,
+.metric-group-toggle,
+.panel-header,
+.parsed-tool-head,
+.section-toolbar,
+.step-picker-combo-open,
+.table-toolbar,
+.timeline-gap,
+.tracking-table-controls,
+.detail-wait-banner > .detail-wait-age,
+:is(.parsed-block-toggle, .parsed-turn-head, .step-picker-chip, .wf-issue-row):hover,
+.completion-matrix-row:hover td,
+.stage-node .stage-duration > span,
+.step-picker-arrow:hover:not(:disabled) {
+  background: var(--wash);
+}
+.activity-row,
+.alert-item,
+.attachment-facts,
+.budget-card,
+.claude-code-card,
+.collab-activity-strip,
+.collab-note-item,
+.collab-notes-body,
+.compare-header-panel,
+.dock-requests,
+.error-card-compact,
+.eval-bench-card,
+.eval-flow-strip,
+.eval-harbor-box,
+.eval-metric-card,
+.eval-preset-card,
+.eval-source-card,
+.exp-detail-header,
+.exp-researcher-grid,
+.experiment-card,
+.experiments-card-grid,
+.fleet-init-actions,
+.fleet-init-yaml,
+.governance-compact-row,
+.inf-endpoint-card,
+.inf-fieldset,
+.inf-fleet-metric,
+.inf-output-box,
+.metric-card,
+.panel-alert-stack,
+.panel-alert-wrap,
+.panel-form,
+.panel-note,
+.parsed-answer-box,
+.parsed-code-pre,
+.parsed-context-list,
+.parsed-problem-section,
+.parsed-system-body,
+.parsed-thinking-body,
+.parsed-turn-body,
+.policy-callout,
+.provider-form,
+.provider-row,
+.run-kv,
+.sidebar-footer,
+.storage-card,
+.storage-checker-form,
+.storage-panel-pad,
+.submission-acknowledgement,
+.tracking-banner,
+.tracking-row-field-blob,
+.wf-graph-scroll,
+.wf-inline-composer,
+.wf-raw-pane,
+.wf-section-card,
+.wf-studio-inspector,
+.wf-unified-diff,
+.completion-card-body.completion-response {
+  padding: 10px 12px;
+}
+.claude-code-card,
+.collab-activity-strip,
+.collab-note-form,
+.collab-note-list,
+.compare-header-panel,
+.completion-cards-stack,
+.completion-sidebar,
+.dock-empty,
+.dock-requests,
+.dock-welcome,
+.empty-state,
+.error-card,
+.error-card-remediation,
+.eval-custom-task-row,
+.eval-harbor-box,
+.eval-metric-card,
+.eval-settings-bar,
+.eval-source-card,
+.exp-detail-header,
+.experiment-card,
+.inf-chart-cell,
+.inf-endpoint-card,
+.inf-fieldset,
+.inf-fleet-row,
+.inf-snippets,
+.invite-cli-handoff,
+.log-empty,
+.page-state,
+.panel-alert-stack,
+.parsed-blocks-stack,
+.parsed-context-list,
+.parsed-problem-section,
+.parsed-prompt-body,
+.parsed-prompt-card,
+.parsed-system-body,
+.parsed-turn-body,
+.parsed-turns-list,
+.provider-models,
+.quota-alerts-stack,
+.reclaim-banner,
+.research-meter,
+.step-picker-popover-head,
+.storage-card,
+.storage-kv,
+.table-progress,
+.wf-aux-list,
+.wf-card,
+.wf-drawer-body,
+.wf-inline-composer,
+.wf-item-list,
+.wf-preview-panel,
+.wf-raw-pane,
+.wf-rerun-hook-box,
+.wf-save-panel,
+.wf-schema-builder,
+.wf-section-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.attachment-advanced,
+.button,
+.collab-live-run-top,
+.collab-note-text,
+.collab-sharing-item,
+.compare-run-chip,
+.data-table,
+.dock-history-confirm,
+.dock-history-rename,
+.dock-picker-option,
+.eval-preset-top,
+.experiment-card-leader,
+.fleet-init-editor,
+.fleet-init-warning,
+.inf-checkbox,
+.inf-quiet-empty,
+.inline-notice,
+.inline-status,
+.log-empty,
+.md-table,
+.metric-group-toggle,
+.model-check,
+.parsed-raw-pre,
+.preset-card,
+.quota-cooldown-badge,
+.research-actions,
+.stage-notable,
+.text-button,
+.wf-bound-hooks-note,
+.wf-diff-semantic-row,
+.wf-hook-input-row,
+.wf-issue-row,
+.wf-item-card-title,
+.dock-picker-search input,
+.fleet-init-yaml ul,
+.md-code pre,
+.panel-note pre,
+.research-notes li,
+.storage-kv > div,
+:is(.audit-detail, .panel-note) code,
+:is(.budget-amount-row, .large-budget-value, .stage-now) span,
+:is(.budget-cell, .checkbox-field, .eval-flow-node, .profile-button) strong {
+  font-size: var(--text-xs);
+}
+.allocation-item,
+.budget-card,
+.budget-cell,
+.cell-card,
+.collab-live-run-top,
+.completion-main,
+.crumb-target,
+.detail-title-with-status,
+.dock-message,
+.dock-picker-model,
+.dock-picker-provider,
+.dock-tool-name,
+.dock-trace-toggle,
+.exp-detail-title-block,
+.field,
+.fleet-cells-section,
+.histogram-stage,
+.inf-chart-cell,
+.inf-detail-left,
+.inf-endpoint-col,
+.inf-fleet-identity,
+.inf-fleet-metric,
+.inf-spec-cell,
+.inf-topbar-left,
+.log-message-cell,
+.main-column,
+.metric-card,
+.metric-figure,
+.mini-progress,
+.model-check,
+.panel,
+.parsed-tool-head-left,
+.pipeline-panel,
+.reclaim-banner-copy,
+.resource-cell,
+.rollout-player,
+.run-chart-cell,
+.run-heading-title,
+.run-json-panel,
+.stage-node,
+.storage-card,
+.table-primary-link,
+.table-progress,
+.timeline-body,
+.topology-panel,
+.topology-region,
+.tracking-row-dialog-title,
+.tracking-row-meta-item,
+.wf-studio-main,
+.workload-primary,
+.audit-detail > div,
+.cell-stat-row > span,
+.error-card-command code,
+.field textarea,
+.modal fieldset,
+.storage-kv dd,
+:is(.dock-history-rename, .field) input,
+:is(.environment-switcher, .field) > label,
+.completion-card-body.completion-response,
+.data-table.tracking-table,
+.log-line .log-source,
+.alert-item > span:last-child,
+.allocation-item > span:nth-child(2),
+.cell-card-heading > div:nth-child(2),
+.priority-band-list li > span:nth-child(2) {
+  min-width: 0;
+}
+.button,
+.collab-inline-field,
+.collab-live-run-top,
+.collab-researcher-chip,
+.collab-shared-with-form,
+.collab-sharing-item,
+.compare-run-chip,
+.completion-card-actions,
+.dock-picker-button,
+.dock-step,
+.dock-title,
+.error-card-badge,
+.experiment-card-leader,
+.inf-endpoint-url,
+.inf-field-label,
+.inf-spec-token,
+.inf-warn-cell,
+.inline-meta-row,
+.invite-cli-meta,
+.log-follow-state,
+.log-jump-bottom,
+.log-toggle-chip,
+.log-toolbar-actions,
+.log-toolbar-toggles,
+.metric-subgroup-pill,
+.parsed-sentinel,
+.parsed-tool-head-left,
+.parsed-turn-head-left,
+.policy-ban-badge,
+.pool-credentials-label,
+.project-custom-form,
+.project-pill,
+.quota-age-item,
+.quota-project-label,
+.reclaim-badge,
+.reclaim-badge-group,
+.reclaim-policy-chip,
+.run-name-row,
+.status-badge,
+.status-chip,
+.step-picker,
+.step-picker-chip,
+.step-picker-scrubber,
+.storage-uri-row,
+.text-button,
+.toggle-field,
+.tracking-meta-action,
+.tracking-page-buttons,
+.tracking-row-field-toggle,
+.wf-card-lineage,
+.wf-diff-select,
+.wf-diff-values,
+.wf-health-pill,
+.wf-inline-check,
+.wf-legend-item,
+.wf-mini-stage,
+.wf-modal-tab,
+.wf-node-eyebrow,
+.wf-origin-chip,
+.wf-section-title,
+.chart-legend span,
+:is(.tracking-meta, .wf-hook-input-row) > span,
+.dock-card-plan .dock-card-title strong {
+  align-items: center;
+  display: inline-flex;
+  gap: 6px;
+}
+.code-block,
+.collab-live-run-card,
+.collab-note-item,
+.collab-owner-pill,
+.collab-researcher-chip,
+.collab-vis-badge,
+.completion-adv-pill,
+.completion-groups,
+.completion-reward-pill,
+.dock-starter,
+.eval-empty-inline,
+.eval-flow-strip,
+.eval-run-card,
+.eval-step-card,
+.exp-researcher-card,
+.experiment-card,
+.inf-code-block,
+.inf-endpoint-card,
+.inf-fieldset,
+.inf-fleet-metrics,
+.inf-output-box,
+.label-chip,
+.log-toggle-chip,
+.md-code,
+.metric-group-count,
+.model-checklist,
+.parsed-block,
+.parsed-context-drawer,
+.parsed-copy-btn,
+.parsed-format-pill,
+.parsed-meta-pill,
+.parsed-sentinel,
+.parsed-system-drawer,
+.reclaim-policy-inline,
+.run-tab-count,
+.search-field,
+.segmented,
+.select-field,
+.step-picker-mode,
+.step-picker-stepper,
+.storage-command-code,
+.topology-node,
+.tracking-inspect-btn,
+.wf-diff-group,
+.wf-node-footer,
+.wf-section-card,
+.wf-unified-diff,
+.tracking-toolbar > button,
+:is(.environment-switcher, .tier-cell) select,
+:is(.md, .panel-note) code,
+.completion-workspace .completion-groups {
+  background: var(--surface-sunk);
+  border: 1px solid var(--border);
+}
+.cell-card-error,
+.checkbox-field,
+.collab-live-run-card,
+.completion-answer,
+.completion-card-rewards,
+.detail-wait-banner,
+.dock-alert,
+.dock-bubble,
+.dock-starter,
+.eval-flow-node,
+.exp-researcher-card,
+.fleet-init-warning,
+.form-error,
+.inf-code-block,
+.inf-yaml-editor,
+.inline-error,
+.inline-notice,
+.inline-status,
+.log-notice,
+.md-quote,
+.metric-subgroup-bar,
+.model-checklist,
+.parsed-context-msg,
+.parsed-sentinel,
+.parsed-tool-def-card,
+.parsed-tool-kv-row,
+.response-expanded,
+.rollout-video-empty,
+.run-kv-filter,
+.settings-jump-nav,
+.step-picker-grid,
+.step-picker-popover-head,
+.tracking-meta-action,
+.tracking-row-meta-item,
+.wf-diff-group-title,
+.wf-issues-banner,
+.md-code pre,
+.tracking-meta > span,
+.wf-stage-popover button {
+  padding: 8px 10px;
+}
+.collab-live-run-card,
+.collab-note-item,
+.dock-card,
+.dock-starters,
+.error-card-commands,
+.eval-bench-card,
+.exp-detail-title-block,
+.exp-researcher-card,
+.field,
+.histogram-browser-search,
+.inf-detail-left,
+.inf-endpoint-col,
+.inf-env-rows,
+.inf-topbar-left,
+.lag-column,
+.parsed-answer-box,
+.policy-ban-banner-copy,
+.research-actions,
+.run-heading-meta,
+.stage-notables,
+.storage-check-verdict,
+.topology-cell-row,
+.wf-param-list,
+.tracking-cell-long-wrap,
+.usage-bar-cell,
+.wf-bound-hooks-note,
+.wf-hook-inputs-grid,
+.wf-kv-list,
+.field > label,
+.completion-workspace .completion-groups,
+.allocation-item > span:nth-child(2) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.activity-row,
+.button,
+.cell-card,
+.compact-workload,
+.eval-bench-card,
+.eval-source-card,
+.icon-button,
+.log-line,
+.log-toggle-chip,
+.metric-group-toggle,
+.metric-subgroup-pill,
+.nav-item,
+.profile-button,
+.project-pill,
+.reclaim-overview-row,
+.reclaim-strip-row,
+.search-field,
+.select-field,
+.status-chip,
+.step-picker-chip,
+.step-picker-mode,
+.topology-node,
+.tracking-inspect-btn,
+.tracking-meta-action,
+.environment-switcher select,
+.timeline-list li,
+:is(.segmented, .tabs) button,
+.data-table tbody tr,
+.switch-control > span:nth-child(2) {
+  transition:
+    background 120ms,
+    border-color 120ms,
+    color 120ms;
+}
+.action-name,
+.alert-count,
+.avatar,
+.band-rank,
+.budget-scope,
+.chart-latest-value,
+.collab-activity-label,
+.collab-researcher-live,
+.compare-baseline-tag,
+.compare-delta-bad,
+.compare-delta-good,
+.completion-reward-pos,
+.completion-zero-var-badge,
+.error-card-command-label,
+.eval-metric-score-label,
+.eval-settings-label,
+.experiment-kind-badge,
+.field,
+.fleet-init-over,
+.leaderboard-rank,
+.leaderboard-target-hit,
+.log-footer-em,
+.log-jump-bottom,
+.log-level-pill,
+.log-progress-pct,
+.md-heading,
+.md-heading-3,
+.metric-heading,
+.metric-subgroup-pill-active,
+.metric-value,
+.nav-label,
+.parsed-exit-badge,
+.pool-credentials-label,
+.quota-project-label,
+.quota-stale-pill,
+.rollout-item-id,
+.run-tag-overflow,
+.stage-seg-heavy,
+.step-picker-chip-active,
+.storage-subhead,
+.timeline-gap,
+.usage-borrowed-tag,
+.wf-diff-path,
+.wf-modal-tab,
+.wf-mode-pill,
+.wf-origin-chip,
+.wf-pill,
+.inf-spec-cell dd,
+.md-table th,
+.segmented button,
+.topology-region-label strong,
+.tracking-row-field-toggle h4,
+.tracking-row-meta-item dt,
+:is(.audit-detail, .environment-switcher) small,
+:is(.budget-amount-row, .large-budget-value, .policy-callout, .reclaim-strip-identity, .stage-now) strong,
+:is(.detail-title-row, .inf-detail-heading, .inf-topbar-title) h2,
+.detail-wait-banner > .detail-wait-age,
+:is(.metric-subgroup-pill-active, .nav-item-active):hover,
+.project-pill-active:hover:not(:disabled) {
+  font-weight: 600;
+}
+.activity-detail,
+.activity-target,
+.actor-tile-label,
+.budget-owner,
+.budget-scope,
+.completion-card-preview-text,
+.completion-group-snippet,
+.crumb-target,
+.dock-history-title,
+.dock-picker-model,
+.dock-picker-provider,
+.dock-tool-args,
+.dock-tool-name,
+.eval-source-model,
+.histogram-group-label,
+.histogram-key-item,
+.inf-endpoint-url,
+.inf-truncate,
+.line-chart-hover,
+.metric-value,
+.parsed-block-meta,
+.parsed-block-preview,
+.rollout-item-id,
+.run-group-cell,
+.run-id,
+.run-name,
+.run-tag,
+.runs-metric-col,
+.wf-lineage-node-sub,
+.wf-lineage-node-title,
+.wf-node-footer,
+.wf-node-line,
+.wf-node-title,
+.cell-card-heading :is(h3, p),
+.detail-title-row h2,
+.inf-spec-cell dd,
+.page-title h1,
+.panel-header p,
+.section-toolbar p,
+.storage-uri-row code,
+.tracking-row-meta-item dt,
+.workload-primary strong,
+:is(.allocation-item, .budget-cell, .eval-flow-node, .profile-button, .resource-cell, .topology-node) small,
+:is(.allocation-item, .cell-stat-row, .collab-live-run-top, .completion-group-head, .profile-button) strong,
+:is(.model-check, .table-primary-link) span,
+:is(.wf-lineage-node-btn, .workload-primary) small,
+:is(.resource-cell, .system-health, .table-primary-link, .topology-node, .wf-lineage-node-btn) strong,
+.log-line .log-source,
+.stage-node .stage-label,
+.audit-table td.audit-target-cell,
+.data-table td.cell-ellipsis,
+.discovered-table td.discovered-fleet,
+.data-table.tracking-table td.tracking-cell-scalar {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock-tool-detail,
+.eval-step-badge,
+.experiment-card-footer,
+.experiment-card-target,
+.inf-code-block,
+.inf-endpoint-url,
+.inf-warn-cell,
+.inf-yaml-editor,
+.inf-yaml-error,
+.leaderboard-target-hit,
+.log-stream,
+.parsed-code-pre,
+.parsed-turn-label,
+.pool-credential-line,
+.reclaim-badge,
+.research-job-spec-pre,
+.research-stale,
+.step-picker-input,
+.usage-bar-numbers,
+.wf-kv-key,
+.wf-param-row,
+.wf-quick-btn,
+.wf-unified-diff,
+.alert-item p,
+.cell-stat-row strong,
+.chart-cell-heading h4,
+.panel-header p,
+.parsed-mode-switch button,
+.run-kv > div,
+.section-toolbar p,
+.stage-bar-legend > span,
+.timeline-list time,
+.tracking-row-field-toggle h4,
+.wf-schema-row input,
+:is(.dock-card-spec, .dock-tool-detail, .inf-output-box) pre,
+:is(.profile-button, .reclaim-strip-identity) small,
+:is(.wf-param-row, .wf-schema-row) select,
+.allocation-item .status-badge,
+.stage-notable > span:last-child,
+.wf-param-row input:not([type="checkbox"]) {
+  font-size: var(--text-2xs);
+}
+.activity-age,
+.bar-group,
+.budget-card-footer,
+.budget-scope,
+.cell-card-footer,
+.chart-legend,
+.discovered-projects-details,
+.fleet-init-meta,
+.inf-breadcrumb,
+.inf-chart-empty,
+.inf-chart-time,
+.inf-fleet-key,
+.inf-fleet-scope,
+.inf-topbar-count,
+.log-follow-state,
+.log-footer,
+.metric-detail,
+.nav-count,
+.pipeline-caption,
+.resource-row-detail,
+.table-count,
+.table-footer,
+.timeline-span,
+.topology-region-label,
+.tracking-row-index,
+.wf-mini-arrow,
+.cell-card-heading p,
+.dock-thinking > p,
+.segmented button,
+.table-primary-link span,
+:is(.alert-item, .allocation-item, .budget-cell, .cell-stat-row, .policy-callout) small,
+:is(.definition-grid, .runtime-list, .storage-kv) dt,
+:is(.topology-node, .workload-primary) small,
+:is(.priority-band-list, .resource-cell, .storage-command-meta, .timeline-list) small,
+.stage-bar-legend .stage-bar-duration {
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+}
+.budget-card-meta,
+.collab-inline-field,
+.completion-card-stat,
+.completion-safety-note,
+.dock-card-meta,
+.dock-tool-head,
+.dock-trace-toggle,
+.eval-settings-label,
+.exp-detail-meta-row,
+.inf-detail-sub,
+.inf-endpoint-meta,
+.inf-fleet-metric-sub,
+.inf-spec-meta,
+.label-chip,
+.leaderboard-target-pending,
+.log-toggle-chip,
+.metric-heading,
+.metric-pagination-status,
+.parsed-block-preview,
+.provider-row-meta,
+.quota-fit-unit,
+.replayed-toggle,
+.research-budget-line,
+.research-meter-head,
+.run-heading-meta,
+.stage-bar-note,
+.step-picker-chip,
+.step-picker-empty,
+.step-picker-label,
+.step-picker-mode,
+.tracking-row-dialog-meta,
+.tracking-toolbar,
+.wf-card-meta,
+.wf-graph-legend,
+.wf-raw-hint,
+.dock-card-spec summary,
+.dock-thinking > button,
+.research-card-facts dt,
+.tracking-toolbar label,
+.priority-band-list li > strong {
+  color: var(--text-soft);
+  font-size: var(--text-2xs);
+}
+.actor-tile,
+.allocation-grid,
+.attachment-facts,
+.attachment-progress,
+.attachment-snippet,
+.cell-grid,
+.charts-toolbar,
+.checkbox-field,
+.completion-matrix-wrap,
+.completion-stats,
+.dock-bubble,
+.dock-tool-row,
+.eval-progress-track,
+.experiment-kind-badge,
+.fleet-init-yaml,
+.histogram-panel,
+.log-level-pill,
+.log-progress-track,
+.metric-subgroup-pill,
+.parsed-exit-badge,
+.parsed-prompt-card,
+.parsed-turn-reward,
+.rollout-layout,
+.run-chart-grid,
+.run-panels,
+.run-tag,
+.status-chip,
+.storage-check-verdict,
+.tracking-table-controls,
+.wf-health-pill,
+.wf-modal-tab,
+.md-table :is(td, th),
+.topbar-actions > .icon-button {
+  border: 1px solid var(--border);
+}
+.code-block,
+.collab-checkbox-field,
+.compare-diff-toggle,
+.dock-empty,
+.dock-starter,
+.dock-welcome,
+.error-card-hint,
+.exp-detail-desc,
+.experiment-card-desc,
+.field,
+.form-note,
+.inf-fleet-specs,
+.inf-topbar-endpoint,
+.log-notice,
+.md-heading-3,
+.nav-item,
+.project-pill,
+.quota-empty-compact,
+.resource-row-heading,
+.status-badge,
+.status-chip,
+.toggle-field,
+.tracking-page-indicator,
+.wf-card-desc,
+.wf-diff-select,
+.wf-inline-check,
+.wf-modal-tab,
+.wf-mode-pill,
+.wf-muted-row,
+.attachment-facts dt {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+.action-legend,
+.badge-tag,
+.chart-readout,
+.compare-delta,
+.completion-card-chars,
+.completion-group-snippet,
+.completion-tok-badge,
+.dock-state,
+.dock-step,
+.episode-note,
+.eval-flow-num,
+.eval-metric-progress-label,
+.histogram-group-count,
+.lag-column,
+.md-code-bar,
+.md-copy,
+.parsed-block-meta,
+.parsed-format-pill,
+.parsed-meta-pill,
+.parsed-tool-kv-key,
+.parsed-tool-param-pill,
+.rollout-video-empty,
+.run-id,
+.run-tab-count,
+.step-picker-quick,
+.timeline-gap,
+.tracking-meta,
+.tracking-table-count,
+.wf-axis-cell,
+.wf-item-card-meta,
+.wf-lineage-node-sub,
+.wf-node-footer,
+.wf-param-help,
+.completion-group-head span,
+.run-section-header > span,
+.run-stats dt {
+  color: var(--text-soft);
+  font-size: var(--text-3xs);
+}
+.collab-owner-pill,
+.dock-picker-model,
+.dock-picker-option-active,
+.dock-tool-name,
+.error-card-badge-val,
+.inf-yaml-editor,
+.metric-group-title,
+.parsed-tool-kv-val,
+.pool-credential-pill,
+.reclaim-banner-headline,
+.reclaim-banner-reason,
+.tracking-cell-preview,
+.wf-node-title,
+.storage-kv dd,
+:is(.confirm-consequence, .empty-state, .page-state, .quota-empty-compact) strong,
+:is(.environment-switcher, .select-field) option,
+:is(.tracking-item-list, .wf-stage-popover) button,
+:is(.error-card-command, .policy-ban-banner-tip, .storage-command-code) code,
+:is(.run-heading-meta, .table-primary-link, .tracker-empty) strong,
+:is(.search-field, .step-picker-search) input,
+:is(.select-field, .tracking-toolbar, .wf-modal-template-picker) select,
+.dock-picker-button[aria-expanded="true"],
+.research-meter-head .numeric,
+:is(.collab-researcher-chip, .dock-picker-button, .dock-starter, .dock-tool-head, .dock-trace-toggle):hover,
+:is(.md-copy, .parsed-block-toggle, .search-clear, .sortable-th-btn, .text-button):hover,
+:is(.stage-active, .stage-done) .stage-label,
+.segmented button:hover,
+:is(.step-picker-arrow, .step-picker-toggle):hover:not(:disabled) {
+  color: var(--text);
+}
+.alert-item,
+.bar-chart,
+.compact-workload,
+.completion-card-head,
+.completion-card-rewards,
+.error-card-details-bar,
+.experiments-feed-note,
+.experiments-feed-row,
+.experiments-subject-bar,
+.inf-chart-cell,
+.inf-spec-cell,
+.log-row-group,
+.parsed-tool-param-bar,
+.pool-credentials-bar,
+.provider-row,
+.quota-project-bar,
+.reclaim-overview-row,
+.reclaim-strip-row,
+.step-picker-popover-head,
+.storage-command-row,
+.storage-subhead,
+.tracking-row-field-header,
+.wf-diff-semantic-row,
+.wf-param-row,
+.priority-band-list li,
+:is(.definition-grid, .run-kv, .runtime-list) > div,
+.data-table.tracking-table td {
+  border-bottom: 1px solid var(--hairline);
+}
+.action-legend,
+.charts-toolbar-controls,
+.collab-activity-head,
+.collab-sharing-bar,
+.collab-sharing-items,
+.eval-empty-inline,
+.eval-kickoff-footer,
+.exp-detail-meta-row,
+.inf-fleet-specs,
+.inf-topbar,
+.pool-credentials-bar,
+.quota-project-bar,
+.quota-source-meta,
+.reclaim-banner-meta,
+.reclaim-overview-row,
+.reclaim-strip-row,
+.storage-command-row,
+.tracking-row-dialog-header,
+.tracking-row-dialog-title,
+.tracking-row-field-header,
+.tracking-table-pagination,
+.tracking-toolbar,
+.wf-graph-legend,
+.wf-lineage-header,
+.run-heading h2 {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+}
+.cell-card-error,
+.collab-researcher-chip,
+.dock-note,
+.dock-picker-button,
+.eval-metric-score-label,
+.eval-source-model,
+.exp-researcher-stats,
+.histogram-key-item,
+.invite-cli-meta,
+.metric-subgroup-pill,
+.parsed-block-toggle,
+.parsed-copy-btn,
+.parsed-tool-def-desc,
+.policy-ban-banner-tip,
+.quota-source-meta,
+.reclaim-banner-meta,
+.wf-card-lineage,
+.wf-item-card-sub,
+.wf-node-line,
+.experiments-feed-note p,
+.completion-groups .completion-group-snippet {
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+}
+.activity-detail,
+.bar,
+.completion-pass-track,
+.dock-history-heading,
+.eval-bench-id,
+.wf-udiff-line,
+.histogram-heatmap,
+.histogram-key-item,
+.inf-chart-svg,
+.log-progress-fill,
+.metric-value,
+.parsed-stderr-label,
+.research-job-error,
+.rollout-tracks,
+.run-id,
+.tracking-media,
+.wf-lineage-node-title,
+.wf-node-line,
+.audit-detail code,
+.completion-pass-track > i,
+.eval-progress i,
+.lag-column > i,
+:is(.alert-item, .environment-switcher, .eval-flow-node, .sidebar-footer, .timeline-list) small,
+:is(.alert-item, .eval-flow-node, .profile-button, .system-health, .wf-lineage-node-btn) strong,
+.attachment-steps :is(li small, li span),
+.stage-node :is(.stage-duration, .stage-label),
+.profile-button > span:nth-child(2),
+.system-health > span:last-child {
+  display: block;
+}
+.collab-researcher-stat,
+.dock-picker-sep,
+.dock-tool-args,
+.inf-quiet-empty,
+.inf-spec-sep,
+.log-empty,
+.pool-credential-sep,
+.search-field,
+.select-field,
+.stage-node,
+.stage-seg-pending,
+.status-chip-count,
+.wf-param-type,
+.wf-val-arrow,
+.cell-stat-row svg,
+.compact-workload > svg,
+.detail-title-row p,
+.tabs button,
+:is(.large-budget-value, .stage-now) span,
+.step-picker-input::placeholder,
+.fleet-init-editor:disabled,
+.tracking-toolbar label.search-field,
+.data-table.tracking-table td.tracking-cell-null {
+  color: var(--text-faint);
+}
+.page-title,
+.budget-scope,
+.detail-title-row,
+.dock-history-open,
+.dock-history-title,
+.dock-picker,
+.dock-tool-args,
+.error-card-heading,
+.filter-group,
+.histogram-group-label,
+.lag-column,
+.policy-ban-banner-copy,
+.pool-credentials-list,
+.quota-project-pills,
+.run-heading-main,
+.chart-cell-heading h4,
+.panel-header p,
+.section-toolbar p,
+.toast span,
+:is(.activity-row, .collab-notes-heading, .detail-title-row, .panel-header, .section-toolbar) > div,
+:is(.step-picker-search, .wf-inline-add-row) input,
+.detail-wait-banner > .detail-wait-message,
+.profile-button > span:nth-child(2),
+.system-health > span:last-child {
+  flex: 1;
+  min-width: 0;
+}
+.cell-projects-row,
+.collab-live-run-meta,
+.completion-group-metrics,
+.completion-matrix-preview,
+.dock-card-actions,
+.dock-history-confirm,
+.dock-history-rename,
+.error-card-actions,
+.eval-run-links,
+.experiment-card-top,
+.experiments-feed-meta,
+.filter-group,
+.inf-breadcrumb,
+.inf-preset-row,
+.inf-topbar-actions,
+.metric-pagination-actions,
+.metric-subgroup-bar,
+.parsed-prompt-title-row,
+.parsed-tool-def-head,
+.pool-credentials-list,
+.provider-row-title,
+.quota-project-pills,
+.run-sub-meta,
+.settings-jump-nav,
+.status-chips,
+.step-picker-quick-row,
+.tier-cell,
+.tracking-row-dialog-actions,
+.wf-card-title-group,
+.wf-graph-quick-actions,
+.wf-item-card-title,
+.wf-mini-pipeline {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.collab-live-run-card,
+.completion-card-toggle,
+.dock-history-open,
+.dock-starter,
+.dock-trace-toggle,
+.eval-bench-card,
+.eval-preset-card,
+.eval-source-card,
+.experiments-feed-link,
+.preset-card,
+.run-name,
+.wf-card-title-btn,
+.wf-lineage-node-btn,
+.wf-node-card,
+.audit-detail-row td,
+.data-table th,
+.md-table :is(td, th),
+:is(.completion-groups, .tracking-item-list, .wf-stage-popover) button,
+.audit-table .audit-detail-row td:last-child {
+  text-align: left;
+}
+.band-rank,
+.dock-picker-button,
+.histogram-group-toggle,
+.log-stream,
+.md-quote,
+.metric-subgroup-bar,
+.parsed-turn-head,
+.run-kv-filter,
+.run-tag-overflow,
+.step-picker-popover-head,
+.tracking-row-dialog-header,
+.tracking-row-field-header,
+.wf-code-preview,
+.wf-modal-tabbar,
+.audit-detail-row td,
+.collab-inline-field input,
+.data-table th,
+.policy-ban-banner-tip code,
+.table-totals-row td,
+.wf-hook-input-row input:not([type="checkbox"]),
+.data-table.tracking-table thead th,
+.audit-table .audit-detail-row td:last-child {
+  background: var(--surface-sunk);
+}
+.cross-region-policy-cell,
+.dock-tool-detail,
+.dock-trace,
+.error-card-heading,
+.eval-preset-card,
+.experiments-feed-note,
+.experiments-feed-row,
+.inf-fleet-metric,
+.inf-spec-cell,
+.parsed-tool-def-card,
+.quota-empty-compact,
+.reclaim-banner-copy,
+.wf-axis-cell,
+.wf-issues-banner,
+.wf-item-card-main,
+.wf-lineage-node,
+:is(.checkbox-field, .policy-callout) span,
+.priority-band-list li > span:nth-child(2) {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.collab-activity-label,
+.collab-sharing-label,
+.dock-history-heading,
+.dock-picker-group,
+.dock-tool-detail-label,
+.error-card-badge-key,
+.error-card-details-bar,
+.inf-chart-title,
+.inf-field-label,
+.inf-fleet-metric-label,
+.inf-topbar-label,
+.nav-label,
+.pool-credentials-label,
+.quota-project-label,
+.inf-spec-cell dt,
+.tracking-row-meta-item dt,
+:is(.audit-detail, .environment-switcher) small {
+  color: var(--text-faint);
+  font-size: var(--text-3xs);
+}
+.action-name,
+.completion-card-index,
+.dock-history-open,
+.error-card-summary,
+.eval-harbor-head,
+.inf-copy-row,
+.policy-ban-banner-detail,
+.wf-lineage-node-title,
+.wf-lineage-selection-pill,
+.inf-spec-cell dd,
+.tracking-row-meta-item dd,
+.wf-lineage-node-btn strong,
+:is(.collab-inline-field, .project-custom-form) input,
+:is(.environment-switcher, .tier-cell) select,
+:is(.policy-callout, .reclaim-strip-identity, .resource-row-heading, .topology-region-label) strong {
+  color: var(--text);
+  font-size: var(--text-xs);
+}
+.experiment-card-desc {
+  line-height: 1.5;
+}
+.tracking-cell-preview,
+.alert-item p,
+.auth-panel p,
+.dock-composer textarea {
+  line-height: 1.5;
+}
+.timeline-list p {
+  line-height: 1.5;
+}
+.button-ghost,
+.button-secondary,
+.collab-live-run-meta,
+.completion-card-preview-text,
+.completion-reward-zero,
+.confirm-consequence,
+.dock-card-confirm,
+.empty-state,
+.error-card-raw,
+.eval-bench-desc,
+.field-hint,
+.log-expanded-item,
+.log-footer-em,
+.log-repeat-pill,
+.md-quote,
+.page-state,
+.panel-note,
+.parsed-system-text,
+.parsed-thinking-pre,
+.pool-credential-account,
+.stage-seg-reached,
+.status-aborted,
+.status-standard,
+.tracking-inspect-btn,
+.tracking-meta-action,
+.checkbox-field small,
+.research-card-facts dd,
+:is(.audit-detail, .auth-panel, .dock-tool-detail, .storage-check-verdict) p,
+.attachment-steps li small,
+.research-heading .research-goal,
+.environment-switcher select:disabled {
+  color: var(--text-muted);
+}
+.page-title,
+.activity-detail,
+.claude-code-status,
+.completion-card-preview-text,
+.detail-wait-banner,
+.dock-bubble,
+.inf-chart-readout,
+.md-heading-2,
+.panel-note,
+.parsed-system-text,
+.parsed-thinking-pre,
+.submission-acknowledgement,
+.wf-node-title,
+.definition-grid dd,
+.modal legend,
+.page-title h1,
+.runtime-list dd,
+.select-field select,
+.tabs button,
+:is(.dock-composer, .field) textarea,
+:is(.empty-state, .page-state) span,
+:is(.field, .search-field) input,
+.quota-empty-compact strong,
+.select-field input[type="number"] {
+  font-size: var(--text-sm);
+}
+.cell-number,
+.error-card-badge-val,
+.field-hint,
+.metric-delta,
+.nav-item,
+.policy-pending-hint,
+.project-pill,
+.step-picker-label,
+.step-picker-mode,
+.text-button,
+.definition-grid dd,
+.error-card-details summary,
+.field :is(input, textarea),
+.runtime-list dd,
+.tabs button,
+:is(.cell-stat-row, .profile-button) strong,
+:is(.environment-switcher, .field) select,
+.allocation-item .status-badge,
+.run-heading h2 .status-badge,
+.stage-node .stage-duration > span,
+.stage-notable > span:last-child {
+  font-weight: 500;
+}
+.eval-bench-desc {
+  line-height: 1.4;
+}
+.experiments-feed-note p {
+  line-height: 1.4;
+}
+:is(.checkbox-field, .policy-callout, .priority-band-list, .system-health) small,
+.completion-groups .completion-group-snippet {
+  line-height: 1.4;
+}
+.cell-card-error,
+.dock-card-title,
+.dock-picker-option,
+.error-card-badge-val,
+.md,
+.run-heading-title,
+.run-index-errors,
+.timeline-target,
+.chart-cell-heading h4,
+.dock-tool-detail p,
+.run-heading h2,
+.run-kv dt,
+.tracking-meta > span,
+:is(.audit-detail, .log-line) code,
+:is(.definition-grid, .research-card-facts, .runtime-list, .storage-kv, .tracking-row-meta-item) dd {
+  overflow-wrap: anywhere;
+}
+.activity-row,
+.audit-detail,
+.audit-table,
+.bar-values,
+.collab-notes-heading,
+.collab-notes-toggle,
+.collab-sharing-error,
+.data-table,
+.dock-card-confirm,
+.dock-history-confirm,
+.dock-history-rename,
+.dock-starters,
+.drawer-scrim,
+.eval-progress-track,
+.governance-row-error,
+.inf-chart-svg,
+.line-chart,
+.line-chart-wrap,
+.md-table,
+.modal-scrim,
+.page-content,
+.progress-wrap,
+.reclaim-strip-row,
+.system-health,
+.table-scroll,
+.tracking-media,
+.usage-bar-track,
+.wf-drawer-search,
+.workloads-table,
+.modal legend,
+:is(.dock-picker-search, .wf-axis-cell) input,
+:is(.environment-switcher, .field) select,
+.tracking-item-list button small,
+.data-table.tracking-table {
+  width: 100%;
+}
+.band-rank,
+.collab-note-meta,
+.compare-range,
+.discovered-projects-list,
+.dock-answer-note,
+.dock-history-time,
+.eval-bench-id,
+.eval-bench-meta,
+.experiments-feed-meta,
+.inf-chart-foot,
+.log-level-count,
+.policy-bucket-hint,
+.pool-credential-count,
+.resource-unit-hint,
+.step-picker-bound,
+.step-picker-count,
+.tracking-cell-meta,
+.tracking-row-field-meta,
+.usage-cap-hint,
+.wf-sha-chip,
+.data-table th,
+.wf-hook-input-row > span small {
+  color: var(--text-faint);
+  font-size: var(--text-3xs);
+}
+.activity-target,
+.completion-pass-track,
+.error-card-icon,
+.fleet-tabs,
+.policy-ban-banner-icon,
+.reclaim-banner-icon,
+.run-sub-meta,
+.wf-param-help,
+.audit-detail code,
+.cell-stat-row strong,
+.dock-note > svg,
+:is(.alert-item, .audit-detail, .detail-title-row, .modal-header) p,
+:is(.alert-item, .timeline-list) small,
+.md li + li {
+  margin-top: 2px;
+}
+.advantage-bar {
+  position: relative;
+}
+.auth-panel,
+.budget-card,
+.completion-card,
+.eval-bench-card,
+.eval-metric-card,
+.experiment-subject-pill,
+.inf-yaml-editor,
+.log-copy-row,
+.metric-card,
+.panel,
+.parsed-context-msg,
+.parsed-role-badge,
+.parsed-tool-def-card,
+.parsed-tool-kv-chip,
+.pool-credential-pill,
+.settings-jump-nav,
+.step-picker-quick,
+.step-picker-search,
+.tracking-row-field-card,
+.tracking-row-meta-item,
+.wf-mode-pill,
+.table-scroll.tracking-table-scroll {
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.dock-header-actions,
+.dock-history-actions,
+.dock-tool-status,
+.error-card-icon,
+.experiments-feed-link,
+.inf-chart-readout,
+.parsed-tool-def-params,
+.parsed-tool-kv-chip,
+.parsed-turn-tools,
+.policy-ban-banner-icon,
+.reclaim-banner-icon,
+.run-pinned-star,
+.switch-control,
+.audit-table td:last-child .status-badge {
+  display: inline-flex;
+}
+.actor-tile,
+.avatar,
+.collab-live-run-meta,
+.collab-researcher-live,
+.completion-pass-badge,
+.eval-bench-desc,
+.eval-cat-count,
+.inf-surge-tag,
+.log-expanded-group,
+.log-progress-detail,
+.policy-pending-hint,
+.quota-stale-pill,
+.research-job-error,
+.truncated-badge,
+.wf-edge-label,
+.wf-lineage-node-actions,
+:is(.eval-flow-node, .eval-preset-card, .wf-lineage-node-btn) small,
+.log-line .log-source,
+.dock-card-plan .dock-card-title .status-badge {
+  font-size: var(--text-3xs);
+}
+.detail-actions,
+.dock-inline-error,
+.dock-picker-search,
+.dock-tool-head,
+.dock-trace-toggle,
+.eval-preset-top,
+.exp-researcher-card-head,
+.histogram-group-toggle,
+.pagination-controls,
+.parsed-block-toggle,
+.provider-row-actions,
+.step-picker-search,
+.topbar-actions,
+.wf-diff-group-title,
+.wf-drawer-toggle,
+.wf-lineage-node-actions,
+.wf-node-top,
+.dock-thinking > button {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+}
+.activity-row,
+.cell-card-error,
+.checkbox-field,
+.error-card-head,
+.eval-bench-card-top,
+.eval-metric-head,
+.eval-run-identity,
+.eval-run-top,
+.eval-source-card-top,
+.eval-step-head,
+.eval-step-title,
+.fleet-init-warning,
+.form-error,
+.policy-ban-banner,
+.reclaim-banner-top,
+.submission-acknowledgement,
+.system-health,
+.wf-card-top,
+.wf-inspector-header,
+.wf-item-card {
+  align-items: flex-start;
+  display: flex;
+  gap: 8px;
+}
+.dock-picker-popover,
+.error-card,
+.eval-flow-node,
+.eval-preset-card,
+.eval-source-card,
+.log-component-pill,
+.log-repeat-pill,
+.reclaim-policy-chip,
+.step-picker-popover,
+.toast,
+.wf-code-editor,
+.wf-item-card,
+.wf-lineage-node,
+.wf-lineage-shell,
+.wf-stage-popover,
+.wf-studio-inspector,
+.field textarea {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+}
+.cell-index,
+.eval-preset-top,
+.log-expanded-rank,
+.parsed-icon-accent,
+.parsed-tool-name,
+.policy-pending-hint,
+.research-note-kind,
+.sortable-th-active,
+.stage-active,
+.text-button,
+.tracking-clear-inline,
+.wf-drawer-toggle,
+.field-hint a,
+.stage-now strong,
+:is(.dock-empty, .dock-note, .dock-title, .dock-welcome, .policy-callout) > svg,
+.histogram-key-item-active .chart-key-leaf,
+.metric-subgroup-pill-active .metric-subgroup-count,
+.segment-active .log-level-count,
+.stage-active .stage-icon,
+.wf-pill-clickable:hover,
+:is(.log-repeat-pill, .status-chip-active, .tracking-row-field-toggle, .wf-card-title-btn):hover,
+.table-primary-link:hover strong,
+.completion-card-toggle:hover .completion-card-index {
+  color: var(--accent-fg);
+}
+.dock-picker-button[aria-expanded="true"],
+.tab-active .run-tab-count,
+:is(.collab-live-run-card, .collab-researcher-chip, .dock-picker-button, .dock-starter, .eval-bench-card):hover,
+:is(.dock-composer, .search-field, .select-field):focus-within,
+:is(.eval-preset-card, .eval-source-card, .log-repeat-pill, .preset-card, .status-chip-active):hover,
+:is(.topology-node, .tracking-inspect-btn, .wf-pill-clickable):hover,
+:is(.dock-history-rename input, .field select, .field textarea):focus,
+.tracking-table-row:hover .tracking-inspect-btn,
+:is(.project-pill, .project-pill-active):hover:not(:disabled) {
+  border-color: var(--accent-line);
+}
+.activity-detail,
+.chart-cell-heading,
+.chart-empty,
+.chart-key-prefix,
+.dock-picker-empty,
+.dock-picker-provider,
+.dock-picker-search,
+.episode-replayed,
+.experiment-card-counts,
+.log-copy-row,
+.metric-subgroup-count,
+.parsed-icon-muted,
+.policy-callout,
+.quota-free-zero,
+.research-note-time,
+.run-panel-empty,
+.search-clear,
+.step-picker-arrow,
+.step-picker-search,
+.step-picker-toggle,
+.wf-udiff-meta,
+.page-title h1,
+.run-kv dt,
+.storage-card-head h3,
+.table-progress small,
+.wf-node-line em,
+.tracking-item-list button small,
+.dock-send:disabled,
+.field :is(input:disabled, input:read-only) {
+  color: var(--text-soft);
+}
+.switch-control > span:nth-child(2) {
+  position: absolute;
+}
+.completion-card-toggle,
+.drawer-scrim,
+.modal-scrim,
+.parsed-inline-link,
+.search-clear,
+.sortable-th-btn,
+.table-primary-link,
+.text-button,
+.tracking-row-field-toggle,
+.wf-card-title-btn,
+.wf-lineage-node-btn,
+.modal fieldset,
+.collab-notes-panel:has(.collab-notes-toggle) .panel-header {
+  padding: 0;
+}
+.bar-group,
+.bar-values,
+.drawer-scrim,
+.eval-progress-fill,
+.log-progress-fill,
+.modal-scrim,
+.search-clear,
+.step-picker-arrow,
+.step-picker-combo,
+.step-picker-input,
+.step-picker-toggle,
+.completion-pass-track > i,
+.eval-progress i,
+.search-field input,
+.select-field select,
+.select-field input[type="number"] {
+  height: 100%;
+}
+.sidebar,
+.assistant-dock,
+.budget-cell,
+.cell-card,
+.compare-metric-cell,
+.dock-message,
+.eval-studio,
+.experiments-feed-list,
+.histogram-key-list,
+.inf-fleet-list,
+.invite-handoff-stack,
+.log-expanded-group,
+.logs-panel,
+.metric-group-body,
+.pool-credential-stack,
+.reclaim-strip-list,
+.research-notes,
+.resource-cell,
+.rollout-sidebar,
+.sidebar-nav,
+.step-picker-popover,
+.storage-command-list,
+.table-primary-link,
+.tracking-item-list,
+.tracking-row-dialog-shell,
+.wf-diff-rows,
+.wf-modal-studio-wrap,
+.wf-node-lines,
+.wf-stage-popover,
+.workload-primary {
+  display: flex;
+  flex-direction: column;
+}
+.attachment-progress,
+.checkbox-field,
+.dock-bubble,
+.eval-progress-track,
+.log-notice,
+.modal-footer,
+.row-expanded,
+.wf-issue-path,
+.wf-pill,
+:is(.activity-row, .cell-card, .collab-live-run-card, .dock-history-item, .histogram-group-toggle):hover,
+:is(.log-line, .metric-group-toggle, .profile-button, .reclaim-overview-row, .status-chip):hover,
+:is(.parsed-problem-content .md, .parsed-prose .md) code,
+:is(.timeline-list li, .tracking-item-list button):hover,
+.data-table tbody tr:hover {
+  background: var(--surface-muted);
+}
+.activity-row,
+.button,
+.button-secondary,
+.histogram-key-item,
+.icon-button,
+.log-level-debug,
+.metric-subgroup-pill,
+.nav-item,
+.status-chip,
+.wf-modal-tab,
+.dock-thinking > button,
+:is(.segmented, .tabs, .wf-stage-popover) button,
+.tracking-live-state::before,
+.collab-notes-panel:has(.collab-notes-toggle) .panel-header {
+  background: transparent;
+}
+.dock-send,
+.eval-check-dot,
+.eval-flow-num,
+.eval-step-badge,
+.icon-button,
+.log-copy-row,
+.log-level-pill,
+.run-tab-count,
+.search-clear,
+.step-picker-arrow,
+.step-picker-toggle,
+.wf-inspector-icon {
+  align-items: center;
+  display: inline-flex;
+  justify-content: center;
+}
+.compact-workload,
+.dock-tool-head,
+.histogram-key-item,
+.nav-item,
+.profile-button,
+.reclaim-overview-row,
+.table-primary-link,
+.wf-drawer-toggle,
+.wf-issue-row,
+.dock-thinking > button {
+  text-align: left;
+  width: 100%;
+}
+.actor-tile,
+.brand-name,
+.eval-progress-track,
+.experiments-feed-note-body,
+.log-progress-track,
+.log-rank-text,
+.metric-card,
+.panel,
+.progress-track,
+.reclaim-progress-track,
+.run-tags,
+.stage-bar,
+.tracking-cell-preview,
+.wf-graph-shell,
+.wf-kv-key,
+.activity-row > div,
+.budget-amount-row strong,
+.nav-item > span:first-of-type {
+  overflow: hidden;
+}
+.activity-age,
+.advantage-cell,
+.brand-name,
+.charts-match-count,
+.eval-metric-progress-label,
+.eval-star,
+.panel-header-count,
+.pool-credential-line,
+.quota-fit-unit,
+.reclaim-policy-chip,
+.run-heading-meta,
+.table-count,
+.tracking-inspect-btn,
+.tracking-page-indicator,
+.tracking-page-size,
+.tracking-row-dialog-badge,
+.tracking-row-dialog-meta,
+.tracking-row-field-meta,
+.tracking-table-count,
+.activity-row strong,
+.log-line time,
+.field-action > .button,
+.data-table :is(td.monospace, td:first-child),
+.nav-item > span:first-of-type {
+  white-space: nowrap;
+}
+.discovered-scope-wrap .discovered-scope,
+.storage-command-row:last-child,
+:is(.activity-row, .alert-item, .compact-workload, .experiments-feed-note, .experiments-feed-row):last-child,
+:is(.histogram-group, .log-row-group, .reclaim-overview-row, .reclaim-strip-row):last-child,
+:is(.definition-grid > div, .priority-band-list li, .runtime-list > div):last-child,
+.data-table tbody tr:last-child td,
+.collab-notes-panel:has(.collab-notes-toggle) .panel-header,
+.data-table.tracking-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.dock-history-item-active,
+.dock-note,
+.dock-picker-option-active,
+.eval-best,
+.leaderboard-record-row,
+.run-row-selected,
+.tracker-empty,
+.u-select,
+.wf-lineage-selection-pill,
+.wf-origin-banner,
+.completion-matrix-row-open td,
+:is(.collab-researcher-chip, .compact-workload, .histogram-show-more, .log-jump-bottom):hover,
+:is(.log-toggle-chip-active, .metric-subgroup-pill-active, .preset-card, .topology-node):hover,
+.wf-stage-popover button:hover,
+.data-table tbody tr.row-clickable:hover,
+.data-table.tracking-table tbody tr.tracking-table-row-active {
+  background: var(--accent-soft);
+}
+.attachment-progress,
+.collab-compare-bar,
+.dock-card,
+.dock-picker-empty,
+.error-card,
+.eval-empty-inline,
+.eval-kickoff-banner,
+.experiments-feed-note,
+.experiments-feed-row,
+.policy-ban-banner,
+.reclaim-banner,
+.storage-check-verdict,
+.tracking-row-field-pre,
+.wf-code-editor,
+.wf-code-preview,
+.wf-origin-banner {
+  font-size: var(--text-xs);
+  padding: 10px 12px;
+}
+.badge-tag,
+.dock-picker-search,
+.dock-tabs,
+.nav-item,
+.parsed-tool-param-pill,
+.profile-button,
+.run-tab-count,
+.step-picker-quick,
+.wf-schema-row :is(input, select),
+:is(.segmented, .segmented-mono) button,
+.select-field input[type="number"] {
+  padding: 0 8px;
+}
+.chart-legend,
+.dock-send,
+.icon-button,
+.policy-select-field,
+.rail-toggle,
+.search-field,
+.select-field,
+.step-picker-stepper,
+.wf-inspector-icon,
+.tracking-toolbar > button,
+:is(.dock-history-rename, .wf-kv-row) input,
+:is(.tier-cell, .wf-diff-select) select,
+.topbar-actions > .icon-button {
+  height: var(--control);
+}
+.page-title,
+.topbar,
+.dock-history-item,
+.inf-chart-empty,
+.rollout-controls,
+.run-tags,
+.search-field,
+.select-field,
+.stage-ticks,
+.wf-item-card-actions,
+.stage-node .stage-icon {
+  align-items: center;
+  display: flex;
+}
+.dock-history,
+.dock-log {
+  flex: 1;
+}
+.provider-row-main {
+  flex: 1;
+}
+.rollout-controls input,
+:is(.stage-ticks, .submission-acknowledgement) > span {
+  flex: 1;
+}
+.nav-item > span:first-of-type,
+.stage-notable > span:nth-child(2) {
+  flex: 1;
+}
+.bar-values,
+.cell-card-actions,
+.chart-legend,
+.detail-title-row,
+.dock-composer,
+.dock-history-open,
+.dock-note,
+.field-inline,
+.governance-form-actions,
+.lag-bars,
+.run-heading,
+.run-section-header,
+.segmented,
+.stage-bar,
+.tabs,
+.timeline-rail,
+.budget-cell > .budget-figure {
+  display: flex;
+}
+.brand-name,
+.budget-owner,
+.inf-fleet-metric-val,
+.metric-group-title,
+.policy-ban-banner-headline,
+.reclaim-banner-headline,
+.cell-card-heading h3,
+.panel-header h2,
+.section-toolbar h2,
+.workload-primary strong,
+:is(.activity-row, .alert-item, .table-primary-link, .timeline-heading) strong {
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+:is(.definition-grid, .runtime-list, .storage-kv) > div {
+  align-items: baseline;
+}
+.step-picker-input,
+.dock-composer textarea,
+.select-field select,
+:is(.dock-picker-search, .search-field, .step-picker-search) input,
+.select-field input[type="number"] {
+  background: transparent;
+  border: 0;
+  outline: 0;
+}
+.auth-panel,
+.bar-group,
+.dock-empty,
+.dock-welcome,
+.empty-state,
+.page-state,
+.runs-select-col,
+.step-picker-empty,
+.step-picker-input,
+.tracking-page-indicator,
+.wf-axis-cell input {
+  text-align: center;
+}
+.allocation-item,
+.bar-chart,
+.budget-card-list,
+.cell-card-heading,
+.collab-form-row,
+.collab-live-runs-row,
+.eval-bench-grid,
+.eval-metrics-grid,
+.eval-preset-grid,
+.eval-settings-inputs,
+.eval-source-grid,
+.exp-researcher-grid,
+.governance-form-grid,
+.inf-env-row,
+.inf-grid-2,
+.inf-grid-3,
+.inf-grid-4,
+.wf-param-row,
+.log-expanded-item,
+.metric-grid,
+.mini-progress,
+.parsed-tools-catalog,
+.topology-node,
+.tracking-row-meta-grid,
+.priority-band-list li,
+:is(.research-card-facts, .storage-kv) > div {
+  display: grid;
+  gap: 8px;
+}
+.auth-panel,
+.cell-resource-list,
+.collab-form-grid,
+.collab-notes-body,
+.completion-detail,
+.dock-history,
+.dock-log,
+.eval-run-card,
+.eval-run-list,
+.eval-scoreboard,
+.eval-step-card,
+.eval-studio-header,
+.inf-form,
+.inf-section,
+.metric-groups-stack,
+.page-stack,
+.provider-form,
+.tracking-row-dialog-body,
+.tracking-row-fields,
+.wf-config-grid,
+.wf-empty-wrap,
+.wf-inspector-stack,
+.wf-studio,
+.wf-studio-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.completion-groups,
+.completion-prompt-clamped,
+.dock-history,
+.dock-log,
+.dock-picker-list,
+.dock-requests,
+.eval-bench-grid,
+.inf-form,
+.inf-output-box,
+.model-checklist,
+.parsed-problem-clamped,
+.parsed-thinking-pre,
+.response-expanded,
+.run-kv-scroll,
+.sidebar-nav,
+.step-picker-grid,
+.tracking-row-dialog-body,
+.wf-param-list,
+.wf-studio-inspector,
+.completion-workspace .completion-groups {
+  overflow-y: auto;
+}
+.collab-live-runs-row,
+.completion-groups,
+.eval-bench-grid,
+.eval-preset-grid,
+.eval-raw-grid,
+.eval-source-grid,
+.model-checklist,
+.parsed-tools-catalog {
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
+}
+.completion-prompt,
+.completion-stats,
+.eval-run-card,
+.eval-scoreboard,
+.eval-step-card,
+.inf-chart-cell,
+.inf-detail-header,
+.inf-endpoint-col,
+.inf-fleet-row,
+.inf-quiet-empty,
+.inf-section,
+.inf-topbar,
+.parsed-prompt-card,
+.quota-empty-compact,
+.run-index-errors,
+.run-panel-empty,
+.tracking-row-dialog-body,
+.wf-card,
+.wf-diff-body,
+.wf-lineage-header,
+.run-stats > div {
+  padding: 14px 16px;
+}
+.priority-band-list li > span:nth-child(2) {
+  align-items: flex-start;
+}
+.cell-card-footer,
+.completion-card-preview,
+.detail-heading,
+.exp-detail-header-top,
+.fleet-init-meta,
+.inf-detail-title-row,
+.inf-section-head,
+.table-footer {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+}
+.allocation-item,
+.assistant-dock,
+.collab-compare-bar,
+.eval-raw-row,
+.experiment-card-target,
+.log-jump-bottom,
+.parsed-tool-param-bar,
+.topology-region,
+.tracking-row-field-pre,
+.wf-graph-toolbar,
+.wf-inline-composer,
+.wf-param-row select,
+:is(.environment-switcher, .select-field) option,
+.wf-param-row input:not([type="checkbox"]) {
+  background: var(--surface);
+}
+.model-filter,
+.wf-drawer-search,
+:is(.dock-history-rename, .wf-axis-cell, .wf-inline-add-row, .wf-kv-row) input,
+:is(.wf-diff-select, .wf-filter-inputs, .wf-modal-template-picker) select {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  font-size: var(--text-xs);
+  padding: 0 8px;
+}
+.dock-history,
+.dock-log,
+.dock-requests,
+.sidebar-nav,
+.wf-modal-studio-wrap,
+.bar.bar-empty {
+  min-height: 0;
+}
+.error-boundary-shell,
+.fleet-init-editor,
+.page-state,
+.page-state-card,
+.completion-workspace .completion-groups {
+  min-height: 220px;
+}
+.actor-tiles,
+.bar-group,
+.preset-grid,
+.step-picker-grid,
+.wf-axis-grid,
+.wf-dual-input,
+.wf-kv-row,
+.wf-schema-row {
+  display: grid;
+  gap: 6px;
+}
+.budget-card-meta,
+.compare-run-chips,
+.completion-card-rewards,
+.exp-researcher-stats,
+.governance-compact-row,
+.reward-pills,
+.stage-bar-legend,
+.storage-checker-form,
+.tracking-meta,
+.usage-bar-numbers,
+.tracking-item-list button {
+  display: flex;
+  flex-wrap: wrap;
+}
+.budget-card-meta,
+.error-card-details,
+.error-card-remediation,
+.eval-raw-wrap,
+.experiment-card-footer,
+.governance-compact-row,
+.histogram-key-item,
+.histogram-show-more,
+.inf-charts-grid,
+.inf-fleet-row,
+.inf-specs-grid,
+.invite-handoff-stack,
+.parsed-obs-preview,
+.parsed-thinking-body,
+.parsed-tool-kv-row,
+.parsed-tool-param-block,
+.parsed-tool-resp-body,
+.parsed-turn-body,
+.quota-honesty-note,
+.wf-aux-row,
+.wf-bound-hooks-note,
+.wf-card-actions,
+.wf-hook-inputs-grid {
+  border-top: 1px solid var(--hairline);
+}
+.budget-card-meta,
+.error-card-remediation,
+.eval-kickoff-footer,
+.experiment-card-footer,
+.wf-bound-hooks-note,
+.wf-card-actions,
+.wf-schema-builder {
+  padding-top: 8px;
+}
+.allocation-grid,
+.audit-detail,
+.cell-grid,
+.eval-raw-grid,
+.form-grid-inline-action,
+.inf-charts-grid,
+.inf-endpoint-banner,
+.inf-fleet-metrics,
+.inf-specs-grid,
+.model-checklist,
+.research-card-facts,
+.research-meters,
+.rollout-layout,
+.run-chart-grid,
+.run-panels,
+.run-stats,
+.stage-pipeline,
+.storage-grid,
+.topology-regions,
+.run-kv > div,
+.timeline-list li,
+:is(.cell-stat-row, .submission-acknowledgement) > span,
+.run-tab-panel:not([hidden]) {
+  display: grid;
+}
+.attachment-facts,
+.cell-stat-row,
+.collab-form-row,
+.detail-overview-grid,
+.form-grid-two,
+.inf-charts-grid,
+.inf-grid-2,
+.run-chart-grid,
+.run-panels,
+.storage-grid,
+.wf-diff-body,
+.wf-dual-input {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.attachment-facts,
+.cell-stat-row,
+.compact-workload,
+.experiments-card-grid,
+.form-grid,
+.inf-endpoint-grid,
+.tracking-media-grid,
+.wf-card-grid,
+.wf-diff-body,
+.research-notes li {
+  display: grid;
+  gap: 12px;
+}
+.compact-workload-list,
+.dock-tool-detail,
+.episode-list-footer,
+.eval-kickoff-footer,
+.eval-settings-bar,
+.experiments-feed-section,
+.fleet-init-actions,
+.governance-inline-form,
+.governance-subblock,
+.log-footer,
+.metric-group-pagination,
+.modal-footer,
+.parsed-context-list,
+.parsed-system-body,
+.policy-callout,
+.sidebar-footer,
+.stage-bar-note,
+.stage-notables,
+.wf-code-preview,
+.wf-schema-builder,
+.research-notes li {
+  border-top: 1px solid var(--border);
+}
+.alert-item,
+.budget-card-footer,
+.fleet-init-actions,
+.policy-callout,
+.provider-form-actions,
+.research-meter-head,
+.wf-inline-actions {
+  display: flex;
+  gap: 8px;
+}
+.completion-prompt,
+.error-card-badge,
+.error-card-command,
+.error-card-details-body,
+.histogram-browser,
+.parsed-turn-card,
+.run-chart-group,
+.run-heading,
+.tracking-meta,
+.tracking-item-list button {
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.completion-card-head,
+.metric-group-pagination,
+.parsed-tool-head,
+.preset-card,
+.tracking-row-field-header,
+.wf-diff-semantic-row,
+.wf-lineage-node,
+.tracking-item-list button {
+  justify-content: space-between;
+  padding: 8px 10px;
+}
+.compare-run-chip,
+.dock-inline-error,
+.error-card-command,
+.error-card-details-bar,
+.experiment-card-target,
+.inf-endpoint-url,
+.log-jump-bottom,
+.parsed-tool-param-bar,
+.wf-issue-row,
+.wf-lineage-selection-pill,
+.md-table :is(td, th) {
+  padding: 5px 8px;
+}
+.allocation-grid,
+.cell-grid,
+.rollout-layout,
+.run-chart-grid,
+.run-panels,
+.stage-ticks > span {
+  background: var(--border);
+}
+.collab-researcher-chips,
+.compare-group-chips,
+.error-card-badges,
+.experiments-subject-bar,
+.inf-endpoint-meta,
+.inf-spec-strip,
+.parsed-tool-kv-row,
+.wf-card-actions,
+.wf-card-meta,
+.wf-chip-row,
+.wf-mode-strip,
+.runtime-list dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.action-legend,
+.eval-table,
+.fleet-init-warning,
+.fleet-init-yaml,
+.form-error,
+.form-grid,
+.histogram-heatmap,
+.stage-bar-legend,
+.stage-bar-note,
+.stage-notables,
+.stage-now,
+.timeline-marker,
+.topology-cell-row,
+.tracking-item-list,
+.tracking-media,
+.wf-preview-panel,
+.wf-save-panel,
+.fleet-init-body .field {
+  margin-top: 12px;
+}
+.run-kv > div {
+  gap: 16px;
+}
+.collab-compare-bar,
+.completion-zero-var-badge,
+.line-chart-hover,
+.log-jump-bottom,
+.wf-lineage-selection-pill,
+.wf-origin-banner,
+.wf-preview-panel,
+.wf-save-panel {
+  border: 1px solid var(--accent-line);
+}
+.model-filter,
+.wf-modal-tab,
+.data-table th,
+:is(.environment-switcher, .wf-modal-template-picker, .wf-schema-row) select,
+:is(.wf-axis-cell, .wf-schema-row) input,
+.modal-footer .button {
+  height: 30px;
+}
+.claude-code-card,
+.compare-run-chip,
+.dock-card,
+.dock-composer,
+.eval-check-dot,
+.eval-flow-num,
+.preset-card,
+.tier-borrow-badge,
+.wf-graph-shell,
+.wf-issues-banner,
+.wf-raw-pane,
+.wf-schema-row :is(input, select) {
+  background: var(--surface-sunk);
+  border: 1px solid var(--border-strong);
+}
+.budget-card-footer,
+.budget-card-meta,
+.cell-card-error-wrap,
+.dock-starters,
+.error-card-details-body,
+.form-note,
+.line-chart-wrap,
+.md > * + * {
+  margin-top: 8px;
+}
+.inf-spec-cell,
+.pool-credentials-bar,
+.quota-project-bar,
+.storage-subhead,
+.wf-lineage-scroll,
+.wf-preview-panel,
+.wf-rerun-hook-box,
+.wf-save-panel,
+.research-job-spec-row td {
+  background: var(--surface-sunk);
+  padding: 10px 12px;
+}
+.inf-chart-foot,
+.inf-snippet-head,
+.md-code-bar,
+.modal-header,
+.parsed-problem-header,
+.parsed-turn-head,
+.wf-lineage-node-top {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+}
+.cell-card-badges,
+.collab-sharing-actions,
+.completion-card-toggle,
+.log-progress-inline,
+.tracking-row-field-actions,
+:is(.eval-kickoff-banner, .wf-origin-banner) > span {
+  align-items: center;
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.eval-kickoff-banner,
+.inf-endpoint-url,
+.parsed-answer-box,
+.parsed-final-chip,
+.submission-acknowledgement,
+.wf-rerun-hook-box {
+  border: 1px solid var(--ok-line);
+}
+.completion-zero-var-badge,
+.log-component-pill,
+.log-dedupe-pill,
+.log-level-pill,
+.log-repeat-pill,
+.parsed-exit-badge,
+.parsed-final-chip,
+.parsed-mini-tool-chip,
+.parsed-turn-reward,
+.tracking-inspect-btn,
+.wf-diff-tag {
+  font-size: var(--text-3xs);
+  padding: 0 8px;
+}
+.collab-vis-badge,
+.log-component-pill,
+.log-dedupe-pill,
+.policy-ban-badge,
+.reclaim-badge,
+.tier-borrow-badge,
+.data-table th {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.button-danger-outline:hover:not(:disabled) {
+  background: var(--red-soft);
+}
+.compare-baseline-tag,
+.compare-diff-pill,
+.experiment-kind-badge,
+.parsed-stderr-label,
+.research-note-kind,
+.tracking-meta-action,
+.chart-cell-heading > .cell-index,
+.chart-cell-heading > .chart-mode-tag {
+  font-size: var(--text-3xs);
+}
+.cell-project-chip,
+.charts-group-actions,
+.collab-vis-badge,
+.completion-prompt-actions,
+.tracking-inspect-btn,
+.completion-structure-pills,
+.experiment-kind-badge,
+.leaderboard-rank,
+.log-dedupe-pill,
+.md-copy,
+.parsed-copy-btn,
+.parsed-format-pill,
+.parsed-meta-pill,
+.pool-credential-pill,
+.sortable-th-btn,
+.wf-pill,
+.error-card-details summary,
+.field-hint a,
+.parsed-mode-switch button {
+  align-items: center;
+  display: inline-flex;
+  gap: 4px;
+}
+.alert-count,
+.completion-adv-pill,
+.completion-reward-pill,
+.error-card-badge,
+.parsed-tool-kv-chip,
+.policy-ban-badge,
+.pool-credential-pill,
+.reclaim-policy-chip,
+.wf-issue-path,
+.wf-origin-chip,
+.detail-wait-banner > .detail-wait-age {
+  font-size: var(--text-2xs);
+  padding: 2px 6px;
+}
+.reclaim-policy-requeue {
+  color: var(--ok);
+}
+:is(.stage-now-done, .submission-acknowledgement) strong {
+  color: var(--ok);
+}
+.reclaim-policy-inline.reclaim-policy-requeue {
+  color: var(--ok);
+}
+.experiment-kind-badge,
+.label-chip,
+.md-copy,
+.parsed-format-pill,
+.parsed-meta-pill,
+.timeline-gap,
+.tracking-cell-meta,
+.wf-val-after,
+.wf-val-before {
+  padding: 2px 6px;
+}
+.cell-project-chip,
+.collab-exp-chip,
+.eval-step-badge,
+.inline-notice,
+.log-dedupe-pill,
+.parsed-mini-tool-chip,
+.tracking-row-dialog-badge,
+.wf-origin-chip {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--accent-fg);
+}
+.cell-project-chip,
+.collab-exp-chip,
+.collab-metric-ref-badge,
+.collab-owner-pill,
+.line-chart-hover,
+.tracking-row-dialog-badge,
+.stage-node .stage-duration > span {
+  font-size: var(--text-3xs);
+  padding: 2px 6px;
+}
+.completion-card-index,
+.eval-flow-num,
+.eval-metric-score,
+.eval-step-badge,
+.parsed-context-role,
+.parsed-role-badge,
+.parsed-stderr-label,
+.wf-card-title-btn,
+.wf-chip-x,
+.wf-node-eyebrow,
+.wf-node-title,
+.wf-udiff-meta,
+.eval-step-title h3,
+.inf-section-head h3,
+.run-stats dd,
+:is(.inf-fieldset, .modal) legend,
+.wf-edge-active .wf-edge-label {
+  font-weight: 700;
+}
+.badge-tag,
+.collab-exp-chip,
+.collab-owner-pill,
+.log-level-cell,
+.parsed-role-badge,
+.step-picker-combo,
+.step-picker-stepper,
+.tier-borrow-badge,
+.wf-node-health,
+.log-line .log-source {
+  align-items: center;
+  display: inline-flex;
+}
+.collab-vis-badge,
+.eval-raw-row,
+.experiment-subject-pill,
+.metric-group-count,
+.parsed-role-badge,
+.reclaim-policy-inline,
+.run-tag,
+.tier-borrow-badge,
+.wf-pill {
+  color: var(--text-muted);
+  font-size: var(--text-3xs);
+  padding: 2px 6px;
+}
+.charts-match-count,
+.error-card-command-label,
+.histogram-browser-count,
+.metric-group-hint,
+.panel-header-count,
+.parsed-context-role,
+.storage-subhead,
+.wf-node-eyebrow {
+  color: var(--text-soft);
+  font-size: var(--text-3xs);
+}
+.badge-tag,
+.button,
+.collab-exp-chip,
+.collab-owner-pill,
+.log-follow-state,
+.log-toggle-chip,
+.reclaim-policy-inline,
+.status-badge,
+.status-chip,
+.priority-band-list li > strong {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.button,
+.log-toggle-chip,
+.metric-subgroup-pill,
+.parsed-copy-btn,
+.status-chip,
+.step-picker-chip,
+.step-picker-mode,
+.step-picker-scrubber,
+.step-picker-search,
+.wf-health-pill,
+.wf-mini-btn,
+.wf-mode-pill,
+.wf-quick-btn {
+  height: var(--control);
+  padding: 0 8px;
+}
+.crumb-target,
+.dock-title,
+.error-card-title,
+.histogram-group-toggle,
+.wf-health-pill,
+.fleet-init-yaml h3,
+.storage-card-head h3,
+:is(.allocation-item, .resource-cell, .storage-command-meta, .system-health, .topology-node) strong,
+.stage-node .stage-label {
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+[aria-label="Zones with no measurable free balance"] tbody td:nth-child(5) {
+  color: var(--amber);
+}
+.compare-baseline-tag,
+.inf-surge-tag,
+.leaderboard-rank-gold,
+.quota-stale-pill,
+.reclaim-badge {
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-line);
+  color: var(--amber);
+  padding: 2px 6px;
+}
+.cell-card-error,
+.compare-diff-pill,
+.detail-wait-banner,
+.eval-harbor-box,
+.reclaim-banner {
+  border: 1px solid var(--amber-line);
+}
+.chart-key-leaf,
+.log-progress-label,
+.parsed-block-title,
+.reclaim-policy-chip,
+.chart-cell-heading h4,
+.tracking-row-dialog-title h2,
+:is(.cell-card-error, .discovered-scope) strong,
+.tabs .tab-active {
+  color: var(--text);
+  font-weight: 600;
+}
+:is(.log-copy-row, .log-toggle-chip, .metric-subgroup-pill, .parsed-copy-btn, .step-picker-chip):hover,
+:is(.step-picker-mode, .step-picker-quick, .wf-modal-tab, .wf-mode-pill):hover,
+.topbar-actions > .icon-button:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.advantage-cell,
+.collab-checkbox-field,
+.collab-compare-bar-actions,
+.compare-diff-toggle,
+.parsed-tool-param-actions,
+.storage-command-code,
+.tracking-row-action-cell,
+.wf-muted-row {
+  align-items: center;
+  display: inline-flex;
+  gap: 8px;
+}
+.completion-answer,
+.inf-chart-plot,
+.parsed-tool-param-pill,
+.response-expanded,
+.step-picker-chip,
+.step-picker-scrubber,
+.tracking-cell-meta {
+  background: var(--surface-sunk);
+  border: 1px solid var(--hairline);
+}
+.budget-amount-row,
+.completion-group-head,
+.dock-card-title,
+.eval-metric-score-row,
+.inf-chart-head,
+.inf-fleet-metric-top,
+.inf-topbar-title,
+.large-budget-value,
+.log-message-cell,
+.metric-figure,
+.resource-row-detail,
+.resource-row-heading,
+.stage-notable,
+.stage-now,
+.timeline-heading,
+:is(.panel-header, .section-toolbar) > div {
+  align-items: baseline;
+  display: flex;
+  gap: 8px;
+}
+.histogram-group-toggle,
+.histogram-show-more,
+.metric-group-toggle,
+.parsed-block-toggle,
+.parsed-turn-head,
+.topology-node {
+  padding: 8px 10px;
+  text-align: left;
+  width: 100%;
+}
+.rail-toggle,
+.budget-amount-row span {
+  color: var(--text-faint);
+  flex: none;
+}
+.activity-dot,
+.allocation-state,
+.health-indicator,
+.metric-dot,
+.status-dot,
+.step-picker-dot,
+.topology-node-state,
+:is(.log-follow-state, .tracking-live-state)::before,
+.stage-notable > span:first-child {
+  height: 6px;
+  width: 6px;
+}
+.stage-notable > span:first-child {
+  background: var(--text-soft);
+}
+.usage-bar-guarantee-mark,
+.advantage-bar::before {
+  inset-block: -2px;
+  position: absolute;
+  width: 1px;
+}
+.switch-control > span:nth-child(2) {
+  background: var(--groove);
+}
+.eval-progress-track,
+.log-progress-track {
+  height: 6px;
+}
+.forecast-marker,
+.timeline-rail::before {
+  width: 1px;
+}
+.advantage-bar,
+.forecast-marker,
+.stage-bar {
+  height: 10px;
+}
+.progress-fill,
+.reclaim-progress-fill,
+.usage-bar-borrowed,
+.usage-bar-own,
+.stage-bar > span {
+  min-width: 2px;
+}
+.stage-bar > span {
+  background: var(--accent);
+}
+.switch-control input:checked + span {
+  background: var(--accent);
+}
+.stage-bar-swatch,
+.timeline-marker {
+  height: 7px;
+  width: 7px;
+}
+.eval-progress,
+.stage-ticks > span {
+  height: 4px;
+}
+.allocation-ready {
+  animation: blip 2.4s ease-in-out infinite;
+}
+.run-name-cell,
+.data-table.tracking-table td.tracking-cell-scalar {
+  max-width: 260px;
+}
+.tracking-col-action,
+.data-table.tracking-table td.tracking-cell-action {
+  white-space: nowrap;
+  width: 1%;
+}
+.error-card-summary,
+.policy-ban-banner-detail,
+.audit-detail p,
+.dock-thinking > p,
+.data-table.tracking-table td.tracking-cell-medium {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.status-chip-dot,
+.usage-bar-track {
+  height: 5px;
+}
+.md-table-wrap,
+.run-tabs,
+.table-scroll,
+.wf-graph-scroll,
+.wf-lineage-scroll,
+.md-code pre,
+:is(.error-card-command, .storage-command-code) code {
+  overflow-x: auto;
+}
+.attachment-progress,
+.log-stream,
+.tracking-media-dialog,
+:is(.dock-card-spec, .dock-tool-detail, .panel-note) pre,
+.table-scroll.tracking-table-scroll {
+  overflow: auto;
+}
+.attachment-progress,
+.inf-output-box,
+.model-checklist,
+.wf-param-list,
+.panel-note pre,
+.rollout-video .tracking-media {
+  max-height: 260px;
+}
+.attachment-progress,
+.collab-note-text,
+.dock-bubble,
+.media-caption,
+.parsed-code-pre,
+.parsed-thinking-pre,
+.tracking-cell-preview,
+.tracking-row-field-pre,
+.completion-prompt pre,
+.completion-response pre,
+.log-expanded-item code,
+.run-kv dd,
+.research-notes li p {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.code-block,
+.error-card-raw,
+.parsed-code-pre,
+.research-job-spec-pre,
+.tracking-row-field-pre,
+.wf-code-preview,
+.wf-unified-diff {
+  line-height: 1.5;
+  overflow: auto;
+}
+.parsed-thinking-pre,
+.tracking-media,
+.wf-unified-diff {
+  max-height: 420px;
+}
+.error-card-raw,
+.inf-code-block,
+.research-job-spec-pre,
+.inf-output-box pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.completion-prompt-clamped,
+.error-card-raw,
+.dock-card-spec pre {
+  max-height: 220px;
+}
+.eval-bench-grid,
+.parsed-code-pre,
+.run-kv-scroll,
+.wf-code-preview {
+  max-height: 360px;
+}
+.badge-tag,
+.parsed-problem-section,
+.tracking-media-dialog,
+.wf-inspector-icon,
+.wf-pill {
+  border: 1px solid var(--border-strong);
+}
+.dock-picker-button,
+.project-pill,
+.wf-param-row select,
+:is(.collab-inline-field, .project-custom-form) input,
+.wf-hook-input-row input:not([type="checkbox"]),
+.wf-param-row input:not([type="checkbox"]) {
+  border: 1px solid var(--border-strong);
+  height: var(--control);
+  padding: 0 8px;
+}
+.actor-tile-label,
+.dock-picker-button,
+.histogram-heatmap,
+.rollout-item-id,
+.rollout-tracks,
+.run-id,
+.run-name,
+.run-name-row,
+.run-tags,
+.storage-command-code,
+.storage-uri-row,
+.tracking-media,
+.wf-node-footer {
+  max-width: 100%;
+}
+.dock-picker-popover,
+.dock-trace-toggle,
+.search-field input,
+.field-action > .button,
+.rollout-video .tracking-media {
+  width: auto;
+}
+.log-stream,
+.wf-code-editor {
+  min-height: 360px;
+}
+.inf-yaml-editor,
+.wf-code-editor,
+.field textarea {
+  line-height: 1.5;
+  resize: vertical;
+  width: 100%;
+}
+.completion-card-preview-text,
+.parsed-problem-content,
+.parsed-prose,
+.parsed-system-text,
+.parsed-thinking-pre,
+.parsed-tool-def-desc,
+.completion-groups .completion-group-snippet {
+  font-family: var(--sans);
+}
+.eval-bench-desc,
+.experiment-card-desc,
+.experiments-feed-note-body,
+.tracking-cell-preview,
+.completion-groups .completion-group-snippet {
+  -webkit-box-orient: vertical;
+  display: -webkit-box;
+}
+.eval-bench-desc,
+.experiment-card-desc,
+.completion-groups .completion-group-snippet {
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.completion-card-preview-text,
+.completion-card-toggle,
+.log-progress-inline,
+.parsed-block-preview,
+.parsed-tool-resp-toggle,
+.wf-item-card-main,
+.log-line code,
+.search-field input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.panel-note code,
+:is(.parsed-problem-content .md, .parsed-prose .md) code {
+  padding: 1px 4px;
+}
+.eval-raw-row,
+.experiment-card-target,
+:is(.parsed-problem-content .md, .parsed-prose .md) code {
+  border: 1px solid var(--hairline);
+}
+.status-badge,
+.md-code pre code,
+:is(.parsed-problem-content .md pre, .parsed-prose .md pre) code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+.collab-note-list,
+.dock-history-list,
+.dock-trace,
+.experiments-feed-list,
+.priority-band-list,
+.provider-list,
+.research-notes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.attachment-snippet,
+.collab-sharing-bar,
+.quota-source-meta,
+.reclaim-overview-row,
+.reclaim-strip-row,
+.storage-command-row,
+.wf-graph-toolbar,
+.wf-item-card,
+.wf-node-card {
+  justify-content: space-between;
+  padding: 10px 12px;
+}
+.provider-row-main,
+.reclaim-strip-identity,
+.storage-command-meta,
+.wf-lineage-node-btn,
+.topology-node span:last-child {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.charts-search-wrap,
+.tracking-table-search-group {
+  align-items: center;
+  display: flex;
+  flex: 1 1 280px;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.stage-bar-wrap,
+.stage-ledger,
+.stage-pipeline {
+  padding: 16px 14px 15px;
+}
+.activity-row,
+.allocation-item,
+.md-hr,
+.metric-group-toggle,
+.topology-region,
+.dock-thinking > button,
+.modal fieldset,
+:is(.segmented, .tabs, .wf-stage-popover) button,
+.metric-group-body > .run-chart-grid {
+  border: 0;
+}
+.dock-tool-head,
+.dock-thinking > button {
+  min-width: 0;
+  padding: 3px 7px;
+}
+.allocation-item,
+.topology-node {
+  grid-template-columns: 8px minmax(0, 1fr);
+}
+.inline-error,
+.inline-status,
+.metric-group-toggle {
+  min-height: 38px;
+}
+.dock-alert,
+.dock-inline-error,
+.form-error,
+.inline-error {
+  background: var(--red-soft);
+  border: 1px solid var(--red-soft);
+  color: var(--red);
+  font-size: var(--text-xs);
+}
+.parsed-tool-name,
+.wf-diff-group-title,
+.wf-drawer-toggle,
+.wf-section-title,
+:is(.eval-bench-card-top, .eval-metric-head, .eval-source-card-top) strong {
+  font-size: var(--text-xs);
+  font-weight: 700;
+}
+.error-card-details summary::-webkit-details-marker,
+.assistant-dock[hidden],
+.sidebar .sidebar-close,
+.sidebar-collapsed :is(.environment-switcher, .nav-count, .nav-label),
+.topbar .mobile-menu,
+.sidebar-collapsed .profile-button > svg,
+.sidebar.sidebar-collapsed .rail-label {
+  display: none;
+}
+.sidebar-collapsed :is(.nav-item, .profile-button, .system-health) {
+  justify-content: center;
+  padding-inline: 0;
+}
+.nav-item,
+.profile-button {
+  height: var(--nav-row);
+}
+.audit-caret,
+.dock-tool-chevron,
+.error-card-caret,
+.switch-control > span:nth-child(2)::after {
+  transition: transform 120ms;
+}
+.dock-picker-list,
+.wf-drawer-toggle {
+  padding: 4px 0;
+}
+.wf-drawer-search,
+:is(.dock-picker-search, .wf-inline-add-row) input {
+  height: 32px;
+}
+.dock-hint,
+.metric-delta,
+.parsed-empty-note,
+.parsed-sentinel,
+.wf-diff-semantic-pane h3,
+.wf-diff-unified-pane h3,
+.dock-narration .md {
+  color: var(--text-soft);
+  font-size: var(--text-xs);
+}
+.error-card-hint,
+.error-card-summary {
+  max-width: 76ch;
+}
+:is(.error-boundary-shell, .page-state-card) > .error-card {
+  width: min(680px, 100%);
+}
+.error-boundary-shell,
+.page-state-card {
+  display: flex;
+  padding: 28px 16px;
+}
+.dock-composer textarea,
+.dock-tool-detail pre {
+  max-height: 200px;
+}
+.auth-screen,
+.page-state {
+  padding: 24px;
+}
+.actor-tile,
+.auth-screen,
+.avatar,
+.band-rank,
+.brand-mark,
+.chart-empty,
+.modal-layer {
+  display: grid;
+  place-items: center;
+}
+.band-rank,
+.eval-flow-num {
+  height: 20px;
+  width: 20px;
+}
+.app-shell,
+.auth-screen,
+.main-column {
+  min-height: 100vh;
+}
+.chart-empty,
+.line-chart {
+  min-height: 210px;
+}
+.dock-send,
+.wf-inspector-icon,
+.topbar-actions > .icon-button,
+.audit-table th:first-child {
+  width: 28px;
+}
+:is(.empty-state, .page-state) span {
+  max-width: 460px;
+}
+.quota-fit-unit,
+.stage-node {
+  padding-right: 8px;
+}
+.button,
+.icon-button {
+  border: 1px solid transparent;
+}
+.log-copy-row {
+  height: 20px;
+}
+.segmented button {
+  min-height: 30px;
+  border-radius: 4px;
+}
+.pool-credential-count,
+.tracking-meta-action,
+.storage-card + .storage-card {
+  border-left: 1px solid var(--border);
+}
+:is(.button-ghost, .button-secondary, .histogram-key-item, .icon-button, .nav-item):hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+.sidebar,
+.run-stats > div,
+.tracking-meta > span {
+  border-right: 1px solid var(--border);
+}
+.run-stats,
+.wf-axis-grid {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+.policy-select-field,
+.status-badge,
+.run-stats dd {
+  width: fit-content;
+}
+.collab-step-field input,
+.audit-table th:nth-child(6) {
+  width: 96px;
+}
+.audit-table th:nth-child(3) {
+  width: 250px;
+}
+:is(.panel-header > .filter-group, .section-toolbar > .filter-group) .search-field {
+  width: 210px;
+}
+.tracking-toolbar label.search-field {
+  flex-wrap: nowrap;
+}
+.search-field,
+.tracking-toolbar label.search-field {
+  gap: 0;
+}
+.episode-list-footer,
+.panel-header,
+.section-toolbar {
+  padding: 6px 14px;
+}
+.log-toolbar,
+.panel-header,
+.section-toolbar,
+:is(.collab-notes-panel, .experiments-feed-sidebar, [aria-label="Connect an agent"]) .panel-header {
+  min-height: var(--topbar);
+}
+.experiments-subject-bar,
+.priority-band-list li,
+.collab-notes-panel .panel-header {
+  padding: 8px 14px;
+}
+.experiments-feed-sidebar .panel-header p,
+[aria-label="Connect an agent"] .panel-header p {
+  line-height: 1.5;
+  overflow: visible;
+  text-overflow: clip;
+}
+.u-hz :is(.u-cursor-x, .u-cursor-y),
+:is(.tier-cell, .tracking-toolbar) select:hover,
+.environment-switcher select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+.log-rank-text,
+.wf-kv-key,
+.budget-amount-row strong,
+.environment-switcher select {
+  text-overflow: ellipsis;
+}
+.tracking-toolbar,
+.attachment-steps li {
+  padding: 8px 0;
+}
+.cell-number,
+.chart-latest-value,
+.experiments-feed-note-ref,
+.histogram-show-more,
+.log-jump-bottom,
+.parsed-inline-link,
+.research-gate {
+  color: var(--accent-fg);
+  font-size: var(--text-2xs);
+}
+.tracking-clear-inline,
+.parsed-inline-link:hover {
+  text-decoration: underline;
+}
+.topbar,
+.brand-row,
+.dock-header {
+  height: var(--topbar);
+}
+.completion-workspace,
+.detail-overview-grid,
+.experiments-hub-layout,
+.histogram-layout,
+.wf-studio-body {
+  align-items: start;
+  display: grid;
+  gap: 12px;
+}
+.histogram-layout,
+.wf-studio-raw {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is(.definition-grid, .runtime-list) > div {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(132px, auto) minmax(0, 1fr);
+  min-width: 0;
+  padding: 6px 0;
+}
+.cell-card-actions,
+.cell-card-footer,
+.governance-form-actions,
+.runtime-list,
+.detail-section > .resource-row-detail {
+  padding: 0 14px 12px;
+}
+.cell-card-heading,
+.provider-choose-actions {
+  padding: 12px 14px 0;
+}
+.cell-card-heading p {
+  margin-top: 4px;
+}
+.completion-pass-track,
+.progress-track,
+.reclaim-progress-track {
+  background: var(--groove);
+  height: 3px;
+  width: 100%;
+}
+:is(.log-follow-live, .tracking-live-active)::before,
+.status-starting .status-dot,
+:is(.status-activating, .status-checkpointing, .status-provisioning, .status-running) .status-dot {
+  animation: blip 1.8s ease-in-out infinite;
+}
+.status-dot {
+  background: currentColor;
+}
+.status-success .status-dot,
+:is(.status-aborted, .status-cancelled, .status-completed, .status-crashed, .status-expired) .status-dot,
+:is(.status-finished, .status-killed, .status-preempting, .status-ready, .status-succeeded) .status-dot {
+  background: transparent;
+  border: 1.5px solid currentColor;
+}
+.dock-note,
+.tracker-empty,
+.wf-inline-composer {
+  border: 1px dashed var(--accent-line);
+}
+.policy-ban-badge,
+.policy-ban-banner {
+  border: 1px solid var(--red-line);
+}
+.data-table,
+.md-table {
+  border-collapse: collapse;
+}
+.modal-header,
+.tracking-row-dialog-header {
+  padding: 12px 18px;
+}
+.allocation-section,
+.episode-wide,
+.field-wide,
+.runtime-section,
+.step-picker-empty {
+  grid-column: 1 / -1;
+}
+.step-picker-range,
+.table-progress {
+  width: 110px;
+}
+.rail-toggle,
+.step-picker-arrow {
+  width: 24px;
+}
+.episode-return,
+.inf-span-2 {
+  grid-column: span 2;
+}
+.budget-card-list,
+.inf-endpoint-banner {
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+}
+.completion-groups,
+.histogram-browser-search {
+  padding: 8px;
+}
+.stage-bar-note,
+.stage-notables {
+  padding-top: 11px;
+}
+.dock-empty,
+.dock-welcome {
+  margin: auto 0;
+  padding: 18px 8px;
+}
+.actor-outlier > span:last-child:not(.actor-tile-label) {
+  color: var(--red);
+  position: absolute;
+  right: 2px;
+  top: 0;
+}
+.histogram-group-list,
+.rollout-item-list {
+  max-height: 460px;
+  overflow-y: auto;
+}
+.md ol,
+.md ul {
+  margin-bottom: 0;
+  padding-left: 20px;
+}
+.dock-answer-streaming > .md > p:last-child::after,
+.dock-answer-streaming > .md > .md-code:last-child pre code::after,
+.dock-answer-streaming > .md > ol:last-child > li:last-child::after,
+.dock-answer-streaming > .md > ul:last-child > li:last-child::after {
+  animation: dock-blink 0.9s steps(2, start) infinite;
+  background: var(--accent);
+  content: "";
+  height: 1.05em;
+  margin-left: 3px;
+  vertical-align: -2px;
+  width: 6px;
+}
+.modal {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-overlay);
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 36px);
+  overflow: hidden;
+  position: relative;
+  width: min(820px, 100%);
+  z-index: 1;
+}
+.modal form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-1) var(--space-5) var(--space-5);
+}
+.switch-control > span:nth-child(2)::after {
+  background: #ffffff;
+  content: "";
+  height: 11px;
+  left: 2px;
+  position: absolute;
+  top: 2px;
+  width: 11px;
+}
+.switch-control {
+  height: 15px;
+  width: 26px;
+}
+.line-chart-hover {
+  background: var(--nav-bg);
+  max-width: calc(100% - 64px);
+  right: 4px;
+  top: 2px;
+  z-index: 3;
+}
+.action-legend i {
+  height: 8px;
+  width: 10px;
+}
+.legend-box {
+  height: 8px;
+  width: 8px;
+}
+.activity-age {
+  padding-top: 1px;
+}
+.actor-outlier {
+  border: 1px dashed var(--red);
+}
+.actor-tile {
+  min-height: 32px;
+  padding: 0 3px;
+}
+.log-footer {
+  min-height: 32px;
+  padding: 6px 13px;
+}
+.actor-tiles {
+  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  margin: 18px 0 12px;
+}
+.allocation-item {
+  align-items: start;
+  padding: 11px 13px 12px;
+}
+.cell-card-heading {
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.cell-card-footer {
+  min-height: 34px;
+}
+.assistant-dock {
+  border-left: 1px solid var(--border-strong);
+  inset-block: 0;
+  position: fixed;
+  right: 0;
+  width: var(--dock-width, 420px);
+  z-index: 40;
+}
+.modal-layer {
+  padding: 18px;
+  position: fixed;
+  z-index: 70;
+}
+.sidebar {
+  background: var(--sidebar);
+  color: var(--sidebar-text);
+  position: fixed;
+  width: var(--rail-width);
+  z-index: 30;
+}
+.toast {
+  bottom: 20px;
+  max-width: min(420px, calc(100vw - 32px));
+  min-height: 48px;
+  padding: 8px 8px 8px 13px;
+  position: fixed;
+  right: 20px;
+  transition:
+    opacity 120ms,
+    transform 120ms;
+  z-index: 80;
+}
+.tracking-media-dialog {
+  max-height: 90vh;
+  padding: 18px;
+  width: min(840px, 90vw);
+}
+.tracking-media-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+}
+.tracking-media-dialog.tracking-row-dialog {
+  max-height: 92vh;
+  overflow: hidden;
+  padding: 0;
+  width: min(1040px, 94vw);
+}
+.tracking-row-dialog-shell {
+  max-height: calc(92vh - 2px);
+}
+.tracking-row-field-pre {
+  max-height: 45vh;
+}
+.tracking-row-index {
+  min-width: 24px;
+}
+.tracking-row-meta-grid {
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+}
+.rollout-video-empty {
+  border: 1px dashed var(--border);
+  margin: 8px 0 2px;
+}
+.attachment-steps {
+  padding-left: 24px;
+}
+.audit-detail {
+  gap: 12px 20px;
+  grid-template-columns: minmax(180px, 1.4fr) minmax(240px, 1.8fr) minmax(110px, 0.7fr) minmax(180px, 1.1fr);
+  padding: 6px 8px 10px 4px;
+}
+.audit-detail > div {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+}
+@container (max-width: 980px) {
+  .data-table.audit-table,
+  .audit-table tbody,
+  .audit-table .audit-detail-row,
+  .audit-table .audit-detail-row td:last-child {
+    height: auto;
+    display: block;
+    min-width: 0;
+    width: 100%;
+    max-width: none;
+  }
+  .audit-table thead,
+  .audit-table .audit-detail-row td:first-child {
+    display: none;
+  }
+  .audit-table .clickable-row {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+    gap: 6px;
+    padding: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .audit-table .clickable-row td:nth-child(n) {
+    border: 0;
+    padding: 0;
+    max-width: none;
+    min-width: 0;
+    white-space: normal;
+    height: auto;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .audit-table .clickable-row td:first-child {
+    grid-column: 1;
+    grid-row: 1/3;
+  }
+  .audit-table .clickable-row td:nth-child(3) {
+    grid-column: 2/-1;
+    grid-row: 1;
+  }
+  .audit-table .clickable-row td:nth-child(2) {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .audit-table .clickable-row td:nth-child(7) {
+    grid-column: 3;
+    grid-row: 2;
+  }
+  .audit-table .clickable-row td:nth-child(n + 4):nth-child(-n + 6) {
+    grid-column: 2/-1;
+  }
+  .audit-table td[data-label]::before {
+    content: attr(data-label) " ";
+    color: var(--text-muted);
+    font-family: var(--sans);
+  }
+  .audit-table .audit-target-cell .text-button {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .audit-detail {
+    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .audit-detail > div:first-child {
+    grid-column: 1 / -1;
+  }
+}
+.audit-table td:first-child {
+  padding-right: 0;
+}
+.audit-table th:nth-child(2) {
+  width: 126px;
+}
+.audit-table th:nth-child(4) {
+  width: 145px;
+}
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  height: 1px;
+  background: var(--border);
+  flex: 1;
+}
+.auth-panel {
+  min-height: 260px;
+  padding: 34px;
+  width: min(420px, 100%);
+}
+.avatar {
+  flex: 0 0 22px;
+  letter-spacing: 0.02em;
+}
+.bar {
+  min-height: 5px;
+  width: min(16px, 38%);
+}
+.bar-chart {
+  align-items: end;
+  grid-template-columns: repeat(7, minmax(30px, 1fr));
+  height: 190px;
+  padding: 10px 5px 0;
+}
+.bar-group {
+  align-items: end;
+  grid-template-rows: minmax(0, 1fr) 24px;
+}
+.form-grid-inline-action {
+  align-items: end;
+  grid-template-columns: minmax(240px, 1fr) auto;
+}
+.brand-row {
+  padding: 0 12px 0 14px;
+}
+.budget-cell {
+  width: 132px;
+}
+.budget-list-section .budget-card-list {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 16px;
+  gap: 14px;
+}
+.budget-card :is(.budget-owner, .budget-scope) {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.policy-guide {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 410px), 1fr));
+  align-items: center;
+}
+.policy-guide .policy-callout {
+  display: flex;
+  align-items: flex-start;
+  margin: 0;
+  padding: 14px 18px;
+  border: 0;
+  border-radius: 0;
+}
+.policy-guide .policy-callout + .policy-callout {
+  border-top: 1px solid var(--hairline);
+}
+.policy-guide .priority-band-list {
+  margin: 0;
+  padding: 0 16px;
+}
+.detail-overview-grid .detail-facts {
+  grid-column: 1/-1;
+  container-type: inline-size;
+}
+.detail-facts .definition-grid {
+  display: grid;
+  gap: 16px 20px;
+  padding: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+}
+.detail-facts .definition-grid > div {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  border: 0;
+}
+.detail-facts .definition-grid :is(dd, dt) {
+  font-size: var(--text-xs);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+@container (min-width:950px) {
+  .detail-facts .definition-grid:has(> div:nth-child(6)) {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+.cell-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+}
+.cell-resource-list {
+  padding: 11px 14px 12px;
+}
+.cell-stat-row {
+  padding: 9px 14px 0;
+}
+.cell-stat-row > span {
+  grid-template-columns: 16px 1fr;
+}
+.cell-stat-row svg {
+  grid-row: 1 / 3;
+}
+.checkbox-field {
+  min-height: 46px;
+}
+.code-block {
+  margin: 4px 14px 12px;
+  padding: 11px 44px 11px 12px;
+}
+.collab-metric-ref-badge {
+  border: 1px solid var(--blue-line);
+}
+.collab-researcher-chip {
+  padding: 3px 8px;
+}
+.compact-workload {
+  grid-template-columns: minmax(180px, 1.4fr) 130px minmax(100px, 0.7fr) 18px;
+  min-height: var(--row);
+  padding: 5px 14px;
+}
+.compare-run-swatch {
+  height: 9px;
+  width: 9px;
+}
+.completion-groups {
+  max-height: 230px;
+}
+.completion-workspace .completion-groups {
+  max-height: calc(100vh - 210px);
+  padding: 8px;
+}
+.completion-workspace {
+  grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
+}
+.completion-response {
+  max-width: 520px;
+  min-width: 260px;
+}
+.confirm-consequence {
+  padding: 16px 0 4px;
+}
+.data-table {
+  min-width: 980px;
+}
+.data-table.tracking-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.data-table.tracking-table td.tracking-cell-long {
+  max-width: 380px;
+  min-width: 200px;
+}
+.tracking-cell-preview {
+  -webkit-line-clamp: 4;
+  max-width: 360px;
+  min-width: 200px;
+}
+.definition-grid {
+  padding: 4px 14px 10px;
+}
+.discovered-projects-details {
+  padding: 0 14px 10px;
+}
+.discovered-table td.discovered-fleet {
+  max-width: 320px;
+}
+.dock-bubble {
+  max-width: 85%;
+}
+.dock-composer {
+  margin: 0 12px 12px;
+  padding: 6px 6px 6px 10px;
+}
+.dock-composer textarea {
+  min-height: 24px;
+  padding: 3px 0;
+  resize: none;
+}
+.dock-header {
+  padding: 0 8px 0 12px;
+}
+.dock-history {
+  padding: 12px 10px;
+}
+.dock-history-heading {
+  padding: 0 6px 4px;
+}
+.dock-history-item {
+  padding: 0 4px 0 0;
+}
+.dock-log {
+  padding: 14px 14px 18px;
+}
+.dock-note {
+  padding: 6px 9px;
+}
+.dock-picker-group {
+  padding: 6px 10px 2px;
+}
+.dock-picker-list {
+  max-height: 320px;
+}
+.dock-picker-option {
+  padding: 5px 10px 5px 16px;
+}
+.dock-resize {
+  cursor: col-resize;
+  left: -3px;
+  width: 6px;
+}
+.dock-thinking > p {
+  font-style: italic;
+  padding: 2px 8px 6px 24px;
+}
+.dock-tool-detail {
+  padding: 4px 8px 8px 24px;
+}
+.dock-trace-toggle {
+  padding: 2px 0;
+}
+.empty-state {
+  min-height: 128px;
+  padding: var(--space-7) var(--space-6);
+}
+.environment-switcher {
+  min-width: 0;
+  flex: 0 1 auto;
+  padding: 10px;
+}
+.environment-switcher label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+}
+.environment-switcher select {
+  padding: 0 24px 0 8px;
+  min-width: 0;
+  max-width: min(28vw, 320px);
+  width: auto;
+  height: var(--control);
+  font-size: var(--text-sm);
+  color: var(--text);
+  background-color: transparent;
+  border: 1px solid transparent;
+}
+.environment-switcher select:disabled {
+  opacity: 1;
+  background-image: none;
+  padding-right: 4px;
+}
+.page-title .environment-switcher {
+  padding: 0;
+  border: 0;
+}
+.sidebar .environment-switcher select {
+  max-width: 100%;
+  width: 100%;
+}
+.error-card-details {
+  padding-top: 7px;
+}
+.eval-progress {
+  width: 52px;
+}
+.exp-researcher-grid {
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+}
+.experiments-card-grid {
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+}
+.experiments-hub-layout {
+  grid-template-columns: minmax(0, 1fr) 300px;
+}
+.field textarea {
+  padding: 9px;
+}
+.fleet-init-body {
+  padding: 4px 14px 12px;
+}
+.fleet-init-warning {
+  border: 1px solid var(--amber-soft);
+}
+.fleet-init-editor {
+  tab-size: 2;
+  white-space: pre;
+}
+.log-stream-nowrap .log-line code {
+  overflow-wrap: normal;
+  white-space: pre;
+}
+.log-line.log-bare {
+  grid-template-columns: 1fr;
+}
+.log-line.log-bare .log-message-cell {
+  grid-column: 1;
+}
+.log-line {
+  grid-template-columns: 84px 48px 78px minmax(240px, 1fr);
+  min-height: 26px;
+  padding: 3px 14px;
+}
+.log-message-cell {
+  padding-right: 26px;
+}
+.log-stream {
+  max-height: calc(100vh - 380px);
+  padding: 6px 0 12px;
+}
+.governance-form-grid {
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  padding: 12px 14px 8px;
+}
+.heatmap-readout {
+  min-height: 35px;
+}
+.histogram-key-item {
+  padding: 6px 10px 6px 24px;
+}
+.inline-status {
+  border: 1px solid var(--blue-soft);
+}
+.invite-cli-handoff {
+  padding: 0 14px 14px;
+}
+.lag-bars {
+  height: 180px;
+  padding: 12px 0;
+}
+.lag-column > i {
+  width: 80%;
+}
+.large-budget-value {
+  padding: 13px 14px 11px;
+}
+.log-copy-row {
+  right: 8px;
+  top: 4px;
+  transition:
+    color 120ms,
+    opacity 120ms;
+}
+.log-expanded-group {
+  border-top: 1px dashed var(--border);
+  padding: 6px 14px 8px 104px;
+}
+.log-expanded-item {
+  grid-template-columns: 84px 66px minmax(0, 1fr);
+}
+.log-level-pill {
+  min-width: 42px;
+}
+.log-progress-track {
+  width: 112px;
+}
+.md-code-bar {
+  padding: 2px 4px 2px 9px;
+}
+.md-quote {
+  border-left: 2px solid var(--accent-line);
+}
+.metric-grid {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.mini-progress {
+  grid-template-columns: 1fr 30px;
+}
+.modal legend {
+  padding: 0 0 8px;
+}
+.modal-footer {
+  min-height: 56px;
+  padding: 10px 18px;
+}
+.modal-header {
+  min-height: 68px;
+}
+.page-content {
+  max-width: 1640px;
+  padding: var(--space-6) clamp(var(--space-6), 3vw, var(--space-8)) var(--space-8);
+  z-index: 0;
+}
+.page-stack {
+  min-width: 0;
+  gap: var(--space-5);
+}
+.page-title h1 {
+  font-size: var(--text-sm);
+  font-weight: 550;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.panel-note {
+  max-width: 880px;
+}
+.parsed-problem-clamped {
+  max-height: 240px;
+  padding-right: 4px;
+}
+.parsed-stderr-label {
+  padding: 3px 10px;
+}
+.parsed-stderr-section {
+  border-top: 1px solid var(--red-line);
+}
+.parsed-turn-obs {
+  padding-top: 2px;
+}
+.pool-credential-count {
+  padding-left: 6px;
+}
+.preset-card {
+  min-height: 40px;
+}
+.preset-grid {
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+}
+.priority-band-list li {
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  min-height: 52px;
+}
+.priority-policy-panel {
+  min-width: 0;
+}
+.project-custom-form input {
+  width: 190px;
+}
+.provider-choose {
+  padding-bottom: 12px;
+}
+.queue-chart {
+  padding: 5px 14px 0;
+}
+.quota-alerts-stack {
+  padding: 4px 14px 14px;
+}
+.quota-fit-count input {
+  width: 64px;
+}
+.quota-honesty-note {
+  padding: 10px 14px 12px;
+}
+.quota-toolbar {
+  min-height: 44px;
+}
+.reclaim-progress-fill {
+  transition: width 250ms;
+}
+.research-actions {
+  max-width: 640px;
+}
+.research-card-facts > div {
+  grid-template-columns: 64px 1fr;
+}
+.research-heading .research-goal {
+  margin: 0 0 8px;
+  max-width: 760px;
+  white-space: pre-wrap;
+}
+.research-job-spec-pre {
+  max-height: 280px;
+}
+.research-meters {
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  padding: 14px 16px 18px;
+}
+.research-notes li {
+  grid-template-columns: 110px 90px 1fr;
+  padding: 8px 16px;
+}
+.response-expanded {
+  max-height: 520px;
+}
+.rollout-controls input {
+  min-width: 60px;
+}
+.rollout-layout {
+  grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
+}
+.run-chart-cell {
+  padding: 12px 14px 10px;
+}
+.run-group-cell {
+  max-width: 140px;
+}
+.run-heading {
+  gap: 20px;
+  padding: 20px 22px;
+}
+.run-kv > div {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+  padding: 5px 0;
+}
+.run-tag {
+  max-width: 96px;
+}
+.run-tags-cell {
+  max-width: 210px;
+}
+.runs-metric-col {
+  max-width: 136px;
+}
+.runs-select-col {
+  width: 32px;
+}
+.search-field {
+  padding-left: 9px;
+  width: min(370px, 100%);
+}
+.search-field input {
+  padding: 0 9px 0 7px;
+}
+.section-toolbar .search-field {
+  width: min(240px, 100%);
+}
+.segmented {
+  padding: 2px;
+}
+.select-field input[type="number"] {
+  width: 72px;
+}
+.select-field select {
+  min-width: 120px;
+  padding: 0 26px 0 9px;
+}
+.settings-section-anchor {
+  scroll-margin-top: calc(var(--topbar) + 52px);
+}
+.sidebar-nav {
+  padding: var(--space-1) var(--space-3) var(--space-3);
+}
+.sidebar-nav .nav-label {
+  display: block;
+  padding: var(--space-4) 10px var(--space-1);
+  font-size: var(--fs-1);
+  font-weight: var(--fw-medium);
+  color: var(--text-3);
+  letter-spacing: 0.01em;
+  text-transform: none;
+}
+.sidebar-nav .nav-item {
+  font-size: var(--fs-2);
+  color: var(--text-2);
+  gap: 10px;
+  padding: 0 10px;
+  border-radius: var(--radius-2);
+}
+.sidebar-nav .nav-item:hover {
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+.sidebar-nav .nav-item-active {
+  background: var(--surface-3);
+  color: var(--text-1);
+  font-weight: var(--fw-medium);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.sidebar-nav .nav-item-active:hover {
+  background: var(--surface-3);
+  color: var(--text-1);
+}
+.sidebar .brand-row {
+  border: 0;
+}
+.health-indicator,
+.avatar,
+.status-dot,
+.status-chip-dot {
+  border-radius: 50%;
+}
+.profile-button .avatar {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+}
+.sidebar .profile-button {
+  min-height: 46px;
+  height: auto;
+}
+.sidebar .profile-button small {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+.sidebar-nav .nav-item-active .nav-count {
+  color: inherit;
+}
+.sidebar-nav .nav-count {
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: var(--fs-1);
+  line-height: 18px;
+  text-align: center;
+}
+@media (min-width: 901px) {
+  .sidebar-collapsed .brand-mark,
+  .sidebar-collapsed .nav-label {
+    display: none;
+  }
+  .sidebar-collapsed .sidebar-nav {
+    padding: 8px;
+  }
+  .sidebar-collapsed .nav-item {
+    padding: 0;
+  }
+}
+@media (max-height: 870px) {
+  .sidebar-nav .nav-label {
+    padding-top: 10px;
+  }
+  .sidebar-nav .nav-item {
+    height: 32px;
+  }
+}
+.sortable-th-btn {
+  letter-spacing: inherit;
+  text-transform: inherit;
+}
+.spin {
+  animation: spin 1s linear infinite;
+}
+.stage-done .stage-link {
+  border-top-color: var(--ok-line);
+  border-top-style: solid;
+}
+.stage-node:last-child .stage-link {
+  border-top-color: transparent;
+}
+.stage-node .stage-link {
+  border-top: 1px dashed var(--border-strong);
+  margin-left: 7px;
+}
+.stage-node .stage-duration {
+  height: 18px;
+}
+.stage-pipeline {
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+}
+.stage-ticks > .stage-tick-active {
+  animation: blip 1.4s ease-in-out infinite;
+}
+.status-chip-dot {
+  flex: 0 0 5px;
+  width: 5px;
+}
+.step-picker-combo {
+  border-inline: 1px solid var(--hairline);
+}
+.step-picker-grid {
+  max-height: 224px;
+}
+.step-picker-input {
+  padding: 0 4px 0 7px;
+  width: 58px;
+}
+.step-picker-popover {
+  top: calc(100% + 6px);
+  width: min(320px, calc(100vw - 32px));
+  z-index: 60;
+}
+.storage-checker-strict {
+  align-self: center;
+  padding-top: 14px;
+}
+.storage-command-code {
+  padding: 4px 6px 4px 10px;
+}
+.storage-kv > div {
+  grid-template-columns: 128px minmax(0, 1fr);
+}
+.system-health {
+  padding: 6px 6px 8px;
+}
+.table-toolbar {
+  min-height: var(--topbar);
+  padding: 10px 12px;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.table-footer {
+  min-height: var(--nav-row);
+  padding-block: 8px;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.table-totals-row td {
+  border-top: 1px solid var(--border-strong);
+}
+.tabs .tab-active {
+  border-bottom-color: var(--accent);
+}
+.tabs button {
+  padding: 0 11px;
+}
+.timeline-body {
+  padding: 9px 0 10px 12px;
+}
+.timeline-list {
+  padding: 6px 0 10px;
+}
+.timeline-list li {
+  grid-template-columns: 108px 22px minmax(0, 1fr);
+}
+.timeline-list time {
+  padding: 9px 0;
+}
+.timeline-list li:last-child .timeline-rail::before {
+  bottom: auto;
+  height: 13px;
+}
+.topbar {
+  gap: var(--space-3);
+  isolation: isolate;
+  padding: 0 var(--space-4) 0 var(--space-5);
+  z-index: 20;
+}
+.topology-region {
+  padding: 12px 14px 13px;
+}
+.topology-regions {
+  grid-template-columns: repeat(3, minmax(min(240px, 100%), 1fr));
+}
+.tracking-banner {
+  border: 1px solid var(--amber);
+}
+.tracking-item-list button[aria-pressed="true"] {
+  border-color: var(--amber);
+}
+.tracking-live-state::before {
+  border: 1.5px solid var(--text-soft);
+}
+.tracking-page-indicator {
+  min-width: 44px;
+}
+.tracking-toolbar output {
+  min-width: 4ch;
+}
+.u-select {
+  border-inline: 1px solid var(--accent-line);
+}
+.usage-bar-cell {
+  min-width: 156px;
+}
+.histogram-key-item-active {
+  background: var(--accent-soft);
+}
+.nav-item-active {
+  background: var(--accent-soft);
+}
+.status-chip-active {
+  background: var(--accent-soft);
+}
+:is(.histogram-key-item-active, .nav-item-active, .status-chip-active):hover {
+  background: var(--accent-soft);
+}
+.status-badge-chip {
+  background: var(--status-soft, var(--surface-muted));
+  height: 21px;
+}
+.avatar,
+.eval-step-badge,
+.icon-button-small,
+.step-picker-quick,
+.tracking-inspect-btn {
+  height: 22px;
+}
+.button-secondary,
+.collab-vis-private,
+.completion-card-expanded,
+.run-tag-overflow {
+  border-color: var(--border-strong);
+}
+.icon-button {
+  flex: 0 0 var(--control);
+  width: var(--control);
+}
+.collab-vis-team,
+.experiment-kind-experiment,
+.log-level-info,
+.reclaim-badge-waiting,
+.tier-borrow-admin,
+.wf-vis-shared {
+  background: var(--blue-soft);
+  border-color: var(--blue-line);
+  color: var(--blue);
+}
+.icon-button-bordered,
+.log-level-debug {
+  border-color: var(--border);
+}
+.completion-prompt-clamped,
+.completion-prompt-full {
+  border: 1px solid var(--hairline);
+  padding: 8px 10px;
+}
+.charts-toolbar,
+.error-card-raw,
+.log-toolbar,
+.quota-toolbar,
+.tracking-table-controls,
+.completion-groups button,
+.data-table.tracking-table td {
+  padding: 8px 10px;
+}
+.log-toolbar,
+.quota-toolbar,
+.collab-notes-panel .panel-header,
+.data-table.tracking-table td {
+  height: auto;
+}
+.completion-response,
+.system-health small,
+.completion-groups .completion-group-snippet,
+.experiments-feed-sidebar .panel-header p,
+[aria-label="Connect an agent"] .panel-header p,
+.data-table.tracking-table td.tracking-cell-long {
+  white-space: normal;
+}
+.dock-picker-popover,
+.timeline-panel,
+.completion-card-body.completion-response,
+[aria-label="Why cost is not reported"] .panel-note,
+.data-table.tracking-table td {
+  max-width: none;
+}
+.data-table.tracking-table td.tracking-cell-medium {
+  max-width: 300px;
+  min-width: 160px;
+  white-space: normal;
+}
+.run-kv dd,
+.data-table .numeric,
+.data-table .align-right,
+.data-table :is(td.numeric, th.numeric),
+:is(.audit-table td, .audit-table th):last-child,
+.data-table.tracking-table td.tracking-cell-numeric {
+  text-align: right;
+}
+:is(.experiments-feed-sidebar, [aria-label="Connect an agent"]) .panel-header {
+  height: auto;
+  padding: 10px 12px;
+}
+.charts-search-field,
+.tracking-table-search,
+.log-toolbar .log-search-field {
+  width: min(300px, 100%);
+}
+.completion-groups,
+.log-line {
+  display: grid;
+}
+.error-card-info,
+.reclaim-banner-waiting {
+  border-color: var(--blue-line);
+}
+.fleet-init-body .field label span {
+  align-items: center;
+  display: inline-flex;
+}
+.policy-select-field select {
+  min-width: 108px;
+  padding: 0 24px 0 8px;
+}
+.advantage-bar,
+.audit-table th:last-child {
+  width: 84px;
+}
+.eval-bench-card-selected,
+.eval-flow-node-ready,
+.reclaim-badge-ready,
+.reclaim-banner-ready,
+.wf-vis-team {
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+.badge-tag-ok,
+.completion-adv-pos,
+.eval-check-dot-active,
+.log-level-prog,
+.parsed-exit-ok,
+.parsed-reward-pos,
+.reclaim-policy-requeue,
+.storage-check-allowed,
+.wf-health-pill-ok,
+.wf-pill-hook,
+.eval-flow-node-ready .eval-flow-num,
+.reclaim-policy-inline.reclaim-policy-requeue {
+  border-color: var(--ok-line);
+}
+.tracking-live-active::before {
+  border-color: var(--ok);
+}
+.policy-select-field.policy-select-ban {
+  border-color: var(--red-line);
+}
+.fleet-init-warning ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.fleet-init-yaml ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+.collab-live-run-card {
+  border-left: 2px solid var(--ok);
+}
+.log-level-empty {
+  padding-left: 16px;
+}
+.dock-thinking > p,
+.dock-tool-detail p,
+.log-line code {
+  white-space: pre-wrap;
+}
+.dock-tool-row-failed {
+  border-color: var(--red-soft);
+}
+.experiment-card-experiment {
+  border-top: 2px solid var(--blue);
+}
+.experiment-card-speedrun {
+  border-top: 2px solid var(--amber);
+}
+.parsed-problem-section {
+  border-left: 3px solid var(--accent);
+}
+.wf-node-card,
+.field :is(input, select),
+.policy-ban-banner-tip code {
+  border: 1px solid var(--border-strong);
+}
+.cell-card {
+  border: 0;
+}
+.data-table td,
+.field :is(input, select) {
+  height: var(--row);
+}
+.data-table td {
+  max-width: 280px;
+  padding: var(--space-1) var(--space-3);
+}
+.activity-row,
+.data-table td,
+.wf-stage-popover button {
+  border-bottom: 1px solid var(--hairline);
+}
+.field input {
+  width: 100%;
+}
+.data-table th {
+  height: 34px;
+  color: var(--text-3);
+  font-size: var(--fs-1);
+  font-weight: var(--fw-medium);
+  border-bottom: 1px solid var(--border-default);
+}
+.data-table .sortable-th-btn {
+  gap: 6px;
+  min-height: 32px;
+  font: inherit;
+  vertical-align: middle;
+}
+.table-footer,
+.wf-modal-tab,
+.data-table th,
+.modal-footer .button {
+  padding: 0 12px;
+}
+.completion-matrix-table {
+  min-width: 680px;
+}
+.dock-card,
+.dock-history-item-active,
+.parsed-tool-call {
+  border-left: 2px solid var(--accent);
+}
+.parsed-tool-resp-toggle {
+  padding: 0;
+}
+.parsed-tool-response {
+  border-left: 2px solid var(--blue);
+}
+.completion-stats,
+:is(.inf-fleet-row, .wf-aux-row):first-child {
+  border-top: 0;
+}
+.completion-stats {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.dock-history-confirm,
+.dock-history-open,
+.dock-history-rename,
+.nav-label {
+  padding: 6px;
+}
+.eval-settings-bar,
+.rollout-pagination {
+  padding-top: 10px;
+}
+.eval-settings-label,
+.log-rank-select select {
+  min-width: 112px;
+}
+.allocation-grid,
+.inf-grid-4,
+.metric-grid-four,
+.step-picker-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.collab-form-row-three,
+.completion-signal,
+.episode-grid,
+.inf-grid-3,
+.inf-specs-grid,
+.run-chart-grid-dense {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.run-chart-group-noisy {
+  border-color: var(--hairline);
+}
+.status-unknown,
+.unknown-value,
+[aria-label="Zones with no measurable free balance"] tbody td:nth-child(5) {
+  border-bottom: 1px dashed var(--accent-line);
+}
+.toast-error,
+.button-danger-outline:hover:not(:disabled) {
+  border-color: var(--red);
+}
+.preset-grid,
+.timeline-list li,
+.detail-section > .progress-wrap {
+  padding: 0 14px;
+}
+.button-primary {
+  border-color: var(--accent-fill);
+}
+.button-primary:hover {
+  background: var(--accent-fill-hover);
+  border-color: var(--accent-fill-hover);
+}
+.md-hr {
+  border-top: 1px solid var(--border);
+}
+.runs-table {
+  min-width: 920px;
+}
+.page-content:has(.workloads-page, .runs-table) {
+  max-width: 1800px;
+  padding-bottom: 24px;
+}
+.workloads-page .status-chip {
+  font-size: var(--text-sm);
+  padding-inline: 10px;
+  gap: 7px;
+  border-color: transparent;
+}
+.workloads-page .status-chip-active {
+  background: var(--selection);
+  border-color: var(--accent-line);
+}
+.workload-results .table-toolbar {
+  padding: 12px 16px;
+}
+.workload-results .search-field {
+  flex: 1 1 210px;
+  max-width: 380px;
+}
+.compact-sort {
+  display: none;
+}
+.workload-results .table-scroll {
+  max-height: max(380px, calc(100dvh - var(--topbar) - 260px));
+  overflow: auto;
+}
+.workloads-table {
+  min-width: 0;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.workloads-table th:first-child {
+  width: 34%;
+}
+.workloads-table th:nth-child(2) {
+  width: 24%;
+}
+.workloads-table th:nth-child(3) {
+  width: 118px;
+}
+.workloads-table th:nth-child(4) {
+  width: 18%;
+}
+.workloads-table th:last-child {
+  width: 142px;
+}
+.workloads-table:has(th:nth-child(6)) th:first-child {
+  width: 23%;
+}
+.workloads-table:has(th:nth-child(6)) th:nth-child(2) {
+  width: 17%;
+}
+.workloads-table:has(th:nth-child(6)) th:nth-child(4) {
+  width: 15%;
+}
+.workloads-table :is(td, th):first-child {
+  padding-left: 16px;
+}
+.workloads-table :is(td, th):last-child {
+  padding-right: 16px;
+  text-align: right;
+}
+.workloads-table tbody td {
+  padding-block: 8px;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.workloads-table .table-primary-link {
+  display: block;
+  max-width: 100%;
+  text-wrap: pretty;
+  line-height: 1.4;
+  text-align: left;
+  font-size: var(--text-sm);
+}
+.workloads-table .table-primary-link strong,
+.workloads-table .resource-cell :is(strong, small) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.workload-meta,
+.workload-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-2xs);
+  color: var(--text-faint);
+}
+.workload-id {
+  font-family: var(--mono);
+  padding: 0;
+  min-height: 22px;
+  color: var(--text-muted);
+}
+.workload-reason {
+  display: block;
+  max-width: 100%;
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+}
+.workloads-table :is(.table-progress, .budget-cell, .budget-figure) {
+  width: 100%;
+  min-width: 0;
+  max-width: 150px;
+  flex-wrap: wrap;
+}
+.workloads-table .reclaim-badge,
+.workloads-table .policy-ban-badge {
+  white-space: normal;
+  max-width: 100%;
+}
+@container (max-width: 1150px) {
+  .workloads-table :is(th, td) {
+    padding-inline: 8px;
+  }
+  .workloads-table:has(th:nth-child(8)) th:first-child {
+    width: 21%;
+  }
+  .workloads-table:has(th:nth-child(8)) th:nth-child(2) {
+    width: 16%;
+  }
+  .workloads-table th:nth-child(3) {
+    width: 90px;
+  }
+  .workloads-table th:last-child {
+    width: 120px;
+  }
+}
+.runs-select-all {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.runs-select-all span {
+  display: none;
+}
+@container (max-width: 980px) {
+  .workload-results .table-scroll {
+    max-height: none;
+  }
+  :is(.responsive-table, .workloads-table, .research-table, .runs-table),
+  :is(.responsive-table, .workloads-table, .research-table, .runs-table) :is(tbody, tfoot) {
+    min-width: 0;
+    display: block;
+  }
+  :is(.responsive-table, .workloads-table, .research-table) thead {
+    display: none;
+  }
+  .compact-sort {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  .compact-sort .select-field {
+    min-width: 0;
+  }
+  .compact-sort select {
+    min-width: 0;
+    width: 100%;
+  }
+  :is(.responsive-table, .workloads-table, .research-table, .runs-table) :is(tbody, tfoot) tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+    gap: 12px;
+    padding: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  :is(.responsive-table, .workloads-table, .research-table, .runs-table) :is(tbody, tfoot) tr:last-child {
+    border-bottom: 0;
+  }
+  :is(.responsive-table, .workloads-table, .research-table, .runs-table) :is(tbody, tfoot) tr td:nth-child(n) {
+    height: auto;
+    width: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding: 0;
+    max-width: none;
+    min-width: 0;
+    text-align: left;
+    border: 0;
+  }
+  :is(.responsive-table, .workloads-table, .research-table) tbody td:first-child {
+    grid-column: 1/-1;
+  }
+  .runs-table thead,
+  .runs-table thead tr,
+  .runs-table .runs-select-col {
+    display: block;
+    width: auto;
+  }
+  .runs-table thead .runs-select-col {
+    height: auto;
+    padding: 12px 16px;
+  }
+  .runs-table :is(tbody, tfoot) tr td:nth-child(1) {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .runs-table :is(tbody, tfoot) tr td:nth-child(2) {
+    grid-column: 1;
+    grid-row: 1;
+    margin-left: 28px;
+  }
+  .runs-table :is(tbody, tfoot) tr td:nth-child(3) {
+    grid-column: 1/-1;
+  }
+  .runs-table .run-name,
+  .runs-table .run-id,
+  .runs-table .collab-exp-chip {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .runs-table :is(tbody, tfoot) tr td:nth-child(1) {
+    width: 20px;
+  }
+  .research-table .run-id {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .table-scroll > .compact-sort {
+    padding: 10px 16px;
+  }
+  .responsive-table :is(tbody, tfoot) td:first-child {
+    grid-column: 1/-1;
+    font-weight: 600;
+  }
+  .responsive-table :is(td[colspan], td:has(button, select)) {
+    grid-column: 1/-1;
+  }
+  .responsive-table :is(td, td > *) {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+}
+@container (max-width: 600px) {
+  .workloads-page .status-chip {
+    padding-inline: 7px;
+    font-size: var(--text-xs);
+    gap: 5px;
+  }
+  .workload-results .table-toolbar {
+    align-items: stretch;
+    flex-direction: column;
+    padding: 12px;
+  }
+  .workload-results .filter-group > .select-field select {
+    width: 100%;
+    min-width: 0;
+  }
+  :is(.workloads-table, .research-table, .runs-table) tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 14px;
+  }
+}
+.compare-diff-pill,
+.md code,
+.sidebar-collapsed .brand-row {
+  padding: 0 4px;
+}
+.sidebar-collapsed {
+  width: var(--rail-width-collapsed);
+}
+.log-stderr {
+  border-left: 2px solid var(--red-line);
+  padding-left: 12px;
+}
+.modal-narrow {
+  width: min(480px, 100%);
+}
+.parsed-thinking {
+  border-left: 2px solid var(--violet);
+}
+.research-table :is(td, th) {
+  padding: 12px 16px;
+  white-space: nowrap;
+}
+.research-table :is(td, th):first-child {
+  width: 38%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tabs button {
+  border-bottom: 2px solid transparent;
+  height: 31px;
+}
+.tracking-toolbar select {
+  border: 1px solid var(--border);
+}
+.button-danger-outline,
+.completion-adv-neg,
+.detail-wait-banner-bad,
+.error-card-danger,
+.inf-button-danger-quiet,
+.log-level-error,
+.parsed-exit-err,
+.parsed-reward-neg,
+.parsed-sentinel-error,
+.reclaim-badge-urgent,
+.reclaim-banner-urgent,
+.storage-check-blocked,
+.wf-health-pill-error {
+  border-color: var(--red-line);
+}
+.collab-pin-active,
+.collab-vis-shared,
+.error-card-warning,
+.experiment-kind-speedrun,
+.log-level-warn,
+.reclaim-policy-stop,
+.tier-borrow-borrow,
+.wf-health-pill-warn,
+.wf-pill-flow,
+[aria-label="Why cost is not reported"] {
+  border-color: var(--amber-line);
+}
+@media (max-width: 900px) {
+  .sidebar {
+    visibility: hidden;
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+    width: var(--rail-width);
+  }
+  html {
+    scroll-padding-top: 60px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

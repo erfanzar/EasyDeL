@@ -43,9 +43,9 @@ const grantKeyOf = (g: T.DurableRoleGrant) =>
 type FieldSpec<K extends string> = readonly [K, string, string, string?, string?];
 const HOOK_FIELDS: ReadonlyArray<FieldSpec<"url" | "secret" | "entities" | "actions">> = [
   ["url", "Endpoint URL", "Webhook URL", "https://hooks.example.org/eyvan", "url"],
-  ["secret", "Signing secret (≥ 16 chars)", "Webhook signing secret", "min 16 characters", "password"],
-  ["entities", "Entity types (optional CSV)", "Webhook entity types", "workload, budget"],
-  ["actions", "Actions (optional CSV)", "Webhook actions", "workload.failed"],
+  ["secret", "Signing secret", "Webhook signing secret", "At least 16 characters", "password"],
+  ["entities", "Entity types", "Webhook entity types", "Optional, e.g. workload, budget"],
+  ["actions", "Actions", "Webhook actions", "Optional, e.g. workload.failed"],
 ];
 const PROJ_FIELDS: ReadonlyArray<FieldSpec<"id" | "display" | "owner">> = [
   ["id", "New project ID", "New project ID", "e.g. evals"],
@@ -56,11 +56,7 @@ const PROJECT_COLUMNS = S.cols<T.ProjectRecord>([
   ["id", "Project ID", (p) => p.id, "monospace"],
   ["name", "Display name", (p) => p.display_name || p.id],
   ["owner", "Owner", (p) => p.owner],
-  [
-    "status",
-    "Status",
-    (p) => S.badge(p.enabled ? "enabled" : "disabled", p.enabled ? "healthy" : "expired", false, false),
-  ],
+  ["status", "Status", (p) => (p.enabled ? "Enabled" : "Disabled")],
 ]);
 
 const renderFields = <O extends Record<string, string>>(
@@ -251,7 +247,7 @@ export function GovernanceSettingsCard({
     () =>
       S.cols<T.DurableRoleGrant>([
         ["subject", "Subject", (g) => g.subject, "monospace"],
-        ["role", "Role", (g) => S.badge(g.grant.role, undefined, false, false)],
+        ["role", "Role", (g) => g.grant.role, "monospace"],
         [
           "scope",
           "Scope",
@@ -292,7 +288,7 @@ export function GovernanceSettingsCard({
           title="Webhooks"
           subtitle={
             <>
-              Signed lifecycle event deliveries for{" "}
+              Signed lifecycle events sent for{" "}
               <span className="monospace">
                 {defaultOrg}/{defaultProject}
               </span>
@@ -308,13 +304,11 @@ export function GovernanceSettingsCard({
                 <p className="panel-note">No webhook subscriptions configured for this project.</p>
               )}
           {client.createWebhook && (
-            <form className="governance-inline-form" onSubmit={(e) => void onCreateWebhook(e)}>
+            <form className="governance-inline-form form-stack" onSubmit={(e) => void onCreateWebhook(e)}>
               {S.subhead(Ic.Plus, "Add webhook subscription", 12)}
               <S.FormError error={hookAction.error} pad />
-              <div className="governance-form-grid">
-                {renderFields(HOOK_FIELDS, hookForm, patchHook, hookAction.busy)}
-              </div>
-              <div className="governance-form-actions">{S.submitBtn("Add webhook", hookAction.busy, "Adding…")}</div>
+              {renderFields(HOOK_FIELDS, hookForm, patchHook, hookAction.busy)}
+              <div className="form-actions">{S.submitBtn("Add webhook", hookAction.busy, "Adding…")}</div>
             </form>
           )}
         </S.RegionPanel>
@@ -324,10 +318,10 @@ export function GovernanceSettingsCard({
         <S.RegionPanel
           ariaLabel="Projects and role grants"
           icon={S.ico(Ic.KeyRound, 16)}
-          title="Projects & role grants"
+          title="Projects and role grants"
           subtitle={
             <>
-              Tenancy projects and durable RBAC grants in organization <span className="monospace">{defaultOrg}</span>
+              Projects and lasting role grants in organization <span className="monospace">{defaultOrg}</span>
             </>
           }
         >
@@ -337,14 +331,16 @@ export function GovernanceSettingsCard({
               <S.FormError error={projectsRes.errorMessage} pad />
               {projects.length > 0 && S.table(projects, PROJECT_COLUMNS, (p) => `${p.org_id}/${p.id}`)}
               {client.registerProject && (
-                <form className="governance-compact-row" onSubmit={(e) => void onRegisterProject(e)}>
+                <form className="governance-form form-stack" onSubmit={(e) => void onRegisterProject(e)}>
                   {projAction.error && (
                     <div className="form-error governance-row-error" role="alert">
                       {projAction.error}
                     </div>
                   )}
                   {renderFields(PROJ_FIELDS, projForm, patchProj, projAction.busy)}
-                  {S.submitBtn("Register project", projAction.busy, "Saving…", "secondary")}
+                  <div className="form-actions">
+                    {S.submitBtn("Register project", projAction.busy, "Saving…", "secondary")}
+                  </div>
                 </form>
               )}
             </div>
@@ -356,7 +352,7 @@ export function GovernanceSettingsCard({
               <S.FormError error={grantsRes.errorMessage} pad />
               {grants.length > 0 && S.table(grants, grantColumns, grantKeyOf)}
               {client.issueRoleGrant && (
-                <form className="governance-compact-row" onSubmit={(e) => void onIssueGrant(e)}>
+                <form className="governance-form form-stack" onSubmit={(e) => void onIssueGrant(e)}>
                   {grantAction.error && (
                     <div className="form-error governance-row-error" role="alert">
                       {grantAction.error}
@@ -383,7 +379,9 @@ export function GovernanceSettingsCard({
                     patchGrant,
                     grantAction.busy,
                   )}
-                  {S.submitBtn("Grant role", grantAction.busy, "Granting…", "secondary")}
+                  <div className="form-actions">
+                    {S.submitBtn("Grant role", grantAction.busy, "Granting…", "secondary")}
+                  </div>
                 </form>
               )}
             </div>

@@ -254,10 +254,10 @@ export function TeamNotesPanel({
                 return (
                   <li key={note.id} className="collab-note-item">
                     <div className="collab-note-meta">
-                      <span className="collab-owner-pill">{note.author}</span>
+                      <span className="collab-note-author">{note.author}</span>
                       <time dateTime={note.created_at}>{formatDateTime(note.created_at)}</time>
                       {(note.metric_ref || note.step_ref !== null) && (
-                        <span className="collab-metric-ref-badge monospace">
+                        <span className="collab-note-ref monospace">
                           {note.metric_ref ?? "step"}
                           {note.step_ref !== null ? ` @ ${note.step_ref.toLocaleString()}` : ""}
                         </span>

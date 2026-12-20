@@ -114,9 +114,40 @@ export function formatAcceleratorRequest(
   replicas: number,
 ): string {
   if (!accelerator) return chips ? `${chips} chips` : "None";
-  const slices = replicas > 1 ? `${replicas} x ${accelerator}` : accelerator;
-  return chips ? `${slices} · ${chips} chips` : slices;
+  // `chips` is per replica (the client multiplies it by replicas for pending totals), so a
+  // multi-replica label states the total explicitly rather than leaving the reader to guess.
+  if (replicas > 1)
+    return chips ? `${replicas} × ${accelerator} (${chips * replicas} chips total)` : `${replicas} × ${accelerator}`;
+  return chips ? `${accelerator} (${chips} chips)` : accelerator;
 }
+
+/** Upper bound the control plane accepts for eval `max_tokens` (eyvan/server/api/workflow_routes.py). */
+export const MAX_TOKENS_LIMIT = 2_097_152;
+
+export type TokenCountParse = { ok: true; value: number | null } | { ok: false; error: string };
+
+/**
+ * Parse a token budget typed by a person. Empty means "Auto" (null). Accepts plain integers with
+ * optional thousands separators ("40000", "40,000") and k/M shorthand in either case, using the
+ * binary multipliers context sizes are named by (32k = 32,768; 1M = 1,048,576).
+ */
+export function parseTokenCount(raw: string, max = MAX_TOKENS_LIMIT): TokenCountParse {
+  const s = raw.trim().replace(/[,_\s]/g, "");
+  if (!s) return { ok: true, value: null };
+  const bad = { ok: false as const, error: "Enter a whole number, like 32768 or 32k." };
+  const m = /^(\d+(?:\.\d+)?)([kKmM]?)$/.exec(s);
+  if (!m) return bad;
+  const [, num, unit] = m;
+  if (!unit && num.includes(".")) return bad;
+  const scale = unit.toLowerCase() === "k" ? 1024 : unit.toLowerCase() === "m" ? 1_048_576 : 1;
+  const value = Math.round(Number(num) * scale);
+  if (!Number.isFinite(value)) return bad;
+  if (value < 1) return { ok: false, error: "Use at least 1 token." };
+  if (value > max) return { ok: false, error: `Use 2M (${max.toLocaleString("en-US")}) tokens or fewer.` };
+  return { ok: true, value };
+}
+
+export const formatTokenCount = (n: number) => n.toLocaleString("en-US");
 
 export const parseCsv = (raw: string): string[] =>
   raw

@@ -351,7 +351,11 @@ export function ResearchPlanCard({
         <ResearchStateBadge state={current.state} />
       </div>
       <span className="dock-card-meta">
-        research plan · {U.plural(current.jobs_planned, "job")} · {current.org_id}/{current.project_id}
+        <span>Research plan</span>
+        <span>{U.plural(current.jobs_planned, "job")}</span>
+        <span className="monospace">
+          {current.org_id}/{current.project_id}
+        </span>
       </span>
       {unknown && (
         <p className="research-stale" role="status">
@@ -364,11 +368,11 @@ export function ResearchPlanCard({
           ["Budget", budgetSummary(current.budget), undefined, undefined, "plan-budget"],
           [
             "Iterates",
-            current.iterate ? "yes — may plan further rounds within the budget" : "no — runs only these jobs",
+            current.iterate ? "yes - may plan further rounds within the budget" : "no - runs only these jobs",
           ],
           current.state !== "proposed" && [
             "Progress",
-            `${current.spent.jobs_submitted} / ${current.budget.max_jobs} jobs · ${formatChipHours(current.spent.chip_hours)} · round ${current.current_round}`,
+            `${current.spent.jobs_submitted} of ${current.budget.max_jobs} jobs, ${formatChipHours(current.spent.chip_hours)}, round ${current.current_round}`,
           ],
           current.stop_reason ? [stopReasonLabel(current.state), current.stop_reason] : null,
         ],

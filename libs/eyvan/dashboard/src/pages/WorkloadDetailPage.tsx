@@ -27,7 +27,7 @@ import { PersonalWatches, type WatchAccess } from "./PersonalWatches";
 type DetailTab = "overview" | "timeline" | "logs" | "alerts";
 type ActionKind = "cancel" | "checkpoint" | "retry" | "kick";
 type ActionBtn = readonly [string, Icon.LucideIcon, string, () => void, string?];
-type CardSpec = readonly [Icon.LucideIcon, string, string, ReactNode, string?];
+type CardSpec = readonly [string, string, ReactNode, boolean?];
 
 const PIPES: ReadonlyArray<readonly [PipelineVariant, string, string]> = [
   ["rail", "Rail", "Stage rail - status forward"],
@@ -147,7 +147,7 @@ function renderSpend(spend: T.WorkloadSpend | null, error: string | null) {
     ? measured.map(([n, v]) => `${v.toFixed(1)} ${n.toUpperCase()}-hours`).join(", ")
     : "no accelerator hours settled";
   const cost = !spend.priced
-    ? "Unknown — no pool this run used declares a unit price"
+    ? "Unknown - no pool this run used declares a unit price"
     : spend.settled === 0 && spend.reserved > 0
       ? `${formatSpend(spend.reserved)} reserved (active lease)`
       : formatSpend(spend.settled);
@@ -164,7 +164,7 @@ function renderSpend(spend: T.WorkloadSpend | null, error: string | null) {
       spend.reserved > 0 && ["Reserved", `${formatSpend(spend.reserved)} still held by unsettled leases`],
       [
         "On demand",
-        alt === undefined ? `Unknown — ${spend.onDemandSource}` : `${formatSpend(alt)} (${spend.onDemandSource})`,
+        alt === undefined ? `Unknown - ${spend.onDemandSource}` : `${formatSpend(alt)} (${spend.onDemandSource})`,
       ],
       Boolean(saved) && ["Saved", saved],
       Boolean(cap) && ["Capacity", cap],
@@ -269,11 +269,13 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
     ],
     canOperate && w.status === "failed" && ["Retry", Icon.RefreshCw, "button-primary", () => onAction("retry")],
     canOperate && active && ["Checkpoint", Icon.HardDrive, "button-primary", () => onAction("checkpoint")],
+  ];
+  const dangerActions: Array<ActionBtn | false> = [
     canOperate &&
       active && [
         "Kick",
         Icon.Zap,
-        "button-secondary",
+        "button-secondary button-danger-outline",
         () => setPendingAction("kick"),
         "Interrupt this attempt and let the job reschedule elsewhere",
       ],
@@ -297,7 +299,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
     ["Priority", w.priority],
     ["Submitted", formatDateTime(w.submittedAt)],
     ["Placement", w.cell ?? (isTerminal ? "Released" : "Pending"), true],
-    ["Progress", w.progress === undefined ? "—" : `${w.progress}%`],
+    ["Progress", w.progress === undefined ? "-" : `${w.progress}%`],
     ["Capacity lease", w.leaseId ?? "None held", true],
   ];
   const explainItems: S.KvRow[] = exp
@@ -355,15 +357,8 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
   );
 
   const cards: Array<CardSpec | false> = [
-    [
-      Icon.Server,
-      "Admission envelope",
-      "What this shape occupies on a cell",
-      S.kvList(admissionItems, "definition-grid"),
-      "detail-facts",
-    ],
+    ["Admission envelope", "What this shape occupies on a cell", S.kvList(admissionItems, "definition-grid"), true],
     !isTerminal && [
-      Icon.Server,
       "Placement verdict",
       "Why the scheduler did or did not place this",
       expErr
@@ -371,17 +366,15 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         : exp
           ? S.kvList(explainItems, "definition-grid")
           : S.note("Asking the scheduler…"),
-      "detail-facts",
+      true,
     ],
     [
-      Icon.WalletCards,
       "What this run cost",
       "Measured hours, and the on-demand alternative",
       renderSpend(spend, spendErr),
-      budgetTracked ? "detail-section" : "detail-facts",
+      !budgetTracked,
     ],
     budgetTracked && [
-      Icon.WalletCards,
       "Budget",
       "Workload-level spend guardrail",
       <>
@@ -397,31 +390,27 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
       </>,
     ],
     [
-      Icon.Database,
       "Allocation",
       "Committed hosts and failure domains",
       w.allocation.length === 0 ? (
         <p className="panel-note">No hosts currently allocated.</p>
       ) : (
-        <div className="allocation-grid">
+        <ul className="detail-hosts">
           {w.allocation.map((a, i) => (
-            <div className="allocation-item" key={`${a.host}-${i}`}>
-              <span className={`allocation-state allocation-${a.state}`} aria-hidden="true" />
-              <span>
-                <strong title={a.host}>{a.host}</strong>
-                <small>
-                  {a.rack} · {a.resource}
-                </small>
-                {S.badge(a.state, ALLOC_TONE[a.state as keyof typeof ALLOC_TONE] ?? "revoking", false, false)}
-              </span>
-            </div>
+            <li key={`${a.host}-${i}`}>
+              <strong className="monospace" title={a.host}>
+                {a.host}
+              </strong>
+              <span>{a.rack}</span>
+              <span>{a.resource}</span>
+              {S.badge(a.state, ALLOC_TONE[a.state as keyof typeof ALLOC_TONE] ?? "revoking", false, false)}
+            </li>
           ))}
-        </div>
+        </ul>
       ),
-      "allocation-section",
+      true,
     ],
     [
-      Icon.Code2,
       "Runtime",
       "Entrypoint and durable state",
       <>
@@ -431,7 +420,7 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         </div>
         {S.kvList(runtimeItems, "runtime-list")}
       </>,
-      "runtime-section",
+      true,
     ],
   ];
 
@@ -477,17 +466,30 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
             <p className="inline-meta-row">
               <span className="monospace">{w.id}</span>
               {copyBtn("id")}
-              <span>
-                · {w.project} · submitted by {w.user}
-              </span>
+              <span>Project {w.project}</span>
+              <span>Submitted by {w.user}</span>
             </p>
           </div>
         </div>
         {(canOperate || onOpenRun) && (
           <div className="detail-actions">
-            {actions.map(
-              (a) =>
-                a && S.btn(a[0], a[3], { v: "r", cls: `button ${a[2]}`, icon: a[1], size: 14, title: a[4], key: a[0] }),
+            {[actions, dangerActions].map((group, gi) =>
+              group.some(Boolean) ? (
+                <div key={gi} className={gi ? "detail-actions-danger" : "detail-actions-main"}>
+                  {group.map(
+                    (a) =>
+                      a &&
+                      S.btn(a[0], a[3], {
+                        v: "r",
+                        cls: `button ${a[2]}`,
+                        icon: a[1],
+                        size: 14,
+                        title: a[4],
+                        key: a[0],
+                      }),
+                  )}
+                </div>
+              ) : null,
             )}
           </div>
         )}
@@ -502,8 +504,9 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
             {wfMode && <span className="wf-pill wf-pill-model">{wfMode}</span>}
           </span>
           {onOpenWorkflow &&
-            S.uiBtn(null, "Inspect / Rerun Workflow →", () => onOpenWorkflow(wfId), "secondary", {
+            S.uiBtn(null, "Inspect or rerun workflow", () => onOpenWorkflow(wfId), "secondary", {
               cls: "wf-mini-btn",
+              after: Icon.ArrowRight,
             })}
         </div>
       )}
@@ -591,17 +594,21 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
       )}
 
       {activeTab === "overview" && (
-        <div className="detail-overview-grid">
+        <S.Panel className="detail-body" ariaLabel="Workload details">
           {cards.map((c) => {
             if (!c) return null;
-            const [Glyph, title, subtitle, body, cls = "detail-section"] = c;
+            const [title, subtitle, body, wide] = c;
             return (
-              <S.Panel key={title} className={cls} icon={S.ico(Glyph, 16)} title={title} subtitle={subtitle}>
+              <section key={title} className={S.cx("detail-block", wide && "detail-block-wide")}>
+                <header className="detail-block-head">
+                  <h3>{title}</h3>
+                  <p>{subtitle}</p>
+                </header>
                 {body}
-              </S.Panel>
+              </section>
             );
           })}
-        </div>
+        </S.Panel>
       )}
 
       {activeTab === "overview" && (

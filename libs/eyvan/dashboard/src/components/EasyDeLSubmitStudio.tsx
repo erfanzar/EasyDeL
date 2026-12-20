@@ -305,7 +305,7 @@ export function EasyDeLSubmitStudio({
       onWorkflowSaved?.(saved, launchedWorkload);
       onClose();
     } catch (err) {
-      setError(errorMessage(err, launchAfter ? "Save & Launch failed." : "Unable to save workflow."));
+      setError(errorMessage(err, launchAfter ? "Save and launch failed." : "Unable to save workflow."));
     } finally {
       setSubmitting(false);
     }
@@ -316,42 +316,13 @@ export function EasyDeLSubmitStudio({
     ...(st.previewData?.launcher_python
       ? [["python", <>{U.ico(Ic.Code2, 12)}run_easydel_workflow.py</>] as const]
       : []),
-    ["command", "Launch Command & Setup"],
+    ["command", "Launch command and setup"],
   ];
   const mInp = (key: Exclude<keyof typeof meta, "visibility">, label: string, aria: string, ph: string, cls?: string) =>
     U.inp(label, meta[key], (v) => patchMeta({ [key]: v }), { aria, ph, cls });
 
   return (
     <div className="wf-modal-studio-wrap">
-      <div className="wf-modal-template-picker" style={{ padding: "6px 18px 0" }}>
-        <select
-          aria-label="Load workflow or template"
-          defaultValue=""
-          onChange={(e) => {
-            const val = e.target.value;
-            e.target.value = "";
-            void loadTemplateOrWorkflow(val);
-          }}
-        >
-          <option value="">Load workflow / template…</option>
-          <optgroup label="Curated EasyDeL Templates">
-            {Object.values(catalog?.modes ?? BUILTIN_EASYDEL_CATALOG.modes).map((m) => (
-              <option key={m.id} value={`mode:${m.id}`}>
-                Template: {m.label}
-              </option>
-            ))}
-          </optgroup>
-          {savedWorkflows.length > 0 && (
-            <optgroup label="Saved Project Workflows">
-              {savedWorkflows.map((wf) => (
-                <option key={wf.id} value={`wf:${wf.id}`}>
-                  {wf.name} (v{wf.latest_version} · {wf.mode})
-                </option>
-              ))}
-            </optgroup>
-          )}
-        </select>
-      </div>
       <div className="modal-body wf-modal-body">
         <U.FormError error={error} />
         <EasyDeLWorkflowEditor
@@ -363,6 +334,37 @@ export function EasyDeLSubmitStudio({
           validateWorkflow={easydelBridge?.validate}
           previewLauncherPython={st.previewData?.launcher_python}
           onValidationChange={handleValidationChange}
+          actions={
+            <>
+              {savedWorkflows.length > 0 && (
+                <label className="wf-load-saved">
+                  <span className="sr-only">Load a saved workflow</span>
+                  <select
+                    aria-label="Load workflow or template"
+                    defaultValue=""
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      e.target.value = "";
+                      void loadTemplateOrWorkflow(val);
+                    }}
+                  >
+                    <option value="">Load saved workflow…</option>
+                    {savedWorkflows.map((wf) => (
+                      <option key={wf.id} value={`wf:${wf.id}`}>
+                        {wf.name} (v{wf.latest_version}, {wf.mode})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {U.btn("Preview generated files", () => void previewFiles(), {
+                v: "g",
+                icon: Ic.Eye,
+                size: 14,
+                dis: submitting,
+              })}
+            </>
+          }
         />
         {st.previewOpen && (
           <div ref={panelRef} tabIndex={-1} className="wf-preview-panel" data-testid="wf-generated-preview">
@@ -403,7 +405,7 @@ export function EasyDeLSubmitStudio({
                 {editingWorkflow
                   ? `Save revision v${editingWorkflow.workflow.latest_version + 1}`
                   : st.saveAndLaunch
-                    ? "Save workflow & launch"
+                    ? "Save workflow and launch"
                     : "Save workflow to library"}
               </strong>
               {U.btn(null, () => patch({ savePanelOpen: false }), {
@@ -414,21 +416,20 @@ export function EasyDeLSubmitStudio({
                 aria: "Close save form",
               })}
             </div>
-            <div className="form-grid form-grid-two">
+            <div className="form-col">
               {mInp("name", "Workflow name", "Workflow name", "qwen3-8b-muon-gspo")}
               {U.fieldSel(
                 "Visibility",
                 meta.visibility,
                 (v) => patchMeta({ visibility: v as T.WorkflowVisibility }),
                 VIS_CHOICES,
-                { aria: "Workflow visibility" },
+                { aria: "Workflow visibility", cls: "field field-short" },
               )}
               {mInp(
                 "description",
                 "Description",
                 "Workflow description",
                 "Custom Muon optimizer experiment on Qwen3-8B",
-                "field field-wide",
               )}
               {mInp("tags", "Tags (comma-separated)", "Workflow tags", "muon, gspo, qwen3")}
               {mInp("changeNote", "Change note", "Revision change note", "Initial config or what changed")}
@@ -438,44 +439,32 @@ export function EasyDeLSubmitStudio({
                   "Shared with (comma-separated usernames / subjects)",
                   "Workflow shared with",
                   "alice, bob",
-                  "field field-wide",
                 )}
             </div>
             <div className="wf-inline-actions">
               {U.btn("Cancel", () => patch({ savePanelOpen: false }), { dis: submitting })}
-              {U.pb(
-                st.saveAndLaunch ? "Confirm Save & Launch" : "Confirm Save",
-                () => void saveCommit(st.saveAndLaunch),
-                {
-                  icon: submitting ? Ic.LoaderCircle : st.saveAndLaunch ? Ic.Rocket : Ic.Save,
-                  iconCls: submitting ? "spin" : undefined,
-                  dis: submitting || !meta.name.trim(),
-                },
-              )}
+              {U.pb(st.saveAndLaunch ? "Save and launch" : "Save workflow", () => void saveCommit(st.saveAndLaunch), {
+                icon: submitting ? Ic.LoaderCircle : st.saveAndLaunch ? Ic.Rocket : Ic.Save,
+                iconCls: submitting ? "spin" : undefined,
+                dis: submitting || !meta.name.trim(),
+              })}
             </div>
           </div>
         )}
       </div>
       <div className="modal-footer wf-modal-footer">
-        <div className="wf-modal-footer-left">
-          {U.btn("Preview Generated Files", () => void previewFiles(), { icon: Ic.Eye, size: 14, dis: submitting })}
-        </div>
+        <div className="wf-modal-footer-left">{U.btn("Cancel", onClose, { v: "g", dis: submitting })}</div>
         <div className="wf-modal-footer-right">
-          {U.btn("Cancel", onClose, { dis: submitting })}
           {easydelBridge &&
-            U.btn("Save Workflow", () => patch({ saveAndLaunch: false, savePanelOpen: true, previewOpen: false }), {
-              icon: Ic.Save,
-              size: 14,
+            U.btn("Save workflow", () => patch({ saveAndLaunch: false, savePanelOpen: true, previewOpen: false }), {
               dis: submitting || !st.valid,
             })}
-          {U.btn("Launch Once", () => void launchOnce(), {
-            icon: Ic.Play,
-            size: 14,
+          {U.btn("Launch once", () => void launchOnce(), {
             dis: submitting || !st.valid || !hasOffers,
           })}
           {easydelBridge &&
-            U.pb("Save & Launch", () => patch({ saveAndLaunch: true, savePanelOpen: true, previewOpen: false }), {
-              icon: submitting ? Ic.LoaderCircle : Ic.Rocket,
+            U.pb("Save and launch", () => patch({ saveAndLaunch: true, savePanelOpen: true, previewOpen: false }), {
+              icon: submitting ? Ic.LoaderCircle : undefined,
               iconCls: submitting ? "spin" : undefined,
               dis: submitting || !st.valid,
             })}

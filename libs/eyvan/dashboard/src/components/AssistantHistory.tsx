@@ -54,12 +54,14 @@ export function AssistantHistory({
   revision,
   onOpen,
   onDeleted,
+  onRenamed,
 }: {
   client: AssistantHistoryClient;
   activeId: string | null;
   revision: number;
   onOpen: (id: string) => void;
   onDeleted: (id: string) => void;
+  onRenamed?: (id: string, title: string) => void;
 }) {
   const {
     data: conversations,
@@ -104,6 +106,7 @@ export function AssistantHistory({
         const saved = await client.renameAssistantConversation(id, title);
         setConversations((cur) => cur?.map((i) => (i.id === saved.id ? { ...i, ...saved } : i)));
         patch({ renaming: null });
+        onRenamed?.(saved.id, saved.title);
       },
       "The chat was not renamed",
     );

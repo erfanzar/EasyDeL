@@ -99,7 +99,7 @@ export function ErrorCard({
         )}
       </div>
 
-      {diagnostic.badges.length > 0 && (
+      {!compact && diagnostic.badges.length > 0 && (
         <div className="error-card-badges" aria-label="Error metadata">
           {diagnostic.badges.map((b) => (
             <span className="error-card-badge" key={`${b.label}:${b.value}`}>

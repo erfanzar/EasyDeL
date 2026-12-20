@@ -65,9 +65,8 @@ function ThinkingBlock({ text, truncated, defaultOpen }: { text: string; truncat
         <>
           {U.ico(Ic.Brain, 13, "parsed-icon-muted")}
           <span className="parsed-block-title">Thinking</span>
-          <span className="parsed-block-meta">
-            {U.plural(words, "word")} · {text.length.toLocaleString()} chars
-          </span>
+          <span className="parsed-block-meta">{U.plural(words, "word")}</span>
+          <span className="parsed-block-meta">{text.length.toLocaleString()} chars</span>
           {truncated && <span className="truncated-badge">truncated</span>}
           {!open && preview && <span className="parsed-block-preview">{preview}</span>}
         </>,
@@ -91,7 +90,7 @@ function ToolCallBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_ca
         <div className="parsed-tool-head-left">
           {U.ico(Ic.Wrench, 12, "parsed-icon-accent")}
           <span className="parsed-tool-name">{block.name}</span>
-          {block.callId && <span className="parsed-block-meta monospace">{block.callId}</span>}
+          {block.callId && <code className="parsed-block-meta parsed-call-id">{block.callId}</code>}
           {block.truncated && <span className="truncated-badge">truncated</span>}
         </div>
         {block.params.length === 1 && <U.CopyBtn text={block.params[0].value} label="Copy arg" />}
@@ -155,7 +154,7 @@ function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "too
             <span className="parsed-block-title">{block.toolName ? `${block.toolName} output` : "Tool output"}</span>
             {block.exitCode != null && (
               <span className={`parsed-exit-badge${block.exitCode === 0 ? " parsed-exit-ok" : " parsed-exit-err"}`}>
-                exit {block.exitCode}
+                Exit {block.exitCode}
               </span>
             )}
             <span className="parsed-block-meta">{U.plural(lines.length, "line")}</span>
@@ -240,7 +239,7 @@ function TurnCard({
         <span className="parsed-turn-head-left">
           {chev(open)}
           <strong className="parsed-turn-label">Turn {turn.turnIndex}</strong>
-          {turn.reward !== null && <span className={`parsed-turn-reward ${tone}`}>r={turn.reward}</span>}
+          {turn.reward !== null && <span className={`parsed-turn-reward ${tone}`}>Reward {turn.reward}</span>}
           {tools.length > 0 && (
             <span className="parsed-turn-tools">
               {tools.map((n, i) => (
@@ -250,7 +249,7 @@ function TurnCard({
               ))}
             </span>
           )}
-          {hasProse && <span className="parsed-final-chip">response</span>}
+          {hasProse && <span className="parsed-final-chip">Response</span>}
         </span>,
         () => setOpen((v) => !v),
         "parsed-turn-head",
@@ -343,8 +342,8 @@ function ContextMessagesDrawer({ messages }: { messages: ParsedMessage[] }) {
           {messages.map((msg, idx) => (
             <div key={`ctx-${idx}`} className={`parsed-context-msg parsed-role-${msg.role}`}>
               <div className="parsed-context-role">
-                {ROLE_LABELS[msg.role]}
-                {msg.name ? ` · ${msg.name}` : ""}
+                <span>{ROLE_LABELS[msg.role]}</span>
+                {msg.name && <code>{msg.name}</code>}
               </div>
               <ParsedBlocksList blocks={msg.blocks} showThinking={false} />
             </div>
@@ -386,14 +385,16 @@ export function ParsedPromptView({
     <div className="completion-prompt parsed-prompt-card">
       <div className="completion-prompt-head">
         <div className="parsed-prompt-title-row">
-          <span className="cell-index">
-            Prompt · {groupLabel} · {rawPrompt.length.toLocaleString()} chars
+          <span className="parsed-prompt-label">Prompt</span>
+          <span className="parsed-block-meta">
+            Group <code>{groupLabel}</code>
           </span>
+          <span className="parsed-block-meta">{rawPrompt.length.toLocaleString()} chars</span>
           {parsed.format !== "plain" && <span className="parsed-format-pill">{FORMAT_LABELS[parsed.format]}</span>}
           {parsed.tools.length > 0 && (
             <span className="parsed-format-pill">{U.plural(parsed.tools.length, "tool")}</span>
           )}
-          {parsed.opensThinking && <span className="parsed-format-pill">thinking prefill</span>}
+          {parsed.opensThinking && <span className="parsed-format-pill">Thinking prefill</span>}
         </div>
         <div className="completion-prompt-actions">
           {U.segmented(
@@ -430,16 +431,21 @@ export function ParsedPromptView({
                 sysOpen,
                 () => setSystemOpen((v) => !v),
                 <>
-                  <span className="parsed-block-title">System &amp; Tools</span>
-                  <span className="parsed-block-meta">
-                    {parsed.systemPrompt ? `${parsed.systemPrompt.length.toLocaleString()} chars` : "no instructions"}
-                    {parsed.tools.length > 0
-                      ? ` · ${parsed.tools
-                          .map((t) => t.name)
-                          .slice(0, 6)
-                          .join(", ")}${parsed.tools.length > 6 ? ` +${parsed.tools.length - 6}` : ""}`
-                      : ""}
+                  <span className="parsed-block-title">
+                    {parsed.tools.length > 0 ? "System prompt and tools" : "System prompt"}
                   </span>
+                  <span className="parsed-block-meta">
+                    {parsed.systemPrompt ? `${parsed.systemPrompt.length.toLocaleString()} chars` : "No instructions"}
+                  </span>
+                  {parsed.tools.length > 0 && (
+                    <span className="parsed-block-meta parsed-block-preview">
+                      {parsed.tools
+                        .map((t) => t.name)
+                        .slice(0, 6)
+                        .join(", ")}
+                      {parsed.tools.length > 6 ? ` and ${parsed.tools.length - 6} more` : ""}
+                    </span>
+                  )}
                 </>,
               )}
               {sysOpen && (
@@ -458,7 +464,8 @@ export function ParsedPromptView({
           <div className="parsed-problem-section">
             {parsed.format !== "plain" && (
               <div className="parsed-problem-header">
-                <span className="parsed-role-badge parsed-role-badge-user">Problem · User</span>
+                <span className="parsed-role-badge parsed-role-badge-user">User</span>
+                <span className="parsed-block-meta">Problem</span>
               </div>
             )}
             <div className={clampParsed ? "parsed-problem-content parsed-problem-clamped" : "parsed-problem-content"}>
@@ -471,7 +478,7 @@ export function ParsedPromptView({
       {answer !== null && (
         <div className="parsed-answer-box">
           <div className="parsed-answer-head">
-            <span className="cell-index">Expected answer</span>
+            <span className="parsed-prompt-label">Expected answer</span>
             <U.CopyBtn text={answer} label="Copy answer" />
           </div>
           <pre className="completion-answer">{answer}</pre>

@@ -3,8 +3,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import "../styles/evals-inference.css";
 import * as Ic from "lucide-react";
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 
 import { workloadStatus } from "../api/client";
 import { InferenceApproval, type InferenceApprovalAccess } from "../components/InferenceApproval";
@@ -17,7 +18,6 @@ import { WorkflowRerunDrawer } from "../components/WorkflowRerunDrawer";
 import { formatDateTime } from "../lib/format";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
-import { WorkflowVisibilityPill } from "./WorkflowsPage";
 
 export interface AttachEvalsTarget {
   inferenceWorkflowId?: string;
@@ -63,7 +63,6 @@ export interface ServeConfigSummary {
 }
 
 const ACTIVE_STATES = new Set(["running", "provisioning", "planning", "queued"]);
-const LIVE_STATES = new Set(["running", "provisioning", "queued"]);
 export const DEPLOY_TONE: Record<string, T.WorkloadStatus> = {
   active: "running",
   scaled_to_zero: "queued",
@@ -77,7 +76,7 @@ export const unwrapElarge = (raw: unknown) => {
 };
 export const fmtCtx = (n?: number | null) =>
   n == null || !Number.isFinite(n) || n <= 0
-    ? "—"
+    ? "-"
     : n >= 1024 && n % 1024 === 0
       ? `${n / 1024}K`
       : n >= 1000
@@ -127,7 +126,7 @@ export function extractServeSummary(
             dims[2] !== undefined && dims[2] !== 1 && `fsdp=${dims[2]}`,
           ]
             .filter(Boolean)
-            .join(" · ")
+            .join(", ")
         : null,
     maxModelLenLabel: typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax > 0 ? fmtCtx(rawMax) : null,
     toolParser: trimStr(ps.tool_parser) ?? trimStr(es.tool_parser),
@@ -138,41 +137,112 @@ export function extractServeSummary(
   };
 }
 
-export function ServeSpecPills({
-  s,
-  showModel,
-  iconSz = 10,
+export type PairItem = readonly [string, ReactNode] | false | null | undefined | "";
+
+/** Label/value pairs. `dl` by default; `span` when the pairs sit inside phrasing content such as a button. */
+export function Pairs({
+  items,
+  inline = false,
+  as = "dl",
+  cls,
+  keyCls,
 }: {
-  s?: ServeConfigSummary;
-  showModel?: boolean;
-  iconSz?: number;
+  items: readonly PairItem[];
+  inline?: boolean;
+  as?: "dl" | "span";
+  cls?: string;
+  keyCls?: string;
 }) {
-  if (!s) return null;
-  const rows: Array<[string | null, string, string, Ic.LucideIcon?, number?]> = [
-    [showModel ? s.model : null, "wf-pill wf-pill-model", `Model: ${s.model}`, Ic.Sparkles, 11],
-    [s.dpTpLabel, "wf-pill", "Sharding axes"],
-    [
-      s.maxModelLenLabel && `${s.maxModelLenLabel} ctx`,
-      showModel ? "wf-pill wf-pill-flow" : "wf-pill",
-      "Max context length",
-    ],
-    [s.toolParser, "wf-pill wf-pill-code", "Tool parser", Ic.Wrench, iconSz],
-    [s.reasoningParser && `think: ${s.reasoningParser}`, "wf-pill wf-pill-hook", "Reasoning parser"],
-    [s.hardwareLabel, "wf-pill", "Hardware template", Ic.Cpu, iconSz],
-  ];
-  return (
-    <>
-      {rows.map(([t, c, title, I, sz]) =>
-        t ? (
-          <span key={title} className={c} title={showModel ? title : undefined}>
-            {I && S.ico(I, sz)}
-            {t}
+  const shown = items.filter((it): it is readonly [string, ReactNode] => Boolean(it));
+  const rootCls = S.cx("ei-pairs", inline && "ei-pairs-inline", cls);
+  if (as === "span")
+    return (
+      <span className={rootCls}>
+        {shown.map(([k, v]) => (
+          <span key={k} className="ei-pair">
+            <span className={S.cx("ei-k", keyCls)}>{k}</span>
+            <span className="ei-v">{v}</span>
           </span>
-        ) : null,
-      )}
-    </>
+        ))}
+      </span>
+    );
+  return (
+    <dl className={rootCls}>
+      {shown.map(([k, v]) => (
+        <div key={k} className="ei-pair">
+          <dt className={S.cx("ei-k", keyCls)}>{k}</dt>
+          <dd className="ei-v">{v}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
+
+export function ServeSpecMeta({ s, version }: { s?: ServeConfigSummary; version?: number }) {
+  return (
+    <Pairs
+      as="span"
+      inline
+      cls="ei-spec"
+      items={[
+        version !== undefined && ["Version", `v${version}`],
+        s?.maxModelLenLabel && ["Context", s.maxModelLenLabel],
+        s?.dpTpLabel && ["Sharding", s.dpTpLabel],
+        s?.toolParser && ["Tool parser", s.toolParser],
+        s?.reasoningParser && ["Reasoning parser", s.reasoningParser],
+        s?.hardwareLabel && ["Hardware", s.hardwareLabel],
+      ]}
+    />
+  );
+}
+
+/** A copyable value: mono text on a quiet fill plus an icon-only copy button that shows a check for 2s. */
+export function CopyValue({
+  value,
+  notify,
+  onNotify,
+  testId,
+}: {
+  value: string;
+  notify?: string;
+  onNotify?: (message: string) => void;
+  testId?: string;
+}) {
+  const [copiedId, copy] = S.useCopied(onNotify, 2000);
+  const done = copiedId === "value";
+  return (
+    <span className="ei-copy-value">
+      <code className="mono" data-testid={testId} title={value}>
+        {value}
+      </code>
+      {S.uiBtn(done ? Ic.Check : Ic.Copy, null, () => copy("value", value, notify), "icon-sm", {
+        aria: `Copy ${value}`,
+        title: done ? "Copied" : "Copy",
+        cls: "ei-copy-icon",
+      })}
+    </span>
+  );
+}
+
+/** Panel title with a quiet count, e.g. "Deployments 3". */
+const countTitle = (label: string, n: number) => (
+  <h2>
+    {label} <span className="ei-title-count">{n}</span>
+  </h2>
+);
+
+const cellStack = (main: ReactNode, sub?: ReactNode, mainCls?: string) => (
+  <span className="ei-cell-stack">
+    <span className={mainCls}>{main}</span>
+    {sub && <span className="ei-sub">{sub}</span>}
+  </span>
+);
+const tableOpts = <R,>(rowTestId: (r: R) => string) => ({
+  cls: "ei-table",
+  rawCls: true,
+  wrapCls: "ei-table-wrap",
+  rowTestId,
+});
 
 export function InferencePage(p: InferencePageProps) {
   const { canSubmit = false, refreshRevision = 0 } = p;
@@ -184,7 +254,6 @@ export function InferencePage(p: InferencePageProps) {
     rerun: null as { detail: T.WorkflowDetailResponse; revisions: T.WorkflowRevisionSummary[] } | null,
     shapes: [] as T.AvailableShape[],
   });
-  const [copiedId, copy] = S.useCopied(p.onNotify);
   const action = useAsyncAction();
   const serveRes = S.useQuery(
     (sig) => loadServeBundle(p.loadWorkflows, p.loadWorkflowDetail, sig),
@@ -199,6 +268,7 @@ export function InferencePage(p: InferencePageProps) {
   const workflows = serveRes.data?.items ?? [];
   const detailsById = serveRes.data?.details ?? {};
   const deployments = depRes.data ?? [];
+  const canDeploy = canSubmit && Boolean(p.onCreateInferenceDeployment);
   const openNewFleet = (prefill: InferenceDeploymentDraftPrefill | null = null) => {
     patchSt({ drawer: { prefill } });
     void p
@@ -241,7 +311,7 @@ export function InferencePage(p: InferencePageProps) {
           secretMounts: rev.secret_mounts,
         });
       },
-      "Unable to promote workflow to managed fleet",
+      "Could not open the deploy form for this workflow",
     );
   const openLaunch = (id: string) =>
     runForWf(
@@ -254,10 +324,10 @@ export function InferencePage(p: InferencePageProps) {
         ]);
         patchSt({ shapes, rerun: { detail, revisions: revs?.revisions ?? [] } });
       },
-      "Unable to load inference workflow for launch",
+      "Could not load the inference workflow to launch it",
     );
 
-  const [wfById, summariesById, servingWorkloads, activeCount, filteredWorkflows, fleetStatRows] = useMemo(() => {
+  const [wfById, summariesById, servingWorkloads, filteredWorkflows, fleetSummary] = useMemo(() => {
     const wfMap = new Map(workflows.map((wf) => [wf.id, wf]));
     const sumMap = new Map(workflows.map((wf) => [wf.id, extractServeSummary(detailsById[wf.id], wf)]));
     const serving = p.workloads
@@ -272,9 +342,6 @@ export function InferencePage(p: InferencePageProps) {
           (ACTIVE_STATES.has(a.status) ? 0 : 1) - (ACTIVE_STATES.has(b.status) ? 0 : 1) ||
           b.submittedAt.localeCompare(a.submittedAt),
       );
-    const active =
-      deployments.filter((d) => d.deployment.state === "active" || d.deployment.state === "scaled_to_zero").length +
-      serving.filter((w) => LIVE_STATES.has(w.status)).length;
     const q = st.search.trim().toLowerCase();
     const flt = q
       ? workflows.filter((wf) => {
@@ -303,332 +370,361 @@ export function InferencePage(p: InferencePageProps) {
         m.tn += 1;
       }
     }
-    const hit = m.hn ? m.hit / m.hn : null;
-    const ttft = m.tn ? m.ttft / m.tn : null;
-    const fStats: S.StatRow[] = [
-      [
-        "Ready Replicas",
-        `${m.ready} / ${m.desired}`,
-        `${S.plural(deployments.length, "managed fleet")} active`,
-        m.ready > 0 ? "positive" : "warning",
-        m.boot > 0 ? `${m.boot} booting` : "converged",
-        m.boot > 0 ? "warning" : "positive",
-      ],
-      ["Throughput", `${m.tok.toFixed(1)} tok/s`, "live aggregate across ready replicas", "accent"],
-      [
-        "Prefix Cache Hit",
-        S.pct(hit),
-        "prefix-aware router + engine cache",
-        hit != null && hit >= 0.5 ? "positive" : "neutral",
-        ttft != null ? `TTFT ${Math.round(ttft)} ms` : undefined,
-        "neutral",
-      ],
-      ["In-Flight", `${m.run} / ${m.wait}`, "running / queued requests", m.wait > 0 ? "warning" : "neutral"],
+    const summary: PairItem[] = [
+      ["Ready replicas", `${m.ready} / ${m.desired}`],
+      m.boot > 0 && ["Starting", String(m.boot)],
+      ["Throughput", `${m.tok.toFixed(1)} tok/s`],
+      ["Prefix cache hit", S.pct(m.hn ? m.hit / m.hn : null)],
+      m.tn > 0 && ["Mean TTFT", `${Math.round(m.ttft / m.tn)} ms`],
+      ["Running / queued", `${m.run} / ${m.wait}`],
     ];
-    return [wfMap, sumMap, serving, active, flt, fStats] as const;
+    return [wfMap, sumMap, serving, flt, summary] as const;
   }, [deployments, detailsById, p.workloads, st.search, workflows]);
 
-  const unifiedUrl =
-    (typeof window !== "undefined" ? window.location.origin : "http://localhost:8080") + "/inference/v1";
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
+  const unifiedUrl = `${origin}/inference/v1`;
+  const hasDeployments = deployments.length > 0;
+  const nothingServed =
+    serveRes.data !== undefined &&
+    !serveRes.error &&
+    (!p.loadInferenceDeployments || (depRes.data !== undefined && !depRes.error)) &&
+    workflows.length === 0 &&
+    !hasDeployments &&
+    servingWorkloads.length === 0;
 
-  const renderFleetRow = (item: T.InferenceDeploymentListItem) => {
-    const { deployment: dep, summary: sum } = item;
-    const { engine_spec: ep, capacity_policy: cp, autoscale_policy: ap } = dep;
-    const dims = S.asMap(unwrapElarge(ep.elarge_config).sharding).axis_dims;
-    const tpDim = Array.isArray(dims) && dims.length >= 5 ? dims[4] : null;
-    const readyPct =
-      dep.desired_replicas > 0 ? Math.min(100, Math.round((sum.ready_replicas / dep.desired_replicas) * 100)) : 0;
-    const specs = [
-      ep.served_model_name || ep.model,
-      ep.engine,
-      ep.max_model_len != null && `${fmtCtx(ep.max_model_len)} ctx`,
-      tpDim != null && `tp=${String(tpDim)}`,
-      [ep.reasoning_parser, ep.tool_parser].filter(Boolean).join(" / "),
-      `${cp.shape} ${cp.capacity_class}${cp.spot_strict ? " strict" : ""}`,
-      cp.zones.join(", "),
-    ].filter((x): x is string => Boolean(x));
-    const bootSub = [
-      `min ${ap.min_replicas}`,
-      `max ${ap.max_replicas}`,
-      sum.warming_replicas > 0 && `${sum.warming_replicas} warm`,
-      sum.provisioning_replicas > 0 && `${sum.provisioning_replicas} prov`,
-    ]
-      .filter(Boolean)
-      .join(" · ");
-    const metrics: Array<[string, string, string, string?]> = [
-      [
-        "Throughput",
-        `${sum.total_tokens_per_second.toFixed(1)} tok/s`,
-        `TTFT ${sum.mean_ttft_ms != null ? `${Math.round(sum.mean_ttft_ms)} ms` : "—"}`,
-      ],
-      ["Cache", S.pct(sum.mean_prefix_hit_rate, "% hit"), `KV ${S.pct(sum.mean_kv_utilization)}`],
-      ["In-Flight", `${sum.total_running_requests} / ${sum.total_waiting_requests}`, "running / queued"],
-      ["Endpoint", item.deployment_endpoint_path, `rev ${dep.revision}`, "inf-fleet-metric-route"],
-    ];
-    const openDep = () => p.onOpenInferenceDeployment?.(dep.id);
-    return (
-      <article key={dep.id} className="inf-fleet-row" data-testid={`managed-deployment-${dep.id}`}>
-        <div className="inf-fleet-row-head">
-          <div className="inf-fleet-identity">
-            {S.tb(dep.name, openDep, "inf-fleet-title")}
-            {S.badge(dep.state, DEPLOY_TONE[dep.state] ?? "cancelled")}
-            <span className="inf-fleet-scope">
-              {dep.org_id}/{dep.project_id}
+  const deploymentCols = S.cols<T.InferenceDeploymentListItem>([
+    [
+      "name",
+      "Name",
+      ({ deployment: dep }) =>
+        cellStack(
+          S.rb(dep.name, () => p.onOpenInferenceDeployment?.(dep.id), "ei-link"),
+          <span className="mono">{dep.slug}</span>,
+        ),
+    ],
+    [
+      "model",
+      "Model",
+      ({ deployment: { engine_spec: ep } }) =>
+        cellStack(
+          ep.served_model_name || ep.model,
+          ep.max_model_len != null ? `${ep.engine}, ${fmtCtx(ep.max_model_len)} context` : ep.engine,
+          "mono",
+        ),
+    ],
+    [
+      "status",
+      "Status",
+      ({ deployment: dep, summary: sum }) =>
+        cellStack(
+          S.badge(dep.state, DEPLOY_TONE[dep.state] ?? "cancelled"),
+          sum.preemption_warn_replicas + sum.draining_replicas > 0 && (
+            <span className="ei-warn">
+              {S.plural(sum.preemption_warn_replicas, "preemption warning")}, {sum.draining_replicas} draining
             </span>
-            {(sum.preemption_warn_replicas > 0 || sum.draining_replicas > 0) && (
-              <span className="inf-warn-cell">
-                {S.ico(Ic.AlertTriangle, 11)}
-                {sum.preemption_warn_replicas} warn · {sum.draining_replicas} drain
-              </span>
-            )}
-          </div>
-          <div className="inf-fleet-actions">
-            <span className="inf-fleet-key monospace" title="Shared deployment API key prefix">
-              {dep.api_key_prefix}
+          ),
+        ),
+    ],
+    [
+      "replicas",
+      "Replicas",
+      ({ deployment: dep, summary: sum }) => {
+        const pct = dep.desired_replicas > 0 ? Math.min(100, (sum.ready_replicas / dep.desired_replicas) * 100) : 0;
+        const booting = sum.warming_replicas + sum.provisioning_replicas;
+        return (
+          <span className="ei-cell-stack ei-progress-cell">
+            <span className="tabular">
+              {sum.ready_replicas} / {dep.desired_replicas} ready
             </span>
-            {S.uiBtn(null, "Manage", openDep, "secondary", { after: Ic.ArrowRight })}
-          </div>
-        </div>
-        <div className="inf-fleet-specs monospace">
-          {specs.map((part, i) => (
-            <span key={i} className="inf-spec-token">
-              {i > 0 && (
-                <span className="inf-spec-sep" aria-hidden="true">
-                  ·
-                </span>
-              )}
-              <span>{part}</span>
+            <span
+              className={S.cx("ei-bar", pct >= 100 && "ei-bar-done")}
+              role="progressbar"
+              aria-label={`${dep.name} replica readiness`}
+              aria-valuenow={Math.round(pct)}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <span style={{ width: `${pct}%` }} />
             </span>
-          ))}
-        </div>
-        <div className="inf-fleet-metrics tabular">
-          <div className="inf-fleet-metric inf-fleet-metric-replicas">
-            <div className="inf-fleet-metric-top">
-              <span className="inf-fleet-metric-label">Replicas</span>
-              <strong className="inf-fleet-metric-val">
-                {sum.ready_replicas} / {dep.desired_replicas} ready
-              </strong>
-            </div>
-            {S.progress(
-              readyPct,
-              `${dep.name} replica readiness`,
-              sum.ready_replicas >= dep.desired_replicas ? "green" : "accent",
-            )}
-            <span className="inf-fleet-metric-sub">{bootSub}</span>
-          </div>
-          {metrics.map(([label, val, sub, cls]) => (
-            <div key={label} className={S.cx("inf-fleet-metric", cls)}>
-              <span className="inf-fleet-metric-label">{label}</span>
-              <strong className={S.cx("inf-fleet-metric-val", cls && "inf-truncate")} title={cls ? val : undefined}>
-                {val}
-              </strong>
-              <span className="inf-fleet-metric-sub">{sub}</span>
-            </div>
-          ))}
-        </div>
-      </article>
-    );
-  };
-
-  const renderServing = (wl: T.WorkloadSummary) => {
-    const wfId = wl.labels?.["eyvan.workflow_id"];
-    const linked = wfId ? wfById.get(wfId) : undefined;
-    const r = wl.resources;
-    const accel = r.accelerator
-      ? `${r.accelerator}${r.slices && r.slices > 1 ? ` × ${r.slices}` : ""}`
-      : `${r.cpu} CPU`;
-    const target: AttachEvalsTarget = wl.serviceEndpoint
-      ? { endpointUrl: wl.serviceEndpoint, servedModel: linked?.model_name ?? wl.name }
-      : wfId
-        ? { inferenceWorkflowId: wfId }
-        : {};
-    const openWl = () => p.onOpenWorkload(wl.id);
-    return (
-      <article key={wl.id} className="inf-endpoint-card" data-testid={`serving-workload-${wl.id}`}>
-        <div className="wf-card-top">
-          <div className="wf-card-title-group">
-            {S.uiBtn(null, wl.name, openWl, "title")}
-            {S.badge(wl.status, wl.status, true)}
-          </div>
-          <span className="wf-pill">{accel}</span>
-        </div>
-        {wl.serviceEndpoint ? (
-          <div className="inf-endpoint-url mono" title={wl.serviceEndpoint}>
-            {S.ico(Ic.Radio, 11)}
-            <span>{wl.serviceEndpoint}</span>
-          </div>
-        ) : (
-          <div className="inf-endpoint-meta">
-            <span>Submitted {formatDateTime(wl.submittedAt)}</span>
-            {linked && <span>· {linked.name}</span>}
-          </div>
-        )}
-        <div className="wf-card-actions">
-          {S.uiBtn(Ic.Target, "Attach Evals", () => p.onAttachEvals(target), "attach-primary")}
-          {S.uiBtn(Ic.Eye, "Workload", openWl, "sm")}
-        </div>
-      </article>
-    );
-  };
-
-  const renderWorkflow = (wf: T.WorkflowRecord) => {
-    const busy = st.busyId === wf.id;
-    const openWf = () => p.onOpenWorkflow(wf.id);
-    const editWf = () =>
-      runForWf(wf.id, async () => p.onEditWorkflow(await getDetail(wf.id)), "Unable to open inference workflow editor");
-    return (
-      <article key={wf.id} className="panel wf-card inf-serve-card" data-testid={`inference-card-${wf.id}`}>
-        <div className="wf-card-top">
-          <div className="wf-card-title-group">
-            {S.uiBtn(null, wf.name, openWf, "title")}
-            <span className="wf-pill wf-pill-flow">v{wf.latest_version}</span>
-            <WorkflowVisibilityPill visibility={wf.visibility} />
-          </div>
-          {wf.latest_workload_state &&
-            S.badge(wf.latest_workload_state, workloadStatus(wf.latest_workload_state), true)}
-        </div>
-        {wf.description && <p className="wf-card-desc">{wf.description}</p>}
-        <div className="inf-spec-strip">
-          <ServeSpecPills s={summariesById.get(wf.id)} showModel />
-        </div>
-        <div className="wf-card-meta">
-          <span>
-            by <strong>{wf.owner}</strong>
+            <span className="ei-sub">
+              {booting > 0
+                ? `${booting} starting`
+                : `Min ${dep.autoscale_policy.min_replicas}, max ${dep.autoscale_policy.max_replicas}`}
+            </span>
           </span>
-          <span>·</span>
-          <span>{S.plural(wf.launch_count, "launch", "launches")}</span>
-          <span>·</span>
-          <span>Updated {formatDateTime(wf.updated_at)}</span>
-        </div>
-        <div className="wf-card-actions">
-          {canSubmit && S.uiBtn(Ic.Play, "Launch Server", () => openLaunch(wf.id), "primary-sm", busy)}
-          {canSubmit &&
-            p.onCreateInferenceDeployment &&
-            S.uiBtn(Ic.Rocket, "Promote to Fleet", () => promoteWorkflow(wf), "sm", busy)}
-          {canSubmit && p.approvalAccess && (
-            <InferenceApproval
-              key={JSON.stringify([
-                p.approvalAccess.subject,
-                p.approvalAccess.orgId,
-                p.approvalAccess.projectId,
-                wf.latest_version,
-              ])}
-              access={p.approvalAccess}
-              workflow={wf}
-            />
-          )}
-          {S.uiBtn(Ic.Target, "Attach Evals", () => p.onAttachEvals({ inferenceWorkflowId: wf.id }), "attach")}
-          {wf.can_manage && S.uiBtn(Ic.Pencil, "Edit", editWf, "sm", busy)}
-          {S.uiBtn(Ic.Eye, "Inspect", openWf, "sm")}
-        </div>
-      </article>
-    );
-  };
+        );
+      },
+    ],
+    [
+      "tps",
+      "Throughput",
+      ({ summary: sum }) =>
+        cellStack(
+          `${sum.total_tokens_per_second.toFixed(1)} tok/s`,
+          sum.mean_ttft_ms != null ? `TTFT ${Math.round(sum.mean_ttft_ms)} ms` : undefined,
+          "tabular",
+        ),
+      "ei-col-opt",
+    ],
+    [
+      "endpoint",
+      "Endpoint",
+      (item) => (
+        <span className="ei-copy-cell">
+          <code className="mono">{item.deployment_endpoint_path}</code>
+          <S.CopyBtn
+            text={`${origin}${item.deployment_endpoint_path}`}
+            label="Copy"
+            aria={`Copy endpoint for ${item.deployment.name}`}
+            cls="text-button"
+          />
+        </span>
+      ),
+    ],
+    [
+      "capacity",
+      "Capacity",
+      ({ deployment: { capacity_policy: cp } }) =>
+        cellStack(
+          cp.shape,
+          `${cp.capacity_class === "on_demand" ? "On-demand" : "Spot"}${cp.spot_strict ? ", strict" : ""}`,
+        ),
+      "ei-col-opt",
+    ],
+  ]);
+
+  const servingCols = S.cols<T.WorkloadSummary>([
+    [
+      "name",
+      "Workload",
+      (wl) => {
+        const wfId = wl.labels?.["eyvan.workflow_id"];
+        const linked = wfId ? wfById.get(wfId) : undefined;
+        return cellStack(
+          S.rb(wl.name, () => p.onOpenWorkload(wl.id), "ei-link"),
+          linked?.name,
+        );
+      },
+    ],
+    ["status", "Status", (wl) => S.badge(wl.status, wl.status, true)],
+    [
+      "hw",
+      "Hardware",
+      ({ resources: r }) =>
+        r.accelerator ? `${r.accelerator}${r.slices && r.slices > 1 ? ` × ${r.slices}` : ""}` : `${r.cpu} CPU`,
+      "ei-col-opt",
+    ],
+    [
+      "endpoint",
+      "Endpoint",
+      (wl) =>
+        wl.serviceEndpoint ? (
+          <span className="ei-copy-cell">
+            <code className="mono">{wl.serviceEndpoint}</code>
+            <S.CopyBtn text={wl.serviceEndpoint} label="Copy" aria={`Copy endpoint for ${wl.name}`} cls="text-button" />
+          </span>
+        ) : (
+          <span className="ei-sub">Submitted {formatDateTime(wl.submittedAt)}</span>
+        ),
+    ],
+    [
+      "actions",
+      <span className="sr-only">Actions</span>,
+      (wl) => {
+        const wfId = wl.labels?.["eyvan.workflow_id"];
+        const linked = wfId ? wfById.get(wfId) : undefined;
+        const target: AttachEvalsTarget = wl.serviceEndpoint
+          ? { endpointUrl: wl.serviceEndpoint, servedModel: linked?.model_name ?? wl.name }
+          : wfId
+            ? { inferenceWorkflowId: wfId }
+            : {};
+        return (
+          <span className="ei-row-actions">{S.uiBtn(Ic.Target, "Evaluate", () => p.onAttachEvals(target), "sm")}</span>
+        );
+      },
+      "ei-col-actions",
+    ],
+  ]);
+
+  const workflowCols = S.cols<T.WorkflowRecord>([
+    [
+      "name",
+      "Workflow",
+      (wf) =>
+        cellStack(
+          S.rb(wf.name, () => p.onOpenWorkflow(wf.id), "ei-link"),
+          wf.description || undefined,
+        ),
+    ],
+    ["model", "Model", (wf) => <span className="mono">{summariesById.get(wf.id)?.model ?? "No model set"}</span>],
+    ["config", "Serving config", (wf) => <ServeSpecMeta s={summariesById.get(wf.id)} version={wf.latest_version} />],
+    [
+      "status",
+      "Last launch",
+      (wf) =>
+        cellStack(
+          wf.latest_workload_state ? (
+            S.badge(wf.latest_workload_state, workloadStatus(wf.latest_workload_state), true)
+          ) : (
+            <span className="ei-sub">Never launched</span>
+          ),
+          S.plural(wf.launch_count, "launch", "launches"),
+        ),
+      "ei-col-opt",
+    ],
+    ["owner", "Owner", (wf) => cellStack(wf.owner, `Updated ${formatDateTime(wf.updated_at)}`), "ei-col-opt"],
+    [
+      "actions",
+      <span className="sr-only">Actions</span>,
+      (wf) => {
+        const busy = st.busyId === wf.id;
+        const editWf = () =>
+          runForWf(wf.id, async () => p.onEditWorkflow(await getDetail(wf.id)), "Could not open the workflow editor");
+        return (
+          <span className="ei-row-actions">
+            {canSubmit && S.uiBtn(Ic.Play, "Launch", () => openLaunch(wf.id), "sm", busy)}
+            {canDeploy && S.uiBtn(null, "Deploy", () => promoteWorkflow(wf), "text", busy)}
+            {S.uiBtn(null, "Evaluate", () => p.onAttachEvals({ inferenceWorkflowId: wf.id }), "text")}
+            {wf.can_manage && S.uiBtn(null, "Edit", editWf, "text", busy)}
+            {canSubmit && p.approvalAccess && (
+              <InferenceApproval
+                key={JSON.stringify([
+                  p.approvalAccess.subject,
+                  p.approvalAccess.orgId,
+                  p.approvalAccess.projectId,
+                  wf.latest_version,
+                ])}
+                access={p.approvalAccess}
+                workflow={wf}
+              />
+            )}
+          </span>
+        );
+      },
+      "ei-col-actions",
+    ],
+  ]);
 
   return (
-    <div className="page-stack">
-      <section className="index-heading inf-topbar">
-        <div className="inf-topbar-left">
-          <div className="inf-topbar-title">
-            <h1>Inference</h1>
-            <span className="inf-topbar-count tabular">
-              {activeCount} active · {S.plural(workflows.length, "serve workflow")}
-            </span>
+    <div className="page-stack ei-page">
+      <header className="index-heading ei-head">
+        <div className="ei-head-title">
+          <h1>Inference</h1>
+        </div>
+        {!nothingServed && (
+          <div className="ei-actions">
+            {canSubmit &&
+              S.uiBtn(Ic.Plus, "New serve workflow", p.onCreateServeWorkflow, canDeploy ? "secondary" : "primary")}
+            {canDeploy && S.uiBtn(Ic.Rocket, "Deploy model", () => openNewFleet(null), "primary")}
           </div>
-          {p.loadInferenceDeployments && (
-            <div className="inf-topbar-endpoint">
-              <span className="inf-topbar-label">Unified Router</span>
-              <code className="monospace">{unifiedUrl}</code>
-              {S.uiBtn(
-                Ic.Copy,
-                copiedId === "unified" ? "Copied" : "Copy /inference/v1",
-                () => copy("unified", unifiedUrl, "Copied unified /inference/v1 endpoint URL"),
-                "text",
+        )}
+      </header>
+      {st.createdKey && <S.CopyOnce label={`API key for ${st.createdKey.slug}`} value={st.createdKey.apiKey} />}
+      {S.errCard(action.error, "Inference action failed")}
+      {nothingServed ? (
+        <section className="panel ei-panel ei-start" aria-labelledby="ei-start-title" data-testid="inference-empty">
+          <h2 id="ei-start-title">No models served yet</h2>
+          <p>
+            {canDeploy
+              ? "Deploy a model to get an OpenAI-compatible endpoint with autoscaling replicas and an API key."
+              : "Ask a project member who can submit work to deploy a model."}
+          </p>
+          {canDeploy && (
+            <div className="ei-start-actions">
+              {S.uiBtn(Ic.Rocket, "Deploy model", () => openNewFleet(null), "primary")}
+              {S.rb(
+                "Or save a serve workflow to launch a single eSurge server",
+                p.onCreateServeWorkflow,
+                "ei-text-link",
               )}
             </div>
           )}
-        </div>
-        <div className="inf-topbar-actions">
-          {canSubmit &&
-            p.onCreateInferenceDeployment &&
-            S.uiBtn(Ic.Rocket, "New Managed Fleet", () => openNewFleet(null), "primary")}
-          {canSubmit &&
-            S.uiBtn(
-              Ic.Plus,
-              "New eSurge Endpoint",
-              p.onCreateServeWorkflow,
-              p.onCreateInferenceDeployment ? "secondary" : "primary",
-            )}
-          {S.uiBtn(Ic.Target, "Open Eval Studio", () => p.onAttachEvals({}))}
-        </div>
-      </section>
-      {st.createdKey && <S.CopyOnce label={`Shared API Key for ${st.createdKey.slug}`} value={st.createdKey.apiKey} />}
-      {S.errCard(action.error, "Unable to complete inference action")}
-      {p.loadInferenceDeployments &&
-        deployments.length > 0 &&
-        S.statGrid(fleetStatRows, "metric-grid metric-grid-four")}
-      {p.loadInferenceDeployments && (
-        <S.RegionPanel
-          testId="managed-inference-section"
-          title="Managed Inference Fleets"
-          subtitle="Spot-resilient multi-replica fleets behind prefix-aware /inference/v1 routing"
-        >
-          {S.errCard(depRes.errorMessage, "Unable to load managed fleets", { retry: depRes.reload })}
-          {depRes.error && !deployments.length ? null : depRes.loading && deployments.length === 0 ? (
-            <S.LoadingState label="Loading managed inference fleets" />
-          ) : (
-            S.emptyOr(
-              deployments,
-              "No managed inference fleets yet",
-              canSubmit
-                ? "Create a managed fleet to route requests across replicas with one shared API key."
-                : "Ask a project submitter to deploy a managed inference fleet.",
-              (list) => <div className="inf-fleet-list">{list.map(renderFleetRow)}</div>,
-              Ic.Server,
-            )
-          )}
-        </S.RegionPanel>
-      )}
-      {servingWorkloads.length > 0 && (
-        <section className="panel inf-section">
-          <div className="inf-section-head">
-            <div>
-              <h3>Active &amp; Recent Serving Workloads</h3>
-              <p>Live eSurge deployments in this project scope. Attach benchmarks directly to a running endpoint.</p>
+        </section>
+      ) : null}
+      {hasDeployments && (
+        <section className="panel ei-panel ei-copy-list" aria-label="Unified router">
+          <div className="ei-copy-row">
+            <div className="ei-copy-text">
+              <h2>Unified router</h2>
+              <p>OpenAI and Anthropic compatible endpoint shared by every deployment below.</p>
             </div>
-            <span className="wf-pill">{servingWorkloads.length} workloads</span>
+            <CopyValue value={unifiedUrl} notify="Copied the unified router URL" onNotify={p.onNotify} />
           </div>
-          <div className="inf-endpoint-grid">{servingWorkloads.slice(0, 8).map(renderServing)}</div>
         </section>
       )}
-      <S.Panel
-        className="data-panel"
-        title="Saved eSurge Serve Workflows"
-        subtitle="Reusable eLarge serving templates with sharding, context length, and parsers"
-        actions={
-          workflows.length > 0 &&
-          S.searchBox(st.search, setStKey("search"), "Search inference workflows", "Search model, name, parser…")
-        }
-      >
-        {S.errCard(serveRes.errorMessage, "Unable to load inference workflows", { retry: serveRes.reload })}
-        {serveRes.error && !workflows.length ? null : serveRes.loading && workflows.length === 0 ? (
-          <S.LoadingState label="Loading inference workflows" />
-        ) : filteredWorkflows.length === 0 ? (
-          <div className="inf-quiet-empty">
-            <span>
-              {workflows.length === 0
-                ? "No saved serve workflows in this project scope."
-                : "No inference workflows match your search."}
-            </span>
-            {workflows.length > 0 && S.btn("Clear search", () => patchSt({ search: "" }))}
-            {canSubmit &&
-              workflows.length === 0 &&
-              S.uiBtn(Ic.Plus, "Create serve workflow in Studio", p.onCreateServeWorkflow, "text")}
-          </div>
-        ) : (
-          <div className="wf-card-grid">{filteredWorkflows.map(renderWorkflow)}</div>
-        )}
-      </S.Panel>
+      {p.loadInferenceDeployments && !nothingServed && (
+        <S.Panel
+          className="ei-panel"
+          testId="managed-inference-section"
+          title={countTitle("Deployments", deployments.length)}
+          subtitle="Managed multi-replica deployments behind the unified router. Refreshes every 5 seconds."
+        >
+          {S.errCard(depRes.errorMessage, "Could not load deployments", { retry: depRes.reload, wrap: true })}
+          {depRes.error && !deployments.length ? null : depRes.loading && deployments.length === 0 ? (
+            <S.LoadingState label="Loading deployments" />
+          ) : deployments.length === 0 ? (
+            S.empty(
+              "No deployments yet",
+              canDeploy
+                ? "Deploy a model to serve it from several replicas behind one API key."
+                : "Ask a project member who can submit work to deploy a model.",
+              Ic.Server,
+            )
+          ) : (
+            <>
+              <div className="ei-panel-strip">
+                <Pairs inline items={fleetSummary} />
+              </div>
+              {S.tbl(
+                deployments,
+                deploymentCols,
+                (d) => d.deployment.id,
+                tableOpts<T.InferenceDeploymentListItem>((d) => `managed-deployment-${d.deployment.id}`),
+              )}
+            </>
+          )}
+        </S.Panel>
+      )}
+      {servingWorkloads.length > 0 && (
+        <S.Panel
+          className="ei-panel"
+          title={countTitle("Serving workloads", servingWorkloads.length)}
+          subtitle="eSurge servers launched from workflows in this project. Evaluate a running endpoint directly."
+        >
+          {S.tbl(
+            servingWorkloads.slice(0, 8),
+            servingCols,
+            (wl) => wl.id,
+            tableOpts<T.WorkloadSummary>((wl) => `serving-workload-${wl.id}`),
+          )}
+        </S.Panel>
+      )}
+      {(workflows.length > 0 || serveRes.error) && (
+        <S.Panel
+          className="ei-panel"
+          title={countTitle("Serve workflows", workflows.length)}
+          subtitle="Saved eLarge serving templates. Launch one as a workload or deploy it as a managed deployment."
+          actions={
+            workflows.length > 0 &&
+            S.searchBox(st.search, setStKey("search"), "Search inference workflows", "Search model, name, parser")
+          }
+        >
+          {S.errCard(serveRes.errorMessage, "Could not load serve workflows", { retry: serveRes.reload, wrap: true })}
+          {serveRes.error && !workflows.length ? null : filteredWorkflows.length === 0 ? (
+            <div className="ei-empty-inline ei-inset">
+              <p>No serve workflows match this search.</p>
+              {S.btn("Clear search", () => patchSt({ search: "" }))}
+            </div>
+          ) : (
+            S.tbl(
+              filteredWorkflows,
+              workflowCols,
+              (wf) => wf.id,
+              tableOpts<T.WorkflowRecord>((wf) => `inference-card-${wf.id}`),
+            )
+          )}
+        </S.Panel>
+      )}
       {st.rerun && (
         <WorkflowRerunDrawer
           open
@@ -659,7 +755,7 @@ export function InferencePage(p: InferencePageProps) {
           onCreate={async (input) => {
             const res = await p.onCreateInferenceDeployment!(input);
             if (res.api_key) patchSt({ createdKey: { slug: res.deployment.slug, apiKey: res.api_key } });
-            p.onNotify?.(`Deployed managed inference fleet ${res.deployment.slug}`);
+            p.onNotify?.(`Deployed ${res.deployment.slug}`);
             depRes.reload();
           }}
         />

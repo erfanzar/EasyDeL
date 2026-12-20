@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertCircle, AlertTriangle, CheckCircle2, Code2, Columns2, GitFork, LoaderCircle } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import type * as T from "../../types";
 import * as U from "../ui";
@@ -42,16 +42,17 @@ export interface EasyDeLWorkflowEditorProps {
   previewLauncherPython?: string | null;
   readOnly?: boolean;
   onValidationChange?: (state: { valid: boolean; errorCount: number; warningCount: number }) => void;
+  /** Extra header controls (for example the studio's preview and load actions). */
+  actions?: ReactNode;
 }
 
 const MODES = pairs(
   "sft=SFT|preference=Preference|online_rl=Online RL|agent_flow=AgentFlow|distillation=Distillation|reward=Reward|eval=Eval|serve=eSurge Serve|custom=Custom",
 ) as Array<[T.EasyDeLWorkflowMode, string]>;
-const MODE_SEG = { cls: "wf-mode-strip", itemCls: "wf-mode-pill", act: "wf-mode-pill-active" } as const;
 const VIEWS = [
   ["graph", "Graph", undefined, GitFork],
   ["split", "Split", undefined, Columns2],
-  ["raw", "Raw YAML & Python", undefined, Code2],
+  ["raw", "YAML", "Raw YAML and generated Python", Code2],
 ] as const;
 const STAGE_TEMPLATES = {
   eval: { eval: { tasks: ["gsm8k"], num_fewshot: 5, output_path: "eval_results.json" } },
@@ -128,13 +129,13 @@ function computeHealth(
   const hbm =
     typeof est !== "number"
       ? ""
-      : ` · est. ${Math.round(est)}${typeof avail === "number" ? ` / ${Math.round(avail)}` : ""} GiB HBM${typeof avail === "number" && fits === false ? " (exceeds HBM)" : ""}`;
+      : `, est. ${Math.round(est)}${typeof avail === "number" ? ` / ${Math.round(avail)}` : ""} GiB HBM${typeof avail === "number" && fits === false ? " (exceeds HBM)" : ""}`;
   const [cls, Icon] = errN
     ? ["wf-health-pill-error", AlertCircle]
     : warnN || fits === false
       ? ["wf-health-pill-warn", AlertTriangle]
       : ["wf-health-pill-ok", CheckCircle2];
-  const tail = `${chips ? ` · ${chips} chips` : ""}${hbm}`;
+  const tail = `${chips ? `, ${chips} chips` : ""}${hbm}`;
   const text = errN ? plural(errN, "error") : warnN ? `${plural(warnN, "warning")}${tail}` : `Ready${tail}`;
   return { cls, Icon, text };
 }
@@ -152,6 +153,7 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   const [serverVal, setServerVal] = useState<T.EasyDeLValidateResponse | null>(null);
   const [validating, setValidating] = useState(false);
   const [showIssues, setShowIssues] = useState(false);
+  const [jsonInvalid, setJsonInvalid] = useState(false);
 
   const lastYamlRef = useRef(yaml);
   useEffect(() => {
@@ -185,8 +187,9 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   }, [cfg, catalog, hw, parseErr, secrets, serverVal?.errors]);
   const warns = useMemo(() => serverVal?.warnings ?? [], [serverVal?.warnings]);
   useEffect(() => {
-    onValidationChange?.({ valid: !errs.length, errorCount: errs.length, warningCount: warns.length });
-  }, [errs.length, onValidationChange, warns.length]);
+    const errorCount = errs.length + (jsonInvalid ? 1 : 0);
+    onValidationChange?.({ valid: !errorCount, errorCount, warningCount: warns.length });
+  }, [errs.length, jsonInvalid, onValidationChange, warns.length]);
 
   const patch = (u: Partial<EasyDeLWorkflowDraft>) => onChangeDraft({ ...draft, ...u });
   const commit = (elargeConfig: Record<string, unknown>, elargeYaml: string, extra?: Partial<EasyDeLWorkflowDraft>) => {
@@ -281,14 +284,11 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   return (
     <div className="wf-studio" data-testid="easydel-workflow-editor">
       <div className="wf-studio-topbar">
-        {!readOnly && (
-          <>
-            {U.segmented("EasyDeL workflow mode preset", mode, applyMode, MODES, MODE_SEG)}
-            {U.srSel("Workflow preset", mode, (value) => applyMode(value as T.EasyDeLWorkflowMode), MODES, {
-              cls: "wf-mobile-preset",
-            })}
-          </>
-        )}
+        {!readOnly &&
+          U.sel("Template", mode, (value) => applyMode(value as T.EasyDeLWorkflowMode), MODES, {
+            aria: "Workflow preset",
+            cls: "wf-template-select",
+          })}
         <div className="wf-studio-controls">
           {U.segmented("Editor view mode", viewMode, setViewMode, VIEWS)}
           {warns.length > 0 ? (
@@ -306,6 +306,7 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
               {healthContent}
             </span>
           )}
+          {props.actions}
         </div>
       </div>
 
@@ -389,6 +390,7 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
                 readOnly={readOnly}
                 startAddPackage={selectedNode === "code" && quickAdd?.kind === "package"}
                 startAddHook={selectedNode === "hooks" && quickAdd?.kind === "hook"}
+                onJsonInvalidChange={setJsonInvalid}
               />
             )}
             {(selectedNode === "model" || selectedNode === "data") && (

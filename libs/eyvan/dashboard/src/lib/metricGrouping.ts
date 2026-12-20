@@ -198,7 +198,7 @@ export function filterMetricGroups(groups: readonly MetricGroup[], rawQuery: str
 }
 
 export function formatChartValue(value: number | null | undefined, compact = false): string {
-  if (value == null || !Number.isFinite(value)) return "—";
+  if (value == null || !Number.isFinite(value)) return "-";
   if (value === 0) return "0";
   const abs = Math.abs(value);
   if (abs < 1e-3 || abs >= 1e6) return value.toExponential(compact ? 1 : 2);

@@ -72,6 +72,12 @@ or `team: true`.
 - The last enabled fleet admin can no longer be removed by revoking their grant
   or by disabling the account.
 
+### Fixed
+
+- A control plane started before the dashboard was built kept showing the
+  "not hosting the dashboard bundle" page until it was restarted. The bundle is
+  now looked up on every request, so it is served as soon as it exists.
+
 ## [0.0.3] — 2026-11-16
 
 ### Added

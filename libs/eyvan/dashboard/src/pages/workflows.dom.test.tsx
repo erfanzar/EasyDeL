@@ -391,7 +391,7 @@ describe("WorkflowsPage, WorkflowDetailPage, Lineage, Diff & Rerun", () => {
 
     await screen.findByTestId("workflow-lineage-graph");
     await waitFor(() => expect(screen.getByTestId("workflow-diff-view").textContent).toContain("ns_steps"));
-    expect(screen.getByTestId("workflow-diff-view").textContent).toContain("Custom Repos & Packages");
+    expect(screen.getByTestId("workflow-diff-view").textContent).toContain("Repos and packages");
   });
 
   it("supports clicking fork parent on WorkflowLineageGraph and renders typed hook overrides in WorkflowRerunDrawer", async () => {
@@ -507,6 +507,60 @@ describe("WorkflowsPage, WorkflowDetailPage, Lineage, Diff & Rerun", () => {
     await waitFor(() => expect(onLaunch).toHaveBeenCalledTimes(1));
     expect(onLaunch.mock.calls[0][0]).not.toHaveProperty("hook_inputs_overrides");
     expect(onLaunch.mock.calls[0][0]).toMatchObject({ version: 1 });
+  });
+
+  it("edits json hook inputs as text, blocks launch while invalid and treats empty as the default", async () => {
+    const jsonRevision: WorkflowRevisionRecord = {
+      ...SAMPLE_REVISION,
+      runtime: {
+        ...createDefaultRuntime(),
+        python_hooks: [
+          {
+            id: "hook_json",
+            label: "Sched",
+            target: "pre_init",
+            entrypoint: "sched:setup",
+            invoke_mode: "call",
+            inputs: { cfg: { lr: 0.001 } },
+            input_schema: [{ name: "cfg", value_type: "json", default: null, required: false, description: "" }],
+            enabled: true,
+          },
+        ],
+      },
+    };
+    const onLaunch = vi.fn(async () => ({
+      launch: SAMPLE_DETAIL.recent_launches[0].launch,
+      workload: { id: "wl_json" },
+    }));
+    render(
+      <WorkflowRerunDrawer
+        open
+        workflow={SAMPLE_WORKFLOW}
+        revision={jsonRevision}
+        revisions={SAMPLE_REVISIONS}
+        shapes={SHAPES}
+        onClose={vi.fn()}
+        onLaunch={onLaunch}
+      />,
+    );
+
+    const area = screen.getByLabelText("Sched cfg") as HTMLTextAreaElement;
+    expect(area.tagName).toBe("TEXTAREA");
+    expect(area.value).toBe(JSON.stringify({ lr: 0.001 }, null, 2));
+    const launch = screen.getByRole("button", { name: "Launch v2" }) as HTMLButtonElement;
+
+    fireEvent.change(area, { target: { value: "{lr: 1}" } });
+    expect(area.getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByText(/^Not valid JSON: .+Use double quotes for keys and strings/)).toBeTruthy();
+    expect(launch.disabled).toBe(true);
+
+    fireEvent.change(area, { target: { value: "" } });
+    expect(area.getAttribute("aria-invalid")).toBeNull();
+    expect(launch.disabled).toBe(false);
+    fireEvent.click(launch);
+    await waitFor(() => expect(onLaunch).toHaveBeenCalledTimes(1));
+    expect(onLaunch.mock.calls[0]).toBeDefined();
+    expect((onLaunch.mock.calls[0] as unknown[])[0]).not.toHaveProperty("hook_inputs_overrides");
   });
 
   it("does not request fork_parent diff on open for a v1 workflow whose fork parent is not viewable", async () => {

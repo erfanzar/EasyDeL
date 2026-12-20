@@ -78,7 +78,7 @@ const parserOpts = (entries?: Array<string | { id?: string; name?: string; summa
   ...(entries ?? []).flatMap((p): F.Opt[] => {
     const id = Y.catalogEntryId(p);
     const s = Y.catalogEntrySummary(p);
-    return id ? [[id, s ? `${id} — ${s.slice(0, 48)}` : id, s]] : [];
+    return id ? [[id, s ? `${id} - ${s.slice(0, 48)}` : id, s]] : [];
   }),
 ];
 
@@ -152,8 +152,8 @@ function Stage2Section(p: EasyDeLInfraAndRuntimeInspectorProps) {
           <code>serve.tool_parser_name</code> is deprecated. Set <code>esurge.parsing.tool_parser</code> below instead.
         </F.Alert>
       )}
-      <F.Card title="eSurge Engine & Parsers" readOnly={readOnly} bind={esBind} specs={esurgeSpecs} />
-      <F.Card title={`Evaluation Benchmarks & Settings (${tasks.length} selected)`}>
+      <F.Card title="eSurge engine and parsers" readOnly={readOnly} bind={esBind} specs={esurgeSpecs} />
+      <F.Card title={`Evaluation benchmarks (${tasks.length} selected)`}>
         <div className="wf-chip-row">{EVAL_CATS.map(catBtn)}</div>
         <div className="wf-chip-row" aria-label="Official EasyDeL benchmarks">
           {visible.map(benchBtn)}
@@ -161,7 +161,7 @@ function Stage2Section(p: EasyDeLInfraAndRuntimeInspectorProps) {
         {!readOnly && <F.InlineAdd {...taskAdd} onAdd={addCustom} small />}
         <F.FieldGrid specs={EVAL_FIELDS} bind={evBind} readOnly={readOnly} />
       </F.Card>
-      <F.Card title={`Ordered Pipeline Actions (${actions.length})`}>
+      <F.Card title={`Pipeline actions, in order (${actions.length})`}>
         <F.ChipList pillClass="wf-pill-flow" readOnly={readOnly} items={actionItems} />
       </F.Card>
     </div>
@@ -196,7 +196,7 @@ function InfraSection(p: EasyDeLInfraAndRuntimeInspectorProps) {
   const hwBind = F.objBinding(hw, patchHw);
   const offerOpts: F.Opt[] = [
     ["", "Choose hardware (or set at launch time)"],
-    ...offers.map(([k, pools]): F.Opt => [k, `${k} · ${F.plural(pools.length, "pool")}`]),
+    ...offers.map(([k, pools]): F.Opt => [k, `${k} (${F.plural(pools.length, "pool")})`]),
     ...(selKey && !offers.some(([k]) => k === selKey) ? [[selKey, selKey] as const] : []),
   ];
   const hwSpecs = F.fields(HW_TABLE, {
@@ -229,12 +229,12 @@ function InfraSection(p: EasyDeLInfraAndRuntimeInspectorProps) {
   const trBind = F.objBinding(tracking, (u) => p.onChangeTracking({ ...tracking, ...u }));
   const secretTitle = (
     <>
-      <KeyRound size={13} aria-hidden="true" /> Secret Mounts ({Object.keys(secretMounts).length})
+      <KeyRound size={13} aria-hidden="true" /> Secret mounts ({Object.keys(secretMounts).length})
     </>
   );
   const secretHint = (
     <>
-      Bind credentials as <code>secret://...</code> references — never paste raw API tokens into YAML or Environment.
+      Bind credentials as <code>secret://...</code> references - never paste raw API tokens into YAML or Environment.
     </>
   );
   const defSec = (k: string) => `secret://${k.toLowerCase()}`;
@@ -243,8 +243,8 @@ function InfraSection(p: EasyDeLInfraAndRuntimeInspectorProps) {
     <div className="wf-inspector-stack">
       <F.Header kind="infra" />
       {mismatch && <F.Alert>{mismatch}</F.Alert>}
-      <F.Card title="Hardware & Scheduling" bind={hwBind} readOnly={readOnly} specs={hwSpecs} after={ckptAfter} />
-      <F.Card title="Eyvan Run Tracking" specs={TRACKING_FIELDS} bind={trBind} readOnly={readOnly} />
+      <F.Card title="Hardware and scheduling" bind={hwBind} readOnly={readOnly} specs={hwSpecs} after={ckptAfter} />
+      <F.Card title="Run tracking" specs={TRACKING_FIELDS} bind={trBind} readOnly={readOnly} />
       <F.Card title={secretTitle} hint={secretHint}>
         <F.KvMapEditor
           values={secretMounts}
@@ -255,7 +255,7 @@ function InfraSection(p: EasyDeLInfraAndRuntimeInspectorProps) {
           labels={SECRET_LABELS}
         />
       </F.Card>
-      <F.Card title={`Plaintext Environment Variables (${Object.keys(env).length})`}>
+      <F.Card title={`Environment variables, plaintext (${Object.keys(env).length})`}>
         <F.KvMapEditor values={env} onChange={p.onChangeEnvironment} readOnly={readOnly} labels={ENV_LABELS} />
       </F.Card>
     </div>

@@ -28,7 +28,9 @@ describe("RunsPage", () => {
     fireEvent.click(name);
     expect(onOpenRun).toHaveBeenCalledWith(mockRuns[0].run_id);
     const unknownRow = screen.getByRole("button", { name: "offline-eval" }).closest("tr")!;
-    expect(within(unknownRow).getAllByText("unknown")).toHaveLength(2);
+    const notReporting = within(unknownRow).getByText("Not reporting");
+    expect(notReporting.getAttribute("title")).toMatch(/nothing logged for over 5 minutes/);
+    expect(within(unknownRow).getAllByText("-").length).toBeGreaterThan(0);
     expect(screen.queryByText("healthy")).toBeNull();
     fireEvent.change(screen.getByRole("searchbox", { name: "Filter runs" }), { target: { value: "offline" } });
     expect(screen.queryByRole("button", { name: mockRuns[0].name })).toBeNull();
@@ -67,7 +69,7 @@ describe("RunDetailPage", () => {
     expect(screen.getByRole("heading", { name: "Config" })).toBeDefined();
     expect(screen.getByRole("heading", { name: "Summary" })).toBeDefined();
     const stats = within(screen.getByRole("region", { name: "Logging statistics" }));
-    expect(stats.getByText("Dropped · rate")).toBeDefined();
+    expect(stats.getByText("Dropped (rate)")).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: run.workload_id! }));
     expect(onOpenWorkload).toHaveBeenCalledWith(run.workload_id);
     fireEvent.change(screen.getByRole("combobox", { name: "X axis" }), { target: { value: "env_steps" } });

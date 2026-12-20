@@ -106,7 +106,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
       <AuthState
         icon={<AlertTriangle size={22} />}
         title="This plane requires its local credential"
-        detail="Every caller must present this machine's Eyvan development credential, and a browser cannot read the file it lives in. Run `eyvan dashboard` in your terminal to open this page with the credential attached, or paste the URL/credential once below — it stays saved in this browser for future tabs and reloads."
+        detail="Every caller must present this machine's Eyvan development credential, and a browser cannot read the file it lives in. Run `eyvan dashboard` in your terminal to open this page with the credential attached, or paste the URL/credential once below - it stays saved in this browser for future tabs and reloads."
         isError
         action={<LocalCredentialUnlockForm />}
       />

@@ -41,8 +41,8 @@ export function claudeCodeStatusText(status: T.ClaudeCodeStatus): string {
   if (!status.logged_in) return "Not signed in";
   const kind = status.subscription_type?.trim();
   const plan = kind ? (/^claude\b/i.test(kind) ? kind : `Claude ${kind[0].toUpperCase()}${kind.slice(1)}`) : "";
-  const tail = [plan, status.auth_method?.trim() ? `via ${status.auth_method.trim()}` : ""].filter(Boolean).join(" ");
-  return tail ? `Signed in · ${tail}` : "Signed in";
+  const via = status.auth_method?.trim();
+  return ["Signed in", plan && `with ${plan}`, via && `via ${via}`].filter(Boolean).join(" ");
 }
 
 export function presetBadge(preset: T.AssistantPreset): { text: string; tone: "accent" | "ok" | "plain" } {
@@ -190,7 +190,7 @@ const discoveryText = (d: DiscoveryState, can: boolean, editUrl: boolean, hasUrl
     : d.state === "done"
       ? d.source === "live"
         ? `${d.count} models from the provider`
-        : `Showing suggested models${d.detail ? ` — ${d.detail}` : ""}`
+        : `Showing suggested models${d.detail ? ` - ${d.detail}` : ""}`
       : can
         ? ""
         : editUrl && !hasUrl
@@ -353,7 +353,7 @@ function ProviderForm({
 
   return (
     <form
-      className="provider-form"
+      className="provider-form form-stack"
       noValidate
       aria-label={editing ? `Edit ${editing.name}` : `Add ${preset.label}`}
       onSubmit={(e) => void save(e)}
@@ -374,7 +374,7 @@ function ProviderForm({
       {claudeCode && <ClaudeCodeCard client={client} pollMs={claudeCodePollMs} onStatus={setClaudeStatus} />}
 
       {!claudeCode && (
-        <div className="form-grid form-grid-two">
+        <>
           {form.showKey &&
             S.inp("API key", form.apiKey, setF("apiKey"), {
               id: `${extraId}-key`,
@@ -399,7 +399,7 @@ function ProviderForm({
               cls: "checkbox-field",
               disabled: busy,
             })}
-        </div>
+        </>
       )}
 
       {claudeReady && (
@@ -445,7 +445,7 @@ function ProviderForm({
               {!models.length && <span className="field-hint">No models listed yet.</span>}
               {models.length > 0 && !visible.length && <span className="field-hint">No models match.</span>}
             </div>
-            <div className="form-grid form-grid-two">
+            <div className="form-stack">
               {S.fieldSel("Default model", chosenDefault, setF("defaultModel"), checked, {
                 disabled: busy || !checked.length,
               })}
@@ -473,7 +473,7 @@ function ProviderForm({
 
           <details className="provider-advanced">
             <summary>Advanced</summary>
-            <div className="form-grid form-grid-two">
+            <div className="form-row">
               {S.inp("Name", form.name, setF("name"), { ph: preset.label, disabled: busy })}
               {S.inp("Max steps", form.maxSteps, setF("maxSteps"), {
                 type: "number",
@@ -600,11 +600,12 @@ export function AssistantProvidersSettings({
                         {(p.preset ? presetById.get(p.preset)?.label : undefined) ?? p.preset ?? "Custom"}
                       </span>
                       <span className={S.cx("badge-tag", p.has_api_key && "badge-tag-ok")}>
-                        {p.has_api_key ? "key set" : "no key"}
+                        {p.has_api_key ? "Key set" : "No key"}
                       </span>
                     </span>
                     <span className="provider-row-meta">
-                      {S.plural(p.models.length, "model")} · default {p.default_model || "—"}
+                      <span>{S.plural(p.models.length, "model")}</span>
+                      <span>Default {p.default_model || "not set"}</span>
                     </span>
                   </div>
                   <div className="provider-row-actions">

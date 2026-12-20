@@ -3,16 +3,25 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import "../styles/evals-inference.css";
 import * as Ic from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ApiError, workloadStatus } from "../api/client";
 import { BUILTIN_EASYDEL_BENCHMARKS, BUILTIN_EASYDEL_CATALOG } from "../components/easydel/yamlSync";
 import * as S from "../components/ui";
-import { formatDateTime, formatDurationSeconds, formatSpend, groupShapeOffers, zonesForOffer } from "../lib/format";
+import {
+  formatDateTime,
+  formatDurationSeconds,
+  formatSpend,
+  formatTokenCount,
+  groupShapeOffers,
+  parseTokenCount,
+  zonesForOffer,
+} from "../lib/format";
 import type * as T from "../types";
 import { EvaluationReview, matchesEvaluation } from "./EvaluationReview";
-import { extractServeSummary, loadServeBundle, ServeSpecPills } from "./InferencePage";
+import { extractServeSummary, loadServeBundle, Pairs, ServeSpecMeta } from "./InferencePage";
 
 export interface EvaluationsPageProps {
   initialEvaluationId?: string;
@@ -54,70 +63,84 @@ type Admission =
 
 const validId = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(id);
 
-const SUITE_PRESETS: Array<[string, string, string, string[], number?, string?, string?]> = [
-  [
-    "frontier_262k",
-    "Frontier Reasoning 262K",
-    "AIME 2025 · LiveCodeBench v6 · GPQA Diamond",
-    ["aime25", "lcb_v6", "gpqa_diamond"],
-    262_144,
-    "xhigh",
-  ],
+/** [id, label, benchmarks, max tokens, reasoning effort, harbor agent] */
+const SUITE_PRESETS: Array<[string, string, string[], number?, string?, string?]> = [
+  ["frontier_262k", "Frontier reasoning 256K", ["aime25", "lcb_v6", "gpqa_diamond"], 262_144, "xhigh"],
   [
     "agentic_swe",
     "Agentic SWE",
-    "DeepSWE 1.1 · Terminal-Bench 2.1 · SWE-bench Pro",
     ["deep_swe_1_1", "terminal_bench_2_1", "swe_bench_pro"],
     undefined,
     undefined,
     "claude-code",
   ],
-  [
-    "math_olympiad",
-    "Full Math Olympiad",
-    "AIME 24 & 25 · HMMT Feb 25 · MATH-500 · AMC 23",
-    ["aime24", "aime25", "hmmt_feb25", "math500", "amc23"],
-    32_768,
-  ],
-  [
-    "coding_suite",
-    "Coding Suite",
-    "LCB v6 · LiveCodeBench · HumanEval+ · MBPP+",
-    ["lcb_v6", "livecodebench", "humaneval_plus", "mbpp_plus"],
-    65_536,
-  ],
+  ["math_olympiad", "Math olympiad", ["aime24", "aime25", "hmmt_feb25", "math500", "amc23"], 32_768],
+  ["coding_suite", "Coding", ["lcb_v6", "livecodebench", "humaneval_plus", "mbpp_plus"], 65_536],
 ];
-const CATEGORY_TABS =
-  "all:All|math:Math|science:Science & Knowledge|coding:Coding|agentic:Agentic SWE & Terminal|lm_eval:lm-eval Harness"
-    .split("|")
-    .map((s) => s.split(":") as [string, string]);
+const CATEGORY_TABS: Array<[string, string]> = [
+  ["all", "All"],
+  ["math", "Math"],
+  ["science", "Science and knowledge"],
+  ["coding", "Coding"],
+  ["agentic", "Agentic SWE and terminal"],
+  ["lm_eval", "lm-eval harness"],
+];
+/** Max tokens shortcuts beside the field; each fills the exact number (Auto clears it). */
 const MAX_TOKENS_PRESETS: Array<[string, number | null]> = [
   ["Auto", null],
   ["32K", 32_768],
   ["64K", 65_536],
   ["128K", 131_072],
-  ["262K", 262_144],
+  ["256K", 262_144],
 ];
-const REASONING_LEVELS: Array<[string, string]> = ["", "low", "medium", "high", "xhigh"].map((v) => [
-  v || "Default",
-  v,
-]);
+const REASONING_LEVELS: Array<[string, string]> = [
+  ["Default", ""],
+  ["Low", "low"],
+  ["Medium", "medium"],
+  ["High", "high"],
+  ["Extra high", "xhigh"],
+];
 const HARBOR_AGENTS = ["claude-code", "mini-swe-agent", "terminus-2"];
-const METRIC_LABELS = "avg_at_k:avg@k|pass_rate:pass%|pass_at_k:pass@k|acc_norm:acc_norm|exact_match:EM"
-  .split("|")
-  .map((s) => s.split(":") as [string, string]);
-const NUM_OPT_FIELDS: ReadonlyArray<
-  ["k" | "temperature" | "concurrency" | "num_fewshot" | "limit", string, string, string, number?, number?, string?]
-> = [
-  ["k", "k override", "Samples k override", "auto", 1, 256],
-  ["temperature", "Temperature", "Eval temperature override", "0.6", 0, 5, "0.05"],
-  ["concurrency", "Concurrency", "Eval concurrency override", "32", 1, 1024],
-  ["num_fewshot", "Few-shot", "Few-shot count", "auto", 0, 100],
-  ["limit", "Item limit", "Eval item limit", "all", 1],
+const METRIC_LABELS: Array<[string, string]> = [
+  ["avg_at_k", "avg@k"],
+  ["pass_rate", "pass%"],
+  ["pass_at_k", "pass@k"],
+  ["acc_norm", "acc_norm"],
+  ["exact_match", "EM"],
 ];
+const NUM_OPT_FIELDS: ReadonlyArray<
+  [
+    "k" | "temperature" | "concurrency" | "num_fewshot" | "limit",
+    string,
+    string,
+    string,
+    number?,
+    number?,
+    string?,
+    string?,
+  ]
+> = [
+  ["temperature", "Temperature", "Eval temperature override", "0.6", 0, 5, "0.05"],
+  ["k", "Samples (k)", "Samples k override", "Auto", 1, 256],
+  ["concurrency", "Concurrency", "Eval concurrency override", "32", 1, 1024],
+  ["num_fewshot", "Few-shot examples", "Few-shot count", "Auto", 0, 100],
+  [
+    "limit",
+    "Limit items per benchmark",
+    "Eval item limit",
+    "All",
+    1,
+    undefined,
+    undefined,
+    "Use a small number for a quick check",
+  ],
+];
+/** Temperature and samples sit in the Generation step; the rest live under Advanced. */
+const GEN_FIELDS = NUM_OPT_FIELDS.slice(0, 2);
+const ADVANCED_FIELDS = NUM_OPT_FIELDS.slice(2);
 const ENDPOINT_FIELDS: ReadonlyArray<["openai" | "model" | "anthropic" | "secret", string, string, string, string?]> = [
-  ["openai", "OpenAI-compatible URL *", "Live endpoint OpenAI URL", "http://192.0.2.12:11556/v1"],
-  ["model", "Served Model ID *", "Live endpoint served model", "Qwen/Qwen3-32B"],
+  ["openai", "OpenAI-compatible URL", "Live endpoint OpenAI URL", "http://192.0.2.12:11556/v1"],
+  ["model", "Served model ID", "Live endpoint served model", "Qwen/Qwen3-32B"],
   [
     "anthropic",
     "Anthropic URL (optional, for Harbor Claude Code)",
@@ -126,17 +149,15 @@ const ENDPOINT_FIELDS: ReadonlyArray<["openai" | "model" | "anthropic" | "secret
   ],
   [
     "secret",
-    "API Key Secret Reference (optional)",
+    "API key secret reference (optional)",
     "API key secret mount",
     "gcp-secret://project/esurge-key or ESURGE_API_KEY",
-    "Never enter a plaintext key; pass a gcp-secret:// or file:/// URI or secret mount key.",
+    "Use a gcp-secret:// or file:/// URI or a secret mount key. Never paste a plaintext key.",
   ],
 ];
 const asNum = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
-const fmtScore = (v: number | null) => (v === null ? "—" : `${(v >= 0 && v <= 1 ? v * 100 : v).toFixed(1)}%`);
-const checkDot = (on: boolean) => (
-  <span className={S.cx("eval-check-dot", on && "eval-check-dot-active")}>{on && S.ico(Ic.Check, 10)}</span>
-);
+const fmtScore = (v: number | null) => (v === null ? "-" : `${(v >= 0 && v <= 1 ? v * 100 : v).toFixed(1)}%`);
+const metricLabel = (key: string | undefined) => METRIC_LABELS.find(([k]) => k === key)?.[1] ?? key ?? "score";
 const primaryLabel = (spec: T.EasyDeLBenchmarkSpec | undefined, m: T.EvaluationBenchmarkMetrics) =>
   METRIC_LABELS.find(([k]) => spec?.primary_metric === k || (m as Record<string, unknown>)[k] !== undefined)?.[1] ??
   spec?.primary_metric ??
@@ -158,98 +179,120 @@ const progressPct = (m: T.EvaluationBenchmarkMetrics, state: string) => {
   return Math.max(0, Math.min(100, raw));
 };
 
-const stepCard = (step: number, title: string, subtitle: string, children: ReactNode, action?: ReactNode) => (
-  <div className="eval-step-card">
-    <div className="eval-step-head">
-      <div className="eval-step-title">
-        <span className="eval-step-badge">{step}</span>
-        <div>
-          <h3>{title}</h3>
-          <p>{subtitle}</p>
-        </div>
-      </div>
+const step = (n: number, title: string, ready: boolean, summary: ReactNode, body: ReactNode, action?: ReactNode) => (
+  <section className="ei-step" aria-labelledby={`ei-step-${n}`}>
+    <header className="ei-step-head">
+      <span className={S.cx("ei-step-num", ready && "ei-step-num-done")} aria-hidden="true">
+        {ready ? S.ico(Ic.Check, 12) : n}
+      </span>
+      <h3 id={`ei-step-${n}`}>{title}</h3>
+      <span className="ei-step-summary">{summary}</span>
       {action}
-    </div>
-    {children}
-  </div>
+    </header>
+    <div className="ei-step-body">{body}</div>
+  </section>
 );
 
-const chipGroup = <V,>(label: string, items: Array<[string, V]>, active: V, onPick: (v: V) => void) => (
-  <div className="eval-settings-group">
-    <span className="eval-settings-label">{label}</span>
-    <div className="wf-chip-row">
+const optionGroup = <V,>(label: string, items: Array<[string, V]>, active: V, onPick: (v: V) => void) => (
+  <div className="ei-option-group" role="group" aria-label={label}>
+    <span className="ei-option-label">{label}</span>
+    <div className="ei-option-row">
       {items.map(([text, val]) =>
-        S.rb(text, () => onPick(val), S.cx("wf-pill wf-pill-clickable", active === val && "wf-pill-model"), {
+        S.rb(text, () => onPick(val), S.cx("ei-option", active === val && "ei-option-on"), {
           key: text,
+          pressed: active === val,
         }),
       )}
     </div>
   </div>
 );
 
-function renderMetricCard(
-  runId: string,
-  state: string,
-  benchId: string,
-  spec: T.EasyDeLBenchmarkSpec | undefined,
-  m: T.EvaluationBenchmarkMetrics,
-) {
-  const n = (k: keyof T.EvaluationBenchmarkMetrics) => asNum(m[k]);
-  const done = n("completed");
-  const total = n("total");
-  const trunc = n("trunc_pct");
-  const tokS = n("tok_per_s") ?? n("agg_tok_per_s");
-  const pct = progressPct(m, state);
-  const label = primaryLabel(spec, m);
-  const pill = (v: number | null, fmt: (x: number) => string, cls?: string): [string | false, string?] => [
-    v !== null && fmt(v),
-    cls,
-  ];
-  const pills: Array<[string | false, string?]> = [
-    pill(n("maj_at_k"), (v) => `maj@k ${fmtScore(v)}`),
-    pill(label !== "pass@k" ? n("pass_at_k") : null, (v) => `pass@k ${fmtScore(v)}`),
-    pill(n("pass_given_stop"), (v) => `pass|stop ${fmtScore(v)}`, "wf-pill-hook"),
-    pill(trunc, (v) => `trunc ${fmtScore(v)}`, trunc !== null && trunc > 5 ? "wf-pill-flow" : undefined),
-    pill(tokS, (v) => `${v.toFixed(1)} tok/s`, "wf-pill-code"),
-    pill(n("elapsed_s"), formatDurationSeconds),
-  ];
-  return (
-    <div key={benchId} className="eval-metric-card" data-testid={`eval-metric-${runId}-${benchId}`}>
-      <div className="eval-metric-head">
-        <div>
-          <strong>{spec?.display_name ?? benchId}</strong>
-          <span className="eval-bench-id mono">{benchId}</span>
-        </div>
-        <span className="eval-metric-progress-label mono">
-          {done !== null && total !== null ? `${done} / ${total}` : pct > 0 ? `${Math.round(pct)}%` : "pending"}
-        </span>
-      </div>
-      <div className="eval-metric-score-row">
-        <span className="eval-metric-score">{fmtScore(n("score"))}</span>
-        <span className="eval-metric-score-label">{label}</span>
-      </div>
-      <div
-        className="eval-progress-track"
-        role="progressbar"
-        aria-label={`${spec?.display_name ?? benchId} progress`}
-        aria-valuenow={Math.round(pct)}
-        aria-valuemin={0}
-        aria-valuemax={100}
-      >
-        <div className="eval-progress-fill" style={{ width: `${pct}%` }} />
-      </div>
-      <div className="wf-chip-row">
-        {pills.map(([t, c]) =>
-          t ? (
-            <span key={t} className={S.cx("wf-pill", c)}>
-              {t}
-            </span>
-          ) : null,
-        )}
-      </div>
-    </div>
-  );
+interface BenchResult {
+  id: string;
+  spec?: T.EasyDeLBenchmarkSpec;
+  m: T.EvaluationBenchmarkMetrics;
+  /** Run state, or "pending" for a benchmark the tracker reported as missing. */
+  state: string;
 }
+
+const resultColumns = S.cols<BenchResult>([
+  [
+    "bench",
+    "Benchmark",
+    ({ id, spec }) => (
+      <span className="ei-cell-stack">
+        <strong>{spec?.display_name ?? id}</strong>
+        <span className="ei-sub mono">{id}</span>
+      </span>
+    ),
+  ],
+  [
+    "progress",
+    "Progress",
+    ({ id, spec, m, state }) => {
+      const pct = progressPct(m, state);
+      const done = asNum(m.completed);
+      const total = asNum(m.total);
+      return (
+        <span className="ei-cell-stack ei-progress-cell">
+          <span className="tabular">
+            {done !== null && total !== null ? `${done} / ${total}` : pct > 0 ? `${Math.round(pct)}%` : "Pending"}
+          </span>
+          <span
+            className={S.cx("ei-bar", pct >= 100 && "ei-bar-done")}
+            role="progressbar"
+            aria-label={`${spec?.display_name ?? id} progress`}
+            aria-valuenow={Math.round(pct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            <span style={{ width: `${pct}%` }} />
+          </span>
+        </span>
+      );
+    },
+  ],
+  [
+    "score",
+    "Score",
+    ({ spec, m }) => (
+      <span className="ei-cell-stack">
+        <strong className="ei-score tabular">{fmtScore(asNum(m.score))}</strong>
+        <span className="ei-sub">{primaryLabel(spec, m)}</span>
+      </span>
+    ),
+  ],
+  [
+    "details",
+    "Details",
+    ({ spec, m }) => {
+      const n = (k: keyof T.EvaluationBenchmarkMetrics) => asNum(m[k]);
+      const trunc = n("trunc_pct");
+      const tokS = n("tok_per_s") ?? n("agg_tok_per_s");
+      const elapsed = n("elapsed_s");
+      const items: Array<[string, string | null, string?]> = [
+        ["maj@k", n("maj_at_k") === null ? null : fmtScore(n("maj_at_k"))],
+        ["pass@k", primaryLabel(spec, m) === "pass@k" || n("pass_at_k") === null ? null : fmtScore(n("pass_at_k"))],
+        ["pass|stop", n("pass_given_stop") === null ? null : fmtScore(n("pass_given_stop"))],
+        ["trunc", trunc === null ? null : fmtScore(trunc), trunc !== null && trunc > 5 ? "ei-warn" : undefined],
+        ["Speed", tokS === null ? null : `${tokS.toFixed(1)} tok/s`],
+        ["Elapsed", elapsed === null ? null : formatDurationSeconds(elapsed)],
+      ];
+      const shown = items.filter(([, v]) => v !== null);
+      return shown.length ? (
+        <span className="ei-pairs ei-pairs-tight">
+          {shown.map(([k, v, cls]) => (
+            <span key={k} className={cls}>
+              <span className="ei-k">{k}</span> <span className="tabular">{v}</span>
+            </span>
+          ))}
+        </span>
+      ) : (
+        S.DASH
+      );
+    },
+  ],
+]);
 
 export function EvaluationsPage(p: EvaluationsPageProps) {
   const {
@@ -268,9 +311,17 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     secret: "",
   });
   const [selected, setSelected] = useState(["aime25", "lcb_v6", "gpqa_diamond"]);
-  const [ui, patchUi, setU] = S.useForm({ cat: "all", search: "", custom: "" });
+  const [ui, patchUi, setU] = S.useForm({
+    cat: "all",
+    search: "",
+    custom: "",
+    advanced: false,
+    tracking: false,
+    tokBlurred: false,
+  });
   const [cfg, patchCfg, setC] = S.useForm({
-    maxTokens: 262_144 as number | null,
+    /** Raw Max tokens text as typed; parsed with parseTokenCount (empty = Auto). */
+    maxTokens: "262144",
     effort: "",
     k: "",
     temperature: "",
@@ -372,7 +423,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
   if (unlistedZone) zoneOptions.unshift([hw.zone, `${hw.zone} (not listed)`]);
   const zoneRequired = unknownPlacement && !hw.zone;
 
-  const [allBenchmarks, byId, catCounts, filtered, selectedSet, hasAgentic] = useMemo(() => {
+  const [byId, catCounts, filtered, selectedSet, hasAgentic] = useMemo(() => {
     const all = studioRes.data?.catalog.benchmarks?.length
       ? studioRes.data.catalog.benchmarks
       : BUILTIN_EASYDEL_BENCHMARKS;
@@ -393,7 +444,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       const s = map.get(id);
       return s?.category === "agentic" || s?.runner === "harbor" || s?.requires_docker;
     });
-    return [all, map, counts, flt, selSet, agentic] as const;
+    return [map, counts, flt, selSet, agentic] as const;
   }, [selected, studioRes.data?.catalog.benchmarks, ui.cat, ui.search]);
 
   const [compareSet, serveWfById, serveSummaries] = useMemo(
@@ -422,8 +473,14 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
   const step2Ready = selected.length > 0;
   const [effectiveFleet, effectiveShape] = hw.offer.split("/", 2);
   const step3Ready = Boolean(effectiveFleet && effectiveShape && !staleOffer && !unlistedZone && !zoneRequired);
+  const tok = parseTokenCount(cfg.maxTokens);
+  const tokError = !tok.ok && ui.tokBlurred ? tok.error : null;
+  const setMaxTokens = (raw: string) => {
+    patchCfg({ maxTokens: raw });
+    patchUi({ tokBlurred: false });
+  };
 
-  const canReview = canSubmit && step1Ready && step2Ready && step3Ready;
+  const canReview = canSubmit && step1Ready && step2Ready && step3Ready && tok.ok;
   const staleReview =
     admission?.phase === "review" &&
     (!canReview ||
@@ -434,9 +491,9 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       (admission.body.inference_workflow_id !== undefined &&
         (admission.body.inference_workflow_id !== src.wfId || admission.body.inference_version !== sourceVersion)));
   const reviewKickoff = async () => {
-    if (!canReview || admission || pending.current) return;
+    if (!canReview || !tok.ok || admission || pending.current) return;
     const evalOptions: T.EvalOptionsInput = {};
-    if (cfg.maxTokens !== null) evalOptions.max_tokens = cfg.maxTokens;
+    if (tok.value !== null) evalOptions.max_tokens = tok.value;
     if (cfg.effort.trim()) evalOptions.reasoning_effort = cfg.effort.trim();
     for (const [k] of NUM_OPT_FIELDS) {
       const r = cfg[k].trim();
@@ -518,137 +575,210 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     } finally {
       pending.current = null;
     }
-    p.onNotify?.(`Evaluation kicked off (${admission.body.benchmarks.length} benchmarks)`);
+    p.onNotify?.(`Started evaluation of ${S.plural(admission.body.benchmarks.length, "benchmark")}`);
     if (!lookupId) evalsRes.reload();
   };
 
   const sourceLabel =
-    src.mode === "workflow"
-      ? source
-        ? `Saved workflow v${sourceVersion}`
-        : "Select Inference Workflow"
-      : "Attach Running Endpoint";
-  const flowNodes: Array<[boolean, number, string, string]> = [
-    [step1Ready, 1, "Inference Source", sourceLabel],
-    [
-      step2Ready,
-      2,
-      `Attached Benchmarks (${selected.length})`,
-      selected.length
-        ? selected.slice(0, 3).join(", ") + (selected.length > 3 ? ` +${selected.length - 3}` : "")
-        : "Choose benchmarks",
-    ],
-    [step3Ready, 3, "Live Metrics & Tracker", step3Ready ? `${effectiveFleet}/${effectiveShape}` : "Pick hardware"],
-  ];
+    src.mode === "workflow" ? (source ? `Saved workflow v${sourceVersion}` : "No workflow chosen") : "Running endpoint";
+  const hardwareLabel = step3Ready ? `${effectiveFleet}/${effectiveShape}${hw.pods > 1 ? ` × ${hw.pods}` : ""}` : null;
+  const tokenLabel = !tok.ok
+    ? "Max tokens needs a whole number"
+    : tok.value === null
+      ? "Max tokens auto"
+      : `Max tokens ${formatTokenCount(tok.value)}`;
+  const generationLabel = `${tokenLabel}, ${(
+    REASONING_LEVELS.find(([, v]) => v === cfg.effort)?.[0] ?? cfg.effort
+  ).toLowerCase()} effort`;
+  const maxTokensField = (
+    <div className="field ei-tokens">
+      <label htmlFor="ei-max-tokens">Max tokens</label>
+      <div className="ei-tokens-row">
+        <input
+          id="ei-max-tokens"
+          type="text"
+          inputMode="numeric"
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="Auto"
+          value={cfg.maxTokens}
+          aria-invalid={tokError ? true : undefined}
+          aria-describedby="ei-max-tokens-note"
+          onChange={(e) => setMaxTokens(e.target.value)}
+          onBlur={() => setU("tokBlurred")(true)}
+        />
+        <div className="ei-preset-row" role="group" aria-label="Max tokens presets">
+          {MAX_TOKENS_PRESETS.map(([text, val]) => {
+            const on = tok.ok && tok.value === val;
+            return S.rb(
+              text,
+              () => setMaxTokens(val === null ? "" : String(val)),
+              S.cx("ei-preset", on && "ei-preset-on"),
+              {
+                key: text,
+                pressed: on,
+              },
+            );
+          })}
+        </div>
+      </div>
+      {tokError ? (
+        <small id="ei-max-tokens-note" className="ei-field-error" role="alert">
+          {tokError}
+        </small>
+      ) : (
+        <small id="ei-max-tokens-note" className="field-hint">
+          {!tok.ok
+            ? "Like 40000, 32k or 1M"
+            : tok.value === null
+              ? "Each benchmark uses its own default"
+              : `${formatTokenCount(tok.value)} tokens`}
+        </small>
+      )}
+    </div>
+  );
+  const numField = ([k, label, aria, ph, min, max, stepAttr, hint]: (typeof NUM_OPT_FIELDS)[number]) =>
+    S.inp(label, cfg[k], setC(k), { type: "number", aria, ph, min, max, step: stepAttr, hint });
 
-  const renderRunCard = (run: T.EvaluationRunSummary | T.EvaluationRunDetail) => {
+  const benchCols = S.cols<T.EasyDeLBenchmarkSpec>([
+    [
+      "sel",
+      <span className="sr-only">Selected</span>,
+      (b) => (
+        <input
+          type="checkbox"
+          aria-label={`Select ${b.display_name}`}
+          checked={selectedSet.has(b.id)}
+          onClick={(e) => e.stopPropagation()}
+          onChange={() => toggleBench(b.id)}
+        />
+      ),
+      "ei-col-check",
+    ],
+    [
+      "name",
+      "Benchmark",
+      (b) => (
+        <span className="ei-cell-stack">
+          <strong>{b.display_name}</strong>
+          <span className="ei-sub mono">{b.id}</span>
+        </span>
+      ),
+      undefined,
+      (b) => b.description,
+    ],
+    ["items", "Items", (b) => (b.num_items != null ? b.num_items.toLocaleString() : "-"), "H:numeric ei-col-narrow"],
+    ["k", "k", (b) => b.default_k, "H:numeric"],
+    ["metric", "Metric", (b) => metricLabel(b.primary_metric), "H:ei-col-opt"],
+    ["grader", "Grader", (b) => b.grader, "H:ei-col-opt"],
+    [
+      "needs",
+      "Needs",
+      (b) =>
+        [b.requires_code_execution && "Code sandbox", b.requires_docker && "Docker"].filter(Boolean).join(", ") || "-",
+      "H:ei-col-opt",
+    ],
+  ]);
+
+  const renderRun = (run: T.EvaluationRunSummary | T.EvaluationRunDetail) => {
     if (!validId(run.workload_id)) return null;
     const detail = "missing_benchmarks" in run ? run : undefined;
     const missing = new Set(detail?.missing_benchmarks);
     const allIds = [...new Set([...run.benchmarks, ...Object.keys(run.live_metrics)])].filter(validId);
     // Raw tracker fields can contain arbitrary strings. Only show numeric metrics for known tasks.
-    const rawEntries = Object.entries(run.raw_metrics).filter(([k, v]) => {
-      const match = /^eval\/([\w.-]+)\/(\w+)$/.exec(k);
-      return (
-        match && byId.has(match[1]) && Object.hasOwn(run.live_metrics[match[1]] ?? {}, match[2]) && asNum(v) !== null
-      );
-    });
+    const rawEntries = Object.entries(run.raw_metrics)
+      .flatMap(([k, v]): Array<[string, number]> => {
+        const match = /^eval\/([\w.-]+)\/(\w+)$/.exec(k);
+        const n = asNum(v);
+        return match && byId.has(match[1]) && Object.hasOwn(run.live_metrics[match[1]] ?? {}, match[2]) && n !== null
+          ? [[k, n]]
+          : [];
+      })
+      .sort(([a], [b]) => a.localeCompare(b));
     const expanded = Boolean(expandedRuns[run.workload_id]);
-    const metaParts = [
-      validId(run.fleet) && validId(run.shape) && `${run.fleet}/${run.shape}${run.pods > 1 ? ` × ${run.pods}` : ""}`,
-      run.duration_seconds !== null && formatDurationSeconds(run.duration_seconds),
-      run.spend_usd !== null && formatSpend(run.spend_usd),
-      formatDateTime(run.created_at),
-    ].filter((x): x is string => Boolean(x));
     const toggleCmp = () => setCompareIds((cur) => S.toggleList(cur, run.tracker_run_id!));
+    const rows: BenchResult[] = allIds.map((id) => ({
+      id,
+      spec: byId.get(id),
+      m: run.live_metrics[id] ?? {},
+      state: missing.has(id) ? "pending" : run.state,
+    }));
     return (
-      <article key={run.workload_id} className="eval-run-card" data-testid={`eval-run-card-${run.workload_id}`}>
-        <div className="eval-run-top">
-          <div className="eval-run-identity">
+      <article key={run.workload_id} className="ei-run" data-testid={`eval-run-card-${run.workload_id}`}>
+        <div className="ei-run-head">
+          <div className="ei-run-title">
             {validId(run.tracker_run_id) && p.onCompareRuns && (
               <input
                 type="checkbox"
-                className="eval-compare-check"
+                className="ei-run-check"
                 aria-label={`Select ${run.workload_id} for comparison`}
                 checked={compareSet.has(run.tracker_run_id)}
                 onChange={toggleCmp}
               />
             )}
-            <div>
-              <div className="wf-card-title-group">
-                {S.uiBtn(null, run.workload_id, () => p.onOpenWorkload(run.workload_id), "title")}
-                {S.badge(validId(run.state) ? run.state : "Unknown", workloadStatus(run.state), true)}
-                {validId(run.tracker_run_status) && (
-                  <span className="wf-pill wf-pill-hook">tracker: {run.tracker_run_status}</span>
-                )}
-              </div>
-              <div className="wf-card-meta">{metaParts.join(" · ")}</div>
-            </div>
+            {S.rb(run.workload_id, () => p.onOpenWorkload(run.workload_id), "ei-link")}
+            {S.badge(validId(run.state) ? run.state : "Unknown", workloadStatus(run.state), true)}
           </div>
-          <div className="eval-run-links">
+          <div className="ei-run-links">
             {validId(run.inference_workflow_id) &&
-              S.uiBtn(
-                Ic.Server,
-                "Inference Workflow",
-                () => p.onOpenWorkflow(run.inference_workflow_id!),
-                "pill-model",
-              )}
+              S.uiBtn(Ic.Server, "Inference workflow", () => p.onOpenWorkflow(run.inference_workflow_id!), "text")}
             {validId(run.workflow_id) &&
-              S.uiBtn(Ic.Layers, "Eval Workflow", () => p.onOpenWorkflow(run.workflow_id!), "pill-flow")}
-            {S.uiBtn(null, "Workload", () => p.onOpenWorkload(run.workload_id), "sm", { after: Ic.ExternalLink })}
+              S.uiBtn(null, "Eval workflow", () => p.onOpenWorkflow(run.workflow_id!), "text")}
+            {S.uiBtn(null, "Workload", () => p.onOpenWorkload(run.workload_id), "text", { after: Ic.ArrowUpRight })}
             {validId(run.tracker_run_id) &&
               p.onOpenRun &&
-              S.uiBtn(null, "Tracker Run", () => p.onOpenRun!(run.tracker_run_id!), "sm", { after: Ic.ExternalLink })}
+              S.uiBtn(null, "Tracker run", () => p.onOpenRun!(run.tracker_run_id!), "text", {
+                after: Ic.ArrowUpRight,
+              })}
           </div>
         </div>
+        <Pairs
+          inline
+          items={[
+            validId(run.fleet) &&
+              validId(run.shape) && ["Hardware", `${run.fleet}/${run.shape}${run.pods > 1 ? ` × ${run.pods}` : ""}`],
+            run.duration_seconds !== null && ["Duration", formatDurationSeconds(run.duration_seconds)],
+            run.spend_usd !== null && ["Cost", formatSpend(run.spend_usd)],
+            ["Started", formatDateTime(run.created_at)],
+            validId(run.tracker_run_status) && ["Tracker run", run.tracker_run_status],
+            detail &&
+              Number.isSafeInteger(detail.inference_version) && ["Inference version", `v${detail.inference_version}`],
+            detail && validId(detail.launch_id) && ["Launch", detail.launch_id],
+          ]}
+        />
         {detail && (
-          <div className="wf-chip-row">
-            <span className="wf-pill">Tracker {detail.tracker}</span>
-            {Number.isSafeInteger(detail.inference_version) && (
-              <span className="wf-pill">Inference v{detail.inference_version}</span>
-            )}
-            {validId(detail.launch_id) && <span className="wf-pill">Launch {detail.launch_id}</span>}
-          </div>
-        )}
-        {missing.size > 0 && (
-          <p role="status">
-            Partial results · Missing scores: {[...missing].map((id) => (validId(id) ? id : "custom task")).join(", ")}
+          <p className="ei-note ei-run-note" role="status">
+            {`Tracker ${detail.tracker}.`}
+            {missing.size > 0 &&
+              ` Partial results. Missing scores: ${[...missing]
+                .map((id) => (validId(id) ? id : "custom task"))
+                .join(", ")}.`}
           </p>
         )}
-        {allIds.length > 0 && (
-          <div className="eval-metrics-grid">
-            {allIds.map((id) =>
-              renderMetricCard(
-                run.workload_id,
-                missing.has(id) ? "pending" : run.state,
-                id,
-                byId.get(id),
-                run.live_metrics[id] ?? {},
-              ),
-            )}
-          </div>
-        )}
+        {rows.length > 0 &&
+          S.tbl(rows, resultColumns, (r) => r.id, {
+            cls: "ei-table ei-results-table",
+            rawCls: true,
+            wrapCls: "ei-table-wrap",
+            rowTestId: (r) => `eval-metric-${run.workload_id}-${r.id}`,
+          })}
         {rawEntries.length > 0 && (
-          <div className="eval-raw-wrap">
+          <div className="ei-raw-wrap">
             {S.accordionBtn(
               expanded,
               () => setExpandedRuns((cur) => ({ ...cur, [run.workload_id]: !expanded })),
-              <>Live tracker metrics ({rawEntries.length} keys)</>,
-              { cls: "wf-drawer-toggle", size: 13 },
+              <span>Tracker metrics ({rawEntries.length})</span>,
+              { cls: "ei-disclosure", size: 13 },
             )}
             {expanded && (
-              <div className="eval-raw-grid">
-                {rawEntries
-                  .sort(([a], [b]) => a.localeCompare(b))
-                  .map(([k, v]) => (
-                    <div key={k} className="eval-raw-row">
-                      <span className="mono">{k}</span>
-                      <strong className="mono">
-                        {typeof v === "number" && (Number.isInteger(v) ? v : v.toFixed(4))}
-                      </strong>
-                    </div>
-                  ))}
-              </div>
+              <Pairs
+                cls="ei-raw"
+                keyCls="mono"
+                items={rawEntries.map(
+                  ([k, v]) =>
+                    [k, <span className="mono tabular">{Number.isInteger(v) ? v : v.toFixed(4)}</span>] as const,
+                )}
+              />
             )}
           </div>
         )}
@@ -660,65 +790,80 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     if (admission?.phase === "accepted") {
       const { workloadId, workflowId } = admission;
       return (
-        <section className="panel eval-studio" aria-label="Evaluation admission">
-          <div className="eval-kickoff-banner" role="status">
+        <S.Panel className="ei-panel" ariaLabel="Evaluation admission" title="Evaluation started">
+          <div className="ei-notice" role="status">
             <span>
-              Launched evaluation workload <strong className="mono">{workloadId}</strong>.
+              {S.ico(Ic.CheckCircle2, 14)} Started evaluation workload <strong className="mono">{workloadId}</strong>.
             </span>
-            <div className="wf-card-actions">
-              {S.uiBtn(null, "Open Workload", () => p.onOpenWorkload(workloadId), "sm")}
+            <div className="ei-actions">
+              {S.uiBtn(null, "Open workload", () => p.onOpenWorkload(workloadId), "sm")}
               {S.uiBtn(null, "View results", () => lookup(workloadId), "sm")}
               {validId(workflowId) &&
-                S.uiBtn(null, "Open Saved Eval Workflow", () => p.onOpenWorkflow(workflowId), "sm")}
+                S.uiBtn(null, "Open saved eval workflow", () => p.onOpenWorkflow(workflowId), "sm")}
               {S.uiBtn(Ic.Plus, "New admission", () => setAdmission(undefined), "sm")}
             </div>
           </div>
-        </section>
+        </S.Panel>
       );
     }
     if (admission) {
       const { body, phase } = admission;
       const busy = phase === "sending";
       const retry = phase === "uncertain";
+      const options = Object.entries(body.eval_options ?? {});
       return (
-        <section className="panel eval-studio" aria-label="Evaluation review">
-          <h2>Review evaluation</h2>
-          <p>
-            {body.live_endpoint
-              ? "Running endpoint"
-              : `Saved inference workflow ${body.inference_workflow_id} v${body.inference_version}`}{" "}
-            · {body.fleet}/{body.shape} × {body.pods} · {body.zone || "Any available zone"} ·{" "}
-            {body.save_as_workflow ? `Save as ${body.visibility} workflow` : "One-time run"}
-          </p>
-          <div className="wf-chip-row">
-            {body.benchmarks.map((id) => (
-              <span className="wf-pill wf-pill-hook" key={id}>
-                {byId.get(id)?.display_name ?? "Custom task"}
-              </span>
-            ))}
-            {Object.entries(body.eval_options ?? {}).map(([k, v]) => (
-              <span className="wf-pill" key={k}>
-                {k}: {v}
-              </span>
-            ))}
-          </div>
-          {phase === "checking" && <p role="status">Checking eligibility, locality and estimated cost…</p>}
+        <S.Panel
+          className="ei-panel ei-eval-review"
+          ariaLabel="Evaluation review"
+          title="Review evaluation"
+          subtitle="Check placement and estimated cost, then start the evaluation."
+        >
+          <Pairs
+            items={[
+              [
+                "Source",
+                body.live_endpoint
+                  ? "Running endpoint"
+                  : `Saved inference workflow ${body.inference_workflow_id} v${body.inference_version}`,
+              ],
+              ["Hardware", `${body.fleet}/${body.shape} × ${body.pods}`],
+              ["Zone", body.zone || "Any available zone"],
+              ["Run type", body.save_as_workflow ? `Save as ${body.visibility} workflow` : "One-time run"],
+              ["Benchmarks", body.benchmarks.map((id) => byId.get(id)?.display_name ?? "Custom task").join(", ")],
+              options.length > 0 && ["Options", options.map(([k, v]) => `${k} ${v}`).join(", ")],
+            ]}
+          />
+          {phase === "checking" && (
+            <p className="ei-note" role="status">
+              Checking eligibility, locality and estimated cost…
+            </p>
+          )}
           {phase === "failed" && (
-            <p role="alert">
+            <p className="ei-alert" role="alert">
               Could not verify this evaluation. Check the request and project access, then review again.
             </p>
           )}
-          {staleReview && <p role="alert">The source or placement changed. Edit the request and review it again.</p>}
-          {"report" in admission && !staleReview && <EvaluationReview report={admission.report} />}
+          {staleReview && (
+            <p className="ei-alert" role="alert">
+              The source or placement changed. Edit the request and review it again.
+            </p>
+          )}
+          {"report" in admission && !staleReview && (
+            <div className="ei-review-report">
+              <EvaluationReview report={admission.report} />
+            </div>
+          )}
           {retry && (
-            <p role="alert">
+            <p className="ei-alert" role="alert">
               Outcome unknown. Retry here before leaving this page. A new admission may create another workload.
             </p>
           )}
           {phase === "rejected" && (
-            <p role="alert">Could not admit this evaluation. Check your inputs and project access.</p>
+            <p className="ei-alert" role="alert">
+              Could not admit this evaluation. Check your inputs and project access.
+            </p>
           )}
-          <div className="eval-kickoff-footer">
+          <div className="ei-actions">
             {S.uiBtn(
               null,
               retry || phase === "rejected" ? "New admission" : "Edit request",
@@ -734,155 +879,140 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
             {!staleReview &&
               (phase === "review" || retry || busy) &&
               S.spinBtn(
-                retry ? "Retry same request" : `Kick Off Evaluation (${S.plural(body.benchmarks.length, "benchmark")})`,
+                retry ? "Retry same request" : `Start evaluation (${S.plural(body.benchmarks.length, "benchmark")})`,
                 busy,
-                "Launching Evaluation…",
+                "Starting evaluation…",
                 () => void handleKickoff(),
                 {
-                  icon: Ic.Rocket,
+                  icon: Ic.Play,
                   busyIcon: Ic.LoaderCircle,
                   cls: "button button-primary",
                   disabled: busy || !canSubmit,
                 },
               )}
           </div>
-        </section>
+        </S.Panel>
       );
     }
     return (
-      <section className="panel eval-studio" aria-label="Evaluation Kickoff Studio">
-        <div className="eval-studio-header">
-          <div>
-            <h2>Kick Off Evaluation</h2>
-            <p>Choose a workflow or endpoint and run benchmarks to track live scores.</p>
-          </div>
-          <div className="eval-flow-strip" aria-label="Evaluation kickoff flow">
-            {flowNodes.map(([ready, num, title, sub], i) => (
-              <Fragment key={num}>
-                {i > 0 && S.ico(Ic.ArrowRight, 14, "eval-flow-arrow")}
-                <div className={S.cx("eval-flow-node", ready && "eval-flow-node-ready")}>
-                  <span className="eval-flow-num">{ready ? S.ico(Ic.Check, 11) : num}</span>
-                  <div>
-                    <strong>{title}</strong>
-                    <small>{sub}</small>
+      <S.Panel
+        className="ei-panel ei-eval-setup"
+        ariaLabel="New evaluation"
+        title="New evaluation"
+        subtitle="Pick a model, choose benchmarks, then review and start. Results appear in the runs table below."
+      >
+        {step(
+          1,
+          "Model",
+          step1Ready,
+          sourceLabel,
+          <>
+            {S.segTabs("Inference source mode", src.mode, setSrc("mode"), [
+              { id: "workflow", label: `Saved workflow (${serveWorkflows.length})` },
+              { id: "endpoint", label: "Running endpoint" },
+            ])}
+            {src.mode === "workflow" ? (
+              studioRes.loading && serveWorkflows.length === 0 ? (
+                <S.LoadingState label="Loading saved inference workflows" />
+              ) : studioRes.data?.workflowError ? (
+                S.errCard(studioRes.data.workflowError, "Unable to load inference workflows", {
+                  retry: studioRes.reload,
+                })
+              ) : serveWorkflows.length === 0 ? (
+                <div className="ei-empty-inline">
+                  <p>
+                    No saved eSurge serve workflows in this project. Create one, or switch to Running endpoint to
+                    evaluate any OpenAI-compatible server.
+                  </p>
+                  <div className="ei-actions">
+                    {canSubmit &&
+                      p.onCreateServeWorkflow &&
+                      S.uiBtn(Ic.Plus, "New serve workflow", p.onCreateServeWorkflow, "sm")}
+                    {S.uiBtn(null, "Use a running endpoint", () => setSrc("mode")("endpoint"), "sm")}
                   </div>
                 </div>
-              </Fragment>
-            ))}
-          </div>
-        </div>
-
-        {stepCard(
-          1,
-          "Bring an Inference Workflow or Live Endpoint",
-          "Inherit full eSurge sharding, context length & parsers, or attach to an already-running server.",
-          src.mode === "workflow" ? (
-            studioRes.loading && serveWorkflows.length === 0 ? (
-              <S.LoadingState label="Loading saved inference workflows" />
-            ) : studioRes.data?.workflowError ? (
-              S.errCard(studioRes.data.workflowError, "Unable to load inference workflows", { retry: studioRes.reload })
-            ) : serveWorkflows.length === 0 ? (
-              <div className="eval-empty-inline">
-                <div>
-                  <strong>No saved eSurge serve workflows in this project yet.</strong>
-                  <p>
-                    Create a standalone eSurge workflow or toggle <em>Attach to Running Endpoint</em> above to evaluate
-                    any live OpenAI-compatible server.
-                  </p>
+              ) : (
+                <div className="ei-choice-list" role="radiogroup" aria-label="Saved inference workflows">
+                  {serveWorkflows.map((wf) => {
+                    const s = serveSummaries.get(wf.id);
+                    const active = src.wfId === wf.id;
+                    const isPrivate = wf.visibility === "private";
+                    return (
+                      <button
+                        key={wf.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        className={S.cx("ei-choice", active && "ei-choice-on")}
+                        data-testid={`eval-source-workflow-${wf.id}`}
+                        onClick={() => setSrc("wfId")(wf.id)}
+                      >
+                        <span className="ei-radio" aria-hidden="true" />
+                        <span className="ei-choice-main">
+                          <strong>{isPrivate ? wf.id : wf.name}</strong>
+                          {!isPrivate && <span className="ei-sub mono">{s?.model ?? "No model set"}</span>}
+                        </span>
+                        <ServeSpecMeta
+                          s={s}
+                          version={serveDetails[wf.id]?.latest_revision.version ?? wf.latest_version}
+                        />
+                      </button>
+                    );
+                  })}
                 </div>
-                <div className="wf-card-actions">
-                  {canSubmit &&
-                    p.onCreateServeWorkflow &&
-                    S.uiBtn(Ic.Plus, "New eSurge Endpoint", p.onCreateServeWorkflow, "primary-sm")}
-                  {S.uiBtn(Ic.Radio, "Use Running Endpoint", () => setSrc("mode")("endpoint"), "sm")}
-                </div>
-              </div>
+              )
             ) : (
-              <div className="eval-source-grid" role="radiogroup" aria-label="Saved inference workflows">
-                {serveWorkflows.map((wf) => {
-                  const s = serveSummaries.get(wf.id);
-                  const active = src.wfId === wf.id;
+              <div className="ei-fields">
+                {ENDPOINT_FIELDS.map(([k, label, aria, ph, hint]) =>
+                  S.inp(label, src[k], setSrc(k), {
+                    aria,
+                    ph,
+                    hint,
+                    type: k === "model" ? "text" : "password",
+                    autoComplete: "off",
+                  }),
+                )}
+              </div>
+            )}
+          </>,
+        )}
+
+        {step(
+          2,
+          "Benchmarks",
+          step2Ready,
+          `${selected.length} selected`,
+          <>
+            <div className="ei-suites" role="group" aria-label="Benchmark suites">
+              <span className="ei-option-label">Suites</span>
+              <div className="ei-option-row">
+                {SUITE_PRESETS.map(([id, label, benches, maxTok, effort, agent]) => {
+                  const active = benches.length === selected.length && benches.every((x) => selectedSet.has(x));
                   return (
                     <button
-                      key={wf.id}
+                      key={id}
                       type="button"
-                      role="radio"
-                      aria-checked={active}
-                      className={S.cx("eval-source-card", active && "eval-source-card-active")}
-                      data-testid={`eval-source-workflow-${wf.id}`}
-                      onClick={() => setSrc("wfId")(wf.id)}
+                      aria-pressed={active}
+                      className="ei-suite"
+                      data-testid={`eval-preset-${id}`}
+                      title={benches.map((b) => byId.get(b)?.display_name ?? b).join(", ")}
+                      onClick={() => {
+                        setSelected(benches);
+                        patchCfg({
+                          ...(maxTok !== undefined && { maxTokens: String(maxTok) }),
+                          ...(effort !== undefined && { effort }),
+                          ...(agent !== undefined && { agent }),
+                        });
+                      }}
                     >
-                      <div className="eval-source-card-top">
-                        <strong>{wf.visibility === "private" ? wf.id : wf.name}</strong>
-                        {checkDot(active)}
-                      </div>
-                      {wf.visibility !== "private" && (
-                        <div className="eval-source-model mono">{s?.model ?? "Model unset"}</div>
-                      )}
-                      <div className="wf-chip-row">
-                        <span className="wf-pill wf-pill-flow">
-                          v{serveDetails[wf.id]?.latest_revision.version ?? wf.latest_version}
-                        </span>
-                        <ServeSpecPills s={s} iconSz={9} />
-                      </div>
+                      {label}
+                      <span className="ei-suite-count">{benches.length}</span>
                     </button>
                   );
                 })}
               </div>
-            )
-          ) : (
-            <div className="form-grid form-grid-two">
-              {ENDPOINT_FIELDS.map(([k, label, aria, ph, hint]) =>
-                S.inp(label, src[k], setSrc(k), {
-                  aria,
-                  ph,
-                  hint,
-                  type: k === "model" ? "text" : "password",
-                  autoComplete: "off",
-                }),
-              )}
             </div>
-          ),
-          S.segTabs("Inference source mode", src.mode, setSrc("mode"), [
-            { id: "workflow", label: `Saved Inference Workflow (${serveWorkflows.length})` },
-            { id: "endpoint", label: "Attach to Running Endpoint" },
-          ]),
-        )}
-
-        {stepCard(
-          2,
-          `Attach Benchmarks (${allBenchmarks.length} official + custom lm-eval)`,
-          "Start with a curated suite preset or pick individual reasoning, coding, and agentic SWE tasks.",
-          <>
-            <div className="eval-preset-grid" aria-label="Curated benchmark presets">
-              {SUITE_PRESETS.map(([id, label, sub, benches, maxTok, effort, agent]) => {
-                const active = benches.length === selected.length && benches.every((x) => selectedSet.has(x));
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    className={S.cx("eval-preset-card", active && "eval-preset-card-active")}
-                    data-testid={`eval-preset-${id}`}
-                    onClick={() => {
-                      setSelected(benches);
-                      patchCfg({
-                        ...(maxTok !== undefined && { maxTokens: maxTok }),
-                        ...(effort !== undefined && { effort }),
-                        ...(agent !== undefined && { agent }),
-                      });
-                    }}
-                  >
-                    <div className="eval-preset-top">
-                      {S.ico(Ic.Sparkles, 12)}
-                      <strong>{label}</strong>
-                      <span className="wf-pill">{benches.length}</span>
-                    </div>
-                    <small>{sub}</small>
-                  </button>
-                );
-              })}
-            </div>
-            <div className="eval-bench-toolbar">
+            <div className="ei-bench-toolbar">
               {S.segTabs(
                 "Benchmark categories",
                 ui.cat,
@@ -890,199 +1020,226 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                 CATEGORY_TABS.map(([id, label]) => ({
                   id,
                   label,
-                  badge: <span className="eval-cat-count">{catCounts[id] ?? 0}</span>,
+                  badge: <span className="ei-tab-count">{catCounts[id] ?? 0}</span>,
                 })),
+                "segmented ei-cat-tabs",
               )}
-              {S.searchBox(ui.search, setU("search"), "Search benchmarks", "Filter benchmarks…")}
-            </div>
-            <div className="eval-bench-grid" aria-label="Selectable benchmark catalog">
-              {!filtered.length && (
-                <div className="eval-empty-inline">
-                  <strong>No matching benchmarks</strong>
-                  {S.btn("Clear filters", () => patchUi({ cat: "all", search: "" }))}
-                </div>
+              {S.searchBox(
+                ui.search,
+                setU("search"),
+                "Search benchmarks",
+                "Search benchmarks",
+                "search-field ei-search",
               )}
-              {filtered.map((b) => {
-                const checked = selectedSet.has(b.id);
-                const metaStr = [
-                  b.num_items != null && `${b.num_items.toLocaleString()} items`,
-                  `k=${b.default_k}`,
-                  b.grader,
-                  b.requires_code_execution && "code",
-                  b.requires_docker && "docker",
-                ]
-                  .filter(Boolean)
-                  .join(" · ");
-                return (
-                  <button
-                    key={b.id}
-                    type="button"
-                    aria-pressed={checked}
-                    className={S.cx("eval-bench-card", checked && "eval-bench-card-selected")}
-                    data-testid={`benchmark-card-${b.id}`}
-                    onClick={() => toggleBench(b.id)}
-                  >
-                    <div className="eval-bench-card-top">
-                      <div>
-                        <strong>{b.display_name}</strong>
-                        <span className="eval-bench-id mono">{b.id}</span>
-                      </div>
-                      {checkDot(checked)}
-                    </div>
-                    <p className="eval-bench-desc">{b.description}</p>
-                    <div className="eval-bench-meta monospace">{metaStr}</div>
-                  </button>
-                );
-              })}
             </div>
-            <div className="eval-custom-task-row">
-              <div className="wf-inline-add-row">
-                <input
-                  aria-label="Custom lm-eval task name"
-                  value={ui.custom}
-                  onChange={(e) => setU("custom")(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      addCustomTask();
-                    }
-                  }}
-                  placeholder="Add any custom lm-eval task (e.g. minerva_math, triviaqa)…"
-                />
-                {S.uiBtn(Ic.Plus, "Add task", addCustomTask, "sm", !ui.custom.trim())}
+            {filtered.length === 0 ? (
+              <div className="ei-empty-inline">
+                <p>No benchmarks match this search and category.</p>
+                {S.btn("Clear filters", () => patchUi({ cat: "all", search: "" }))}
               </div>
-              {selected.length > 0 && (
-                <div className="wf-chip-row" aria-label="Selected benchmarks">
-                  {selected.map((id) => (
-                    <span key={id} className="wf-pill wf-pill-hook">
-                      {byId.get(id)?.display_name ?? id}
-                      {S.rb("×", () => toggleBench(id), "wf-chip-x", { aria: `Remove ${id}` })}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-            <div className="eval-settings-bar">
-              {chipGroup("max_tokens", MAX_TOKENS_PRESETS, cfg.maxTokens, setC("maxTokens"))}
-              {chipGroup("reasoning_effort", REASONING_LEVELS, cfg.effort, setC("effort"))}
-              <div className="eval-settings-inputs">
-                {NUM_OPT_FIELDS.map(([k, label, aria, ph, min, max, step]) =>
-                  S.inp(label, cfg[k], setC(k), { type: "number", aria, ph, min, max, step }),
-                )}
+            ) : (
+              <div className="ei-bench-scroll" aria-label="Selectable benchmark catalog" role="region" tabIndex={0}>
+                {S.tbl(filtered, benchCols, (b) => b.id, {
+                  cls: "ei-table ei-bench-table",
+                  rawCls: true,
+                  wrapCls: "ei-table-wrap",
+                  rowTestId: (b) => `benchmark-card-${b.id}`,
+                  rowCls: (b) => (selectedSet.has(b.id) ? "ei-row-selected" : undefined),
+                  onClick: (b) => toggleBench(b.id),
+                })}
               </div>
-              {hasAgentic && (
-                <div className="eval-harbor-box" data-testid="harbor-agent-settings">
-                  <div className="eval-harbor-head">
-                    {S.ico(Ic.Terminal, 13)}
-                    <strong>Harbor Agentic SWE Settings</strong>
-                    <span className="wf-pill wf-pill-flow">Auto-enabled for Docker benchmarks</span>
-                  </div>
-                  <div className="form-grid form-grid-two">
-                    {S.fieldSel("Harbor agent", cfg.agent, setC("agent"), HARBOR_AGENTS, { aria: "Harbor agent" })}
-                    {S.inp("claude_max_output_tokens", cfg.claudeMax, setC("claudeMax"), {
-                      type: "number",
-                      aria: "Claude max output tokens",
-                      ph: "64000",
-                      min: 1,
-                    })}
-                  </div>
-                </div>
-              )}
+            )}
+            <div className="ei-add-row">
+              <input
+                className="ei-input"
+                aria-label="Custom lm-eval task name"
+                value={ui.custom}
+                onChange={(e) => setU("custom")(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addCustomTask();
+                  }
+                }}
+                placeholder="Add an lm-eval task, for example minerva_math"
+              />
+              {S.uiBtn(Ic.Plus, "Add task", addCustomTask, "sm", !ui.custom.trim())}
             </div>
+            {selected.length > 0 && (
+              <div className="ei-selected" aria-label="Selected benchmarks">
+                <span className="ei-option-label">Selected</span>
+                {selected.map((id) => (
+                  <span key={id} className="ei-chip">
+                    {byId.get(id)?.display_name ?? id}
+                    {S.rb(S.ico(Ic.X, 12), () => toggleBench(id), "ei-chip-x", { aria: `Remove ${id}` })}
+                  </span>
+                ))}
+              </div>
+            )}
           </>,
-          selected.length > 0 && S.uiBtn(null, `Clear (${selected.length})`, () => setSelected([]), "sm"),
+          selected.length > 0 && S.uiBtn(null, "Clear selection", () => setSelected([]), "text"),
         )}
 
-        {stepCard(
+        {step(
           3,
-          "Hardware, Tracking & Kick Off",
-          "Hardware defaults inherit from your Inference workflow; every eval streams live to eyvan-tracker.",
-          <>
-            <div className="form-grid form-grid-two">
+          "Generation",
+          true,
+          generationLabel,
+          <div className="ei-settings">
+            <div className="ei-fields">
+              {maxTokensField}
+              {optionGroup("Reasoning effort", REASONING_LEVELS, cfg.effort, setC("effort"))}
+              <div className="ei-pair-row">{GEN_FIELDS.map(numField)}</div>
+            </div>
+            <div className="ei-disclosure-block">
+              {S.accordionBtn(ui.advanced, () => setU("advanced")(!ui.advanced), <span>Advanced</span>, {
+                cls: "ei-disclosure",
+                size: 13,
+                controls: "ei-generation-advanced",
+              })}
+              {ui.advanced && (
+                <div id="ei-generation-advanced" className="ei-fields">
+                  <div className="ei-pair-row">{ADVANCED_FIELDS.slice(0, 2).map(numField)}</div>
+                  {ADVANCED_FIELDS.slice(2).map(numField)}
+                </div>
+              )}
+            </div>
+            {hasAgentic && (
+              <div className="ei-callout" data-testid="harbor-agent-settings">
+                <div>
+                  <h4>Harbor agent</h4>
+                  <p className="ei-note">Shown because an agentic benchmark that runs in Docker is selected.</p>
+                </div>
+                <div className="ei-pair-row">
+                  {S.fieldSel("Agent", cfg.agent, setC("agent"), HARBOR_AGENTS, { aria: "Harbor agent" })}
+                  {S.inp("Claude max output tokens", cfg.claudeMax, setC("claudeMax"), {
+                    type: "number",
+                    aria: "Claude max output tokens",
+                    ph: "64000",
+                    min: 1,
+                  })}
+                </div>
+              </div>
+            )}
+          </div>,
+        )}
+
+        {step(
+          4,
+          "Hardware",
+          step3Ready,
+          hardwareLabel ?? "No hardware chosen",
+          <div className="ei-fields">
+            {S.fieldSel(
+              "Hardware shape",
+              hw.offer,
+              (offer) => (!offer && inheritedOffer ? resetHw({}) : patchHw({ offer, zone: undefined })),
+              [
+                ...(staleOffer ? [hw.offer] : []),
+                ...offers.map(([k, ps]): [string, string] => [k, `${k} (${S.plural(ps.length, "zone")})`]),
+              ],
+              {
+                aria: "Evaluation hardware shape",
+                cls: "field ei-w-long",
+                empty: inheritedOffer ? `Same as workflow: ${inheritedOffer}` : "Choose a fleet and shape",
+                hint: staleOffer ? "This shape is no longer listed. Choose another shape." : undefined,
+              },
+            )}
+            <div className="ei-pair-row">
               {S.fieldSel(
-                "Fleet / Hardware shape *",
-                hw.offer,
-                (offer) => (!offer && inheritedOffer ? resetHw({}) : patchHw({ offer, zone: undefined })),
-                [
-                  ...(staleOffer ? [hw.offer] : []),
-                  ...offers.map(([k, ps]): [string, string] => [k, `${k} (${S.plural(ps.length, "zone")})`]),
-                ],
+                "Zone",
+                hw.zone,
+                (zone) => setH("zone")(zone === inheritedZone ? undefined : zone),
+                zoneOptions,
                 {
-                  aria: "Evaluation hardware shape",
-                  empty: inheritedOffer ? `Inherit ${inheritedOffer}` : "Choose fleet / hardware shape…",
-                  hint: staleOffer ? "This shape is no longer listed. Choose another shape." : undefined,
+                  aria: "Evaluation zone",
+                  empty: inheritedZone ? undefined : unknownPlacement ? "Choose a zone" : "Any available zone",
                 },
               )}
-              <div className="wf-dual-input">
-                {S.inp("Pods", hw.pods, (v) => setH("pods")(Math.max(1, Number(v) || 1)), {
-                  type: "number",
-                  aria: "Evaluation pods",
-                  min: 1,
-                  max: 256,
-                })}
-                {S.fieldSel(
-                  "Zone",
-                  hw.zone,
-                  (zone) => setH("zone")(zone === inheritedZone ? undefined : zone),
-                  zoneOptions,
-                  {
-                    aria: "Evaluation zone",
-                    empty: inheritedZone ? undefined : unknownPlacement ? "Choose a zone…" : "Any available zone",
-                  },
-                )}
-              </div>
-              {(unlistedZone || zoneRequired) && (
-                <small className="field-hint">
-                  {unlistedZone
-                    ? "Choose a listed zone or change hardware."
-                    : "Workflow placement unavailable. Choose a zone."}
-                </small>
-              )}
+              {S.inp("Pods", hw.pods, (v) => setH("pods")(Math.max(1, Number(v) || 1)), {
+                type: "number",
+                aria: "Evaluation pods",
+                min: 1,
+                max: 256,
+              })}
+            </div>
+            {(unlistedZone || zoneRequired) && (
+              <small className="field-hint">
+                {unlistedZone
+                  ? "Choose a listed zone or change hardware."
+                  : "Workflow placement unavailable. Choose a zone."}
+              </small>
+            )}
+          </div>,
+        )}
+
+        <div className="ei-tracking">
+          <div className="ei-tracking-head">
+            {S.accordionBtn(ui.tracking, () => setU("tracking")(!ui.tracking), <span>Tracking (optional)</span>, {
+              cls: "ei-disclosure ei-disclosure-strong",
+              size: 13,
+              controls: "ei-tracking-fields",
+            })}
+            {!ui.tracking && (
+              <span className="ei-step-summary">
+                {meta.name.trim() ? `Name: ${meta.name.trim()}` : "Name generated from model and benchmarks"}
+              </span>
+            )}
+          </div>
+          {ui.tracking && (
+            <div id="ei-tracking-fields" className="ei-fields">
               {S.inp("Run name (optional)", meta.name, setM("name"), {
                 aria: "Evaluation run name",
-                ph: "Auto-generated from model & benchmarks",
+                ph: "Generated from model and benchmarks",
               })}
               {S.fieldSel(
-                "Link Experiment (optional)",
+                "Experiment (optional)",
                 meta.experimentId,
                 setM("experimentId"),
                 experiments.map((e) => [e.id, e.name]),
-                {
-                  aria: "Link experiment",
-                  empty: "None",
-                },
+                { aria: "Link experiment", empty: "None", cls: "field ei-w-long" },
               )}
               {S.inp("Run group (optional)", meta.group, setM("group"), {
                 aria: "Run group",
-                ph: "e.g. qwen3-reasoning-evals",
+                ph: "qwen3-reasoning-evals",
               })}
               {S.inp("Tags (comma-separated)", meta.tags, setM("tags"), {
                 aria: "Evaluation tags",
                 ph: "release-candidate, 262k",
               })}
             </div>
-            <div className="eval-kickoff-footer">
-              <div className="eval-save-toggle">
-                {S.check("Save as reusable Eval Workflow", meta.save, setM("save"), { cls: "wf-inline-check" })}
-                {meta.save && (
-                  <select
-                    aria-label="Saved eval workflow visibility"
-                    value={meta.visibility}
-                    onChange={(e) => setM("visibility")(e.target.value as T.WorkflowVisibility)}
-                  >
-                    {["private", "shared", "team"].map((v) => (
-                      <option key={v} value={v}>
-                        {v}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
-              {S.uiBtn(Ic.ClipboardCheck, "Review evaluation", reviewKickoff, "primary", !canReview)}
-            </div>
-          </>,
-        )}
-      </section>
+          )}
+        </div>
+
+        <div className="ei-launch">
+          <Pairs
+            inline
+            items={[
+              ["Model", sourceLabel],
+              ["Benchmarks", String(selected.length)],
+              ["Hardware", hardwareLabel ?? "-"],
+            ]}
+          />
+          <div className="ei-actions">
+            {S.check("Save as a reusable eval workflow", meta.save, setM("save"), { cls: "ei-check" })}
+            {meta.save && (
+              <select
+                className="ei-input ei-select"
+                aria-label="Saved eval workflow visibility"
+                value={meta.visibility}
+                onChange={(e) => setM("visibility")(e.target.value as T.WorkflowVisibility)}
+              >
+                {(["private", "shared", "team"] as const).map((v) => (
+                  <option key={v} value={v}>
+                    {v[0].toUpperCase() + v.slice(1)}
+                  </option>
+                ))}
+              </select>
+            )}
+            {S.uiBtn(Ic.ClipboardCheck, "Review evaluation", reviewKickoff, "primary", !canReview)}
+          </div>
+        </div>
+      </S.Panel>
     );
   };
 
@@ -1093,46 +1250,52 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     else setLookupId(id);
   };
 
+  const updated = evalsRes.data?.refreshedAt ? ` Updated ${formatDateTime(evalsRes.data.refreshedAt)}.` : "";
+
   return (
-    <div className="page-stack">
-      <div className="index-heading">
-        <h1>Evaluations</h1>
-      </div>
+    <div className="page-stack ei-page">
+      <header className="index-heading ei-head">
+        <div className="ei-head-title">
+          <h1>Evaluations</h1>
+          <p className="ei-head-sub">Benchmark a served model and follow scores as they stream in.</p>
+        </div>
+      </header>
+
       {showStudio && renderStudio()}
-      <section className="panel eval-scoreboard" aria-label="Live Evaluation Metrics Scoreboard">
-        <div className="inf-section-head">
-          <div>
-            <div className="eval-live-title">
-              <h3>{lookupId ? "Evaluation results" : "Live Evaluation Metrics & Scoreboard"}</h3>
-              {!lookupId && <span className="wf-pill wf-pill-hook">{S.ico(Ic.Activity, 10)}Auto-refreshing</span>}
-            </div>
-            <p>
-              {lookupId
-                ? "Refresh to check for new scores."
-                : "Showing the latest 50 evaluations. Look up an older evaluation by exact workload ID."}
-              {evalsRes.data?.refreshedAt && ` Updated ${formatDateTime(evalsRes.data.refreshedAt)}.`}
-            </p>
-          </div>
-          <div className="wf-card-actions">
+
+      <S.Panel
+        className="ei-panel"
+        ariaLabel="Evaluation runs"
+        title={lookupId ? "Evaluation results" : "Evaluation runs"}
+        subtitle={
+          (lookupId
+            ? "Refresh to check for new scores."
+            : "Latest 50 evaluations, refreshed every 5 seconds. Look up an older one by its exact workload ID.") +
+          updated
+        }
+        actions={
+          <div className="ei-actions">
             {p.onCompareRuns &&
               compareIds.length >= 2 &&
               S.uiBtn(
                 Ic.GitCompareArrows,
-                `Compare Runs (${compareIds.length})`,
+                `Compare ${compareIds.length} runs`,
                 () => p.onCompareRuns!(compareIds),
-                "primary-sm",
+                "sm",
               )}
             {S.uiBtn(Ic.RefreshCw, "Refresh", evalsRes.reload, "sm")}
           </div>
-        </div>
+        }
+      >
         <form
-          className="wf-inline-add-row"
+          className="ei-add-row ei-lookup"
           onSubmit={(event) => {
             event.preventDefault();
             if (validId(searchId.trim())) lookup(searchId.trim());
           }}
         >
           <input
+            className="ei-input"
             aria-label="Evaluation workload ID"
             placeholder="Exact workload ID"
             value={searchId}
@@ -1145,28 +1308,26 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
           {lookupId && S.uiBtn(null, "Recent evaluations", () => lookup(""), "sm")}
         </form>
         {evalsRes.error && (
-          <p role="alert">
+          <p className="ei-alert" role="alert">
             {lookupId
               ? "Evaluation unavailable. Check the workload ID and project access."
-              : "Unable to load live evaluations. Try refreshing."}
+              : "Unable to load evaluations. Try refreshing."}
           </p>
         )}
         {evalsRes.error && !evaluations.length ? null : evalsRes.loading && evaluations.length === 0 ? (
-          <S.LoadingState label="Loading evaluation runs and live tracker metrics" />
+          <S.LoadingState label="Loading evaluation runs" />
         ) : evaluations.length === 0 ? (
-          <div className="wf-empty-wrap">
-            {S.empty(
-              "No evaluation runs yet in this project",
-              canSubmit
-                ? "Choose a workflow or endpoint and run a benchmark to see scores here."
-                : "Scores will appear here when a project member starts an evaluation.",
-              Ic.Target,
-            )}
-          </div>
+          S.empty(
+            "No evaluation runs yet",
+            canSubmit
+              ? "Pick a model and benchmarks above, then start an evaluation."
+              : "Runs appear here when a project member starts an evaluation.",
+            Ic.Target,
+          )
         ) : (
-          <div className="eval-run-list">{evaluations.map(renderRunCard)}</div>
+          <div className="ei-runs">{evaluations.map(renderRun)}</div>
         )}
-      </section>
+      </S.Panel>
     </div>
   );
 }

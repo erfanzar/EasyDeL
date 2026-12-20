@@ -52,22 +52,34 @@ export function EvaluationReview({ report }: { report: EvaluationPreflight }) {
   return (
     <div aria-label="Server preflight" role="group">
       <h3>Eligibility</h3>
-      <p>
-        Placeable now: {status(eligibility.placeable_now)} · Approval required: {status(eligibility.approval_required)}{" "}
-        · Requires preemption: {status(eligibility.requires_preemption)} · Budget blocked:{" "}
-        {status(report.budget_blocked)}
-      </p>
+      <ul className="ei-review-facts">
+        <li>Placeable now: {status(eligibility.placeable_now)}</li>
+        <li>Approval required: {status(eligibility.approval_required)}</li>
+        <li>Requires preemption: {status(eligibility.requires_preemption)}</li>
+        <li>Budget blocked: {status(report.budget_blocked)}</li>
+      </ul>
       <h3>Locality</h3>
-      <p>
-        {assets} named {assets === 1 ? "asset" : "assets"} · {cells} preferred {cells === 1 ? "cell" : "cells"} ·
-        Cross-region transfers: {transfers[locality.cross_region_transfer_policy]}
-        {locality.cross_region_transfer_policy === "ban" && " (checked at dispatch)"}
-      </p>
+      <ul className="ei-review-facts">
+        <li>
+          {assets} named {assets === 1 ? "asset" : "assets"}
+        </li>
+        <li>
+          {cells} preferred {cells === 1 ? "cell" : "cells"}
+        </li>
+        <li>
+          Cross-region transfers: {transfers[locality.cross_region_transfer_policy]}
+          {locality.cross_region_transfer_policy === "ban" && " (checked at dispatch)"}
+        </li>
+      </ul>
       <h3>Estimated cost (USD)</h3>
-      <p>
-        One attempt ({formatDurationSeconds(report.estimated_duration_seconds)}): {price(report.estimated_cost)} · With{" "}
-        {retries} {retries === 1 ? "retry" : "retries"}: {price(report.estimated_cost_with_retries)}
-      </p>
+      <ul className="ei-review-facts">
+        <li>
+          One attempt ({formatDurationSeconds(report.estimated_duration_seconds)}): {price(report.estimated_cost)}
+        </li>
+        <li>
+          With {retries} {retries === 1 ? "retry" : "retries"}: {price(report.estimated_cost_with_retries)}
+        </li>
+      </ul>
       <p>
         Highest matching pool rate for the estimated duration. This snapshot does not reserve capacity or cap spending.
       </p>

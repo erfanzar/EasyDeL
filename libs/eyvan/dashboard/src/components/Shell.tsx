@@ -151,7 +151,7 @@ export function Shell({
     document.documentElement.dataset.theme = theme;
     storage(THEME_STORAGE_KEY, theme);
     const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-    if (meta) meta.content = theme === "light" ? "#ffffff" : "#101317";
+    if (meta) meta.content = theme === "light" ? "#f3f4f6" : "#181c22";
   }, [theme]);
   useEffect(() => void storage(RAIL_STORAGE_KEY, collapsed ? "1" : "0"), [collapsed]);
   useEffect(() => {
@@ -330,7 +330,7 @@ export function Shell({
               iconR: Ic.LogOut,
               size: 16,
               aria: `Sign out ${identity?.displayName ?? "current user"}`,
-              title: `${identity?.displayName ?? "Authenticated user"} — Sign out`,
+              title: `${identity?.displayName ?? "Authenticated user"} - Sign out`,
             })
           ) : (
             <div

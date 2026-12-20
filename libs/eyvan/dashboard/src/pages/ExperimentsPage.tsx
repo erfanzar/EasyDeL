@@ -3,11 +3,12 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { FlaskConical, MessageSquare, Plus, Trophy } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api/client";
+import { VisIcon } from "../components/TrackingMeta";
 import * as U from "../components/ui";
-import { formatDateTime } from "../lib/format";
+import { formatRelativeTime } from "../lib/format";
 import { formatChartValue } from "../lib/metricGrouping";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
@@ -51,13 +52,6 @@ const KIND_FILTERS = [
   ["speedrun", "Speedruns"],
   ["experiment", "Experiments"],
 ] as const;
-
-export const kindBadge = (kind: T.ExperimentKind, size = 11) => (
-  <span className={`experiment-kind-badge experiment-kind-${kind}`}>
-    {kind === "speedrun" ? <Trophy size={size} aria-hidden="true" /> : <FlaskConical size={size} aria-hidden="true" />}
-    {kind === "speedrun" ? "Speedrun" : "Experiment"}
-  </span>
-);
 
 export function ExperimentFormModal({ open, initial, onClose, onSubmit }: ExperimentFormModalProps) {
   const [form, patch, setForm] = U.usePatch(() => initForm(initial));
@@ -219,6 +213,67 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
     );
   }, [enriched, f]);
 
+  const columns = useMemo<U.DataColumn<T.ExperimentRecord>[]>(
+    () => [
+      U.col(
+        "name",
+        "Experiment",
+        (exp) => (
+          <>
+            <div className="run-name-row">
+              {U.tb(exp.name, () => onOpenExperiment(exp.id), "run-name", {
+                title: exp.description ? `${exp.name}\n${exp.description}` : exp.name,
+              })}
+              {exp.kind === "speedrun" && <span className="experiment-kind-text">Speedrun</span>}
+              <VisIcon visibility={exp.visibility} sharedWith={exp.shared_with} />
+            </div>
+            {exp.subject && (
+              <div className="run-sub-meta">
+                <span>{exp.subject}</span>
+              </div>
+            )}
+          </>
+        ),
+        "run-name-cell",
+      ),
+      U.col("metric", "Target", (exp) =>
+        exp.metric_key ? (
+          <span className="experiment-row-target">
+            {exp.metric_key}{" "}
+            {exp.target_value !== null
+              ? `${exp.goal === "min" ? "≤" : "≥"} ${exp.target_value}`
+              : exp.goal === "min"
+                ? "(lower is better)"
+                : "(higher is better)"}
+          </span>
+        ) : (
+          <span className="muted">No metric set</span>
+        ),
+      ),
+      U.col("leader", "Leader", (exp) =>
+        exp.leader_value != null ? (
+          <span className="experiment-row-leader">
+            <strong>{formatChartValue(exp.leader_value)}</strong>
+            {exp.leader_run_id
+              ? U.tb(exp.leader_owner ?? exp.leader_run_id, () => onOpenRun(exp.leader_run_id!), "run-sub-link")
+              : (exp.leader_owner ?? "unassigned")}
+          </span>
+        ) : (
+          U.DASH
+        ),
+      ),
+      U.col(
+        "runs",
+        "Runs",
+        (exp) =>
+          `${(exp.run_count ?? 0).toLocaleString()}${(exp.running_count ?? 0) > 0 ? `, ${exp.running_count} running` : ""}`,
+        "nowrap",
+      ),
+      U.col("owner", "Owner", (exp) => exp.owner || U.DASH),
+    ],
+    [onOpenExperiment, onOpenRun],
+  );
+
   if (expRes.error && !experiments) {
     if (expRes.error instanceof ApiError && (expRes.error.status === 404 || expRes.error.status === 405))
       return (
@@ -237,176 +292,77 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
     });
   }
   if (!experiments) return <U.LoadingState label="Loading experiments" />;
+  const notes = feed?.recent_notes.slice(0, 5) ?? [];
 
   return (
     <div className="page-stack">
       <U.PageHeading
         title="Experiments"
-        description={`${U.plural(enriched.length - speedruns, "experiment")} · ${U.plural(speedruns, "speedrun")}`}
+        description={`${U.plural(enriched.length - speedruns, "experiment")} and ${U.plural(speedruns, "speedrun")}`}
         actions={U.pb("New experiment / speedrun", () => setCreating(true), { icon: Plus })}
       />
-      <div className="experiments-hub-layout">
-        <div className="experiments-main-column">
-          <U.Panel className="data-panel">
-            {U.filterBar(
-              f.q,
-              (q) => patchF({ q }),
-              "Search experiments",
-              "Search experiments…",
-              visible.length,
-              enriched.length,
-              U.srSel("Filter experiments by visibility", f.vis, (vis) => patchF({ vis }), [
-                ["all", "All visibility"],
-                ...U.VIS_OPTS,
-              ]),
-              U.segmented("Filter by kind", f.kind, (kind) => patchF({ kind }), KIND_FILTERS),
-            )}
-            {subjects.length > 0 &&
-              U.segmented(
-                "Subject filters",
-                f.subject,
-                (v) => patchF((prev) => ({ subject: v !== "all" && prev.subject === v ? "all" : v })),
-                [["all", "All subjects"], ...subjects.map((s) => [s, s] as const)],
-                { cls: "experiments-subject-bar", itemCls: "metric-subgroup-pill", act: "metric-subgroup-pill-active" },
-              )}
-
-            {visible.length ? (
-              <div className="experiments-card-grid">
-                {visible.map((exp) => (
-                  <article key={exp.id} className={`experiment-card experiment-card-${exp.kind}`}>
-                    <div className="experiment-card-top">
-                      {kindBadge(exp.kind)}
-                      {exp.subject && <span className="experiment-subject-pill">{exp.subject}</span>}
-                      <U.RunVisibilityBadge visibility={exp.visibility} sharedWith={exp.shared_with} />
-                    </div>
-                    <h3 className="experiment-card-title">{U.tb(exp.name, () => onOpenExperiment(exp.id))}</h3>
-                    {exp.description && <p className="experiment-card-desc">{exp.description}</p>}
-                    <div className="experiment-card-target">
-                      {exp.metric_key ? (
-                        <span className="monospace">
-                          {exp.metric_key}{" "}
-                          {exp.target_value !== null
-                            ? `${exp.goal === "min" ? "≤" : "≥"} ${exp.target_value}`
-                            : `(${exp.goal})`}
-                        </span>
-                      ) : (
-                        <span className="muted">No primary metric configured</span>
-                      )}
-                    </div>
-                    {U.tagList(exp.tag_filter, 4)}
-                    {exp.leader_value != null && (
-                      <div className="experiment-card-leader">
-                        <Trophy size={12} aria-hidden="true" />
-                        <span>
-                          #1{" "}
-                          {exp.leader_run_id ? (
-                            U.tb(<strong>{exp.leader_owner ?? exp.leader_run_id}</strong>, () =>
-                              onOpenRun(exp.leader_run_id!),
-                            )
-                          ) : (
-                            <strong>{exp.leader_owner ?? "unassigned"}</strong>
-                          )}{" "}
-                          · <span className="monospace">{formatChartValue(exp.leader_value)}</span>
-                        </span>
-                      </div>
-                    )}
-                    <div className="experiment-card-footer">
-                      <span className="collab-owner-pill">{exp.owner}</span>
-                      <span className="experiment-card-counts">
-                        {U.plural(exp.run_count ?? 0, "run")}
-                        {(exp.running_count ?? 0) > 0 && (
-                          <strong className="experiment-live-count"> · {exp.running_count} live</strong>
-                        )}
-                      </span>
-                      {U.btn("Open", () => onOpenExperiment(exp.id))}
-                    </div>
-                  </article>
-                ))}
-              </div>
-            ) : (
-              U.empty(
-                enriched.length ? "No experiments match" : "No experiments or speedruns yet",
-                enriched.length
-                  ? "Change the kind, subject, visibility, or search filter."
-                  : "Create your first experiment or speedrun to organize team runs and track leaderboard records.",
-              )
-            )}
-          </U.Panel>
-        </div>
-
-        {feed && (
-          <aside className="panel experiments-feed-sidebar" aria-label="Live team feed">
-            <div className="panel-header">
-              <div>
-                <h2>Live team feed</h2>
-                <p>Active runs &amp; recent notes</p>
-              </div>
-            </div>
-            <div className="experiments-feed-section">
-              <div className="storage-subhead">
-                <span>Active runs ({feed.active_runs.length})</span>
-              </div>
-              {feed.active_runs.length ? (
-                <ul className="experiments-feed-list">
-                  {feed.active_runs.slice(0, 6).map((r) => (
-                    <li key={r.run_id} className="experiments-feed-row">
-                      {U.tb(
-                        <>
-                          <span className="status-dot collab-live-dot" aria-hidden="true" />
-                          <span>{r.name}</span>
-                        </>,
-                        () => onOpenRun(r.run_id),
-                        "experiments-feed-link",
-                      )}
-                      <span className="experiments-feed-meta">
-                        {r.owner && <span className="collab-owner-pill">{r.owner}</span>}
-                        {r.last_step !== null && <span>step {r.last_step.toLocaleString()}</span>}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="panel-note">No active runs right now.</p>
-              )}
-            </div>
-            <div className="experiments-feed-section">
-              <div className="storage-subhead">
-                <MessageSquare size={12} aria-hidden="true" />
-                <span>Recent notes ({feed.recent_notes.length})</span>
-              </div>
-              {feed.recent_notes.length ? (
-                <ul className="experiments-feed-list">
-                  {feed.recent_notes.slice(0, 6).map((n) => (
-                    <li key={n.id} className="experiments-feed-note">
-                      <div className="experiments-feed-meta">
-                        <span className="collab-owner-pill">{n.author}</span>
-                        {U.tb(
-                          `${n.target_type === "run" ? "run" : "exp"} · ${n.target_id.slice(0, 12)}`,
-                          () => (n.target_type === "run" ? onOpenRun(n.target_id) : onOpenExperiment(n.target_id)),
-                          "monospace",
-                          { title: `Open ${n.target_type} ${n.target_id}` },
-                        )}
-                        <time dateTime={n.created_at}>{formatDateTime(n.created_at)}</time>
-                      </div>
-                      {(n.metric_ref || n.step_ref !== null) && (
-                        <div className="experiments-feed-note-ref">
-                          <span className="monospace">
-                            {n.metric_ref ?? "step"}
-                            {n.step_ref !== null ? ` @ ${n.step_ref.toLocaleString()}` : ""}
-                          </span>
-                        </div>
-                      )}
-                      <p className="experiments-feed-note-body">{n.body}</p>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="panel-note">No recent team notes.</p>
-              )}
-            </div>
-          </aside>
+      <U.Panel className="data-panel">
+        {U.filterBar(
+          f.q,
+          (q) => patchF({ q }),
+          "Search experiments",
+          "Search experiments…",
+          visible.length,
+          enriched.length,
+          U.srSel("Filter experiments by visibility", f.vis, (vis) => patchF({ vis }), [
+            ["all", "All visibility"],
+            ...U.VIS_OPTS,
+          ]),
+          U.segmented("Filter by kind", f.kind, (kind) => patchF({ kind }), KIND_FILTERS),
         )}
-      </div>
+        {subjects.length > 0 &&
+          U.segmented(
+            "Subject filters",
+            f.subject,
+            (v) => patchF((prev) => ({ subject: v !== "all" && prev.subject === v ? "all" : v })),
+            [["all", "All subjects"], ...subjects.map((s) => [s, s] as const)],
+            { cls: "experiments-subject-bar", itemCls: "metric-subgroup-pill", act: "metric-subgroup-pill-active" },
+          )}
+
+        {U.tbl(visible, columns, (e) => e.id, {
+          cls: "experiments-table",
+          empty: enriched.length
+            ? ["No experiments match", "Change the kind, subject, visibility, or search filter."]
+            : [
+                "No experiments or speedruns yet",
+                "Create an experiment or speedrun to group team runs and rank them on one metric.",
+              ],
+        })}
+      </U.Panel>
+
+      {notes.length > 0 && (
+        <section className="experiments-recent-notes" aria-label="Recent notes">
+          <h2>Recent notes</h2>
+          <ul>
+            {notes.map((n) => (
+              <li key={n.id}>
+                <p className="experiments-note-body">{n.body}</p>
+                <div className="run-sub-meta">
+                  <span>{n.author}</span>
+                  {U.tb(
+                    n.target_type === "run" ? `Run ${n.target_id}` : `Experiment ${n.target_id}`,
+                    () => (n.target_type === "run" ? onOpenRun(n.target_id) : onOpenExperiment(n.target_id)),
+                    "run-sub-link",
+                    { title: `Open ${n.target_type} ${n.target_id}` },
+                  )}
+                  {(n.metric_ref || n.step_ref !== null) && (
+                    <span className="monospace">
+                      {n.metric_ref ?? "step"}
+                      {n.step_ref !== null ? ` @ ${n.step_ref.toLocaleString()}` : ""}
+                    </span>
+                  )}
+                  <time dateTime={n.created_at}>{formatRelativeTime(n.created_at)}</time>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <ExperimentFormModal
         open={creating}

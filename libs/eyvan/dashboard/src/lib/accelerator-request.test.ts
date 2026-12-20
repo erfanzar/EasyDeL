@@ -9,12 +9,12 @@ import { formatAcceleratorRequest } from "./format";
 
 describe("describing an accelerator request", () => {
   it("does not multiply a slice by its own chip count", () => {
-    expect(formatAcceleratorRequest("v5p-16", 8, 1)).toBe("v5p-16 · 8 chips");
+    expect(formatAcceleratorRequest("v5p-16", 8, 1)).toBe("v5p-16 (8 chips)");
     expect(formatAcceleratorRequest("v5p-16", 8, 1)).not.toContain("8x v5p-16");
   });
 
-  it("uses the multiplier for replicas, which is what pods=N allocates", () => {
-    expect(formatAcceleratorRequest("v5p-16", 8, 2)).toBe("2 x v5p-16 · 8 chips");
+  it("uses the multiplier for replicas and states the total, since chips are per replica", () => {
+    expect(formatAcceleratorRequest("v5p-16", 8, 2)).toBe("2 × v5p-16 (16 chips total)");
   });
 
   it("keeps the chip count, because that is what admission and quota count", () => {

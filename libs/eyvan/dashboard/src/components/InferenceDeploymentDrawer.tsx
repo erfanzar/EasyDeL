@@ -304,7 +304,7 @@ export function InferenceDeploymentDrawer({
       const k = row.key.trim();
       if (!k && !row.value.trim()) continue;
       if (!ENV_KEY_PATTERN.test(k)) {
-        return save.setError(`Invalid OS environment variable name "${k}". Use letters, digits, and underscores only.`);
+        return save.setError(`Invalid environment variable name "${k}". Use letters, digits and underscores only.`);
       }
       environment[k] = row.value;
     }
@@ -391,23 +391,23 @@ export function InferenceDeploymentDrawer({
       open={open}
       onClose={onClose}
       busy={save.busy}
-      className="modal inf-drawer"
-      ariaLabel={isEdit ? "Edit Managed Inference Fleet" : "New Managed Inference Fleet"}
+      className="modal inf-drawer ei-drawer"
+      ariaLabel={isEdit ? "Edit deployment" : "Deploy a model"}
       scrimLabel="Close deployment drawer"
       closeLabel="Close"
-      title={isEdit ? `Edit ${editing?.name}` : "New Managed Inference Fleet"}
+      title={isEdit ? `Edit ${editing?.name}` : "Deploy a model"}
       subtitle={
         <p className="muted">
-          Spot-resilient multi-replica serving with proactive preemption replacement, prefix-cache routing, and a shared
-          API key.
+          Serve a model from several replicas behind one API key. Replicas on Spot capacity are replaced before they are
+          preempted, and requests are routed by prefix cache.
         </p>
       }
-      bodyClassName="modal-body inf-form"
+      bodyClassName="modal-body inf-form ei-form"
       onSubmit={(e) => void handleSubmit(e)}
       footer={
         <>
           {U.btn("Cancel", onClose, { dis: save.busy })}
-          {U.submitBtn(isEdit ? "Save Deployment" : "Deploy Inference Fleet", save.busy, "Saving…", {
+          {U.submitBtn(isEdit ? "Save changes" : "Deploy model", save.busy, "Saving…", {
             icon: Rocket,
             busyIcon: LoaderCircle,
             sz: 14,
@@ -415,50 +415,50 @@ export function InferenceDeploymentDrawer({
         </>
       }
     >
-      {U.errCard(save.error, "Deployment configuration error")}
+      {U.errCard(save.error, "Could not save the deployment")}
 
       <fieldset className="inf-fieldset">
-        <legend>Model &amp; Engine</legend>
+        <legend>Model and engine</legend>
         <div className="inf-grid-2">
           {U.inp(
-            "Deployment Name",
+            "Name",
             f.name,
             (v) => patchF((cur) => ({ name: v, slug: !isEdit && !cur.slugEdited ? slugify(v) : cur.slug })),
             { type: "text", required: true, ph: "Qwen3.8 27B Spot Fleet" },
           )}
-          {U.inp("Slug (Endpoint Path)", f.slug, (v) => patchF({ slug: v, slugEdited: true }), {
+          {U.inp("Slug (endpoint path)", f.slug, (v) => patchF({ slug: v, slugEdited: true }), {
             type: "text",
             required: true,
             disabled: isEdit,
             ph: "qwen3-27b-spot",
-            hint: <span className="muted mono">/inference/{f.slug || "slug"}/v1 &amp; /inference/v1</span>,
+            hint: <span className="muted mono">/inference/{f.slug || "slug"}/v1</span>,
           })}
         </div>
         <div className="inf-grid-3">
           {U.fieldSel("Engine", f.engine, (v) => patchF({ engine: v as T.InferenceEngineKind }), ENGINE_OPTS)}
-          {fld("model", "Model ID / Checkpoint Path", {
+          {fld("model", "Model ID or checkpoint path", {
             cls: "field inf-span-2",
             required: !(f.engine === "esurge" && f.elargeYamlText.trim().length > 0),
             ph: "huihui-ai/Huihui-Qwen3.8-27B-abliterated (or set inside eLarge YAML)",
           })}
         </div>
         <div className="inf-grid-3">
-          {fld("servedModelName", "Served Model Name", { ph: "Defaults to model ID" })}
-          {fld("aliasesCsv", "Model Aliases (CSV)", { ph: "qwen3-27b, fast" })}
-          {num("port", "Replica Port", 1024, 65535)}
+          {fld("servedModelName", "Served model name", { ph: "Defaults to model ID" })}
+          {fld("aliasesCsv", "Model aliases (comma-separated)", { ph: "qwen3-27b, fast" })}
+          {num("port", "Replica port", 1024, 65535)}
         </div>
         <div className="inf-grid-3">
-          {num("maxModelLen", "Max Context Length")}
-          {num("maxNumSeqs", "Max Concurrent Seqs")}
-          {num("hbmUtilization", "HBM Utilization", 0.1, 0.98, "0.01")}
+          {num("maxModelLen", "Max context length")}
+          {num("maxNumSeqs", "Max concurrent sequences")}
+          {num("hbmUtilization", "HBM utilization", 0.1, 0.98, "0.01")}
         </div>
-        <div className="inf-grid-3">
-          {fld("compilationCacheUri", "Compilation Cache URI (GCS)", { ph: "gs://bucket/jax_cc/model" })}
-          {fld("reasoningParser", "Reasoning Parser", { ph: "qwen3" })}
-          {fld("toolParser", "Tool Call Parser", { ph: "qwen3_coder" })}
+        {fld("compilationCacheUri", "Compilation cache URI (GCS)", { ph: "gs://bucket/jax_cc/model" })}
+        <div className="ei-pair-row ei-pair-short">
+          {fld("reasoningParser", "Reasoning parser", { ph: "qwen3" })}
+          {fld("toolParser", "Tool call parser", { ph: "qwen3_coder" })}
         </div>
         {f.engine === "custom" &&
-          fld("commandOverride", "Custom Command Override", {
+          fld("commandOverride", "Custom command", {
             required: true,
             ph: "python -m my_server --port 8001",
           })}
@@ -466,16 +466,17 @@ export function InferenceDeploymentDrawer({
 
       {f.engine === "esurge" && (
         <fieldset className="inf-fieldset">
-          <legend>EasyDeL eLarge YAML Config (optional — full sharding, quantization &amp; eSurge control)</legend>
+          <legend>EasyDeL eLarge config (optional)</legend>
           <div className="inf-section-toolbar">
             <small className="muted">
-              Replicas launch via <code>python -m easydel.scripts.elarge --config ...</code>. Leave blank to
-              auto-generate from the fields above; <code>serve.port</code>, <code>require_api_key</code>, and the shared{" "}
-              <code>admin_key</code> are injected at boot in memory.
+              Full control over sharding, quantization and eSurge. Replicas launch with{" "}
+              <code>python -m easydel.scripts.elarge --config ...</code>. Leave blank to generate it from the fields
+              above. <code>serve.port</code>, <code>require_api_key</code> and <code>admin_key</code> are injected at
+              boot.
             </small>
             <div className="inf-preset-row">
-              {U.btn("Starter YAML", generateStarterElarge, { cls: "button-small", icon: FileCode2 })}
-              {U.btn("Upload .yaml", () => yamlFileRef.current?.click(), { cls: "button-small", icon: Upload })}
+              {U.btn("Generate starter YAML", generateStarterElarge, { cls: "button-small", icon: FileCode2 })}
+              {U.btn("Upload YAML", () => yamlFileRef.current?.click(), { cls: "button-small", icon: Upload })}
               <input
                 ref={yamlFileRef}
                 type="file"
@@ -498,14 +499,13 @@ export function InferenceDeploymentDrawer({
       )}
 
       <fieldset className="inf-fieldset">
-        <legend>OS Environment Flags &amp; Compilation Cache (cc)</legend>
+        <legend>Environment variables</legend>
         <div className="inf-section-toolbar">
           <small className="muted">
-            Pass OS environment variables to every replica (for reading/writing JAX &amp; eJKernel compilation caches,{" "}
-            <code>XLA_FLAGS</code>, <code>LIBTPU_INIT_ARGS</code>, <code>HF_HOME</code>, etc.). Explicit entries
-            override Compilation Cache URI defaults.
+            Set on every replica, for example JAX and eJKernel compilation caches, <code>XLA_FLAGS</code>,{" "}
+            <code>LIBTPU_INIT_ARGS</code> or <code>HF_HOME</code>. Values here override the compilation cache URI.
           </small>
-          {U.btn("Add OS Flag", () => setEnvRows((p) => [...p, { id: allocId(), key: "", value: "" }]), {
+          {U.btn("Add variable", () => setEnvRows((p) => [...p, { id: allocId(), key: "", value: "" }]), {
             cls: "button-small",
             icon: Plus,
           })}
@@ -548,9 +548,9 @@ export function InferenceDeploymentDrawer({
       </fieldset>
 
       <fieldset className="inf-fieldset">
-        <legend>Spot Capacity, Multi-Zone Racing &amp; Preemption Drain</legend>
+        <legend>Capacity and preemption</legend>
         <div className="inf-grid-3">
-          <U.Field label="Accelerator Shape">
+          <U.Field label="Accelerator shape">
             <input list="eyvan-inf-shapes" value={f.shape} onChange={(e) => patchF({ shape: e.target.value })} />
             <datalist id="eyvan-inf-shapes">
               {uniqueShapes.map((s) => (
@@ -559,61 +559,61 @@ export function InferenceDeploymentDrawer({
             </datalist>
           </U.Field>
           {U.fieldSel(
-            "Capacity Class",
+            "Capacity class",
             f.capacityClass,
             (v) => patchF({ capacityClass: v === "on_demand" ? "on_demand" : "spot" }),
             CAP_OPTS,
           )}
-          {num("raceWidth", "Multi-Zone Race Width", 1, 16)}
+          {num("raceWidth", "Zones to race", 1, 16)}
         </div>
         <div className="inf-grid-2">
-          {fld("zonesCsv", "Candidate Zones (priority CSV)", { ph: "us-central2-b, us-east5-b, europe-west4-a" })}
-          {fld("fleet", "Optional Fleet Name Filter", { ph: "Any matching fleet" })}
+          {fld("zonesCsv", "Candidate zones, in priority order", { ph: "us-central2-b, us-east5-b, europe-west4-a" })}
+          {fld("fleet", "Fleet (optional)", { ph: "Any matching fleet" })}
         </div>
         {U.check(
-          "Strict Spot-only (never fall back to on-demand capacity)",
+          "Spot only (never fall back to on-demand capacity)",
           f.spotStrict,
           (spotStrict) => patchF({ spotStrict }),
           { cls: "inf-checkbox" },
         )}
         <div className="inf-grid-4">
-          {num("hotStandby", "Hot Standby Replicas", 0, 16)}
-          {num("softOverlapPct", "Soft Overlap (%)", 0, 90)}
-          {num("maxSoftOverlapS", "Max Overlap (s)", 0, 3600)}
-          {num("drainTimeoutS", "Drain Timeout (s)", 5, 3600)}
+          {num("hotStandby", "Hot standby replicas", 0, 16)}
+          {num("softOverlapPct", "Soft overlap (%)", 0, 90)}
+          {num("maxSoftOverlapS", "Max overlap (s)", 0, 3600)}
+          {num("drainTimeoutS", "Drain timeout (s)", 5, 3600)}
         </div>
       </fieldset>
 
       <fieldset className="inf-fieldset">
-        <legend>Replica Bounds &amp; Autoscaling</legend>
+        <legend>Replicas and autoscaling</legend>
         {U.check(
-          "Enable automatic scaling on queue depth, in-flight load, KV pressure, and idle time",
+          "Scale automatically on queue depth, in-flight load, KV pressure and idle time",
           f.autoscaleEnabled,
           (autoscaleEnabled) => patchF({ autoscaleEnabled }),
           { cls: "inf-checkbox" },
         )}
         <div className="inf-grid-3">
-          {num("minReplicas", "Min Replicas (0 = scale to zero)", 0, 256)}
-          {num("targetReplicas", "Target Replicas", 0, 256)}
-          {num("maxReplicas", "Max Replicas", 1, 256)}
+          {num("minReplicas", "Minimum replicas (0 scales to zero)", 0, 256)}
+          {num("targetReplicas", "Target replicas", 0, 256)}
+          {num("maxReplicas", "Maximum replicas", 1, 256)}
         </div>
         <div className="inf-grid-3">
-          {num("queueThreshold", "Scale-Up Queue Threshold", 1)}
-          {num("kvScaleUp", "Scale-Up KV Utilization", 0.1, 0.99, "0.05")}
-          {num("idleScaleZeroS", "Idle Scale-to-Zero (s)", 30)}
+          {num("queueThreshold", "Scale-up queue threshold", 1)}
+          {num("kvScaleUp", "Scale-up KV utilization", 0.1, 0.99, "0.05")}
+          {num("idleScaleZeroS", "Scale to zero after idle (s)", 30)}
         </div>
       </fieldset>
 
       {!isEdit && (
         <fieldset className="inf-fieldset">
-          <legend>Shared Fleet API Key</legend>
-          {fld("customApiKey", "Custom API Key (optional — leave blank to auto-generate a high-entropy key)", {
+          <legend>API key</legend>
+          {fld("customApiKey", "Custom API key (optional, leave blank to generate one)", {
             type: "password",
             ph: "eyv_inf_... (auto-generated and sealed at rest)",
             hint: (
               <span className="muted">
-                {U.ico(ShieldCheck, 12)} Sealed with AES-256-GCM at rest and shared automatically with every replica
-                over its workload token.
+                {U.ico(ShieldCheck, 12)} Encrypted at rest with AES-256-GCM and passed to every replica through its
+                workload token.
               </span>
             ),
           })}

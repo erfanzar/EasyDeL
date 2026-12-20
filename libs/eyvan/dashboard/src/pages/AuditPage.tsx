@@ -28,7 +28,7 @@ const SEV_OPTS: Array<[string, string]> = [
   ["all", "All severities"],
   ...(["info", "success", "warning", "critical"] as const).map((s): [string, string] => [s, titleCase(s)]),
 ];
-const HEADERS = ["Timestamp", "Action", "Actor", "Target", "Category", "Severity"] as const;
+const HEADERS = ["Time", "Action", "Actor", "Target", "Category", "Severity"] as const;
 const CSV_COLS = [
   "timestamp",
   "action",
@@ -137,8 +137,12 @@ export function AuditPage({
         title="Audit events"
         description={
           <>
-            {latestSequence ? `Latest sequence ${latestSequence.toLocaleString()}` : S.plural(events.length, "event")}
-            {latestEvent ? ` · Last event ${formatDateTime(latestEvent.timestamp)}` : ""}
+            <span>
+              {latestSequence ? `Latest sequence ${latestSequence.toLocaleString()}` : S.plural(events.length, "event")}
+            </span>
+            {latestEvent && (
+              <span className="audit-heading-meta">Last event {formatDateTime(latestEvent.timestamp)}</span>
+            )}
           </>
         }
         actions={S.uiBtn(Ic.Download, "Export CSV", exportCsv, "secondary", !filtered.length)}
@@ -167,7 +171,7 @@ export function AuditPage({
             {(f.search || f.category !== "all" || f.severity !== "all") &&
               S.uiBtn(
                 Ic.FilterX,
-                "Clear",
+                "Clear filters",
                 () => patch({ search: "", category: "all", severity: "all", limit: PAGE_SIZE }),
                 "ghost-sm",
               )}
@@ -242,8 +246,15 @@ export function AuditPage({
                               <span className="monospace">{e.target}</span>
                             )}
                           </td>
-                          <td>{S.badge(e.category, undefined, false, false)}</td>
-                          <td>{S.badge(e.severity, e.severity)}</td>
+                          <td data-label="Category" className="audit-category">
+                            {titleCase(e.category)}
+                          </td>
+                          <td>
+                            <span className={`audit-severity audit-severity-${e.severity}`}>
+                              <span className="audit-severity-dot" aria-hidden="true" />
+                              {titleCase(e.severity)}
+                            </span>
+                          </td>
                         </tr>
                         {open && (
                           <tr className="audit-detail-row">

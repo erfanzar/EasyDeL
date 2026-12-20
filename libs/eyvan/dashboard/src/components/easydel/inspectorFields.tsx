@@ -136,13 +136,15 @@ function renderField(s: FieldDef, bind: FieldBinding, readOnly?: boolean) {
   const numText = has("numText");
   const key = s.path.join(".");
   const cur = bind.get(s.path);
-  const cls = has("wide") ? " field-wide" : "";
+  // D19: numbers and short selects keep their natural width and may sit side by side; the rest fill the column.
+  const short = !rowsN && (s.kind === "n" || numText || (s.kind === "s" && !has("wide")));
+  const cls = short ? " field-short" : "";
   const delTarget = delPath ? delPath.split(".") : s.path;
   if (s.kind === "b") {
     const onC = (c: boolean) => (!c && del ? bind.del(delTarget) : bind.set(s.path, c));
     const chk = has("on") ? cur !== false : Boolean(cur);
     return (
-      <label key={key} className={`checkbox-field${cls}`}>
+      <label key={key} className="checkbox-field">
         <input type="checkbox" disabled={readOnly} checked={chk} onChange={(e) => onC(e.target.checked)} />
         <span>
           <strong>{s.label}</strong>
@@ -178,7 +180,7 @@ function renderField(s: FieldDef, bind: FieldBinding, readOnly?: boolean) {
     ) : rowsN ? (
       <textarea {...inBase} rows={rowsN} />
     ) : (
-      <input {...inBase} {...range} type={type} list={s.list?.[0]} />
+      <input {...inBase} {...range} type={type} inputMode={numText ? "decimal" : undefined} list={s.list?.[0]} />
     );
   return (
     <label key={key} className={`field${cls}`}>
@@ -204,7 +206,7 @@ export const FieldGrid = (p: {
       {p.after}
     </>
   );
-  return p.bare ? body : <div className={p.className ?? "form-grid form-grid-two"}>{body}</div>;
+  return p.bare ? body : <div className={p.className ?? "form-col"}>{body}</div>;
 };
 
 export const NODE_ICONS = {
@@ -217,26 +219,23 @@ export const NODE_ICONS = {
   infra: Ic.Cpu,
 } as const;
 const NODE_COPY = Object.fromEntries(
-  rows(`code|wf-icon-code|Code & Libraries|EasyDeL base version plus custom Git repos at any commit hash or PyPI packages.
-hooks|wf-icon-hook|Python Imports & Callable Hooks|Import custom modules to register optimizers/models, or call Python functions with typed GUI inputs.
-model|wf-icon-model|Model, Sharding & Quantization|Primary checkpoint, precision triple, 6-axis mesh, auxiliary roles, and PTQ/QAT settings.
-data|wf-icon-hook|Data Mixture & RL Environments|EasyData dataset sources, sequence packing, and Online RL / AgentFlow environments.
-train|wf-icon-flow|Trainer & Algorithm|
-stage2|wf-icon-flow|Eval, eSurge Serving & Actions|Configure eSurge runtime/cache/parsers, benchmark evaluation tasks, and pipeline actions.
-infra|wf-icon-infra|Hardware, Telemetry & Secrets|Fleet hardware shape, Spot checkpointing, Eyvan run tracking, and secret mounts.`).map(
+  rows(`code|Code and libraries|The EasyDeL version to install, plus extra Git repos (at any commit) or PyPI packages.
+hooks|Imports and hooks|Import modules that register optimizers or models, or call Python functions with typed inputs.
+model|Model and sharding|Checkpoint, precision, the 6-axis mesh, auxiliary models and quantization.
+data|Data and environments|Dataset sources, sequence packing, and RL or AgentFlow environments.
+train|Training|
+stage2|Evaluation and serving|eSurge runtime, cache and parsers, benchmark tasks, and the order of pipeline actions.
+infra|Hardware and tracking|Where it runs, spot checkpointing, run tracking and secret mounts.`).map(
     ([id, ...rest]) => [id, rest],
   ),
-) as Record<keyof typeof NODE_ICONS, [string, string, string]>;
+) as Record<keyof typeof NODE_ICONS, [string, string]>;
 
 export function Header(p: { kind: keyof typeof NODE_ICONS; desc?: ReactNode }) {
-  const [cls, title, defDesc] = NODE_COPY[p.kind];
+  const [title, defDesc] = NODE_COPY[p.kind];
   return (
     <div className="wf-inspector-header">
-      <span className={`wf-inspector-icon ${cls}`}>{U.ico(NODE_ICONS[p.kind], 15)}</span>
-      <div>
-        <h3>{title}</h3>
-        <p>{p.desc ?? defDesc}</p>
-      </div>
+      <h3>{title}</h3>
+      {(p.desc ?? defDesc) && <p>{p.desc ?? defDesc}</p>}
     </div>
   );
 }
@@ -253,12 +252,12 @@ export function Card(p: {
 }) {
   const head = (
     <>
-      <div className="wf-section-title">{p.title}</div>
+      <h4 className="wf-section-title">{p.title}</h4>
       {p.hint && <small className="field-hint">{p.hint}</small>}
     </>
   );
   return (
-    <div className="wf-section-card">
+    <section className="wf-section-card">
       {p.action ? (
         <div className="wf-section-head-row">
           {p.hint ? <div>{head}</div> : head}
@@ -269,7 +268,7 @@ export function Card(p: {
       )}
       {p.specs && p.bind && <FieldGrid specs={p.specs} bind={p.bind} readOnly={p.readOnly} after={p.after} />}
       {p.children}
-    </div>
+    </section>
   );
 }
 

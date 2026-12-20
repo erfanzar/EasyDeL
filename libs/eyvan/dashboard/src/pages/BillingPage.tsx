@@ -96,26 +96,34 @@ export function BillingPage({
 
   return (
     <div className="page-stack">
-      {S.statGrid(
-        [
-          [
-            "Cell time",
-            hours(billing.billed_seconds),
-            billing.cells == null ? "across the fleet" : `across ${S.plural(billing.cells, "cell")}`,
-            "accent",
-          ],
-          ["Idle", hours(billing.idle_seconds), "provisioned, holding no lease", "warning"],
-          [
-            "Accrued",
-            everyUnpriced ? "Not costed" : formatSpend(billing.accrued_cost),
-            everyUnpriced ? "no pool declares a unit price" : "at declared unit prices",
-            everyUnpriced ? "warning" : "positive",
-          ],
-          ["People", String(usage.subjects.length), "submitted work in this project", "accent"],
-        ],
-        "metric-grid metric-grid-four",
-        "What the fleet has run",
-      )}
+      <section className="billing-summary" aria-label="What the fleet has run">
+        <div className="billing-headline">
+          <span className="billing-headline-label">Accrued this period</span>
+          <strong className={S.cx("billing-headline-value", everyUnpriced && "billing-headline-unpriced")}>
+            {everyUnpriced ? "Not costed" : formatSpend(billing.accrued_cost)}
+          </strong>
+          <span className="billing-headline-note">
+            {everyUnpriced ? "No pool declares a unit price" : "At declared unit prices"}
+          </span>
+        </div>
+        <dl className="billing-facts">
+          <div>
+            <dt>Cell time</dt>
+            <dd>{hours(billing.billed_seconds)}</dd>
+            <small>{billing.cells == null ? "Across the fleet" : `Across ${S.plural(billing.cells, "cell")}`}</small>
+          </div>
+          <div>
+            <dt>Idle</dt>
+            <dd>{hours(billing.idle_seconds)}</dd>
+            <small>Provisioned, holding no lease</small>
+          </div>
+          <div>
+            <dt>People</dt>
+            <dd>{usage.subjects.length}</dd>
+            <small>Submitted work in this project</small>
+          </div>
+        </dl>
+      </section>
 
       {billing.unpriced_cells > 0 && (
         <S.RegionPanel

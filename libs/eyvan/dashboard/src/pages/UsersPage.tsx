@@ -27,45 +27,45 @@ const TIERS: ReadonlyArray<readonly [T.TeamTier, string]> = [
 const ROLES = "project_submitter project_operator project_viewer project_admin org_admin fleet_admin"
   .split(" ")
   .map((r) => [r, r.replace("_", " ")] as const);
-const USER_HEADERS = ["User", "Email", "Status", "Tier & borrowing", "TPU usage", "Rules", "Created"];
+const USER_HEADERS = ["User", "Email", "Status", "Tier and borrowing", "TPU usage", "Rules", "Created"];
 const RULE_NUM_FIELDS = [
-  ["approval_tpu_threshold", "Needs approval above (TPU units; empty = never)", "numeric", undefined],
-  ["guaranteed_tpu_units", "Guaranteed TPU units (above it is borrowed; empty = none)", "numeric", undefined],
+  ["approval_tpu_threshold", "Needs approval above (TPU units)", "numeric", "Leave empty to never ask for approval."],
+  ["guaranteed_tpu_units", "Guaranteed TPU units", "numeric", "Usage above this is borrowed. Leave empty for none."],
   [
     "max_tpu_units",
-    "Max TPU units (empty = no limit)",
+    "Max TPU units",
     "numeric",
-    "Caps count units in use or queued across all projects.",
+    "Counts units in use or queued across all projects. Leave empty for no limit.",
   ],
-  ["max_cpu_units", "Max CPU units (empty = no limit)", "decimal", undefined],
-  ["max_gpu_units", "Max GPU units (empty = no limit)", "numeric", undefined],
+  ["max_cpu_units", "Max CPU units", "decimal", "Leave empty for no limit."],
+  ["max_gpu_units", "Max GPU units", "numeric", "Leave empty for no limit."],
 ] as const;
 const BADGE_META: Record<string, readonly [string, "admin" | "borrow" | "own", string]> = {
-  admin_deny: ["Admin · borrow denied", "own", "Fleet admin. Idle capacity borrowing is explicitly denied by rule."],
+  admin_deny: ["Borrowing denied", "own", "Fleet admin. Idle capacity borrowing is explicitly denied by rule."],
   admin: [
-    "Admin",
+    "Can borrow",
     "admin",
-    "Fleet admin — manages accounts, quotas, and fleets; may borrow idle TPU capacity above guaranteed units.",
+    "Fleet admin - manages accounts, quotas, and fleets; may borrow idle TPU capacity above guaranteed units.",
   ],
   trusted_deny: [
-    "Trusted · own quota",
+    "Own quota only",
     "own",
     "Trusted tier, but idle capacity borrowing is explicitly denied by rule; limited to own guaranteed quota.",
   ],
   trusted: [
-    "Trusted · can borrow",
+    "Can borrow",
     "borrow",
-    "Trusted tier — may borrow idle TPU capacity above guaranteed units; borrowed jobs get a graceful checkpoint window when reclaimed.",
+    "Trusted tier - may borrow idle TPU capacity above guaranteed units; borrowed jobs get a graceful checkpoint window when reclaimed.",
   ],
   user_allow: [
-    "User · can borrow",
+    "Can borrow",
     "borrow",
     "User tier with an explicit rule allowing idle TPU capacity borrowing above guaranteed units (reclaimable).",
   ],
   user: [
-    "User · own quota",
+    "Own quota only",
     "own",
-    "User tier — limited to own guaranteed TPU quota; cannot borrow idle capacity unless allowed by rule.",
+    "User tier - limited to own guaranteed TPU quota; cannot borrow idle capacity unless allowed by rule.",
   ],
 };
 
@@ -102,21 +102,33 @@ export function inviteLoginCommand(inviteUrl: string, token: string): string {
   return `eyvan login ${planeUrl} --invite ${token}`;
 }
 
-/** One line a person can read: what this account may do without asking. */
-export function rulesSummary(rules: T.TeamUserRules | undefined): string {
-  if (!rules) return "no rules";
+/** What this account may do without asking, as label/value pairs. */
+export function rulesFacts(rules: T.TeamUserRules | undefined): Array<readonly [string, string]> {
+  if (!rules) return [];
+  const facts: Array<readonly [string, string] | false> = [
+    rules.max_tpu_units != null && ["Max TPU", String(rules.max_tpu_units)],
+    rules.max_cpu_units != null && ["Max CPU", String(rules.max_cpu_units)],
+    rules.max_gpu_units != null && ["Max GPU", String(rules.max_gpu_units)],
+    rules.allowed_fleets != null && ["Fleets", rules.allowed_fleets.join(", ") || "None"],
+    rules.approval_tpu_threshold != null && ["Approval above", `${rules.approval_tpu_threshold} TPU`],
+    rules.guaranteed_tpu_units != null && ["Guaranteed", `${rules.guaranteed_tpu_units} TPU`],
+    rules.can_borrow != null && ["Borrowing", rules.can_borrow ? "Allowed" : "Denied"],
+  ];
+  return facts.filter((f): f is readonly [string, string] => Boolean(f));
+}
+
+function renderRules(rules: T.TeamUserRules | undefined) {
+  const facts = rulesFacts(rules);
+  if (!facts.length) return <span className="muted">No rules</span>;
   return (
-    [
-      rules.max_tpu_units != null && `max ${rules.max_tpu_units} TPU`,
-      rules.max_cpu_units != null && `max ${rules.max_cpu_units} CPU`,
-      rules.max_gpu_units != null && `max ${rules.max_gpu_units} GPU`,
-      rules.allowed_fleets && `fleets: ${rules.allowed_fleets.join(", ") || "none"}`,
-      rules.approval_tpu_threshold !== null && `approval above ${rules.approval_tpu_threshold} TPU`,
-      rules.guaranteed_tpu_units !== null && `guaranteed ${rules.guaranteed_tpu_units} TPU`,
-      rules.can_borrow === true ? "can borrow" : rules.can_borrow === false && "no borrowing",
-    ]
-      .filter(Boolean)
-      .join("; ") || "no rules"
+    <dl className="rules-facts">
+      {facts.map(([label, value]) => (
+        <div key={label}>
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -143,7 +155,7 @@ const optionalCount = (value: string, fractional = false): number | null => {
   return n;
 };
 
-const when = (v: string | null) => (v ? new Date(v).toLocaleString() : "—");
+const when = (v: string | null) => (v ? new Date(v).toLocaleString() : "-");
 const tableOrNote = <R extends { id: string }>(rows: R[], columns: S.DataColumn<R>[], empty: string) =>
   rows.length === 0 ? <p className="panel-note">{empty}</p> : S.table(rows, columns, (r) => r.id);
 
@@ -153,7 +165,7 @@ function renderUsageCell(user: T.TeamUser, summary?: T.GovernanceUserSummary) {
   if (!summary)
     return (
       <span className="usage-cell-empty muted" data-testid={`usage-${user.subject}`}>
-        {guar !== null ? `${guar} TPU guaranteed` : "—"}
+        {guar !== null ? `${guar} TPU guaranteed` : "-"}
       </span>
     );
   const inUse = Math.max(0, summary.in_use_tpu_units);
@@ -172,7 +184,7 @@ function renderUsageCell(user: T.TeamUser, summary?: T.GovernanceUserSummary) {
           <span className="muted">{guar !== null ? ` / ${guar} TPU` : " TPU"}</span>
         </span>
         {borrowed > 0 && <span className="usage-borrowed-tag">+{borrowed} borrowed</span>}
-        {maxCap !== null && <span className="usage-cap-hint">cap {maxCap}</span>}
+        {maxCap !== null && <span className="usage-cap-hint">Cap {maxCap}</span>}
       </div>
       <div className="usage-bar-track" role="img" aria-label={aria}>
         {own > 0 && <span className="usage-bar-own" style={{ width: `${ownPct}%` }} />}
@@ -238,13 +250,12 @@ function RulesEditor(p: {
     S.inp(label, form[key], (v) => patch(key, v), { inputMode, hint });
 
   return (
-    <form className="form-grid form-grid-two" aria-label={`Rules for ${p.user.subject}`} onSubmit={(e) => void save(e)}>
-      {S.inp("Allowed fleets (comma separated; empty = any)", form.fleets, (v) => patch("fleets", v), {
+    <form className="form-stack" aria-label={`Rules for ${p.user.subject}`} onSubmit={(e) => void save(e)}>
+      {S.inp("Allowed fleets", form.fleets, (v) => patch("fleets", v), {
         disabled: form.denyAll,
+        hint: "Comma separated. Leave empty to allow any fleet.",
       })}
-      {S.check("Deny all fleets", form.denyAll, (v) => patch("denyAll", v), {
-        style: { alignSelf: "end", paddingBottom: "8px" },
-      })}
+      {S.check("Deny all fleets", form.denyAll, (v) => patch("denyAll", v))}
       {RULE_NUM_FIELDS.slice(0, 2).map(numField)}
       {S.fieldSel(
         "Can borrow idle capacity",
@@ -257,13 +268,11 @@ function RulesEditor(p: {
         { empty: "Default by tier", hint: "Defaults to Allow for Admin and Trusted, and own quota only for User." },
       )}
       {RULE_NUM_FIELDS.slice(2).map(numField)}
-      <div className="field">
-        <span>&nbsp;</span>
-        <div>
-          {S.submitBtn("Save rules", saveOp.busy)} {S.uiBtn(null, "Cancel", p.onCancel)}
-        </div>
-      </div>
       <S.FormError error={saveOp.error} />
+      <div className="form-actions">
+        {S.submitBtn("Save rules", saveOp.busy)}
+        {S.uiBtn(null, "Cancel", p.onCancel)}
+      </div>
     </form>
   );
 }
@@ -289,7 +298,7 @@ export function UsersPage({
     tokenName: "",
     newToken: null as string | null,
   });
-  const [copiedId, copy] = S.useCopied(onNotify, 1800);
+  const [copiedId, copy] = S.useCopied(onNotify, 2000);
   const op = useAsyncAction();
 
   const team = S.useQuery(
@@ -395,18 +404,18 @@ export function UsersPage({
   const inviteCols = S.cols<T.TeamInvite>([
     ["email", "Email", (i) => i.email],
     ["user", "User", (i) => i.subject, "monospace"],
-    ["role", "Role", (i) => i.roles.map((g) => g.role).join(", ") || "—"],
+    ["role", "Role", (i) => i.roles.map((g) => g.role).join(", ") || "-"],
     [
       "state",
       "State",
       (i) =>
         i.accepted_at
-          ? "accepted"
+          ? "Accepted"
           : i.revoked
-            ? "revoked"
+            ? "Revoked"
             : isOpenInvite(i)
-              ? `open until ${when(i.expires_at)}`
-              : "expired",
+              ? `Open until ${when(i.expires_at)}`
+              : "Expired",
     ],
     [
       "actions",
@@ -418,7 +427,7 @@ export function UsersPage({
     ["name", "Name", (t) => t.name],
     ["prefix", "Starts with", (t) => `${t.prefix}…`, "monospace"],
     ["lastUsed", "Last used", (t) => when(t.last_used_at)],
-    ["state", "State", (t) => (t.revoked_at ? "revoked" : "active")],
+    ["state", "State", (t) => (t.revoked_at ? "Revoked" : "Active")],
     [
       "actions",
       S.sr("Actions"),
@@ -440,7 +449,7 @@ export function UsersPage({
             {u.subject}
           </td>
           <td data-label={USER_HEADERS[1]}>{u.email}</td>
-          <td data-label={USER_HEADERS[2]}>{u.disabled ? "disabled" : "active"}</td>
+          <td data-label={USER_HEADERS[2]}>{u.disabled ? "Disabled" : "Active"}</td>
           <td data-label={USER_HEADERS[3]}>
             <div className="tier-cell">
               {client.setTeamUserTier && u.tier ? (
@@ -460,8 +469,12 @@ export function UsersPage({
                     </option>
                   ))}
                 </select>
+              ) : (u.tier ?? gov?.tier) ? (
+                <span className="tier-label">
+                  {TIERS.find(([id]) => id === (u.tier ?? gov?.tier))?.[1] ?? u.tier ?? gov?.tier}
+                </span>
               ) : !badge ? (
-                "—"
+                "-"
               ) : null}
               {badge && (
                 <span
@@ -476,7 +489,7 @@ export function UsersPage({
           </td>
           <td data-label={USER_HEADERS[4]}>{renderUsageCell(u, gov)}</td>
           <td data-label={USER_HEADERS[5]} data-testid={`rules-${u.subject}`}>
-            {rulesSummary(u.rules)}
+            {renderRules(u.rules)}
           </td>
           <td data-label={USER_HEADERS[6]}>{when(u.created_at)}</td>
           <td>
@@ -560,13 +573,14 @@ export function UsersPage({
               <div className="reclaim-strip-row" key={it.workload_id}>
                 <div className="reclaim-strip-identity">
                   <strong className="monospace">{it.workload_id}</strong>
-                  <small>
-                    owner <span className="monospace">{it.owner}</span>
+                  <small className="reclaim-strip-meta">
+                    <span>
+                      Owner <span className="monospace">{it.owner}</span>
+                    </span>
                     {it.requested_by && (
-                      <>
-                        {" "}
-                        · requested by <span className="monospace">{it.requested_by}</span>
-                      </>
+                      <span>
+                        Requested by <span className="monospace">{it.requested_by}</span>
+                      </span>
                     )}
                   </small>
                 </div>
@@ -592,7 +606,7 @@ export function UsersPage({
           title="Invite a user"
           subtitle={`They open the link, choose a password and are signed in. Project roles apply to ${defaultOrg}/${defaultProject}.`}
         >
-          <form className="form-grid form-grid-two panel-form" onSubmit={(e) => void submitInvite(e)}>
+          <form className="form-stack panel-form" onSubmit={(e) => void submitInvite(e)}>
             {S.inp("Email", inv.email, setInv("email"), { type: "email", required: true })}
             {S.inp("User name (optional)", inv.subject, setInv("subject"), { ph: "From the email when empty" })}
             {S.fieldSel("Tier", inv.tier, (v) => setInv("tier")(v as T.TeamTier), TIERS, {
@@ -604,8 +618,7 @@ export function UsersPage({
               <summary>Advanced: custom role</summary>
               {S.fieldSel("Role", inv.role, setInv("role"), ROLES, { aria: "Role", empty: "Use the tier" })}
             </details>
-            <div className="field">
-              <span>&nbsp;</span>
+            <div className="form-actions">
               {S.submitBtn(" Create invite", op.busy, undefined, {
                 icon: Icon.UserPlus,
                 disabled: op.busy || !inv.email.trim(),
@@ -614,24 +627,28 @@ export function UsersPage({
           </form>
           {ui.createdInvite && (
             <div className="invite-handoff-stack">
-              <S.CopyOnce label="Invite link — send it privately" value={ui.createdInvite.url} />
+              <S.CopyOnce label="Invite link - send it privately" value={ui.createdInvite.url} />
               {loginCmd && (
                 <div className="invite-cli-handoff" role="status">
                   <div className="invite-cli-meta">
                     {S.ico(Icon.Terminal, 13)}
                     <span>
-                      CLI one-liner for <strong className="monospace">{ui.createdInvite.subject}</strong> — redeems
-                      invite &amp; signs in
+                      Command for <strong className="monospace">{ui.createdInvite.subject}</strong> to redeem the invite
+                      and sign in
                     </span>
                   </div>
-                  <div className="storage-command-code">
+                  <span className="storage-copy-value">
                     <code className="monospace" data-testid="invite-login-command">
                       {loginCmd}
                     </code>
-                    {S.uiBtn(copiedCli ? Icon.Check : Icon.Copy, copiedCli ? "Copied" : "Copy CLI command", () =>
-                      copy("invite-cli", loginCmd, "Copied CLI login command"),
+                    {S.uiBtn(
+                      copiedCli ? Icon.Check : Icon.Copy,
+                      null,
+                      () => copy("invite-cli", loginCmd, "Copied CLI login command"),
+                      "icon-sm",
+                      { aria: "Copy CLI command", title: copiedCli ? "Copied" : "Copy", cls: "storage-copy-btn" },
                     )}
-                  </div>
+                  </span>
                 </div>
               )}
             </div>
@@ -700,10 +717,9 @@ export function UsersPage({
           </>
         }
       >
-        <form className="form-grid form-grid-inline-action panel-form" onSubmit={(e) => void createToken(e)}>
+        <form className="form-stack panel-form" onSubmit={(e) => void createToken(e)}>
           {S.inp("Token name", ui.tokenName, setUi("tokenName"), { maxLength: 64 })}
-          <div className="field field-action">
-            <span>&nbsp;</span>
+          <div className="form-actions">
             {S.submitBtn(" Create token", op.busy, undefined, {
               icon: Icon.KeyRound,
               disabled: op.busy || !ui.tokenName.trim(),

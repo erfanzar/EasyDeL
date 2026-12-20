@@ -264,6 +264,53 @@ export const getMockWorkload = (id: string): T.WorkloadDetail | undefined => {
   return workload ? detailFor(workload) : undefined;
 };
 
+/** Demo answer for `GET /workloads/{id}/explain`: placed workloads report `not_pending`, queued ones list rejections. */
+export const getMockWorkloadExplanation = (id: string): T.WorkloadExplanation | undefined => {
+  const w = mockWorkloads.find((i) => i.id === id);
+  if (!w) return undefined;
+  const pending = !w.cell;
+  return {
+    workload_id: w.id,
+    state: w.status,
+    placeable: false,
+    placement_cell_id: w.cell ?? null,
+    code: pending ? "no_capacity" : "not_pending",
+    message: pending ? (w.queueReason ?? "No cell has free capacity for this request") : "currently active",
+    scheduling_reason: pending ? (w.queueReason ?? null) : null,
+    cells: pending
+      ? mockCells.map((c) => ({
+          cell_id: c.name,
+          reason: c.status === "healthy" ? "Not enough free accelerators" : `Cell is ${c.status}`,
+        }))
+      : [],
+    considered_cell_count: mockCells.length,
+    provisioning_cell_ids: [],
+  };
+};
+
+/** Demo answer for `GET /workloads/{id}/cost`, derived from the workload's budget figures. */
+export const getMockWorkloadSpend = (id: string): T.WorkloadSpend | undefined => {
+  const w = mockWorkloads.find((i) => i.id === id);
+  if (!w) return undefined;
+  const acc = w.resources.accelerator?.replace(/^TPU /, "").toLowerCase();
+  const held = Boolean(w.cell);
+  const spent = w.budgetSpent ?? 0;
+  const hours = held && acc ? Math.round((spent / 4.2) * 10) / 10 : 0;
+  const active = w.status === "running";
+  return {
+    workloadId: w.id,
+    state: w.status,
+    leases: held ? 1 : 0,
+    settled: active ? 0 : spent,
+    reserved: active ? spent : 0,
+    priced: true,
+    acceleratorHours: acc && hours > 0 ? { [acc]: hours } : {},
+    ...(acc ? { shape: `${acc}-${w.resources.acceleratorCount ?? 1}`, capacityClass: "on-demand" } : {}),
+    ...(acc ? { onDemandHourly: 6.1 } : {}),
+    onDemandSource: "list price",
+  };
+};
+
 export const mockAvailableShapes: T.AvailableShape[] = fromTbl(
   "pool|shape|capacityClass|zone",
   `research-v6e-8-us-east5-a | v6e-8  | spot      | us-east5-a

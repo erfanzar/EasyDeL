@@ -93,16 +93,50 @@ def test_the_root_page_needs_nothing_it_cannot_serve() -> None:
     assert "http://" not in page and "https://" not in page
 
 
-def test_the_root_page_is_registered_only_when_no_bundle_is_mounted() -> None:
-    """A route at "/" is matched before a mount at "/", so registering both
-    would shadow the dashboard's index with the page that says there is none."""
+def test_a_bundle_built_after_the_plane_started_is_served_without_a_restart(monkeypatch, tmp_path) -> None:
+    """A long-running local plane started before `npm run build` kept answering
+    "/" with the no-dashboard page for its whole life, because the bundle was
+    looked up once at startup. The lookup now happens per request."""
 
-    source = Path(app_module.__file__).read_text(encoding="utf-8")
-    mount = source.index('app.mount("/"')
-    fallback = source.index("async def dashboard_absent")
+    from fastapi.testclient import TestClient
 
-    assert mount < fallback, "the fallback belongs in the else branch of the mount"
-    assert source.count("async def dashboard_absent") == 1
+    monkeypatch.setenv("HOME", str(tmp_path))
+    bundle = tmp_path / "bundle"
+    monkeypatch.setenv("EYVAN_DASHBOARD_DIR", str(bundle))
+
+    with TestClient(_isolated_loopback_app(tmp_path)) as client:
+        before = client.get("/")
+        assert before.status_code == 200
+        assert "Eyvan control plane" in before.text
+
+        bundle.mkdir()
+        (bundle / "index.html").write_text("<!doctype html><title>built dashboard</title>", encoding="utf-8")
+        built = client.get("/")
+        assert built.status_code == 200
+        assert "built dashboard" in built.text
+
+        (bundle / "index.html").unlink()
+        bundle.rmdir()
+        gone = client.get("/")
+        assert gone.status_code == 200
+        assert "Eyvan control plane" in gone.text
+
+
+def test_without_a_bundle_only_the_root_answers_with_the_notice(monkeypatch, tmp_path) -> None:
+    """The root mount matches every path, so a missing route must still be a plain
+    404, a wrong method on a real route still a 405, and a write to "/" must not
+    be answered with a page."""
+
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("EYVAN_DASHBOARD_DIR", str(tmp_path / "absent"))
+
+    with TestClient(_isolated_loopback_app(tmp_path)) as client:
+        assert client.get("/api/v1/no-such-route").status_code == 404
+        assert client.post("/healthz").status_code == 405
+        assert client.post("/").status_code == 405
+        assert client.get("/healthz").status_code == 200
 
 
 def _isolated_loopback_app(tmp_path: Path):

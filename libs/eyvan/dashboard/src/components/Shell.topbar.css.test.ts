@@ -5,13 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 
-// Vitest serves CSS imports empty, so read the file itself -- without adding
-// Node typings to the browser-only type configuration (as writer-013 does).
-const fsModule = "node:fs";
-const { readFileSync }: { readFileSync: (path: URL, encoding: "utf8") => string } = await import(
-  /* @vite-ignore */ fsModule
-);
-const stylesheet = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+import { stylesheet } from "../test/stylesheet";
 
 /** Every rule whose selector list names exactly `selector`, across all media blocks. */
 function rulesFor(selector: string): string[] {

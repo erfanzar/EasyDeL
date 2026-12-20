@@ -420,7 +420,7 @@ describe("Reviewed inference lifecycle", () => {
       }, kind !== "non-team");
       await screen.findByTestId("kpi-replicas");
       expect(screen.queryByRole("button", { name: openLabel })).toBeNull();
-      expect(screen.queryByRole("button", { name: /^(Scale|Pause|Resume|Edit|Delete|Drain & Replace)$/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^(Scale|Pause|Resume|Edit|Delete|Drain and replace)$/ })).toBeNull();
     },
   );
 
@@ -441,7 +441,7 @@ describe("Reviewed inference lifecycle", () => {
       const action = rotate ? props.onRotateKey : props.onRevealKey;
       vi.mocked(action).mockReturnValueOnce(pending);
       fireEvent.click(await screen.findByRole("button", { name: rotate ? "Rotate" : "Reveal" }));
-      if (rotate) fireEvent.click(screen.getByRole("button", { name: "Rotate Shared Key" }));
+      if (rotate) fireEvent.click(screen.getByRole("button", { name: "Rotate key" }));
       expect(action).toHaveBeenCalledOnce();
       if (!scenario.startsWith("late")) {
         await act(async () => finish());
@@ -468,7 +468,7 @@ describe("Reviewed inference lifecycle", () => {
   it("does not expose direct changes and drops approval on a new deployment version or identity", async () => {
     const { props, detail, rerender } = page();
     await screen.findByTestId("kpi-replicas");
-    expect(screen.queryByRole("button", { name: /^(Scale|Pause|Edit|Delete|Drain & Replace)$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^(Scale|Pause|Edit|Delete|Drain and replace)$/ })).toBeNull();
     expect(screen.getByRole("button", { name: "Reveal" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Rotate" })).toBeTruthy();
     await open();
@@ -600,7 +600,7 @@ describe("InferenceDetailPage & inference routing", () => {
     expect(screen.getByTestId("kpi-replicas").textContent).toContain("2 / 4");
     expect(screen.getByTestId("kpi-replicas").textContent).toContain("max 8");
     expect(screen.getByTestId("unified-endpoint-url").textContent).toContain("/inference/v1");
-    expect(screen.getByTestId("inference-specs-section").textContent).toContain("Deployment Specs");
+    expect(screen.getByTestId("inference-specs-section").textContent).toContain("Deployment specs");
     expect(screen.getByTestId("inference-telemetry-history").textContent).toContain("248.5 tok/s");
     expect(screen.getByTestId("replica-row-wl_rep_2").textContent).toContain("scheduled_maintenance (300s)");
 
@@ -611,8 +611,8 @@ describe("InferenceDetailPage & inference routing", () => {
     });
     expect(onRevealKey).toHaveBeenCalledWith("inf_01");
 
-    // Manual Drain & Replace on replica 1
-    const drainButtons = screen.getAllByRole("button", { name: /Drain & Replace/i });
+    // Manual drain and replace on replica 1
+    const drainButtons = screen.getAllByRole("button", { name: /Drain and replace/i });
     fireEvent.click(drainButtons[0]);
     await waitFor(() => {
       expect(onDrainReplica).toHaveBeenCalledWith(
@@ -628,8 +628,8 @@ describe("InferenceDetailPage & inference routing", () => {
       expect(screen.getByText("scheduled maintenance detected 300s ahead")).toBeTruthy();
     });
 
-    // Switch to eLarge & OS Flags tab
-    fireEvent.click(screen.getByRole("button", { name: /eLarge & OS Flags/i }));
+    // Switch to eLarge config and environment tab
+    fireEvent.click(screen.getByRole("button", { name: /eLarge config and environment/i }));
     await waitFor(() => {
       expect(screen.getByText("EJKERNEL_COMPILE_CACHE_DIR")).toBeTruthy();
       expect(screen.getByText("/mnt/cc/ejit")).toBeTruthy();

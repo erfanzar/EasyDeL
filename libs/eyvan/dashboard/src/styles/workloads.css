@@ -1,0 +1,617 @@
+/* Copyright (C) 2026 Erfan Zare Chavoshi
+ * This file is part of Eyvan.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+/* Overview, workloads, logs and timelines */
+.activity-age {
+  flex: none;
+}
+.log-component-pill,
+.log-follow-state {
+  flex: none;
+}
+.log-progress-track,
+.log-repeat-pill {
+  flex: none;
+}
+.stage-bar-swatch {
+  flex: none;
+}
+.log-footer {
+  justify-content: space-between;
+}
+.log-line {
+  line-height: 1.5;
+}
+.actor-tile {
+  position: relative;
+}
+.log-line,
+.log-stream-wrap {
+  position: relative;
+}
+.timeline-marker,
+.timeline-rail {
+  position: relative;
+}
+.log-copy-row,
+.log-jump-bottom {
+  position: absolute;
+}
+.stage-ticks {
+  gap: 4px;
+}
+.stage-node .stage-link {
+  flex: 1;
+}
+.log-expanded-item {
+  align-items: baseline;
+}
+.log-empty {
+  justify-content: center;
+}
+.timeline-rail {
+  justify-content: center;
+}
+.log-empty {
+  align-items: center;
+}
+.log-toolbar,
+.log-toolbar-actions,
+.log-toolbar-toggles {
+  flex-wrap: wrap;
+}
+.timeline-heading {
+  flex-wrap: wrap;
+}
+.log-line,
+.log-toolbar {
+  gap: 8px;
+}
+.stage-bar {
+  gap: 1px;
+}
+.workload-primary {
+  gap: 1px;
+}
+.log-level-prog {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.log-level-error {
+  color: var(--red);
+}
+.log-stderr .log-rank-text,
+.stage-failed .stage-icon {
+  color: var(--red);
+}
+.log-level-error {
+  background: var(--red-soft);
+}
+.log-progress-pct {
+  color: var(--ok);
+}
+.stage-done {
+  color: var(--ok);
+}
+.stage-done .stage-icon {
+  color: var(--ok);
+}
+.log-level-warn {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.log-level-debug,
+.log-progress-detail,
+.log-debug code,
+:is(.log-expanded-item, .log-line) time,
+.log-line .log-source {
+  color: var(--log-dim);
+}
+.activity-dot {
+  margin-top: 6px;
+}
+.stage-node .stage-duration {
+  margin-top: 6px;
+}
+.log-progress-fill {
+  background: var(--ok);
+}
+.stage-ticks > .stage-tick-done,
+.timeline-success .timeline-marker {
+  background: var(--ok);
+}
+.activity-dot {
+  flex: 0 0 6px;
+}
+.activity-dot,
+.timeline-marker,
+.log-follow-state::before {
+  background: var(--text-faint);
+}
+.timeline-rail::before {
+  inset-block: 0;
+  position: absolute;
+}
+.log-progress-track {
+  background: var(--groove);
+}
+.stage-bar-swatch {
+  background: var(--accent);
+}
+.timeline-info .timeline-marker {
+  background: var(--accent);
+}
+.data-table.tracking-table thead th {
+  z-index: 2;
+}
+.data-table.tracking-table thead th {
+  top: 0;
+}
+.data-table.tracking-table thead th {
+  position: sticky;
+}
+.log-level-pill {
+  line-height: 1.6;
+}
+.log-level-count {
+  margin-left: 4px;
+}
+.stage-pipeline,
+.timeline-list {
+  margin: 0;
+}
+.stage-pipeline,
+.timeline-list {
+  list-style: none;
+}
+.activity-row {
+  color: inherit;
+}
+.stage-node .stage-icon {
+  margin-bottom: 8px;
+}
+.log-level-empty,
+.stage-node .stage-icon {
+  color: var(--faint-line);
+}
+.segment-active .log-level-count {
+  opacity: 0.85;
+}
+.log-copy-row {
+  opacity: 0;
+}
+.log-expanded-group {
+  gap: 2px;
+}
+.actor-tile-flag {
+  color: var(--red);
+  position: absolute;
+  right: 2px;
+  top: 0;
+}
+.log-jump-bottom {
+  bottom: 14px;
+  right: 18px;
+  z-index: 4;
+}
+.log-toolbar > .spacer {
+  flex: 1 1 8px;
+}
+.stage-bar {
+  background: var(--hairline);
+}
+.stage-bar > span {
+  flex-basis: 0;
+}
+.stage-bar-legend {
+  gap: 5px 18px;
+}
+.timeline-list li:first-child .timeline-rail::before {
+  top: 13px;
+}
+.log-toggle-chip-active {
+  background: var(--accent-soft);
+}
+.log-toolbar {
+  justify-content: flex-start;
+}
+.timeline-gap-heavy,
+.stage-node .stage-duration-heavy > span {
+  background: var(--amber-soft);
+}
+.timeline-gap-heavy {
+  color: var(--amber);
+}
+.provider-advanced summary {
+  color: var(--text-muted);
+}
+.log-toolbar .log-search-field {
+  flex: 1 1 200px;
+}
+.log-line {
+  align-items: baseline;
+}
+.log-notice-error {
+  background: var(--red-soft);
+}
+.log-follow-live {
+  color: var(--ok);
+}
+.activity-success {
+  background: var(--ok);
+}
+:is(.log-expanded-item, .log-line) code {
+  color: var(--log-text);
+}
+.log-copy-row:focus-visible,
+.log-line:hover .log-copy-row {
+  opacity: 1;
+}
+.log-line time {
+  font-size: var(--text-3xs);
+}
+.stage-now strong {
+  font-size: var(--text-md);
+}
+:is(.budget-amount-row, .large-budget-value) strong {
+  font-size: var(--text-xl);
+}
+.activity-warning {
+  background: var(--amber);
+}
+.timeline-warning .timeline-marker,
+.stage-notable-heavy > span:first-child {
+  background: var(--amber);
+}
+.activity-info,
+.stage-ticks > .stage-tick-active {
+  background: var(--accent);
+}
+.log-component-pill {
+  color: var(--violet);
+}
+.activity-target {
+  color: var(--text-faint);
+}
+.timeline-list time {
+  color: var(--text-faint);
+}
+.workloads-page {
+  container-type: inline-size;
+  gap: 16px;
+}
+.workloads-page .status-chips {
+  gap: 6px 12px;
+}
+.workloads-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.workloads-table .resource-cell strong {
+  font-weight: 500;
+  font-size: var(--text-xs);
+}
+.workloads-table .resource-cell small {
+  margin-top: 3px;
+}
+.workloads-table .status-badge {
+  font-weight: 550;
+}
+.workloads-table .workload-cell {
+  font: var(--text-2xs) / 1.5 var(--mono);
+}
+.workload-meta {
+  flex-wrap: wrap;
+  gap: 0 12px;
+  margin-top: 2px;
+}
+.workload-id:hover {
+  color: var(--accent-fg);
+}
+.workload-id svg {
+  order: 1;
+}
+/* D11: the name is a real link; the row stays clickable around it. */
+.workloads-table .workload-name-link {
+  display: inline;
+  color: var(--text-1);
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-tight);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.workloads-table .workload-name-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.workloads-table .workload-name-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-1);
+}
+/* ID: quiet mono text; the copy icon appears on row hover or keyboard focus. */
+.workloads-table .workload-id {
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: var(--fs-1);
+  cursor: copy;
+}
+.workloads-table .workload-id svg {
+  opacity: 0;
+}
+.workloads-table tr:hover .workload-id svg,
+.workloads-table .workload-id:focus-visible svg,
+.workloads-table .workload-id[aria-label="Copied"] svg {
+  opacity: 1;
+}
+.workloads-table .workload-id:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-1);
+}
+@media (hover: none) {
+  .workloads-table .workload-id svg {
+    opacity: 1;
+  }
+}
+.workload-reason summary {
+  color: var(--accent-fg);
+  cursor: pointer;
+}
+.workloads-table .table-progress {
+  align-items: stretch;
+}
+.workloads-table time {
+  color: var(--text-muted);
+}
+@container (max-width: 980px) {
+  .research-table tbody td:nth-child(n + 2)::before,
+  .runs-table tbody td:nth-child(n + 4)::before,
+  .workloads-table tbody td:nth-child(n + 3)::before {
+    content: attr(data-label);
+    display: block;
+    font: 500 var(--text-2xs) / 1.5 var(--sans);
+    color: var(--text-faint);
+    margin-bottom: 2px;
+  }
+}
+@container (max-width: 600px) {
+  .workloads-page .status-chips {
+    gap: 4px;
+  }
+  .workload-results .filter-group {
+    gap: 8px;
+  }
+  .workload-results .table-count {
+    display: none;
+  }
+}
+.log-empty {
+  min-height: 250px;
+}
+.actor-warning {
+  color: var(--red);
+}
+.log-notice-error {
+  color: var(--red);
+}
+.stage-now-failed strong {
+  color: var(--red);
+}
+.timeline-critical .timeline-heading strong {
+  color: var(--red);
+}
+.activity-target {
+  font-size: var(--text-2xs);
+}
+.activity-target {
+  display: block;
+}
+.activity-critical {
+  background: var(--red);
+}
+.stage-ticks > .stage-tick-failed,
+.timeline-critical .timeline-marker {
+  background: var(--red);
+}
+.stage-notable > span:nth-child(2) {
+  color: var(--text-muted);
+}
+.log-copy-row {
+  width: 22px;
+}
+.log-progress-track {
+  display: inline-block;
+}
+.stage-node .stage-duration-heavy > span {
+  color: var(--amber);
+}
+.stage-node .stage-duration > span,
+.stage-notable > span:last-child {
+  color: var(--text-soft);
+}
+.stage-notable-heavy > span:last-child {
+  color: var(--amber);
+}
+@media (max-width: 1280px) {
+  .stage-node:nth-child(4n) .stage-link {
+    display: none;
+  }
+  .stage-pipeline {
+    row-gap: 14px;
+  }
+}
+@media (max-width: 700px) {
+  .log-toolbar .log-search-field {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+  .stage-node:nth-child(2n) .stage-link {
+    display: none;
+  }
+  .log-expanded-group {
+    padding-left: 14px;
+  }
+  .log-source {
+    display: inline-flex;
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+}
+
+/* ---- Workload detail: one region, plain sections inside ---- */
+.detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+.detail-actions-main,
+.detail-actions-danger {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.detail-actions-danger {
+  padding-left: var(--space-3);
+  border-left: 1px solid var(--border-default);
+}
+.detail-title-row .inline-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+.detail-body {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  container-type: inline-size;
+}
+.detail-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+}
+.detail-body > .detail-block:first-child {
+  border-top: 0;
+}
+.detail-block-wide {
+  grid-column: 1 / -1;
+}
+.detail-block-head h3 {
+  margin: 0;
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+.detail-block-head p {
+  margin: 2px 0 0;
+  font-size: var(--fs-2);
+  color: var(--text-2);
+}
+.detail-block .definition-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: var(--space-3) var(--space-5);
+  margin: 0;
+  padding: 0;
+}
+.detail-block .definition-grid > div {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.detail-block :is(.definition-grid, .runtime-list) dt {
+  color: var(--text-2);
+  font-size: var(--fs-1);
+}
+.detail-block :is(.definition-grid, .runtime-list) dd {
+  margin: 0;
+  color: var(--text-1);
+  font-size: var(--fs-3);
+  overflow-wrap: anywhere;
+}
+.detail-block .runtime-list {
+  margin: 0;
+  padding: 0;
+}
+.detail-block .runtime-list > div {
+  border-bottom: 0;
+  padding: var(--space-1) 0;
+}
+.detail-block .code-block {
+  margin: 0;
+}
+.detail-block > .resource-row-detail,
+.detail-block .panel-note {
+  padding: 0;
+  margin: 0;
+  color: var(--text-2);
+}
+.detail-hosts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+  gap: var(--space-2) var(--space-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.detail-hosts li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px var(--space-2);
+  min-width: 0;
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--fs-2);
+  color: var(--text-2);
+}
+.detail-hosts strong {
+  flex: 1 1 100%;
+  color: var(--text-1);
+  font-weight: var(--fw-medium);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stage-now {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-2);
+}
+.log-footer-counts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-4);
+}
+.workloads-table .workload-owner .resource-cell strong {
+  font-weight: var(--fw-regular);
+}
+@container (max-width: 760px) {
+  .detail-body {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 600px) {
+  .detail-actions-danger {
+    padding-left: 0;
+    border-left: 0;
+  }
+}

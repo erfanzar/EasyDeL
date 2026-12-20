@@ -29,7 +29,7 @@ const SCHEMA_SECTIONS = ["model", "loader", "sharding"] as const;
 
 const PRIMARY_FIELDS = F.fields(`
   t | model.name_or_path | Model name_or_path (HF ID or gs:// checkpoint) ~ Model name_or_path | Qwen/Qwen3-8B or gs://bucket/checkpoint | wide
-  s | model.task         | Task ~ Model task | causal-language-model | | causal-language-model;sequence-classification;image-text-to-text;speech-sequence-to-sequence;auto-bind
+  s | model.task         | Task ~ Model task | causal-language-model | wide | causal-language-model;sequence-classification;image-text-to-text;speech-sequence-to-sequence;auto-bind
   t | model.tokenizer    | Tokenizer (optional override) ~ Tokenizer override | Defaults to model.name_or_path | trim del
   s | loader.dtype       | Compute dtype | bf16 | | bf16;fp16;fp32
   s | loader.param_dtype | Param dtype   | bf16 | | bf16;fp32;fp16
@@ -91,9 +91,9 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
           <div className="wf-section-head-row">
             <div>
               <strong>{label}</strong>
-              <small className="field-hint"> · {hint}</small>
+              <small className="field-hint">{hint}</small>
             </div>
-            {!readOnly && <F.Btn v="mini" onClick={toggle} label={on ? "Remove" : "+ Attach"} />}
+            {!readOnly && <F.Btn v="mini" onClick={toggle} label={on ? "Remove" : "Attach"} />}
           </div>
           {on && <F.FieldGrid specs={spec} bind={bind} readOnly={readOnly} />}
         </div>
@@ -115,7 +115,7 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
         </label>
       );
     };
-    const drawerTitle = (n: number) => `All Model / Loader / Sharding Parameters (${n})`;
+    const drawerTitle = (n: number) => `All model, loader and sharding parameters (${n})`;
     const drawerPh = "Search model, loader, sharding fields…";
     const { path, controls } = quantizationControls(config, catalog);
     const primaryFields = PRIMARY_FIELDS.map((field) => {
@@ -141,23 +141,21 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
     return (
       <div className="wf-inspector-stack">
         <F.Header kind="model" />
-        <F.Card title="Primary Model & Precision" specs={primaryFields} bind={bind} readOnly={readOnly} />
-        <F.Card
-          title="6-Axis Sharding Mesh (pp · dp · fsdp · ep · tp · sp)"
-          hint="Use -1 on one axis to fill all remaining visible chips."
-        >
+        <F.Card title="Model and precision" specs={primaryFields} bind={bind} readOnly={readOnly} />
+        <F.Card title="Sharding mesh" hint="Use -1 on one axis to fill all remaining visible chips.">
           <div className="wf-axis-grid">{AXIS_NAMES.map(axisCell)}</div>
         </F.Card>
-        <F.Card title="Auxiliary Model Roles">
+        <F.Card title="Auxiliary models">
           <div className="wf-aux-list">{AUX_ROLES.map(auxRow)}</div>
         </F.Card>
         <F.Card
           title="Quantization"
           hint="Weight presets apply on load. KV simulation is for compatible transformer caches only, not paged serving or storage savings. Edit custom settings in YAML."
         >
-          <div className="form-grid form-grid-two">
+          <div className="form-col">
             {controls.map(({ key, label, options, custom, unavailable, value }) => (
-              <label key={key} className="field">
+              // D19: short selects stay 240px; the KV select can read "Disabled (incompatible cache)", so it is wide.
+              <label key={key} className={key === "kv_cache" ? "field" : "field field-short"}>
                 <span>
                   {label}
                   {key === "kv_cache" && " (simulation only)"}
@@ -215,7 +213,7 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
     return (
       <div key={idx} className="wf-inline-composer">
         <div className="wf-section-head-row">
-          <strong>Source #{n}</strong>
+          <strong>Source {n}</strong>
           {!readOnly && <F.RemoveBtn label={`Remove dataset source ${n}`} onClick={rm} />}
         </div>
         <F.FieldGrid readOnly={readOnly} bind={infBind} specs={F.fields(INFORM_TPL.replaceAll("{n}", String(n)))} />
@@ -228,7 +226,7 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
   return (
     <div className="wf-inspector-stack">
       <F.Header kind="data" />
-      <F.Card title={`Dataset Sources (${informs.length})`} action={addBtn}>
+      <F.Card title={`Dataset sources (${informs.length})`} action={addBtn}>
         {informs.length === 0 ? (
           <p className="field-hint">
             No dataset sources configured yet. Add a Hugging Face, Parquet, JSON, or CSV source.
@@ -238,7 +236,7 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
         )}
         <F.FieldGrid specs={DATA_FLAGS} bind={bind} readOnly={readOnly} />
       </F.Card>
-      <F.Card title="RL & AgentFlow Environment" specs={envFields} bind={bind} readOnly={readOnly}>
+      <F.Card title="RL and AgentFlow environment" specs={envFields} bind={bind} readOnly={readOnly}>
         {hookChips.length > 0 && (
           <div className="wf-bound-hooks-note">
             <strong>Python hooks wired here:</strong>

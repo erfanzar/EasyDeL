@@ -45,15 +45,26 @@ describe("the workloads table", () => {
     expect(opened).toHaveBeenCalledWith("wl_1");
   });
 
-  it("opens it exactly once when the name itself is clicked", () => {
-    // The name stays a real button for keyboard and screen-reader users, so its
-    // click also reaches the row -- one gesture must still be one navigation.
+  it("opens it exactly once when the name link itself is clicked", () => {
+    // The name is a real link (so cmd/middle-click open a tab), and its click
+    // would also reach the row -- one gesture must still be one navigation.
     const opened = vi.fn();
-    const { container } = renderPage(opened);
+    renderPage(opened);
 
-    fireEvent.click(container.querySelector(".table-primary-link")!);
+    const link = screen.getByRole("link", { name: "Open trainer (wl_1)" });
+    expect(link.getAttribute("href")).toBe("#/workloads/wl_1");
+    fireEvent.click(link);
 
     expect(opened).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves modified clicks on the name to the browser so they open a new tab", () => {
+    const opened = vi.fn();
+    renderPage(opened);
+
+    fireEvent.click(screen.getByRole("link", { name: "Open trainer (wl_1)" }), { metaKey: true });
+
+    expect(opened).not.toHaveBeenCalled();
   });
 
   it("marks the row as clickable so the cursor does not lie", () => {
