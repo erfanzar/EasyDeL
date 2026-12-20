@@ -211,6 +211,17 @@ async def _run_detail(sc: McpScope, rid: str, *, allow_mixed: bool = False) -> _
     return detail
 
 
+async def _recheck_binding(sc: McpScope, run: _Obj, *, allow_mixed: bool = False) -> _Obj:
+    # Series and samples have no atomic workload binding. Reauthorize after
+    # reading them and never upgrade an already ambiguous snapshot to a match.
+    current = await _run_detail(sc, run["run_id"], allow_mixed=allow_mixed)
+    if current.get("workload_id") != run.get("workload_id") or current.get("workload_conflict", False) is not False:
+        if not allow_mixed:
+            raise McpToolError("Workload identity changed while reading metrics; retry the comparison.", status=409)
+        return {**run, "workload_id": None, "workload_conflict": True}
+    return run
+
+
 # Reject whole identifiers/refs rather than returning a redacted but apparently usable path.
 _TOKEN_COMPONENT = re.compile(r"(?:^|[._/+-])(?:" + "|".join(map(re.escape, SECRET_TOKEN_PREFIXES)) + ")", re.I)
 _SENSITIVE = re.compile(
@@ -461,6 +472,7 @@ async def _raw_metrics(sc: McpScope, p: Principal, rid: str, key: str, args: _Ob
         raise McpToolError("Invalid raw metrics page", status=502)
     if expected and (expected != revision or not samples):
         raise McpToolError("Tracker segments changed; restart from the first page.", status=409)
+    detail = await _recheck_binding(sc, detail, allow_mixed=True)
     result: _Obj = {
         "run": _run_fields(detail, ["run_id", "workload_id", "status"]),
         "key": key,
@@ -504,7 +516,10 @@ async def get_run_metrics(svc: ControlPlaneService, p: Principal, sc: McpScope, 
     detail = await _run_detail(sc, rid, allow_mixed=True)
     available = [k for k in detail.get("keys", ()) if _safe(k, _METRIC_KEY)]
     selected = keys or available[:8]
-    data = await _get(sc, f"{_RUNS}/{rid}/series", x=x, points=points, key=selected) if selected else {}
+    data: _Obj = {}
+    if selected:
+        data = await _get(sc, f"{_RUNS}/{rid}/series", x=x, points=points, key=selected)
+        detail = await _recheck_binding(sc, detail, allow_mixed=True)
     rows = []
     for item in data.get("series", []):
         if not isinstance(item, dict) or item.get("key") not in selected:
@@ -593,6 +608,9 @@ async def compare_runs(svc: ControlPlaneService, p: Principal, sc: McpScope, arg
             stat = _stats(item, _run_metric(run, key), x, limit)
             metric["values"][rid] = stat
             truncated |= stat["finite_points"] > len(stat["series"])
+    if metrics:
+        for run in runs.values():
+            await _recheck_binding(sc, run)
     for metric in metrics.values():
         metric["comparable"], metric["direction"] = _compatibility(metric.pop("metadata"))
         rows = metric["values"]

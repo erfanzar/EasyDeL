@@ -9,10 +9,14 @@ import json
 
 import httpx
 import pytest
+import test_capacity_resolution as resolution
+from starlette.testclient import TestClient
 
+import eyvan
 from eyvan.artifacts import LocalArtifactStore
 from eyvan.config import EyvanSettings
 from eyvan.records import (
+    POOL_LABEL,
     CallableExecution,
     CapacityClass,
     CommandExecution,
@@ -21,7 +25,7 @@ from eyvan.records import (
     WorkloadState,
 )
 from eyvan.sdk import AsyncEyvanClient, ClientIdentity, EyvanCallableSubmitter, EyvanClient
-from eyvan.sdk.execution import CallableSubmission, TpuConfig
+from eyvan.sdk.execution import CallableSubmission, ExecutionContext, TpuConfig
 from eyvan.server.api.app import create_app
 from eyvan.server.api.schemas import WorkloadSubmitRequest
 from eyvan.worker.runtime.callables import dump_callable
@@ -412,6 +416,73 @@ async def test_async_sdk_run_retries_with_one_idempotency_key() -> None:
     await client.aclose()
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "explicit", [(), ("worker_count",), ("capacity_class", "worker_count", "estimated_duration_seconds")]
+)
+async def test_reviewed_submit_preserves_only_explicit_placement_constraints(asynchronous, explicit):
+    defaults = {"capacity_class": CapacityClass.ON_DEMAND, "worker_count": 1, "estimated_duration_seconds": 3600}
+    spec = WorkloadDefinition(
+        name="train", execution=CommandExecution(command="true"), **{key: defaults[key] for key in explicit}
+    )
+    request = WorkloadSubmitRequest(
+        **resolution.SCOPE, spec=spec, capacity=resolution.intent(), capacity_fingerprint="a" * 64
+    )
+    stored = WorkloadRecord(id="wl-reviewed", **resolution.SCOPE, spec=spec, created_by="alice")
+
+    def handler(raw: httpx.Request) -> httpx.Response:
+        body = json.loads(raw.content)
+        assert body["spec"] == spec.model_dump(mode="json", exclude=defaults.keys() - set(explicit))
+        assert body["spec"]["execution"]["kind"] == "command"
+        parsed = WorkloadSubmitRequest.model_validate(body)
+        assert parsed.spec.model_fields_set.intersection(defaults) == set(explicit)
+        assert parsed.capacity == request.capacity and parsed.capacity_fingerprint == request.capacity_fingerprint
+        return httpx.Response(201, json=stored.model_dump(mode="json"))
+
+    transport = httpx.MockTransport(handler)
+    if asynchronous:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as raw:
+            assert await AsyncEyvanClient(client=raw).submit_workload(request) == stored
+    else:
+        with httpx.Client(transport=transport, base_url="http://test") as raw:
+            assert EyvanClient(client=raw).submit_workload(request) == stored
+
+
+@pytest.mark.parametrize("same_fleet", [False, True])
+async def test_legacy_execute_ignores_visible_automatic_spot_even_on_reserved_retry(tmp_path, same_fleet):
+    auto = resolution.pool(
+        id="auto",
+        fleet_name="research" if same_fleet else "auto-train",
+        owner_org_id="acme",
+        automatic_project_id="train",
+        automatic_policy_id="approved",
+    )
+    manual = resolution.pool(capacity_class="reserved", runtime={})
+    service = await resolution.service(auto, manual)
+    settings = EyvanSettings(dev_auth_enabled=True, controller_enabled=False)
+    app = create_app(settings=settings, repository=service.repository, service=service)
+    identity = ClientIdentity(dev_user="alice", dev_org="acme", dev_project="train", dev_roles=("project_operator",))
+    store = LocalArtifactStore(tmp_path)
+    with TestClient(app) as raw:
+        client = EyvanClient(client=raw, identity=identity)
+        context = ExecutionContext(
+            fleet=None, **resolution.SCOPE, artifact_store=store, submitter=EyvanCallableSubmitter(client, store)
+        )
+        assert {p.pool for p in client.list_capacity(**resolution.SCOPE)} == {auto.id, manual.id}
+        review = client.resolve_capacity(**resolution.SCOPE, capacity=resolution.intent())
+        assert review.decision == "reuse" and review.pool_id == auto.id
+
+        @eyvan.execute("v6e-8", context=context, workspace=False)
+        def train():
+            pass
+
+        submitted = client.get_workload(train.submit().id)
+        assert submitted.spec.capacity_class is CapacityClass.RESERVED
+        assert submitted.spec.required_labels[POOL_LABEL] == manual.id
+        with pytest.raises(eyvan.EyvanPlacementError):
+            eyvan.execute("v6e-8", context=context, spot=True, workspace=False)(lambda: None).submit()
+
+
 @pytest.mark.asyncio
 async def test_async_sdk_submits_and_lists_typed_workloads() -> None:
     app = create_app(settings=EyvanSettings(dev_auth_enabled=True))
@@ -460,6 +531,7 @@ async def test_async_sdk_retries_transient_mutation_with_one_idempotency_key() -
     keys: list[str] = []
 
     async def handler(raw_request: httpx.Request) -> httpx.Response:
+        assert json.loads(raw_request.content) == request.model_dump(mode="json")
         keys.append(str(raw_request.headers["Idempotency-Key"]))
         if len(keys) == 1:
             return httpx.Response(503, headers={"Retry-After": "0"}, json={"detail": "retry transaction"})

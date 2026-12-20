@@ -1125,6 +1125,11 @@ def create_app(
         *_Q_STRICT,
         ("accelerator_type", tp.Annotated[str | None, Query(min_length=1, max_length=128)], None),
         ("capacity_class", tp.Annotated[_rec.CapacityClass | None, Query()], None),
+        (
+            "legacy_only",
+            tp.Annotated[bool, Query(description="Exclude pools requiring a reviewed capacity intent.")],
+            False,
+        ),
     )
     _Q_REV = (("subject", str), ("role", str), ("org_id", str, ""), ("project_id", str, ""))
     _CALLABLE_404 = {

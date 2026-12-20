@@ -1065,7 +1065,9 @@ class ResearchBudget(EyvanModel):
     max_rounds: int | None = Field(default=None, ge=1, le=MAX_RESEARCH_ROUNDS)
 
 
-class ResearchLoss(EyvanModel):
+class ResearchLoss(_WireOmitModel, omit="attempt"):
+    # Older snapshots lack attempt provenance; do not infer it from the latest workload.
+    attempt: _NonNegInt | None = None
     final: float | None = None
     last_step: _NonNegInt | None = None
     total_steps: _NonNegInt | None = None

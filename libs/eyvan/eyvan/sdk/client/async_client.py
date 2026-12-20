@@ -42,6 +42,7 @@ from eyvan.sdk.client.requests import (
     pool_workload_request,
     stored_callable_artifact,
     workload_list_params,
+    workload_request_json,
 )
 from eyvan.sdk.client.transport import AsyncApiTransport, EyvanUnavailableError, read_deadline
 from eyvan.sdk.client.types import QueryParams
@@ -100,7 +101,11 @@ class AsyncEyvanClient:
         self, request: WorkloadSubmitRequest, *, idempotency_key: str | None = None
     ) -> WorkloadRecord:
         return await self._mutate_model(
-            "POST", "/api/v1/workloads", WorkloadRecord, json=model_json(request), idempotency_key=idempotency_key
+            "POST",
+            "/api/v1/workloads",
+            WorkloadRecord,
+            json=workload_request_json(request),
+            idempotency_key=idempotency_key,
         )
 
     async def upload_managed_callable(
@@ -220,9 +225,14 @@ class AsyncEyvanClient:
         project_id: str,
         accelerator_type: str | None = None,
         capacity_class: CapacityClass | None = None,
+        legacy_only: bool = False,
     ) -> list[CapacityPoolResponse]:
         params = capacity_list_params(
-            org_id=org_id, project_id=project_id, accelerator_type=accelerator_type, capacity_class=capacity_class
+            org_id=org_id,
+            project_id=project_id,
+            accelerator_type=accelerator_type,
+            capacity_class=capacity_class,
+            legacy_only=legacy_only,
         )
         return [
             CapacityPoolResponse.model_validate(item)

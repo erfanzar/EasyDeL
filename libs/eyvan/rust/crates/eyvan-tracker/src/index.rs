@@ -1103,14 +1103,15 @@ impl RunSnapshot<'_> {
             WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND s.error IS NULL AND m.op = 'start'
             ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer";
         for_each_row(&self.db, sql, params![s.0, s.1, s.2], |r| {
-            let rec = serde_json::from_str::<Map<String, Value>>(&r.get::<_, String>(2)?)
-                .map_err(|err| {
+            let rec = serde_json::from_str::<Map<String, Value>>(&r.get::<_, String>(2)?).map_err(
+                |err| {
                     rusqlite::Error::FromSqlConversionFailure(
                         2,
                         rusqlite::types::Type::Text,
                         Box::new(err),
                     )
-                })?;
+                },
+            )?;
             let o = MetaOrder(
                 r.get(3)?,
                 r.get(0)?,
@@ -1587,10 +1588,7 @@ impl RunSnapshot<'_> {
         Ok(Some(json!({ "rollouts": items, "total": total })))
     }
 
-    pub(crate) fn rollout_detail_db(
-        &self,
-        rollout_id: &str,
-    ) -> Result<Option<Value>, IndexError> {
+    pub(crate) fn rollout_detail_db(&self, rollout_id: &str) -> Result<Option<Value>, IndexError> {
         let parsed = parse_rich_id(rollout_id)?;
         let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
@@ -1801,10 +1799,7 @@ impl RunSnapshot<'_> {
         Ok(Some(json!({ "media": items, "total": total })))
     }
 
-    pub(crate) fn blob_reference(
-        &self,
-        digest: &str,
-    ) -> Result<Option<BlobReference>, IndexError> {
+    pub(crate) fn blob_reference(&self, digest: &str) -> Result<Option<BlobReference>, IndexError> {
         validate_sha256(digest)?;
         let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
@@ -3361,7 +3356,8 @@ mod tests {
         assert_eq!(end["has_more"], false);
         assert_eq!(end["revision"], revision);
         // Even a new segment without the requested metric invalidates the cursor.
-        let add = "INSERT INTO segments VALUES ('c','org','project','run','scalars',2,0,'w',1,NULL);
+        let add =
+            "INSERT INTO segments VALUES ('c','org','project','run','scalars',2,0,'w',1,NULL);
                    INSERT INTO scalars VALUES ('c',0,'acc',1,12.0,0.9,'{}');";
         index.writer.lock().unwrap().execute_batch(add).unwrap();
         assert_eq!(page(0)["revision"], sha256_hex(b"Z\na\nb\nc\n"));

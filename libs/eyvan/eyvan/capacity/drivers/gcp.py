@@ -576,9 +576,18 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
             self._resolve_pending_create(record, context)
             return self.provider.ensure(record)
         already_pending = _PENDING_CREATE in record.metadata
-        if not already_pending:
+
+        def before_create() -> None:
             self._set_create_pending(record, context, pending=True)
+
         try:
+            if isinstance(self.provider, (GcloudTpuProvider, GcloudComputeProvider)):
+                # Both providers perform read-only checks, including a final
+                # ownership lookup inside create, before submitting the request.
+                return self.provider.ensure(record, before_create=before_create)
+            # An opaque provider may submit as soon as ensure is entered.
+            if not already_pending:
+                before_create()
             return self.provider.ensure(record)
         except CapacityProviderError as exc:
             # A definitive refusal of this request cannot settle an earlier lost reply.

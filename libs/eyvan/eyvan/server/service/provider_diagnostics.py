@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 
+from eyvan.capacity.audit import redact_provider_diagnostic
 from eyvan.capacity.drivers.base import provider_failure_from_diagnostic
 
 _GCLOUD_MESSAGE = re.compile(r'"message"\s*:\s*"(?P<message>(?:\\.|[^"\\])*)"', re.DOTALL)
@@ -56,7 +57,7 @@ def _compact_diagnostic(value: str) -> str | None:
     without_ansi = _ANSI_CONTROL_SEQUENCE.sub(" ", value)
     sanitized = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in without_ansi)
     compact = " ".join(sanitized.split())
-    return compact[:_SAFE_DIAGNOSTIC_LIMIT] if compact else None
+    return redact_provider_diagnostic(compact)[:_SAFE_DIAGNOSTIC_LIMIT] if compact else None
 
 
 def _is_safe_provider_diagnostic(value: str) -> bool:
@@ -70,4 +71,4 @@ def _is_safe_provider_diagnostic(value: str) -> bool:
     )
 
 
-__all__ = ("safe_provider_diagnostic",)
+__all__ = ("redact_provider_diagnostic", "safe_provider_diagnostic")

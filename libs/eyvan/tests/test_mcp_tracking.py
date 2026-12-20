@@ -47,6 +47,8 @@ def tracking(tmp_path, monkeypatch):
         rid = path.split("/")[1]
         if rid not in runs:
             return httpx.Response(404, json={"detail": "not-for-agents"})
+        if path.endswith(("/samples", "/series")):
+            runs[rid].update(runs[rid].pop("on_metric_read", {}))
         if path.endswith("/samples"):
             params = request.url.params
             offset, limit = int(params["offset"]), int(params["limit"])
@@ -318,6 +320,23 @@ def test_raw_metrics_reject_invalid_options_and_malformed_pages(tracking):
         runs["a"]["sample_metadata"] = bad
         failed, error = _call(http, "get_run_metrics", args, headers=DEV_ALICE)
         assert failed and error["status"] == 502 and "not-for-agents" not in json.dumps(error)
+
+
+@pytest.mark.parametrize("change", [{"workload_id": "new-writer"}, {"workload_conflict": True}])
+@pytest.mark.parametrize("mode", ["series", "raw", "compare"])
+def test_binding_drift_during_metric_read_is_not_attributed_or_compared(tracking, mode, change):
+    http, runs, series, _ = tracking
+    runs["a"].update(workload_id="original-writer", on_metric_read=change)
+    if mode == "compare":
+        failed, error = _call(http, "compare_runs", {"run_ids": ["a", "b"]}, headers=DEV_ALICE)
+        assert failed and error["status"] == 409 and "metrics" not in error
+        return
+    if mode == "raw":
+        series["a"] = [[1, 0, 7, 0.1, 2]]
+    args = {"run_id": "a", "keys": ["loss"], "raw": mode == "raw"}
+    failed, metrics = _call(http, "get_run_metrics", args, headers=DEV_ALICE)
+    assert not failed and metrics["samples" if mode == "raw" else "series"]
+    assert metrics["run"]["workload_id"] is None and metrics["run"]["workload_conflict"] is True
 
 
 def test_mixed_workloads_cannot_supply_manifests_or_ranked_evidence(tracking):

@@ -1015,7 +1015,11 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const canOpenWorkflows = sectionAvailability.workflows !== false;
   const canAdmin = capabilities.manageProject || capabilities.manageFleet;
   const approvalIdentity =
-    Oidc.isTeamSession() && authority?.subject && selectedScope && !client.forceDemo && identity?.mode !== "demo"
+    (Oidc.isTeamSession() || (identity?.mode === "oidc" && Oidc.isOidcConfigured())) &&
+    authority?.subject &&
+    selectedScope &&
+    !client.forceDemo &&
+    identity?.mode !== "demo"
       ? { ...fleetScope, subject: authority.subject }
       : undefined;
   const ifFn = <V,>(k: keyof EyvanApiClient, v: V, extra = true) =>

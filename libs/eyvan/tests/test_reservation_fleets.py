@@ -8,6 +8,7 @@
 from datetime import timedelta
 
 import pytest
+from test_controller import FakeAgent
 from test_governance_auto_reclaim import ADMIN, _tpu_pool
 from test_reservations import CREATE, NOW, POOL, START, job, plane
 from test_reservations import service as service
@@ -154,6 +155,29 @@ async def test_queued_apply_may_start_only_for_exact_cold_hold(service):
         await controller._require_current_pool_template(tx, cold)
         with pytest.raises(CapacityApplySuperseded, match="reserved"):
             await controller._require_current_pool_template(tx, loser)
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_reviewed_cold_hold_can_dispatch_only_its_original_request(service, monkeypatch, late):
+    owner = job("window")
+    labels = {rec.POOL_LABEL: POOL.id, rec.POOL_TEMPLATE_LABEL: POOL.template_fingerprint}
+    spec = owner.spec.model_copy(update={"required_labels": labels})
+    async with service.repository.transaction() as tx:
+        await tx.put_workload(owner.model_copy(update={"spec": spec, "resolved_pool_id": POOL.id}))
+        cell = await tx.get_cell("west-1")
+        await tx.put_cell(cell.model_copy(update={"state": rec.CellState.DELETED}))
+    cold = POOL.make_cell("west-1", autoscale_request_workload_id=owner.id)
+    await service.upsert_cell(ADMIN, cold, idempotency_key="launch")
+    await service.create_reservation(ADMIN, **CREATE, best_effort=True, cold_start_seconds=60)
+    if late:
+        monkeypatch.setattr(shared, "utcnow", lambda: START + timedelta(seconds=300))
+    restarted = plane(service.repository, enabled=False)
+    agent = FakeAgent()
+    controller = EyvanController(restarted.repository, restarted, agent_factory=lambda _: agent)
+    await controller.dispatch_outbox_once()
+    await controller.close()
+    assert [cid for cid, _ in agent.capacity_requests] == ([] if late else [cold.id])
+    assert not (await restarted.schedule_once(ADMIN)).placements
 
 
 async def test_idle_plan_loses_to_booking_before_commit(service, monkeypatch):

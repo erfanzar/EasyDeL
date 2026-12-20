@@ -508,7 +508,9 @@ class WorkloadLifecycleMixin:
         key, fp = self._idemp_key_fp(
             idempotency_key, _recovery_request(principal.subject, workload_id, expected_generation, mode)
         )
+        plan_id = await self._research_retry_plan_id(principal, workload_id)
         async with self.repository.transaction() as tx:
+            plan = s.require_record(await tx.get_research_plan(plan_id), "research plan", plan_id) if plan_id else None
             await self._lock_settlement(tx, workload_id)
             wl, scope, replayed = await _load_operated(
                 self, tx, principal, workload_id, "workload.retry", key, fp, expected_scope
@@ -528,6 +530,8 @@ class WorkloadLifecycleMixin:
             }
             updated = self._build_requeued_workload(wl, now=s.utcnow(), extra=extra)
             await self._put_workload_keeping_references(tx, updated)
+            if plan is not None:
+                await self._reserve_research_retry(tx, plan, updated)
             ev = {"attempt": updated.attempt, "generation": updated.generation}
             await self._audit(
                 tx,

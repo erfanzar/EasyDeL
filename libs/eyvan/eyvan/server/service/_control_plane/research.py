@@ -20,8 +20,9 @@ from eyvan.server.service._research_helpers import lease_chip_hours, research_jo
 from eyvan.server.service._workflow_helpers import is_eval_workload, visible_workflow_lookup
 from eyvan.server.service.deployment_review import live_principal
 from eyvan.server.service.errors import EyvanServiceError
+from eyvan.server.service.pricing_resolver import has_capacity_price
 from eyvan.server.service.research_budget import AdmissionDeferred, ResearchAccounting, quoted_cost
-from eyvan.server.service.research_losses import ResearchLogReader, read_research_losses, without_partial_losses
+from eyvan.server.service.research_losses import ResearchLogReader, read_research_losses, without_stale_evidence
 from eyvan.server.service.research_results import objective_stop, round_scores, waiting_for_scores
 
 logger = logging.getLogger(__name__)
@@ -88,7 +89,7 @@ class ResearchPlansMixin:
     ) -> rec.ResearchPlanRecord:
         if plan is None or (plan.subject != principal.subject and not self._research_admin(principal)):
             raise _sh.NotFoundError(f"research plan {plan_id!r} not found")
-        return without_partial_losses(plan)
+        return without_stale_evidence(plan)
 
     def _visible_research_plan(
         self, principal: rec.Principal, plan: rec.ResearchPlanRecord | None, plan_id: str
@@ -147,7 +148,7 @@ class ResearchPlansMixin:
             subject = None if self._research_admin(principal) else principal.subject
             plans = await tx.list_research_plans(subject=subject, states=None if state is None else frozenset({state}))
             return [
-                without_partial_losses(plan)
+                without_stale_evidence(plan)
                 for plan in plans
                 if self.authorizer.allows(principal, rec.Permission.READ, org_id=plan.org_id, project_id=plan.project_id)
             ]
@@ -187,6 +188,8 @@ class ResearchPlansMixin:
                 for wid, wl in workloads.items()
                 if is_eval_workload(wl, await visible_workflow(wl.spec.metadata.get("eyvan.workflow_id")))
             }
+        if plan.state in rec.RESEARCH_PLAN_ACTIVE_STATES:
+            plan = without_stale_evidence(plan, workloads)
         return plan, workloads, evaluation_ids
 
     async def _check_research_provider(self, tx: _sh.RepositorySession, plan: rec.ResearchPlanRecord) -> None:
@@ -370,7 +373,7 @@ class ResearchPlansMixin:
             current = await tx.get_research_plan(plan.id)
             if current is None or current.state not in {"approved", "running"}:
                 return
-            plan, stop = await self._recover_research_bindings(tx, without_partial_losses(current), now)
+            plan, stop = await self._recover_research_bindings(tx, current, now)
         principal = await self._research_principal(plan, now)
         started_at = plan.started_at or now
         window = _ResearchWindow(_rh.aware_utc(started_at), plan.budget.max_wall_seconds, clock or (lambda: now))
@@ -378,6 +381,9 @@ class ResearchPlansMixin:
         submissions: list[rec.ResearchSubmission] = []
         async with _sh.read_view(self.repository) as tx:
             accounting = await ResearchAccounting.observe(tx, plan, window.clock)
+        stored = plan
+        plan = without_stale_evidence(plan, {wid: seen.workload for wid, seen in accounting.observed.items()})
+        invalidated = plan is not stored
         stop = stop or accounting.breach(plan, _rh.aware_utc(window.clock()), started_at)
         waiting_losses: set[int] = set()
         losses: dict[int, rec.ResearchLoss] = {}
@@ -442,8 +448,10 @@ class ResearchPlansMixin:
             notes.append(_rh.research_note(now, target, why))
         notes = _rh.fresh_research_notes(plan.notes, notes)
         spent = accounting.spent
-        if spent == plan.spent and _rh.should_skip_research_commit(
-            plan, update, submissions, notes, losses, spent.chip_hours
+        if (
+            not invalidated
+            and spent == plan.spent
+            and _rh.should_skip_research_commit(plan, update, submissions, notes, losses, spent.chip_hours)
         ):
             return
         committed = await self._commit_research_step(plan, now, update, submissions, notes, spent, losses)
@@ -503,6 +511,70 @@ class ResearchPlansMixin:
                 {"workload_ids": [item.workload_id for item in recovered], "recovered": True},
             )
         return plan, failure
+
+    @staticmethod
+    async def _require_research_placement(
+        tx: _sh.RepositorySession, wl: rec.WorkloadRecord, cells: tp.Sequence[rec.CellRecord]
+    ) -> bool:
+        """Reprice locked cells including prior attempts; return true for cost-capped jobs."""
+        if not cells:
+            return False
+        # A non-locking, owner-bounded read also covers pre-upgrade submissions.
+        # Do not lock the plan after its workload: admission locks them in the reverse order.
+        plans = await tx.list_research_plans(subject=wl.created_by, states=rec.RESEARCH_PLAN_ACTIVE_STATES)
+        capped = False
+        for plan in plans:
+            if plan.budget.max_cost_usd is None or (plan.org_id, plan.project_id) != (wl.org_id, wl.project_id):
+                continue
+            item = next((s for s in plan.submitted if s.workload_id == wl.id), None)
+            if item is None:
+                continue
+            capped = True
+            quote = item.estimated_cost_usd
+            if (
+                plan.state == "stopping"
+                or quote is None
+                or any(not has_capacity_price(c) or c.hourly_cost() <= 0 for c in cells)
+            ):
+                raise _sh.ConflictError("research placement requires an active reservation and priced capacity")
+            hourly = _sh.costing.total(*(c.hourly_cost() for c in cells))
+            estimate = _sh.costing.cost_for_hours(hourly, wl.spec.estimated_duration_seconds / 3600)
+            prior = await tx.list_leases(workload_id=wl.id)
+            if _sh.costing.total(estimate, *(lease.settled_cost for lease in prior)) > quote:
+                raise _sh.ConflictError("research placement exceeds the approved cost reservation")
+        return capped
+
+    async def _research_retry_plan_id(self, principal: rec.Principal, workload_id: str) -> str | None:
+        # Submissions are immutable. Discover the binding without taking a workload
+        # lock so retry can follow the same plan -> workload order as admission.
+        async with _sh.read_view(self.repository) as tx:
+            wl = await self._require_workload(tx, workload_id)
+            self._auth(principal, rec.Permission.OPERATE, wl.org_id, wl.project_id)
+            for plan in await tx.list_research_plans(subject=wl.created_by):
+                if (plan.org_id, plan.project_id) == (wl.org_id, wl.project_id) and any(
+                    item.workload_id == wl.id for item in plan.submitted
+                ):
+                    return plan.id
+        return None
+
+    @staticmethod
+    async def _reserve_research_retry(
+        tx: _sh.RepositorySession, plan: rec.ResearchPlanRecord, workload: rec.WorkloadRecord
+    ) -> None:
+        """Reinstate the commitment atomically with the retry, before any other admission."""
+        if plan.state != "running" or not any(
+            item.workload_id == workload.id and item.round == plan.current_round for item in plan.submitted
+        ):
+            raise _sh.ConflictError("cannot retry a job outside its active research round")
+        accounting = await ResearchAccounting.observe(tx, plan, rec.utcnow)
+        now = rec.utcnow()
+        spent = accounting.spent
+        if accounting.breach(plan, now, plan.started_at or now) or (
+            spent.chip_hours + spent.reserved_chip_hours > plan.budget.max_chip_hours
+        ):
+            raise _sh.ConflictError("retry exceeds the research budget")
+        updated = without_stale_evidence(plan, {wid: seen.workload for wid, seen in accounting.observed.items()})
+        await tx.put_research_plan(updated.model_copy(update={"spent": spent, "updated_at": now}))
 
     async def _admit_research_job(
         self,
@@ -729,9 +801,24 @@ class ResearchPlansMixin:
         async with self.repository.transaction() as tx:
             if (current := await tx.get_research_plan(seen.id)) is None:
                 return None
+            # The log reader runs outside the transaction and follows the latest
+            # attempt. Never publish a decision if a retry raced its snapshot.
+            workloads = None
+            if losses or current.scores or "scores" in update or any(item.loss for item in current.submitted):
+                workloads = {
+                    item.workload_id: await tx.get_workload(item.workload_id)
+                    for item in current.submitted
+                    if item.workload_id is not None
+                }
+                current = without_stale_evidence(current, workloads)
             updated, raced, new_ids = _rh.merge_research_step(
-                without_partial_losses(current), seen, now, update, submissions, notes, spent.chip_hours, losses
+                current, seen, now, update, submissions, notes, spent.chip_hours, losses
             )
+            if workloads is not None:
+                checked = without_stale_evidence(updated, workloads)
+                if checked is not updated and not raced and updated.state != "stopping":
+                    return None
+                updated = checked
             if raced:
                 # The merge can include submissions this tick never saw (or discard duplicate
                 # indices). Reconcile that exact set rather than adding or overwriting totals.

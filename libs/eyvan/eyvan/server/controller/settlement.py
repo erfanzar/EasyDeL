@@ -29,7 +29,7 @@ from eyvan.server.invariants import Invariant, check_fleet
 from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service import services as _svc
 from eyvan.server.service.errors import AuthorizationError, ConflictError, InputError, NotFoundError
-from eyvan.server.service.provider_diagnostics import safe_provider_diagnostic
+from eyvan.server.service.provider_diagnostics import redact_provider_diagnostic, safe_provider_diagnostic
 from eyvan.server.service.state import TERMINAL_WORKLOAD_STATES
 from eyvan.worker.runtime import log_records as log_rec
 
@@ -470,6 +470,7 @@ class _ControllerSettlement:
     async def _record_capacity_failure(
         self, cmd: _Cmd, error: str, *, failure_code: CapacityProviderFailureCode | None
     ) -> None:
+        error = redact_provider_diagnostic(error)
         async with self.repository.transaction() as tx:
             cell = await tx.get_cell(cmd.aggregate_id)
             if cell is None or cell.generation != cmd.generation or cell.state is not _CS.REGISTERING:
@@ -581,13 +582,14 @@ class _ControllerSettlement:
                 idempotency_key=f"agent-fence-recreate:{cell.id}:g{cell.generation}",
             )
         except (ConflictError, NotFoundError) as exc:
-            log_fn(log_msg, cell.id, exc)
+            log_fn(log_msg, cell.id, redact_provider_diagnostic(str(exc)))
             return False
         if not replayed:
             self._capacity_lifecycle.transition(cell, recreated, reason=reason)
         return not replayed
 
     async def _record_cell_agent_fence_conflict(self, *, cell_id: str, generation: int, diagnostic: str) -> None:
+        diagnostic = redact_provider_diagnostic(diagnostic)
         async with self.repository.transaction() as tx:
             cur = await tx.get_cell(cell_id)
             if (

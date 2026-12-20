@@ -47,6 +47,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL
+from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -56,7 +57,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import aliased
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import ConnectionPoolEntry, NullPool, PoolProxiedConnection
 from sqlalchemy.sql.elements import ColumnElement
 
 from eyvan import records as rec
@@ -110,14 +111,22 @@ def configure_sqlite_engine(engine: AsyncEngine) -> AsyncEngine:
     if engine.dialect.name != "sqlite" or getattr(engine.sync_engine, "_eyvan_sqlite_wal_configured", False):
         return engine
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def _apply_sqlite_pragmas(dbapi_connection: tp.Any, _connection_record: tp.Any) -> None:
+    # Schema creation may have populated the pool before this listener was attached.
+    # Configure each physical connection on first checkout, before any read snapshot
+    # can prevent another connection from switching the database to WAL.
+    @event.listens_for(engine.sync_engine, "checkout")
+    def _apply_sqlite_pragmas(
+        dbapi_connection: DBAPIConnection, connection_record: ConnectionPoolEntry, _proxy: PoolProxiedConnection
+    ) -> None:
+        if connection_record.info.get("eyvan_sqlite_pragmas"):
+            return
         cursor = dbapi_connection.cursor()
         try:
             for pragma in SQLITE_WAL_PRAGMAS:
                 cursor.execute(pragma)
         finally:
             cursor.close()
+        connection_record.info["eyvan_sqlite_pragmas"] = True
 
     engine.sync_engine._eyvan_sqlite_wal_configured = True  # type: ignore[attr-defined]
     return engine

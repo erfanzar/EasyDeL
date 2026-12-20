@@ -77,7 +77,10 @@ a streaming response (use curated tools or JSON routes) ;; \
 events/stream workloads/{workload_id}/logs/stream assistant/chat/stream
 raw workload output (use get_workload_logs) ;; workloads/{workload_id}/log-page workloads/{workload_id}/exec
 raw tracker data (use compare_runs or experiment_summary) ;; tracking/compare \
-collaboration/experiments/{exp_id}/leaderboard
+collaboration/experiments/{exp_id}/leaderboard collaboration/feed
+raw evaluation metrics (use get_evaluation) ;; evaluations evaluations/{workload_id}
+raw tracker data in workflow launches (use list_runs or get_run_metrics) ;; \
+GET:workflows/{workflow_id} GET:workflows/{workflow_id}/launches
 a binary/plain-text transfer, not JSON ;; workloads/{workload_id}/logs artifacts/results/{result_id} \
 artifacts/callables/{digest} artifacts/workspaces/{digest} tracking/runs/{run_id}/blobs/{sha256}
 a worker callback authenticated by a job capability token ;; artifacts/results/{result_id}/content \

@@ -14,7 +14,9 @@ import pytest
 from eyvan import records as rec
 from eyvan.server.persistence.memory import InMemoryRepository
 from eyvan.server.service.control_plane import ControlPlaneService
+from eyvan.server.service.errors import ConflictError
 from eyvan.server.service.research_budget import ResearchAccounting
+from eyvan.server.service.scheduling import CoreSchedulingService
 
 ORG, PROJECT = "acme", "search"
 OWNER = rec.Principal(
@@ -22,7 +24,15 @@ OWNER = rec.Principal(
 )
 
 
-async def _approve(service: ControlPlaneService, *, jobs: int = 6, iterate: bool = False, **limits: float) -> str:
+async def _approve(
+    service: ControlPlaneService,
+    *,
+    jobs: int = 6,
+    iterate: bool = False,
+    fallback: bool = False,
+    retries: int = 0,
+    **limits: float,
+) -> str:
     plan = await service.propose_research_plan(
         OWNER,
         title="search",
@@ -37,6 +47,8 @@ async def _approve(service: ControlPlaneService, *, jobs: int = 6, iterate: bool
                     "gang": {"replicas": 2, "per_replica": {"tpu": 4}},
                     "accelerator_type": "v5p-16",
                     "estimated_duration_seconds": 9000,
+                    **({"max_failure_retries": retries} if retries else {}),
+                    **({"capacity_class": "spot", "additional_capacity_classes": ["on_demand"]} if fallback else {}),
                 }
             }
             for i in range(jobs)
@@ -88,22 +100,30 @@ async def _lease(
         )
 
 
-async def _pool(service: ControlPlaneService, name: str, **prices: float) -> None:
-    resources = rec.ResourceLimits(cpu=8, memory_gib=32, tpu=8)
+async def _pool(
+    service: ControlPlaneService,
+    name: str,
+    *,
+    capacity_class: rec.CapacityClass = rec.CapacityClass.ON_DEMAND,
+    cpu_only: bool = False,
+    **prices: float,
+) -> None:
+    resources = rec.ResourceLimits(cpu=8, memory_gib=32, tpu=0 if cpu_only else 8)
     async with service.repository.transaction() as tx:
         await tx.put_capacity_pool(
             rec.CapacityPoolRecord(
                 id=name,
                 fleet_name="search",
-                node_type="v5p-16",
+                node_type="cpu" if cpu_only else "v5p-16",
                 provider="manual",
                 capacity_backend="manual",
                 region="us-east5",
                 agent_endpoint="http://agent:8080",
                 capacity=resources,
                 allocatable=resources,
-                accelerator_type="v5p-16",
+                accelerator_type=None if cpu_only else "v5p-16",
                 unit_prices=prices,
+                capacity_class=capacity_class,
                 max_cells=10,
             )
         )
@@ -585,6 +605,140 @@ async def test_admission_rechecks_pool_price_after_preparation(monkeypatch, pric
     assert plan.spent.jobs_submitted == 0 and plan.spent.reserved_cost_usd == 0
     async with service.repository.transaction() as tx:
         assert not await tx.list_workloads(org_id=ORG, project_id=PROJECT)
+
+
+@pytest.mark.parametrize(("prices", "cap", "reserved"), [({"tpu": 3.5}, 30, 0), ({}, 100, 0), ({"tpu": 3.5}, 80, 70)])
+async def test_cost_budget_covers_every_eligible_capacity_class(prices, cap, reserved) -> None:
+    service = ControlPlaneService(InMemoryRepository())
+    await _pool(service, "spot", capacity_class=rec.CapacityClass.SPOT, tpu=1)
+    await _pool(service, "fallback", **prices)
+    await _pool(service, "ineligible", capacity_class=rec.CapacityClass.RESERVED)
+    plan_id = await _approve(service, jobs=1, fallback=True, max_cost_usd=cap)
+    plan = await _step(service, plan_id, rec.utcnow())
+    assert plan.spent.reserved_cost_usd == reserved
+    async with service.repository.transaction() as tx:
+        assert bool(await tx.list_workloads(org_id=ORG, project_id=PROJECT)) == bool(reserved)
+    estimate = await service.estimate_workload(
+        OWNER, org_id=ORG, project_id=PROJECT, spec=rec.WorkloadDefinition.model_validate(plan.jobs[0].spec)
+    )
+    assert {c.pool_id for c in estimate.candidates} == {"spot", "fallback"}
+    assert estimate.unpriced_pool_ids == (() if prices else ("fallback",))
+
+
+@pytest.mark.parametrize(("rate", "cap", "expected"), [(3.5, 30, 0), (0, 100, 0), (3.5, 80, 70), (1, 30, 20)])
+async def test_cpu_fallback_quote_and_actual_lease_reservation(rate, cap, expected) -> None:
+    service = ControlPlaneService(InMemoryRepository(), scheduler=CoreSchedulingService())
+    admin = rec.Principal(subject="admin", grants=(rec.RoleGrant(role=rec.Role.FLEET_ADMIN),))
+    await _pool(service, "spot", cpu_only=True, capacity_class=rec.CapacityClass.SPOT, cpu=1)
+    await _pool(service, "fallback", cpu_only=True, cpu=rate)
+    spec = {
+        "name": "cpu",
+        "execution": {"kind": "command", "command": "echo training"},
+        "gang": {"replicas": 1, "per_replica": {"cpu": 8}},
+        "estimated_duration_seconds": 9000,
+        "capacity_class": "spot",
+        "additional_capacity_classes": ["on_demand"],
+    }
+    draft = await service.propose_research_plan(
+        OWNER,
+        title="CPU fallback",
+        org_id=ORG,
+        project_id=PROJECT,
+        jobs=[{"spec": spec}],
+        budget={"max_jobs": 1, "max_chip_hours": 1, "max_wall_seconds": 86400, "max_cost_usd": cap},
+    )
+    await service.approve_research_plan(OWNER, draft.id)
+    now = rec.utcnow()
+    plan = await _step(service, draft.id, now)
+    assert plan.spent.reserved_cost_usd == expected
+    if not expected:
+        assert not plan.spent.jobs_submitted
+        return
+    async with service.repository.transaction() as tx:
+        workload = await tx.get_workload(plan.submitted[0].workload_id)
+        pool = await tx.get_capacity_pool("fallback")
+        # Only the on-demand cell is ready. Its current price can differ from admission.
+        cell = pool.make_cell("cpu-only").model_copy(update={"state": rec.CellState.READY, "unit_prices": {"cpu": 3.5}})
+        await tx.put_cell(cell)
+    (placement,) = (await service.schedule_once(admin)).placements
+    lease = service._lease_from_proposal(workload, placement.lease, cell, now + timedelta(hours=1), fencing_token="test")
+    assert lease.hourly_cost == 28 and lease.reserved_cost == 70
+    if lease.reserved_cost > expected:
+        with pytest.raises(ConflictError, match="research"):
+            await service.create_lease(admin, lease, idempotency_key="cpu")
+        async with service.repository.transaction() as tx:
+            assert not await tx.list_leases(workload_id=workload.id)
+        return
+    stored, _ = await service.create_lease(admin, lease, idempotency_key="cpu")
+    assert stored.hourly_cost == 28 and stored.reserved_cost == expected
+    assert (await _step(service, draft.id, now + timedelta(seconds=1))).spent.reserved_cost_usd == expected
+
+
+async def test_manual_retry_cannot_reuse_a_released_research_reservation():
+    service = ControlPlaneService(InMemoryRepository())
+    await _pool(service, "pool", tpu=1)
+    plan_id = await _approve(service, jobs=2, retries=1, max_cost_usd=30)
+    now = rec.utcnow()
+    plan = await _step(service, plan_id, now)
+    (first,) = plan.submitted
+    async with service.repository.transaction() as tx:
+        workload = await tx.get_workload(first.workload_id)
+        await tx.put_workload(workload.model_copy(update={"state": rec.WorkloadState.FAILED}))
+    # Job 2 took the $20 that job 1 released; both cannot fit the $30 cap.
+    plan = await _step(service, plan_id, now + timedelta(seconds=1))
+    assert len(plan.submitted) == 2 and plan.spent.reserved_cost_usd == 20
+    with pytest.raises(ConflictError, match="research budget"):
+        await service.retry_workload(OWNER, workload.id, idempotency_key="retry")
+    async with service.repository.transaction() as tx:
+        assert (await tx.get_workload(workload.id)).state is rec.WorkloadState.FAILED
+        assert await tx.get_research_plan(plan_id) == plan
+
+
+async def test_cost_capped_research_cannot_accept_unvalidated_lease_charges():
+    service = ControlPlaneService(InMemoryRepository())
+    admin = rec.Principal(subject="admin", grants=(rec.RoleGrant(role=rec.Role.FLEET_ADMIN),))
+    await _pool(service, "pool", tpu=1)
+    plan_id = await _approve(service, jobs=1, max_cost_usd=30)
+    plan = await _step(service, plan_id, rec.utcnow())
+    async with service.repository.transaction() as tx:
+        workload = await tx.get_workload(plan.submitted[0].workload_id)
+        pool = await tx.get_capacity_pool("pool")
+        cell = pool.make_cell("candidate").model_copy(update={"state": rec.CellState.READY})
+        await tx.put_cell(cell)
+    lease = rec.LeaseRecord(
+        id="free",
+        workload_id=workload.id,
+        cell_id=cell.id,
+        org_id=ORG,
+        project_id=PROJECT,
+        resources=workload.spec.gang,
+        fencing_token="test",
+        expires_at=rec.utcnow() + timedelta(hours=1),
+    )
+    with pytest.raises(ConflictError, match="scheduler validation"):
+        await service.create_lease(admin, lease, idempotency_key="free")
+    async with service.repository.transaction() as tx:
+        assert not await tx.list_leases(workload_id=workload.id)
+
+
+@pytest.mark.parametrize("prices", [{"tpu": 3.5}, {"tpu": 1.25}, {}, {"cpu": 1}])
+async def test_research_placement_rechecks_actual_cell_against_frozen_quote(prices) -> None:
+    service = ControlPlaneService(InMemoryRepository())
+    await _pool(service, "pool", tpu=1)
+    plan_id = await _approve(service, jobs=1, max_cost_usd=30)
+    plan = await _step(service, plan_id, rec.utcnow())
+    assert plan.spent.reserved_cost_usd == 20
+    async with service.repository.transaction() as tx:
+        workload = await tx.get_workload(plan.submitted[0].workload_id)
+        pool = await tx.get_capacity_pool("pool")
+        cell = pool.make_cell("candidate", autoscale_request_workload_id=workload.id)
+        await service._require_current_placement(tx, workload, [cell])
+        await service._require_reviewed_acquisition(tx, cell, workload)
+        changed = cell.model_copy(update={"unit_prices": prices})
+        with pytest.raises(ConflictError, match="research"):
+            await service._require_current_placement(tx, workload, [changed])
+        with pytest.raises(ConflictError, match="research"):
+            await service._require_reviewed_acquisition(tx, changed, workload)
 
 
 async def test_cost_reserves_highest_quote_then_replaces_it_with_lease_settlement() -> None:

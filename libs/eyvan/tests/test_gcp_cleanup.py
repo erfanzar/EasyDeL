@@ -125,6 +125,82 @@ def test_definitive_create_refusal_does_not_need_positive_lookup(tmp_path):
     assert driver.release("cell", context("release", 2)).state is CapacityStatus.RELEASED
 
 
+@pytest.mark.parametrize("lost_create", [False, True])
+def test_foreign_tpu_node_preflight_never_creates_or_settles_a_pending_request(tmp_path, lost_create):
+    state = FleetStateStore(LocalBackend(tmp_path / "fleet.json"))
+    foreign = not lost_create
+    creates = []
+
+    def run(args):
+        if "create" in args:
+            assert not foreign and state.get("cell").metadata["gcp_pending_create"] is True
+            creates.append(args)
+            raise TimeoutExpired(args, 5)
+        assert "describe" in args
+        if "tpu-vm" in args and foreign:
+            data = {"state": "READY", "labels": {"eyvan-uid": "foreign"}}
+            return CompletedProcess(args, 0, json.dumps(data), "")
+        return CompletedProcess(args, 1, "", "NOT_FOUND")
+
+    driver = GcpCapacityDriver(state, tpu_provider=GcloudTpuProvider(runner=run), execution_backend="native-local")
+    if lost_create:
+        with pytest.raises(CapacityProviderError):
+            driver.apply_capacity("cell", desired(), context("launch"))
+        foreign = True
+    with pytest.raises(CapacityProviderError, match="without its owned queued resource"):
+        driver.apply_capacity("cell", desired(), context("launch"))
+    assert len(creates) == int(lost_create)
+    assert ("gcp_pending_create" in state.get("cell").metadata) is lost_create
+    release = context("release", 2, "new")
+    if lost_create:
+        with pytest.raises(CapacityProviderError, match="unresolved") as pending:
+            driver.release("cell", release)
+        assert pending.value.retryable
+        assert state.get("cell").metadata["gcp_pending_create"] is True
+    else:
+        assert driver.release("cell", release).state is CapacityStatus.RELEASED
+        assert state.get("cell") is None
+
+
+@pytest.mark.parametrize("kind", ["tpu", "compute"])
+@pytest.mark.parametrize("timeout", ["describe", "create"])
+def test_only_a_timeout_after_submission_blocks_release(tmp_path, kind, timeout):
+    request = desired()
+    if kind == "compute":
+        request = {**request, "capacity_backend": "gcp-compute", "provider_options": {"machine_type": "n2-standard-8"}}
+    describes = 0
+
+    def run(args):
+        nonlocal describes
+        if "create" in args:
+            assert timeout == "create" and state.get("cell").metadata["gcp_pending_create"] is True
+            raise TimeoutExpired(args, 5)
+        assert "describe" in args
+        if "tpu-vm" not in args:
+            describes += 1
+            if describes == 2 and timeout == "describe":
+                raise TimeoutExpired(args, 5)
+        return CompletedProcess(args, 1, "", "NOT_FOUND")
+
+    state = FleetStateStore(LocalBackend(tmp_path / "fleet.json"))
+    driver = GcpCapacityDriver(
+        state,
+        tpu_provider=GcloudTpuProvider(runner=run),
+        compute_provider=GcloudComputeProvider(runner=run),
+        execution_backend="native-local",
+    )
+    with pytest.raises(CapacityProviderError) as error:
+        driver.apply_capacity("cell", request, context("launch"))
+    assert isinstance(error.value.__cause__, TimeoutExpired)
+    if timeout == "create":
+        with pytest.raises(CapacityProviderError, match="unresolved"):
+            driver.release("cell", context("release", 2))
+        assert state.get("cell").metadata["gcp_pending_create"] is True
+    else:
+        assert "gcp_pending_create" not in state.get("cell").metadata
+        assert driver.release("cell", context("release", 2)).state is CapacityStatus.RELEASED
+
+
 @pytest.mark.parametrize("kind", ["tpu", "compute"])
 @pytest.mark.parametrize("legacy", [False, True])
 def test_404_while_create_outstanding_is_retryable_until_owned_delete_confirmed(tmp_path, kind, legacy):

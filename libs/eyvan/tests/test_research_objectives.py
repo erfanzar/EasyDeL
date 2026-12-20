@@ -133,6 +133,95 @@ async def test_failed_or_unscored_trials_never_win_and_invalid_data_is_rejected(
     assert done.scores[0].job_index == 1 and done.scores[0].value == 0.0
 
 
+@pytest.mark.parametrize("retry_output", ["step=20 loss=0.8", ""])
+async def test_retry_cannot_inherit_a_failed_attempts_frozen_loss(retry_output):
+    svc = _service()
+    plan = await _approved(svc, objective={"metric": "loss", "direction": "min", "target": 0.1})
+    now = rec.utcnow()
+    await svc.step_research_plans(now)
+    first, other = (await _plan(svc, plan.id)).submitted
+    async with svc.repository.transaction() as tx:
+        wl = await tx.get_workload(first.workload_id)
+        await tx.put_workload(wl.model_copy(update={"state": rec.WorkloadState.FAILED}))
+
+    output = "step=20 loss=0.01"
+
+    async def read_logs(wid):
+        return output if wid == first.workload_id else ""
+
+    await svc.step_research_plans(now + timedelta(seconds=10), read_logs=read_logs)
+    frozen = await _plan(svc, plan.id)
+    assert frozen.state == "running" and frozen.submitted[0].loss.final == 0.01
+    await _finish(svc, first.workload_id, 0.4)
+    await _finish(svc, other.workload_id, 0.5, state=rec.WorkloadState.FAILED)
+    output = retry_output
+    await svc.step_research_plans(now + timedelta(seconds=20), read_logs=read_logs)
+    current = await _plan(svc, plan.id)
+    assert current.stop_reason != "target_reached"
+    if not output:
+        assert current.state == "running" and current.submitted[0].loss is None and not current.scores
+        output = "step=20 loss=0.8"
+        await svc.step_research_plans(now + timedelta(seconds=30), read_logs=read_logs)
+        current = await _plan(svc, plan.id)
+    assert current.state == "finished" and current.submitted[0].loss.attempt == 2
+    assert current.submitted[0].loss.final == 0.8
+    assert [(s.attempt, s.value) for s in current.scores] == [(2, 0.8)]
+
+
+@pytest.mark.parametrize("retry_first", [True, False])
+async def test_manual_retry_and_unscored_plan_completion_are_serialized(monkeypatch, retry_first):
+    svc = _service()
+    jobs = _jobs("a")
+    jobs[0]["spec"]["max_failure_retries"] = 1
+    plan = await _approved(svc, jobs=jobs)
+    await svc.step_research_plans()
+    (wl,) = await _workloads(svc)
+    async with svc.repository.transaction() as tx:
+        await tx.put_workload(wl.model_copy(update={"state": rec.WorkloadState.FAILED}))
+    commit = svc._commit_research_step
+
+    async def retry_then_commit(*args, **kwargs):
+        await svc.retry_workload(ALICE, wl.id, idempotency_key="retry")
+        return await commit(*args, **kwargs)
+
+    if retry_first:
+        monkeypatch.setattr(svc, "_commit_research_step", retry_then_commit)
+    await svc.step_research_plans()
+    current = await _plan(svc, plan.id)
+    if retry_first:
+        assert current.state == "running"
+        (pending,) = await _workloads(svc)
+        assert pending.state is rec.WorkloadState.PENDING and pending.attempt == 2
+    else:
+        assert current.state == "finished"
+        with pytest.raises(ConflictError, match="research"):
+            await svc.retry_workload(ALICE, wl.id, idempotency_key="retry")
+
+
+async def test_retry_between_score_and_commit_invalidates_the_decision(monkeypatch):
+    svc = _service()
+    plan = await _approved(svc, jobs=_jobs("a"), objective=OBJECTIVE)
+    now = rec.utcnow()
+    await svc.step_research_plans(now)
+    (wl,) = await _workloads(svc)
+    async with svc.repository.transaction() as tx:
+        await tx.put_workload(wl.model_copy(update={"state": rec.WorkloadState.SUCCEEDED}))
+        await tx.put_progress_report(wl.id, rec.UserProgressReport(rank=0, attempt=1, metrics={"eval_accuracy": 1.0}))
+    commit = svc._commit_research_step
+
+    async def retry(*args, **kwargs):
+        await _finish(svc, wl.id, 0.4)
+        return await commit(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "_commit_research_step", retry)
+    await svc.step_research_plans(now + timedelta(seconds=10))
+    assert (await _plan(svc, plan.id)).state == "running"
+    monkeypatch.setattr(svc, "_commit_research_step", commit)
+    await svc.step_research_plans(now + timedelta(seconds=20))
+    done = await _plan(svc, plan.id)
+    assert [(s.attempt, s.value) for s in done.scores] == [(2, 0.4)]
+
+
 async def test_only_finite_current_attempt_scores_end_the_grace_period():
     svc = _service()
     plan = await _approved(svc, jobs=_jobs("a"), objective=OBJECTIVE)
@@ -165,7 +254,7 @@ async def test_cached_partial_log_is_only_a_score_for_legacy_plans(objective):
     (workload,) = await _workloads(svc)
     workload = workload.model_copy(update={"state": rec.WorkloadState.SUCCEEDED, "attempt": 2})
     observed = {workload.id: ObservedResearchWorkload(workload, 0)}
-    partial = rec.ResearchLoss(final=0.01, last_step=10, total_steps=100)
+    partial = rec.ResearchLoss(attempt=2, final=0.01, last_step=10, total_steps=100)
     submissions = {0: plan.submitted[0].model_copy(update={"loss": partial})}
     report = rec.UserProgressReport(rank=0, attempt=2, metrics={"loss": 0.4})
     (score,) = round_scores(plan, submissions, observed, {workload.id: [report]})
@@ -173,6 +262,23 @@ async def test_cached_partial_log_is_only_a_score_for_legacy_plans(objective):
         assert score.source == "training_log" and score.value == 0.01
     else:
         assert score.source == "progress_report" and score.value == 0.4
+
+
+@pytest.mark.parametrize("attempt", [None, 1])
+async def test_unattributed_or_stale_log_cannot_back_a_frozen_score(attempt):
+    svc = _service()
+    plan = await _approved(svc, jobs=_jobs("a"), objective={"metric": "loss", "direction": "min", "target": 0.1})
+    now = rec.utcnow()
+    await svc.step_research_plans(now)
+    plan = await _plan(svc, plan.id)
+    item = plan.submitted[0].model_copy(update={"loss": rec.ResearchLoss(attempt=attempt, final=0.01)})
+    score = rec.ResearchScore(job_index=0, attempt=2, value=0.01, source="training_log")
+    async with svc.repository.transaction() as tx:
+        await tx.put_research_plan(plan.model_copy(update={"submitted": (item,), "scores": (score,)}))
+    await _finish(svc, item.workload_id, 0.5)
+    await svc.step_research_plans(now + timedelta(seconds=LOSS_READ_GRACE_S + 1))
+    done = await _plan(svc, plan.id)
+    assert done.stop_reason == "no_score" and not done.scores and done.submitted[0].loss is None
 
 
 @pytest.mark.parametrize(("metric", "output"), [("eval_accuracy", ""), ("loss", ""), ("loss", "| 10/100 [loss=0.01]")])

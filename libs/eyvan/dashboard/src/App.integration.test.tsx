@@ -317,6 +317,38 @@ afterEach(() => {
 });
 
 describe("App composes server session authority", () => {
+  it("offers scoped MCP approval to an OIDC session without a team login, not a development identity", async () => {
+    await loadRuntimeOidcConfig(async () => Response.json({ issuer: "https://id.invalid", client_id: "dashboard" }));
+    const { client } = fakeClient(authority("project_operator"));
+    client.approveInferenceDeployment = vi.fn();
+    client.listWorkflows = vi.fn().mockResolvedValue({
+      items: [
+        {
+          id: "wf",
+          name: "serve",
+          mode: "serve",
+          visibility: "team",
+          owner: "alice",
+          launch_count: 0,
+          org_id: "acme",
+          project_id: "research",
+          latest_version: 2,
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+      total: 1,
+    });
+    client.getWorkflow = vi.fn().mockRejectedValue(new Error("No detail"));
+    window.history.replaceState(null, "", "/#/inference");
+    const { rerender } = render(<App client={client} />);
+    await screen.findByRole("button", { name: "Launch Server" });
+    fireEvent.click(screen.getByRole("button", { name: "Review MCP approval" }));
+    expect(screen.getByText(/Signed in as alice/)).toBeTruthy();
+    rerender(<App client={client} identityProvider={() => ({ ...identity(), mode: "development" })} />);
+    expect(screen.queryByRole("button", { name: "Review MCP approval" })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("refreshes registered inventory without requesting host-only discovery on a remote plane", async () => {
     await loadRuntimeOidcConfig(async () => Response.json({ local_attachments_available: false }));
     window.location.hash = "#/fleet";

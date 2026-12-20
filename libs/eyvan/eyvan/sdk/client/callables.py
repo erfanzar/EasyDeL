@@ -677,7 +677,7 @@ class EyvanCallableSubmitter(tp.Generic[R]):
             return None
         try:
             pools = self.client.list_capacity(
-                org_id=request.org_id, project_id=request.project_id, accelerator_type=request.tpu.type
+                org_id=request.org_id, project_id=request.project_id, accelerator_type=request.tpu.type, legacy_only=True
             )
         except (EyvanHTTPError, EyvanUnavailableError):
             return None
@@ -688,7 +688,7 @@ class EyvanCallableSubmitter(tp.Generic[R]):
 
     def _fleet_owning_pool(self, request: CallableSubmission) -> str | None:
         try:
-            pools = self.client.list_capacity(org_id=request.org_id, project_id=request.project_id)
+            pools = self.client.list_capacity(org_id=request.org_id, project_id=request.project_id, legacy_only=True)
         except (EyvanHTTPError, EyvanUnavailableError):
             return None
         owners = {pool.fleet for pool in pools if pool.pool == request.fleet and pool.fleet != request.fleet}

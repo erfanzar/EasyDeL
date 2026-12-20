@@ -145,6 +145,10 @@ class AwsEc2CapacityDriver(TaggedInstanceCapacityDriver):
 
     @staticmethod
     def _record_owner(record: FleetCellRecord) -> JsonValue:
+        # A pending release has already advanced the live fence. Never use
+        # that cleanup identity as a fallback for missing RunInstances tags.
+        if record.metadata.get(_RELEASE_PENDING):
+            return record.metadata.get(_LAUNCH_OWNER)
         # Older records may have only the selected ID and the cell fence.
         return record.metadata.get(
             _LAUNCH_OWNER, {"generation": record.generation, "fencing_token": record.fencing_token}
@@ -467,18 +471,19 @@ class AwsEc2CapacityDriver(TaggedInstanceCapacityDriver):
                 metadata = tomb
             else:
                 assert_owns_record(record, cell_id, context, action=self._delete_action)
-                if record.metadata.get(_RELEASE_PENDING) and context.generation != record.generation:
-                    raise StaleMutationError(f"an exact pending EC2 release replay is required for {cell_id!r}")
-                owner = self._record_owner(record)
                 metadata = record.metadata
+                owner = self._record_owner(record)
             launch = self._launch_context(cell_id, owner, context)
-            pending = record is not None and _LAUNCH_OWNER in record.metadata
-            if record is not None and pending and not record.metadata.get(_RELEASE_PENDING):
-                # Keep the live owner and fence out both in-flight and replacement
-                # applies even if describe/terminate fails or this process dies.
+            if record is not None and (not metadata.get(_RELEASE_PENDING) or context.generation > record.generation):
+                if metadata.get(_RELEASE_PENDING) and context.idempotency_key in record.idempotency_keys:
+                    raise StaleMutationError(f"cannot reuse an earlier key to take over EC2 release for {cell_id!r}")
+
+                # Legacy records use the live fence as their launch identity.
+                # Save it atomically with the release fence before any RPC.
                 def begin_release(cur: FleetCellRecord) -> None:
                     cur.desired_state = "down"
                     cur.state = CapacityStatus.DRAINING
+                    cur.metadata.setdefault(_LAUNCH_OWNER, owner)
                     cur.metadata[_RELEASE_PENDING] = True
                     self._stamp(cur, context)
 

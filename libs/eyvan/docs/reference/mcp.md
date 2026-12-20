@@ -221,6 +221,11 @@ approval**. It refuses an unapproved proposal, even with a dashboard cookie.
 The generic API bridge cannot approve plans either. Use `stop_research_plan`
 to request a stop and check its state again before assuming jobs have ended.
 
+A manual retry must belong to the running plan's current round and still fit
+its budget. Another job may have used the failed attempt's released reservation.
+After the round closes, propose a new plan instead. Cost-capped research jobs
+and reviewed serving replicas require scheduler-validated lease prices.
+
 ## Preview a temporary team grant
 
 In team mode a fleet administrator can call `preview_policy_change` with
@@ -470,8 +475,10 @@ This changes queue order, not execution, preemption rights or capacity.
 Both tools use the selected organization and project. `queue_calendar` requires
 project read permission. Start with `{"offset":0,"limit":25}` (offset 0–1,000,000,
 limit 1–100). Follow `next_offset` until null, even after a short page. Check
-`as_of` and `enabled`: `reservations_enabled` defaults to false. Disabling new
-bookings does not remove existing holds.
+`as_of` and `enabled`: `reservations_enabled` defaults to false. To allow new
+bookings, the operator must set `EYVAN_RESERVATIONS_ENABLED=true` on the team
+server at startup, not in the MCP client. Disabling new bookings does not remove
+existing holds.
 
 `preview_reservation` requires a non-bootstrap team identity with fleet management
 permission. For example, adapt the IDs, generation and UTC times to a pending job:

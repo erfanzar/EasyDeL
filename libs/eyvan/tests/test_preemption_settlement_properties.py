@@ -64,7 +64,8 @@ async def _history(repository, losses: list[tuple[str, bool]], rate: int, held_h
         assert resumed.capacity_loss_count == counters["capacity"]
         assert resumed.failure_count == 0
         assert resumed.lease_id is None and resumed.lease_ids == () and resumed.remote_id is None
-        assert resumed.checkpoint_uri == checkpoint
+        # A loss before the next checkpoint must not erase the last recovery point.
+        assert resumed.checkpoint_uri == (checkpoint or workload.checkpoint_uri)
         assert settled.id == lease.id and settled.state is LeaseState.RELEASED
         assert settled.settled_at is not None and settled.settlement_reason == "preempted"
         assert rate * held_hours <= settled.settled_cost <= rate * (held_hours + 0.01)

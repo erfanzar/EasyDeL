@@ -224,6 +224,60 @@ describe("Inference operator authentication", () => {
     },
   );
 
+  it.each([false, true])("uses only same-origin OIDC cookies for both approvals (team plane=%s)", async (team) => {
+    const { client, request, auth } = setup();
+    Oidc.setTeamState(team, false);
+    const configured = vi.spyOn(Oidc, "isOidcConfigured").mockReturnValue(true);
+    const scope = { orgId: "lab", projectId: "training" };
+    const spec = {
+      expected_subject: "alice",
+      slug: "serve",
+      name: "Serve",
+      max_hourly_cost: 20,
+      engine_spec: { workflow_id: "wf", workflow_version: 2 },
+      capacity_policy: { fleet: "east", shape: "v6e-8", pods: 1 },
+      autoscale_policy: { min_replicas: 1, target_replicas: 1, max_replicas: 2 },
+    };
+    const change = {
+      expected_subject: "alice",
+      action: "pause" as const,
+      deployment_id: "dep",
+      revision: 2,
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    await client.approveInferenceDeployment(spec, scope);
+    await client.approveInferenceLifecycle(change, scope);
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      "/api/v1/inference/deployment-approvals",
+      "/api/v1/inference/lifecycle-approvals",
+    ]);
+    for (const [url, init] of request.mock.calls) {
+      expect(init).toMatchObject({
+        method: "POST",
+        credentials: "same-origin",
+        mode: "same-origin",
+        redirect: "error",
+      });
+      expect(Object.fromEntries(new Headers(init.headers))).toEqual({
+        accept: "application/json",
+        "content-type": "application/json",
+      });
+      expect(JSON.parse(String(init.body))).toEqual({
+        org_id: "lab",
+        project_id: "training",
+        ...(url.endsWith("/deployment-approvals") ? spec : change),
+      });
+    }
+    const remote = new EyvanApiClient("https://elsewhere.invalid/api/v1", false);
+    await expect(remote.approveInferenceDeployment(spec, scope)).rejects.toMatchObject({ status: 403 });
+    await expect(remote.approveInferenceLifecycle(change, scope)).rejects.toMatchObject({ status: 403 });
+    configured.mockReturnValue(false);
+    await expect(client.approveInferenceDeployment(spec, scope)).rejects.toMatchObject({ status: 403 });
+    await expect(client.approveInferenceLifecycle(change, scope)).rejects.toMatchObject({ status: 403 });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(auth).not.toHaveBeenCalled();
+  });
+
   it("never falls back to local credentials on team session loss or a cross-origin API", async () => {
     const { client, request, auth } = setup();
     Oidc.setTeamState(true, true);

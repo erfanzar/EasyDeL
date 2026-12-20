@@ -474,7 +474,14 @@ class GcloudTpuProvider(GcloudCapacityProvider):
             lambda out: decode_gcloud_object(out, resource=f"TPU node {node_id!r}"),
         )
 
-    def create(self, spec: QueuedResourceSpec, *, qr_id: str, recorded_qr_id: str | None = None) -> QueuedResource:
+    def create(
+        self,
+        spec: QueuedResourceSpec,
+        *,
+        qr_id: str,
+        recorded_qr_id: str | None = None,
+        before_create: tp.Callable[[], None] | None = None,
+    ) -> QueuedResource:
         if recorded_qr_id is not None and recorded_qr_id != qr_id:
             raise GcloudError(f"queued resource {qr_id!r} does not match the recorded resource")
 
@@ -494,7 +501,10 @@ class GcloudTpuProvider(GcloudCapacityProvider):
         return self._idempotent_create(
             describe_validated,
             lambda: run_with_startup_script(
-                self._run, lambda p: spec.create_args(qr_id=qr_id, startup_script_path=p), spec.startup_script
+                self._run,
+                lambda p: spec.create_args(qr_id=qr_id, startup_script_path=p),
+                spec.startup_script,
+                before_run=before_create,
             ),
             f"queued resource {qr_id!r}",
             f"could not create {qr_id}",
@@ -722,7 +732,9 @@ class GcloudTpuProvider(GcloudCapacityProvider):
             **{k: v for k, v in norm.items() if k not in {"scopes", "tags", "metadata"}},
         )
 
-    def ensure(self, record: FleetCellRecord) -> ProviderObservation:
+    def ensure(
+        self, record: FleetCellRecord, *, before_create: tp.Callable[[], None] | None = None
+    ) -> ProviderObservation:
         if record.desired_state != "up":
             return ProviderObservation(CapacityStatus.DOWN, "desired state is down")
         try:
@@ -743,7 +755,7 @@ class GcloudTpuProvider(GcloudCapacityProvider):
             ):
                 raise GcloudError(f"TPU node {spec.node_id or spec.name!r} exists without its owned queued resource")
             return self._queued_resource_observation(
-                self.create(spec, qr_id=qr_id, recorded_qr_id=record.qr_id), created=True
+                self.create(spec, qr_id=qr_id, recorded_qr_id=record.qr_id, before_create=before_create), created=True
             )
         if qr.terminal:
             return self._queued_resource_observation(qr)

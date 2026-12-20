@@ -7,8 +7,13 @@
 
 from __future__ import annotations
 
+import json
+import logging
+
 import pytest
 
+from eyvan.capacity.audit import CapacityLifecycleEvent, CapacityLifecycleLogger
+from eyvan.records import CellRecord, ResourceVector
 from eyvan.server.service.provider_diagnostics import safe_provider_diagnostic
 
 
@@ -61,3 +66,27 @@ def test_an_unreachable_agent_is_not_reported_as_a_provider_rejection() -> None:
     raw = "the cell agent could not be reached: [Errno 61] Connection refused"
 
     assert safe_provider_diagnostic(raw) == raw
+
+
+def test_capacity_audit_redacts_reason_before_log_and_jsonl(tmp_path, caplog) -> None:
+    sink = tmp_path / "capacity.jsonl"
+    audit = CapacityLifecycleLogger(logging.getLogger("eyvan.test.audit"), sink_path=str(sink))
+    cell = CellRecord(
+        id="cell-a",
+        provider="gcp",
+        provider_project="gcp-project-a",
+        region="us-central2",
+        zone="us-central2-b",
+        capacity=ResourceVector(tpu=8),
+        allocatable=ResourceVector(tpu=8),
+        accelerator_type="v5p-8",
+    )
+    reason = "eyvs1.synthetic.capability Authorization: Bearer synthetic-review-canary"
+    try:
+        audit.event(CapacityLifecycleEvent.UNHEALTHY, cell, reason=reason)
+    finally:
+        audit.close()
+    record = json.loads(sink.read_text(encoding="utf-8"))
+    assert record["reason"] == "<redacted secret> Authorization: Bearer <redacted>"
+    for text in (record["message"], caplog.text):
+        assert record["reason"] in text and "synthetic" not in text

@@ -51,6 +51,16 @@ def accelerator_unit_price(
     return None
 
 
+def has_capacity_price(cell: CellRecord) -> bool:
+    """CPU rates cover CPU-only supply, never a missing accelerator rate."""
+    capacity = cell.capacity
+    if capacity.tpu or capacity.gpu:
+        return (not capacity.tpu or cell.unit_prices.get("tpu", 0) > 0) and (
+            not capacity.gpu or cell.unit_prices.get("gpu", 0) > 0
+        )
+    return capacity.cpu > 0 and cell.unit_prices.get("cpu", 0) > 0
+
+
 def _price_key(record: CapacityPoolRecord | CellRecord) -> PriceKey:
     assert record.accelerator_type is not None
     return PriceKey(

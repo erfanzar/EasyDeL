@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { ApiError, type EyvanApiClient } from "../api/client";
 import { RegionPanel } from "../components/ui";
 import type { LocalGrant, LocalGrantSpec, TeamUser } from "../types";
@@ -145,6 +145,8 @@ function Summary({ spec: s }: { spec: LocalGrantSpec }) {
 }
 export function LocalGrants({ users, ...props }: Props & { users: TeamUser[] }) {
   const [subject, setSubject] = useState("");
+  // A cancelled review or subject switch does not resolve a lost write receipt.
+  const attempts = useRef(new Map<string, PendingWrite>());
   return (
     <RegionPanel
       title="Temporary local grants"
@@ -160,19 +162,26 @@ export function LocalGrants({ users, ...props }: Props & { users: TeamUser[] }) 
           ))}
         </select>
       </label>
-      {users.some((u) => u.subject === subject) && <GrantEditor key={subject} {...props} subject={subject} />}
+      {users.some((u) => u.subject === subject) && (
+        <GrantEditor key={subject} {...props} subject={subject} attempts={attempts} />
+      )}
     </RegionPanel>
   );
 }
 
-function GrantEditor({ api, org, project, subject }: Props & { subject: string }) {
+function GrantEditor({
+  api,
+  org,
+  project,
+  subject,
+  attempts,
+}: Props & { subject: string; attempts: RefObject<Map<string, PendingWrite>> }) {
   const [snapshot, setSnapshot] = useState<{ admin: string; grants: LocalGrant[] }>();
   const [review, setReview] = useState<Review>();
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const pending = useRef<AbortController | null>(null);
-  const attempted = useRef<PendingWrite | null>(null);
   const draftVersion = useRef(0);
   useEffect(() => {
     if (!review || !("spec" in review)) return;
@@ -188,7 +197,6 @@ function GrantEditor({ api, org, project, subject }: Props & { subject: string }
   useEffect(() => {
     const ctrl = new AbortController();
     const { signal } = ctrl;
-    attempted.current = null;
     setSnapshot(undefined);
     setReview(undefined);
     setError("");
@@ -251,12 +259,14 @@ function GrantEditor({ api, org, project, subject }: Props & { subject: string }
           setReview(undefined);
           throw new ReviewError("Preview is stale or vetoed. Review the grant again.");
         }
-        attempted.current = reviewedWrite(
-          attempted.current,
+        const write = reviewedWrite(
+          attempts.current,
           admin,
+          subject,
           "spec" in review ? review.spec : [review.grant.id, review.grant.revision],
         );
-        const { key } = attempted.current;
+        attempts.current.set(write.intent, write);
+        const { key } = write;
         const result =
           "spec" in review
             ? await api.issue(review.spec, admin, key, signal)
@@ -270,7 +280,7 @@ function GrantEditor({ api, org, project, subject }: Props & { subject: string }
         )
           throw new ReviewError("Could not confirm the grant change.");
         setReview(undefined);
-        attempted.current = null;
+        attempts.current.delete(write.intent);
         setNotice(`Grant ${grant.id} ${"spec" in review ? "issued" : "revoked"}${replayed ? " (replayed)" : ""}.`);
         setSnapshot({ admin, grants: [grant, ...snapshot.grants.filter((g) => g.id !== grant.id)] });
       }

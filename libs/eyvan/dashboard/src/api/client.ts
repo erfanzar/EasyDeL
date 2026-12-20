@@ -111,6 +111,10 @@ type RawEvent = Record<"id" | "timestamp" | "actor" | "entity_type" | "entity_id
 type RawLogRecord = { message: string; stream?: string; timestamp?: string | null; rank?: number };
 export type WorkloadFilters = { search?: string; status?: string; priority?: string };
 
+// Approval requires an interactive cookie even on planes that allow local credentials.
+const inferenceApprovalAuth = (): CookieAuth =>
+  isOidcConfigured() && !isTeamSession() ? { oidcCookieOnly: true } : { teamCookieOnly: true };
+
 const enc = encodeURIComponent;
 const fill = (tpl: string, ...a: (string | number)[]) =>
   a.reduce<string>((s, v) => s.replace("{}", () => enc(String(v))), tpl);
@@ -1947,7 +1951,7 @@ export class EyvanApiClient {
       this.scopedSend<T.InferenceApprovalReceipt>("POST", "/inference/deployment-approvals", spec, s, {
         signal: sig,
         timeoutMs: TO.track,
-        teamCookieOnly: true,
+        ...inferenceApprovalAuth(),
       }),
     );
   approveInferenceLifecycle = (change: T.InferenceLifecycleRequest, s: AuthScope, sig?: Sig) =>
@@ -1955,7 +1959,7 @@ export class EyvanApiClient {
       this.scopedSend<T.InferenceLifecycleReceipt>("POST", "/inference/lifecycle-approvals", change, s, {
         signal: sig,
         timeoutMs: TO.track,
-        teamCookieOnly: true,
+        ...inferenceApprovalAuth(),
       }),
     );
   createInferenceDeployment = (i: T.InferenceDeploymentCreateRequest, s = this.cur, sig?: Sig) =>

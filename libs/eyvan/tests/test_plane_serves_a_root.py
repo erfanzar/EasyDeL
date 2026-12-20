@@ -23,17 +23,21 @@ from pathlib import Path
 from eyvan.server.api import app as app_module
 
 
-def test_a_checkout_serves_the_dashboard_beside_the_package(monkeypatch) -> None:
+def test_a_checkout_serves_the_dashboard_beside_the_package(monkeypatch, tmp_path) -> None:
     """The bundle sits next to the package in a source tree; a head sets a
     variable to find its own. Without this fallback the development plane is the
     only one of the three that answers its own printed URL with a 404."""
 
     monkeypatch.delenv("EYVAN_DASHBOARD_DIR", raising=False)
+    monkeypatch.setattr(app_module, "__file__", str(tmp_path / "eyvan/server/api/app.py"))
+    dist = tmp_path / "dashboard/dist"
+    dist.mkdir(parents=True)
+    assert app_module.dashboard_bundle() is None
+    (dist / "index.html").write_text("<title>Dashboard</title>")
 
     bundle = app_module.dashboard_bundle()
 
-    assert bundle is not None, "this checkout has dashboard/dist built"
-    assert bundle.name == "dist"
+    assert bundle == dist
     assert (bundle / "index.html").is_file()
 
 

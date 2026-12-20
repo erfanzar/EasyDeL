@@ -1331,7 +1331,12 @@ mod tests {
             spec.insert("environment".into(), source_env);
             let source = exec.submit(spec, ctx(key, 1, "token")).await.unwrap();
             let hook = exec
-                .checkpoint(&source, ":", output, ctx(&format!("hook-{key}"), 1, "token"))
+                .checkpoint(
+                    &source,
+                    ":",
+                    output,
+                    ctx(&format!("hook-{key}"), 1, "token"),
+                )
                 .await
                 .unwrap();
             let env = record_env_map(&exec.store.read_record_locked(&hook).unwrap().unwrap());

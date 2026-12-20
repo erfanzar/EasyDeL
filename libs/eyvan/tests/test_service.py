@@ -1430,13 +1430,6 @@ async def test_lease_commit_clears_autoscale_request_ownership() -> None:
     project_operator = _principal(Role.PROJECT_OPERATOR)
     pool = _capacity_pool()
     await service.upsert_capacity_pool(fleet_admin, pool, idempotency_key="pool-v1")
-    cell, _ = await service.upsert_cell(
-        fleet_admin,
-        pool.make_cell("autoscale-owned-cell", autoscale_request_workload_id="wl-pending"),
-        idempotency_key="cell-v1",
-    )
-    async with repository.transaction() as transaction:
-        await transaction.put_cell(cell.model_copy(update={"state": CellState.READY}))
     workload, _ = await service.submit_workload(
         project_operator,
         org_id="acme",
@@ -1444,10 +1437,14 @@ async def test_lease_commit_clears_autoscale_request_ownership() -> None:
         spec=_spec(),
         idempotency_key="workload-v1",
     )
+    cell, _ = await service.upsert_cell(
+        fleet_admin,
+        pool.make_cell("autoscale-owned-cell", autoscale_request_workload_id=workload.id),
+        idempotency_key="cell-v1",
+    )
+    assert cell.autoscale_request_workload_id == workload.id
     async with repository.transaction() as transaction:
-        stored = await transaction.get_cell(cell.id)
-        assert stored is not None
-        await transaction.put_cell(stored.model_copy(update={"autoscale_request_workload_id": workload.id}))
+        await transaction.put_cell(cell.model_copy(update={"state": CellState.READY}))
         await transaction.put_workload(
             workload.model_copy(
                 update={

@@ -493,6 +493,23 @@ def _assert_launch_run(client, receipt, expected):
             assert row["tracker_metrics"]["eval/aime25/avg_at_k"] == 0.75
 
 
+def test_bridge_cannot_bypass_evaluation_projection_through_launches(tmp_path):
+    root = LocalTrackingStore(tmp_path / "runs")
+    client, _, index = _build_env(tmp_path, tracker_store=root, ref_resolver=lambda repo, ref: SHA_MAIN)
+    receipt = _start(client)
+    wid = receipt["workload_id"]
+    marker = "producer-private-marker"
+    _record_scores(tmp_path, index, wid, summary=True, score=marker)
+    curated = _tool(client, "get_evaluation", {"workload_id": wid})
+    assert curated["tracker_run_id"] == "eval-run" and marker not in str(curated)
+    workflow = f"/api/v1/workflows/{receipt['workflow_id']}"
+    for path in ("/api/v1/evaluations", f"/api/v1/evaluations/{wid}", workflow, f"{workflow}/launches"):
+        response = client.get(path, params=SCOPE, headers=_auth("bob"))
+        assert response.status_code == 200 and marker in response.text, path
+        denied = _tool(client, "eyvan_api_get", {"path": path, "query": SCOPE}, error=403)
+        assert marker not in str(denied)
+
+
 def test_reused_run_never_promotes_old_summary_or_sparse_metrics(tmp_path):
     root = LocalTrackingStore(tmp_path / "runs")
     client, service, index = _build_env(tmp_path, tracker_store=root, ref_resolver=lambda repo, ref: SHA_MAIN)

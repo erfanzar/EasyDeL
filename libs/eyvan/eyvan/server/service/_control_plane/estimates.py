@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from eyvan.server.service._control_plane import shared as s
+from eyvan.server.service.pricing_resolver import has_capacity_price
 
 _CROSS_ZONE_IGNORED_LABELS = frozenset(
     {
@@ -65,7 +66,7 @@ class EstimatesMixin:
             if any(template.labels.get(k) != v for k, v in labels.items()):
                 continue
             hourly = s.costing.cost_for_hours(template.hourly_cost(), spec.cell_group_count)
-            priced = s.accelerator_unit_price(pool.unit_prices, capacity=pool.capacity) is not None
+            priced = has_capacity_price(template)
             if not priced:
                 unpriced.append(pool.id)
             candidates.append(
@@ -105,7 +106,10 @@ class EstimatesMixin:
             (spec.required_executor is not None and pool.executor != spec.required_executor)
             or (spec.worker_count > 1 and not pool.hosts_multi_worker_cells)
             or (spec.accelerator_type and pool.accelerator_type != spec.accelerator_type)
-            or spec.capacity_class is not pool.capacity_class
+            or pool.capacity_class not in spec.capacity_class_portfolio
+            or (spec.allowed_accelerator_types and pool.accelerator_type not in spec.allowed_accelerator_types)
+            or (spec.allowed_regions and pool.region not in spec.allowed_regions)
+            or (spec.allowed_zones and pool.zone not in spec.allowed_zones)
             or (spec.provider and pool.provider != spec.provider)
         ):
             return False

@@ -85,7 +85,10 @@ function setup(admin = true) {
     if (url !== path && url !== path + "/g1/revoke") throw Error(url);
     writes.push(init);
     if (state.fail) throw Error("offline");
-    return Response.json({ grant: url === path ? grant : { ...grant, revoked_at: spec.starts_at }, replayed: true });
+    return Response.json({
+      grant: url === path ? { ...grant, id: "g2" } : { ...grant, revoked_at: spec.starts_at },
+      replayed: true,
+    });
   });
   render(<UsersPage client={client} canAdminister={admin} defaultOrg="lab" defaultProject="train" />);
   return { state, previews, writes, calls };
@@ -190,6 +193,43 @@ it("keeps a lost issue receipt across a fresh review of the same grant", async (
   } finally {
     clock.mockRestore();
   }
+});
+it("keeps an uncertain issue key through cancel and a confirmed revoke until issuance is confirmed", async () => {
+  const { state, writes } = setup();
+  await fill();
+  await click("Review grant");
+  state.fail = true;
+  await click("Issue grant");
+  await screen.findByRole("alert");
+  await click("Cancel");
+  state.fail = false;
+  await click("Revoke g1");
+  await click("Confirm revoke");
+  await screen.findByText(/Grant g1 revoked/);
+  await click("Review grant");
+  await click("Issue grant");
+  await screen.findByText(/Grant g2 issued/);
+  checkRetry([writes[0], writes[2]]);
+  await click("Review grant");
+  await click("Issue grant");
+  await screen.findByText(/Grant g2 issued/);
+  const keys = writes.map((w) => new Headers(w.headers).get("Idempotency-Key"));
+  expect(new Set(keys).size).toBe(3);
+});
+it("keeps uncertain writes separate by admin when reselecting a grant subject", async () => {
+  const { state, writes } = setup();
+  state.fail = true;
+  for (const actor of ["root", "bob", "root"]) {
+    state.actor = actor;
+    await fill();
+    await click("Review grant");
+    await click("Issue grant");
+    await screen.findByRole("alert");
+    change("Grant subject", "");
+  }
+  checkRetry([writes[0], writes[2]]);
+  const keys = writes.map((w) => new Headers(w.headers).get("Idempotency-Key"));
+  expect(keys[1]).not.toBe(keys[0]);
 });
 it("hides grants from non-admins", async () => {
   const { calls } = setup(false);

@@ -730,7 +730,9 @@ class GcloudComputeProvider(GcloudCapacityProvider):
                     "expected Spot ('SPOT', 'DELETE', 'TERMINATE')"
                 )
 
-    def create(self, spec: ComputeInstanceSpec) -> ComputeInstance:
+    def create(
+        self, spec: ComputeInstanceSpec, *, before_create: tp.Callable[[], None] | None = None
+    ) -> ComputeInstance:
         def describe_validated() -> ComputeInstance | None:
             if (found := self.describe(spec.name, project=spec.project, zone=spec.zone)) is not None:
                 self._validate_instance(found, spec)
@@ -739,7 +741,10 @@ class GcloudComputeProvider(GcloudCapacityProvider):
         return self._idempotent_create(
             describe_validated,
             lambda: run_with_startup_script(
-                self._run, lambda p: spec.create_args(startup_script_path=p), spec.startup_script
+                self._run,
+                lambda p: spec.create_args(startup_script_path=p),
+                spec.startup_script,
+                before_run=before_create,
             ),
             f"Compute instance {spec.name!r}",
             f"could not create Compute instance {spec.name}",
@@ -811,7 +816,9 @@ class GcloudComputeProvider(GcloudCapacityProvider):
             **{k: v for k, v in norm.items() if k not in {"bootstrap_egress", "scopes", "tags", "metadata"}},
         )
 
-    def ensure(self, record: FleetCellRecord) -> ProviderObservation:
+    def ensure(
+        self, record: FleetCellRecord, *, before_create: tp.Callable[[], None] | None = None
+    ) -> ProviderObservation:
         if record.desired_state != "up":
             return ProviderObservation(CapacityStatus.DOWN, "desired state is down")
         try:
@@ -827,7 +834,8 @@ class GcloudComputeProvider(GcloudCapacityProvider):
                     if cause is None
                     else ProviderObservation(CapacityStatus.NEEDS_RECREATE, cause[0], failure_code=cause[1])
                 )
-            return ProviderObservation(CapacityStatus.WAITING, f"Compute instance created ({self.create(spec).status})")
+            created = self.create(spec, before_create=before_create)
+            return ProviderObservation(CapacityStatus.WAITING, f"Compute instance created ({created.status})")
         self._validate_instance(instance, spec)
         head_ip = self._head_ip(instance, endpoint_mode=endpoint_mode)
         st = instance.status

@@ -358,6 +358,7 @@ class FleetsMixin:
         project_id: str,
         accelerator_type: str | None = None,
         capacity_class: s.rec.CapacityClass | None = None,
+        legacy_only: bool = False,
     ) -> list[s.rec.CapacityPoolRecord]:
         """Return enabled pools a caller may submit to, optionally filtered by shape."""
         self._auth(principal, s.Permission.SUBMIT, org_id, project_id)
@@ -368,6 +369,7 @@ class FleetsMixin:
             for p in pools
             if p.enabled
             and p.max_cells > 0
+            and (not legacy_only or not automatic(p))
             and (accelerator_type is None or p.accelerator_type == accelerator_type)
             and (capacity_class is None or p.capacity_class == capacity_class)
         ]
@@ -588,7 +590,13 @@ class FleetsMixin:
                     await tx.put_cell(stored)
             else:
                 stored = cell.model_copy(
-                    update={"state": target, "generation": cell.generation + int(bump_generation), "updated_at": now}
+                    update={
+                        "state": target,
+                        "generation": cell.generation + int(bump_generation),
+                        # Only release the request when its apply can no longer run.
+                        "autoscale_request_workload_id": None,
+                        "updated_at": now,
+                    }
                 )
                 await tx.put_cell(stored)
                 okey = f"{operation}:{stored.id}:{stored.generation}"

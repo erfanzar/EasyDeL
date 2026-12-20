@@ -8,12 +8,14 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from test_controller import FakeAgent
 from test_governance_auto_reclaim import ADMIN, BOB, _tpu_pool, _tpu_spec
 
 from eyvan import records as rec
 from eyvan.domain import InfeasibilityCode
 from eyvan.server.api.mcp_routes import McpScope
 from eyvan.server.api.mcp_workloads import preflight_workload
+from eyvan.server.controller import EyvanController
 from eyvan.server.persistence import InMemoryRepository
 from eyvan.server.persistence.memory import InMemorySession
 from eyvan.server.service import ControlPlaneService
@@ -168,6 +170,37 @@ async def test_expiry_blocks_queued_and_stale_commit_without_mutating_owner(plan
     assert await plane.get_workload(ADMIN, job.id) == job
     with pytest.raises((ConflictError, InputError)):
         await _submit(plane, _spec("after", priority, units))
+
+
+@pytest.mark.parametrize("timing", ["valid", "queued", "reconcile", "before_rpc"])
+async def test_grant_must_still_authorize_manual_pool_at_provider_dispatch(plane, monkeypatch, timing):
+    owner = await _submit(plane, _spec())
+    assert owner.resolved_pool_id is None
+    cold = POOL.make_cell("train-1", autoscale_request_workload_id=owner.id)
+    await plane.upsert_cell(ADMIN, cold, idempotency_key="launch")
+    agent = FakeAgent()
+    controller = EyvanController(plane.repository, plane, agent_factory=lambda _: agent)
+    if timing == "before_rpc":
+        requesting = controller._mark_capacity_apply_requesting
+
+        async def expire_before_rpc(cmd, cell):
+            current = await requesting(cmd, cell)
+            monkeypatch.setattr(shared, "utcnow", lambda: END)
+            await controller.reconcile_capacity_pools_once()
+            return current
+
+        monkeypatch.setattr(controller, "_mark_capacity_apply_requesting", expire_before_rpc)
+    elif timing != "valid":
+        monkeypatch.setattr(shared, "utcnow", lambda: END)
+        if timing == "reconcile":
+            await controller.reconcile_capacity_pools_once()
+            async with plane.repository.transaction() as tx:
+                current = await tx.get_cell(cold.id)
+                assert current.state is rec.CellState.DRAINING
+                assert current.autoscale_request_workload_id is None
+    await controller.dispatch_outbox_once()
+    await controller.close()
+    assert len(agent.capacity_requests) == int(timing == "valid")
 
 
 async def test_revocation_and_scope_drift_do_not_retain_priority(plane):

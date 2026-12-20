@@ -332,11 +332,12 @@ class _ControllerFleets:
             await self._record_infeasibilities(result)
         return result
 
-    async def _release_inactive_autoscale_request_ownership(self, cells: list[_Cell]) -> list[_Cell]:
-        """Clear autoscale cell reservations whose owning workload is no longer waiting or admissible."""
+    async def _release_inactive_autoscale_request_ownership(self, cells: list[_Cell]) -> tuple[list[_Cell], set[str]]:
+        """Release usable supply and identify unstarted requests that must drain instead."""
 
+        superseded: set[str] = set()
         if not (candidates := tuple(c for c in cells if c.autoscale_request_workload_id is not None)):
-            return cells
+            return cells, superseded
         released_by_id: dict[str, _Cell] = {}
         async with self.repository.transaction() as tx:
             refused_owners = set()
@@ -383,9 +384,11 @@ class _ControllerFleets:
                 still_valid = owner is not None and owner.state in _WAITING_FOR_CAPACITY
                 if still_valid and (owner_id not in refused_owners or cur.id in leased_ids):
                     continue
-                if cur.state is _CS.REGISTERING and owner is not None and owner.resolved_pool_id is not None:
-                    # Keep the review fence through dispatch and recovery. Clearing it
-                    # would turn a cancelled job on a manual pool into a warm launch.
+                if cur.state is _CS.REGISTERING and cur.provider_phase in (None, CapacityStatus.REQUESTING):
+                    # Preserve ownership until drain fences the apply. A request
+                    # between RPC checks is still owned by the dispatcher.
+                    if cur.provider_phase is None:
+                        superseded.add(cur.id)
                     continue
                 released = cur.model_copy(update={"autoscale_request_workload_id": None, "updated_at": utcnow()})
                 await tx.put_cell(released)
@@ -395,7 +398,7 @@ class _ControllerFleets:
                     released.id,
                     owner_id,
                 )
-        return [released_by_id.get(c.id, c) for c in cells]
+        return [released_by_id.get(c.id, c) for c in cells], superseded
 
     def _cluster_capacity(self) -> ClusterCapacityPass:
         if (existing := getattr(self, "_cluster_capacity_pass", None)) is None:
@@ -451,10 +454,10 @@ class _ControllerFleets:
         workloads = snap["demand_workloads"]
         calendar = snap["policy_context"].get("calendar")
         held = set(calendar.held) if calendar is not None else set()
-        cells = await self._release_inactive_autoscale_request_ownership(snap["cells"])
+        cells, superseded = await self._release_inactive_autoscale_request_ownership(snap["cells"])
         # An unstarted automatic request cannot acquire without its original owner.
         # Drain it even if the planner counts it toward a replacement job's demand.
-        superseded = {
+        superseded |= {
             c.id
             for c in cells
             if c.state is _CS.REGISTERING
@@ -827,7 +830,7 @@ class _ControllerFleets:
             raise _sup.CapacityApplySuperseded(f"cell {cell.id!r} belongs to disabled fleet {pool.fleet_name!r}")
         if not _cp.cell_matches_pool(cell, pool):
             raise _sup.CapacityApplySuperseded(f"cell {cell.id!r} no longer matches pool {pool.id!r}'s active template")
-        if automatic(pool) or (owner is not None and owner.resolved_pool_id is not None):
+        if automatic(pool) or cell.autoscale_request_workload_id is not None:
             try:
                 await self.service._require_reviewed_acquisition(tx, cell, owner)
             except (ConflictError, InputError) as exc:

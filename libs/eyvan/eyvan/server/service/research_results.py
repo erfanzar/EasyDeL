@@ -14,7 +14,7 @@ from datetime import datetime
 from eyvan import records as rec
 from eyvan.domain import costing
 from eyvan.server.service._research_helpers import ObservedResearchWorkload
-from eyvan.server.service.research_losses import incomplete_objective_loss, within_loss_grace
+from eyvan.server.service.research_losses import incomplete_objective_loss, within_loss_grace, without_stale_evidence
 
 
 def _successful_trials(
@@ -38,15 +38,16 @@ def round_scores(
     reports: Mapping[str, Sequence[rec.UserProgressReport]],
 ) -> tuple[rec.ResearchScore, ...]:
     """Freeze a successful trial once; never promote an older attempt or a failed run."""
+    plan = without_stale_evidence(plan, {wid: seen.workload for wid, seen in observed.items()})
     scores = {score.job_index: score for score in plan.scores if math.isfinite(score.value)}
     metric = plan.objective.metric if plan.objective else "loss"
     for index, item, workload in _successful_trials(plan, submissions, observed):
-        if index in scores and scores[index].attempt == workload.attempt:
+        if index in scores:
             continue
-        scores.pop(index, None)
         if (
             metric == "loss"
             and item.loss is not None
+            and item.loss.attempt == workload.attempt
             and not incomplete_objective_loss(plan, item.loss)
             and item.loss.final is not None
             and math.isfinite(item.loss.final)

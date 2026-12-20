@@ -36,6 +36,7 @@ from eyvan.identity.inference_keys import (
 from eyvan.server.service._control_plane.shared import InputError, build_audit_event
 from eyvan.server.service._workflow_helpers import validate_secret_mounts_policy
 from eyvan.server.service.authz import Authorizer
+from eyvan.server.service.scheduling import automatic
 
 INFERENCE_DEPLOYMENT_ID_META = "eyvan.inference/deployment_id"
 INFERENCE_REVISION_META = "eyvan.inference/revision"
@@ -405,6 +406,9 @@ def serving_pools(
             p
             for p in pools
             if p.enabled
+            # Replica children have no automatic-capacity admission. Filter before
+            # diversifying so private supply cannot consume a race slot.
+            and not automatic(p)
             and p.owner_org_id in (None, org_id)
             and (not policy.fleet or p.fleet_name == policy.fleet)
             and p.accelerator_type == policy.shape

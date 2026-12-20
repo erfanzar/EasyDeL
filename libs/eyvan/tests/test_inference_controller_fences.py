@@ -17,7 +17,7 @@ from test_inference_controller import T0, _make_env, _mark_workload_serving, _sp
 from eyvan import records as rec
 from eyvan.domain.inference_telemetry import ReplicaTelemetrySample
 from eyvan.server.controller import InferenceTelemetryScrapeResult
-from eyvan.server.service.errors import NotFoundError
+from eyvan.server.service.errors import ConflictError, NotFoundError
 
 pytestmark = pytest.mark.fast
 
@@ -400,6 +400,33 @@ async def test_replacement_rechecks_predecessor_after_claim(monkeypatch: pytest.
         assert len(await tx.list_child_workloads(dep.coordinator_workload_id)) == 1
         assert len(await tx.list_inference_replicas(dep.id)) == 1
         assert not await tx.list_inference_decisions(dep.id)
+
+
+async def test_reviewed_placement_waits_for_requeue_observation_and_reprices_new_generation() -> None:
+    controller, service, repo, _, _, dep = await _make_env(target_replicas=1, max_replicas=2)
+    pool = _spot_pool().model_copy(update={"unit_prices": {"tpu": 2.0}})
+    dep = dep.model_copy(update={"reviewed_hourly_limit": 32.0})
+    async with repo.transaction() as tx:
+        await tx.put_inference_deployment(dep)
+        await tx.put_capacity_pool(pool)
+    rep = await service.spawn_inference_replica(dep.id)
+    cell = pool.make_cell("retry", autoscale_request_workload_id=rep.replica_id)
+    async with repo.transaction() as tx:
+        child = await tx.get_workload(rep.replica_id)
+        retry = service._build_requeued_workload(child, now=T0)
+        await tx.put_workload(retry)
+        with pytest.raises(ConflictError):
+            await service._require_reviewed_serving_placement(tx, retry, [cell])
+    assert await controller.observe_inference_interruptions_once(now=T0) == 1
+    async with repo.transaction() as tx:
+        await service._require_reviewed_serving_placement(tx, retry, [cell])
+        for prices, reason in (({"tpu": 3.0}, "hourly ceiling"), ({"cpu": 0.01}, "priced Spot")):
+            changed = cell.model_copy(update={"unit_prices": prices})
+            with pytest.raises(ConflictError, match=reason):
+                await service._require_reviewed_serving_placement(tx, retry, [changed])
+        await tx.put_inference_deployment(dep.model_copy(update={"revision": dep.revision + 1}))
+        with pytest.raises(ConflictError):
+            await service._require_reviewed_serving_placement(tx, retry, [cell])
 
 
 async def test_stale_cancellation_does_not_retire_new_workload_generation() -> None:

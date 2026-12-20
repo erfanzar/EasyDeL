@@ -472,6 +472,7 @@ def _resolve_fleet_from_tpu(context: ExecutionContext[tp.Any], tpu: AcceleratorC
         project_id=context.project_id,
         accelerator_type=tpu.type,
         capacity_class=tpu.capacity_class if explicit else None,
+        **({"legacy_only": True} if isinstance(tpu, TpuConfig) else {}),
     )
     if not explicit:
         cap_cls = _attr("CapacityClass")

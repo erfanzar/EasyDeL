@@ -72,8 +72,8 @@ class GovernanceMixin:
         tx: _sh.RepositorySession,
         wl: _sh.WorkloadRecord,
         cells: _sh.tp.Sequence[_sh.CellRecord] = (),
-    ) -> None:
-        """Recheck a planned action against the actual owner, queue, and landed shape under lock."""
+    ) -> bool:
+        """Recheck the landed shape under lock and report whether lease charges need validation."""
         if self.governance_enabled:
             await self._require_registered_scope(tx, wl.org_id, wl.project_id)
         policy = await tx.get_policy(wl.org_id, wl.project_id)
@@ -92,6 +92,13 @@ class GovernanceMixin:
                     policy = view.resolve(user, wl.org_id, wl.project_id, wl.spec, cells=cells).policy(policy)
         if policy is not None:
             self._validate_workload_policy(wl.spec, policy)
+        # A queued acquisition and a lease both commit spend. Template pins
+        # alone do not cover changes to the price of the actual cells.
+        if cells and wl.state is _WS.PENDING:
+            serving = await self._require_reviewed_serving_placement(tx, wl, cells)
+            research = await self._require_research_placement(tx, wl, cells)
+            return serving or research
+        return False
 
     @staticmethod
     async def _team_tier_in(tx: _sh.RepositorySession, user: UserRecord) -> TeamTier:

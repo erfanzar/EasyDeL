@@ -341,8 +341,12 @@ Project `READ` permission is required. `--json` preserves the public page,
 including `as_of`, `enabled`, `items` and `next_offset`, without private reasons.
 Pass the returned offset to `--offset` until null; a size cap can shorten pages.
 
-In team mode, `reservations_enabled` defaults to false. It gates **new bookings**,
-not calendar reads, previews or enforcement of existing reservations. A human
+In team mode, `reservations_enabled` defaults to false. To allow **new bookings**,
+set `EYVAN_RESERVATIONS_ENABLED=true` in the server environment before startup,
+for example `EYVAN_RESERVATIONS_ENABLED=true eyvan-server --team`. The server
+accepts `1`, `true`, `yes` or `on` (case-insensitive). Restart with the variable
+unset or set to `false` to stop new bookings. Calendar reads, previews and
+enforcement of existing reservations continue either way. A human
 team identity with `MANAGE_FLEET` can check a proposal via
 `POST /api/v1/team/reservations/preview` with `org_id`, `project_id` and the
 [preview fields](mcp.md#inspect-whole-cell-reservations-j03). A preview does

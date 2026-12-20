@@ -46,15 +46,37 @@ def incomplete_objective_loss(plan: ResearchPlanRecord, loss: ResearchLoss) -> b
     )
 
 
-def without_partial_losses(plan: ResearchPlanRecord) -> ResearchPlanRecord:
-    """Treat premature log finals from older runners as missing, not frozen scores."""
-    partial = {item.job_index for item in plan.submitted if item.loss and incomplete_objective_loss(plan, item.loss)}
-    if not partial:
+def without_stale_evidence(
+    plan: ResearchPlanRecord, workloads: tp.Mapping[str, WorkloadRecord | None] | None = None
+) -> ResearchPlanRecord:
+    """Discard partial finals and evidence not attributable to the observed attempt."""
+    stale = set()
+    successful = {}
+    finals = {}
+    for item in plan.submitted:
+        workload = workloads.get(item.workload_id or "") if workloads is not None else None
+        if workload is not None and workload.state is WorkloadState.SUCCEEDED:
+            successful[item.job_index] = workload.attempt
+        loss = item.loss
+        if loss is None:
+            continue
+        if incomplete_objective_loss(plan, loss) or (
+            workloads is not None and (workload is None or loss.attempt != workload.attempt)
+        ):
+            stale.add(item.job_index)
+        else:
+            finals[item.job_index] = loss.final
+    scores = tuple(
+        s
+        for s in plan.scores
+        if (workloads is None or successful.get(s.job_index) == s.attempt)
+        and (s.source != "training_log" or finals.get(s.job_index) == s.value)
+    )
+    if not stale and scores == plan.scores:
         return plan
     submitted = tuple(
-        item.model_copy(update={"loss": None}) if item.job_index in partial else item for item in plan.submitted
+        item.model_copy(update={"loss": None}) if item.job_index in stale else item for item in plan.submitted
     )
-    scores = tuple(s for s in plan.scores if s.source != "training_log" or s.job_index not in partial)
     return plan.model_copy(update={"submitted": submitted, "scores": scores})
 
 
@@ -88,6 +110,7 @@ async def read_research_losses(
         )
         if (
             item.loss is not None
+            and item.loss.attempt == workload.attempt
             and not incomplete_objective_loss(plan, item.loss)
             and not (awaiting_final and item.loss.final is None)
         ):
@@ -129,10 +152,11 @@ async def read_research_losses(
         if curve is None:
             if awaiting_final:
                 continue
-            found[item.job_index] = ResearchLoss()
+            found[item.job_index] = ResearchLoss(attempt=workload.attempt)
             notes.append(research_note(now, "loss", f"{label} printed no training loss"))
             continue
         loss = ResearchLoss(
+            attempt=workload.attempt,
             final=curve["final"],
             last_step=curve["last_step"],
             total_steps=curve["total_steps"],
@@ -141,7 +165,7 @@ async def read_research_losses(
         if incomplete_objective_loss(plan, loss):
             if awaiting_final:
                 continue
-            found[item.job_index] = ResearchLoss()
+            found[item.job_index] = ResearchLoss(attempt=workload.attempt)
             detail = f"incomplete training loss at step {loss.last_step}/{loss.total_steps}; no final loss recorded"
             notes.append(research_note(now, "loss", f"{label}: {detail}"))
             continue
@@ -158,5 +182,5 @@ __all__ = (
     "incomplete_objective_loss",
     "read_research_losses",
     "within_loss_grace",
-    "without_partial_losses",
+    "without_stale_evidence",
 )

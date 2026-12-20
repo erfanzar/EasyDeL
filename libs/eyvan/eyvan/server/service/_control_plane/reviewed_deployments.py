@@ -25,6 +25,59 @@ _RS = rec.InferenceReplicaState
 class ReviewedDeploymentsMixin:
     """Preview, approve and execute deployment creation and lifecycle changes."""
 
+    async def _require_reviewed_serving_placement(
+        self, tx: RepositorySession, workload: rec.WorkloadRecord | None, cells: tp.Sequence[rec.CellRecord]
+    ) -> bool:
+        """Check actual acquisition or lease prices; return true for reviewed replicas."""
+        if workload is None:
+            return False
+        metadata = workload.spec.metadata
+        parent = workload.parent_workload_id
+        # Placement already holds workload/cell locks. Use non-locking lookups:
+        # inference mutations lock deployment -> replica -> workload, never the reverse.
+        dep = await tx.get_inference_deployment_by_coordinator_workload(parent) if parent else None
+        if dep is None:
+            if metadata.get(_ih.INFERENCE_ROLE_META) == "replica":
+                raise _sh.ConflictError("Serving replica has no current deployment")
+            return False
+        if dep.reviewed_hourly_limit is None:
+            return False
+        replicas = await tx.list_inference_replicas(dep.id, states=frozenset({_RS.PROVISIONING}))
+        replica = next((r for r in replicas if r.replica_id == workload.id), None)
+        if (
+            dep.state is not _DS.ACTIVE
+            or dep.desired_replicas == 0
+            or (workload.org_id, workload.project_id) != (dep.org_id, dep.project_id)
+            or workload.state is not rec.WorkloadState.PENDING
+            or not workload.schedulable
+            or workload.preemption_id is not None
+            or metadata.get(_ih.INFERENCE_ROLE_META) != "replica"
+            or metadata.get(_ih.INFERENCE_DEPLOYMENT_ID_META) != dep.id
+            or metadata.get(_ih.INFERENCE_REVISION_META) != str(dep.revision)
+            or replica is None
+            or replica.is_surge
+            or replica.deployment_revision != dep.revision
+            or replica.workload_generation != workload.generation
+        ):
+            raise _sh.ConflictError("Stale reviewed serving replica or workload generation")
+        # One physical cell per replica, including for multi-pod serving. Prices
+        # are not part of the template fingerprint and can drift after spawn.
+        if len(cells) != 1:
+            raise _sh.ConflictError("Reviewed serving requires exactly one cell per replica")
+        cell = cells[0]
+        labels = workload.spec.required_labels
+        if (
+            cell.worker_count != dep.capacity_policy.pods
+            or cell.accelerator_type != dep.capacity_policy.shape
+            or not cell.pool_id
+            or cell.pool_id != labels.get(rec.POOL_LABEL)
+            or not labels.get(rec.POOL_TEMPLATE_LABEL)
+            or cell.labels.get(rec.POOL_TEMPLATE_LABEL) != labels[rec.POOL_TEMPLATE_LABEL]
+        ):
+            raise _sh.ConflictError("Serving placement no longer matches the reviewed capacity")
+        review.cell_hourly_quote(cell, dep.autoscale_policy.max_replicas, dep.reviewed_hourly_limit)
+        return True
+
     async def _deployment_operation_target(
         self, tx: RepositorySession, principal: rec.Principal, org_id: str, project_id: str, operation: str, key: str
     ) -> dict[str, object] | None:

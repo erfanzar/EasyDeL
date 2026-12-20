@@ -221,6 +221,9 @@ for the displayed organization and project. Other project readers can use
 existing entries but hides booking and cancellation controls. Existing holds
 remain enforceable. The gate blocks new bookings, not authorized REST cancellation.
 
+To enable new bookings, set `EYVAN_RESERVATIONS_ENABLED=true` in the team
+server environment and restart the server. This is not a dashboard setting.
+
 When enabled, review the pending workload generation, pool template, all cell
 IDs, UTC window, deadline, grace and cold lead before confirming. The preview
 does not book. A cold lead requires best effort; neither local holds nor best

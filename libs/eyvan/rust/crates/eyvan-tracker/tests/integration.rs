@@ -269,7 +269,9 @@ async fn delayed_private_start_is_visible_without_local_scan_invalidation() {
         ] {
             let (status, headers, body) = send_req(&mut router, endpoint, None, false).await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert!(!headers.keys().any(|key| key.as_str().starts_with("x-eyvan-")));
+            assert!(!headers
+                .keys()
+                .any(|key| key.as_str().starts_with("x-eyvan-")));
             let error: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(error, json!({"detail": "Tracking index query failed"}));
         }

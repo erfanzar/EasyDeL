@@ -19575,6 +19575,18 @@
               ],
               "title": "Capacity Class"
             }
+          },
+          {
+            "description": "Exclude pools requiring a reviewed capacity intent.",
+            "in": "query",
+            "name": "legacy_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Exclude pools requiring a reviewed capacity intent.",
+              "title": "Legacy Only",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

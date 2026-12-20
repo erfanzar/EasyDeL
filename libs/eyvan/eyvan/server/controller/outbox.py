@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import typing as tp
 from datetime import datetime, timedelta
 
@@ -21,10 +20,10 @@ from eyvan._internal.observability import trace_span
 from eyvan._internal.trace_context import remote_trace_parent
 from eyvan.capacity.audit import CapacityLifecycleEvent
 from eyvan.capacity.drivers.base import CapacityProviderFailureCode
-from eyvan.secrets import redact_secret_material
 from eyvan.server.controller import _support as _sup
 from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service.errors import ConflictError, NotFoundError
+from eyvan.server.service.provider_diagnostics import redact_provider_diagnostic
 from eyvan.worker.agent import client as _ac
 
 _TRANSIENT_RETRY_CEILING_S = 60
@@ -66,8 +65,10 @@ def _exception_origin(exc: BaseException) -> str:
     return f"{type(exc).__name__}{loc}"
 
 
-def _suppressed_diagnostic(origin: str | None) -> str:
-    return _sup._SECRET_OUTPUT_SUPPRESSED if origin is None else f"{_sup._SECRET_OUTPUT_SUPPRESSED} ({origin})"
+def _outbox_diagnostic(wl: rec.WorkloadRecord | None, error: str, origin: str | None = None) -> str:
+    if wl is not None and wl.spec.secret_mounts:
+        return _sup._SECRET_OUTPUT_SUPPRESSED if origin is None else f"{_sup._SECRET_OUTPUT_SUPPRESSED} ({origin})"
+    return redact_provider_diagnostic(error)
 
 
 def transient_retry_delay_s(age_s: float) -> int:
@@ -119,7 +120,8 @@ class _ControllerOutbox:
         workers = min(max(1, self.settings.outbox_dispatch_concurrency), len(command_ids))
         for outcome in await asyncio.gather(*(_worker() for _ in range(workers)), return_exceptions=True):
             if isinstance(outcome, BaseException):
-                _sup.logger.exception("outbox delivery worker failed", exc_info=outcome)
+                # The exception chain may still contain the original, unredacted RPC failure.
+                _sup.logger.error("outbox delivery worker failed: %s", _exception_origin(outcome))
         return delivered
 
     async def _dispatch_claimed_outbox(self, command: rec.OutboxRecord) -> None:
@@ -137,24 +139,23 @@ class _ControllerOutbox:
             ):
                 await self._dispatch_with_claim_heartbeat(cmd)
         except _sup.CapacityApplySuperseded as exc:
-            _sup.logger.info("discarding superseded capacity apply %s: %s", cmd.id, exc)
+            _sup.logger.info("discarding superseded capacity apply %s: %s", cmd.id, redact_provider_diagnostic(str(exc)))
             await self._discard_outbox(cmd, provider_diagnostic=exc.provider_diagnostic)
         except _sup.StaleOutboxCommand as exc:
-            _sup.logger.info("discarding stale outbox command %s: %s", cmd.id, exc)
+            diag = await self._safe_outbox_diagnostic(cmd, str(exc))
+            _sup.logger.info("discarding stale outbox command %s: %s", cmd.id, diag)
             await self._finish_outbox(cmd)
         except _ac.CellAgentStaleMutationError as exc:
             await self._handle_stale_mutation(cmd, exc)
         except (_ac.CellAgentBusyError, _ac.CellAgentUnavailableError) as exc:
             await self._finish_outbox(cmd, error=str(exc), transient=True, error_origin=_exception_origin(exc))
         except (_ac.CellAgentUnsupportedCapabilityError, _ac.CellAgentInvalidConfigurationError) as exc:
-            diag = await self._safe_outbox_diagnostic(cmd, str(exc))
             prefix = (
                 "unsupported by cell agent backend"
                 if isinstance(exc, _ac.CellAgentUnsupportedCapabilityError)
                 else "invalid configuration"
             )
-            _sup.logger.warning("terminal agent error (%s) for %s %s: %s", prefix, cmd.topic, cmd.id, diag)
-            await self._finish_outbox(cmd, error=f"{prefix}: {diag}", terminal=True)
+            await self._finish_outbox(cmd, error=f"{prefix}: {exc}", terminal=True)
         except _ac.CellAgentCapacityProviderError as exc:
             await self._finish_outbox(cmd, error=str(exc), failure_code=exc.code, error_origin=_exception_origin(exc))
         except Exception as exc:
@@ -255,9 +256,13 @@ class _ControllerOutbox:
                 idempotency_key=f"agent-fence-refence:{cmd.id}",
             )
         except (ConflictError, NotFoundError) as exc:
-            _sup.logger.info("stale %s command %s no longer owns its cell: %s", cmd.topic, cmd.id, exc)
+            _sup.logger.info(
+                "stale %s command %s no longer owns its cell: %s",
+                cmd.topic,
+                cmd.id,
+                redact_provider_diagnostic(str(exc)),
+            )
         except Exception as exc:
-            _sup.logger.warning("could not refence stale %s command %s: %s", cmd.topic, cmd.id, exc)
             await self._finish_outbox(cmd, error=f"stale mutation recovery failed: {exc}", transient=True)
             return
         else:
@@ -285,7 +290,12 @@ class _ControllerOutbox:
         try:
             members = await self._load_workload_members(wl)
         except _sup.StaleOutboxCommand as exc:
-            _sup.logger.info("stale %s command %s has no current workload members: %s", cmd.topic, cmd.id, exc)
+            _sup.logger.info(
+                "stale %s command %s has no current workload members: %s",
+                cmd.topic,
+                cmd.id,
+                _outbox_diagnostic(wl, str(exc)),
+            )
             await self._discard_outbox(cmd, provider_diagnostic=diagnostic)
             return
         if any(ls.generation != cmd.generation for ls, _ in members):
@@ -310,7 +320,9 @@ class _ControllerOutbox:
                 expected_state=expected_state,
             )
         except (ConflictError, NotFoundError) as exc:
-            _sup.logger.info("stale %s command %s settlement lost ownership: %s", cmd.topic, cmd.id, exc)
+            _sup.logger.info(
+                "stale %s command %s settlement lost ownership: %s", cmd.topic, cmd.id, _outbox_diagnostic(wl, str(exc))
+            )
         else:
             await self.reconcile_unmanaged_capacity_recoveries_once()
         await self._discard_outbox(cmd, provider_diagnostic=diagnostic)
@@ -319,7 +331,8 @@ class _ControllerOutbox:
         try:
             aborted = await self._abort_preemption_checkpoint_phase(cmd, diagnostic)
         except _sup.StaleOutboxCommand as exc:
-            _sup.logger.info("stale preemption command %s already changed ownership: %s", cmd.id, exc)
+            diag = await self._safe_outbox_diagnostic(cmd, str(exc))
+            _sup.logger.info("stale preemption command %s already changed ownership: %s", cmd.id, diag)
             await self._discard_outbox(cmd, provider_diagnostic=diagnostic)
             return
         if aborted:
@@ -353,9 +366,8 @@ class _ControllerOutbox:
     async def _safe_outbox_diagnostic(self, cmd: rec.OutboxRecord, error: str) -> str:
         if cmd.aggregate_type == "workload":
             async with self._read_session() as tx:
-                return _sup.redact_for_workload(await tx.get_workload(cmd.aggregate_id), error)
-        # Provider RPC errors can also contain an echoed HTTP Authorization header.
-        return re.sub(r"(?i)\bbearer\s+\S+", "Bearer <redacted>", redact_secret_material(error))
+                return _outbox_diagnostic(await tx.get_workload(cmd.aggregate_id), error)
+        return redact_provider_diagnostic(error)
 
     async def _finish_outbox(
         self,
@@ -372,13 +384,11 @@ class _ControllerOutbox:
             now = rec.utcnow()
             if cur is None or cur.attempts != command.attempts or not self._owns_live_claim(cur, now):
                 return False
+            wl = None
+            if cur.aggregate_type == "workload" and (error is not None or cur.last_error is not None):
+                wl = await tx.get_workload(cur.aggregate_id)
             if error is not None:
-                wl = await tx.get_workload(cur.aggregate_id) if cur.aggregate_type == "workload" else None
-                error = (
-                    _suppressed_diagnostic(error_origin)
-                    if wl is not None and wl.spec.secret_mounts
-                    else redact_secret_material(error)
-                )
+                error = _outbox_diagnostic(wl, error, error_origin)
                 if (
                     cur.topic == "workload.checkpoint"
                     and not transient
@@ -401,7 +411,7 @@ class _ControllerOutbox:
                         cur.aggregate_type,
                         cur.aggregate_id,
                         cur.attempts,
-                        cur.last_error or "not retained",
+                        _outbox_diagnostic(wl, cur.last_error) if cur.last_error else "not retained",
                     )
                 upd = {**base, "state": _OS.SUCCEEDED, "last_error": None, "failure_code": None}
             elif terminal or failure_code in _TERMINAL_FAILURE_CODES:
@@ -449,8 +459,9 @@ class _ControllerOutbox:
             if cur is None or cur.attempts != command.attempts or not self._owns_live_claim(cur, now):
                 return
             retained = cur.last_error if cur.last_error is not None else provider_diagnostic
-            if retained is not None and cur.aggregate_type == "cell":
-                retained = await self._safe_outbox_diagnostic(cur, retained)
+            if retained is not None:
+                wl = await tx.get_workload(cur.aggregate_id) if cur.aggregate_type == "workload" else None
+                retained = _outbox_diagnostic(wl, retained)
             await tx.put_outbox(
                 cur.model_copy(
                     update={

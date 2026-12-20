@@ -139,7 +139,7 @@ def test_the_runner_records_each_final_jobs_loss_once_and_the_plan_view_shows_it
         losses = {item.workload_id: item.loss for item in current.submitted}
         assert losses[ids[0]] is not None and losses[ids[0]].final == 9.81 and losses[ids[0]].last_step == 20
         assert losses[ids[1]] is None  # unreadable now: retried next step, not recorded as "no loss"
-        assert losses[ids[2]] == ResearchLoss()  # read, printed no loss
+        assert losses[ids[2]] == ResearchLoss(attempt=1)  # read, printed no loss
         texts = [note.text for note in current.notes if note.kind == "loss"]
         assert any("'lr-1e-3' final loss 9.81 at step 20/20" in text for text in texts)
         assert any("'quiet' printed no training loss" in text for text in texts)
@@ -204,7 +204,7 @@ async def test_persisted_empty_loss_retries_only_successful_explicit_loss_within
     await service.step_research_plans(now)
     async with service.repository.transaction() as tx:
         current = await tx.get_research_plan(plan.id)
-        submitted = tuple(item.model_copy(update={"loss": ResearchLoss()}) for item in current.submitted)
+        submitted = tuple(item.model_copy(update={"loss": ResearchLoss(attempt=1)}) for item in current.submitted)
         await tx.put_research_plan(current.model_copy(update={"submitted": submitted}))
         for i, item in enumerate(submitted):
             workload = await tx.get_workload(item.workload_id)

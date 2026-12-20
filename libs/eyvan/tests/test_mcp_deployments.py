@@ -10,12 +10,14 @@ import json
 from datetime import timedelta
 
 import pytest
+from test_controller import FakeAgent
 from test_eval_kickoff_api import _serve_config
-from test_mcp_fleet_preview import _pool
+from test_mcp_fleet_preview import ADMIN, _pool
 from test_mcp_server import ORIGIN, PASSWORD, _bearer, _call, _client, _rpc
 
 from eyvan import records as rec
 from eyvan.capacity.planning import CapacitySimulation
+from eyvan.server.controller import EyvanController
 from eyvan.server.service._control_plane import shared
 
 APPROVE = "/api/v1/inference/deployment-approvals"
@@ -238,3 +240,125 @@ def test_reviewed_replica_spawn_rechecks_price_and_capacity(serving):
     assert asyncio.run(service.spawn_inference_replica(did, is_surge=True)) is None
     assert asyncio.run(service.spawn_inference_replica(did))
     assert asyncio.run(service.spawn_inference_replica(did)) is None
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_review_excludes_automatic_supply_before_race_width(serving, manual):
+    http, token, spec = serving
+    service = http.app.state.service
+
+    async def add_automatic():
+        async with service.repository.transaction() as tx:
+            pool = await tx.get_capacity_pool("pool")
+            automatic = pool.model_copy(
+                update={
+                    "id": "aaa-auto" if manual else pool.id,
+                    "owner_org_id": "acme",
+                    "automatic_project_id": "r",
+                    "automatic_policy_id": "spot",
+                    "unit_prices": {"tpu": 1.0},
+                }
+            )
+            await tx.put_capacity_pool(automatic)
+
+    asyncio.run(add_automatic())
+    failed, preview = _call(http, "preview_deployment", {"spec": spec}, headers=token)
+    if not manual:
+        assert failed and preview["status"] == 409
+        assert http.post(APPROVE, json=REVIEWER | spec, headers=BROWSER).status_code == 409
+        return
+    assert not failed and preview["projected_max_hourly_cost"] == 32
+    did = _create(http, token, _approve(http, spec))["deployment_id"]
+
+    async def check_pin():
+        rep = await service.spawn_inference_replica(did)
+        async with service.repository.transaction() as tx:
+            child = await tx.get_workload(rep.replica_id)
+            assert child.spec.required_labels[rec.POOL_LABEL] == "pool"
+
+    asyncio.run(check_pin())
+
+
+@pytest.mark.parametrize("rate", [6.0, 3.0, 0.0, 2.0])
+def test_reviewed_pending_replica_lease_checks_actual_cell_at_max_scale(serving, rate):
+    http, token, spec = serving
+    service = http.app.state.service
+    did = _create(http, token, _approve(http, spec))["deployment_id"]
+
+    async def place():
+        rep = await service.spawn_inference_replica(did)
+        async with service.repository.transaction() as tx:
+            child = await tx.get_workload(rep.replica_id)
+            pool = await tx.get_capacity_pool("pool")
+            # The pool still quotes $16. Only the landed cell has drifted.
+            cell = pool.make_cell("warm").model_copy(update={"state": rec.CellState.READY, "unit_prices": {"tpu": rate}})
+            await tx.put_cell(cell)
+        (decision,) = (await service.schedule_once(ADMIN)).placements
+        proposal = service._lease_from_proposal(
+            child, decision.lease, cell, rec.utcnow() + timedelta(hours=1), fencing_token="test"
+        )
+        assert proposal.hourly_cost == 8 * rate
+        if rate == 2.0:
+            scheduler = service.scheduler
+            service.scheduler = None
+            free = proposal.model_copy(update={"hourly_cost": 0, "reserved_cost": 0})
+            with pytest.raises(shared.ConflictError, match="scheduler validation"):
+                await service.create_lease(ADMIN, free, idempotency_key="free")
+            service.scheduler = scheduler
+            stored, _ = await service.create_lease(ADMIN, proposal, idempotency_key="place")
+            assert stored.hourly_cost == 16
+            return
+        with pytest.raises(shared.ConflictError, match="hourly ceiling" if rate else "priced Spot"):
+            await service.create_lease(ADMIN, proposal, idempotency_key="place")
+        async with service.repository.transaction() as tx:
+            assert not await tx.list_leases()
+            assert (await tx.get_workload(child.id)).state is rec.WorkloadState.PENDING
+
+    asyncio.run(place())
+
+
+def test_reviewed_pending_replica_acquisition_rechecks_repriced_pool(serving):
+    http, token, spec = serving
+    service = http.app.state.service
+    did = _create(http, token, _approve(http, spec))["deployment_id"]
+    rep = asyncio.run(service.spawn_inference_replica(did))
+    _supply(http, 6.0)
+
+    async def acquire():
+        async with service.repository.transaction() as tx:
+            pool = await tx.get_capacity_pool("pool")
+            cell = pool.make_cell("cold", autoscale_request_workload_id=rep.replica_id)
+        with pytest.raises(shared.ConflictError, match="hourly ceiling"):
+            await service.upsert_cell(ADMIN, cell, idempotency_key="cold")
+        async with service.repository.transaction() as tx:
+            assert not await tx.list_cells()
+
+    asyncio.run(acquire())
+
+
+@pytest.mark.parametrize("rate", [2.0, 6.0])
+def test_reviewed_pending_replica_rechecks_manual_capacity_at_dispatch(serving, rate):
+    http, token, spec = serving
+    service = http.app.state.service
+    did = _create(http, token, _approve(http, spec))["deployment_id"]
+
+    async def dispatch():
+        rep = await service.spawn_inference_replica(did)
+        async with service.repository.transaction() as tx:
+            pool = await tx.get_capacity_pool("pool")
+        cell = pool.make_cell("cold", autoscale_request_workload_id=rep.replica_id)
+        stored, _ = await service.upsert_cell(ADMIN, cell, idempotency_key="cold")
+        # A queued capacity.apply is not permission to spend at a new price.
+        async with service.repository.transaction() as tx:
+            prices = {"unit_prices": {"tpu": rate}}
+            await tx.put_capacity_pool(pool.model_copy(update=prices))
+            await tx.put_cell(stored.model_copy(update=prices))
+        agent = FakeAgent()
+        controller = EyvanController(service.repository, service, agent_factory=lambda _: agent)
+        try:
+            await controller.dispatch_outbox_once()
+            assert [cid for cid, _ in agent.capacity_requests] == ([cell.id] if rate == 2.0 else [])
+        finally:
+            await controller.close()
+
+    asyncio.run(dispatch())

@@ -9,6 +9,7 @@ from eyvan.capacity.drivers.base import capacity_backend_agent_family
 from eyvan.server.service._control_plane import shared as s
 from eyvan.server.service._control_plane.shared import utcnow
 from eyvan.server.service.errors import AcquisitionSupersededError
+from eyvan.server.service.reservation_calendar import ReservationCalendar
 from eyvan.server.service.scheduling import automatic
 
 _ACTIVE_CELL_LEASE_STATES = frozenset(
@@ -116,8 +117,14 @@ class CellsMixin:
         if not automatic(cell):
             if cell.pool_id and (pool := await tx.get_capacity_pool(cell.pool_id)) and automatic(pool):
                 raise s.ConflictError("missing automatic cell ownership")
-            # Operator warm floors and legacy demand have no reviewed placement.
-            if owner is None or owner.resolved_pool_id is None:
+            if cell.autoscale_request_workload_id is None:
+                return  # operator-configured warm floor
+            if owner is None or owner.state is not s.WorkloadState.PENDING:
+                raise s.ConflictError("autoscale demand is no longer pending")
+            if owner.resolved_pool_id is None:
+                # Legacy manual placement can still rely on a temporary grant
+                # or a reviewed spending limit. Recheck even on RPC retries.
+                await self._require_current_placement(tx, owner, [cell])
                 return
         if (
             owner is None
@@ -136,11 +143,46 @@ class CellsMixin:
         # warm supply and manufacture its own demand. Recheck the exact launch
         # (not just some placement) including grants and shared quota peers.
         snap = await self._load_scheduling_snapshot(tx)
+        if owner.id in snap["claimants"]:
+            self._require_cold_hold_demand(snap, owner, cell)
+            return
         cells = [c for c in snap["cells"] if c.id != cell.id]
         _, _, plans = self._plan_capacity(snap, cells, s.utcnow())
         plan = plans[cell.pool_id]
         if (owner.id, cell.worker_count) not in zip(plan.launch_workload_ids, plan.launch_worker_counts, strict=True):
             raise s.ConflictError("reviewed acquisition is no longer demanded")
+
+    def _require_cold_hold_demand(self, snap, owner, cell):
+        """Recheck an already queued cold start, never a substitute or an early lease."""
+        ctx = snap["policy_context"]
+        calendar = ctx["calendar"]
+        claim = calendar.claim(owner)
+        if (
+            claim is None
+            or not claim.best_effort
+            or not claim.cold_start_seconds
+            or cell.id not in claim.cell_ids
+            or any(calendar.held.get(cid) != claim for cid in claim.cell_ids)
+        ):
+            raise s.ConflictError("reviewed acquisition cannot replace reserved capacity")
+        # The normal virtual planner deliberately excludes claimants. Project
+        # only their exact held group as ready at window start, with current
+        # budgets, quotas and active leases. Never mutate the live calendar.
+        window = ReservationCalendar([claim], snap["pools"], max(calendar.now, claim.starts_at), None)
+        participants = {owner.id, *(lease.workload_id for lease in snap["leases"])}
+        jobs = [w for w in snap["workloads"] if w.id in participants]
+        supply = [
+            c.model_copy(update={"state": s.CellState.READY})
+            if c.id in claim.cell_ids and c.state is s.CellState.REGISTERING
+            else c
+            for c in snap["cells"]
+        ]
+        result = self.scheduler.schedule(jobs, supply, leases=snap["leases"], **{**ctx, "calendar": window})
+        if not any(
+            p.workload_id == owner.id and {ls.cell_id for ls in p.all_leases} == set(claim.cell_ids)
+            for p in result.placements
+        ):
+            raise s.ConflictError("reserved cold start is no longer admissible")
 
     async def _require_cell_unreserved(
         self, tx: s.RepositorySession, cell_id: str, owner: s.WorkloadRecord | None = None
@@ -210,11 +252,6 @@ class CellsMixin:
             reprovision = (
                 existing is None or existing.state is s.CellState.DELETED or endpoint_changed or template_changed
             )
-            if reprovision and self.governance_enabled and owner_id and not automatic(cell):
-                if owner is None or owner.state is not s.WorkloadState.PENDING:
-                    raise s.ConflictError("autoscale demand is no longer pending")
-                if owner.resolved_pool_id is None:
-                    await self._require_current_placement(tx, owner, [cell])
             upd = {
                 "generation": 1 if existing is None else existing.generation + int(reprovision),
                 "state": s.CellState.REGISTERING if reprovision else existing.state,

@@ -173,7 +173,11 @@ class LeasesMixin:
         landed = [cells[m.cell_id] for m in members]
         if self.scheduler is None and any(automatic(cell) for cell in landed):
             raise s.ConflictError("automatic capacity requires scheduler validation")
-        await self._require_current_placement(tx, workload, landed)
+        reviewed_price = await self._require_current_placement(tx, workload, landed)
+        # A cell can be in budget while a caller supplies a much cheaper lease.
+        # Only scheduler revalidation binds the ledger to the actual allocation.
+        if self.scheduler is None and (reviewed_price or workload.training_output is not None):
+            raise s.ConflictError("reviewed lease charges require scheduler validation")
         await self._require_automatic_placement(tx, workload, landed)
         moment = now or s.utcnow()
         if (approval := workload.training_output) is not None:

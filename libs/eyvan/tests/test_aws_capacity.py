@@ -472,6 +472,90 @@ def test_a_stale_generation_cannot_release(driver) -> None:
     assert driver.api.live_for("cell-a") == 1
 
 
+def test_direct_legacy_release_fences_takeover_before_provider_calls(driver, monkeypatch) -> None:
+    driver.apply_capacity("cell", desired(), context("launch"))
+    driver.state.mutate_record("cell", lambda cur: cur.metadata.pop("aws_launch_owner"))
+    (instance,) = driver.api.instances.values()
+    driver.api.instances[instance.instance_id] = replace(instance, state="shutting-down")
+    first = context("delete-2", generation=2, token="fence-2")
+    takeover = context("delete-3", generation=3, token="fence-3")
+    describe = driver.api.describe_instances
+    fences = []
+
+    def observe_fence(filters):
+        record = driver.state.get("cell")
+        fences.append((record.generation, record.fencing_token, record.metadata.get("aws_launch_owner")))
+        return describe(filters)
+
+    monkeypatch.setattr(driver.api, "describe_instances", observe_fence)
+    for release in (first, takeover):
+        with pytest.raises(CapacityProviderError) as pending:
+            driver.release("cell", release)
+        assert pending.value.retryable
+        assert driver.state.get("cell").metadata["aws_pending_termination_ids"] == [instance.instance_id]
+
+    with driver.api.failing(AssertionError("stale release reached EC2")):
+        for stale in (first, replace(takeover, fencing_token="wrong")):
+            with pytest.raises(StaleMutationError):
+                driver.release("cell", stale)
+    owner = {"generation": 1, "fencing_token": "fence-1"}
+    assert fences == [(2, "fence-2", owner), (3, "fence-3", owner)]
+    driver.api.instances[instance.instance_id] = replace(instance, state="terminated")
+    assert driver.release("cell", takeover).state is CapacityStatus.RELEASED
+    assert driver.state.cell_tombstone("cell")["aws_launch_owner"] == owner
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_new_release_takes_over_denied_termination_without_changing_launch_ownership(tmp_path, monkeypatch, partial):
+    api = FakeEc2()
+    uri = str(tmp_path / "state.json")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    driver.apply_capacity("cell", desired(), context("apply"))
+    (first,) = api.instances.values()
+    extra = replace(first, instance_id="i-extra")
+    api.instances[extra.instance_id] = extra
+    owner = driver.state.get("cell").metadata["aws_launch_owner"]
+    denied = context("delete-2", generation=2, token="fence-2")
+    takeover = context("delete-3", generation=3, token="fence-3")
+
+    def deny(ids):
+        assert set(ids) == {first.instance_id, extra.instance_id}
+        raise failure_for("UnauthorizedOperation", "TerminateInstances denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "terminate_instances", deny)
+        with pytest.raises(CapacityProviderError, match="TerminateInstances denied") as error:
+            driver.release("cell", denied)
+        assert not error.value.retryable
+    record = driver.state.get("cell")
+    assert record.generation == 2 and record.metadata["aws_release_pending"]
+    assert set(record.metadata["aws_pending_termination_ids"]) == {first.instance_id, extra.instance_id}
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    with pytest.raises(StaleMutationError):
+        driver.release("cell", replace(denied, fencing_token="wrong"))
+    foreign_tags = {**first.tags, GENERATION_TAG: "3", FENCE_TAG: takeover.fencing_token}
+    api.instances["foreign"] = replace(first, instance_id="foreign", tags=foreign_tags)
+    if partial:
+        del api.instances[extra.instance_id]
+        with pytest.raises(CapacityProviderError) as pending:
+            driver.release("cell", takeover)
+        assert pending.value.retryable
+        record = driver.state.get("cell")
+        assert (record.generation, record.fencing_token) == (3, "fence-3")
+        assert record.metadata["aws_launch_owner"] == owner
+        assert record.metadata["aws_pending_termination_ids"] == [extra.instance_id]
+        api.instances[extra.instance_id] = extra
+        for stale in (denied, replace(takeover, fencing_token="wrong")):
+            with pytest.raises(StaleMutationError):
+                driver.release("cell", stale)
+        assert api.terminated == [first.instance_id]
+    result = driver.release("cell", takeover)
+    assert result.state is CapacityStatus.RELEASED and result.generation == takeover.generation
+    assert api.terminated == [first.instance_id, extra.instance_id]
+    assert driver.state.get("cell") is None
+    assert driver.state.cell_tombstone("cell")["aws_launch_owner"] == owner
+
+
 def test_replacing_capacity_reaps_only_the_previous_launch_before_starting_another(driver) -> None:
     driver.apply_capacity("cell-a", desired(), context("apply-1"))
     first = next(iter(driver.api.instances.values()))

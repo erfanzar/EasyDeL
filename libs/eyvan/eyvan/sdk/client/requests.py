@@ -19,7 +19,7 @@ from eyvan.capacity.intent import CapacityIntent
 from eyvan.records import CallableExecution, CapacityClass, WorkloadState, WorkspaceRef
 from eyvan.sdk.client.jobs import reject_remote_callable_signature, reject_remote_callable_signing_environment
 from eyvan.sdk.client.types import QueryParams
-from eyvan.server.api.schemas import PoolCallableSubmitRequest, PoolWorkloadSubmitRequest
+from eyvan.server.api.schemas import PoolCallableSubmitRequest, PoolWorkloadSubmitRequest, WorkloadSubmitRequest
 from eyvan.worker.runtime.callables import CallableArtifact
 
 UNREACHABLE_GRACE_S = 90.0
@@ -29,6 +29,16 @@ _OMIT_WHEN_NONE = frozenset(
     {"tpu_chips", "setup", "reclaim_policy", "cross_region_transfer_policy", "capacity", "capacity_fingerprint"}
 )
 _MAPPING_FIELDS = frozenset({"environment", "secret_mounts", "metadata"})
+
+
+def workload_request_json(request: WorkloadSubmitRequest) -> JsonObject:
+    """Leave implicit placement constraints to the review without stripping execution discriminators."""
+    document = model_json(request)
+    if request.capacity is not None and isinstance(spec := document["spec"], dict):
+        constraints = {"capacity_class", "worker_count", "estimated_duration_seconds"}
+        for field in constraints - request.spec.model_fields_set:
+            spec.pop(field, None)
+    return document
 
 
 def pool_request_json(request: BaseModel) -> JsonObject:
@@ -130,12 +140,15 @@ def capacity_list_params(
     project_id: str,
     accelerator_type: str | None = None,
     capacity_class: CapacityClass | None = None,
+    legacy_only: bool = False,
 ) -> QueryParams:
-    params: QueryParams = {"org_id": org_id, "project_id": project_id}
+    params: dict[str, str | bool] = {"org_id": org_id, "project_id": project_id}
     if accelerator_type is not None:
         params["accelerator_type"] = accelerator_type
     if capacity_class is not None:
         params["capacity_class"] = capacity_class.value
+    if legacy_only:
+        params["legacy_only"] = True
     return params
 
 

@@ -19,6 +19,7 @@ from eyvan import records as rec
 from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service._control_plane import shared as sh
 from eyvan.server.service.pricing_resolver import accelerator_unit_price
+from eyvan.server.service.scheduling import automatic
 
 LIFETIME = timedelta(minutes=10)
 ISSUE = "inference.approval"
@@ -121,24 +122,39 @@ def pool_fingerprint(pools: Sequence[rec.CapacityPoolRecord]) -> str:
     )
 
 
+def cell_hourly_quote(cell: rec.CellRecord, replicas: int, limit: float) -> float:
+    """One serving cell includes all pods. Bound its price at maximum replica count."""
+    price = accelerator_unit_price(cell.unit_prices, capacity=cell.capacity)
+    if (
+        automatic(cell)
+        or cell.capacity_class is not rec.CapacityClass.SPOT
+        or price is None
+        or not price[1].is_finite()
+        or price[1] <= 0
+    ):
+        raise sh.ConflictError("Review requires matching, priced Spot capacity")
+    rate = cell.hourly_cost()
+    if not math.isfinite(rate) or rate <= 0:
+        raise sh.ConflictError("Review requires finite Spot prices")
+    cost = rate * replicas
+    if cost > limit:
+        raise sh.ConflictError("Reviewed hourly ceiling exceeded; refresh the deployment preview")
+    return cost
+
+
 def hourly_quote(pools: Sequence[rec.CapacityPoolRecord], pods: int, replicas: int, limit: float) -> float:
     """Use declared cell prices, not an assurance of provider cost or a lifetime budget."""
     if not pools:
         raise sh.ConflictError("Review requires matching, priced Spot capacity")
     cost = 0.0
     for pool in pools:
-        price = accelerator_unit_price(pool.unit_prices, capacity=pool.capacity)
-        if pool.max_cells < pods or pool.capacity_class is not rec.CapacityClass.SPOT or not price or price[1] <= 0:
+        if pool.max_cells < pods:
             raise sh.ConflictError("Review requires matching, priced Spot capacity")
         try:
-            rate = pool.make_cell("serving-review", worker_count=pods).hourly_cost()
+            cell = pool.make_cell("serving-review", worker_count=pods)
         except ValueError as exc:
             raise sh.ConflictError("The serving topology is unavailable") from exc
-        if not math.isfinite(rate) or rate <= 0:
-            raise sh.ConflictError("Review requires finite Spot prices")
-        cost = max(cost, rate * replicas)
-    if cost > limit:
-        raise sh.ConflictError("Reviewed hourly ceiling exceeded; refresh the deployment preview")
+        cost = max(cost, cell_hourly_quote(cell, replicas, limit))
     return cost
 
 
